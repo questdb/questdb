@@ -25,17 +25,16 @@
 package io.questdb.test.cairo.parquet;
 
 import io.questdb.PropertyKey;
-import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.PartitionCompactionScanJob;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
-import io.questdb.std.MemoryTag;
 import io.questdb.std.datetime.Clock;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.ParquetTestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -80,7 +79,7 @@ public class ParquetArrayEncodingSwitchTest extends AbstractCairoTest {
             drainWalQueue();
 
             assertArraysMatch(table, 1, 2, 3, 4, 5, 6, 7, 8, 9, 50, 10, 11, 12);
-            assertPartitionArrayMaxDefLevels(table, false);
+            assertPartitionArrayMaxDefLevels(table, 1, 2, false);
             engine.releaseAllReaders();
             assertArraysMatch(table, 1, 2, 3, 4, 5, 6, 7, 8, 9, 50, 10, 11, 12);
         });
@@ -107,38 +106,22 @@ public class ParquetArrayEncodingSwitchTest extends AbstractCairoTest {
                 .returns(expectedArrays(vs));
     }
 
-    private void assertPartitionArrayMaxDefLevels(String table, boolean expectRaw) {
+    private void assertPartitionArrayMaxDefLevels(String table, int arrColIdx, int arr2ColIdx, boolean expectRaw) {
         final TableToken token = engine.verifyTableName(table);
         final long partitionTs;
         final long nameTxn;
+        final int timestampType;
         try (TableReader reader = engine.getReader(token)) {
             partitionTs = reader.getPartitionTimestampByIndex(0);
             nameTxn = reader.getTxFile().getPartitionNameTxn(0);
+            timestampType = reader.getMetadata().getTimestampType();
         }
-        final ParquetMetaFileReader pmReader = new ParquetMetaFileReader();
         try (Path path = new Path()) {
             path.of(configuration.getDbRoot()).concat(token);
-            final int dirLen = path.size();
-            TableUtils.setPathForParquetPartition(path, token.getTableName() != null ? readerTimestampType(token) : 0, PartitionBy.DAY, partitionTs, nameTxn);
-            final long parquetSize = configuration.getFilesFacade().length(path.$());
-            Assert.assertTrue("parquet file missing", parquetSize > 0);
-
-            TableUtils.setPathForParquetPartitionMetadata(path.trimTo(dirLen), readerTimestampType(token), PartitionBy.DAY, partitionTs, nameTxn);
-            final long addr = ParquetMetaFileReader.openAndMapRO(configuration.getFilesFacade(), path.$(), pmReader);
-            Assert.assertTrue("failed to map _pm", addr != 0);
-            try {
-                Assert.assertTrue("failed to resolve _pm footer", pmReader.resolveFooter(parquetSize));
-                final int arrIdx = pmReader.getColumnIndex("arr");
-                final int arr2Idx = pmReader.getColumnIndex("arr2");
-                Assert.assertTrue(arrIdx >= 0);
-                Assert.assertTrue(arr2Idx >= 0);
-                Assert.assertEquals(expectRaw ? 1 : 3, pmReader.getColumnMaxDefLevel(arrIdx));
-                Assert.assertEquals(expectRaw ? 1 : 4, pmReader.getColumnMaxDefLevel(arr2Idx));
-            } finally {
-                final long size = pmReader.getFileSize();
-                pmReader.clear();
-                configuration.getFilesFacade().munmap(addr, size, MemoryTag.MMAP_PARQUET_METADATA_READER);
-            }
+            TableUtils.setPathForParquetPartition(path, timestampType, PartitionBy.DAY, partitionTs, nameTxn);
+            final String parquetFilePath = path.toString();
+            ParquetTestUtils.assertColumnMaxDefLevel(parquetFilePath, configuration.getFilesFacade(), arrColIdx, expectRaw ? 1 : 3);
+            ParquetTestUtils.assertColumnMaxDefLevel(parquetFilePath, configuration.getFilesFacade(), arr2ColIdx, expectRaw ? 1 : 4);
         }
     }
 
@@ -161,12 +144,6 @@ public class ParquetArrayEncodingSwitchTest extends AbstractCairoTest {
         }
     }
 
-    private int readerTimestampType(TableToken token) {
-        try (TableReader reader = engine.getReader(token)) {
-            return reader.getMetadata().getTimestampType();
-        }
-    }
-
     private void testCompactionAfterAddColumn(boolean initialRaw, boolean afterRaw) throws Exception {
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_RAW_ARRAY_ENCODING_ENABLED, String.valueOf(initialRaw));
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4);
@@ -177,7 +154,7 @@ public class ParquetArrayEncodingSwitchTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             final String table = "t_compact_" + initialRaw + "_" + afterRaw;
             createMultiRowGroupPartition(table);
-            assertPartitionArrayMaxDefLevels(table, initialRaw);
+            assertPartitionArrayMaxDefLevels(table, 2, 3, initialRaw);
 
             setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_RAW_ARRAY_ENCODING_ENABLED, String.valueOf(afterRaw));
 
@@ -185,7 +162,7 @@ public class ParquetArrayEncodingSwitchTest extends AbstractCairoTest {
             execute("INSERT INTO " + table + " (v, extra, arr, arr2, ts) VALUES " + rowValues(60, "2020-01-01T05:30:00.000000Z"));
             drainWalQueue();
             assertArraysMatch(table, 1, 2, 3, 4, 5, 6, 60, 7, 8, 9, 10, 11, 12);
-            assertPartitionArrayMaxDefLevels(table, initialRaw);
+            assertPartitionArrayMaxDefLevels(table, 2, 3, initialRaw);
 
             execute("ALTER TABLE " + table + " ADD COLUMN k INT");
             drainWalQueue();
@@ -202,7 +179,7 @@ public class ParquetArrayEncodingSwitchTest extends AbstractCairoTest {
             Assert.assertNotEquals("expected partition compaction to advance nameTxn", nameTxnBefore, nameTxnAfter);
 
             assertArraysMatch(table, 1, 2, 3, 4, 5, 6, 60, 7, 8, 9, 10, 11, 12);
-            assertPartitionArrayMaxDefLevels(table, afterRaw);
+            assertPartitionArrayMaxDefLevels(table, 2, 3, afterRaw);
             engine.releaseAllReaders();
             assertArraysMatch(table, 1, 2, 3, 4, 5, 6, 60, 7, 8, 9, 10, 11, 12);
 
@@ -218,7 +195,7 @@ public class ParquetArrayEncodingSwitchTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             final String table = "t_o3_" + initialRaw + "_" + afterRaw;
             createMultiRowGroupPartition(table);
-            assertPartitionArrayMaxDefLevels(table, initialRaw);
+            assertPartitionArrayMaxDefLevels(table, 2, 3, initialRaw);
 
             setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_RAW_ARRAY_ENCODING_ENABLED, String.valueOf(afterRaw));
             execute("ALTER TABLE " + table + " ADD COLUMN k INT");
@@ -229,7 +206,7 @@ public class ParquetArrayEncodingSwitchTest extends AbstractCairoTest {
             drainWalQueue();
 
             assertArraysMatch(table, 1, 2, 3, 4, 5, 6, 7, 8, 9, 50, 10, 11, 12);
-            assertPartitionArrayMaxDefLevels(table, afterRaw);
+            assertPartitionArrayMaxDefLevels(table, 2, 3, afterRaw);
             engine.releaseAllReaders();
             assertArraysMatch(table, 1, 2, 3, 4, 5, 6, 7, 8, 9, 50, 10, 11, 12);
 

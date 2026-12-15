@@ -65,7 +65,6 @@ final class ParquetRowGroupMaterializer {
                 tableToParquetIndex,
                 symbolTableProvider,
                 false,
-                false,
                 null,
                 Long.MIN_VALUE
         );
@@ -80,8 +79,7 @@ final class ParquetRowGroupMaterializer {
             ColumnVersionReader columnVersionReader,
             long partitionTimestamp,
             IntList tableToParquetIndex,
-            SymbolTableProvider symbolTableProvider,
-            boolean rawArrayEncoding
+            SymbolTableProvider symbolTableProvider
     ) {
         materialize(
                 context,
@@ -95,7 +93,6 @@ final class ParquetRowGroupMaterializer {
                 tableToParquetIndex,
                 symbolTableProvider,
                 true,
-                rawArrayEncoding,
                 columnVersionReader,
                 partitionTimestamp
         );
@@ -112,7 +109,6 @@ final class ParquetRowGroupMaterializer {
             IntList tableToParquetIndex,
             SymbolTableProvider symbolTableProvider,
             boolean changedColumnsOnly,
-            boolean rawArrayEncoding,
             ColumnVersionReader columnVersionReader,
             long partitionTimestamp
     ) {
@@ -140,8 +136,7 @@ final class ParquetRowGroupMaterializer {
                     parquetIndex,
                     columnType,
                     columnTop,
-                    columnIndex == metadata.getTimestampIndex(),
-                    rawArrayEncoding
+                    columnIndex == metadata.getTimestampIndex()
             );
             if (changedColumnsOnly && !materializeColumn) {
                 continue;
@@ -282,8 +277,7 @@ final class ParquetRowGroupMaterializer {
             int parquetIndex,
             int targetType,
             long columnTop,
-            boolean designatedTimestamp,
-            boolean rawArrayEncoding
+            boolean designatedTimestamp
     ) {
         if (parquetIndex < 0 || columnTop != 0) {
             return true;
@@ -292,12 +286,6 @@ final class ParquetRowGroupMaterializer {
         if (sourceType != targetType
                 && !(designatedTimestamp && ColumnType.tagOf(sourceType) == ColumnType.tagOf(targetType))) {
             return true;
-        }
-        if (ColumnType.isArray(targetType)) {
-            final int expectedMaxDefLevel = rawArrayEncoding ? 1 : ColumnType.decodeArrayDimensionality(targetType) + 2;
-            if (decoder.metadata().getColumnMaxDefLevel(parquetIndex) != expectedMaxDefLevel) {
-                return true;
-            }
         }
         // A raw Required page cannot sit under the modern Optional schema for
         // these no-sentinel types. Re-encode the column while the remaining,

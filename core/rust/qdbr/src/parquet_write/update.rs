@@ -1460,9 +1460,10 @@ impl ParquetUpdater {
                     })?;
                     let source_primitive = &source_descriptor.descriptor.primitive_type;
                     let target_primitive = &target_descriptor.descriptor.primitive_type;
+                    // Compare physical type and rep/def levels only: older files (e.g.
+                    // pre-10.0 IPv4 with converted_type = None vs Uint32) may differ in
+                    // logical/converted annotations while having identical page encoding.
                     if source_primitive.physical_type != target_primitive.physical_type
-                        || source_primitive.logical_type != target_primitive.logical_type
-                        || source_primitive.converted_type != target_primitive.converted_type
                         || source_descriptor.descriptor.max_def_level
                             != target_descriptor.descriptor.max_def_level
                         || source_descriptor.descriptor.max_rep_level
@@ -11361,6 +11362,154 @@ mod tests {
             matches!(err.reason(), ParquetErrorReason::InvalidLayout),
             "expected InvalidLayout, got: {err:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn copy_row_group_with_null_columns_allows_legacy_ipv4_without_converted_type(
+    ) -> Result<(), Box<dyn Error>> {
+        use super::ParquetUpdater;
+
+        let alloc = crate::allocator::TestAllocatorState::new();
+        let ts: [i64; 2] = [1_000_000, 2_000_000];
+        let ip: [i32; 2] = [0x0A00_0001, 0x0A00_0002];
+
+        let src_partition = Partition {
+            table: "t".to_string(),
+            columns: vec![
+                Column::from_raw_data(
+                    0,
+                    "ts",
+                    ColumnTypeTag::Timestamp.into_type().code(),
+                    0,
+                    2,
+                    ts.as_ptr() as *const u8,
+                    std::mem::size_of_val(&ts),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    true,
+                    false,
+                    0,
+                )?,
+                Column::from_raw_data(
+                    1,
+                    "ip",
+                    ColumnTypeTag::IPv4.into_type().code(),
+                    0,
+                    2,
+                    ip.as_ptr() as *const u8,
+                    std::mem::size_of_val(&ip),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    false,
+                    false,
+                    0,
+                )?,
+            ],
+        };
+
+        let raw_src = NamedTempFile::new()?;
+        ParquetWriter::new(raw_src.reopen()?).finish(src_partition)?;
+        let bytes = std::fs::read(raw_src.path())?;
+        let len = bytes.len();
+        let meta_len = i32::from_le_bytes(bytes[len - 8..len - 4].try_into()?) as usize;
+        let mut thrift =
+            read_metadata_with_size(&mut Cursor::new(&bytes), len as u64)?.into_thrift();
+        // Simulate pre-10.0 (9.4.3) IPv4 schema: INT32 physical type with converted_type = None.
+        let ip_elem = thrift
+            .schema
+            .iter_mut()
+            .find(|e| e.name == "ip")
+            .expect("ip column");
+        ip_elem.converted_type = None;
+        ip_elem.logical_type = None;
+        let mut legacy_bytes = bytes[..len - 8 - meta_len].to_vec();
+        parquet2::write::end_file(&mut legacy_bytes, &thrift)?;
+
+        let src = NamedTempFile::new()?;
+        std::fs::write(src.path(), &legacy_bytes)?;
+
+        let dst = NamedTempFile::new()?;
+        let mut updater = ParquetUpdater::new(
+            alloc.allocator(),
+            src.reopen()?,
+            legacy_bytes.len() as u64,
+            dst.reopen()?,
+            0,
+            None,
+            true,
+            false,
+            CompressionOptions::Uncompressed,
+            None,
+            None,
+            0.01,
+            0.0,
+            None,
+            0,
+            0,
+            -1,
+            SeqTxn::UNSET,
+        )?;
+        let target_partition = Partition {
+            table: "t".to_string(),
+            columns: vec![
+                Column::from_raw_data(
+                    0,
+                    "ts",
+                    ColumnTypeTag::Timestamp.into_type().code(),
+                    0,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    true,
+                    false,
+                    0,
+                )?,
+                Column::from_raw_data(
+                    1,
+                    "ip",
+                    ColumnTypeTag::IPv4.into_type().code(),
+                    0,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    false,
+                    false,
+                    0,
+                )?,
+                Column::from_raw_data(
+                    2,
+                    "extra",
+                    ColumnTypeTag::Int.into_type().code(),
+                    0,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    false,
+                    false,
+                    0,
+                )?,
+            ],
+        };
+        updater.set_target_schema(&target_partition)?;
+        updater.copy_row_group_with_null_columns(0, &[(2, ColumnTypeTag::Int.into_type())])?;
+        updater.end(None)?;
         Ok(())
     }
 }

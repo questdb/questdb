@@ -5477,7 +5477,8 @@ public class ArrayTest extends AbstractCairoTest {
                     ('1970-01-01T00:00:05.000000Z', 6, ARRAY[], ARRAY[[], []], ARRAY[[[1.0], [2.0], [3.0]], [[4.0], [5.0], [6.0]]][1:3, 1:4, 1:1]),
                     ('1970-01-01T00:00:06.000000Z', 7, ARRAY[], ARRAY[[1.0, 2.0], [3.0, 4.0]][1:3, 1:1], ARRAY[]),
                     ('1970-01-01T00:00:07.000000Z', 8, ARRAY[], ARRAY[[], [], []], ARRAY[]),
-                    ('1970-01-02T00:00:00.000000Z', 9, ARRAY[3.0], ARRAY[[3.0]], ARRAY[[[3.0]]])
+                    ('1970-01-01T00:00:08.000000Z', 9, ARRAY[], ARRAY[[1.0, 2.0, 3.0]][1:1], ARRAY[]),
+                    ('1970-01-02T00:00:00.000000Z', 10, ARRAY[3.0], ARRAY[[3.0]], ARRAY[[[3.0]]])
                     """);
             execute("ALTER TABLE tango_nd CONVERT PARTITION TO PARQUET LIST '1970-01-01'");
 
@@ -5491,8 +5492,12 @@ public class ArrayTest extends AbstractCairoTest {
                     6\t[]\t[]\t[]
                     7\t[]\t[]\t[]
                     8\t[]\t[]\t[]
-                    9\t[3.0]\t[[3.0]]\t[[[3.0]]]
+                    9\t[]\t[]\t[]
+                    10\t[3.0]\t[[3.0]]\t[[[3.0]]]
                     """;
+            // Parquet LIST encoding cannot store dimensions after a zero (e.g. [0, 3] normalizes to [0, 0]);
+            // raw array encoding preserves the original shape verbatim.
+            final int row9Dim2 = rawArrayEncoding ? 3 : 0;
             final String expectedShapes = """
                     k\ta2_d1\ta2_d2\ta2_row1\ta3_d1\ta3_d2\ta3_d3
                     1\t1\t2\t[1.0,2.0]\t1\t1\t1
@@ -5503,8 +5508,8 @@ public class ArrayTest extends AbstractCairoTest {
                     6\t2\t0\t[]\t2\t3\t0
                     7\t2\t0\t[]\t0\t0\t0
                     8\t3\t0\t[]\t0\t0\t0
-                    9\t1\t1\t[3.0]\t1\t1\t1
-                    """;
+                    9\t0\t""" + row9Dim2 + "\tnull\t0\t0\t0\n"
+                    + "10\t1\t1\t[3.0]\t1\t1\t1\n";
 
             assertQuery("SELECT k, a1, a2, a3 FROM tango_nd")
                     .noLeakCheck()

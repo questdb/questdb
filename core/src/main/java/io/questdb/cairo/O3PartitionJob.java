@@ -2362,11 +2362,11 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 // LIST footer (or vice versa); force a full re-encode in that case too.
                 final boolean forceFullReencode = hasLegacyRequiredNoSentinelColumn(partitionDecoder.metadata(), parquetColumnCount)
                         || (hasSchemaChange && hasMismatchedArrayEncoding(
-                                parquetMeta,
-                                tableWriterMetadata,
-                                tableToParquetIdx,
-                                cairoConfiguration.isPartitionEncoderParquetRawArrayEncoding()
-                        ));
+                        parquetMeta,
+                        tableWriterMetadata,
+                        tableToParquetIdx,
+                        cairoConfiguration.isPartitionEncoderParquetRawArrayEncoding()
+                ));
                 // QuestDB 9.3.4 - 10.0.1 merged O3 rows in place without resetting the column tops in _cv. The
                 // rewrite path heals such a partition: its commit zeroes every column top and the indexes are
                 // rebuilt from row 0 in the new directory.

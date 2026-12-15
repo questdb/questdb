@@ -168,6 +168,49 @@ impl Iterator for RepLevelsIterator<'_> {
     }
 }
 
+const DEF_LEVELS_STUB_DATA: [f64; 1] = [42.0];
+
+// Branch-free def-level iterator for pages without nested empty ND arrays.
+#[derive(Clone, Copy)]
+struct DefLevelsIterator<'a> {
+    max_def_level: u32,
+    data: &'a [f64],
+    flat_index: usize,
+}
+
+impl<'a> DefLevelsIterator<'a> {
+    pub fn new(data: &'a [f64], max_def_level: u32) -> Self {
+        DefLevelsIterator { max_def_level, data, flat_index: 0 }
+    }
+
+    pub fn new_single(max_def_level: u32) -> Self {
+        DefLevelsIterator {
+            max_def_level,
+            data: &DEF_LEVELS_STUB_DATA,
+            flat_index: 0,
+        }
+    }
+}
+
+impl Iterator for DefLevelsIterator<'_> {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.flat_index >= self.data.len() {
+            return None;
+        }
+
+        let def_level = if self.data[self.flat_index].is_nan() {
+            self.max_def_level - 1
+        } else {
+            self.max_def_level
+        };
+        self.flat_index += 1;
+
+        Some(def_level)
+    }
+}
+
 /// For a zero-element array, returns `(k, count)` where `k` is the index of
 /// the first zero dimension and `count` is the product of `shape[..k]`
 /// (or 1 when `k == 0`).
@@ -183,9 +226,9 @@ fn empty_array_prefix(shape: &[i32]) -> (usize, usize) {
     (shape.len(), count)
 }
 
-// generates def levels values for the given array elements
+// Def-level iterator used only when a page contains nested empty ND arrays (e.g. [2, 0]).
 #[derive(Clone, Copy)]
-enum DefLevelsIterator<'a> {
+enum NestedDefLevelsIterator<'a> {
     Values {
         max_def_level: u32,
         data: &'a [f64],
@@ -197,26 +240,26 @@ enum DefLevelsIterator<'a> {
     },
 }
 
-impl<'a> DefLevelsIterator<'a> {
+impl<'a> NestedDefLevelsIterator<'a> {
     pub fn new(data: &'a [f64], max_def_level: u32) -> Self {
-        DefLevelsIterator::Values { max_def_level, data, flat_index: 0 }
+        NestedDefLevelsIterator::Values { max_def_level, data, flat_index: 0 }
     }
 
     pub fn new_single(def_level: u32) -> Self {
-        DefLevelsIterator::Repeated { def_level, remaining: 1 }
+        NestedDefLevelsIterator::Repeated { def_level, remaining: 1 }
     }
 
     pub fn new_repeated(def_level: u32, count: usize) -> Self {
-        DefLevelsIterator::Repeated { def_level, remaining: count }
+        NestedDefLevelsIterator::Repeated { def_level, remaining: count }
     }
 }
 
-impl Iterator for DefLevelsIterator<'_> {
+impl Iterator for NestedDefLevelsIterator<'_> {
     type Item = u32;
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            DefLevelsIterator::Values { max_def_level, data, flat_index } => {
+            NestedDefLevelsIterator::Values { max_def_level, data, flat_index } => {
                 if *flat_index >= data.len() {
                     return None;
                 }
@@ -228,7 +271,7 @@ impl Iterator for DefLevelsIterator<'_> {
                 *flat_index += 1;
                 Some(def_level)
             }
-            DefLevelsIterator::Repeated { def_level, remaining } => {
+            NestedDefLevelsIterator::Repeated { def_level, remaining } => {
                 if *remaining == 0 {
                     return None;
                 }
@@ -279,10 +322,14 @@ pub fn array_to_page(
 
     // calculate lengths of rep and def levels ahead of time (streaming approach)
     let mut num_values = column_top;
+    let mut has_nested_empty = false;
     for entry in aux.iter() {
         if let Some((shape, arr_data)) = parser.get_array_data(entry) {
             if arr_data.is_empty() {
-                let (_, count) = empty_array_prefix(shape);
+                let (k, count) = empty_array_prefix(shape);
+                if k > 0 {
+                    has_nested_empty = true;
+                }
                 num_values += count;
             } else {
                 num_values += arr_data.len();
@@ -294,63 +341,114 @@ pub fn array_to_page(
     }
 
     let max_rep_level = dim as u32;
-    let rep_levels_iter = (0..num_rows).flat_map(|i| {
-        if i < column_top {
-            RepLevelsIterator::new_single()
-        } else {
-            match parser.get_array_data(&aux[i - column_top]) {
-                Some((shape, data)) => {
-                    if data.is_empty() {
-                        let (k, count) = empty_array_prefix(shape);
-                        if k == 0 {
+    let max_def_level = (dim + 2) as u32;
+    let repetition_levels_byte_length;
+
+    if !has_nested_empty {
+        let rep_levels_iter = (0..num_rows).flat_map(|i| {
+            if i < column_top {
+                RepLevelsIterator::new_single()
+            } else {
+                match parser.get_array_data(&aux[i - column_top]) {
+                    Some((shape, data)) => {
+                        if data.is_empty() {
                             RepLevelsIterator::new_single()
                         } else {
-                            RepLevelsIterator::new(&shape[..k], count)
+                            RepLevelsIterator::new(shape, data.len())
                         }
-                    } else {
-                        RepLevelsIterator::new(shape, data.len())
                     }
+                    None => RepLevelsIterator::new_single(),
                 }
-                None => RepLevelsIterator::new_single(),
             }
-        }
-    });
-    encode_group_levels(
-        &mut buffer,
-        rep_levels_iter,
-        num_values,
-        max_rep_level,
-        options.version,
-    )?;
+        });
+        encode_group_levels(
+            &mut buffer,
+            rep_levels_iter,
+            num_values,
+            max_rep_level,
+            options.version,
+        )?;
+        repetition_levels_byte_length = buffer.len();
 
-    let repetition_levels_byte_length = buffer.len();
-
-    // max def level is the number of dimensions plus two optional fields
-    let max_def_level = (dim + 2) as u32;
-    let def_levels_iter = (0..num_rows).flat_map(|i| {
-        if i < column_top {
-            DefLevelsIterator::new_single(0)
-        } else {
-            match parser.get_array_data(&aux[i - column_top]) {
-                Some((shape, data)) => {
-                    if data.is_empty() {
-                        let (k, count) = empty_array_prefix(shape);
-                        DefLevelsIterator::new_repeated((k + 1) as u32, count)
-                    } else {
-                        DefLevelsIterator::new(data, max_def_level)
+        let def_levels_iter = (0..num_rows).flat_map(|i| {
+            if i < column_top {
+                DefLevelsIterator::new_single(0)
+            } else {
+                match parser.get_array_data(&aux[i - column_top]) {
+                    Some((_shape, data)) => {
+                        if data.is_empty() {
+                            DefLevelsIterator::new_single(1)
+                        } else {
+                            DefLevelsIterator::new(data, max_def_level)
+                        }
                     }
+                    None => DefLevelsIterator::new_single(0),
                 }
-                None => DefLevelsIterator::new_single(0),
             }
-        }
-    });
-    encode_group_levels(
-        &mut buffer,
-        def_levels_iter,
-        num_values,
-        max_def_level,
-        options.version,
-    )?;
+        });
+        encode_group_levels(
+            &mut buffer,
+            def_levels_iter,
+            num_values,
+            max_def_level,
+            options.version,
+        )?;
+    } else {
+        let rep_levels_iter = (0..num_rows).flat_map(|i| {
+            if i < column_top {
+                RepLevelsIterator::new_single()
+            } else {
+                match parser.get_array_data(&aux[i - column_top]) {
+                    Some((shape, data)) => {
+                        if data.is_empty() {
+                            let (k, count) = empty_array_prefix(shape);
+                            if k == 0 {
+                                RepLevelsIterator::new_single()
+                            } else {
+                                RepLevelsIterator::new(&shape[..k], count)
+                            }
+                        } else {
+                            RepLevelsIterator::new(shape, data.len())
+                        }
+                    }
+                    None => RepLevelsIterator::new_single(),
+                }
+            }
+        });
+        encode_group_levels(
+            &mut buffer,
+            rep_levels_iter,
+            num_values,
+            max_rep_level,
+            options.version,
+        )?;
+        repetition_levels_byte_length = buffer.len();
+
+        let def_levels_iter = (0..num_rows).flat_map(|i| {
+            if i < column_top {
+                NestedDefLevelsIterator::new_single(0)
+            } else {
+                match parser.get_array_data(&aux[i - column_top]) {
+                    Some((shape, data)) => {
+                        if data.is_empty() {
+                            let (k, count) = empty_array_prefix(shape);
+                            NestedDefLevelsIterator::new_repeated((k + 1) as u32, count)
+                        } else {
+                            NestedDefLevelsIterator::new(data, max_def_level)
+                        }
+                    }
+                    None => NestedDefLevelsIterator::new_single(0),
+                }
+            }
+        });
+        encode_group_levels(
+            &mut buffer,
+            def_levels_iter,
+            num_values,
+            max_def_level,
+            options.version,
+        )?;
+    }
 
     let definition_levels_byte_length = buffer.len() - repetition_levels_byte_length;
 

@@ -722,6 +722,10 @@ fn append_array<T: DataPageSlicer>(
             };
             if non_zero_dims > 0 {
                 calculate_array_shape(&mut shape, non_zero_dims, rep_levels);
+                // Guard against foreign 6D+ schemas whose rep levels can exceed
+                // non_zero_dims: trailing dimensions past non_zero_dims must stay 0
+                // so an empty array never claims non-zero elements without data bytes.
+                shape[non_zero_dims as usize..max_rep_level as usize].fill(0);
             }
         }
         return append_array_empty(aux_mem, data_mem, &shape[..max_rep_level as usize]);
@@ -1292,8 +1296,11 @@ mod tests {
             let d0 = u32::from_le_bytes(bufs.data_vec[off..off + 4].try_into().unwrap());
             let d1 = u32::from_le_bytes(bufs.data_vec[off + 4..off + 8].try_into().unwrap());
             let elems: Vec<f64> = bufs.data_vec[off + 8..off + len]
-                .chunks_exact(8)
-                .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .copied()
+                .map(f64::from_le_bytes)
                 .collect();
             ([d0, d1], elems)
         };
@@ -1345,6 +1352,41 @@ mod tests {
             assert_eq!(read_row(&bufs, 1), ([2, 1], vec![4.0, 5.0]));
         }
 
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn decode_6d_empty_array_zeroes_trailing_dimensions() {
+        let tas = TestAllocatorState::new();
+        let rep = [0u32, 6];
+        let def = [1u32, 1];
+        let mut rep_buf = Vec::new();
+        let mut def_buf = Vec::new();
+        encode_u32(&mut rep_buf, rep.into_iter(), rep.len(), get_bit_width(6)).unwrap();
+        encode_u32(&mut def_buf, def.into_iter(), def.len(), get_bit_width(8)).unwrap();
+
+        let mut levels = LevelsIterator::try_new(rep.len(), 6, 8, &rep_buf, &def_buf).unwrap();
+        let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+        let empty: &[u8] = &[];
+        let mut slicer = DataPageFixedSlicer::<8>::new(empty, 0);
+        decode_array_rows_generic(&mut levels, 6, 8, 0, 1, &mut slicer, &mut bufs).unwrap();
+
+        assert_eq!(bufs.aux_vec.len(), ARRAY_AUX_SIZE);
+        let len = u64::from_le_bytes(bufs.aux_vec[8..16].try_into().unwrap()) as usize;
+        assert_eq!(len, 24); // 6 * 4 bytes, 0 element bytes
+        let dims: Vec<u32> = bufs.data_vec[..24]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect();
+        assert_eq!(
+            dims[5], 0,
+            "6D empty array must have 0 in trailing dim: {dims:?}"
+        );
+        assert_eq!(dims.iter().product::<u32>(), 0);
+        drop(bufs);
         assert_eq!(tas.rss_mem_used(), 0);
     }
 }
