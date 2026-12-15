@@ -473,7 +473,6 @@ public class FunctionComplexityTest extends AbstractCairoTest {
                 // the switch owns the memoizer these read
                 "io.questdb.griffin.engine.functions.conditional.SwitchFunctionFactory$KeyView",
                 "io.questdb.griffin.engine.functions.conditional.SwitchFunctionFactory$SymbolKeyView",
-                "io.questdb.griffin.engine.functions.conditional.SwitchFunctionFactory$SymbolSwitchConstIntFunction",
                 "io.questdb.griffin.engine.functions.conditional.SwitchFunctionFactory$SymbolSwitchDualPicker",
                 "io.questdb.griffin.engine.functions.conditional.SwitchFunctionFactory$SymbolSwitchPicker",
                 "io.questdb.griffin.engine.functions.conditional.SwitchFunctionFactory$SymbolSwitchSinglePicker",

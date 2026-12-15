@@ -42,12 +42,10 @@ import static io.questdb.test.griffin.HashJoinGroupByQualificationTest.plan;
 
 /**
  * Covers RIGHT JOIN aggregates whose WHERE clause filters t0, the table before the join, which the
- * join NULL-extends. SqlOptimiser keeps such a conjunct after the join and copies it into the scan
- * of t0. The fused hash join GROUP BY builds t0 and walks the page frames of its scan. When a copy
- * turns that scan into an index scan, or, with the parallel filter off, puts a serial filter over
- * it, SqlCodeGenerator compiles the build again without the copies: the query takes the fused plan
- * that it takes without them, and the post-join filter applies each conjunct. The ordinary plan,
- * and a fused plan whose build the copies leave on page frames, keep the copies.
+ * join NULL-extends. A conjunct that rejects NULL makes the join INNER, and filters the scan of t0.
+ * The fused hash join GROUP BY reads the page frames of t0 and runs that filter on the workers, also
+ * where an index on t0.sym could select the rows, unless the index leaves the ordinary plan few of
+ * the rows of both tables. A conjunct that may accept NULL stays after the join.
  * <p>
  * t0 RIGHT JOIN t2 ON t2.k = t0.k returns these rows, which the expected results count:
  * <pre>
@@ -64,18 +62,18 @@ import static io.questdb.test.griffin.HashJoinGroupByQualificationTest.plan;
  * t0 holds no more rows than t2.
  */
 public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
-    // The plan that the query takes when the build of t0 scans every row of t0, as without the copy.
+    // The plan of a query whose WHERE clause rejects NULL: the build filters the page frames of t0.
     private static final String FUSED_COUNT_PLAN = """
             Async Hash Join Group By workers: 4
-              logicalJoinType: right outer
+              logicalJoinType: inner
               physicalJoinType: inner
               inputSwapped: true
               condition: t2.k=t0.k
               buildStrategy: shared
-              buildPayload: copied when the probe is large enough
               aggregation: scalar
+              countStrategy: per key
               values: [count(*)]
-              postJoinFilter: %s
+              buildJitFilter: %s
                 Probe
                     PageFrame
                         Row forward scan
@@ -92,15 +90,35 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
             "INDEX TYPE POSTING EF",
             "INDEX TYPE POSTING INCLUDE (k, v)"
     };
+    // The plan of a query whose WHERE clause may accept NULL, which only the bind value decides.
+    private static final String OUTER_COUNT_PLAN = """
+            Async Hash Join Group By workers: 4
+              logicalJoinType: right outer
+              physicalJoinType: left outer
+              inputSwapped: true
+              condition: t2.k=t0.k
+              buildStrategy: shared
+              buildPayload: copied when the probe is large enough
+              aggregation: scalar
+              values: [count(*)]
+              postJoinFilter: %s
+                Probe
+                    PageFrame
+                        Row forward scan
+                        Frame forward scan on: t2
+                Build
+                    PageFrame
+                        Row forward scan
+                        Frame forward scan on: t0
+            """;
     private static final String RIGHT_JOIN = " FROM t0 RIGHT JOIN t2 ON t2.k = t0.k";
     private static final String T0_ROWS = """
             (1, 'a', 10, '2024-01-01T00:00'), (2, 'b', 20, '2024-01-01T01:00'), (3, 'a', 30, '2024-01-02T00:00'),
             (4, null, 40, '2024-01-02T01:00'), (5, 'c', 50, '2024-01-03T00:00')""";
     private static final int WORKER_COUNT = 4;
 
-    // A bind variable is not NULL-rejecting, so t0.sym = $1 takes a copy only because t0.v > 15 is,
-    // and the copy of t0.sym = $1 makes the index scan. A NULL value matches the row of t0 whose sym
-    // is NULL, as NULL = NULL holds, while t0.v > 15 drops the rows that the join NULL-extends.
+    // t0.sym = $1 does not reject NULL, as NULL = NULL holds, while t0.v > 15 does and makes the join
+    // INNER. A NULL value then matches the row of t0 whose sym is NULL.
     @Test
     public void testBindVariables() throws Exception {
         assertMemoryLeak(() -> {
@@ -112,7 +130,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                 assertQuery(sql)
                         .withContext(context)
                         .noLeakCheck()
-                        .assertsPlan(FUSED_COUNT_PLAN.formatted("(t0.sym=$0::string and 15<t0.v)"));
+                        .assertsPlan(FUSED_COUNT_PLAN.formatted("(sym=$0::string and 15<v)"));
                 assertQuery(sql)
                         .withContext(context)
                         .noLeakCheck()
@@ -126,16 +144,14 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                 BindVarTuple.ok("a again", "count\n1\n", s -> s.setStr(0, "a"))
                         ));
 
-                // Conditional scan filter on a bare bind equality (t0.v = $1 and indexed t0.sym = $1):
-                // build strips the non-framed conditional copy on retry so the fused parallel plan stays active.
-                // Null-rejection is only decided at runtime, so physicalJoinType remains left outer.
+                // A bare bind equality leaves the join outer and runs after it.
                 final String eqIntSql = "SELECT count(*)" + RIGHT_JOIN + " WHERE t0.v = $1";
                 bindVariableService.clear();
                 bindVariableService.setInt(0, 10);
                 assertQuery(eqIntSql)
                         .withContext(context)
                         .noLeakCheck()
-                        .assertsPlan(FUSED_COUNT_PLAN.replace("physicalJoinType: inner", "physicalJoinType: left outer").formatted("t0.v=$0::int"));
+                        .assertsPlan(OUTER_COUNT_PLAN.formatted("t0.v=$0::int"));
                 assertQuery(eqIntSql)
                         .withContext(context)
                         .noLeakCheck()
@@ -153,7 +169,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                 assertQuery(eqSymSql)
                         .withContext(context)
                         .noLeakCheck()
-                        .assertsPlan(FUSED_COUNT_PLAN.replace("physicalJoinType: inner", "physicalJoinType: left outer").formatted("t0.sym=$0::string"));
+                        .assertsPlan(OUTER_COUNT_PLAN.formatted("t0.sym=$0::string"));
                 assertQuery(eqSymSql)
                         .withContext(context)
                         .noLeakCheck()
@@ -210,8 +226,8 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
         });
     }
 
-    // A copy that leaves the build on page frames stays on it: an interval scan, and a filter that the
-    // build steals and runs on the workers, compiled or not.
+    // t0 reads the interval of the WHERE clause, whose rows each execution counts to choose the build, or
+    // runs its filter on the workers, compiled or not.
     @Test
     public void testBuildKeepsCopiesThatLeaveItOnPageFrames() throws Exception {
         assertMemoryLeak(() -> {
@@ -225,24 +241,46 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .noRandomAccess()
                         .expectSize()
                         .withPlan("""
-                                Async Hash Join Group By workers: 4
-                                  logicalJoinType: right outer
-                                  physicalJoinType: inner
-                                  inputSwapped: true
-                                  condition: t2.k=t0.k
-                                  buildStrategy: shared
-                                  aggregation: scalar
-                                  countStrategy: per key
-                                  values: [count(*)]
-                                    Probe
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: t2
-                                    Build
-                                        PageFrame
-                                            Row forward scan
-                                            Interval forward scan on: t0
-                                              intervals: [("2024-01-02T00:00:00.000000Z","MAX")]
+                                Hash Join Group By Build Choice
+                                  builds: input with fewer rows in its intervals
+                                    Primary
+                                        Async Hash Join Group By workers: 4
+                                          logicalJoinType: inner
+                                          physicalJoinType: inner
+                                          inputSwapped: true
+                                          condition: t2.k=t0.k
+                                          buildStrategy: shared
+                                          aggregation: scalar
+                                          countStrategy: per key
+                                          values: [count(*)]
+                                            Probe
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t2
+                                            Build
+                                                PageFrame
+                                                    Row forward scan
+                                                    Interval forward scan on: t0
+                                                      intervals: [("2024-01-02T00:00:00.000000Z","MAX")]
+                                    Alternate
+                                        Async Hash Join Group By workers: 4
+                                          logicalJoinType: inner
+                                          physicalJoinType: inner
+                                          inputSwapped: false
+                                          condition: t0.k=t2.k
+                                          buildStrategy: shared
+                                          aggregation: scalar
+                                          countStrategy: per key
+                                          values: [count(*)]
+                                            Probe
+                                                PageFrame
+                                                    Row forward scan
+                                                    Interval forward scan on: t0
+                                                      intervals: [("2024-01-02T00:00:00.000000Z","MAX")]
+                                            Build
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t2
                                 """)
                         .returns("count\n2\n");
                 for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
@@ -254,7 +292,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                             .expectSize()
                             .withPlan("""
                                     Async Hash Join Group By workers: 4
-                                      logicalJoinType: right outer
+                                      logicalJoinType: inner
                                       physicalJoinType: inner
                                       inputSwapped: true
                                       condition: t2.k=t1.k
@@ -278,9 +316,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
         });
     }
 
-    // With a cheap conjunct and an expensive conjunct on the build side of a RIGHT JOIN, the cheap
-    // conjunct runs as buildJitFilter and is elided from postJoinFilter while the expensive conjunct
-    // is pruned from the build scan and runs once in postJoinFilter.
+    // A cheap and an expensive conjunct both reject NULL, so each runs once, over the rows of t1.
     @Test
     public void testBuildMixedCheapAndExpensivePostJoinFilter() throws Exception {
         assertMemoryLeak(() -> {
@@ -302,16 +338,15 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .expectSize()
                         .withPlan("""
                                 Async Hash Join Group By workers: 4
-                                  logicalJoinType: right outer
+                                  logicalJoinType: inner
                                   physicalJoinType: inner
                                   inputSwapped: true
                                   condition: t2.k=t1.k
                                   buildStrategy: shared
-                                  buildPayload: copied when the probe is large enough
                                   aggregation: scalar
+                                  countStrategy: per key
                                   values: [count(*)]
-                                  postJoinFilter: geo_distance_meters(t1.lat,t1.lon,0.0,0.0)<500000
-                                  buildJitFilter: 15<v
+                                  buildFilter: (15<v and geo_distance_meters(lat,lon,0.0,0.0)<500000)
                                     Probe
                                         PageFrame
                                             Row forward scan
@@ -326,16 +361,16 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
         });
     }
 
-    // Each kind of SYMBOL index turns the copy of t0.sym = 'a' and of t0.sym IN ('a', 'b') into an
-    // index scan; the covering one reads k and v from the index.
+    // The build reads page frames for t0.sym = 'a' and t0.sym IN ('a', 'b') with each kind of SYMBOL
+    // index, the covering one included.
     @Test
     public void testIndexKinds() throws Exception {
         assertMemoryLeak(() -> {
             try (SqlExecutionContextImpl context = fusedContext()) {
                 for (String indexKind : INDEX_KINDS) {
                     createTables("SYMBOL " + indexKind);
-                    assertFusedCount(context, "t0.sym = 'a'", "t0.sym='a'", 3);
-                    assertFusedCount(context, "t0.sym IN ('a', 'b')", "t0.sym in [a,b]", 4);
+                    assertFusedCount(context, "t0.sym = 'a'", "sym='a'", 3);
+                    assertFusedCount(context, "t0.sym IN ('a', 'b')", "sym in [a,b]", 4);
                     execute("DROP TABLE t0");
                     execute("DROP TABLE t2");
                 }
@@ -348,10 +383,10 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables("SYMBOL INDEX");
             try (SqlExecutionContextImpl context = fusedContext()) {
-                assertFusedCount(context, "t0.sym = 'a'", "t0.sym='a'", 3);
+                assertFusedCount(context, "t0.sym = 'a'", "sym='a'", 3);
                 // no row of t2 matches the one row of t0 with c
-                assertFusedCount(context, "t0.sym = 'c'", "t0.sym='c'", 0);
-                assertFusedCount(context, "t0.sym = 'a' AND t0.v > 15", "(t0.sym='a' and 15<t0.v)", 1);
+                assertFusedCount(context, "t0.sym = 'c'", "sym='c'", 0);
+                assertFusedCount(context, "t0.sym = 'a' AND t0.v > 15", "(sym='a' and 15<v)", 1);
                 assertQuery("SELECT t0.k, count(*) c, sum(t2.w) w" + RIGHT_JOIN + " WHERE t0.sym = 'a' ORDER BY t0.k")
                         .withContext(context)
                         .noLeakCheck()
@@ -360,7 +395,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                 Encode sort light
                                   keys: [k]
                                     Async Hash Join Group By workers: 4
-                                      logicalJoinType: right outer
+                                      logicalJoinType: inner
                                       physicalJoinType: inner
                                       inputSwapped: true
                                       condition: t2.k=t0.k
@@ -368,7 +403,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                       buildPayload: copied when the probe is large enough
                                       keys: [k]
                                       values: [count(*),sum(t2.w)]
-                                      postJoinFilter: t0.sym='a'
+                                      buildJitFilter: sym='a'
                                         Probe
                                             PageFrame
                                                 Row forward scan
@@ -400,7 +435,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                 Encode sort light
                                   keys: [sym]
                                     Async Hash Join Group By workers: 4
-                                      logicalJoinType: right outer
+                                      logicalJoinType: inner
                                       physicalJoinType: inner
                                       inputSwapped: true
                                       condition: t2.k=t0.k
@@ -408,7 +443,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                       buildPayload: copied when the probe is large enough
                                       keys: [sym]
                                       values: [count(*),sum(t2.w)]
-                                      postJoinFilter: t0.sym in [a,b]
+                                      buildJitFilter: sym in [a,b]
                                         Probe
                                             PageFrame
                                                 Row forward scan
@@ -429,7 +464,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
 
     // t0 spans many page frames and partitions, and t2 repeats some keys of t0 and holds keys that
     // t0 lacks. The counts come from the rows' formulas, and each query also matches the ordinary
-    // plan, with the parallel filter on and off.
+    // plan. With the parallel filter off, no worker can filter the page frames, so t0 keeps its index.
     @Test
     public void testManyFramesMatchOrdinaryPlan() throws Exception {
         assertMemoryLeak(() -> {
@@ -452,27 +487,25 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .noRandomAccess()
                             .expectSize()
-                            .withPlanContaining("Async Hash Join Group By", "postJoinFilter: t0.sym='s1'")
-                            .withPlanNotContaining("Index forward scan")
+                            .withPlanContaining(isParallelFilter ? "buildJitFilter: sym='s1'" : "Index forward scan")
+                            .withPlanNotContaining(isParallelFilter ? "Index forward scan" : "Hash Join Group By")
                             .returns("count\n" + countMatches(1) + "\n");
                     assertQuery("SELECT count(*)" + RIGHT_JOIN + " WHERE t0.sym IN ('s1', 's3')")
                             .withContext(context)
                             .noLeakCheck()
                             .noRandomAccess()
                             .expectSize()
-                            .withPlanContaining("Async Hash Join Group By", "postJoinFilter: t0.sym in [s1,s3]")
-                            .withPlanNotContaining("Index forward scan")
+                            .withPlanContaining(isParallelFilter ? "buildJitFilter: sym in [s1,s3]" : "Index forward scan")
+                            .withPlanNotContaining(isParallelFilter ? "Index forward scan" : "Hash Join Group By")
                             .returns("count\n" + (countMatches(1) + countMatches(3)) + "\n");
-                    assertDifferential("SELECT t0.v, count(*) c, sum(t2.w) w" + RIGHT_JOIN + " WHERE t0.sym = 's2' ORDER BY t0.v", context, true);
-                    assertDifferential("SELECT t0.sym, count(*) c, sum(t0.v) v" + RIGHT_JOIN + " WHERE t0.sym IN ('s0', 's4') AND t0.v < 50 ORDER BY t0.sym", context, true);
+                    assertDifferential("SELECT t0.v, count(*) c, sum(t2.w) w" + RIGHT_JOIN + " WHERE t0.sym = 's2' ORDER BY t0.v", context, isParallelFilter);
+                    assertDifferential("SELECT t0.sym, count(*) c, sum(t0.v) v" + RIGHT_JOIN + " WHERE t0.sym IN ('s0', 's4') AND t0.v < 50 ORDER BY t0.sym", context, isParallelFilter);
                 }
             }
         });
     }
 
-    // The fused plan qualifies only when t0 holds no more rows than the table that the join
-    // preserves. When it does not, or when the fused plan is off, the ordinary plan scans t0 through
-    // the copy's index scan, and keeps the conjunct after the join.
+    // With the fused plan off, the ordinary plan reads t0 through the index, whichever input it hashes.
     @Test
     public void testOrdinaryPlanKeepsCopies() throws Exception {
         assertMemoryLeak(() -> {
@@ -480,6 +513,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
             execute("CREATE TABLE t3 (k INT, w INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
             execute("INSERT INTO t3 VALUES (1, 100, '2024-01-01T00:00'), (3, 300, '2024-01-02T00:00'), (9, 900, '2024-01-03T00:00')");
             try (SqlExecutionContextImpl context = fusedContext()) {
+                context.setParallelHashJoinGroupByEnabled(false);
                 assertQuery("SELECT count(*) FROM t0 RIGHT JOIN t3 ON t3.k = t0.k WHERE t0.sym = 'a'")
                         .withContext(context)
                         .noLeakCheck()
@@ -499,7 +533,6 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                                 Frame forward scan on: t3
                                 """)
                         .returns("count\n2\n");
-                context.setParallelHashJoinGroupByEnabled(false);
                 assertQuery("SELECT count(*)" + RIGHT_JOIN + " WHERE t0.sym = 'a'")
                         .withContext(context)
                         .noLeakCheck()
@@ -509,31 +542,31 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                 Count
                                     Hash Join Light
                                       condition: t2.k=t0.k
-                                        DeferredSingleSymbolFilterPageFrame
-                                            Index forward scan on: sym deferred: true
-                                              filter: sym='a'
-                                            Frame forward scan on: t0
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t2
                                         Hash
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: t2
+                                            DeferredSingleSymbolFilterPageFrame
+                                                Index forward scan on: sym deferred: true
+                                                  filter: sym='a'
+                                                Frame forward scan on: t0
                                 """)
                         .returns("count\n3\n");
             }
         });
     }
 
-    // With the parallel filter off, the copy of any NULL-rejecting conjunct puts a serial filter over
-    // the scan of t0, which the build cannot steal, and the copy of t0.sym = 'a' an index scan.
+    // With the parallel filter off, no worker can filter the page frames of t0, so the ordinary plan
+    // filters its rows, from the index where there is one.
     @Test
     public void testParallelFilterOff() throws Exception {
         assertMemoryLeak(() -> {
             createTables("SYMBOL INDEX");
             try (SqlExecutionContextImpl context = fusedContext()) {
                 context.setParallelFilterEnabled(false);
-                assertFusedCount(context, "t0.v > 15", "15<t0.v", 3);
-                assertFusedCount(context, "t0.sym = 'a'", "t0.sym='a'", 3);
-                assertFusedCount(context, "t0.sym = 'a' AND t0.v > 15", "(t0.sym='a' and 15<t0.v)", 1);
+                assertOrdinaryPlanCount(context, "SELECT count(*)" + RIGHT_JOIN + " WHERE t0.v > 15", "filter: 15<v", 3);
+                assertOrdinaryPlanCount(context, "SELECT count(*)" + RIGHT_JOIN + " WHERE t0.sym = 'a'", "Index forward scan on: sym", 3);
+                assertOrdinaryPlanCount(context, "SELECT count(*)" + RIGHT_JOIN + " WHERE t0.sym = 'a' AND t0.v > 15", "Index forward scan on: sym", 1);
             }
         });
     }
@@ -549,7 +582,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .withContext(context)
                         .noLeakCheck()
                         .expectSize()
-                        .withPlanContaining("Async Hash Join Group By", "postJoinFilter: t0.sym in [a,b]")
+                        .withPlanContaining("Async Hash Join Group By", "buildJitFilter: sym in [a,b]")
                         .withPlanNotContaining("Index forward scan")
                         .returns("""
                                 k\tc
@@ -560,7 +593,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .withContext(context)
                         .noLeakCheck()
                         .expectSize()
-                        .withPlanContaining("Async Hash Join Group By", "postJoinFilter: t0.sym in [a,b]")
+                        .withPlanContaining("Async Hash Join Group By", "buildJitFilter: sym in [a,b]")
                         .withPlanNotContaining("Index forward scan")
                         .returns("""
                                 k\tc
@@ -570,7 +603,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .withContext(context)
                         .noLeakCheck()
                         .expectSize()
-                        .withPlanContaining("Async Hash Join Group By", "postJoinFilter: t0.sym='a'")
+                        .withPlanContaining("Async Hash Join Group By", "buildJitFilter: sym='a'")
                         .withPlanNotContaining("Index forward scan")
                         .returns("""
                                 k\tc\tn
@@ -582,7 +615,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
-                        .withPlanContaining("postJoinFilter: t0.sym='a'", "postJoinFilter: t0.sym='b'")
+                        .withPlanContaining("buildJitFilter: sym='a'", "buildJitFilter: sym='b'")
                         .withPlanNotContaining("Index forward scan")
                         .returns("""
                                 c
@@ -628,116 +661,84 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
         });
     }
 
-    // SqlOptimiser moves the copy into the sub-query of t0. The user's own filter in that sub-query
-    // stays on the build, with or without an AND, and the copy goes. When the user's own filter makes
-    // the index scan, or the build carries no copy, the query keeps the ordinary plan, with the copies.
+    // The fused plan reads every row of both tables, and the ordinary plan those the index selects of
+    // t0, so the index wins while it selects few of them. t0 holds 4_000 rows over 1_000 symbols, four
+    // each, and t2 ten rows.
+    @Test
+    public void testSelectiveIndexKeepsOrdinaryPlan() throws Exception {
+        assertMemoryLeak(() -> {
+            for (String index : new String[]{"INDEX", "INDEX TYPE POSTING INCLUDE (k, v)"}) {
+                execute("CREATE TABLE t0 (k INT, sym SYMBOL " + index + ", plain SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("""
+                        INSERT INTO t0 SELECT (x % 1_000)::INT, ('s' || (x % 1_000))::SYMBOL, ('s' || (x % 1_000))::SYMBOL, x::INT,
+                        timestamp_sequence('2024-01-01', 60_000_000L) FROM long_sequence(4_000)""");
+                execute("CREATE TABLE t2 (k INT, w INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("INSERT INTO t2 SELECT x::INT, x::INT, timestamp_sequence('2024-01-01', 60_000_000L) FROM long_sequence(10)");
+                final StringBuilder keys = new StringBuilder("'s1'");
+                for (int i = 2; i <= 200; i++) {
+                    keys.append(", 's").append(i).append('\'');
+                }
+                final String indexRead = index.equals("INDEX") ? "Index forward scan on: sym" : "CoveringIndex";
+                try (SqlExecutionContextImpl context = fusedContext()) {
+                    for (String join : new String[]{" FROM t0 JOIN t2 ON t2.k = t0.k", " FROM t2 JOIN t0 ON t2.k = t0.k", RIGHT_JOIN}) {
+                        final String count = "SELECT count(*)" + join;
+                        assertOrdinaryPlanCount(context, count + " WHERE t0.sym = 's1'", indexRead, 4);
+                        assertOrdinaryPlanCount(context, count + " WHERE t0.sym IN ('s1', 's2', 's11')", indexRead, 8);
+                        assertOrdinaryPlanCount(context, count + " WHERE t0.sym = 's1' AND t0.v > 1_000", indexRead, 3);
+                        assertFusedPlanCount(context, count + " WHERE t0.sym IN (" + keys + ")", "Frame forward scan on: t0", 40);
+                        // without an index to read, the fused plan filters the same rows
+                        assertFusedPlanCount(context, count + " WHERE t0.plain = 's1'", "plain='s1'", 4);
+                    }
+                    // the other symbols are nearly every row
+                    assertFusedPlanCount(context, "SELECT count(*) FROM t0 JOIN t2 ON t2.k = t0.k WHERE t0.sym != 's1'", "sym!='s1'", 36);
+                    // a bind variable names one symbol
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, "s1");
+                    assertOrdinaryPlanCount(context, "SELECT count(*) FROM t0 JOIN t2 ON t2.k = t0.k WHERE t0.sym = $1", indexRead, 4);
+                    // 4_000 more rows of t2, which the ordinary plan would hash or probe one by one
+                    execute("INSERT INTO t2 SELECT x::INT, x::INT, timestamp_sequence('2024-01-02', 60_000_000L) FROM long_sequence(4_000)");
+                    for (String join : new String[]{" FROM t0 JOIN t2 ON t2.k = t0.k", " FROM t2 JOIN t0 ON t2.k = t0.k", RIGHT_JOIN}) {
+                        assertFusedPlanCount(context, "SELECT count(*)" + join + " WHERE t0.sym = 's1'", "sym='s1'", 8);
+                        // no bound holds for the rows the filter of t2 leaves, so the index stays
+                        assertOrdinaryPlanCount(context, "SELECT count(*)" + join + " WHERE t0.sym = 's1' AND t2.w > 10", indexRead, 0);
+                    }
+                    assertFusedPlanCount(context, "SELECT count(*) FROM t0 JOIN t2 ON t2.k = t0.k WHERE t0.sym = $1", "sym=$0::string", 8);
+                    assertDifferential("SELECT t0.v, count(*) c, sum(t2.w) w FROM t0 JOIN t2 ON t2.k = t0.k WHERE t0.sym = 's1' ORDER BY t0.v", context, true);
+                    // an aggregate the fused plan does not support keeps the index
+                    assertDifferential("SELECT mode(t0.v) FROM t0 JOIN t2 ON t2.k = t0.k WHERE t0.sym = 's1'", context, false);
+                }
+                execute("DROP TABLE t0");
+                execute("DROP TABLE t2");
+            }
+        });
+    }
+
+    // The filter of the query joins the one of the sub-query of t0 in the build, whichever of them the
+    // index could serve, and an INNER join takes the same plan.
     @Test
     public void testSubQueries() throws Exception {
         assertMemoryLeak(() -> {
             createTables("SYMBOL INDEX");
             try (SqlExecutionContextImpl context = fusedContext()) {
-                assertFusedPlanCount(context, "SELECT count(*) FROM (SELECT * FROM t0) t0 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.sym = 'a'", "postJoinFilter: t0.sym='a'", 3);
-                assertFusedPlanCount(context, "SELECT count(*) FROM (SELECT k, sym FROM t0) t0 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.sym = 'a'", "postJoinFilter: t0.sym='a'", 3);
-                assertFusedPlanCount(context, "WITH c AS (SELECT * FROM t0) SELECT count(*) FROM c RIGHT JOIN t2 ON t2.k = c.k WHERE c.sym = 'a'", "postJoinFilter: c.sym='a'", 3);
-                assertQuery("SELECT count(*) FROM (SELECT * FROM t0 WHERE v > 15) t0 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.sym = 'a'")
-                        .withContext(context)
-                        .noLeakCheck()
-                        .noRandomAccess()
-                        .expectSize()
-                        .withPlan("""
-                                Async Hash Join Group By workers: 4
-                                  logicalJoinType: right outer
-                                  physicalJoinType: inner
-                                  inputSwapped: true
-                                  condition: t2.k=t0.k
-                                  buildStrategy: shared
-                                  buildPayload: copied when the probe is large enough
-                                  aggregation: scalar
-                                  values: [count(*)]
-                                  postJoinFilter: t0.sym='a'
-                                  buildJitFilter: 15<v
-                                    Probe
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: t2
-                                    Build
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: t0
-                                """)
-                        .returns("count\n1\n");
+                assertFusedPlanCount(context, "SELECT count(*) FROM (SELECT * FROM t0) t0 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.sym = 'a'", "buildJitFilter: sym='a'", 3);
+                assertFusedPlanCount(context, "SELECT count(*) FROM (SELECT k, sym FROM t0) t0 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.sym = 'a'", "buildJitFilter: sym='a'", 3);
+                assertFusedPlanCount(context, "WITH c AS (SELECT * FROM t0) SELECT count(*) FROM c RIGHT JOIN t2 ON t2.k = c.k WHERE c.sym = 'a'", "buildJitFilter: sym='a'", 3);
+                assertFusedPlanCount(context, "SELECT count(*) FROM (SELECT * FROM t0 WHERE v > 15) t0 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.sym = 'a'",
+                        "buildJitFilter: (15<v and sym='a')", 1);
                 assertFusedPlanCount(context, "SELECT count(*) FROM (SELECT * FROM t0 WHERE v > 15 AND k > 0) t0 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.sym = 'a'",
-                        "buildJitFilter: (15<v and 0<k)", 1);
+                        "buildJitFilter: (15<v and 0<k and sym='a')", 1);
                 assertFusedPlanCount(context, "SELECT count(*) FROM (SELECT * FROM t0 WHERE starts_with(sym, 'a')) t0 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.sym = 'a'",
-                        "buildFilter: starts_with(sym,'a')", 3);
-                assertQuery("SELECT count(*) FROM (SELECT * FROM t0 WHERE sym = 'a') t0 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.sym = 'a'")
-                        .withContext(context)
-                        .noLeakCheck()
-                        .noRandomAccess()
-                        .expectSize()
-                        .withPlan("""
-                                Count
-                                    Hash Join Light
-                                      condition: t2.k=t0.k
-                                        DeferredSingleSymbolFilterPageFrame
-                                            Index forward scan on: sym deferred: true
-                                              filter: sym='a'
-                                            Frame forward scan on: t0
-                                        Hash
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: t2
-                                """)
-                        .returns("count\n3\n");
-                // The build without the copy of t0.v > 15 still scans the index, so the query keeps the
-                // ordinary plan, and the copy filters the index scan again.
-                assertQuery("SELECT count(*) FROM (SELECT * FROM t0 WHERE sym = 'a') t0 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.v > 15")
-                        .withContext(context)
-                        .noLeakCheck()
-                        .noRandomAccess()
-                        .expectSize()
-                        .withPlan("""
-                                Count
-                                    Hash Join Light
-                                      condition: t2.k=t0.k
-                                        SelectedRecord
-                                            PageFrame
-                                                Index forward scan on: sym deferred: true
-                                                  symbolFilter: sym='a'
-                                                  filter: 15<v
-                                                Frame forward scan on: t0
-                                        Hash
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: t2
-                                """)
-                        .returns("count\n1\n");
-                // An INNER join takes no copy, so its index scan keeps the ordinary plan.
-                assertQuery("SELECT count(*) FROM t0 JOIN t2 ON t2.k = t0.k WHERE t0.sym = 'a' AND starts_with(t0.sym, 'a')")
-                        .withContext(context)
-                        .noLeakCheck()
-                        .noRandomAccess()
-                        .expectSize()
-                        .withPlan("""
-                                Count
-                                    Hash Join Light
-                                      condition: t2.k=t0.k
-                                        PageFrame
-                                            Index forward scan on: sym deferred: true
-                                              symbolFilter: sym='a'
-                                              filter: starts_with(sym,'a')
-                                            Frame forward scan on: t0
-                                        Hash
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: t2
-                                """)
-                        .returns("count\n3\n");
+                        "buildFilter: (starts_with(sym,'a') and sym='a')", 3);
+                assertFusedPlanCount(context, "SELECT count(*) FROM (SELECT * FROM t0 WHERE sym = 'a') t0 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.sym = 'a'", "buildJitFilter: (sym='a' and sym='a')", 3);
+                assertFusedPlanCount(context, "SELECT count(*) FROM (SELECT * FROM t0 WHERE sym = 'a') t0 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.v > 15",
+                        "buildJitFilter: (sym='a' and 15<v)", 1);
+                assertFusedPlanCount(context, "SELECT count(*) FROM t0 JOIN t2 ON t2.k = t0.k WHERE t0.sym = 'a' AND starts_with(t0.sym, 'a')",
+                        "buildFilter: (sym='a' and starts_with(sym,'a'))", 3);
             }
         });
     }
 
-    // The build without the copy is the plain scan of t0 on every table layout.
+    // The build filters the page frames of t0 on every table layout.
     @Test
     public void testTableLayouts() throws Exception {
         assertMemoryLeak(() -> {
@@ -747,20 +748,20 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                 execute("CREATE TABLE t0 (k INT, sym SYMBOL INDEX, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 execute("INSERT INTO t0 VALUES " + T0_ROWS);
                 drainWalQueue();
-                assertFusedCount(context, "t0.sym = 'a'", "t0.sym='a'", 3);
+                assertFusedCount(context, "t0.sym = 'a'", "sym='a'", 3);
                 execute("DROP TABLE t0");
 
                 // Parquet partitions, the last one native
                 execute("CREATE TABLE t0 (k INT, sym SYMBOL INDEX, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
                 execute("INSERT INTO t0 VALUES " + T0_ROWS);
                 execute("ALTER TABLE t0 CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-03'");
-                assertFusedCount(context, "t0.sym = 'a'", "t0.sym='a'", 3);
+                assertFusedCount(context, "t0.sym = 'a'", "sym='a'", 3);
                 execute("DROP TABLE t0");
 
                 // not partitioned
                 execute("CREATE TABLE t0 (k INT, sym SYMBOL INDEX, v INT, ts TIMESTAMP)");
                 execute("INSERT INTO t0 VALUES " + T0_ROWS);
-                assertFusedCount(context, "t0.sym = 'a'", "t0.sym='a'", 3);
+                assertFusedCount(context, "t0.sym = 'a'", "sym='a'", 3);
                 execute("DROP TABLE t0");
 
                 // sym added after the first three rows, which read NULL from its column top; of the
@@ -769,15 +770,15 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                 execute("INSERT INTO t0 VALUES (1, 10, '2024-01-01T00:00'), (2, 20, '2024-01-01T01:00'), (3, 30, '2024-01-02T00:00')");
                 execute("ALTER TABLE t0 ADD COLUMN sym SYMBOL INDEX");
                 execute("INSERT INTO t0 (k, v, ts, sym) VALUES (4, 40, '2024-01-02T01:00', 'a'), (5, 50, '2024-01-03T00:00', 'a')");
-                assertFusedCount(context, "t0.sym = 'a'", "t0.sym='a'", 1);
+                assertFusedCount(context, "t0.sym = 'a'", "sym='a'", 1);
                 execute("DROP TABLE t0");
 
                 // empty, and every sym NULL
                 execute("CREATE TABLE t0 (k INT, sym SYMBOL INDEX, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
-                assertFusedCount(context, "t0.sym = 'a'", "t0.sym='a'", 0);
+                assertFusedCount(context, "t0.sym = 'a'", "sym='a'", 0);
                 execute("INSERT INTO t0 VALUES (1, null, 10, '2024-01-01T00:00'), (3, null, 30, '2024-01-02T00:00')");
-                assertFusedCount(context, "t0.sym = 'a'", "t0.sym='a'", 0);
-                assertFusedCount(context, "t0.sym IN ('a', 'b')", "t0.sym in [a,b]", 0);
+                assertFusedCount(context, "t0.sym = 'a'", "sym='a'", 0);
+                assertFusedCount(context, "t0.sym IN ('a', 'b')", "sym in [a,b]", 0);
             }
         });
     }
@@ -834,13 +835,13 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
         return context;
     }
 
-    private void assertFusedCount(SqlExecutionContextImpl context, String where, String postJoinFilter, long count) throws Exception {
+    private void assertFusedCount(SqlExecutionContextImpl context, String where, String buildFilter, long count) throws Exception {
         assertQuery("SELECT count(*)" + RIGHT_JOIN + " WHERE " + where)
                 .withContext(context)
                 .noLeakCheck()
                 .noRandomAccess()
                 .expectSize()
-                .withPlan(FUSED_COUNT_PLAN.formatted(postJoinFilter))
+                .withPlan(FUSED_COUNT_PLAN.formatted(buildFilter))
                 .returns("count\n" + count + "\n");
     }
 
@@ -850,8 +851,19 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .noRandomAccess()
                 .expectSize()
-                .withPlanContaining("Async Hash Join Group By", planFragment)
+                .withPlanContaining("Hash Join Group By workers: 4", planFragment)
                 .withPlanNotContaining("Index forward scan")
+                .returns("count\n" + count + "\n");
+    }
+
+    private void assertOrdinaryPlanCount(SqlExecutionContextImpl context, String sql, String planFragment, long count) throws Exception {
+        assertQuery(sql)
+                .withContext(context)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .withPlanContaining(planFragment)
+                .withPlanNotContaining("Hash Join Group By")
                 .returns("count\n" + count + "\n");
     }
 }

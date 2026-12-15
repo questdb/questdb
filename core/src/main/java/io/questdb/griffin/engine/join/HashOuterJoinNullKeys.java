@@ -40,6 +40,8 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinNullExtension;
 import io.questdb.griffin.plan.logical.NullKeyMatch;
+import io.questdb.std.DirectLongList;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import org.jetbrains.annotations.Nullable;
 
@@ -52,9 +54,13 @@ import org.jetbrains.annotations.Nullable;
  * join, see {@link NullKeyMatch}, tells which row of a pair decides whether the pair passes the ON residual. The
  * {@link SlaveChains} of the join walk the chains of slave rows its join key map refers to.
  * <p>
- * A FULL join that hashes its master, see {@link #setMasterHashed}, probes it with the slave rows, which take the
- * place of the master rows above: the NULL key check of the slave, see {@link JoinInput#getSlaveNullKeyCheck}, tells a
- * probed row whose keys are all NULL, and the NULL key matches of the two inputs trade places.
+ * The join reads its master once: a master row passes the ON residual at most once with each slave row, the rows on
+ * its own key chain as the join pairs them and the others here, so that a pair the ON residual once failed cannot pass
+ * it later, as a residual that reads a clock or draws a random value may.
+ * <p>
+ * A RIGHT or FULL join that hashes its master, see {@link #setMasterHashed}, probes it with the slave rows, which take
+ * the place of the master rows above: the NULL key check of the slave, see {@link JoinInput#getSlaveNullKeyCheck},
+ * tells a probed row whose keys are all NULL, and the NULL key matches of the two inputs trade places.
  * <p>
  * The NULL key gate of the join, see {@link JoinInput#getNullKeyGate}, yields the rows of the input of a later INNER
  * join that hold the values of a NULL record in their keys on the key columns of this join. When it yields none, the
@@ -63,6 +69,8 @@ import org.jetbrains.annotations.Nullable;
  * a row once per execution, when it first meets a row it might NULL-extend.
  */
 final class HashOuterJoinNullKeys {
+    private static final long NO_CHAIN = -1;
+    private static final long UNMATCHED_ROWS_CAPACITY = 64;
     private final SlaveChains chains;
     private final Function filter;
     private final Map joinKeyMap;
@@ -72,19 +80,24 @@ final class HashOuterJoinNullKeys {
     private final @Nullable RecordCursorFactory nullKeyGate;
     private final @Nullable NullKeyMatch nullKeyMatch;
     private final @Nullable Function slaveNullKeyCheck;
+    // the row ids of the slave rows on the NULL key chain no master row matched yet, see matchNullKeyRows()
+    private final DirectLongList unmatchedRowIds = new DirectLongList(UNMATCHED_ROWS_CAPACITY, MemoryTag.NATIVE_DEFAULT, true);
     private SqlExecutionCircuitBreaker circuitBreaker;
     private @Nullable RecordCursor gateCursor;
     private boolean hasGateRow;
     private boolean hasMasterRow;
     private boolean hasNullKeyChain;
+    private boolean hasNullKeyRowsToMatch;
     private boolean hasPassingSlaveRow;
     private boolean isGateSought;
     private boolean isMasterHashed;
+    private boolean isMatchRecorded;
     private boolean isPassingSlaveRowSought;
     private boolean isPerHashedRow;
     private boolean isPerProbedRow;
+    // the size of the map of matched rows when unmatchedRowIds last held every other row of the chain, or -1
+    private long matchedRows;
     private long nullKeyChainHead;
-    private long nullKeyRowsToMatch;
 
     HashOuterJoinNullKeys(
             SlaveChains chains,
@@ -110,13 +123,20 @@ final class HashOuterJoinNullKeys {
         setMasterHashed(false);
     }
 
+    private static void addMatch(Record slaveRecord, Map matchIdsMap) {
+        final MapKey keys = matchIdsMap.withKey();
+        keys.put(slaveRecord, RecordIdSink.RECORD_ID_SINK);
+        keys.createValue();
+    }
+
     /**
      * Looks up the chain of the slave rows whose keys are all NULL, the key of {@code masterNullRecord}, which a
      * master row matches by the ON residual alone, see {@link #matchNullKeyRows}.
      */
     void findNullKeyChain(Record masterNullRecord) {
-        nullKeyRowsToMatch = 0;
         hasNullKeyChain = false;
+        hasNullKeyRowsToMatch = false;
+        matchedRows = -1;
         if (nullExtension == JoinNullExtension.BY_ON_RESIDUAL) {
             final MapKey key = joinKeyMap.withKey();
             key.put(masterNullRecord, masterSink);
@@ -124,7 +144,7 @@ final class HashOuterJoinNullKeys {
             if (value != null && hasGateRow()) {
                 hasNullKeyChain = true;
                 nullKeyChainHead = chains.chainHead(value);
-                nullKeyRowsToMatch = isPerHashedRow ? 0 : chains.chainSize(value);
+                hasNullKeyRowsToMatch = !isPerHashedRow;
             }
         }
     }
@@ -146,14 +166,32 @@ final class HashOuterJoinNullKeys {
     }
 
     /**
+     * Collects the row ids of the slave rows on the NULL key chain that {@code matchIdsMap} does not record as matched.
+     */
+    private void loadUnmatchedRows(Record slaveRecord, Map matchIdsMap) {
+        unmatchedRowIds.reopen();
+        unmatchedRowIds.clear();
+        chains.toChain(nullKeyChainHead);
+        while (chains.nextChainRow()) {
+            circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+            final MapKey keys = matchIdsMap.withKey();
+            keys.put(slaveRecord, RecordIdSink.RECORD_ID_SINK);
+            if (keys.findValue() == null) {
+                unmatchedRowIds.add(slaveRecord.getRowId());
+            }
+        }
+    }
+
+    /**
      * Whether the join drops {@code masterRecord}, which no slave row on its key chain passes the ON residual with,
-     * instead of NULL-extending it: a key of the row is not NULL, or some slave row passes the ON residual with it on
-     * {@code joined}, which pairs the master row with the slave record. Per pair of rows, see
+     * instead of NULL-extending it: a key of the row is not NULL, or some slave row on another chain passes the ON
+     * residual with it on {@code joined}, which pairs the master row with the slave record. {@code probed} is the value
+     * of the key map that refers to the row's own chain, null when it has none. Per pair of rows, see
      * {@link NullKeyMatch#PER_PAIR}, a master row whose keys are all NULL costs one evaluation per slave row; an ON
      * residual that reads only the probed input costs one evaluation when the hashed input has a row; one that reads
      * only the hashed input costs them for the first such row of an execution, and every later one reuses its answer.
      */
-    boolean isMasterRowDropped(Record masterRecord, Record joined) {
+    boolean isMasterRowDropped(Record masterRecord, Record joined, @Nullable MapValue probed) {
         if (nullExtension != JoinNullExtension.BY_ON_RESIDUAL) {
             return false;
         }
@@ -165,11 +203,12 @@ final class HashOuterJoinNullKeys {
         if (isPerProbedRow) {
             return joinKeyMap.size() > 0 && filter.getBool(joined);
         }
+        final long probedChainHead = probed != null ? chains.chainHead(probed) : NO_CHAIN;
         if (!isPerHashedRow) {
-            return chains.hasPassingSlaveRow(filter, joined);
+            return chains.hasPassingSlaveRow(filter, joined, probedChainHead);
         }
         if (!isPassingSlaveRowSought) {
-            hasPassingSlaveRow = chains.hasPassingSlaveRow(filter, joined);
+            hasPassingSlaveRow = chains.hasPassingSlaveRow(filter, joined, probedChainHead);
             isPassingSlaveRowSought = true;
         }
         return hasPassingSlaveRow;
@@ -178,16 +217,16 @@ final class HashOuterJoinNullKeys {
     /**
      * Whether the join NULL-extends {@code slaveRecord}, a row of a chain it does not skip, see
      * {@link #isUnmatchedChainSkipped}, when it emits the slave rows no master row matched: when the ON residual reads
-     * only the probed input, no probed row passed it, see {@link #matchNullKeyRows}; otherwise {@code matchIdsMap} does
-     * not record it as matched and, when the ON residual reads only the hashed input, the master has no row or the row
-     * fails it on {@code joined}, which pairs the NULL master record with the slave record.
+     * only the probed input, no probed row passed it, see {@link #matchNullKeyRows}; when it reads only the hashed
+     * input, the master has no row or the row fails it on {@code joined}, which pairs the NULL master record with the
+     * slave record; otherwise {@code matchIdsMap} does not record the row as matched, see {@link #recordMatch}.
      */
     boolean isSlaveRowUnmatched(Record joined, Record slaveRecord, Map matchIdsMap) {
         if (isPerProbedRow) {
-            return nullKeyRowsToMatch > 0;
+            return hasNullKeyRowsToMatch;
         }
-        if (isPerHashedRow && hasMasterRow && filter.getBool(joined)) {
-            return false;
+        if (isPerHashedRow) {
+            return !hasMasterRow || !filter.getBool(joined);
         }
         final MapKey keys = matchIdsMap.withKey();
         keys.put(slaveRecord, RecordIdSink.RECORD_ID_SINK);
@@ -203,66 +242,104 @@ final class HashOuterJoinNullKeys {
     }
 
     /**
-     * Records that the master has a row and, per pair of rows, see {@link NullKeyMatch#PER_PAIR}, records as
-     * matched in {@code matchIdsMap} each slave row of the NULL key chain, see {@link #findNullKeyChain}, that passes
-     * the ON residual with the current master row on {@code joined}, which pairs the master row with
-     * {@code slaveRecord}. An ON residual that reads only the probed input matches every row of the chain once a probed
-     * row passes it; {@link #isSlaveRowUnmatched} evaluates one that reads only the hashed input on each row of the
-     * chain instead.
+     * Starts the current master row of a RIGHT or FULL join: {@code probed} is the value of the key map that refers to
+     * its own chain, null when it has none. Per pair of rows, see {@link NullKeyMatch#PER_PAIR}, a master row on another
+     * chain than the NULL key one, see {@link #findNullKeyChain}, matches each slave row of that chain no master row
+     * matched yet that passes the ON residual with it on {@code joined}, which pairs the master row with
+     * {@code slaveRecord}, and records it in {@code matchIdsMap}; a master row on the NULL key chain matches its rows as
+     * the join pairs them, see {@link #recordMatch}. An ON residual that reads only the probed input matches every row
+     * of the chain once a probed row passes it, and {@link #isSlaveRowUnmatched} evaluates one that reads only the
+     * hashed input on each row of the chain instead.
      */
-    void matchNullKeyRows(Record joined, Record slaveRecord, Map matchIdsMap, SqlExecutionCircuitBreaker circuitBreaker) {
+    void matchNullKeyRows(Record joined, Record slaveRecord, Map matchIdsMap, @Nullable MapValue probed) {
         hasMasterRow = true;
-        if (nullKeyRowsToMatch > 0) {
-            if (isPerProbedRow) {
-                if (filter.getBool(joined)) {
-                    nullKeyRowsToMatch = 0;
-                }
-                return;
+        final boolean isOnNullKeyChain = hasNullKeyChain && probed != null && chains.chainHead(probed) == nullKeyChainHead;
+        isMatchRecorded = nullExtension != JoinNullExtension.BY_ON_RESIDUAL || isOnNullKeyChain && !isPerProbedRow && !isPerHashedRow;
+        if (!hasNullKeyRowsToMatch) {
+            return;
+        }
+        if (isPerProbedRow) {
+            hasNullKeyRowsToMatch = !filter.getBool(joined);
+            return;
+        }
+        if (isOnNullKeyChain) {
+            return;
+        }
+        if (matchedRows != matchIdsMap.size()) {
+            loadUnmatchedRows(slaveRecord, matchIdsMap);
+        }
+        // The list holds the unmatched rows again only once the loop ends.
+        matchedRows = -1;
+        long unmatched = 0;
+        for (long i = 0, n = unmatchedRowIds.size(); i < n; i++) {
+            circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+            final long rowId = unmatchedRowIds.get(i);
+            chains.toRow(rowId);
+            if (filter.getBool(joined)) {
+                addMatch(slaveRecord, matchIdsMap);
+            } else {
+                unmatchedRowIds.set(unmatched++, rowId);
             }
-            chains.toChain(nullKeyChainHead);
-            while (chains.nextChainRow()) {
-                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-                if (filter.getBool(joined)) {
-                    final MapKey keys = matchIdsMap.withKey();
-                    keys.put(slaveRecord, RecordIdSink.RECORD_ID_SINK);
-                    if (keys.createValue().isNew() && --nullKeyRowsToMatch == 0) {
-                        return;
-                    }
-                }
-            }
+        }
+        unmatchedRowIds.setPos(unmatched);
+        matchedRows = matchIdsMap.size();
+        hasNullKeyRowsToMatch = unmatched > 0;
+    }
+
+    /**
+     * Records that the master has no more rows: {@code matchIdsMap} then records every match, which holds for the rows
+     * the join reads again from the start.
+     */
+    void endMaster() {
+        if (!isPerProbedRow) {
+            hasNullKeyRowsToMatch = false;
         }
     }
 
     /**
-     * Closes the cursor of the NULL key gate, see {@link #of}, as the cursor of the join closes; returns
-     * {@code failure} with any failure of the close added.
+     * Records in {@code matchIdsMap} that the slave row, on the chain of the current master row, see
+     * {@link #matchNullKeyRows}, passed the ON residual with it, when the join reads the record back: a join its ON
+     * residual NULL-extends seeks the unmatched rows of the NULL key chain alone.
      */
-    Throwable closeGateBestEffort(Throwable failure) {
+    void recordMatch(Record slaveRecord, Map matchIdsMap) {
+        if (isMatchRecorded) {
+            addMatch(slaveRecord, matchIdsMap);
+        }
+    }
+
+    /**
+     * Closes the cursor of the NULL key gate, see {@link #of}, and frees the list of unmatched rows as the cursor of the
+     * join closes; returns {@code failure} with any failure of the close added.
+     */
+    Throwable closeBestEffort(Throwable failure) {
         final RecordCursor cursor = gateCursor;
         gateCursor = null;
+        unmatchedRowIds.close();
         return Misc.freeBestEffort(failure, cursor);
     }
 
     /**
      * Starts an execution under {@code executionContext}, whose rows the join reads anew: forgets whether the master
      * has a row, whether a slave row passes the ON residual and whether the NULL key gate yields a row, and opens the
-     * cursor of the gate, which {@link #closeGateBestEffort} closes.
+     * cursor of the gate, which {@link #closeBestEffort} closes.
      */
     void of(SqlExecutionContext executionContext) throws SqlException {
         circuitBreaker = executionContext.getCircuitBreaker();
         hasMasterRow = false;
         isGateSought = false;
+        isMatchRecorded = false;
         isPassingSlaveRowSought = false;
-        CairoException.rethrowCleanupFailure(closeGateBestEffort(null));
+        CairoException.rethrowCleanupFailure(closeBestEffort(null));
+        unmatchedRowIds.setMemoryTracker(executionContext.getMemoryTracker());
         if (nullKeyGate != null) {
             gateCursor = nullKeyGate.getCursor(executionContext);
         }
     }
 
     /**
-     * Records whether the execution hashes the master of a FULL join and probes it with the slave rows: the input an
-     * ON residual reading only one input reads then is the hashed one for {@link NullKeyMatch#PER_MASTER_ROW} and the
-     * probed one for {@link NullKeyMatch#PER_SLAVE_ROW}, and the other way round otherwise.
+     * Records whether the execution hashes the master of a RIGHT or FULL join and probes it with the slave rows: the
+     * input an ON residual reading only one input reads then is the hashed one for {@link NullKeyMatch#PER_MASTER_ROW}
+     * and the probed one for {@link NullKeyMatch#PER_SLAVE_ROW}, and the other way round otherwise.
      */
     void setMasterHashed(boolean isMasterHashed) {
         this.isMasterHashed = isMasterHashed;
@@ -280,15 +357,10 @@ final class HashOuterJoinNullKeys {
         long chainHead(MapValue value);
 
         /**
-         * The number of slave rows on the chain that the key map value refers to.
-         */
-        long chainSize(MapValue value);
-
-        /**
          * Whether {@code filter} passes on {@code joined} with some slave row the key map refers to, which it moves the
-         * slave record to.
+         * slave record to, apart from the rows on the chain at {@code skippedChainHead}, -1 to skip none.
          */
-        boolean hasPassingSlaveRow(Function filter, Record joined);
+        boolean hasPassingSlaveRow(Function filter, Record joined, long skippedChainHead);
 
         /**
          * Moves the slave record to the next row of the chain {@link #toChain} started, and returns false past its
@@ -300,5 +372,10 @@ final class HashOuterJoinNullKeys {
          * Starts walking the chain of slave rows at {@code chainHead}.
          */
         void toChain(long chainHead);
+
+        /**
+         * Moves the slave record to the row {@code rowId}, an id the slave record gave for a row of a chain.
+         */
+        void toRow(long rowId);
     }
 }

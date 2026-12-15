@@ -598,7 +598,7 @@ final class Decorrelation implements OptimiserPass {
                     context.addKeyFilter(step, keyIndex, columnId, output, step.getPosition());
                 } else {
                     step.addKey(masterId, columnId, ctx.masterColumnName(mapping.outerIdAt(i)),
-                            ctx.qualifiedName(step.getBindingAlias(), output.getColumnName(output.getColumnIndexById(columnId))), step.getPosition());
+                            context.qualifiedName(step.getBindingAlias(), output.getColumnName(output.getColumnIndexById(columnId))), step.getPosition());
                 }
             }
             if (liftedConjuncts.size() > 0 || liftedSelections.size() > 0) {

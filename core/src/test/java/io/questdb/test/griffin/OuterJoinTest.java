@@ -1217,8 +1217,8 @@ public class OuterJoinTest extends AbstractCairoTest {
                     assertOnResidualEvaluations(query.formatted("em_a", "LEFT", "em_b2"), isFullFat, nullKeyRows, 6, 6);
                     assertOnResidualEvaluations(query.formatted("em_a", "FULL", "em_b2"), isFullFat, nullKeyRows, 31, 30);
                     assertOnResidualEvaluations(query.formatted("em_a", "RIGHT", "em_b2"), isFullFat, rightNullKeyRows, 29, 28);
-                    assertOnResidualEvaluations(query.formatted("em_a2", "RIGHT", "em_b2"), isFullFat, unmatchedRows, 4, 4);
                     // only the light factory hashes the smaller input, em_a2, whose answer for the ON residual a re-read keeps
+                    assertOnResidualEvaluations(query.formatted("em_a2", "RIGHT", "em_b2"), isFullFat, unmatchedRows, 4, isFullFat ? 4 : 1);
                     assertOnResidualEvaluations(query.formatted("em_a2", "FULL", "em_b2"), isFullFat, unmatchedRows, 4, isFullFat ? 4 : 1);
                 }
             } finally {
@@ -1727,6 +1727,7 @@ public class OuterJoinTest extends AbstractCairoTest {
                                   condition: c.k=b.k
                                     Hash Left Outer Join Light
                                       condition: b.k=a.w
+                                      impliedKey: true
                                       filter: 1<b.x
                                         PageFrame
                                             Row forward scan

@@ -206,6 +206,32 @@ public class LongChainTest {
     }
 
     @Test
+    public void testNextIndexNamesValueNextReturns() throws Exception {
+        assertMemoryLeak(() -> {
+            try (LongChain chain = new LongChain(1024, Integer.MAX_VALUE)) {
+                int even = -1;
+                int odd = -1;
+                for (int i = 0; i < 100; i++) {
+                    if (i % 2 == 0) {
+                        even = chain.put(1_000 + i, even);
+                    } else {
+                        odd = chain.put(1_000 + i, odd);
+                    }
+                }
+                LongChain.Cursor cursor = chain.getCursor(odd);
+                for (int i = 99; i > 0; i -= 2) {
+                    Assert.assertEquals(i, cursor.nextIndex());
+                    Assert.assertEquals(1_000 + i, chain.valueAt(cursor.nextIndex()));
+                    Assert.assertEquals(1_000 + i, cursor.next());
+                }
+                Assert.assertFalse(cursor.hasNext());
+                Assert.assertEquals(-1, cursor.nextIndex());
+                Assert.assertEquals(98, chain.getCursor(even).nextIndex());
+            }
+        });
+    }
+
+    @Test
     public void testRemainingAndSkip() throws Exception {
         assertMemoryLeak(() -> {
             try (LongChain chain = new LongChain(64, 16, true)) {

@@ -788,12 +788,12 @@ final class AccessPathPlanning implements Mutable {
             capture(hasModel);
             return;
         }
-        final BoundExpression liveViewResidual = residual;
+        final BoundExpression frameResidual = residual;
         if (isLiveView) {
             residual = null;
         }
         if (isHorizonSlave) {
-            scan.setAccessPath(ScanPlan.AccessPath.PAGE_FRAMES, isLiveView ? liveViewResidual : residual);
+            scan.setAccessPath(ScanPlan.AccessPath.PAGE_FRAMES, isLiveView ? frameResidual : residual);
             capture(hasModel);
             return;
         }
@@ -822,6 +822,9 @@ final class AccessPathPlanning implements Mutable {
                 if (keys.getValues().size() > 0 || table.getSymbolCount(tableColumnIndex(output, keys.getColumnId()))
                         < configuration.getMaxSymbolNotEqualsCount()) {
                     planIndexed(scan, residual, hasModel, isTimestampRequired);
+                    if (scan.getAccessPath() != ScanPlan.AccessPath.EMPTY) {
+                        scan.setFrameResidual(frameResidual);
+                    }
                     capture(hasModel);
                     return;
                 }
@@ -836,9 +839,9 @@ final class AccessPathPlanning implements Mutable {
                     ? scan.getRequestedOrder().getDirections().getQuick(1) : SortDirection.ASCENDING;
             scan.setScanDirection(indexDirection);
             scan.setIndexOrder(IndexOrder.KEY, indexDirection);
-            scan.setAccessPath(ScanPlan.AccessPath.SORTED_SYMBOL_INDEX, isLiveView ? liveViewResidual : null);
+            scan.setAccessPath(ScanPlan.AccessPath.SORTED_SYMBOL_INDEX, isLiveView ? frameResidual : null);
         } else {
-            scan.setAccessPath(ScanPlan.AccessPath.PAGE_FRAMES, isLiveView ? liveViewResidual : residual);
+            scan.setAccessPath(ScanPlan.AccessPath.PAGE_FRAMES, isLiveView ? frameResidual : residual);
         }
         capture(hasModel);
     }

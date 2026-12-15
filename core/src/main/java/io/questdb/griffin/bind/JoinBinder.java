@@ -65,8 +65,8 @@ final class JoinBinder implements Mutable {
     private final SqlBinder binder;
     private final CairoConfiguration configuration;
     private final BindContext ctx;
-    private final IntList deferredJoinInputs;
-    private final IntList forwardLeftJoinInputs;
+    private final IntHashSet deferredJoinInputs = new IntHashSet();
+    private final IntHashSet forwardLeftJoinInputs = new IntHashSet();
     private final IntList inputModels;
     private final JoinGraphBuilder joinGraphBuilder;
     private final LateralBinder lateralBinder;
@@ -75,7 +75,7 @@ final class JoinBinder implements Mutable {
     private final IntList latestConjuncts;
     private final IntList lateralDependencyInputs;
     private final IntList lateralDependencyParents;
-    private final IntList nonEquiNullingJoinInputs;
+    private final IntHashSet nonEquiNullingJoinInputs = new IntHashSet();
     private final IntList nullingJoinBoundaries;
     /**
      * The equalities of the keys that {@link JoinKeyRules#demoteUnkeyableJoinKeys} turns into conjuncts of the ON residual of an outer
@@ -114,13 +114,10 @@ final class JoinBinder implements Mutable {
         this.configuration = configuration;
         this.lateralBinder = lateralBinder;
         this.joinGraphBuilder = joinGraphBuilder;
-        this.deferredJoinInputs = temporaries.newIntList();
-        this.forwardLeftJoinInputs = temporaries.newIntList();
         this.inputModels = temporaries.newIntList();
         this.latestConjuncts = temporaries.newIntList();
         this.lateralDependencyInputs = temporaries.newIntList();
         this.lateralDependencyParents = temporaries.newIntList();
-        this.nonEquiNullingJoinInputs = temporaries.newIntList();
         this.nullingJoinBoundaries = temporaries.newIntList();
         this.onKeyEqualityInputs = temporaries.newIntList();
         this.orderedPendingInputs = temporaries.newIntList();
@@ -262,13 +259,6 @@ final class JoinBinder implements Mutable {
             case QueryModel.JOIN_UNNEST -> JoinKind.UNNEST;
             default -> throw new IllegalStateException("unexpected join type in join block");
         };
-    }
-
-    /**
-     * The input of the join that the column at the index of the join's output reads, -1 for a negative index.
-     */
-    private static int joinOutputSource(JoinPlan join, int index) {
-        return index < 0 ? -1 : LogicalPlans.joinColumnSource(join, join.getOutput().getColumnId(index));
     }
 
     private static int mergeJoinSources(int left, int right) {
@@ -491,15 +481,7 @@ final class JoinBinder implements Mutable {
         }
         final JoinGraph graph = ctx.planNodes.joinGraphs.next();
         final int onKeyBase = onKeyEqualities.size();
-        joinScope.columnEnds.clear();
-        for (int i = 0, columnCount = 0, n = inputs.size(); i < n; i++) {
-            final JoinInput input = inputs.getQuick(i);
-            // a standalone UNNEST hides the one-row source before it
-            final boolean isStandalone = input.getUnnest() != null && input.getUnnest().isStandalone();
-            columnCount = (isStandalone ? 0 : columnCount) + input.getSourceOutput().getColumnCount();
-            joinScope.columnEnds.add(columnCount);
-        }
-        assert joinScope.columnEnds.getLast() == join.getOutput().getColumnCount();
+        collectColumnEnds(join);
         try {
             final ExpressionNode whereConstants = collectJoinGraph(join, graph, source, where, dependencyBase, modelBase, hasBarriers);
             joinScope.derivedEqualities.addAll(joinGraphBuilder.getSourceFilters());
@@ -795,6 +777,7 @@ final class JoinBinder implements Mutable {
         try {
             bindJoinInputs(join, source, 0, hi, hasTemporalJoin(sources, 0, hi), null, executionContext);
             if (binder.isLatestOverLeadingInput(source)) {
+                collectColumnEnds(join);
                 where = bindLatestInput(join, source, where, conjuncts, modelBase, executionContext);
             }
             bindJoinConditions(join, source, where, conjuncts, latestConjunctBase, dependencyBase, modelBase, executionContext);
@@ -941,6 +924,26 @@ final class JoinBinder implements Mutable {
     }
 
     /**
+     * Records for each input of the join how many columns of the join's output come from it and the inputs before it.
+     */
+    private void collectColumnEnds(JoinPlan join) {
+        final IntList columnEnds = ctx.scope().join().columnEnds;
+        final ObjList<JoinInput> inputs = join.getInputs();
+        columnEnds.clear();
+        for (int i = 0, columnCount = 0, n = inputs.size(); i < n; i++) {
+            final JoinInput input = inputs.getQuick(i);
+            if (input.getUnnest() != null && input.getUnnest().isStandalone()) {
+                // it hides the one-row source before it
+                columnEnds.setAll(i, 0);
+                columnCount = 0;
+            }
+            columnCount += input.getSourceOutput().getColumnCount();
+            columnEnds.add(columnCount);
+        }
+        assert columnEnds.getLast() == join.getOutput().getColumnCount();
+    }
+
+    /**
      * Collects the conjuncts of the INNER ON clause of the input {@code origin} that read a later input. Such a
      * conjunct filters the joined rows as a WHERE conjunct does. Ahead of a RIGHT, FULL or SPLICE join, whose rows
      * WHERE would filter too, it joins the ON clause of the last input it reads, which has to be an INNER or CROSS one.
@@ -984,8 +987,8 @@ final class JoinBinder implements Mutable {
             final int rightIndex = FunctionBinder.checkColumn(expression.rhs, equalityRightIndex, output, null);
             final int leftId = output.getColumnId(leftIndex);
             final int rightId = output.getColumnId(rightIndex);
-            final int leftSource = LogicalPlans.joinColumnSource(join, leftId);
-            final int rightSource = LogicalPlans.joinColumnSource(join, rightId);
+            final int leftSource = joinOutputSource(join, leftIndex);
+            final int rightSource = joinOutputSource(join, rightIndex);
             if ((!hasBarriers || canExtractJoinKey(join, leftSource, rightSource, origin, hasNonEquiNullingJoin))
                     && !isForwardLeftFilteredKey(leftSource, rightSource, origin)) {
                 joinGraphBuilder.addEquality(leftSource, leftId, joinKeyName(expression.lhs, output, leftIndex), expression.lhs.position,
@@ -1064,6 +1067,8 @@ final class JoinBinder implements Mutable {
         final ExpressionNode whereConstants = selectedTerms;
         collectJoinConditions(rejectedTerms, join, -1, hasBarriers, hasNonEquiNullingJoin);
         final JoinInput master = join.getInputs().getQuick(0);
+        int lastForwardLeftInput = 0;
+        int lastNullingInput = 0;
         for (int i = dependencyBase, n = lateralDependencyInputs.size(); i < n; i++) {
             joinGraphBuilder.addDependency(lateralDependencyParents.getQuick(i), lateralDependencyInputs.getQuick(i));
         }
@@ -1103,7 +1108,8 @@ final class JoinBinder implements Mutable {
             if (isBarrier) {
                 joinScope.onNodes.setQuick(i, collectJoinConditions(onCriteria, join, i, true, hasNonEquiNullingJoin));
                 if (isNonEquiNullingJoin) {
-                    constrainNullingJoinPrefix(0, i);
+                    constrainNullingJoinPrefix(lastNullingInput, i);
+                    lastNullingInput = i;
                     joinGraphBuilder.addLateInput(i);
                     nullingJoinBoundaries.add(i);
                 } else {
@@ -1115,18 +1121,23 @@ final class JoinBinder implements Mutable {
                         joinGraphBuilder.addLateInput(i);
                     }
                     if (isForwardLeftJoin) {
-                        if (!forwardLeftJoinInputs.contains(i)) {
-                            forwardLeftJoinInputs.add(i);
-                        }
-                        constrainNullingJoinPrefix(commaGroupStart(source, modelBase, i), i);
+                        forwardLeftJoinInputs.add(i);
+                        constrainNullingJoinPrefix(
+                                Math.max(commaGroupStart(source, modelBase, i), Math.max(lastForwardLeftInput, lastNullingInput)), i);
+                        lastForwardLeftInput = i;
                         joinGraphBuilder.addLateInput(i);
                     }
                     if (isMasterNulling) {
-                        constrainNullingJoinPrefix(0, i);
+                        constrainNullingJoinPrefix(lastNullingInput, i);
+                        lastNullingInput = i;
+                        // the next input that gets here orders the inputs after it, so the order stays transitive
                         for (int k = i + 1; k < n; k++) {
                             final JoinKind type = join.getInputs().getQuick(k).getJoinType();
                             if (type == JoinKind.INNER || type == JoinKind.CROSS || type.isMasterNulling()) {
                                 joinGraphBuilder.addOrderingConstraint(i, k);
+                            }
+                            if (type.isMasterNulling() && !nonEquiNullingJoinInputs.contains(k)) {
+                                break;
                             }
                         }
                     }
@@ -1221,25 +1232,25 @@ final class JoinBinder implements Mutable {
         }
     }
 
+    /**
+     * Orders the inputs that join the rows of the non-equi RIGHT or FULL input {@code boundary} after it, up to the next
+     * RIGHT, FULL or SPLICE input: that one joins after {@code boundary}, and orders the inputs after itself.
+     */
     private void constrainNullingJoinConsumers(JoinPlan join, int boundary) {
-        boolean hasConsumer = false;
         for (int i = boundary + 1, n = join.getInputs().size(); i < n; i++) {
-            final boolean isConsumer = switch (join.getInputs().getQuick(i).getJoinType()) {
-                case INNER -> true;
-                case CROSS -> joinGraphBuilder.hasJoinDependency(i);
-                case RIGHT_OUTER, FULL_OUTER -> !nonEquiNullingJoinInputs.contains(i);
-                default -> false;
-            };
-            if (isConsumer) {
-                if (!hasConsumer) {
-                    hasConsumer = true;
-                    constrainNullingJoinPrefix(0, boundary);
-                }
+            final JoinKind type = join.getInputs().getQuick(i).getJoinType();
+            if (type == JoinKind.INNER || type == JoinKind.CROSS && joinGraphBuilder.hasJoinDependency(i)) {
                 joinGraphBuilder.addOrderingConstraint(boundary, i);
+            } else if (type.isMasterNulling()) {
+                return;
             }
         }
     }
 
+    /**
+     * Orders the input {@code boundary} after the inputs from {@code start} on that wait for no later input. An input
+     * before {@code start} that {@code start} joins after needs no constraint of its own.
+     */
     private void constrainNullingJoinPrefix(int start, int boundary) {
         for (int i = start; i < boundary; i++) {
             if (!deferredJoinInputs.contains(i)) {
@@ -1432,6 +1443,7 @@ final class JoinBinder implements Mutable {
         final CharSequence name = output.getColumnName(index);
         final int dot = FunctionBinder.qualifierEnd(node, output);
         if (dot > 0 && output.hasColumnQualifiers() && output.getColumnQualifier(index) != null
+                && !QualifiedNames.qualifierEqualsIgnoreCase(node.token, dot, output.getColumnQualifier(index))
                 && !QualifiedNames.hasColumnQualifier(output, node.token, dot)) {
             return ctx.qualifiedJoinName(output.getColumnQualifier(index), name);
         }
@@ -1440,6 +1452,28 @@ final class JoinBinder implements Mutable {
 
     private QueryModel joinModel(QueryModel source, int modelBase, int input) {
         return source.getJoinModels().getQuick(inputModels.getQuick(modelBase + input));
+    }
+
+    /**
+     * The input of the join that the column at the index of the join's output reads, -1 for a negative index.
+     */
+    private int joinOutputSource(JoinPlan join, int index) {
+        if (index < 0) {
+            return -1;
+        }
+        final IntList columnEnds = ctx.scope().join().columnEnds;
+        int lo = 0;
+        int hi = columnEnds.size() - 1;
+        while (lo < hi) {
+            final int mid = (lo + hi) >>> 1;
+            if (columnEnds.getQuick(mid) > index) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        assert lo == LogicalPlans.joinColumnSource(join, join.getOutput().getColumnId(index));
+        return lo;
     }
 
     /**

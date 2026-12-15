@@ -267,11 +267,21 @@ public class HashJoinGroupByFunctionsTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables();
             for (String predicate : new String[]{"p.installed_kwp is null", "p.installed_kwp = 42", "p.country in ('ES','IT')", "p.country is null"}) {
+                // A predicate that rejects NULL makes the join INNER and filters the scan of p, which
+                // the functions do not evaluate, so the build reads the rows that filter leaves.
+                final boolean isBuildFilter = !predicate.endsWith(" is null");
+                if (isBuildFilter) {
+                    execute("create table filtered as (select * from p where " + predicate + ")");
+                }
                 String sql = "select year(r.reading_ts) yr, count(*) pairs, count(p.plant_id) ids, "
                         + "count(p.country) countries, sum(coalesce(p.installed_kwp, 0.0)) capacity, sum(r.energy_kwh) energy"
                         + OUTER + " where " + predicate;
-                try (Fixture fixture = new Fixture(sql)) {
+                try (Fixture fixture = new Fixture(sql, "r", ints(0, 1, 2, 3), isBuildFilter ? "filtered" : "p", ints(0, 1, 2))) {
+                    Assert.assertEquals(predicate, !isBuildFilter, fixture.isOuter);
                     fixture.assertResults(sql);
+                }
+                if (isBuildFilter) {
+                    execute("drop table filtered");
                 }
             }
         });

@@ -487,6 +487,10 @@ public final class SqlBinder implements Mutable {
         return ctx.activeViewExpr != null ? ctx.activeViewExpr : source.getViewNameExpr();
     }
 
+    private static boolean isWithinCall(ExpressionNode node) {
+        return node.type != ExpressionNode.LITERAL && SqlKeywords.isWithinKeyword(node.token);
+    }
+
     /**
      * The position of a projection column: that of its expression, or, for a sum the projection selects whole and
      * computes from the sum and count of its column, see {@link LogicalPlans#normalisableSumOperation}, that of the
@@ -1392,12 +1396,13 @@ public final class SqlBinder implements Mutable {
         if (node == null || node.type == ExpressionNode.QUERY) {
             return;
         }
-        if (SqlKeywords.isWithinKeyword(node.token)) {
+        if (isWithinCall(node)) {
             validateWithinCall(node, input, alias, executionContext);
             return;
         }
-        if (SqlKeywords.isAndKeyword(node.token) || SqlKeywords.isOrKeyword(node.token)) {
-            final boolean isRightWithin = node.rhs != null && SqlKeywords.isWithinKeyword(node.rhs.token);
+        if (node.type == ExpressionNode.OPERATION
+                && (SqlKeywords.isAndKeyword(node.token) || SqlKeywords.isOrKeyword(node.token))) {
+            final boolean isRightWithin = node.rhs != null && isWithinCall(node.rhs);
             if (isRightWithin) {
                 validateWithinCall(node.rhs, input, alias, executionContext);
             }

@@ -31,7 +31,7 @@ import io.questdb.std.ObjectFactory;
 
 /**
  * What one join input waits for: the inputs it must join after and the equalities that key it to them. The keys of an
- * outer input that a later INNER input implies, see {@link JoinEquality#getReplacedKey}, key it alone, and the
+ * outer input that a later INNER input implies, see {@link JoinEquality#isImplied}, key it alone, and the
  * equalities its ON clause states filter it.
  */
 public final class JoinDependency implements Mutable {
@@ -74,11 +74,11 @@ public final class JoinDependency implements Mutable {
     }
 
     /**
-     * Whether a key is an equality a later INNER input implies, see {@link JoinEquality#getReplacedKey}.
+     * Whether a key is an equality a later INNER input implies, see {@link JoinEquality#isImplied}.
      */
     public boolean hasImpliedKeys() {
         for (int i = 0, n = keys.size(); i < n; i++) {
-            if (keys.getQuick(i).getReplacedKey() != null) {
+            if (keys.getQuick(i).isImplied()) {
                 return true;
             }
         }

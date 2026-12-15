@@ -746,8 +746,8 @@ public final class LogicalPlans {
     /**
      * Whether join keys on a column of {@code typeA} and a column of {@code typeB} match exactly the values that
      * {@code =} between the two columns pairs, NULL with NULL: two text columns, SYMBOL, STRING or VARCHAR, by their
-     * text, and two columns of one fixed-size type whose key is its value. FLOAT and DOUBLE fail it, as
-     * {@code 0.0 = -0.0} holds while their keys differ.
+     * text, and two columns of one fixed-size type whose key is its value, for a DECIMAL of one precision and scale.
+     * FLOAT and DOUBLE fail it, as {@code 0.0 = -0.0} holds while their keys differ.
      */
     public static boolean isKeyMatchType(int typeA, int typeB) {
         if (ColumnType.isSymbolOrStringOrVarchar(typeA)) {
@@ -756,30 +756,22 @@ public final class LogicalPlans {
         return typeA == typeB && switch (ColumnType.tagOf(typeA)) {
             case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT,
                  ColumnType.IPv4, ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.GEOBYTE,
-                 ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG, ColumnType.UUID, ColumnType.LONG128 ->
-                    true;
+                 ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG, ColumnType.UUID, ColumnType.LONG128,
+                 ColumnType.LONG256, ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32,
+                 ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> true;
             default -> false;
         };
-    }
-
-    /**
-     * Whether two columns of the type hold the same value wherever join keys on them match, so that any function
-     * computes the same from either: every type join keys compare by value, see {@link #isKeyMatchType}, LONG256 and
-     * DECIMAL. FLOAT, DOUBLE and arrays fail it, as their keys compare the bits of floating-point values.
-     */
-    public static boolean isKeyValueType(int type) {
-        return isKeyMatchType(type, type) || type == ColumnType.LONG256 || ColumnType.isDecimal(type);
     }
 
     /**
      * Whether join keys on one column that pair it with a column of {@code typeA} and a column of {@code typeB} match
      * exactly where the key equality of the two columns holds, see {@link #keyEqualityName}, so that one of the keys
      * answers for both there: where the keys match what {@code =} pairs, see {@link #isKeyMatchType}, and for two
-     * LONG256 or DECIMAL columns of one type, two FLOAT or two DOUBLE columns and two timestamps of any precision.
+     * FLOAT or two DOUBLE columns and two timestamps of any precision.
      */
     public static boolean isKeyEqualityType(int typeA, int typeB) {
         return isKeyMatchType(typeA, typeB)
-                || typeA == typeB && (typeA == ColumnType.LONG256 || ColumnType.isDecimal(typeA) || isFloatingPoint(typeA))
+                || typeA == typeB && isFloatingPoint(typeA)
                 || ColumnType.isTimestamp(typeA) && ColumnType.isTimestamp(typeB);
     }
 
@@ -827,15 +819,17 @@ public final class LogicalPlans {
     }
 
     /**
-     * True when every step of the join emits at least one row for each row of its master, in its master's order: left
-     * outer, ASOF and LT joins without a post-join filter.
+     * True when every step of the join emits at least one row for each row of its master, in its master's order: ASOF,
+     * LT and left outer joins without a post-join filter, except a left outer join that drops the master rows its
+     * implied keys rule out, see {@link JoinNullExtension#BY_ON_RESIDUAL}.
      */
     public static boolean isMasterRowPreserved(JoinPlan join) {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         for (int i = 1, n = ordered.size(); i < n; i++) {
             final JoinInput step = ordered.getQuick(i);
             final JoinKind joinType = step.getJoinType();
-            if (joinType != JoinKind.LEFT_OUTER && joinType != JoinKind.ASOF && joinType != JoinKind.LT || step.getPostJoinFilter() != null) {
+            if (joinType != JoinKind.LEFT_OUTER && joinType != JoinKind.ASOF && joinType != JoinKind.LT
+                    || step.getNullExtension() == JoinNullExtension.BY_ON_RESIDUAL || step.getPostJoinFilter() != null) {
                 return false;
             }
         }

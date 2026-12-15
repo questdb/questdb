@@ -35,7 +35,6 @@ import io.questdb.griffin.plan.logical.JoinGraph;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinKey;
 import io.questdb.griffin.plan.logical.JoinKind;
-import io.questdb.griffin.plan.logical.JoinNullExtension;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
@@ -283,19 +282,21 @@ final class JoinOrderSolver implements Mutable {
 
     /**
      * Keys the outer step on the equalities that a later INNER join implies between its input and an input the order
-     * joins before it, see {@link JoinEquality#getReplacedKey}, turns the equalities its ON clause states into ON
-     * residual conjuncts and records that the ON residual decides its NULL extension. Every row the step emits holds
-     * the keys, so the later join no longer keys on the key each implied equality replaces.
+     * joins before it, see {@link JoinEquality#isImplied}, turns the equalities its ON clause states into ON residual
+     * conjuncts and records that the ON residual decides its NULL extension. The later join no longer keys on the key
+     * an implied equality replaces, see {@link JoinEquality#getReplacedKey}.
      */
     private void addImpliedKeys(JoinPlan join, JoinInput input, int source, JoinDependency dependency) throws SqlException {
         final ObjList<JoinEquality> keys = dependency.getKeys();
         for (int i = 0, n = keys.size(); i < n; i++) {
             final JoinEquality key = keys.getQuick(i);
             final int master = key.getOtherSource(source);
-            if (key.getReplacedKey() != null) {
+            if (key.isImplied()) {
                 input.addKey(key.getColumnId(master), key.getColumnId(source), key.getName(master), key.getName(source),
                         key.getPosition(source));
-                replacedKeys.add(key.getReplacedKey());
+                if (key.getReplacedKey() != null) {
+                    replacedKeys.add(key.getReplacedKey());
+                }
             } else {
                 final int position = key.getPosition(source);
                 final BoundExpression equality = context.bindEquality(key.getColumnId(master), key.getColumnId(source),
@@ -304,7 +305,7 @@ final class JoinOrderSolver implements Mutable {
                         : context.getRewriter().combineConjunction(equality, input.getOnResidual(), position));
             }
         }
-        input.setNullExtension(JoinNullExtension.BY_ON_RESIDUAL);
+        context.nullExtendByOnResidual(input);
     }
 
     /**

@@ -36,6 +36,7 @@ import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.join.OuterCrossJoinRecordCursorFactory;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -2085,6 +2086,307 @@ public class JoinPlanningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testForwardLeftJoinsMatchOrderedSpelling() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, v INT)");
+            execute("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)");
+            execute("CREATE TABLE r (k INT, v INT)");
+            execute("INSERT INTO r VALUES (1, 10), (2, 25), (4, 40)");
+            // A LEFT join whose ON clause reads a table the FROM clause names later runs after that table, so each query
+            // returns the rows of the one that names the tables in that order.
+            final String equi = """
+                    SELECT t0.k k0, l1.k l1k, l2.k l2k, r1.k r1k, r2.k r2k
+                    FROM t t0
+                    LEFT JOIN t l1 ON l1.k = m1.k
+                    JOIN t m1 ON m1.k = t0.k
+                    LEFT JOIN t l2 ON l2.k = m2.k
+                    JOIN t m2 ON m2.k = m1.k AND m2.v >= l1.v
+                    RIGHT JOIN r r1 ON r1.k = m2.k
+                    RIGHT JOIN r r2 ON r2.k = r1.k
+                    ORDER BY 1, 2, 3, 4, 5
+                    """;
+            assertQuery(equi).noLeakCheck().returns("""
+                    k0\tl1k\tl2k\tr1k\tr2k
+                    null\tnull\tnull\t4\t4
+                    1\t1\t1\t1\t1
+                    2\t2\t2\t2\t2
+                    """);
+            assertSqlCursors("""
+                    SELECT t0.k k0, l1.k l1k, l2.k l2k, r1.k r1k, r2.k r2k
+                    FROM t t0
+                    JOIN t m1 ON m1.k = t0.k
+                    LEFT JOIN t l1 ON l1.k = m1.k
+                    JOIN t m2 ON m2.k = m1.k AND m2.v >= l1.v
+                    LEFT JOIN t l2 ON l2.k = m2.k
+                    RIGHT JOIN r r1 ON r1.k = m2.k
+                    RIGHT JOIN r r2 ON r2.k = r1.k
+                    ORDER BY 1, 2, 3, 4, 5
+                    """, equi);
+            assertSqlCursors("""
+                    SELECT t0.k k0, l.k lk, r1.k r1k, r2.k r2k, f.k fk, z.k zk
+                    FROM t t0
+                    CROSS JOIN t c
+                    CROSS JOIN t m
+                    LEFT JOIN r l ON l.k = m.k
+                    RIGHT JOIN t r1 ON r1.k <= t0.k
+                    RIGHT JOIN t r2 ON r2.k <= r1.k
+                    FULL JOIN t f ON f.k <= r2.k
+                    LEFT JOIN t z ON z.k = t0.k AND z.v = c.v
+                    ORDER BY 1, 2, 3, 4, 5, 6
+                    """, """
+                    SELECT t0.k k0, l.k lk, r1.k r1k, r2.k r2k, f.k fk, z.k zk
+                    FROM t t0
+                    CROSS JOIN t c
+                    LEFT JOIN r l ON l.k = m.k
+                    CROSS JOIN t m
+                    RIGHT JOIN t r1 ON r1.k <= t0.k
+                    RIGHT JOIN t r2 ON r2.k <= r1.k
+                    FULL JOIN t f ON f.k <= r2.k
+                    LEFT JOIN t z ON z.k = t0.k AND z.v = c.v
+                    ORDER BY 1, 2, 3, 4, 5, 6
+                    """);
+        });
+    }
+
+    @Test
+    public void testForwardLeftJoinsOfEachLevelAndBranch() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, v INT)");
+            execute("INSERT INTO t VALUES (1, 10), (2, 20)");
+            execute("CREATE TABLE u (k INT, v INT)");
+            execute("INSERT INTO u VALUES (1, 10), (3, 30)");
+            final String level = """
+                    FROM %s t0
+                    LEFT JOIN u l1 ON l1.k = m1.k
+                    JOIN t m1 ON m1.k = t0.k
+                    RIGHT JOIN u r1 ON r1.k = m1.k
+                    RIGHT JOIN u r2 ON r2.k = r1.k
+                    """;
+            final String union = "SELECT t0.k, r2.k rk " + level.formatted("t") + """
+                    UNION ALL
+                    SELECT t0.k, r2.k rk
+                    FROM t t0
+                    LEFT JOIN u l1 ON l1.k = m1.k
+                    CROSS JOIN t m1
+                    RIGHT JOIN u r1 ON r1.k <= t0.k
+                    RIGHT JOIN u r2 ON r2.k <= r1.k
+                    ORDER BY 1, 2
+                    """;
+            final String unionRows = """
+                    k\trk
+                    null\t1
+                    null\t3
+                    null\t3
+                    1\t1
+                    1\t1
+                    1\t1
+                    2\t1
+                    2\t1
+                    """;
+            assertQuery(union).noLeakCheck().returns(unionRows);
+            final String nested = "WITH cte AS (SELECT t0.k, t0.v " + level.formatted("t") + ") SELECT t0.k sk, r2.k rk "
+                    + level.replace("u l1", "cte l1").formatted("(SELECT t0.k, t0.v " + level.formatted("t") + ")") + " ORDER BY 1, 2";
+            assertQuery(nested).noLeakCheck().returns("sk\trk\nnull\t3\n1\t1\n");
+            // l1 and m1 each read the other, so no order of the joins serves both, in any branch or level, and the
+            // compiler that reports it compiles the next query.
+            final String cycle = """
+                    SELECT t0.k
+                    FROM t t0
+                    LEFT JOIN u l1 ON l1.k < m1.k
+                    JOIN t m1 ON m1.k = l1.v
+                    FULL JOIN u r1 ON r1.k < t0.k
+                    FULL JOIN u r2 ON r2.k < r1.k
+                    """;
+            final String valid = "SELECT t0.k " + level.formatted("t");
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                for (String sql : new String[]{
+                        cycle,
+                        valid + " UNION ALL " + cycle,
+                        cycle + " UNION ALL " + valid,
+                        "SELECT t0.k " + level.formatted("(" + cycle + ")")
+                }) {
+                    assertCompileFails(compiler, sql, sql.indexOf("m1.k", sql.indexOf("l1.k <")), "join condition references a table joined later [column=m1.k]");
+                    assertQuery(union).withCompiler(compiler).noLeakCheck().returns(unionRows);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testInnerJoinKeyedToTwoCrossJoinedInputs() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t0 (a INT)");
+            execute("CREATE TABLE t1 (k INT)");
+            execute("CREATE TABLE t2 (k INT, c INT)");
+            execute("CREATE TABLE t3 (b INT)");
+            execute("CREATE TABLE t4 (a INT, b INT, c INT)");
+            execute("INSERT INTO t0 VALUES (1), (2)");
+            execute("INSERT INTO t1 VALUES (1), (2)");
+            execute("INSERT INTO t2 VALUES (1, 10), (2, 20)");
+            execute("INSERT INTO t3 VALUES (100), (200)");
+            execute("INSERT INTO t4 VALUES (1, 100, 10), (2, 200, 20), (1, 200, 20)");
+            // t4 connects the three inputs the CROSS joins leave apart
+            assertQuery("""
+                    SELECT t0.a, t1.k, t2.c, t3.b, t4.a a4, t4.b b4, t4.c c4
+                    FROM t0
+                    CROSS JOIN t1
+                    JOIN t2 ON t2.k = t1.k
+                    CROSS JOIN t3
+                    JOIN t4 ON t4.a = t0.a AND t4.b = t3.b AND t4.c = t2.c
+                    ORDER BY a4, b4, c4
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            a\tk\tc\tb\ta4\tb4\tc4
+                            1\t1\t10\t100\t1\t100\t10
+                            1\t2\t20\t200\t1\t200\t20
+                            2\t2\t20\t200\t2\t200\t20
+                            """);
+        });
+    }
+
+    @Test
+    public void testLongChainErrorsKeepCompilerReusable() throws Exception {
+        assertMemoryLeak(() -> {
+            createChainTables(80);
+            execute("CREATE TABLE d0 (dup INT, dk0 INT)");
+            execute("CREATE TABLE d1 (dup INT, dk1 INT)");
+            execute("CREATE TABLE d2 (dk2 INT)");
+            final String ambiguous = unqualifiedChain(70, "LEFT JOIN")
+                    + " LEFT JOIN d0 ON dk0 = c69 LEFT JOIN d1 ON dk1 = dk0 LEFT JOIN d2 ON dk2 = dup";
+            final String invalid = unqualifiedChain(75, "LEFT JOIN") + " LEFT JOIN t75 ON c75 = no_such_col";
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                for (int i = 0; i < 2; i++) {
+                    assertCompileFails(compiler, ambiguous, ambiguous.lastIndexOf("dup"), "Ambiguous column [name=dup]");
+                    compiler.compile(unqualifiedChain(80, "LEFT JOIN"), sqlExecutionContext).getRecordCursorFactory().close();
+                    assertCompileFails(compiler, invalid, invalid.lastIndexOf("no_such_col"), "Invalid column: no_such_col");
+                    compiler.compile(unqualifiedChain(80, "FULL JOIN"), sqlExecutionContext).getRecordCursorFactory().close();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testLongChainResolvesQuotedAndNonAsciiColumns() throws Exception {
+        assertMemoryLeak(() -> {
+            createChainTables(75);
+            for (int i = 0; i < 75; i++) {
+                execute("INSERT INTO t" + i + " VALUES (1, 0)");
+            }
+            execute("CREATE TABLE u_a (ka INT, \"\u00c4\" INT, ab INT)");
+            execute("INSERT INTO u_a VALUES (1, 7, 42)");
+            execute("CREATE TABLE u_b (kb INT, vb INT)");
+            execute("INSERT INTO u_b VALUES (1, 99)");
+            execute("CREATE TABLE u_c (kc INT, \"\u00e4\" INT, ab INT)");
+            execute("INSERT INTO u_c VALUES (1, -1, -2)");
+            // sub_c, which joins later, has the names u_b's ON clause reads from sub_a in another letter case.
+            assertQuery(unqualifiedChain(75, "LEFT JOIN").replace("count(*)", "u_b.vb")
+                    + " LEFT JOIN (SELECT ka, \"\u00c4\", ab AS \"col space\", ab AS \"a.b\" FROM u_a) sub_a ON ka = c74"
+                    + " LEFT JOIN u_b ON kb = ka AND \"\u00e4\" = 7 AND \"COL SPACE\" = 42 AND sub_a.\"a.b\" = 42"
+                    + " LEFT JOIN (SELECT kc, \"\u00e4\", ab AS \"col space\" FROM u_c) sub_c ON kc = ka")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("vb\n99\n");
+        });
+    }
+
+    @Test
+    public void testLongChainsResolveUnqualifiedColumns() throws Exception {
+        assertMemoryLeak(() -> {
+            createChainTables(160);
+            for (int i = 0; i < 160; i++) {
+                execute("INSERT INTO t" + i + " VALUES (1, " + (1000 - i) + ")");
+            }
+            // the first query opens the readers of the tables, which their pool then keeps
+            printSql(unqualifiedChain(160, "JOIN"));
+            for (String joinType : new String[]{"LEFT JOIN", "RIGHT JOIN", "FULL JOIN", "JOIN"}) {
+                assertCount(unqualifiedChain(160, joinType), 1);
+            }
+            // a second unqualified conjunct that every row passes
+            final StringBuilder residual = new StringBuilder("SELECT count(*) FROM t0");
+            for (int i = 1; i < 160; i++) {
+                residual.append(" LEFT JOIN t").append(i).append(" ON c").append(i).append(" = c").append(i - 1)
+                        .append(" AND p").append(i).append(" < p").append(i - 1);
+            }
+            assertCount(residual + " WHERE c159 = 1", 1);
+            // each level and each UNION ALL branch resolves its own names
+            final String chain = unqualifiedChain(80, "LEFT JOIN").replace("count(*)", "c0 k, c79 v");
+            assertCount("SELECT count(*) FROM ((" + chain + ") UNION ALL (" + chain + "))", 2);
+            execute("INSERT INTO t0 VALUES (2, 0)");
+            assertCount("SELECT count(*) FROM (" + unqualifiedChain(100, "RIGHT JOIN").replace("count(*)", "c0, c99") + ") WHERE c0 > 0", 1);
+        });
+    }
+
+    @Test
+    public void testLongChainsOfMixedOuterJoins() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, k2 INT)");
+            execute("INSERT INTO t VALUES (1, 2), (2, 2)");
+            // Each chain has the same rows whatever its length: the first inputs decide them.
+            for (int n : new int[]{2, 40}) {
+                final StringBuilder doubleKeys = new StringBuilder("SELECT count(*) FROM t a0 RIGHT JOIN t r0 ON r0.k > a0.k");
+                final StringBuilder crossThenFull = new StringBuilder("SELECT count(*) FROM t a0");
+                for (int i = 1; i <= n; i++) {
+                    doubleKeys.append(" RIGHT JOIN t r").append(i).append(" ON r").append(i).append(".k = r").append(i - 1).append(".k");
+                }
+                for (int i = 1; i <= n; i++) {
+                    doubleKeys.append(" LEFT JOIN t l").append(i).append(" ON l").append(i).append(".k = r").append(n)
+                            .append(".k AND l").append(i).append(".k = a0.k");
+                }
+                // r0 = 2 matches a0 = 1, r0 = 1 matches no row; no l matches both keys
+                assertCount(doubleKeys.toString(), 2);
+
+                for (int i = 1; i <= n; i++) {
+                    crossThenFull.append(" CROSS JOIN (SELECT 1 k) c").append(i)
+                            .append(" FULL JOIN (SELECT 1 k) f").append(i).append(" ON f").append(i).append(".k = c").append(i).append(".k");
+                }
+                assertCount(crossThenFull.toString(), 2);
+            }
+            // a FULL join that reads the input before it, a LEFT join without a key and a FULL join that reads the first one
+            execute("CREATE TABLE a (k INT)");
+            execute("CREATE TABLE b (k INT)");
+            execute("CREATE TABLE c (k INT)");
+            execute("INSERT INTO a VALUES (1)");
+            execute("INSERT INTO b VALUES (2)");
+            execute("INSERT INTO c VALUES (1), (99)");
+            assertCount("SELECT count(*) FROM a t0 FULL JOIN a t1 ON t1.k > t0.k LEFT JOIN b t2 ON true FULL JOIN c t3 ON t3.k = t0.k", 3);
+            final String forward = "SELECT count(*) FROM a t0 JOIN a t1 ON t1.k = t4.k FULL JOIN b t2 ON t2.k > t1.k FULL JOIN c t3 ON t3.k = t0.k"
+                    + " JOIN a t4 ON t4.k = t0.k";
+            assertExceptionNoLeakCheck(forward, forward.indexOf("t4.k"), "join condition references a table joined later [column=t4.k]");
+            // two LEFT joins keyed by both columns of a0, a RIGHT join and two CROSS joins
+            final String tailed = "SELECT count(*) FROM t a0 LEFT JOIN t l1 ON l1.k = a0.k AND l1.k = a0.k2"
+                    + " LEFT JOIN t l2 ON l2.k = a0.k AND l2.k = a0.k2";
+            final String crossed = " CROSS JOIN t c1 CROSS JOIN t c2";
+            for (String joinType : new String[]{"JOIN", "LEFT JOIN"}) {
+                final String tail = " " + joinType + " t tail ON tail.k = a0.k";
+                assertCount(tailed + tail + " RIGHT JOIN t r ON r.k > tail.k" + crossed, 8);
+                final String beforeTail = tailed + " RIGHT JOIN t r ON r.k > tail.k" + crossed + tail;
+                assertExceptionNoLeakCheck(beforeTail, beforeTail.indexOf("tail.k"), "join condition references a table joined later [column=tail.k]");
+            }
+            // Each FULL join keyed by two columns of a0 matches its second row and adds one unmatched row.
+            execute("CREATE TABLE td (d INT, d1 INT, d2 INT)");
+            execute("INSERT INTO td VALUES (1, 1, 2), (2, 2, 2)");
+            final String fullJoins = " FULL JOIN td a2 ON a2.d = a0.d1 AND a2.d = a0.d2 FULL JOIN td a3 ON a3.d = a0.d1 AND a3.d = a0.d2";
+            assertCount("SELECT count(*) FROM td a0 FULL JOIN td a1 ON a1.d = a0.d1 AND a1.d = a0.d2" + fullJoins, 5);
+            assertCount("SELECT count(*) FROM td a0 LEFT JOIN td mov ON true" + fullJoins, 6);
+            // The rows of the chain are those of its joins nested one by one.
+            for (String joinType : new String[]{"RIGHT", "FULL"}) {
+                final String flat = "SELECT a0.k k0, a1.k k1, a2.k k2, a3.k k3, a4.k k4 FROM t a0 "
+                        + joinType + " JOIN t a1 ON a1.k > a0.k " + joinType + " JOIN t a2 ON a2.k > a1.k "
+                        + "JOIN t a3 ON a3.k = a2.k AND a3.k2 > 0 " + joinType + " JOIN t a4 ON a4.k = a3.k ORDER BY 1, 2, 3, 4, 5";
+                final String nested = "SELECT p3.k0, p3.k1, p3.k2, p3.k3, a4.k k4 FROM ("
+                        + "SELECT p2.k0, p2.k1, p2.k2, a3.k k3 FROM ("
+                        + "SELECT p1.k0, p1.k1, a2.k k2 FROM ("
+                        + "SELECT a0.k k0, a1.k k1 FROM t a0 " + joinType + " JOIN t a1 ON a1.k > a0.k) p1 "
+                        + joinType + " JOIN t a2 ON a2.k > p1.k1) p2 "
+                        + "JOIN t a3 ON a3.k = p2.k2 AND a3.k2 > 0) p3 "
+                        + joinType + " JOIN t a4 ON a4.k = p3.k3 ORDER BY 1, 2, 3, 4, 5";
+                assertSqlCursors(nested, flat);
+            }
+        });
+    }
+
+    @Test
     public void testMixedSourceConjunctsCompareTimestampLiteralsExactly() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE lp_join_ts_l(id INT,ts TIMESTAMP) TIMESTAMP(ts)");
@@ -2108,6 +2410,47 @@ public class JoinPlanningTest extends AbstractCairoTest {
                                 + predicate + " ORDER BY lid", sqlExecutionContext).getRecordCursorFactory()) {
                     assertRowsOnly(factory, "lid\trid\n1\t1\n2\tnull\n");
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testOnColumnSharedWithLaterInput() throws Exception {
+        assertMemoryLeak(() -> {
+            createChainTables(70);
+            for (int i = 0; i < 70; i++) {
+                execute("INSERT INTO t" + i + " VALUES (1, 0), (2, 0)");
+            }
+            execute("CREATE TABLE b_curr (kb INT, w INT)");
+            execute("INSERT INTO b_curr VALUES (1, 10), (1, -5)");
+            execute("CREATE TABLE b_later (kl INT, w INT)");
+            execute("INSERT INTO b_later VALUES (1, -9), (2, -9)");
+            // An unqualified column of an ON clause names an input joined so far before one that joins later, in a join of
+            // few inputs and in one whose names an index serves.
+            for (int n : new int[]{1, 70}) {
+                final String key = "c" + (n - 1);
+                final String from = unqualifiedChain(n, "LEFT JOIN").replace("count(*)", key + ", b_curr.w curr_w, b_later.w later_w");
+                final String later = " LEFT JOIN b_later ON kl = %s ORDER BY 1, 2";
+                assertQuery(from + " LEFT JOIN b_curr ON kb = " + key + " AND w = 10" + later.formatted(key))
+                        .noLeakCheck().returns(key + "\tcurr_w\tlater_w\n1\t10\t-9\n2\tnull\t-9\n");
+                assertQuery(from + " LEFT JOIN b_curr ON kb = " + key + " AND w = -9" + later.formatted(key))
+                        .noLeakCheck().returns(key + "\tcurr_w\tlater_w\n1\tnull\t-9\n2\tnull\t-9\n");
+                assertQuery(from + " RIGHT JOIN b_curr ON kb = " + key + " AND w = 10" + later.formatted("kb"))
+                        .noLeakCheck().returns(key + "\tcurr_w\tlater_w\nnull\t-5\t-9\n1\t10\t-9\n");
+                assertQuery(from + " FULL JOIN b_curr ON kb = " + key + " AND w = 10" + later.formatted("kb"))
+                        .noLeakCheck().returns(key + "\tcurr_w\tlater_w\nnull\t-5\t-9\n1\t10\t-9\n2\tnull\tnull\n");
+                // two inputs joined so far have the column, with and without a third that joins later
+                final String shared = unqualifiedChain(n, "LEFT JOIN") + " LEFT JOIN b_later ON kl = " + key;
+                for (String joinType : new String[]{"LEFT", "RIGHT", "FULL"}) {
+                    final String ambiguous = shared + " " + joinType + " JOIN b_curr ON kb = kl AND w = 10";
+                    assertExceptionNoLeakCheck(ambiguous, ambiguous.indexOf("w = 10"), "Ambiguous column [name=w]");
+                    assertExceptionNoLeakCheck(ambiguous + " LEFT JOIN b_curr z ON z.kb = kl", ambiguous.indexOf("w = 10"), "Ambiguous column [name=w]");
+                }
+                // only inputs that join later have the column
+                final String forward = unqualifiedChain(n, "LEFT JOIN") + " LEFT JOIN t t_use ON t_use.k = " + key
+                        + " AND w = 10 LEFT JOIN b_curr ON kb = " + key + " LEFT JOIN b_later ON kl = " + key;
+                execute("CREATE TABLE IF NOT EXISTS t (k INT)");
+                assertExceptionNoLeakCheck(forward, forward.indexOf("w = 10"), "Ambiguous column [name=w]");
             }
         });
     }
@@ -2220,6 +2563,14 @@ public class JoinPlanningTest extends AbstractCairoTest {
         assertAnchoredLeadingInputStreamsDisconnectedComponent("m ASOF JOIN q");
     }
 
+    private static String unqualifiedChain(int inputCount, String joinType) {
+        final StringBuilder sql = new StringBuilder("SELECT count(*) FROM t0");
+        for (int i = 1; i < inputCount; i++) {
+            sql.append(' ').append(joinType).append(" t").append(i).append(" ON c").append(i).append(" = c").append(i - 1);
+        }
+        return sql.toString();
+    }
+
     private void assertAnchoredLeadingInputStreamsDisconnectedComponent(String leadingJoin) throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE m AS (SELECT x::INT id, (x * 1_000_000L)::TIMESTAMP ts FROM long_sequence(3)) TIMESTAMP(ts)");
@@ -2262,6 +2613,20 @@ public class JoinPlanningTest extends AbstractCairoTest {
         });
     }
 
+    private void assertCompileFails(SqlCompilerImpl compiler, String sql, int position, String message) {
+        try {
+            Misc.free(compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory());
+            Assert.fail("compiled: " + sql);
+        } catch (SqlException e) {
+            TestUtils.assertEquals(message, e.getFlyweightMessage());
+            Assert.assertEquals(position, e.getPosition());
+        }
+    }
+
+    private void assertCount(String sql, long count) throws Exception {
+        assertQuery(sql).noLeakCheck().noRandomAccess().expectSize().returns("count\n" + count + "\n");
+    }
+
     private void assertFailure(SqlCompilerImpl compiler, String sql, String message) throws Exception {
         try (RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
             Assert.fail(sql);
@@ -2285,6 +2650,12 @@ public class JoinPlanningTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
                 assertRowsOnly(factory, expected);
             }
+        }
+    }
+
+    private void createChainTables(int tableCount) throws Exception {
+        for (int i = 0; i < tableCount; i++) {
+            execute("CREATE TABLE t" + i + " (c" + i + " INT, p" + i + " INT)");
         }
     }
 

@@ -337,11 +337,13 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
                                     boolean isRight = join.equals(" right join ");
                                     String build = isRight ? "r" : "p";
                                     // With tops on a alone, a holds two rows more than b, so a RIGHT join,
-                                    // which would build a, keeps the ordinary plan.
-                                    boolean isFused = !isRight || tops != 1;
+                                    // which would build a, keeps the ordinary plan, unless r.d>1000
+                                    // makes it INNER.
+                                    boolean isOuterFused = !isRight || tops != 1;
                                     for (String on : KEYS) {
                                         for (String filter : new String[]{"", " where " + build + ".f is null",
                                                 " and " + build + ".f='keep'", " where " + build + ".d>1000"}) {
+                                            boolean isFused = isOuterFused || filter.equals(" where r.d>1000");
                                             for (boolean isKeyed : new boolean[]{false, true}) {
                                                 String group = "r.id,p.id,r.s,p.s,r.i,p.l";
                                                 assertSampledDifferential("select " + (isKeyed ? group + ", " : "") + aggregates(3, false)
@@ -410,12 +412,13 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
                         boolean isRight = join.equals(" right join ");
                         String build = isRight ? "r" : "p";
                         // In states 2 and 10, a holds more rows than b, so a RIGHT join, which would
-                        // build a, keeps the ordinary plan.
-                        boolean isFused = !isRight || (state != 2 && state != 10);
+                        // build a, keeps the ordinary plan, unless r.d>1000 makes it INNER.
+                        boolean isOuterFused = !isRight || (state != 2 && state != 10);
                         for (String on : KEYS) {
                             for (String filter : new String[]{"", " where " + build + ".d is null",
                                     " where " + build + ".d>1000", " and " + build + ".d>1000",
                                     " where " + build + ".s is null or " + build + ".s='absent'"}) {
+                                boolean isFused = isOuterFused || filter.equals(" where r.d>1000");
                                 assertSampledDifferential("select " + aggregates(3, false) + from(join, on) + filter, context, isFused);
                                 assertSampledDifferential("select r.id,p.id,r.s,p.s," + aggregates(3, false) + from(join, on)
                                         + filter + " order by r.id,p.id,r.s,p.s", context, isFused);
@@ -511,25 +514,17 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
                                 build + ".s is not null", build + ".s!='shared'", build + ".s='absent'",
                                 build + ".s not in ('shared','absent')", build + ".s2='shared'"}) {
                             String from = from(join, on) + " where " + predicate;
-                            // A RIGHT join's equality of its key r.s with a constant gives p, which it
-                            // preserves, the same equality, which reduces the rows that the ordinary
-                            // plan hashes, so the RIGHT join keeps the ordinary plan.
-                            boolean isFused = !join.equals(" right join ") || !on.equals("r.s=p.s")
-                                    || !(predicate.equals("r.s='shared'") || predicate.equals("r.s='absent'"));
-                            if (isFused) {
-                                // INNER pushes predicates into the build; LEFT keeps them post-join;
-                                // RIGHT downgrades NULL-rejecting predicates onto buildFilter and elides postJoinFilter.
-                                final boolean isRightNullRejecting = join.equals(" right join ")
-                                        && !predicate.endsWith(" is null")
-                                        && !predicate.contains("!=")
-                                        && !predicate.contains(" not in ");
-                                try (RecordCursorFactory factory = engine.select("select count(*)" + from, context)) {
-                                    String plan = plan(factory, context);
-                                    Assert.assertEquals(plan, !join.equals(JOINS[0]) && !isRightNullRejecting, plan.contains("postJoinFilter:"));
-                                }
+                            // A predicate that rejects NULL makes the outer joins INNER and filters the
+                            // build; the others stay after an outer join.
+                            final boolean isNullRejecting = !predicate.endsWith(" is null")
+                                    && !predicate.contains("!=")
+                                    && !predicate.contains(" not in ");
+                            try (RecordCursorFactory factory = engine.select("select count(*)" + from, context)) {
+                                String plan = plan(factory, context);
+                                Assert.assertEquals(plan, !join.equals(JOINS[0]) && !isNullRejecting, plan.contains("postJoinFilter:"));
                             }
-                            assertDifferential("select " + aggregates(3, true) + from, context, isFused);
-                            assertDifferential("select r.s,p.s," + aggregates(3, true) + from + " order by r.s,p.s", context, isFused);
+                            assertDifferential("select " + aggregates(3, true) + from, context, true);
+                            assertDifferential("select r.s,p.s," + aggregates(3, true) + from + " order by r.s,p.s", context, true);
                         }
                     }
                 }
@@ -972,9 +967,8 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
                     // table and the interval, shifted by the dateadd(), scans the table under the fused join.
                     final String from = " FROM (SELECT id, d, s, dateadd('d', -1, t) ts FROM a) r" + join + "b p ON r.id = p.id"
                             + " WHERE r.ts IN '2020-01-01'";
-                    final boolean isFused = !join.equals(" right join ");
-                    assertOutcome("SELECT r.s, count(*) n, sum(p.d) d" + from + " ORDER BY 1", context, isFused);
-                    assertOutcome("SELECT count(*) n, sum(p.d) d" + from, context, isFused);
+                    assertOutcome("SELECT r.s, count(*) n, sum(p.d) d" + from + " ORDER BY 1", context, true);
+                    assertOutcome("SELECT count(*) n, sum(p.d) d" + from, context, true);
                 }
             }
         });

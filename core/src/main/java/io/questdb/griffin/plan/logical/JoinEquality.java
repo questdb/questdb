@@ -31,11 +31,12 @@ import io.questdb.std.ObjectFactory;
 /**
  * An equality between columns of two join inputs, or of one input, that a join key or a filter implements: each side's
  * input, column id, name and SQL position, and the inputs whose ON clause states it, -1 for WHERE. An implied
- * equality, see {@link #getReplacedKey}, keys an outer input on a column of an input before it.
+ * equality, see {@link #isImplied}, keys an outer input on a column of an input before it.
  */
 public final class JoinEquality implements Mutable {
     public static final ObjectFactory<JoinEquality> FACTORY = JoinEquality::new;
     private final IntList owners = new IntList();
+    private boolean isImplied;
     private int leftColumnId = -1;
     private CharSequence leftName;
     private int leftPosition = -1;
@@ -58,6 +59,7 @@ public final class JoinEquality implements Mutable {
     @Override
     public void clear() {
         owners.clear();
+        isImplied = false;
         leftColumnId = rightColumnId = -1;
         leftName = rightName = null;
         leftPosition = rightPosition = -1;
@@ -114,9 +116,9 @@ public final class JoinEquality implements Mutable {
     }
 
     /**
-     * The key of a later INNER input that this equality, which that input's keys imply between the outer input on its
-     * right and an input before it on its left, replaces; null for an equality a clause states or transitivity derives.
-     * Every row the outer input emits holds the equality, so the later input no longer keys on that column.
+     * The key of a later INNER input that this implied equality, see {@link #isImplied}, replaces: every row the outer
+     * input emits holds the equality, so the later input no longer keys on that column. Null for an equality a clause
+     * states or transitivity derives, and for an implied one the later input keeps both keys beside.
      */
     public JoinEquality getReplacedKey() {
         return replacedKey;
@@ -136,6 +138,14 @@ public final class JoinEquality implements Mutable {
 
     public int getRightSource() {
         return rightSource;
+    }
+
+    /**
+     * Whether the keys of a later INNER input imply this equality, between the outer input on its right and an input
+     * before it on its left.
+     */
+    public boolean isImplied() {
+        return isImplied;
     }
 
     public JoinEquality of(int leftSource, int leftColumnId, CharSequence leftName, int leftPosition,
@@ -165,12 +175,13 @@ public final class JoinEquality implements Mutable {
 
     /**
      * The equality between the columns {@code stepKey} and {@code masterKey}, two keys of the later INNER input
-     * {@code slave} on one of its columns, read on the outer input and on the input before it, see
-     * {@link #getReplacedKey}.
+     * {@code slave} on one of its columns, imply between the outer input and the input before it that they read, see
+     * {@link #isImplied}; {@code isReplacing} says whether it replaces {@code masterKey}, see {@link #getReplacedKey}.
      */
-    public JoinEquality ofImplied(JoinEquality stepKey, JoinEquality masterKey, int slave) {
+    public JoinEquality ofImplied(JoinEquality stepKey, JoinEquality masterKey, int slave, boolean isReplacing) {
         ofDerived(masterKey, masterKey.getOtherSource(slave), stepKey, stepKey.getOtherSource(slave));
-        replacedKey = masterKey;
+        isImplied = true;
+        replacedKey = isReplacing ? masterKey : null;
         return this;
     }
 
