@@ -2088,7 +2088,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
             createOrdersTradesRefunds();
             assertQuery("""
                     SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (
-                        SELECT t.id tid, r.id rid FROM trades t FULL JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.id > 0
+                        SELECT t.id tid, r.id rid FROM trades t FULL JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.id > 0 OR r.id > 0
                     ) l ORDER BY 1, 2, 3
                     """)
                     .noLeakCheck()
@@ -2109,16 +2109,14 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                                       Project
                                         columns: [t.id, r.id AS id1, case(t.__qdb_outer_ref__marker_0 = null, r.__qdb_outer_ref__0_k, t.__qdb_outer_ref__0_k) AS __qdb_outer_ref__0_k]
                                         Filter
-                                          predicate: t.id > 0
+                                          predicate: or(t.id > 0, r.id > 0)
                                           Join
                                             Master t
                                               Join
                                                 Master
-                                                  Filter
-                                                    predicate: t.id > 0
-                                                    Scan
-                                                      table: trades
-                                                      columns: [id, x]
+                                                  Scan
+                                                    table: trades
+                                                    columns: [id, x]
                                                 CROSS __qdb_outer_ref__0
                                                   Aggregate
                                                     keys: [k AS __qdb_outer_ref__0_k]
@@ -2137,6 +2135,55 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                                                 CROSS __qdb_outer_ref__0_1
                                                   DomainRead
                                                     columns: [__qdb_outer_ref__0_k]
+                            """);
+        });
+    }
+
+    @Test
+    public void testFullJoinReducedToLeftJoinsDomainIntoMasterOnly() throws Exception {
+        assertMemoryLeak(() -> {
+            createOrdersTradesRefunds();
+            assertQuery("""
+                    SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (
+                        SELECT t.id tid, r.id rid FROM trades t FULL JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.id > 0
+                    ) l ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .assertsLogicalPlan("""
+                            Sort
+                              keys: [id, tid, rid]
+                              Project
+                                columns: [o.id, l.tid, l.rid]
+                                Join
+                                  Master o
+                                    Scan
+                                      table: orders
+                                      columns: [id, k]
+                                  INNER l
+                                    keys: [l.__qdb_outer_ref__0_k = o.k]
+                                    Project
+                                      columns: [t.id AS tid, r.id AS rid, t.__qdb_outer_ref__0_k]
+                                      Join
+                                        Master t
+                                          Join
+                                            Master
+                                              Filter
+                                                predicate: t.id > 0
+                                                Scan
+                                                  table: trades
+                                                  columns: [id, x]
+                                            CROSS __qdb_outer_ref__0
+                                              Aggregate
+                                                keys: [k AS __qdb_outer_ref__0_k]
+                                                values: []
+                                                Scan
+                                                  table: orders
+                                                  columns: [k]
+                                        LEFT r
+                                          keys: [r.k = t.x, r.k = t.__qdb_outer_ref__0_k]
+                                          Scan
+                                            table: refunds
+                                            columns: [id, k]
                             """);
         });
     }
@@ -4010,7 +4057,6 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                     .returns(nextTwo);
             assertQuery("SELECT o.id, d.x FROM o JOIN LATERAL (SELECT x FROM (SELECT x, k FROM t ORDER BY x) WHERE x > o.id LIMIT 2) d ORDER BY o.id, d.x")
                     .noLeakCheck()
-                    .expectSize()
                     .returns(nextTwo);
         });
     }
@@ -4072,7 +4118,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                             """, """
                             k\ts
                             1\t1
-                            """);
+                            """, isFullFat, true);
                     assertQueryReturns(compiler, """
                             SELECT m.k, l.s FROM m
                             INNER JOIN LATERAL (SELECT sum(v) s FROM s WHERE s.k = m.k LIMIT m.k - 1) l ON m.k > 0 ORDER BY m.k

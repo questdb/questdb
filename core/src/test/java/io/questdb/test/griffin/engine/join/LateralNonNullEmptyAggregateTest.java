@@ -685,7 +685,6 @@ public class LateralNonNullEmptyAggregateTest extends AbstractCairoTest {
                     ) l ORDER BY a.k
                     """)
                     .noLeakCheck()
-                    .expectSize()
                     .returns("""
                             k\to\th
                             1\tfalse\t155.94336875296912
@@ -698,7 +697,6 @@ public class LateralNonNullEmptyAggregateTest extends AbstractCairoTest {
                     ) l ORDER BY a.k
                     """)
                     .noLeakCheck()
-                    .expectSize()
                     .returns("""
                             k\td
                             1\t311.88673750593824
@@ -711,7 +709,6 @@ public class LateralNonNullEmptyAggregateTest extends AbstractCairoTest {
                     ) l ORDER BY a.k
                     """)
                     .noLeakCheck()
-                    .expectSize()
                     .returns("""
                             k\td
                             1\t311.88673750593824
@@ -724,7 +721,6 @@ public class LateralNonNullEmptyAggregateTest extends AbstractCairoTest {
                     ) l ORDER BY a.k
                     """)
                     .noLeakCheck()
-                    .expectSize()
                     .returns("""
                             k\ts\to
                             1\t8\tfalse
@@ -737,7 +733,6 @@ public class LateralNonNullEmptyAggregateTest extends AbstractCairoTest {
                     ) l ORDER BY a.k
                     """)
                     .noLeakCheck()
-                    .expectSize()
                     .returns("""
                             k\td
                             1\t4
