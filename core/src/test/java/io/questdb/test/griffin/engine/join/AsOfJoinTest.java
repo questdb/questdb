@@ -3134,21 +3134,25 @@ public class AsOfJoinTest extends AbstractCairoTest {
         // As testAsOfJoinOnKeysSharingSlaveColumnWhereMatchesMaterializedJoin, for a TIMESTAMP and a
         // TIMESTAMP_NS column that share q.k (tested as both TIMESTAMP_NS and TIMESTAMP). Of one
         // master table, a WHERE clause that drops the unmatched master rows filters them as their keys
-        // compare them. Of two master tables, it filters the rows of their join. The keys hold NULL, a TIMESTAMP past the TIMESTAMP_NS range, 2^60 micros
-        // (which wraps to LONG_NULL in 64-bit nanos), and 2^61 micros (which wraps to 0 in 64-bit nanos).
+        // compare them. Of two master tables, it keys their INNER or CROSS join and filters the rows of their LEFT
+        // join. The keys hold NULL, a TIMESTAMP past the TIMESTAMP_NS range, 2^60 micros (which wraps to LONG_NULL in
+        // 64-bit nanos), and 2^61 micros (which wraps to 0 in 64-bit nanos).
         assertMemoryLeak(() -> {
-            // join, the master columns that share q.k, whether the ASOF or LT join keys q.k on both
+            final String filter = "__timestamp_key_eq\\(";
+            final String key = "condition: .*(u\\.n=t\\.m|t\\.m=u\\.n)";
+            // join, the master columns that share q.k, whether the ASOF or LT join keys q.k on both, the equality of
+            // the two columns in the plan when the WHERE clause drops the unmatched master rows
             final String[][] joins = {
-                    {"t ASOF JOIN q ON t.m = q.k AND t.n = q.k", "t.m, t.n", "true"},
-                    {"t LT JOIN q ON t.m = q.k AND t.n = q.k", "t.m, t.n", "true"},
-                    {"t ASOF JOIN q ON t.n = q.k AND t.m = q.k TOLERANCE 30s", "t.m, t.n", "true"},
-                    {"t ASOF JOIN (SELECT * FROM q WHERE id % 3 <> 0) q ON t.m = q.k AND t.n = q.k", "t.m, t.n", "true"},
-                    {"t JOIN u ON t.id = u.id ASOF JOIN q ON t.m = q.k AND u.n = q.k", "t.m, u.n", "true"},
-                    {"t JOIN u ON t.id = u.id LT JOIN q ON u.n = q.k AND t.m = q.k", "t.m, u.n", "true"},
-                    {"t CROSS JOIN u ASOF JOIN q ON t.m = q.k AND u.n = q.k", "t.m, u.n", "true"},
-                    {"t LEFT JOIN u ON t.id = u.id ASOF JOIN q ON t.m = q.k AND u.n = q.k", "t.m, u.n", "true"},
+                    {"t ASOF JOIN q ON t.m = q.k AND t.n = q.k", "t.m, t.n", "true", filter},
+                    {"t LT JOIN q ON t.m = q.k AND t.n = q.k", "t.m, t.n", "true", filter},
+                    {"t ASOF JOIN q ON t.n = q.k AND t.m = q.k TOLERANCE 30s", "t.m, t.n", "true", filter},
+                    {"t ASOF JOIN (SELECT * FROM q WHERE id % 3 <> 0) q ON t.m = q.k AND t.n = q.k", "t.m, t.n", "true", filter},
+                    {"t JOIN u ON t.id = u.id ASOF JOIN q ON t.m = q.k AND u.n = q.k", "t.m, u.n", "true", key},
+                    {"t JOIN u ON t.id = u.id LT JOIN q ON u.n = q.k AND t.m = q.k", "t.m, u.n", "true", key},
+                    {"t CROSS JOIN u ASOF JOIN q ON t.m = q.k AND u.n = q.k", "t.m, u.n", "true", key},
+                    {"t LEFT JOIN u ON t.id = u.id ASOF JOIN q ON t.m = q.k AND u.n = q.k", "t.m, u.n", "true", filter},
                     // the INNER join key enforces the equality, so the ASOF join keeps one key either way
-                    {"t JOIN u ON t.id = u.id AND u.n = t.m ASOF JOIN q ON t.m = q.k AND u.n = q.k", "t.m, u.n", "false"},
+                    {"t JOIN u ON t.id = u.id AND u.n = t.m ASOF JOIN q ON t.m = q.k AND u.n = q.k", "t.m, u.n", "false", filter},
             };
             // condition, whether it drops every unmatched master row
             final String[][] wheres = {
@@ -3186,7 +3190,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                         TestUtils.assertEquals(query, sortedRows("SELECT * FROM ref WHERE " + refWhere), sortedRows(query));
                         final boolean isKeyRepeated = Boolean.parseBoolean(join[2]);
                         final boolean isFiltered = isKeyRepeated && Boolean.parseBoolean(where[1]);
-                        assertRepeatedKeyPlan(query, "__timestamp_key_eq\\(", isFiltered, isKeyRepeated && !isFiltered ? 1 : 0);
+                        assertRepeatedKeyPlan(query, isFiltered ? join[3] : filter, isFiltered, isKeyRepeated && !isFiltered ? 1 : 0);
                     }
                 }
             }
@@ -6635,7 +6639,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
     @Test
     public void testAsOfJoinWhereEqualityReadsCrossJoinedTable() throws Exception {
         // The WHERE equality reads the ASOF/LT slave and a table CROSS-joined before it.
-        // The CROSS-joined table runs after the ASOF join, so the filter must sit above both.
+        // The CROSS-joined table runs after the ASOF join, so the equality keys its join.
         assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("CREATE TABLE ta (ts #TIMESTAMP, x INT, k INT) TIMESTAMP(ts)", leftTableTimestampType.getTypeName());
             execute("INSERT INTO ta VALUES ('2024-01-01T00:00:02.000000Z', 10, 1)");
@@ -6650,7 +6654,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     """;
             assertQuery("SELECT ta.x, f1.a1, td.v FROM ta CROSS JOIN f1 ASOF JOIN td ON (k) WHERE td.k = f1.a1 ORDER BY a1")
                     .noLeakCheck()
-                    .withPlanContaining("Filter filter: td.k=f1.a1")
+                    .withPlanContaining("condition: f1.a1=td.k", "condition: td.k=ta.k")
                     .returns(expected);
             assertQuery("SELECT ta.x, f1.a1, td.v FROM ta CROSS JOIN f1 LT JOIN td ON (k) WHERE td.k = f1.a1 ORDER BY a1")
                     .noLeakCheck()
@@ -7694,9 +7698,10 @@ public class AsOfJoinTest extends AbstractCairoTest {
     @Test
     public void testJoinOnSlaveTimestampSharedByMasterColumns() throws Exception {
         // s.k, a copy of the designated timestamp of s, pairs with two master columns of different types, or of
-        // two master tables. WHERE s.l > 0 drops the unmatched master rows, so the equality of the two columns
-        // filters them, and the join keeps one key. The join rejects the designated timestamp itself at a key
-        // position next to another, with the WHERE clause too. Rows checked with DuckDB.
+        // two master tables. WHERE s.l > 0 drops the unmatched master rows, so the equality of the two columns filters
+        // them, or keys the join of the two tables, and the ASOF or LT join keeps one key. The join rejects the
+        // designated timestamp itself at a key position next to another, with the WHERE clause too. Rows checked with
+        // DuckDB.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE m (id INT, n TIMESTAMP_NS, x TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts)");
             execute("""
@@ -7732,7 +7737,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
                 assertQuery(twoTables.replace("#JOIN", join) + " WHERE s.l > 0")
                         .noLeakCheck()
                         .noRandomAccess()
-                        .withPlanContaining("__timestamp_key_eq(m.x,y.n)")
+                        .withPlanContaining("condition: s.k=m.x", "condition: y.id=m.id and y.n=m.x")
                         .returns(expected);
                 assertQuery(oneTable.replace("#JOIN", join))
                         .noLeakCheck()

@@ -27,6 +27,8 @@ package io.questdb.griffin.optimiser;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.TableAccessInfo;
 import io.questdb.griffin.CallBinder;
+import io.questdb.griffin.CharacterStore;
+import io.questdb.griffin.CharacterStoreEntry;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -39,6 +41,7 @@ import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.DomainReadPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.JoinInput;
+import io.questdb.griffin.plan.logical.JoinNullExtension;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
@@ -61,6 +64,7 @@ import org.jetbrains.annotations.Nullable;
  */
 final class OptimiserContext implements Mutable {
     private final CallBinder callBinder;
+    private final CharacterStore characterStore;
     private final TableFunctionSources functionSources;
     private final BoundExpressionRewriter rewriter;
     private final PlanNodePools planNodes;
@@ -77,8 +81,10 @@ final class OptimiserContext implements Mutable {
             CallBinder callBinder,
             TableFunctionSources functionSources,
             PlanNodePools planNodes,
-            PlanTables planTables
+            PlanTables planTables,
+            CharacterStore characterStore
     ) {
+        this.characterStore = characterStore;
         this.planNodes = planNodes;
         this.planTables = planTables;
         this.rewriter = rewriter;
@@ -285,6 +291,38 @@ final class OptimiserContext implements Mutable {
      */
     FunctionExpression rebindWindow(FunctionExpression call, WindowSpec spec, OutputSchema input) throws SqlException {
         return callBinder.rebindWindow(call, spec, input, executionContext);
+    }
+
+    /**
+     * The name of the column of a join's {@code output}, qualified by the input it comes from.
+     */
+    CharSequence joinedName(OutputSchema output, int columnId) {
+        final int index = output.getColumnIndexById(columnId);
+        return qualifiedName(output.getColumnQualifier(index), output.getColumnName(index));
+    }
+
+    /**
+     * Records that the ON residual of the outer step decides its NULL extension, see
+     * {@link JoinNullExtension#BY_ON_RESIDUAL}: the keys of the step hold for every row the steps after it keep. An ON
+     * clause without a residual matches every pair of rows.
+     */
+    void nullExtendByOnResidual(JoinInput step) {
+        if (step.getOnResidual() == null) {
+            step.setOnResidual(planNodes.constants.next().ofBoolean(true, step.getPosition()));
+        }
+        step.setNullExtension(JoinNullExtension.BY_ON_RESIDUAL);
+    }
+
+    /**
+     * The name under the qualifier, as a join condition prints it.
+     */
+    CharSequence qualifiedName(CharSequence qualifier, CharSequence name) {
+        if (qualifier == null) {
+            return name;
+        }
+        final CharacterStoreEntry entry = characterStore.newEntry();
+        entry.put(qualifier).put('.').put(name);
+        return entry.toImmutable();
     }
 
     /**

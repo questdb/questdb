@@ -187,8 +187,9 @@ public final class JoinInput implements PlanFactSource {
      * else carries, {@link BuildSide#MASTER} as soon as it plans the step; for any other INNER step once it settles the
      * input that drives it, {@link BuildSide#FIXED_MASTER} when a consumer reads the order of its master, else the input
      * proven never to hold more rows than the other, or the smaller one at execution when the master supports random
-     * access, {@link BuildSide#SMALLER}, else the slave; for a FULL step whose master supports random access, the
-     * smaller one at execution, else the slave. Null for a step of another algorithm or kind, and for an INNER step
+     * access, {@link BuildSide#SMALLER}, else the slave; for an outer step whose factory can hash its master, see
+     * {@link PlanToFactoryRules#isOuterMasterHashable}, the smaller one at execution when that master supports random
+     * access, else the slave. Null for a step of another algorithm or kind, and for an INNER step
      * operator planning has not settled. Read only once operator planning settled it, see {@link #isAlgorithmDecided}.
      */
     public BuildSide getBuildSide() {
@@ -351,7 +352,7 @@ public final class JoinInput implements PlanFactSource {
      * The predicate over the slave row that an INNER light hash join step evaluates on the rows its keys match, which
      * operator planning records: the leading conjuncts of the filter over the rows the step joins that read nothing but
      * slave columns and master columns that a key equates with a slave column of the same values, see
-     * {@link LogicalPlans#isKeyValueType}, with those slave columns in place of the master columns. The step evaluates
+     * {@link LogicalPlans#isKeyMatchType}, with those slave columns in place of the master columns. The step evaluates
      * it once per slave row when it hashes its master. Null for a step without such conjuncts and for any other step.
      */
     public BoundExpression getSlaveFilter() {
@@ -361,7 +362,7 @@ public final class JoinInput implements PlanFactSource {
 
     /**
      * The predicate over the slave row that the slave columns of the keys all hold the values a NULL record reads for
-     * them, see {@link JoinNullExtension#BY_ON_RESIDUAL}, which operator planning records for a FULL step that
+     * them, see {@link JoinNullExtension#BY_ON_RESIDUAL}, which operator planning records for a RIGHT or FULL step that
      * NULL-extends its rows by its ON residual and may hash its master, see {@link PlanToFactoryRules#isSlaveNullKeyChecked};
      * null for any other step.
      */

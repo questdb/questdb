@@ -442,11 +442,6 @@ final class DecorrelationContext implements Mutable {
         return LogicalPlans.lastMasterNullingStep(master) > LogicalPlans.orderedSteps(master).indexOf(step());
     }
 
-    CharSequence joinedName(OutputSchema output, int columnId) {
-        final int index = output.getColumnIndexById(columnId);
-        return qualifiedName(output.getColumnQualifier(index), output.getColumnName(index));
-    }
-
     /**
      * Loads {@link #substitution} with the mapping above {@code base}: each outer column to its mapped column.
      */
@@ -483,7 +478,7 @@ final class DecorrelationContext implements Mutable {
     CharSequence masterColumnName(int outerId) {
         final OutputSchema output = master.getOutput();
         final int index = output.getColumnIndexById(masterColumn(outerId));
-        return qualifiedName(output.getColumnQualifier(index), output.getColumnName(index));
+        return context.qualifiedName(output.getColumnQualifier(index), output.getColumnName(index));
     }
 
     /**
@@ -560,15 +555,6 @@ final class DecorrelationContext implements Mutable {
 
     void putOuterAlias(int outerId, int columnId) {
         outerAliases.put(outerId, columnId);
-    }
-
-    CharSequence qualifiedName(CharSequence qualifier, CharSequence name) {
-        if (qualifier == null) {
-            return name;
-        }
-        final CharacterStoreEntry entry = characterStore.newEntry();
-        entry.put(qualifier).put('.').put(name);
-        return entry.toImmutable();
     }
 
     /**

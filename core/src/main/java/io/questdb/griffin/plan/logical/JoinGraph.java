@@ -36,7 +36,7 @@ import org.jetbrains.annotations.TestOnly;
 /**
  * What binding knows about a join of more than two inputs and leaves for the optimiser to order: per input, the inputs
  * it waits for and the equalities that key it ({@link JoinDependency}, null for none), among them those a later INNER
- * input implies for an outer input, see {@link JoinEquality#getReplacedKey}; the ordering constraints and
+ * input implies for an outer input, see {@link JoinEquality#isImplied}; the ordering constraints and
  * lateral dependencies the join semantics impose, as parent and child input pairs; the inputs held until nothing
  * else is ready; whether the first input leads the order; and the bound filter conjuncts the order places, each with the inputs whose ON clause
  * states it, -1 for WHERE, and the constant conjuncts, each with the inner input whose ON clause states it, see
