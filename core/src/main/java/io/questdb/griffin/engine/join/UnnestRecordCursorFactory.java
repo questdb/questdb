@@ -158,18 +158,7 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory {
         CairoException.rethrowCleanupFailure(failure);
     }
 
-    /**
-     * The rows UNNEST returns for the base row: one for each element of the longest array of the sources.
-     */
-    static int countSources(ObjList<UnnestSource> sources, Record baseRecord) {
-        int maxArrayLen = 0;
-        for (int i = 0, n = sources.size(); i < n; i++) {
-            maxArrayLen = Math.max(maxArrayLen, sources.getQuick(i).count(baseRecord));
-        }
-        return maxArrayLen;
-    }
-
-    private static @Nullable Throwable clearSourcesBestEffort(@Nullable Throwable failure, ObjList<UnnestSource> sources) {
+    static @Nullable Throwable clearSourcesBestEffort(@Nullable Throwable failure, ObjList<UnnestSource> sources) {
         for (int i = 0, n = sources.size(); i < n; i++) {
             try {
                 sources.getQuick(i).clear();
@@ -182,6 +171,17 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory {
             }
         }
         return failure;
+    }
+
+    /**
+     * The rows UNNEST returns for the base row: one for each element of the longest array of the sources.
+     */
+    static int countSources(ObjList<UnnestSource> sources, Record baseRecord) {
+        int maxArrayLen = 0;
+        for (int i = 0, n = sources.size(); i < n; i++) {
+            maxArrayLen = Math.max(maxArrayLen, sources.getQuick(i).count(baseRecord));
+        }
+        return maxArrayLen;
     }
 
     private static class UnnestRecordCursor implements NoRandomAccessRecordCursor {

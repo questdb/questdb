@@ -772,13 +772,13 @@ public final class LogicalPlans {
     }
 
     /**
-     * True when every step of the join emits rows in its master's order: inner, cross and left outer joins.
+     * True when every step of the join emits rows in its master's order: inner, cross and left outer joins, and UNNEST.
      */
     public static boolean isMasterOrderPreserved(JoinPlan join) {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         for (int i = 1, n = ordered.size(); i < n; i++) {
             final JoinKind joinType = ordered.getQuick(i).getJoinType();
-            if (joinType != JoinKind.INNER && joinType != JoinKind.CROSS && joinType != JoinKind.LEFT_OUTER) {
+            if (joinType != JoinKind.INNER && joinType != JoinKind.CROSS && joinType != JoinKind.LEFT_OUTER && joinType != JoinKind.UNNEST) {
                 return false;
             }
         }
@@ -816,17 +816,24 @@ public final class LogicalPlans {
     public static boolean isMasterRowPreserved(JoinPlan join) {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         for (int i = 1, n = ordered.size(); i < n; i++) {
-            final JoinInput step = ordered.getQuick(i);
-            final boolean isPreserved = switch (step.getJoinType()) {
-                case LEFT_OUTER, ASOF, LT -> true;
-                case CROSS -> isResultStable(step.getInput(), false, null);
-                default -> false;
-            };
-            if (!isPreserved || step.getPostJoinFilter() != null) {
+            if (!isMasterRowPreserved(ordered.getQuick(i))) {
                 return false;
             }
         }
         return true;
+    }
+
+    /**
+     * True when the join step emits at least one row for each row of its master, unless it emits none at all, see
+     * {@link #isMasterRowPreserved(JoinPlan)}.
+     */
+    public static boolean isMasterRowPreserved(JoinInput step) {
+        final boolean isPreserved = switch (step.getJoinType()) {
+            case LEFT_OUTER, ASOF, LT -> true;
+            case CROSS -> isResultStable(step.getInput(), false, null);
+            default -> false;
+        };
+        return isPreserved && step.getPostJoinFilter() == null;
     }
 
     /**

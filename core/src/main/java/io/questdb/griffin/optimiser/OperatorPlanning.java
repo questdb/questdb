@@ -1238,7 +1238,8 @@ final class OperatorPlanning implements Mutable {
     /**
      * Decides whether the LIMIT reads the last rows of the join under it from a growing suffix of the join's master
      * rows, see {@link LimitPlan.Application#MASTER_SUFFIX}, and has the master scan return them, see
-     * {@link ScanPlan#readMasterSuffix}: from its parallel filter, or from its page frames, read last one first. The
+     * {@link ScanPlan#readMasterSuffix}: from its parallel filter, which counts the rows of an UNNEST step as it
+     * filters, see {@link ScanPlan#getCountedUnnest}, or from its page frames, read last one first. The
      * filter of a join that emits a row for each master row stops by itself at the plain count order planning gave it,
      * so the LIMIT applies over that join as over any input. The LIMIT reads the rows of each master row together, in
      * master order, from every step of the join, so it fixes the master side of every light INNER hash join step. Over a
@@ -1263,7 +1264,7 @@ final class OperatorPlanning implements Mutable {
         if (filter != null && filter.isParallel()) {
             isSuffixRead = isOrdered && !isPlainLimit && (isPageFrames || scan.getLimitLo() == limit.getLo() && limit.getHi() == null);
             if (!isSuffixRead && !isPlainLimit) {
-                scan.readMasterSuffix(null);
+                scan.readMasterSuffix(null, null);
             }
         } else if (filter == FilterPlan.Algorithm.SERIAL) {
             isSuffixRead = isOrdered && isPageFrames && LogicalPlans.isStableWithinExecution(scan.getResidual());
@@ -1275,7 +1276,7 @@ final class OperatorPlanning implements Mutable {
             }
         }
         if (proof.pinIf(isSuffixRead)) {
-            scan.readMasterSuffix(limit);
+            scan.readMasterSuffix(limit, PlanToFactoryRules.countedUnnest(join, scan));
         }
         return isSuffixRead;
     }

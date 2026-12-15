@@ -21,6 +21,7 @@
  *  limitations under the License.
  *
  ******************************************************************************/
+
 package io.questdb.griffin.engine.table;
 
 import io.questdb.cairo.sql.RecordCursor;

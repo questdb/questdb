@@ -46,6 +46,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Rows;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 /**
@@ -65,6 +66,9 @@ import org.jetbrains.annotations.TestOnly;
  * A negative LIMIT over a join whose master the cursor reads goes on to older rows through {@link #readOlderRows()},
  * and returns to the rows it keeps through {@link #readRows(DirectLongList)}. The frame sequence reads the frames last
  * to first in scan order, so a frame with a higher index holds older rows.
+ * <p>
+ * Over an {@link AsyncFilterFanOut}, the LIMIT counts the rows the query returns above the scan, and the cursor returns
+ * the last rows that pass the filter and return as many of them, without the ones that return none.
  */
 class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRecordCursorFactory.RecordFreer, LastRowsCursor {
     private static final Log LOG = LogFactory.getLog(AsyncFilteredNegativeLimitRecordCursor.class);
@@ -76,6 +80,7 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
     private final PageFrameMemoryPool frameMemoryPool;
     private final boolean hasDescendingOrder;
     private final PageFrameMemoryRecord record;
+    private AsyncFilterFanOut fanOut;
     private int frameIndex;
     private int frameLimit;
     private PageFrameSequence<?> frameSequence;
@@ -95,6 +100,7 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
     private int olderFramesLeft;
     private long olderLastFrameRowLimit;
     private PageFrameMemoryRecord recordB;
+    // The rows read so far that count toward the limit: the buffered rows, or the rows they return above the scan.
     private long rowCount;
     // The buffered rows the cursor returns end at rowHi.
     private long rowHi;
@@ -376,6 +382,30 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
         }
     }
 
+    /**
+     * Buffers the rows of the frame that return rows above the scan, up to the one that completes the limit, and
+     * returns how many rows above the scan they return.
+     */
+    private long collectFanOutRows(PageFrameReduceTask task) {
+        final DirectLongList frameRows = task.getFilteredRows();
+        final long frameSize = frameRows.size();
+        final long frameStartRowCount = rowCount;
+        if (task.isFanOutCounted()) {
+            for (long i = 0; i < frameSize && rowCount < rowLimit; i += 2) {
+                rows.set(--rowIndex, Rows.toRowID(frameIndex, frameRows.get(i)));
+                rowCount += frameRows.get(i + 1);
+            }
+            fanOut.setRemainingRowLimit(rowLimit - rowCount);
+        } else if (frameSize > 0) {
+            if (fanOut.isCounting()) {
+                frameSequence.awaitInFlightTasks();
+                fanOut.stopWorkers();
+            }
+            countFanOutRows(task.getFrameMemory(), frameRows);
+        }
+        return rowCount - frameStartRowCount;
+    }
+
     private void collectOlderFrame(boolean forceCollect) {
         if (olderFrameCursor > -1) {
             frameSequence.collect(olderFrameCursor, forceCollect);
@@ -383,6 +413,51 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
             olderFrameRowIndex = olderFrameRowHi - olderFrameRowLo;
             // The record reads the page frame memory of the task, which is no longer ours.
             record.clear();
+        }
+    }
+
+    /**
+     * Buffers the last filtered rows of the frame, up to the limit, and returns how many rows the filter kept.
+     */
+    private long collectRows(DirectLongList frameRows) {
+        final long frameRowCount = frameRows.size();
+        if (frameRowCount > 0) {
+            final long frameStartRowCount = rowCount;
+            if (hasDescendingOrder) {
+                for (long i = 0; i < frameRowCount && rowCount < rowLimit; i++, rowCount++) {
+                    rows.set(--rowIndex, Rows.toRowID(frameIndex, frameRows.get(i)));
+                }
+            } else {
+                for (long i = frameRowCount - 1; i > -1 && rowCount < rowLimit; i--, rowCount++) {
+                    rows.set(--rowIndex, Rows.toRowID(frameIndex, frameRows.get(i)));
+                }
+            }
+            hasOlderRows = rowCount - frameStartRowCount < frameRowCount || frameIndex < frameLimit;
+        }
+        return frameRowCount;
+    }
+
+    /**
+     * Buffers rows as {@link #collectFanOutRows} does, of a frame whose filtered rows no thread counted.
+     */
+    private void countFanOutRows(PageFrameMemory frameMemory, DirectLongList frameRows) {
+        final RecordFanOut ownerFanOut = fanOut.getOwnerFanOut();
+        final SqlExecutionCircuitBreaker circuitBreaker = frameSequence.getCircuitBreaker();
+        final long frameRowCount = frameRows.size();
+        record.init(frameMemory);
+        try {
+            for (long i = 0; i < frameRowCount && rowCount < rowLimit; i++) {
+                circuitBreaker.statefulThrowExceptionIfTripped();
+                final long localRow = frameRows.get(hasDescendingOrder ? i : frameRowCount - 1 - i);
+                record.setRowIndex(localRow);
+                final long rowFanOut = ownerFanOut.getFanOut(record);
+                if (rowFanOut > 0) {
+                    rows.set(--rowIndex, Rows.toRowID(frameIndex, localRow));
+                    rowCount += rowFanOut;
+                }
+            }
+        } finally {
+            ownerFanOut.releaseOversizedBuffers();
         }
     }
 
@@ -406,34 +481,20 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
                             .$(", cursor=").$(cursor)
                             .I$();
 
-                    if (task.hasError()) {
+                    if (task.hasImmediateError()) {
                         throw task.buildError();
                     }
 
                     final boolean isFrameActive = frameSequence.isActive();
                     allFramesActive &= isFrameActive;
-                    final DirectLongList frameRows = task.getFilteredRows();
-                    final long frameRowCount = frameRows.size();
                     frameIndex = task.getFrameIndex();
-                    dispatchLimit.onFrameCollected(isFrameActive ? frameRowCount : 0, frameSequence.getFrameRowCount(frameIndex));
-
-                    if (frameRowCount > 0 && isFrameActive) {
-                        final long frameStartRowCount = rowCount;
-                        // Copy rows into the buffer.
-                        if (hasDescendingOrder) {
-                            for (long i = 0; i < frameRowCount && rowCount < rowLimit; i++, rowCount++) {
-                                rows.set(--rowIndex, Rows.toRowID(frameIndex, frameRows.get(i)));
-                            }
-                        } else {
-                            for (long i = frameRowCount - 1; i > -1 && rowCount < rowLimit; i--, rowCount++) {
-                                rows.set(--rowIndex, Rows.toRowID(frameIndex, frameRows.get(i)));
-                            }
-                        }
-
-                        hasOlderRows = rowCount - frameStartRowCount < frameRowCount || frameIndex < frameLimit;
-                    }
+                    final long foundRowCount = !isFrameActive ? 0 : fanOut != null ? collectFanOutRows(task) : collectRows(task.getFilteredRows());
+                    dispatchLimit.onFrameCollected(foundRowCount, frameSequence.getFrameRowCount(frameIndex));
 
                     final boolean isLimitReached = rowCount >= rowLimit;
+                    if (isFrameActive && !isLimitReached && task.hasDeferredFrameError()) {
+                        throw task.buildError();
+                    }
                     frameSequence.collect(cursor, isLimitReached);
                     if (isLimitReached) {
                         // The frames past the limit hold no row the query returns, nor an error it reports.
@@ -454,6 +515,9 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
             throw buildInterruptionException();
         }
         cancelTasks();
+        if (fanOut != null) {
+            fanOut.clear();
+        }
         rowLo = rowIndex;
         rowHi = rows.getCapacity();
     }
@@ -528,6 +592,11 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
     }
 
     private int nextDispatchLimit(int taskCount) {
+        if (fanOut != null && frameIndex == -1) {
+            // counting the rows above may parse large values, so the last frame alone tells first whether the read
+            // needs older ones
+            return Math.min(dispatchLimit.getInitialLimit(), 1);
+        }
         return dispatchLimit.get(taskCount, frameSequence.getUpcomingAverageFrameRowCount(dispatchLimit.getInitialLimit()));
     }
 
@@ -578,11 +647,15 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
         return nextDispatchLimit(AdaptiveDispatchLimit.UNKNOWN_TASK_COUNT);
     }
 
-    void of(PageFrameSequence<?> frameSequence, long rowLimit, DirectLongList negativeLimitRows) {
+    /**
+     * {@code fanOut}: the fan-out of the sequence's atom, or null, see {@link AsyncFilterFanOut#setRowLimit}.
+     */
+    void of(PageFrameSequence<?> frameSequence, long rowLimit, DirectLongList negativeLimitRows, @Nullable AsyncFilterFanOut fanOut) {
         this.isOpen = true;
         this.frameSequence = frameSequence;
         this.frameLimit = -1;
         this.rows = negativeLimitRows;
+        this.fanOut = fanOut;
         olderFrameCursor = -1;
         olderFrameCount = 0;
         olderFramesLeft = 0;

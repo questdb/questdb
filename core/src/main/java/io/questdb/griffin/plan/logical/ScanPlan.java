@@ -69,6 +69,7 @@ public final class ScanPlan extends LeafPlan {
     private final IntList sourceColumnIndexes = new IntList();
     private final LongList staticIntervals = new LongList();
     private AccessPath accessPath;
+    private UnnestSpec countedUnnest;
     private int depth;
     private boolean hasDelta;
     private int hints;
@@ -157,6 +158,7 @@ public final class ScanPlan extends LeafPlan {
         indexRead = IndexRead.NONE;
         intervalScan = IntervalScan.NONE;
         staticIntervals.clear();
+        countedUnnest = null;
         isMasterSuffixRead = false;
         isTimestampDropped = false;
         joinIntervalStep = null;
@@ -203,6 +205,17 @@ public final class ScanPlan extends LeafPlan {
             authorizedColumnIndexes.add((int) authorizedColumns.getQuick(i));
         }
         return authorizedColumnIndexes;
+    }
+
+    /**
+     * The UNNEST step of the join whose master the scan is, for which the parallel filter over the scan counts the
+     * rows of each master row it keeps, so that the LIMIT the scan is read for as {@link #isMasterSuffixRead} says
+     * reads just the last master rows that join its rows, see {@link PlanToFactoryRules#countedUnnest}. Null when the
+     * filter counts its own rows.
+     */
+    public @Nullable UnnestSpec getCountedUnnest() {
+        checkAccessPath("ScanPlan.countedUnnest");
+        return countedUnnest;
     }
 
     /**
@@ -726,9 +739,10 @@ public final class ScanPlan extends LeafPlan {
 
     /**
      * Has the LIMIT over the join whose master the scan is read the scan as {@link #isMasterSuffixRead} says, or, when
-     * {@code limit} is null, read every row of it.
+     * {@code limit} is null, read every row of it. {@code countedUnnest}: see {@link #getCountedUnnest()}.
      */
-    public void readMasterSuffix(@Nullable LimitPlan limit) {
+    public void readMasterSuffix(@Nullable LimitPlan limit, @Nullable UnnestSpec countedUnnest) {
+        this.countedUnnest = countedUnnest;
         isMasterSuffixRead = limit != null;
         limitLo = limit != null ? limit.getLo() : null;
         limitHi = limit != null ? limit.getHi() : null;
@@ -895,6 +909,7 @@ public final class ScanPlan extends LeafPlan {
         visitor.facts("requestedOrder", requestedOrder.getDirections());
         visitor.facts("sourceColumnIndexes", sourceColumnIndexes);
         visitor.fact("accessPath", accessPath);
+        visitor.reference("countedUnnest", countedUnnest);
         visitor.fact("depth", depth);
         visitor.fact("hasDelta", hasDelta);
         visitor.fact("hints", hints);

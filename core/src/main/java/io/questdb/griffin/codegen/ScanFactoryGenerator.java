@@ -997,7 +997,7 @@ final class ScanFactoryGenerator {
                 // AsyncFilteredRecordCursorFactory consumes baseScan, filter, workerFilters, and limit on entry.
                 scanDelegate = new AsyncFilteredRecordCursorFactory(engine, configuration,
                         messageBus, baseScan, filter, filterColumnIndexes, reduceTaskFactory, workerFilters,
-                        limit, limitPosition, workerCount, isPreTouchEnabled);
+                        limit, limitPosition, workerCount, isPreTouchEnabled, null);
             }
             final RecordCursorFactory ownedIndex = indexDelegate;
             final RecordCursorFactory ownedCovering = coveringDelegate;
@@ -1036,7 +1036,7 @@ final class ScanFactoryGenerator {
         }
         return new AsyncFilteredRecordCursorFactory(engine, configuration, messageBus,
                 adaptive, filter, filterColumnIndexes, reduceTaskFactory, workerFilters, limit, limitPosition,
-                workerCount, isPreTouchEnabled);
+                workerCount, isPreTouchEnabled, null);
     }
 
     /**

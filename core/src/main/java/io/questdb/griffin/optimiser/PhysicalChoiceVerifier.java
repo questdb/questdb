@@ -274,8 +274,9 @@ final class PhysicalChoiceVerifier {
     private static boolean isMasterSuffixConsistent(LimitPlan limit) {
         final ScanPlan scan = PlanToFactoryRules.masterSuffixScan(limit);
         if (limit.getApplication() == LimitPlan.Application.MASTER_SUFFIX) {
+            final JoinPlan join = PlanToFactoryRules.masterSuffixJoin(limit);
             return scan != null && scan.isMasterSuffixRead() && scan.getLimitLo() == limit.getLo() && scan.getLimitHi() == limit.getHi()
-                    && !OperatorPlanning.isMasterOrderLost(PlanToFactoryRules.masterSuffixJoin(limit));
+                    && scan.getCountedUnnest() == PlanToFactoryRules.countedUnnest(join, scan) && !OperatorPlanning.isMasterOrderLost(join);
         }
         return scan == null || !scan.isMasterSuffixRead() && (scan.getFilterLimit() == null || scan.getResidualAlgorithm() == null
                 || !scan.getResidualAlgorithm().isParallel() || LogicalPlans.isMasterRowPreserved(PlanToFactoryRules.masterSuffixJoin(limit)));

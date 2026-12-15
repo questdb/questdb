@@ -211,7 +211,8 @@ public class AsyncFilterFactoryConstructorTest extends AbstractCairoTest {
                     null,
                     0,
                     1,
-                    false
+                    false,
+                    null
             );
         }
         // The Java filter path takes neither the compiled filters nor the bind variable functions, so
@@ -231,7 +232,8 @@ public class AsyncFilterFactoryConstructorTest extends AbstractCairoTest {
                 null,
                 0,
                 1,
-                false
+                false,
+                null
         );
     }
 
