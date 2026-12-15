@@ -179,7 +179,7 @@ public final class SqlOptimiser implements Mutable {
         // The endpoint LIMIT reads the input that the merge leaves, a table read through at most a filter.
         passes.add(new TimestampEndpointLimit(constants, limits, sorts));
         passes.add(new NegativeLimitReversal(constants, sorts, tmpIndexes, tmpPlans));
-        passes.add(new GuardedReadSplit(context, planNodes, copier));
+        passes.add(new GuardedReadSplit(configuration, context, planNodes, copier));
         passes.add(new OrderPlanning(configuration, functionFactoryCache, columnIds));
         operatorPlanning = new OperatorPlanning(configuration, context, planNodes);
         accessPathPlanning = new AccessPathPlanning(configuration, context, operatorPlanning, tmpConjuncts, tmpExpressions, tmpKeys, tmpValues);

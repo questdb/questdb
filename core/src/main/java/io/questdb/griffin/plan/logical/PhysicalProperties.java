@@ -1162,7 +1162,8 @@ public final class PhysicalProperties {
         final int filtered = derive(read.getFiltered(), null);
         final int open = derive(read.getOpen(), null);
         final ScanDirection direction = direction(open);
-        return computed(and(capability(filtered, RANDOM_ACCESS), capability(open, RANDOM_ACCESS)),
+        return properties(and(capability(filtered, RANDOM_ACCESS), capability(open, RANDOM_ACCESS)),
+                and(capability(filtered, PAGE_FRAMES), capability(open, PAGE_FRAMES)), Capability.NO, Capability.NO,
                 direction(filtered) == direction ? direction
                         : direction == ScanDirection.UNKNOWN || direction(filtered) == ScanDirection.UNKNOWN ? ScanDirection.UNKNOWN : ScanDirection.OTHER);
     }

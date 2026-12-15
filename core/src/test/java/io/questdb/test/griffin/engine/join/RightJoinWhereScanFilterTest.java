@@ -942,14 +942,15 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                         .withPlanNotContaining("Filter filter: t0.c=1")
                         .returns("count\n2\n");
             }
-            // the WHERE on the LATEST ON key moves into the join level, where its copy filters the rows
-            // that LATEST ON picked: b, matched with t2 rows 0 and 1
+            // the WHERE on the LATEST ON key keeps or drops whole partitions, so LATEST ON looks up b alone: b,
+            // matched with t2 rows 0 and 1
             assertQuery("SELECT count(*) FROM (SELECT t0.k, t0.c FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t1.k"
                     + " LATEST ON ts PARTITION BY k) WHERE k = 'b'")
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
-                    .withPlanContaining("Filter filter: k='b'\n")
+                    .withPlanContaining("LatestByValueDeferredFiltered", "symbolFilter: k='b'")
+                    .withPlanNotContaining("Filter filter:")
                     .returns("count\n2\n");
             execute("CREATE TABLE t0a AS (SELECT * FROM t0 WHERE k = 'a') TIMESTAMP(ts) PARTITION BY DAY");
             for (String join : new String[]{"RIGHT", "FULL"}) {
