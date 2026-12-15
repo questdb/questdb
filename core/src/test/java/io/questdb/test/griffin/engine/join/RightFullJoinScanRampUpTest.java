@@ -700,6 +700,94 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConditionalIntervalAndParquetResidualRampsUp() throws Exception {
+        // t joins after a CROSS JOIN and an INNER JOIN, before the RIGHT JOIN of w: the guarded read of t ramps up its
+        // filtered interval and Parquet scans under LIMIT, with a JIT and a Java filter, and a NULL bind reads every
+        // row of t and keeps the row of w that the RIGHT JOIN NULL-extends
+        assertMemoryLeak(() -> {
+            createMultiPartitionTables(engine, sqlExecutionContext, 20, 100);
+            execute("CREATE TABLE a (k INT)");
+            execute("INSERT INTO a VALUES (1)");
+            execute("CREATE TABLE c (k INT)");
+            execute("INSERT INTO c VALUES (1), (2)");
+            final String intervalResidualSql = "SELECT t.id, w.k FROM a CROSS JOIN t JOIN c ON c.k = t.k"
+                    + " RIGHT JOIN w ON w.k = t.k WHERE t.ts >= $1 AND t.x >= $2 LIMIT 3";
+            final String parquetResidualSql = "SELECT t.id, w.k FROM a CROSS JOIN t JOIN c ON c.k = t.k"
+                    + " RIGHT JOIN w ON w.k = t.k WHERE t.x >= $1 LIMIT 3";
+            final int savedJit = sqlExecutionContext.getJitMode();
+            final boolean savedPruning = sqlExecutionContext.isParquetRowGroupPruningEnabled();
+            try {
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    if (jitMode == SqlJitMode.JIT_MODE_ENABLED && !JitUtil.isJitSupported()) {
+                        continue;
+                    }
+                    sqlExecutionContext.setJitMode(jitMode);
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, "2024-01-01");
+                    bindVariableService.setInt(1, 1);
+                    assertQuery(intervalResidualSql)
+                            .noLeakCheck()
+                            .assertsPlanContaining("Conditional Filter", "Interval forward scan on: t");
+                    engine.releaseAllReaders();
+                    try (RecordCursorFactory factory = select(intervalResidualSql)) {
+                        Assert.assertSame(
+                                jitMode == SqlJitMode.JIT_MODE_ENABLED ? AsyncJitFilteredRecordCursorFactory.class : AsyncFilteredRecordCursorFactory.class,
+                                findScanFilter(factory).getClass()
+                        );
+                        assertReads(factory, "1\t1\n2\t2\n6\t1\n", FIRST_RAMPED_FRAME, 1);
+                        try (TableReader reader = engine.getReader("t")) {
+                            Assert.assertEquals(20, reader.getPartitionCount());
+                            Assert.assertEquals(1, reader.getOpenPartitionCount());
+                        }
+                        bindVariableService.setStr(0, null);
+                        bindVariableService.setInt(1, Numbers.INT_NULL);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            assertRows(factory, cursor, "null\t7\n");
+                        }
+                    }
+                }
+
+                execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+                try (TableReader reader = engine.getReader("t")) {
+                    Assert.assertTrue(reader.hasParquetPartitions());
+                }
+                sqlExecutionContext.setParquetRowGroupPruningEnabled(true);
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    if (jitMode == SqlJitMode.JIT_MODE_ENABLED && !JitUtil.isJitSupported()) {
+                        continue;
+                    }
+                    sqlExecutionContext.setJitMode(jitMode);
+                    bindVariableService.clear();
+                    bindVariableService.setInt(0, 1);
+                    assertQuery(parquetResidualSql)
+                            .noLeakCheck()
+                            .assertsPlanContaining("Conditional Filter", "Frame forward scan on: t");
+                    engine.releaseAllReaders();
+                    try (RecordCursorFactory factory = select(parquetResidualSql)) {
+                        Assert.assertSame(
+                                jitMode == SqlJitMode.JIT_MODE_ENABLED ? AsyncJitFilteredRecordCursorFactory.class : AsyncFilteredRecordCursorFactory.class,
+                                findScanFilter(factory).getClass()
+                        );
+                        assertReads(factory, "1\t1\n2\t2\n6\t1\n", FIRST_RAMPED_FRAME, 1);
+                        try (TableReader reader = engine.getReader("t")) {
+                            Assert.assertEquals(20, reader.getPartitionCount());
+                            Assert.assertEquals(1, reader.getOpenPartitionCount());
+                        }
+                        bindVariableService.setInt(0, Numbers.INT_NULL);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            assertRows(factory, cursor, "null\t7\n");
+                        }
+                    }
+                }
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setJitMode(savedJit);
+                sqlExecutionContext.setParquetRowGroupPruningEnabled(savedPruning);
+            }
+        });
+    }
+
+    @Test
     public void testDefaultRampStart() throws Exception {
         // cairo.sql.page.frame.ramp.start.rows defaults to 1_000 rows: one day of 100_000 rows in
         // regular frames of 100_000 rows keeps LIMIT 3 on the first 1_000-row frame, and ramps up
