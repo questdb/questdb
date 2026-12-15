@@ -32,6 +32,7 @@ import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewSymbolCache;
 import io.questdb.cairo.sql.ColumnMapping;
 import io.questdb.cairo.sql.DelegatingRecord;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -273,6 +274,13 @@ public class LiveViewRecordCursor implements RecordCursor {
         releaseSlot();
         pinnedSlot = null;
         diskCursor = Misc.free(diskCursor);
+    }
+
+    @Override
+    public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+        if (diskCursor != null) {
+            diskCursor.collectFrameMemoryPools(out);
+        }
     }
 
     @Override

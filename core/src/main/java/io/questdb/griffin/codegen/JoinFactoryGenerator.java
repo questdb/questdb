@@ -431,13 +431,13 @@ final class JoinFactoryGenerator implements Mutable {
                     } while (slaveMetadata.getColumnIndexQuiet(internalName) >= 0);
                     m = TableColumnMetadata.passThroughOf(m, internalName);
                 }
-                // Widened keys are read from the map; SYMBOL keys with a SYMBOL partner
+                // Converted keys are read from the map; SYMBOL keys with a SYMBOL partner
                 // use the master's symbol table. The null record must use the same types.
                 final int masterKeyColIdx = masterTableKeyColumns.getColumnIndexFactored(i);
                 final int keyType = keyTypes.getColumnType(i);
                 if ((ColumnType.isSymbol(m.getColumnType()) && !ColumnType.isSymbol(masterMetadata.getColumnType(masterKeyColIdx)))
                         || (keyType == VARCHAR && m.getColumnType() != VARCHAR)
-                        || (ColumnType.isTimestampNano(keyType) && !ColumnType.isTimestampNano(m.getColumnType()))) {
+                        || (ColumnType.isTimestampMicro(keyType) && ColumnType.isTimestampNano(m.getColumnType()))) {
                     metadata.add(slaveAlias, new TableColumnMetadata(
                             m.getColumnName(), keyType, IndexType.NONE, 0, false, m.getMetadata()));
                     slaveTypes.add(keyType);
@@ -535,7 +535,7 @@ final class JoinFactoryGenerator implements Mutable {
     /**
      * Consumes the raw factory, including failure. Maps the bound output onto the full-fat layout: master
      * columns, slave value columns, then slave keys. The full-fat map exposes normalized key types,
-     * so widened text and timestamp keys are cast back to their bound types.
+     * so converted text and timestamp keys are cast back to their bound types.
      */
     private RecordCursorFactory restoreTemporalOutput(
             GenerationFrame frame,
@@ -578,7 +578,7 @@ final class JoinFactoryGenerator implements Mutable {
                     // A full-fat join exposes a shared slave key with the type of its first map key slot.
                     if (!(ColumnType.isSymbol(outputType) && (normalizedRawType == ColumnType.STRING || normalizedRawType == ColumnType.VARCHAR))
                             && !(outputType == ColumnType.STRING && (normalizedRawType == ColumnType.VARCHAR || ColumnType.isSymbol(normalizedRawType)))
-                            && !(ColumnType.isTimestampMicro(outputType) && ColumnType.isTimestampNano(normalizedRawType))) {
+                            && !(ColumnType.isTimestampNano(outputType) && ColumnType.isTimestampMicro(normalizedRawType))) {
                         throw new IllegalStateException("temporal join output type differs from its factory");
                     }
                     isTypeRestored = true;

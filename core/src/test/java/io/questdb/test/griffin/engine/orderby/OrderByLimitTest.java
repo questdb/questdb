@@ -885,6 +885,34 @@ public class OrderByLimitTest extends AbstractCairoTest {
                         """);
     }
 
+    @Test
+    public void testEncodedSortLimitSubqueryHiFunctionNoLeak() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE e_t (id INT, v INT)");
+            execute("INSERT INTO e_t VALUES (5, 50), (2, 20), (4, 40), (1, 10), (3, 30)");
+            execute("CREATE TABLE e_a (id INT)");
+            execute("INSERT INTO e_a VALUES (1), (2)");
+            execute("CREATE TABLE e_b (id INT)");
+            execute("INSERT INTO e_b VALUES (1), (2)");
+
+            final String sql = """
+                    SELECT id, v FROM e_t
+                    ORDER BY id
+                    LIMIT 1, CASE WHEN NOT (SELECT count(*) = 0 FROM e_a CROSS JOIN e_b) THEN 4 ELSE 2 END
+                    """;
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Encode sort light", "lo: 1", "hi:")
+                    .returns("""
+                            id\tv
+                            2\t20
+                            3\t30
+                            4\t40
+                            """);
+        });
+    }
+
     private static void createGroupTable() throws SqlException {
         execute(
                 """

@@ -102,6 +102,11 @@ public class GlobStrFunctionFactory implements NullRejectingFunctionFactory {
             return GlobFilesFunctionFactory.globMatch(name, pattern, 0, pattern.size());
         }
 
+        @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_REGEX;
+        }
+
         public Function getLeft() {
             return value;
         }

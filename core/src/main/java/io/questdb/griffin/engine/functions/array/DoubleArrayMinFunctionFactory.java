@@ -76,6 +76,11 @@ public class DoubleArrayMinFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_GEO;
+        }
+
+        @Override
         public double getDouble(Record rec) {
             ArrayView view = arrayArg.getArray(rec);
             if (view.isNull()) {

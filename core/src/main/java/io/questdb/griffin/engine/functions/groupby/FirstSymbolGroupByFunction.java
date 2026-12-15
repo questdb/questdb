@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.groupby;
 
 import io.questdb.cairo.ArrayColumnTypes;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.SymbolMapReaderImpl;
 import io.questdb.cairo.map.MapValue;
@@ -39,34 +40,80 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.engine.functions.cast.CastToSymbolTable;
+import io.questdb.griffin.engine.functions.columns.SymbolColumn;
+import io.questdb.griffin.engine.functions.memoization.SymbolFunctionMemoizer;
+import io.questdb.griffin.engine.groupby.MapSymbolColumn;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
+import java.io.Closeable;
+
 public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupByFunction, UnaryFunction {
     protected final SymbolFunction arg;
     private final NullIncludingSymbolTable.Slot staticSymbolTable = new NullIncludingSymbolTable.Slot();
     protected int valueIndex;
-    // The argument that minted the keys the map holds: this function's own, or the primary's for a
-    // shared instance, see initSharedFrom().
-    private SymbolFunction keyArg;
+    // The argument that minted the keys: this function's own, or the primary's for a shared instance, see initSharedFrom().
+    private SymbolFunction effectiveArg;
     // A view of its own: first(s) and last(s) would otherwise resolve through the one reader of
-    // column s and rebind each other's values inside nullif(first(s), last(s)) and alike, and a
-    // shared instance would rebind the values its primary returns.
-    private SymbolTable symbolTable;
+    // column s and rebind each other's values inside nullif(first(s), last(s)) and alike.
+    private @Nullable SymbolTable symbolTable;
+    private @Nullable SymbolTable symbolTableOwner;
 
     public FirstSymbolGroupByFunction(@NotNull SymbolFunction arg) {
         this.arg = arg;
-        this.keyArg = arg;
+        this.effectiveArg = arg;
+    }
+
+    static boolean isReusableSharedSymbolTable(
+            @Nullable SymbolTable current,
+            @Nullable SymbolTable currentOwner,
+            SymbolFunction source
+    ) {
+        if (current == null) {
+            return false;
+        }
+        if (source.isSymbolTableStatic()) {
+            return SymbolMapReaderImpl.isViewOfSameReader(current, source.getStaticSymbolTable());
+        }
+        return current instanceof CastToSymbolTable
+                && currentOwner != null
+                && currentOwner == sharedSymbolTableOwner(source);
+    }
+
+    static @Nullable SymbolTable sharedSymbolTableOwner(SymbolFunction source) {
+        SymbolTable owner = source;
+        for (; ; ) {
+            if (owner instanceof SymbolColumn sc) {
+                owner = sc.getSourceSymbolTable();
+            } else if (owner instanceof MapSymbolColumn msc) {
+                owner = msc.getSourceSymbolTable();
+            } else if (owner instanceof FirstSymbolGroupByFunction f) {
+                owner = f.effectiveArg;
+            } else if (owner instanceof ModeSymbolGroupByFunction m) {
+                owner = m.getEffectiveArg();
+            } else if (owner instanceof SymbolFunctionMemoizer memo) {
+                owner = memo.getArg() instanceof SymbolTable st ? st : null;
+            } else {
+                return owner;
+            }
+        }
     }
 
     @Override
     public void close() {
-        UnaryFunction.super.close();
+        final SymbolTable prev = symbolTable;
+        symbolTable = null;
+        symbolTableOwner = null;
         staticSymbolTable.clear();
-        symbolTable = Misc.freeIfCloseable(symbolTable);
+        Throwable failure = Misc.freeBestEffort(null, arg);
+        if (prev instanceof Closeable closeable) {
+            failure = Misc.freeBestEffort(failure, closeable);
+        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
@@ -109,7 +156,7 @@ public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupB
     @Override
     public @Nullable StaticSymbolTable getStaticSymbolTable() {
         // Empty windows, empty aggregates and SAMPLE BY FILL(NULL) synthesize NULL even when the source has none.
-        return staticSymbolTable.getOrWrap(keyArg.getStaticSymbolTable());
+        return staticSymbolTable.getOrWrap(effectiveArg.getStaticSymbolTable());
     }
 
     @Override
@@ -130,22 +177,43 @@ public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupB
     @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         UnaryFunction.super.init(symbolTableSource, executionContext);
-        // A shared instance opens after its primary, so the primary's argument holds the keys of this execution.
-        if (keyArg.isSymbolTableStatic() ? !SymbolMapReaderImpl.isViewOfSameReader(symbolTable, keyArg.getStaticSymbolTable()) : keyArg != arg) {
-            symbolTable = Misc.freeIfCloseable(symbolTable);
-            symbolTable = keyArg.newSymbolTable();
+        // A non-static argument never gets a view, so symbolTable stays null for it.
+        if (arg.isSymbolTableStatic() && !SymbolMapReaderImpl.isViewOfSameReader(symbolTable, arg.getStaticSymbolTable())) {
+            final SymbolTable prev = symbolTable;
+            symbolTable = null;
+            Misc.freeIfCloseable(prev);
+            symbolTable = arg.newSymbolTable();
         }
     }
 
-    /**
-     * The map holds the keys the primary's argument minted, which the shared instance's own argument resolves only
-     * while both read one static symbol table: a cast to SYMBOL mints keys in each instance. The shared instance
-     * therefore resolves them through the primary's argument.
-     */
+    @Override
+    public void initShared(
+            GroupByFunction primary,
+            SymbolTableSource symbolTableSource,
+            SqlExecutionContext executionContext
+    ) {
+        // The owner already initialized effectiveArg and populated any dynamic symbol dictionary
+        // during aggregation. Reuse or obtain an independent view so shared reads never clobber
+        // primary flyweights or miss dynamically minted keys.
+        if (isReusableSharedSymbolTable(symbolTable, symbolTableOwner, effectiveArg)) {
+            return;
+        }
+        final SymbolTable prev = symbolTable;
+        symbolTable = null;
+        symbolTableOwner = null;
+        Misc.freeIfCloseable(prev);
+        final SymbolTable view = effectiveArg.newSymbolTable();
+        final SymbolTable owner = sharedSymbolTableOwner(effectiveArg);
+        if (view != null && view != effectiveArg && view != owner) {
+            symbolTable = view;
+            symbolTableOwner = owner;
+        }
+    }
+
     @Override
     public void initSharedFrom(GroupByFunction primary) {
-        GroupByFunction.super.initSharedFrom(primary);
-        keyArg = ((FirstSymbolGroupByFunction) primary).arg;
+        this.valueIndex = primary.getValueIndex();
+        this.effectiveArg = ((FirstSymbolGroupByFunction) primary).arg;
     }
 
     @Override
@@ -166,8 +234,13 @@ public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupB
     }
 
     @Override
+    public boolean isStateSelfContained() {
+        return true;
+    }
+
+    @Override
     public boolean isSymbolTableStatic() {
-        return keyArg.isSymbolTableStatic();
+        return effectiveArg.isSymbolTableStatic();
     }
 
     @Override
@@ -189,8 +262,8 @@ public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupB
     public @Nullable SymbolTable newSymbolTable() {
         // this implementation does not have its own symbol table
         // it fully relies on the argument
-        final SymbolTable table = keyArg.newSymbolTable();
-        return keyArg.isSymbolTableStatic() ? NullIncludingSymbolTable.wrapOwned(table, false) : table;
+        final SymbolTable table = effectiveArg.newSymbolTable();
+        return effectiveArg.isSymbolTableStatic() ? NullIncludingSymbolTable.wrapOwned(table, false) : table;
     }
 
     @Override
@@ -213,17 +286,12 @@ public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupB
     }
 
     @Override
-    public boolean isStateSelfContained() {
-        return true;
-    }
-
-    @Override
     public CharSequence valueBOf(int key) {
-        return symbolTable != null ? symbolTable.valueBOf(key) : keyArg.valueBOf(key);
+        return symbolTable != null ? symbolTable.valueBOf(key) : effectiveArg.valueBOf(key);
     }
 
     @Override
     public CharSequence valueOf(int key) {
-        return symbolTable != null ? symbolTable.valueOf(key) : keyArg.valueOf(key);
+        return symbolTable != null ? symbolTable.valueOf(key) : effectiveArg.valueOf(key);
     }
 }

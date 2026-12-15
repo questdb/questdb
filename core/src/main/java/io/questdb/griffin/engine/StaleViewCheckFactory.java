@@ -152,6 +152,11 @@ public class StaleViewCheckFactory implements RecordCursorFactory {
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean producesMaterializedPageFrames() {
         // Must delegate to the immediate base like supportsPageFrameCursor() /
         // getPageFrameCursor() do: getBaseFactory() here returns base.getBaseFactory()

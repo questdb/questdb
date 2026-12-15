@@ -272,6 +272,11 @@ public abstract class AbstractLikeStrFunctionFactory implements NullRejectingFun
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_REGEX;
+        }
+
+        @Override
         public Function getLeft() {
             return value;
         }
@@ -344,6 +349,11 @@ public abstract class AbstractLikeStrFunctionFactory implements NullRejectingFun
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_STRING_OP;
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val(value);
             sink.val(" like ");
@@ -403,6 +413,11 @@ public abstract class AbstractLikeStrFunctionFactory implements NullRejectingFun
                 return false;
             }
             return Chars.containsLowerCase(cs, pattern);
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_STRING_OP;
         }
 
         @Override
@@ -485,6 +500,11 @@ public abstract class AbstractLikeStrFunctionFactory implements NullRejectingFun
         @Override
         public Function getArg() {
             return value;
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_REGEX;
         }
 
         @Override

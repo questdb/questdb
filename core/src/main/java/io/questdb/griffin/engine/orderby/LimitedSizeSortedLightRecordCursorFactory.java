@@ -96,6 +96,13 @@ public class LimitedSizeSortedLightRecordCursorFactory extends AbstractRecordCur
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return RecordCursorFactory.isFunctionStableWithinExecution(bounds.getLoFunction())
+                && RecordCursorFactory.isFunctionStableWithinExecution(bounds.getHiFunction())
+                && base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean isLegacyStableWithinExecution() {
         final Function loFunction = bounds.getLoFunction();
         if (loFunction != null && !loFunction.isStableWithinExecution()) {

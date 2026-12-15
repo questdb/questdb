@@ -34,6 +34,13 @@ import io.questdb.std.Misc;
 
 public interface TernaryFunction extends Function {
 
+    default int childrenComplexity() {
+        return Function.addComplexity(
+                getLeft().getComplexity(),
+                Function.addComplexity(getCenter().getComplexity(), getRight().getComplexity())
+        );
+    }
+
     @Override
     default void close() {
         final Throwable failure = Misc.freeBestEffort(Misc.freeBestEffort(null, getLeft()), getCenter());
@@ -50,10 +57,12 @@ public interface TernaryFunction extends Function {
 
     @Override
     default int getComplexity() {
-        return Function.addComplexity(
-                getLeft().getComplexity(),
-                Function.addComplexity(getCenter().getComplexity(), getRight().getComplexity())
-        );
+        return Function.addComplexity(getOwnComplexity(), childrenComplexity());
+    }
+
+    @Override
+    default int getOwnComplexity() {
+        return UnaryFunction.defaultCompositeOwnComplexity(this);
     }
 
     Function getLeft();
@@ -94,13 +103,22 @@ public interface TernaryFunction extends Function {
 
     @Override
     default boolean isRuntimeConstant() {
-        final boolean arc = getLeft().isRuntimeConstant();
-        final boolean brc = getCenter().isRuntimeConstant();
-        final boolean crc = getRight().isRuntimeConstant();
-        return (arc || brc || crc)
-                && (arc || getLeft().isConstant())
-                && (brc || getCenter().isConstant())
-                && (crc || getRight().isConstant());
+        final Function r = getRight();
+        final boolean rrc = r.isRuntimeConstant();
+        if (!rrc && !r.isConstant()) {
+            return false;
+        }
+        final Function c = getCenter();
+        final boolean crc = c.isRuntimeConstant();
+        if (!crc && !c.isConstant()) {
+            return false;
+        }
+        final Function l = getLeft();
+        final boolean lrc = l.isRuntimeConstant();
+        if (lrc) {
+            return true;
+        }
+        return (rrc || crc) && l.isConstant();
     }
 
     @Override
@@ -115,6 +133,13 @@ public interface TernaryFunction extends Function {
             getCenter().offerStateTo(other.getCenter());
             getRight().offerStateTo(other.getRight());
         }
+    }
+
+    @Override
+    default void releaseOversizedBuffers(long maxBytes) {
+        getLeft().releaseOversizedBuffers(maxBytes);
+        getCenter().releaseOversizedBuffers(maxBytes);
+        getRight().releaseOversizedBuffers(maxBytes);
     }
 
     @Override

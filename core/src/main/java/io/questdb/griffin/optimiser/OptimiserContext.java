@@ -135,10 +135,13 @@ final class OptimiserContext implements Mutable {
     }
 
     /**
-     * Binds the equality of the two columns of {@code output}.
+     * Binds the equality of the two columns of {@code output} as a join key compares them, see
+     * {@link LogicalPlans#keyEqualityName}.
      */
     BoundExpression bindEquality(int leftId, int rightId, OutputSchema output, int position) throws SqlException {
-        return bindCall("=", position, column(output, leftId, position), column(output, rightId, position), output);
+        final ColumnExpression left = column(output, leftId, position);
+        final ColumnExpression right = column(output, rightId, position);
+        return bindCall(LogicalPlans.keyEqualityName(left.getDataType(), right.getDataType()), position, left, right, output);
     }
 
     /**

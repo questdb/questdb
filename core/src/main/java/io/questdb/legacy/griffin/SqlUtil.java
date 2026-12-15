@@ -120,7 +120,7 @@ public class SqlUtil {
         try {
             while (!stack.isEmpty()) {
                 ExpressionNode next = stack.pop();
-                if (next.token != null && SqlKeywords.isWithinKeyword(next.token)) {
+                if (next.type != ExpressionNode.LITERAL && next.token != null && SqlKeywords.isWithinKeyword(next.token)) {
                     return true;
                 }
                 if (next.lhs != null) {

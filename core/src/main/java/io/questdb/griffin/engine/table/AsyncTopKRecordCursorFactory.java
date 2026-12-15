@@ -172,6 +172,14 @@ public class AsyncTopKRecordCursorFactory extends AbstractRecordCursorFactory {
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        final AsyncFilterContext filterCtx = frameSequence.getAtom().getFilterContext();
+        return RecordCursorFactory.isFunctionStableWithinExecution(filterCtx.getFilter(-1))
+                && RecordCursorFactory.areFunctionsStableWithinExecution(filterCtx.getBindVarFunctions())
+                && base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return true;
     }

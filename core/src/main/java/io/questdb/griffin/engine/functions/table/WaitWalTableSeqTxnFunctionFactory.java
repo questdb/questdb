@@ -35,6 +35,7 @@ import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -107,6 +108,6 @@ public class WaitWalTableSeqTxnFunctionFactory implements FunctionFactory {
             throw SqlException.$(argPositions.getQuick(1), "seq_txn argument must be a constant or runtime constant");
         }
         Misc.free(args.getQuick(0));
-        return new WaitWalFunction(tableName, seqTxnArg);
+        return new WaitWalFunction.WithSeqTxn(tableName, seqTxnArg);
     }
 }

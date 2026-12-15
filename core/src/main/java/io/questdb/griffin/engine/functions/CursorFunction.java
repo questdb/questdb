@@ -63,7 +63,7 @@ public class CursorFunction implements Function {
     }
 
     @Override
-    public int getComplexity() {
+    public int getOwnComplexity() {
         return COMPLEXITY_SUBQUERY;
     }
 

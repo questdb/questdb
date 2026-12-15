@@ -263,6 +263,11 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean isLegacyStableWithinExecution() {
         return base.isLegacyStableWithinExecution();
     }

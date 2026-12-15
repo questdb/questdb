@@ -216,6 +216,17 @@ public class AsyncGroupingSetsRecordCursorFactory extends AbstractRecordCursorFa
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        final AsyncGroupingSetsAtom atom = frameSequence.getAtom();
+        final AsyncFilterContext filterCtx = atom.getFilterContext();
+        return RecordCursorFactory.areFunctionsStableWithinExecution(atom.getOwnerKeyFunctions())
+                && RecordCursorFactory.areFunctionsStableWithinExecution(recordFunctions)
+                && RecordCursorFactory.isFunctionStableWithinExecution(filterCtx.getFilter(-1))
+                && RecordCursorFactory.areFunctionsStableWithinExecution(filterCtx.getBindVarFunctions())
+                && base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean isLegacyStableWithinExecution() {
         AsyncGroupingSetsAtom atom = frameSequence.getAtom();
         ObjList<Function> keyFunctions = atom.getOwnerKeyFunctions();

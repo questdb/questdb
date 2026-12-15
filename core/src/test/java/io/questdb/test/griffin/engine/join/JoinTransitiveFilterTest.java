@@ -376,7 +376,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                             1\t1
                             """);
 
-            // The typed planner resolves both computed INT columns and copies k=1 onto both sides.
+            // Both computed columns are INT, with a bind variable in them or without, so the filter copies onto
+            // both sides.
             assertQuery("SELECT a.k, b.k FROM (SELECT k + 0 k FROM l) a JOIN (SELECT k + 0 k FROM r) b ON a.k = b.k WHERE a.k = 1")
                     .noLeakCheck()
                     .noRandomAccess()
@@ -402,6 +403,34 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                             k\tk1
                             1\t1
                             """);
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 0);
+            assertQuery("SELECT a.k, b.k FROM (SELECT k + $1 k FROM l) a JOIN (SELECT k + $1 k FROM r) b ON a.k = b.k WHERE a.k = 1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlan("""
+                            SelectedRecord
+                                Hash Join Light
+                                  condition: b.k=a.k
+                                    Filter filter: k=1
+                                        VirtualRecord
+                                          functions: [k+$0::int]
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: l
+                                    Hash
+                                        Filter filter: k=1
+                                            VirtualRecord
+                                              functions: [k+$0::int]
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: r
+                            """)
+                    .returns("""
+                            k\tk1
+                            1\t1
+                            """);
+            bindVariableService.clear();
 
             // A text column pairs with a computed text column of any text type: only a text literal
             // copies. The STRING that concat() returns converts itself to INT, and '-042' matches -42,
@@ -433,12 +462,28 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                             -42\t-42
                             """);
 
-            // The typed planner resolves dateadd('h', 0, ts) to matching TIMESTAMP precision and pushes
-            // the interval scan through the zero-offset projection onto r.
+            // dateadd() keeps the precision of ts, so the filter copies onto r, and the interval scan passes the
+            // zero-offset projection.
             assertQuery("SELECT a.ts, b.ts FROM l a JOIN (SELECT dateadd('h', 0, ts) ts FROM r) b ON a.ts = b.ts WHERE a.ts = '2024-01-01'")
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withPlanContaining("Interval forward scan on: l", "Interval forward scan on: r")
+                    .timestamp("ts")
+                    .withPlan("""
+                            SelectedRecord
+                                Hash Join Light
+                                  condition: b.ts=a.ts
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: l
+                                          intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T00:00:00.000000Z")]
+                                    Hash
+                                        VirtualRecord
+                                          functions: [dateadd('h',0,ts)]
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: r
+                                                  intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T00:00:00.000000Z")]
+                            """)
                     .returns("""
                             ts\tts1
                             2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:00.000000Z
@@ -446,11 +491,23 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
             assertQuery("SELECT a.ts, b.ts FROM (SELECT dateadd('h', 0, ts) ts FROM l) a JOIN r b ON a.ts = b.ts WHERE a.ts = '2024-01-01'")
                     .noLeakCheck()
                     .noRandomAccess()
+                    .timestamp("ts")
                     .withPlanContaining("Interval forward scan on: r")
                     .returns("""
                             ts\tts1
                             2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:00.000000Z
                             """);
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 0);
+            assertQuery("SELECT a.ts, b.ts FROM (SELECT dateadd('h', $1, ts) ts FROM l) a JOIN r b ON a.ts = b.ts WHERE a.ts = '2024-01-01'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Interval forward scan on: r")
+                    .returns("""
+                            ts\tts1
+                            2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:00.000000Z
+                            """);
+            bindVariableService.clear();
 
             // TIMESTAMP_NS paired with a computed TIMESTAMP column must not copy numeric constants.
             execute("CREATE TABLE l_us (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -1243,7 +1300,8 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                             2024-02-20T00:00:00.000000Z\t10.0\t100
                             """);
 
-            // The typed planner resolves the computed TIMESTAMP bucket and copies the filter onto r.
+            // The computed bucket has the precision of r.ts, with a bind variable in it or without, so the filter
+            // copies onto r.
             assertQuery("""
                     SELECT a.ts, a.v, b.val
                     FROM (SELECT ts, avg(x) v FROM (SELECT dateadd('h', 0, ts) ts, x FROM l) TIMESTAMP(ts) SAMPLE BY 1d) a
@@ -1257,6 +1315,22 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                             ts\tv\tval
                             2024-02-20T00:00:00.000000Z\t10.0\t100
                             """);
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 0);
+            assertQuery("""
+                    SELECT a.ts, a.v, b.val
+                    FROM (SELECT ts, avg(x) v FROM (SELECT dateadd('h', $1, ts) ts, x FROM l) TIMESTAMP(ts) SAMPLE BY 1d) a
+                    JOIN r b ON a.ts = b.ts
+                    WHERE a.ts = '2024-02-20'""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: r")
+                    .returns("""
+                            ts\tv\tval
+                            2024-02-20T00:00:00.000000Z\t10.0\t100
+                            """);
+            bindVariableService.clear();
         });
     }
 

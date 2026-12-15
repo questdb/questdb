@@ -178,6 +178,11 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
     }
 
     @Override
+    public RecordCursorFactory getTailWindowBase() {
+        return base;
+    }
+
+    @Override
     public TimeFrameCursor getTimeFrameCursor(SqlExecutionContext executionContext) throws SqlException {
         TimeFrameCursor baseCursor = base.getTimeFrameCursor(executionContext);
         if (timeFrameCursor == null) {
@@ -194,6 +199,11 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
     @Override
     public boolean implementsLimit() {
         return base.implementsLimit();
+    }
+
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return base.isStableAcrossRewinds();
     }
 
     @Override
@@ -221,6 +231,11 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
         // Page frames carry no memory for the spliced columns, so they can only report NULL.
         // The empty values exist only in the records.
         return emptyValues == null && base.supportsPageFrameCursor();
+    }
+
+    @Override
+    public boolean supportsReversePageFrameCursor() {
+        return emptyValues == null && base.supportsReversePageFrameCursor();
     }
 
     @Override
@@ -540,6 +555,16 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
         public @Nullable PageFrame next(long skipTarget) {
             PageFrame baseFrame = baseCursor.next(skipTarget);
             return baseFrame != null ? pageFrame.of(baseFrame) : null;
+        }
+
+        @Override
+        public void rampUpFrameSizes(int firstFrameRowCount) {
+            baseCursor.rampUpFrameSizes(firstFrameRowCount);
+        }
+
+        @Override
+        public void rampUpFrameSizes(int firstFrameRowCount, boolean isParquetPrefixCapped) {
+            baseCursor.rampUpFrameSizes(firstFrameRowCount, isParquetPrefixCapped);
         }
 
         @Override

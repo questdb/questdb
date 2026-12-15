@@ -34,7 +34,6 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.join.AbstractJoinCursor;
 import io.questdb.griffin.engine.table.SymbolTranslatingRecord;
 import io.questdb.std.Misc;
 import org.jetbrains.annotations.Nullable;
@@ -59,7 +58,28 @@ public abstract class AbstractHashOuterJoinRecordCursor extends AbstractJoinCurs
             RecordChain slaveChain,
             @Nullable SymbolTranslatingRecord translatingRecord
     ) {
-        super(columnSplit);
+        this(columnSplit, joinKeyMap, slaveChain, translatingRecord, null);
+    }
+
+    public AbstractHashOuterJoinRecordCursor(
+            int columnSplit,
+            Map joinKeyMap,
+            RecordChain slaveChain,
+            @Nullable SymbolTranslatingRecord translatingRecord,
+            @Nullable CoalescedTagSpec tagSpec
+    ) {
+        this(columnSplit, joinKeyMap, slaveChain, translatingRecord, tagSpec, false);
+    }
+
+    public AbstractHashOuterJoinRecordCursor(
+            int columnSplit,
+            Map joinKeyMap,
+            RecordChain slaveChain,
+            @Nullable SymbolTranslatingRecord translatingRecord,
+            @Nullable CoalescedTagSpec tagSpec,
+            boolean isFullOuterJoin
+    ) {
+        super(columnSplit, tagSpec, isFullOuterJoin);
         isOpen = false;
         this.joinKeyMap = joinKeyMap;
         this.slaveChain = slaveChain;
@@ -98,7 +118,7 @@ public abstract class AbstractHashOuterJoinRecordCursor extends AbstractJoinCurs
         }
     }
 
-    protected static void populateRecordHashMap(
+    protected static long populateRecordHashMap(
             SqlExecutionCircuitBreaker circuitBreaker,
             RecordCursor cursor,
             Map map,
@@ -107,6 +127,7 @@ public abstract class AbstractHashOuterJoinRecordCursor extends AbstractJoinCurs
             Record keyRecord
     ) {
         final Record record = cursor.getRecord();
+        long rowCount = 0;
         // Consult the breaker before the build loop, so an empty build side still observes cancellation.
         circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
         while (cursor.hasNext()) {
@@ -124,7 +145,9 @@ public abstract class AbstractHashOuterJoinRecordCursor extends AbstractJoinCurs
                 value.putLong(1, chain.put(record, value.getLong(1)));
                 value.addLong(2, 1);
             }
+            rowCount++;
         }
+        return rowCount;
     }
 
     protected static void populateRecordHashMapWithMatchFlag(
@@ -171,6 +194,7 @@ public abstract class AbstractHashOuterJoinRecordCursor extends AbstractJoinCurs
             joinKeyMap.setMemoryTracker(sqlExecutionContext.getMemoryTracker());
             joinKeyMap.reopen();
         }
+        initDynamicSymbolDicts(sqlExecutionContext);
         // Bind the per-query tracker before any slaveChain write. The chain's
         // inner MemoryCARW is lazy by construction, so the next chain.put()
         // triggers a malloc that lands under this tracker. After the cursor's

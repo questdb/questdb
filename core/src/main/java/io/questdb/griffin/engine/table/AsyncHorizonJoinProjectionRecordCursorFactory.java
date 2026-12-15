@@ -185,7 +185,8 @@ public class AsyncHorizonJoinProjectionRecordCursorFactory extends AbstractRecor
                     columnSources,
                     columnIndexes,
                     isFiltered,
-                    configuration.getSqlParallelFilterDispatchLimit()
+                    configuration.getSqlParallelFilterDispatchLimit(),
+                    workerCount
             );
         } catch (Throwable th) {
             Misc.free(this, th);
@@ -216,6 +217,15 @@ public class AsyncHorizonJoinProjectionRecordCursorFactory extends AbstractRecor
             cursor.close();
             throw th;
         }
+    }
+
+    /**
+     * Returns the number of page frame tasks that the open cursor may keep in flight when it
+     * fetches its next frame.
+     */
+    @TestOnly
+    public int getDispatchLimit() {
+        return cursor.getDispatchLimit();
     }
 
     @Override

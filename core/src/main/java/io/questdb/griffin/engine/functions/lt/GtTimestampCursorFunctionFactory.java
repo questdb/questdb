@@ -183,6 +183,7 @@ public class GtTimestampCursorFunctionFactory implements FunctionFactory {
             this.rightFunc = rightFunc;
             this.rightPos = rightPos;
             this.driver = driver;
+            rightFunc.markShareableWithWorkers();
         }
 
         @Override
@@ -278,6 +279,7 @@ public class GtTimestampCursorFunctionFactory implements FunctionFactory {
             this.rightFunc = rightFunc;
             this.rightPos = rightPos;
             this.driver = driver;
+            rightFunc.markShareableWithWorkers();
         }
 
         @Override
@@ -370,6 +372,7 @@ public class GtTimestampCursorFunctionFactory implements FunctionFactory {
             this.rightFunc = rightFunc;
             this.rightPos = rightPos;
             this.driver = driver;
+            rightFunc.markShareableWithWorkers();
         }
 
         @Override

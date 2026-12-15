@@ -55,8 +55,13 @@ public class MultiQuantileContDoubleGroupByFunctionFactory implements FunctionFa
     }
 
     @Override
+    public Constness getConstness() {
+        return Constness.ROW;
+    }
+
+    @Override
     public int getGroupByFlags(@Transient ObjList<BoundExpression> args, BindCallContext bindContext) {
-        return BoundExpression.SCALAR_STATE | (args.getQuick(0).getFunctionFlags() & BoundExpression.NO_PARALLELISM);
+        return BoundExpression.SCALAR_STATE;
     }
 
     @Override
@@ -67,11 +72,6 @@ public class MultiQuantileContDoubleGroupByFunctionFactory implements FunctionFa
     @Override
     public int getSampleByFlags() {
         return GroupByFunction.SAMPLE_BY_FILL_ALL;
-    }
-
-    @Override
-    public boolean ignoresArgParallelism() {
-        return true;
     }
 
     @Override

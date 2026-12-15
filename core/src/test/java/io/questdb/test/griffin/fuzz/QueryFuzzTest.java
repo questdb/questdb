@@ -559,6 +559,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
                         "empty INNER build short-circuit must not fail: "
                                 + (result.getFailure() != null ? result.getFailure().getMessage() : ""),
                         result.isFailed());
+                Assert.assertFalse("matching empty-build short-circuit must not be skipped", result.isSkipped());
             }
             Assert.assertEquals(divergentQueries.length + bothShortCircuitQueries.length, runner.getFusedAxisRuns());
             Assert.assertEquals(divergentQueries.length + bothShortCircuitQueries.length, runner.getFusedAxisSelected());

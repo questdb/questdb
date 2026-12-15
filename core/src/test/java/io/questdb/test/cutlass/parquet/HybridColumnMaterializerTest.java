@@ -33,6 +33,7 @@ import io.questdb.cairo.SymbolMapReaderImpl;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
 import io.questdb.cairo.sql.NullIncludingSymbolTable;
+import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.Record;
@@ -63,23 +64,33 @@ public class HybridColumnMaterializerTest extends AbstractCairoTest {
     public void testClearReleasesProjectionFunctionState() throws Exception {
         // A page-frame-backed export initializes the projection's functions itself, and the exporters clear the
         // materializer at the end of every export, before the factory closes or goes back to the select cache.
-        // json_extract() allocates its result buffers in init(), 2 MiB at the default buffer size.
+        // json_extract() grows its native result and padded-input sinks lazily when rows are materialized and
+        // releases them together with its JSON pointer in cursorClosed().
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("INSERT INTO t VALUES ('{\"p\":\"abc\"}', '2024-01-01T00:00:00.000000Z')");
+            execute("INSERT INTO t VALUES ('{\"p\":\"" + "a".repeat(256 * 1024) + "\"}', '2024-01-01T00:00:00.000000Z')");
             try (
+                    RecordCursorFactory factory = select("SELECT json_extract(v, '$.p') p, ts FROM t");
                     HybridColumnMaterializer materializer = new HybridColumnMaterializer();
-                    RecordCursorFactory factory = select("SELECT json_extract(v, '$.p') p, ts FROM t")
+                    DirectLongList columnData = new DirectLongList(16, MemoryTag.NATIVE_PARQUET_EXPORTER)
             ) {
                 final VirtualRecordCursorFactory projection = (VirtualRecordCursorFactory) ParquetExportMode.unwrapFactory(factory);
                 try (PageFrameCursor frameCursor = projection.getBaseFactory().getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
-                    final long memoryBefore = QueryAssertion.getMemUsedByFactories();
+                    final long memoryBefore = QueryAssertion.getMemUsedByFactories()
+                            - Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_EXPORTER);
                     materializer.setUpPageFrameBacked(projection, frameCursor, sqlExecutionContext);
-                    final long allocated = QueryAssertion.getMemUsedByFactories() - memoryBefore;
-                    Assert.assertTrue("set-up allocates " + allocated + " bytes", allocated >= 1024 * 1024);
+                    final PageFrame frame = frameCursor.next();
+                    Assert.assertNotNull(frame);
+                    Assert.assertEquals(1L, materializer.buildColumnDataFromPageFrame(frameCursor, frame, columnData));
+                    final long allocated = QueryAssertion.getMemUsedByFactories()
+                            - Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_EXPORTER)
+                            - memoryBefore;
+                    Assert.assertTrue("projection evaluation allocates " + allocated + " bytes", allocated >= 256 * 1024);
                     materializer.clear();
-                    final long kept = QueryAssertion.getMemUsedByFactories() - memoryBefore;
-                    Assert.assertTrue("the cleared materializer keeps " + kept + " bytes", kept <= 64 * 1024);
+                    final long kept = QueryAssertion.getMemUsedByFactories()
+                            - Unsafe.getMemUsedByTag(MemoryTag.NATIVE_PARQUET_EXPORTER)
+                            - memoryBefore;
+                    Assert.assertEquals("the cleared materializer keeps " + kept + " bytes", 0L, kept);
                 }
             }
         });

@@ -30,6 +30,9 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.DoubleFunction;
@@ -86,6 +89,11 @@ public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implemen
     }
 
     @Override
+    public void cursorClosedShared() {
+        percentileFunc.cursorClosed();
+    }
+
+    @Override
     public double getDouble(Record record) {
         long listPtr = record.getLong(valueIndex);
         if (listPtr <= 0) {
@@ -124,6 +132,16 @@ public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implemen
     }
 
     @Override
+    public void initShared(
+            GroupByFunction primary,
+            SymbolTableSource symbolTableSource,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        ((PercentileDiscDoubleGroupByFunction) primary).percentileFunc.offerStateTo(percentileFunc);
+        percentileFunc.init(symbolTableSource, executionContext);
+    }
+
+    @Override
     public void initValueIndex(int valueIndex) {
         this.valueIndex = valueIndex;
     }
@@ -136,6 +154,11 @@ public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implemen
 
     @Override
     public boolean isConstant() {
+        return false;
+    }
+
+    @Override
+    public boolean isRuntimeConstant() {
         return false;
     }
 
@@ -165,6 +188,14 @@ public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implemen
     }
 
     @Override
+    public void offerStateTo(Function that) {
+        if (that instanceof PercentileDiscDoubleGroupByFunction other) {
+            arg.offerStateTo(other.arg);
+            percentileFunc.offerStateTo(other.percentileFunc);
+        }
+    }
+
+    @Override
     public void setAllocator(GroupByAllocator allocator) {
         listA.setAllocator(allocator);
         listB.setAllocator(allocator);
@@ -182,6 +213,11 @@ public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implemen
 
     @Override
     public boolean supportsParallelism() {
-        return arg.supportsParallelism();
+        return BinaryFunction.super.supportsParallelism();
+    }
+
+    @Override
+    public void toTopShared() {
+        percentileFunc.toTop();
     }
 }

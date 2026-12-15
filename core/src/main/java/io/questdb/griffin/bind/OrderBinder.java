@@ -116,6 +116,9 @@ final class OrderBinder implements Mutable {
                 index = resolveOrderIndex(originalOrder, model != null && originalOrder.type != ExpressionNode.LITERAL ? selectExpressions(model) : null,
                         sourcePlan.getOutput(), source, null, source.getOrderBy(), i);
             }
+            if (index < 0 && isOuterOrderKey(order, sourceScope, scopeAlias, executionContext)) {
+                continue;
+            }
             if (index < 0) {
                 if (ordering == null && hasOrderAliasReference(order, sourceScope, project, visibleCount)
                         && canBindOrderAliases(sourceScope, project, source, scopeAlias, visibleCount)) {
@@ -164,7 +167,7 @@ final class OrderBinder implements Mutable {
         if (timestampIndex >= 0) {
             final int timestampId = projectInput.getColumnId(timestampIndex);
             final CharSequence timestampName = projectInput.getColumnName(timestampIndex);
-            final int firstOrderId = sort.getColumnIds().getQuick(0);
+            final int firstOrderId = sort.getColumnIds().size() > 0 ? sort.getColumnIds().getQuick(0) : -1;
             boolean isTimestampSet = false;
             for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
                 if (project.getExpressions().getQuick(i) instanceof ColumnExpression column && column.getColumnId() == timestampId
@@ -186,6 +189,9 @@ final class OrderBinder implements Mutable {
                 }
             }
         }
+        if (sort.getColumnIds().size() == 0) {
+            return sortInput;
+        }
         sort.replaceInput(0, sortInput);
         if (visibleCount == output.getColumnCount()) {
             return sort;
@@ -201,7 +207,8 @@ final class OrderBinder implements Mutable {
         boolean isAvailable = true;
         for (int i = 0, n = source.getOrderBy().size(); i < n; i++) {
             final ExpressionNode order = source.getOrderBy().getQuick(i);
-            if (order.type != ExpressionNode.LITERAL || orderProjectionIndex(order, project.getOutput(), visibleCount) >= 0) {
+            if (order.type != ExpressionNode.LITERAL || orderProjectionIndex(order, project.getOutput(), visibleCount) >= 0
+                    || ctx.functionBinder.isOuterColumn(order, input, scopeAlias)) {
                 continue;
             }
             final int projectedIndex = LogicalPlans.projectedColumnIndex(project, input.getColumnId(ctx.bindColumnIndex(order, input, scopeAlias)));
@@ -228,6 +235,19 @@ final class OrderBinder implements Mutable {
             }
         }
         return false;
+    }
+
+    /**
+     * Whether the ORDER BY expression names a column of an enclosing LATERAL scope, which holds one value for all rows
+     * the block returns and so orders none of them. Binds such a column, which validates its type and records the
+     * reference.
+     */
+    private boolean isOuterOrderKey(ExpressionNode order, OutputSchema input, CharSequence scopeAlias, SqlExecutionContext executionContext) throws SqlException {
+        if (!ctx.functionBinder.isOuterColumn(order, input, scopeAlias)) {
+            return false;
+        }
+        validateOrderType(ctx.functionBinder.bind(order, input, scopeAlias, executionContext).getDataType(), order.position);
+        return true;
     }
 
     private boolean isSameInputColumn(ExpressionNode left, ExpressionNode right, QueryModel source, OutputSchema groupingScope) {
@@ -458,7 +478,7 @@ final class OrderBinder implements Mutable {
             return bindOutputOrder(model, sourcePlan, project, source, scopeAlias, orderExpressions, executionContext);
         }
         return isOrderBound && isSourceOrderAllowed
-                ? bindSourceOrder(sourcePlan, project, source, scopeAlias)
+                ? bindSourceOrder(sourcePlan, project, source, scopeAlias, executionContext)
                 : designateTimestamp(project);
     }
 
@@ -515,7 +535,9 @@ final class OrderBinder implements Mutable {
      * Sorts the projection's input by the ORDER BY, so the projection keeps the order, and designates
      * the projected timestamp.
      */
-    LogicalPlan bindSourceOrder(LogicalPlan sourcePlan, ProjectPlan project, QueryModel source, CharSequence scopeAlias) throws SqlException {
+    LogicalPlan bindSourceOrder(
+            LogicalPlan sourcePlan, ProjectPlan project, QueryModel source, CharSequence scopeAlias, SqlExecutionContext executionContext
+    ) throws SqlException {
         if (source.getOrderBy().size() == 0) {
             return designateTimestamp(project);
         }
@@ -530,9 +552,15 @@ final class OrderBinder implements Mutable {
                 if (order.type != ExpressionNode.LITERAL) {
                     throw new IllegalStateException("source order over an unresolved expression");
                 }
+                if (isOuterOrderKey(order, sourcePlan.getOutput(), scopeAlias, executionContext)) {
+                    continue;
+                }
                 index = ctx.bindColumnIndex(order, sourcePlan.getOutput(), scopeAlias);
             }
             addSortKey(sort, sourcePlan.getOutput(), index, source.getOrderByDirection().getQuick(i), order.position);
+        }
+        if (sort.getColumnIds().size() == 0) {
+            return designateTimestamp(project);
         }
         sort.deriveOutput();
         if (sort.getChild() instanceof WindowPlan window) {
@@ -582,6 +610,9 @@ final class OrderBinder implements Mutable {
         }
         if (expression.type == ExpressionNode.LITERAL) {
             int index = orderAliasIndex(expression, input, project, visibleCount, isAliasPreferred);
+            if (index < 0 && ctx.functionBinder.isOuterColumn(expression, input, scopeAlias)) {
+                return;
+            }
             if (index < 0) {
                 final int sourceIndex = ctx.bindColumnIndex(expression, input, scopeAlias);
                 final int columnId = input.getColumnId(sourceIndex);

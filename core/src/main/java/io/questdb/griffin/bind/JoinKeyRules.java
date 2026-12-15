@@ -50,7 +50,8 @@ final class JoinKeyRules {
     }
 
     /**
-     * Binds the equality of two columns of {@code schema} at {@code position}, using each column's reference position.
+     * Binds the equality of two columns of {@code schema} as a join key compares them, see
+     * {@link LogicalPlans#keyEqualityName}, at {@code position}, using each column's reference position.
      */
     static BoundExpression bindColumnEquality(
             BindContext ctx,
@@ -62,11 +63,13 @@ final class JoinKeyRules {
             int position,
             SqlExecutionContext executionContext
     ) throws SqlException {
+        final int leftType = schema.getColumnType(schema.getColumnIndexById(leftColumnId));
+        final int rightType = schema.getColumnType(schema.getColumnIndexById(rightColumnId));
         return ctx.functionBinder.bindCall(
-                "=",
+                LogicalPlans.keyEqualityName(leftType, rightType),
                 position,
-                ctx.planNodes.columns.next().of(leftColumnId, schema.getColumnType(schema.getColumnIndexById(leftColumnId)), leftPosition),
-                ctx.planNodes.columns.next().of(rightColumnId, schema.getColumnType(schema.getColumnIndexById(rightColumnId)), rightPosition),
+                ctx.planNodes.columns.next().of(leftColumnId, leftType, leftPosition),
+                ctx.planNodes.columns.next().of(rightColumnId, rightType, rightPosition),
                 schema,
                 executionContext
         );

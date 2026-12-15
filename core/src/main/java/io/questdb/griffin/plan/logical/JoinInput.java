@@ -61,6 +61,7 @@ public final class JoinInput implements PlanFactSource {
     private LogicalPlan input;
     private boolean isDecorrelated;
     private boolean isDependent;
+    private boolean isMasterNullingReduced;
     private boolean isNullKeyGateJitEligible;
     private boolean isSubquery;
     private BoundExpression joinedRowFilter;
@@ -83,6 +84,34 @@ public final class JoinInput implements PlanFactSource {
     private TimeFrameScan timeFrameScan;
     private long toleranceInterval = Numbers.LONG_NULL;
     private UnnestSpec unnest;
+
+    /**
+     * Reduces a RIGHT or FULL step whose later steps drop every row it NULL-extends on its master side: a RIGHT step
+     * joins INNER, or CROSS without keys, and a FULL step joins LEFT. The step still designates no timestamp, see
+     * {@link #isMasterTimestampDropped}.
+     */
+    public void dropMasterNullExtension() {
+        assert joinType == JoinKind.RIGHT_OUTER || joinType == JoinKind.FULL_OUTER : joinType;
+        isMasterNullingReduced = true;
+        if (joinType == JoinKind.FULL_OUTER) {
+            joinType = JoinKind.LEFT_OUTER;
+        } else {
+            dropNullExtension();
+        }
+    }
+
+    /**
+     * Reduces a LEFT or FULL step whose later steps drop every row it NULL-extends on its own side: a LEFT step joins
+     * INNER, or CROSS without keys, and a FULL step joins RIGHT.
+     */
+    public void dropSlaveNullExtension() {
+        assert joinType == JoinKind.LEFT_OUTER || joinType == JoinKind.FULL_OUTER : joinType;
+        if (joinType == JoinKind.FULL_OUTER) {
+            joinType = JoinKind.RIGHT_OUTER;
+        } else {
+            dropNullExtension();
+        }
+    }
 
     /**
      * Keys the step on a master and a slave column unless it already is; a CROSS step that gains a key joins INNER.
@@ -115,6 +144,7 @@ public final class JoinInput implements PlanFactSource {
         input = null;
         isDecorrelated = false;
         isDependent = false;
+        isMasterNullingReduced = false;
         isNullKeyGateJitEligible = false;
         isSubquery = false;
         joinedRowFilter = null;
@@ -439,6 +469,22 @@ public final class JoinInput implements PlanFactSource {
     }
 
     /**
+     * Whether the step joins without the rows it NULL-extends on its master side, see {@link #dropMasterNullExtension}.
+     */
+    public boolean isMasterNullingReduced() {
+        return isMasterNullingReduced;
+    }
+
+    /**
+     * Whether the step is a RIGHT, FULL or SPLICE join as the query states it, reduced or not, see
+     * {@link #dropMasterNullExtension}: such a step emits rows without its master's designated timestamp, so its
+     * output designates none, whether the rest of the query drops those rows or not.
+     */
+    public boolean isMasterTimestampDropped() {
+        return isMasterNullingReduced || joinType.isMasterNulling();
+    }
+
+    /**
      * True when the light INNER hash join step may emit its rows in another order than its master's, and so designates
      * no timestamp: it hashes the input it chose by size or the one execution finds smaller, or its master, against
      * which it streams a slave nothing else carries, rather than the slave of a master a consumer fixed, see
@@ -567,6 +613,10 @@ public final class JoinInput implements PlanFactSource {
         markoutSequenceColumnId = sequenceColumnId;
     }
 
+    public void setMasterNullingReduced(boolean isMasterNullingReduced) {
+        this.isMasterNullingReduced = isMasterNullingReduced;
+    }
+
     public void setMatchFilter(BoundExpression matchFilter) {
         this.matchFilter = matchFilter;
     }
@@ -634,6 +684,7 @@ public final class JoinInput implements PlanFactSource {
         visitor.fact("filterAlgorithm", filterAlgorithm);
         visitor.fact("hints", hints);
         visitor.fact("isDependent", isDependent);
+        visitor.fact("isMasterNullingReduced", isMasterNullingReduced);
         visitor.fact("isSubquery", isSubquery);
         visitor.fact("joinType", joinType);
         visitor.fact("nullExtension", nullExtension);
@@ -666,6 +717,11 @@ public final class JoinInput implements PlanFactSource {
         slaveNullKeyCheck = PlanReads.expression(slaveNullKeyCheck, visitor);
         markoutTimestampColumnId = PlanReads.columnId(markoutTimestampColumnId, -1, visitor);
         markoutSequenceColumnId = PlanReads.columnId(markoutSequenceColumnId, -1, visitor);
+    }
+
+    private void dropNullExtension() {
+        joinType = isKeyed() ? JoinKind.INNER : JoinKind.CROSS;
+        nullExtension = JoinNullExtension.BY_KEYS;
     }
 
     private void rebuildKeyPairCounts() {

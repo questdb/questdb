@@ -142,8 +142,11 @@ public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCu
 
         @Override
         public void close() {
-            super.close();
-            filter.cursorClosed();
+            try {
+                super.close();
+            } finally {
+                filter.cursorClosed();
+            }
         }
 
         @Override

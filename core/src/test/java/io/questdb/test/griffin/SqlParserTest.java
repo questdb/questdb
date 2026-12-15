@@ -22899,9 +22899,10 @@ public class SqlParserTest extends AbstractSqlParserTest {
 
     // LEFT OUTER keeps every master (left) row, so a master-side WHERE predicate pushes
     // down into the master sub-query. RIGHT and FULL OUTER NULL-extend the master, so such
-    // a predicate must stay a post-join filter (otherwise the NULL-master rows leak). A
-    // query that carries a master-side predicate therefore optimises to a different model
-    // for LEFT than for RIGHT/FULL, so the two are asserted separately.
+    // a predicate must stay a post-join filter (otherwise the NULL-master rows leak); when it
+    // is false on the NULL master row, a copy of it also filters the master. A query that
+    // carries a master-side predicate therefore optimises to a different model for LEFT than
+    // for RIGHT/FULL, so the two are asserted separately.
     private void assertQueryWithOuterJoinType(String expectedLeft, String expectedRightFull, String query, TableModel... tableModels) throws SqlException {
         assertQueryWithOuterJoinType(expectedLeft, expectedRightFull, expectedRightFull, query, tableModels);
     }

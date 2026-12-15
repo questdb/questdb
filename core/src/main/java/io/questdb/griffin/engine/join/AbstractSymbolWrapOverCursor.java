@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.join;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnFilter;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
@@ -66,9 +67,12 @@ public abstract class AbstractSymbolWrapOverCursor implements NoRandomAccessReco
 
     @Override
     public void close() {
-        masterCursor = Misc.free(masterCursor);
-        slaveCursor = Misc.free(slaveCursor);
+        final RecordCursor master = masterCursor;
+        masterCursor = null;
+        final RecordCursor slave = slaveCursor;
+        slaveCursor = null;
         nullSymbolTables.clear();
+        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(Misc.freeBestEffort(null, master), slave));
     }
 
     @Override

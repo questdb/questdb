@@ -120,6 +120,14 @@ public class DistinctRecordCursorFactory extends AbstractRecordCursorFactory {
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return (limit == null
+                || RecordCursorFactory.isFunctionStableWithinExecution(limit.getLoFunction())
+                && RecordCursorFactory.isFunctionStableWithinExecution(limit.getHiFunction()))
+                && base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return false;
     }

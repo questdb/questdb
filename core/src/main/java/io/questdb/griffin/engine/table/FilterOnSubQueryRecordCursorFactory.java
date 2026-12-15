@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameCursor;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.Record;
@@ -115,6 +116,13 @@ public class FilterOnSubQueryRecordCursorFactory extends AbstractPageFrameRecord
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return (filter == null || filter.isStableWithinExecution())
+                && recordCursorFactory.isStableAcrossRewinds()
+                && partitionFrameCursorFactory.isLegacyStableWithinExecution();
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return true;
     }
@@ -190,6 +198,11 @@ public class FilterOnSubQueryRecordCursorFactory extends AbstractPageFrameRecord
         }
 
         @Override
+        public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+            delegate.collectFrameMemoryPools(out);
+        }
+
+        @Override
         public Record getRecord() {
             return delegate.getRecord();
         }
@@ -246,6 +259,11 @@ public class FilterOnSubQueryRecordCursorFactory extends AbstractPageFrameRecord
         @Override
         public void recordAt(Record record, long atRowId) {
             delegate.recordAt(record, atRowId);
+        }
+
+        @Override
+        public long resolveBaseRowId(long rowId) {
+            return delegate.resolveBaseRowId(rowId);
         }
 
         @Override

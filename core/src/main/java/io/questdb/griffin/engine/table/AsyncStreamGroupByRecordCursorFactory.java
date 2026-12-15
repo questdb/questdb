@@ -200,6 +200,20 @@ public class AsyncStreamGroupByRecordCursorFactory extends AbstractRecordCursorF
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        final AsyncStreamGroupByAtom atom = frameSequence.getAtom();
+        final AsyncFilterContext filterCtx = atom.getFilterContext();
+        return RecordCursorFactory.isFunctionStableWithinExecution(atom.getKey(-1))
+                && RecordCursorFactory.areFunctionsStableWithinExecution(atom.getKeyFunctions())
+                && RecordCursorFactory.areFunctionsStableWithinExecution(atom.getFunctions(-1))
+                && RecordCursorFactory.areFunctionsStableWithinExecution(recordFunctions)
+                && (filterCtx == null
+                || (RecordCursorFactory.isFunctionStableWithinExecution(filterCtx.getFilter(-1))
+                && RecordCursorFactory.areFunctionsStableWithinExecution(filterCtx.getBindVarFunctions())))
+                && base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return false;
     }

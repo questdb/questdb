@@ -38,6 +38,15 @@ public interface MultiArgFunction extends Function {
 
     ObjList<Function> args();
 
+    default int childrenComplexity() {
+        final ObjList<Function> args = args();
+        int total = 0;
+        for (int i = 0, n = args.size(); i < n; i++) {
+            total = Function.addComplexity(total, args.getQuick(i).getComplexity());
+        }
+        return total;
+    }
+
     @Override
     default void close() {
         CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args()));
@@ -50,12 +59,12 @@ public interface MultiArgFunction extends Function {
 
     @Override
     default int getComplexity() {
-        final ObjList<Function> args = args();
-        int total = 0;
-        for (int i = 0, n = args.size(); i < n; i++) {
-            total = Function.addComplexity(total, args.getQuick(i).getComplexity());
-        }
-        return total;
+        return Function.addComplexity(getOwnComplexity(), childrenComplexity());
+    }
+
+    @Override
+    default int getOwnComplexity() {
+        return UnaryFunction.defaultCompositeOwnComplexity(this);
     }
 
     @Override
@@ -65,18 +74,18 @@ public interface MultiArgFunction extends Function {
 
     /**
      * Checks the leaf arguments before the composite ones, so a non-constant leaf settles the answer without walking
-     * an argument subtree.
+     * an argument subtree, and each group from last to first, as a left-deep chain nests in its first argument.
      */
     @Override
     default boolean isConstant() {
         final ObjList<Function> args = args();
-        for (int i = 0, n = args.size(); i < n; i++) {
+        for (int i = args.size() - 1; i > -1; i--) {
             final Function arg = args.getQuick(i);
             if (!RuntimeConstFunction.isComposite(arg) && !arg.isConstant()) {
                 return false;
             }
         }
-        for (int i = 0, n = args.size(); i < n; i++) {
+        for (int i = args.size() - 1; i > -1; i--) {
             final Function arg = args.getQuick(i);
             if (RuntimeConstFunction.isComposite(arg) && !arg.isConstant()) {
                 return false;
@@ -131,7 +140,7 @@ public interface MultiArgFunction extends Function {
         // never both constant and runtime constant, see Function#isRuntimeConstant()
         final ObjList<Function> args = args();
         boolean hasRuntimeConstant = false;
-        for (int i = 0, n = args.size(); i < n; i++) {
+        for (int i = args.size() - 1; i > -1; i--) {
             final Function arg = args.getQuick(i);
             if (!RuntimeConstFunction.isComposite(arg)) {
                 if (arg.isRuntimeConstant()) {
@@ -141,7 +150,7 @@ public interface MultiArgFunction extends Function {
                 }
             }
         }
-        for (int i = 0, n = args.size(); i < n; i++) {
+        for (int i = args.size() - 1; i > -1; i--) {
             final Function arg = args.getQuick(i);
             if (RuntimeConstFunction.isComposite(arg)) {
                 if (arg.isRuntimeConstant()) {
@@ -177,6 +186,11 @@ public interface MultiArgFunction extends Function {
                 }
             }
         }
+    }
+
+    @Override
+    default void releaseOversizedBuffers(long maxBytes) {
+        Function.releaseOversizedBuffers(args(), maxBytes);
     }
 
     @Override

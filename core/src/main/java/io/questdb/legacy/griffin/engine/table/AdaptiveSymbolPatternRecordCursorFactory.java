@@ -1179,8 +1179,16 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
             return providerExpression;
         }
 
+        public Function getProviderFunction() {
+            return providerFunction;
+        }
+
         public ExpressionNode getResidualExpression() {
             return residualExpression;
+        }
+
+        public @Nullable Function getResidualFilter() {
+            return residualFilter;
         }
 
         public int getSymbolColumnIndex() {

@@ -387,7 +387,8 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     }
 
     /**
-     * The preferred type applies to an untyped conjunct parameter, before AND binding.
+     * The preferred type applies to an untyped conjunct parameter, before AND binding. An untyped parameter that is the
+     * whole predicate is BOOLEAN, the only type a predicate admits.
      */
     public BoundExpression bindPredicate(
             ExpressionNode node,
@@ -397,7 +398,8 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             int preferredRootType,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        return bind(node, BindingRole.PREDICATE, input, inputAlias, preferredRootType, null, null, nativeTimestampIds, executionContext);
+        return bind(node, BindingRole.PREDICATE, input, inputAlias, node.type == ExpressionNode.BIND_VARIABLE ? ColumnType.BOOLEAN : preferredRootType,
+                null, null, nativeTimestampIds, executionContext);
     }
 
     /**
@@ -1219,8 +1221,9 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                 hasArgNoParallelism |= (argFlags & BoundExpression.NO_PARALLELISM) != 0;
             }
         }
-        if (isAllFixed && !isAllConstant && !factory.isGroupingSetIndicator()) {
-            flags |= BoundExpression.RUNTIME_CONSTANT;
+        if (!factory.isGroupingSetIndicator()) {
+            // no aggregate folds to a constant
+            flags |= factory.getConstness(arguments).flagsOf(isAllConstant, isAllFixed) & BoundExpression.RUNTIME_CONSTANT;
         }
         flags |= (isNonDeterministic ? BoundExpression.NON_DETERMINISTIC : 0)
                 | (isRandom ? BoundExpression.RANDOM : 0)

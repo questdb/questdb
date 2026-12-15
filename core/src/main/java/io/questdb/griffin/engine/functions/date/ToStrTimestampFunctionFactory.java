@@ -142,6 +142,11 @@ public class ToStrTimestampFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_GEO;
+        }
+
+        @Override
         public CharSequence getStrA(Record rec) {
             return toSink(rec, sinkA);
         }

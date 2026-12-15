@@ -294,6 +294,11 @@ public abstract class AbstractLikeVarcharFunctionFactory implements NullRejectin
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_STRING_OP;
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val(value);
             sink.val(" like ");
@@ -350,6 +355,11 @@ public abstract class AbstractLikeVarcharFunctionFactory implements NullRejectin
         public boolean getBool(Record rec) {
             Utf8Sequence us = value.getVarcharA(rec);
             return us != null && Utf8s.containsLowerCaseAscii(us, pattern);
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_STRING_OP;
         }
 
         @Override

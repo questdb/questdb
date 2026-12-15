@@ -95,6 +95,11 @@ public class AsOfJoinNoKeyFastRecordCursorFactory extends AbstractJoinRecordCurs
     }
 
     @Override
+    public RecordCursorFactory getTailWindowBase() {
+        return masterFactory;
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return false;
     }

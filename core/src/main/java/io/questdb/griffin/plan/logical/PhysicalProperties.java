@@ -915,9 +915,9 @@ public final class PhysicalProperties {
     }
 
     /**
-     * Whether the GROUP BY serves shared cursors: the vectorised and the keyed parallel one always do; the serial and
-     * the keyless parallel one only when other consumers read the aggregate, see {@link AggregatePlan#hasSharedConsumers()};
-     * the one over grouping sets and a stream GROUP BY never do.
+     * Whether the GROUP BY serves shared cursors: the vectorised one always does; the serial and the parallel one only
+     * when other consumers read the aggregate, see {@link AggregatePlan#hasSharedConsumers()}; the one over grouping
+     * sets and a stream GROUP BY never do.
      */
     private static Capability aggregateSharedCursors(AggregatePlan aggregate) {
         final PlanToFactoryRules.AggregateFactory factory = aggregate.getFactory();
@@ -931,9 +931,7 @@ public final class PhysicalProperties {
         return switch (aggregate.getAlgorithm()) {
             case HASH_JOIN -> Capability.NO;
             case VECTORISED -> Capability.YES;
-            case PARALLEL, PARALLEL_STOLEN_FILTER ->
-                    Capability.of(aggregate.getGroupingExpressions().size() > 0 || aggregate.hasSharedConsumers());
-            case SERIAL -> Capability.of(aggregate.hasSharedConsumers());
+            case PARALLEL, PARALLEL_STOLEN_FILTER, SERIAL -> Capability.of(aggregate.hasSharedConsumers());
             case null -> Capability.UNKNOWN;
         };
     }

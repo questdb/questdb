@@ -220,8 +220,8 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
 
         @Override
         public void close() {
-            super.close();
             mapCursor = Misc.free(mapCursor);
+            super.close();
         }
 
         @Override
@@ -407,8 +407,8 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
 
         @Override
         public void close() {
-            super.close();
             mapCursor = Misc.free(mapCursor);
+            super.close();
         }
 
         @Override

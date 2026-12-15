@@ -96,6 +96,15 @@ public class VirtualRecordCursorFactory extends AbstractRecordCursorFactory {
         }
     }
 
+    public boolean areFunctionsStableWithinExecution() {
+        for (int i = 0, n = functions.size(); i < n; i++) {
+            if (!functions.getQuick(i).isStableWithinExecution()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     @Override
     public void changePageFrameSizes(int minRows, int maxRows) {
         base.changePageFrameSizes(minRows, maxRows);
@@ -155,6 +164,11 @@ public class VirtualRecordCursorFactory extends AbstractRecordCursorFactory {
         return base.getScanDirection();
     }
 
+    @Override
+    public RecordCursorFactory getTailWindowBase() {
+        return base;
+    }
+
     // The timestamp must be a column reference to the base's own timestamp, as translateOrderByColumnToBase() resolves
     // it; a function of the timestamp computes another value.
     @Override
@@ -182,6 +196,11 @@ public class VirtualRecordCursorFactory extends AbstractRecordCursorFactory {
             }
         }
         return base.isNonDeterministic();
+    }
+
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return RecordCursorFactory.areFunctionsStableWithinExecution(functions) && base.isStableAcrossRewinds();
     }
 
     @Override

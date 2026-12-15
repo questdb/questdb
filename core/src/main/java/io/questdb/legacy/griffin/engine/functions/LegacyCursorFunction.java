@@ -24,8 +24,11 @@
 
 package io.questdb.legacy.griffin.engine.functions;
 
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.engine.functions.CursorFunction;
+import io.questdb.legacy.griffin.model.IQueryModel;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * The sub-query function the legacy planner builds. Like master's {@link CursorFunction}, it is stable within an
@@ -34,17 +37,61 @@ import io.questdb.griffin.engine.functions.CursorFunction;
  * answer to the new planner, which derives it from the bound plan.
  */
 public class LegacyCursorFunction extends CursorFunction {
-
-    public LegacyCursorFunction(RecordCursorFactory factory) {
-        super(factory);
-    }
+    private final boolean ownsFactory;
+    private final @Nullable IQueryModel queryModel;
+    private boolean isShareableWithWorkers;
 
     public LegacyCursorFunction(RecordCursorFactory factory, boolean isRuntimeConstant) {
+        this(factory, isRuntimeConstant, null, true);
+    }
+
+    public LegacyCursorFunction(RecordCursorFactory factory, @Nullable IQueryModel queryModel) {
+        this(factory, false, queryModel, true);
+    }
+
+    private LegacyCursorFunction(
+            RecordCursorFactory factory,
+            boolean isRuntimeConstant,
+            @Nullable IQueryModel queryModel,
+            boolean ownsFactory
+    ) {
         super(factory, isRuntimeConstant);
+        this.queryModel = queryModel;
+        this.ownsFactory = ownsFactory;
+    }
+
+    /**
+     * Wraps a sub-query factory that the query's owner function owns, so a per-worker clone passes the compile-time
+     * metadata and type checks without compiling the sub-query again and without closing the factory twice. Only for a
+     * consumer that takes the evaluated state from the owner through {@link Function#offerStateTo(Function)} before
+     * its worker clones initialize, so that no clone executes the factory.
+     */
+    public static LegacyCursorFunction borrowed(RecordCursorFactory factory, @Nullable IQueryModel queryModel) {
+        return new LegacyCursorFunction(factory, false, queryModel, false);
+    }
+
+    @Override
+    public void close() {
+        if (ownsFactory) {
+            super.close();
+        }
+    }
+
+    public @Nullable IQueryModel getQueryModel() {
+        return queryModel;
+    }
+
+    public boolean isShareableWithWorkers() {
+        return isShareableWithWorkers && queryModel != null;
     }
 
     @Override
     public boolean isStableWithinExecution() {
         return getRecordCursorFactory().isLegacyStableWithinExecution();
+    }
+
+    @Override
+    public void markShareableWithWorkers() {
+        isShareableWithWorkers = true;
     }
 }

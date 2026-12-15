@@ -118,10 +118,53 @@ public class ExpressionNodeTest {
     }
 
     @Test
+    public void testReassociateConstantsHandlesVeryDeepTreesWithoutStackOverflow() {
+        final ObjectPool<ExpressionNode> pool = new ObjectPool<>(ExpressionNode.FACTORY, 64);
+        final int depth = 20_000;
+
+        // 1. Right-skewed 20,000-deep function chain with constant tail.
+        ExpressionNode funcChain = pool.next().of(ExpressionNode.CONSTANT, "1", 0, depth);
+        for (int i = depth - 1; i >= 0; i--) {
+            final ExpressionNode node = pool.next().of(ExpressionNode.FUNCTION, "coalesce", 0, i);
+            node.paramCount = 2;
+            node.lhs = pool.next().of(ExpressionNode.LITERAL, "x", 0, i);
+            node.rhs = funcChain;
+            funcChain = node;
+        }
+        Assert.assertFalse(funcChain.reassociateConstants(false));
+
+        // 2. Left-skewed 20,000-deep associative `and` chain: (((x and true) and true) ... and true)
+        //    must regroup into x and (const tree) without overflowing the stack.
+        final ExpressionNode colLeaf = pool.next().of(ExpressionNode.LITERAL, "x", 0, 0);
+        ExpressionNode andChain = colLeaf;
+        for (int i = 0; i < depth; i++) {
+            final ExpressionNode node = pool.next().of(ExpressionNode.OPERATION, "and", 0, i + 1);
+            node.paramCount = 2;
+            node.lhs = andChain;
+            node.rhs = pool.next().of(ExpressionNode.CONSTANT, "true", 0, i + 1);
+            andChain = node;
+        }
+        Assert.assertFalse(andChain.reassociateConstants(false));
+        Assert.assertSame(colLeaf, andChain.lhs);
+        Assert.assertTrue(andChain.rhs.isConstantExpression);
+
+        // 3. All-constant 20,000-deep `+` chain returns true and marks root constant.
+        ExpressionNode constChain = pool.next().of(ExpressionNode.CONSTANT, "1", 0, 0);
+        for (int i = 0; i < depth; i++) {
+            final ExpressionNode node = pool.next().of(ExpressionNode.OPERATION, "+", 0, i + 1);
+            node.paramCount = 2;
+            node.lhs = constChain;
+            node.rhs = pool.next().of(ExpressionNode.CONSTANT, "1", 0, i + 1);
+            constChain = node;
+        }
+        Assert.assertTrue(constChain.reassociateConstants(false));
+        Assert.assertTrue(constChain.isConstantExpression);
+    }
+
+    @Test
     public void testEmptyLiteral() {
         ExpressionNode node = ExpressionNode.FACTORY.newInstance();
         node.of(ExpressionNode.LITERAL, "", 0, 0);
         Assert.assertEquals(ExpressionNode.LITERAL, node.type);
     }
-
 }

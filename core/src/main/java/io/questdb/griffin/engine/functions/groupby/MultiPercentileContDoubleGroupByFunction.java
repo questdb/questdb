@@ -32,14 +32,12 @@ import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.SqlUtil;
-import io.questdb.griffin.engine.functions.BinaryFunction;
-import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.std.IntHashSet;
 import org.jetbrains.annotations.NotNull;
 
 import java.util.Arrays;
 
-public class MultiPercentileContDoubleGroupByFunction extends MultiPercentileDiscDoubleGroupByFunction implements BinaryFunction, GroupByFunction {
+public class MultiPercentileContDoubleGroupByFunction extends MultiPercentileDiscDoubleGroupByFunction {
     private final IntHashSet indexSet = new IntHashSet();
     private int[] contIndices = new int[0];
 

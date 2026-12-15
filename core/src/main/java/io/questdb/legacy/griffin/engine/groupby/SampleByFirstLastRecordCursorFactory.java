@@ -194,6 +194,15 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return RecordCursorFactory.isFunctionStableWithinExecution(timezoneNameFunc)
+                && RecordCursorFactory.isFunctionStableWithinExecution(offsetFunc)
+                && RecordCursorFactory.isFunctionStableWithinExecution(sampleFromFunc)
+                && RecordCursorFactory.isFunctionStableWithinExecution(sampleToFunc)
+                && base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return false;
     }

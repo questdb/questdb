@@ -49,7 +49,6 @@ import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
-import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanRewriter;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
@@ -77,7 +76,8 @@ import org.jetbrains.annotations.TestOnly;
  * decorrelation domain other consumers read, see {@link AggregatePlan#getReaderCount()}.
  */
 final class FilterPushdown implements OptimiserPass {
-    private static final int MOVED_CONJUNCT = Integer.MIN_VALUE;
+    private static final int MIXED_POSITIONS = -2;
+    private static final int NO_POSITION = -1;
     private static final int NULL_REJECTION_UNDECIDED = -1;
     private static final int OFFSET_LEAVES = 3;
     private static final ConjunctTest ORDER_INDEPENDENT_CONJUNCTS = LogicalPlans::isOrderIndependent;
@@ -93,13 +93,7 @@ final class FilterPushdown implements OptimiserPass {
     private final ObjectPool<FilterPlan> filters;
     private final IntList joinConjunctTargets;
     private final ConjunctTest keyConjuncts;
-    private final ObjList<BoundExpression> nullRejectingCopied = new ObjList<>();
-    private final ObjList<BoundExpression> nullRejectingCopies = new ObjList<>();
-    private final IntList nullRejectingCopySources = new IntList();
     private final NullRowEvaluator nullRowEvaluator = new NullRowEvaluator();
-    // by conjunct of tmpExpressions: the input that a conjunct staying above the join alone reads, else a negative
-    // value, MOVED_CONJUNCT for a conjunct that moves to an input
-    private final IntList stayingConjunctSources = new IntList();
     private final ObjList<BoundExpression> tmpExpressions;
     private final IntList transitiveFactNullRejections;
     private final IntList transitiveFactOrigins;
@@ -165,6 +159,28 @@ final class FilterPushdown implements OptimiserPass {
         }
         return TreeWalk.CONTINUE;
     };
+    private int lastNullingPosition;
+    private int readPosition;
+    /**
+     * Collects into {@link #readPosition} the ordered position of the only join input an expression reads, or
+     * {@link #MIXED_POSITIONS}, and into {@link #lastNullingPosition} the last ordered position whose own step may
+     * NULL-extend a column the expression reads, see {@link #reduceOuterJoins}.
+     */
+    private final ExpressionVisitor joinPositionReads = expression -> {
+        if (expression instanceof ColumnExpression column) {
+            final int source = LogicalPlans.findJoinColumnSource(walkedJoin, column.getColumnId());
+            if (source < 0) {
+                lastNullingPosition = Integer.MAX_VALUE;
+                return TreeWalk.STOP;
+            }
+            final JoinInput step = walkedJoin.getInputs().getQuick(source);
+            final int position = walkedJoin.getOrderedInputs().indexOf(step);
+            readPosition = readPosition == NO_POSITION || readPosition == position ? position : MIXED_POSITIONS;
+            // The outer step before an OUTER CROSS step NULL-extends its columns as those of its own master.
+            lastNullingPosition = Math.max(lastNullingPosition, step.getJoinType() == JoinKind.OUTER_CROSS ? position - 2 : position);
+        }
+        return TreeWalk.CONTINUE;
+    };
     private JoinInput unqualifiedStep;
     private final ExpressionVisitor keyUnqualifier = expression -> {
         if (expression instanceof ColumnExpression column) {
@@ -218,10 +234,6 @@ final class FilterPushdown implements OptimiserPass {
         isLatestKeyScope = false;
         latestKeyLimit = null;
         latestKeySort = null;
-        nullRejectingCopied.clear();
-        nullRejectingCopies.clear();
-        nullRejectingCopySources.clear();
-        stayingConjunctSources.clear();
         pushedSetOperation = null;
         transitiveJoinStepCount = 0;
         unqualifiedStep = null;
@@ -459,6 +471,18 @@ final class FilterPushdown implements OptimiserPass {
         }
     }
 
+    /**
+     * The ordered position of the first LEFT, RIGHT or FULL step, or -1.
+     */
+    private static int firstOuterStep(ObjList<JoinInput> ordered) {
+        for (int i = 1, n = ordered.size(); i < n; i++) {
+            if (ordered.getQuick(i).getJoinType().isOuter()) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
     private static TreeWalk nullLiteral(BoundExpression expression) {
         if (expression instanceof ConstantExpression constant) {
             return constant.getDataType() == ColumnType.NULL || constant.getSource() != null && hasNullLiteral(constant.getSource())
@@ -615,64 +639,6 @@ final class FilterPushdown implements OptimiserPass {
     }
 
     /**
-     * Collects a copy of the conjuncts of {@link #tmpExpressions} that stay above the join and read only the input at
-     * {@code source}, which an outer step NULL-extends, for that input to filter its rows too. The copy is the
-     * conjunction of the input's conjuncts from its first one, in their written order, for as long as each is
-     * order-independent and evaluates without failing on the row the outer steps NULL-extend, see
-     * {@link NullRowEvaluator#nullRowValue}, and the pass copies it only when one of them is false on that row. The
-     * copy evaluates a conjunct only where the input's conjuncts written before it hold, as the filter above the join
-     * does. A joined row the copy drops becomes a row the outer steps NULL-extend, on which the filter above the join
-     * evaluates its conjuncts in their written order until the input's first one that is false there drops it: the
-     * query keeps its rows. The pass makes no copy when a conjunct of that filter written before that one, whatever
-     * inputs it reads, may fail on such a row, so no conjunct fails on a row the copy NULL-extends. A run of conjuncts
-     * the pass copied once stays above the join, where the pass visits it again, and starts no second copy.
-     */
-    private void collectNullRejectingCopy(JoinPlan join, int source, int lastInput) throws SqlException {
-        if (!LogicalPlans.canPushNullRejectingJoinFilter(join, source, lastInput)) {
-            return;
-        }
-        int end = 0;
-        int rejecting = -1;
-        boolean hasUncopied = false;
-        for (int n = tmpExpressions.size(); end < n; end++) {
-            if (stayingConjunctSources.getQuick(end) == source) {
-                final BoundExpression conjunct = tmpExpressions.getQuick(end);
-                if (!LogicalPlans.isOrderIndependent(conjunct)) {
-                    break;
-                }
-                final int value = nullRowEvaluator.nullRowValue(conjunct);
-                if (value == NullValue.MAY_FAIL) {
-                    break;
-                }
-                if (value == NullValue.FALSE && rejecting < 0) {
-                    rejecting = end;
-                }
-                hasUncopied |= nullRejectingCopied.indexOf(conjunct) < 0;
-            }
-        }
-        if (rejecting < 0 || !hasUncopied) {
-            return;
-        }
-        for (int i = 0; i < rejecting; i++) {
-            final int conjunctSource = stayingConjunctSources.getQuick(i);
-            if (conjunctSource != source && conjunctSource != MOVED_CONJUNCT
-                    && nullRowEvaluator.nullRowValue(tmpExpressions.getQuick(i)) == NullValue.MAY_FAIL) {
-                return;
-            }
-        }
-        BoundExpression copy = null;
-        for (int i = 0; i < end; i++) {
-            if (stayingConjunctSources.getQuick(i) == source) {
-                final BoundExpression conjunct = tmpExpressions.getQuick(i);
-                nullRejectingCopied.add(conjunct);
-                copy = context.getRewriter().combineConjunction(copy, context.getRewriter().copy(conjunct), conjunct.getPosition());
-            }
-        }
-        nullRejectingCopies.add(copy);
-        nullRejectingCopySources.add(source);
-    }
-
-    /**
      * Collects one transitive fact per column from the join's WHERE and INNER ON conjuncts. A later
      * conjunct replaces an earlier fact on the same column, except that an ON conjunct never replaces
      * a WHERE fact.
@@ -817,8 +783,8 @@ final class FilterPushdown implements OptimiserPass {
     }
 
     /**
-     * Moves the conjunct, which the step at {@link #hoistPosition} of {@link #hoistJoin} filters with, to the LEFT step
-     * before it that joins the last input the conjunct reads, when only INNER, CROSS and LEFT steps lie between them.
+     * Moves the conjunct, which the step at {@link #hoistPosition} of {@link #hoistJoin} filters with, to the INNER,
+     * CROSS or LEFT step before it that joins the last input the conjunct reads, when only such steps lie between them.
      * Returns whether the conjunct moved.
      */
     private boolean hoistEarlierJoinConjunct(BoundExpression conjunct) throws SqlException {
@@ -827,10 +793,10 @@ final class FilterPushdown implements OptimiserPass {
         }
         final ObjList<JoinInput> ordered = hoistJoin.getOrderedInputs();
         final int target = latestJoinPosition(conjunct, hoistJoin);
-        if (target < 1 || target >= hoistPosition || ordered.getQuick(target).getJoinType() != JoinKind.LEFT_OUTER) {
+        if (target < 1 || target >= hoistPosition) {
             return false;
         }
-        for (int i = target + 1; i < hoistPosition; i++) {
+        for (int i = target; i < hoistPosition; i++) {
             switch (ordered.getQuick(i).getJoinType()) {
                 case INNER, CROSS, LEFT_OUTER -> {
                 }
@@ -1268,10 +1234,16 @@ final class FilterPushdown implements OptimiserPass {
     }
 
     /**
-     * Moves the conjuncts that read one input of the join into that input, see {@link #pushSingleSourceJoinFilter}, and
-     * derives the filters their transitive facts imply for the other inputs.
+     * Reduces the outer steps whose NULL-extended rows the filter drops, see {@link #reduceOuterJoins}, moves the
+     * conjuncts that read one input of the join into that input, see {@link #pushSingleSourceJoinFilter}, and derives
+     * the filters their transitive facts imply for the other inputs.
      */
     private LogicalPlan pushDownFilterIntoJoin(LogicalPlan result, UnaryPlan parent, FilterPlan filter, JoinPlan join) throws SqlException {
+        final int firstOuter = firstOuterStep(join.getOrderedInputs());
+        if (firstOuter > -1 && reduceOuterJoins(join, filter.getPredicate(), join.getOrderedInputs().size() - 1, firstOuter)) {
+            reduceStepOuterJoins(join, firstOuter);
+            pushStepFilters(join);
+        }
         final BoundExpression residual = pushSingleSourceJoinFilter(join, filter.getPredicate(), join.getOrderedInputs().size() - 1);
         deriveTransitiveFiltersFromPushedPredicate(join, filter.getPredicate(), LogicalPlans.lastMasterNullingStep(join) >= 0);
         return spliceResidual(result, parent, filter, join, residual);
@@ -1345,23 +1317,11 @@ final class FilterPushdown implements OptimiserPass {
         if (!(plan instanceof JoinPlan join)) {
             return plan;
         }
-        final ObjList<JoinInput> ordered = join.getOrderedInputs();
-        for (int i = 0, n = ordered.size(); i < n; i++) {
-            final JoinInput step = ordered.getQuick(i);
-            final BoundExpression keyFilter = step.getKeyFilter();
-            if (keyFilter != null) {
-                step.setKeyFilter(null);
-                if (pushSourceJoinFilter(step, keyFilter) && step.isSubquery()) {
-                    unqualifyFilteredKeys(step, keyFilter);
-                }
-            }
-            // WHERE conjuncts go to their sources before inner ON conjuncts.
-            step.setPostJoinFilter(pushSingleSourceJoinFilter(join, step.getPostJoinFilter(), i));
-            if (!step.getJoinType().isBarrier()) {
-                step.setOnResidual(hoistEarlierJoinConjuncts(join, pushSingleSourceJoinFilter(join, step.getOnResidual(), i), i));
-                step.setPostJoinFilter(hoistEarlierJoinConjuncts(join, step.getPostJoinFilter(), i));
-            }
+        final int firstOuter = firstOuterStep(join.getOrderedInputs());
+        if (firstOuter > -1) {
+            reduceStepOuterJoins(join, firstOuter);
         }
+        pushStepFilters(join);
         deriveTransitiveFilters(join, null);
         join.getFilterConjuncts().clear();
         join.getFilterConjunctOrigins().clear();
@@ -1440,31 +1400,17 @@ final class FilterPushdown implements OptimiserPass {
             return null;
         }
         final int base = joinConjunctTargets.size();
-        final int copyBase = nullRejectingCopies.size();
         tmpExpressions.clear();
-        stayingConjunctSources.clear();
         LogicalPlans.collectConjuncts(predicate, tmpExpressions);
         for (int i = 0, n = tmpExpressions.size(); i < n; i++) {
-            final BoundExpression conjunct = tmpExpressions.getQuick(i);
-            final int target = joinConjunctTarget(conjunct, join, lastInput);
-            joinConjunctTargets.add(target);
-            stayingConjunctSources.add(target < 0 ? joinSourceOrdinal(conjunct, join) : MOVED_CONJUNCT);
+            joinConjunctTargets.add(joinConjunctTarget(tmpExpressions.getQuick(i), join, lastInput));
         }
-        for (int i = 0, n = join.getInputs().size(); i < n; i++) {
-            collectNullRejectingCopy(join, i, lastInput);
-        }
-        stayingConjunctSources.clear();
         tmpExpressions.clear();
         final BoundExpression residual = selectJoinConjuncts(predicate, base, -1);
         for (int i = 0, n = join.getInputs().size(); i < n; i++) {
             pushSourceJoinFilter(join.getInputs().getQuick(i), selectJoinConjuncts(predicate, base, i));
         }
         joinConjunctTargets.setPos(base);
-        for (int i = copyBase, n = nullRejectingCopies.size(); i < n; i++) {
-            pushSourceJoinFilter(join.getInputs().getQuick(nullRejectingCopySources.getQuick(i)), nullRejectingCopies.getQuick(i));
-        }
-        nullRejectingCopies.setPos(copyBase);
-        nullRejectingCopySources.setPos(copyBase);
         return residual;
     }
 
@@ -1481,6 +1427,110 @@ final class FilterPushdown implements OptimiserPass {
         final LogicalPlan pushed = pushDownScopedFilter(filter);
         occurrence.setInput(pushed);
         return pushed != filter;
+    }
+
+    /**
+     * Pushes the filters of the steps of the join into its inputs: key filters, the conjuncts of the filter after each
+     * step and those of the ON clause of each INNER or CROSS step, hoisting what stays to the earliest step that can
+     * evaluate it.
+     */
+    private void pushStepFilters(JoinPlan join) throws SqlException {
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        for (int i = 0, n = ordered.size(); i < n; i++) {
+            final JoinInput step = ordered.getQuick(i);
+            final BoundExpression keyFilter = step.getKeyFilter();
+            if (keyFilter != null) {
+                step.setKeyFilter(null);
+                if (pushSourceJoinFilter(step, keyFilter) && step.isSubquery()) {
+                    unqualifyFilteredKeys(step, keyFilter);
+                }
+            }
+            // WHERE conjuncts go to their sources before inner ON conjuncts.
+            step.setPostJoinFilter(pushSingleSourceJoinFilter(join, step.getPostJoinFilter(), i));
+            if (!step.getJoinType().isBarrier()) {
+                step.setOnResidual(hoistEarlierJoinConjuncts(join, pushSingleSourceJoinFilter(join, step.getOnResidual(), i), i));
+                step.setPostJoinFilter(hoistEarlierJoinConjuncts(join, step.getPostJoinFilter(), i));
+            }
+        }
+    }
+
+    /**
+     * Reduces each outer step of the join, the first of which {@code firstOuter} is, up to ordered position
+     * {@code lastInput} that NULL-extends only rows the predicate, which filters the rows of the step at that position,
+     * drops: a conjunct that rejects NULL, see
+     * {@link NullRowEvaluator#isNullRejecting}, drops the rows that the step NULL-extends on its master side when it
+     * reads only inputs joined before the step, and the rows that a LEFT or FULL step NULL-extends on its own side when
+     * it reads only the step's input, see {@link JoinInput#dropMasterNullExtension} and
+     * {@link JoinInput#dropSlaveNullExtension}. The steps in between pass such a row on with those columns NULL, or
+     * drop it and, when they are RIGHT or FULL, NULL-extend the rows it matched, whose columns are NULL too; a SPLICE
+     * step pairs the rows of its input with the master rows that remain, so no step before it reduces. An OUTER CROSS
+     * step joins as a CROSS step once the outer step before it NULL-extends no master row. A step reduced to INNER or
+     * CROSS filters the rows it joins with its ON residual. Returns whether a step changed.
+     */
+    private boolean reduceOuterJoins(JoinPlan join, BoundExpression predicate, int lastInput, int firstOuter) throws SqlException {
+        if (predicate instanceof FunctionExpression call && call.isAnd()) {
+            final boolean isReduced = reduceOuterJoins(join, call.argumentAt(0), lastInput, firstOuter);
+            return reduceOuterJoins(join, call.argumentAt(1), lastInput, firstOuter) || isReduced;
+        }
+        walkedJoin = join;
+        readPosition = NO_POSITION;
+        lastNullingPosition = NO_POSITION;
+        try {
+            predicate.walk(joinPositionReads);
+        } finally {
+            walkedJoin = null;
+        }
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        boolean isNullRejecting = false;
+        boolean isReduced = false;
+        for (int i = lastInput, first = Math.max(firstOuter, lastNullingPosition); i >= first; i--) {
+            final JoinInput step = ordered.getQuick(i);
+            final JoinKind type = step.getJoinType();
+            if (type == JoinKind.SPLICE) {
+                break;
+            }
+            final boolean isMasterRejected = i > lastNullingPosition && type.isMasterNulling();
+            final boolean isSlaveRejected = i == readPosition && type.isOuter() && type.isSlaveNulling();
+            if (!isMasterRejected && !isSlaveRejected) {
+                continue;
+            }
+            if (!isNullRejecting && !nullRowEvaluator.isNullRejecting(predicate)) {
+                break;
+            }
+            isNullRejecting = true;
+            isReduced = true;
+            if (isSlaveRejected) {
+                step.dropSlaveNullExtension();
+            } else {
+                step.dropMasterNullExtension();
+                if (i + 1 < ordered.size() && ordered.getQuick(i + 1).getJoinType() == JoinKind.OUTER_CROSS) {
+                    ordered.getQuick(i + 1).setJoinType(JoinKind.CROSS);
+                }
+            }
+            if (!step.getJoinType().isOuter() && step.getOnResidual() != null) {
+                step.setPostJoinFilter(context.getRewriter().combineConjunction(step.getOnResidual(), step.getPostJoinFilter(), step.getPosition()));
+                step.setOnResidual(null);
+            }
+        }
+        return isReduced;
+    }
+
+    /**
+     * Reduces the outer steps that the filters of the steps of the join after them drop the NULL-extended rows of, see
+     * {@link #reduceOuterJoins}: from the last step, so that the ON clause of a step reduced to INNER filters too.
+     */
+    private void reduceStepOuterJoins(JoinPlan join, int firstOuter) throws SqlException {
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        for (int i = ordered.size() - 1; i >= firstOuter; i--) {
+            final JoinInput step = ordered.getQuick(i);
+            final BoundExpression onResidual = step.getOnResidual();
+            if (step.getPostJoinFilter() != null) {
+                reduceOuterJoins(join, step.getPostJoinFilter(), i, firstOuter);
+            }
+            if (onResidual != null && !step.getJoinType().isBarrier()) {
+                reduceOuterJoins(join, onResidual, i, firstOuter);
+            }
+        }
     }
 
     private BoundExpression selectJoinConjuncts(BoundExpression predicate, int base, int source) throws SqlException {

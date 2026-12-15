@@ -75,11 +75,11 @@ final class JoinKeyLayout implements Mutable {
     private final BitSet masterStringAsVarchar = new BitSet();
     private final BitSet masterSymbolAsString;
     private final IntList masterSymbolColumns;
-    private final BitSet masterTimestampAsNanos = new BitSet();
+    private final BitSet masterTimestampAsMixedKey = new BitSet();
     private final BitSet slaveStringAsVarchar = new BitSet();
     private final BitSet slaveSymbolAsString = new BitSet();
     private final IntList slaveSymbolColumns;
-    private final BitSet slaveTimestampAsNanos = new BitSet();
+    private final BitSet slaveTimestampAsMixedKey = new BitSet();
     RecordSink masterSink;
     int[] masterSymbolKeys;
     RecordSink slaveSink;
@@ -124,11 +124,11 @@ final class JoinKeyLayout implements Mutable {
         masterStringAsVarchar.clear();
         masterSymbolAsString.clear();
         masterSymbolColumns.clear();
-        masterTimestampAsNanos.clear();
+        masterTimestampAsMixedKey.clear();
         slaveStringAsVarchar.clear();
         slaveSymbolAsString.clear();
         slaveSymbolColumns.clear();
-        slaveTimestampAsNanos.clear();
+        slaveTimestampAsMixedKey.clear();
         clearSinks();
     }
 
@@ -169,11 +169,12 @@ final class JoinKeyLayout implements Mutable {
                         masterSymbolAsString.set(columnIndexB);
                         isChanged = true;
                     }
-                } else if (isTimestamp(keyType) && !isTimestampNano(keyType)
-                        && (slaveTimestampAsNanos.get(columnIndexA) || masterTimestampAsNanos.get(columnIndexB))) {
-                    keyTypes.set(k, TIMESTAMP_NANO);
-                    slaveTimestampAsNanos.set(columnIndexA);
-                    masterTimestampAsNanos.set(columnIndexB);
+                } else if (isTimestamp(keyType)
+                        && slaveTimestampAsMixedKey.get(columnIndexA) != masterTimestampAsMixedKey.get(columnIndexB)) {
+                    // the other pair of the marked column compares TIMESTAMP with TIMESTAMP_NS
+                    keyTypes.set(k, TIMESTAMP);
+                    slaveTimestampAsMixedKey.set(columnIndexA);
+                    masterTimestampAsMixedKey.set(columnIndexB);
                     isChanged = true;
                 }
             }
@@ -338,12 +339,12 @@ final class JoinKeyLayout implements Mutable {
 
     RecordSink createMasterSink(CairoConfiguration configuration, BytecodeAssembler asm, RecordMetadata masterMetadata) {
         return RecordSinkFactory.getInstance(configuration, asm, masterMetadata, masterColumns, masterSymbolAsString,
-                masterStringAsVarchar, masterTimestampAsNanos);
+                masterStringAsVarchar, masterTimestampAsMixedKey);
     }
 
     RecordSink createSlaveSink(CairoConfiguration configuration, BytecodeAssembler asm, RecordMetadata slaveMetadata) {
         return RecordSinkFactory.getInstance(configuration, asm, slaveMetadata, slaveColumns, slaveSymbolAsString,
-                slaveStringAsVarchar, slaveTimestampAsNanos);
+                slaveStringAsVarchar, slaveTimestampAsMixedKey);
     }
 
     /**
@@ -360,7 +361,7 @@ final class JoinKeyLayout implements Mutable {
      */
     RecordSinkTemplate masterSinkTemplate(CairoConfiguration configuration, BytecodeAssembler asm, RecordMetadata masterMetadata) {
         return new RecordSinkTemplate(configuration, asm, masterMetadata, masterColumns, masterSymbolAsString,
-                masterStringAsVarchar, masterTimestampAsNanos);
+                masterStringAsVarchar, masterTimestampAsMixedKey);
     }
 
     /**
@@ -379,8 +380,8 @@ final class JoinKeyLayout implements Mutable {
         masterSymbolAsString.clear();
         slaveStringAsVarchar.clear();
         masterStringAsVarchar.clear();
-        slaveTimestampAsNanos.clear();
-        masterTimestampAsNanos.clear();
+        slaveTimestampAsMixedKey.clear();
+        masterTimestampAsMixedKey.clear();
         clearSinks();
         for (int k = 0, m = slaveColumns.getColumnCount(); k < m; k++) {
             // Don't use tagOf(columnType) to compare the types.
@@ -415,14 +416,10 @@ final class JoinKeyLayout implements Mutable {
             } else if (columnTypeA != columnTypeB &&
                     isTimestamp(columnTypeA) && isTimestamp(columnTypeB)
             ) {
-                keyTypes.add(TIMESTAMP_NANO);
-                // Mark columns that need conversion to nanoseconds
-                if (!isTimestampNano(columnTypeA)) {
-                    slaveTimestampAsNanos.set(columnIndexA);
-                }
-                if (!isTimestampNano(columnTypeB)) {
-                    masterTimestampAsNanos.set(columnIndexB);
-                }
+                // both sides write the key in the encoding of RecordSinkFactory.encodeMicrosForMixedKey()
+                keyTypes.add(TIMESTAMP);
+                slaveTimestampAsMixedKey.set(columnIndexA);
+                masterTimestampAsMixedKey.set(columnIndexB);
             } else {
                 keyTypes.add(columnTypeB);
             }
@@ -476,6 +473,6 @@ final class JoinKeyLayout implements Mutable {
      */
     RecordSinkTemplate slaveSinkTemplate(CairoConfiguration configuration, BytecodeAssembler asm, RecordMetadata slaveMetadata) {
         return new RecordSinkTemplate(configuration, asm, slaveMetadata, slaveColumns, slaveSymbolAsString,
-                slaveStringAsVarchar, slaveTimestampAsNanos);
+                slaveStringAsVarchar, slaveTimestampAsMixedKey);
     }
 }

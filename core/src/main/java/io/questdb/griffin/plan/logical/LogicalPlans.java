@@ -30,6 +30,7 @@ import io.questdb.griffin.SymbolKeyExtractor;
 import io.questdb.griffin.engine.functions.ArithmeticFunctionFactory;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
+import io.questdb.griffin.engine.functions.eq.EqTimestampKeyFunctionFactory;
 import io.questdb.std.Chars;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.IntHashSet;
@@ -86,7 +87,9 @@ public final class LogicalPlans {
      * step at {@code lastPosition}: neither its join nor a later join up to that position NULL-extends its columns.
      */
     public static boolean canPushJoinFilter(ObjList<JoinInput> steps, int position, int lastPosition) {
-        return canPushJoinFilter(steps, position, lastPosition, false);
+        return position >= 0 && position <= lastPosition && steps.getQuick(position).getInput() != null
+                && (position == 0 || !steps.getQuick(position).getJoinType().isSlaveNulling())
+                && canPushJoinFilterPast(steps, position, lastPosition, false);
     }
 
     /**
@@ -104,17 +107,6 @@ public final class LogicalPlans {
             }
         }
         return true;
-    }
-
-    /**
-     * Whether a filter of the columns of the join input {@code source} alone, which drops the rows whose columns it
-     * reads are all NULL, can also filter the input before the step at ordered position {@code lastPosition}, where
-     * a RIGHT or FULL step NULL-extends the input as part of its master: the input's own step does not NULL-extend it
-     * and the steps after it up to that position keep the filter's result, see {@link #canPushJoinFilterPast}.
-     */
-    public static boolean canPushNullRejectingJoinFilter(JoinPlan join, int source, int lastPosition) {
-        final ObjList<JoinInput> steps = join.getOrderedInputs();
-        return canPushJoinFilter(steps, steps.indexOf(join.getInputs().getQuick(source)), lastPosition, true);
     }
 
     /**
@@ -770,6 +762,16 @@ public final class LogicalPlans {
     }
 
     /**
+     * The function that compares two columns of these types as a join key does: {@code =}, except for a TIMESTAMP and a
+     * TIMESTAMP_NS column, where {@code =} fails on a TIMESTAMP that TIMESTAMP_NS cannot hold, while a join key matches
+     * it with no TIMESTAMP_NS.
+     */
+    public static String keyEqualityName(int typeA, int typeB) {
+        return typeA != typeB && ColumnType.isTimestamp(typeA) && ColumnType.isTimestamp(typeB)
+                ? EqTimestampKeyFunctionFactory.NAME : "=";
+    }
+
+    /**
      * True when every step of the join emits rows in its master's order: inner, cross and left outer joins.
      */
     public static boolean isMasterOrderPreserved(JoinPlan join) {
@@ -1100,8 +1102,9 @@ public final class LogicalPlans {
 
     /**
      * The column id of the designated timestamp that the first {@code stepCount} of the join's {@link #orderedSteps}
-     * designate: the first input's while the join leads with it and none of those steps null-extends master rows, unless
-     * the join declares its timestamp explicitly, or replaces the rows with a standalone UNNEST; -1 otherwise.
+     * designate: the first input's while the join leads with it and none of those steps drops it, see
+     * {@link JoinInput#isMasterTimestampDropped}, unless the join declares its timestamp explicitly, or replaces the rows
+     * with a standalone UNNEST; -1 otherwise.
      */
     public static int joinTimestampColumnId(JoinPlan join, int stepCount) {
         if (!isFirstInputLeading(join)) {
@@ -1111,7 +1114,7 @@ public final class LogicalPlans {
         for (int i = 1; i < stepCount; i++) {
             final JoinInput step = steps.getQuick(i);
             if (step.getUnnest() != null && step.getUnnest().isStandalone()
-                    || step.getJoinType().isMasterNulling() && !join.hasExplicitTimestamp()) {
+                    || step.isMasterTimestampDropped() && !join.hasExplicitTimestamp()) {
                 return -1;
             }
         }
@@ -1629,12 +1632,6 @@ public final class LogicalPlans {
             }
         }
         return true;
-    }
-
-    private static boolean canPushJoinFilter(ObjList<JoinInput> steps, int position, int lastPosition, boolean isNullRejecting) {
-        return position >= 0 && position <= lastPosition && steps.getQuick(position).getInput() != null
-                && (position == 0 || !steps.getQuick(position).getJoinType().isSlaveNulling())
-                && canPushJoinFilterPast(steps, position, lastPosition, isNullRejecting);
     }
 
     /**

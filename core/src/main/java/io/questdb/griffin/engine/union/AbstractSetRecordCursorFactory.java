@@ -82,6 +82,11 @@ public abstract class AbstractSetRecordCursorFactory extends AbstractRecordCurso
         return factoryA.isRewindRecomputing() || (!isSecondFactoryHashed() && factoryB.isRewindRecomputing());
     }
 
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return factoryA.isStableAcrossRewinds() && factoryB.isStableAcrossRewinds();
+    }
+
     // A set operation reads externally if either input does. getBaseFactory() cannot express this
     // because it returns a single child, so the two-child propagation is explicit here.
     @Override

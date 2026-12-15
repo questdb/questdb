@@ -293,7 +293,11 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         @Override
         public void close() {
             Throwable failure = nullKeys.closeGateBestEffort(null);
-            super.close();
+            try {
+                super.close();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
             // _close() detaches the filter and the NULL key checks before it frees this cursor
             failure = Function.cursorClosedBestEffort(failure, filter);
             failure = Function.cursorClosedBestEffort(failure, nullKeyCheck);
@@ -408,8 +412,8 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             if (isOpen) {
                 matchIdsMap.close();
             }
-            super.close();
             mapCursor = Misc.free(mapCursor);
+            super.close();
         }
 
         @Override
@@ -703,8 +707,8 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             if (isOpen) {
                 matchIdsMap.close();
             }
-            super.close();
             mapCursor = Misc.free(mapCursor);
+            super.close();
         }
 
         @Override

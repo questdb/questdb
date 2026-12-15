@@ -152,6 +152,11 @@ public class DoubleArrayPositionFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_GEO;
+        }
+
+        @Override
         public int getInt(Record rec) {
             ArrayView array = arrayArg.getArray(rec);
             if (array.isNull()) {
@@ -204,6 +209,11 @@ public class DoubleArrayPositionFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_GEO;
+        }
+
+        @Override
         public int getInt(Record rec) {
             ArrayView arr = arrayArg.getArray(rec);
             if (arr.isNull()) {
@@ -240,6 +250,11 @@ public class DoubleArrayPositionFunctionFactory implements FunctionFactory {
         @Override
         public Function getArg() {
             return arrayArg;
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_GEO;
         }
 
         @Override

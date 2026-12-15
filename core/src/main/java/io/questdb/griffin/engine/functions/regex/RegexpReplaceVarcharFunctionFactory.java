@@ -373,8 +373,8 @@ public class RegexpReplaceVarcharFunctionFactory extends RegexpReplaceStrFunctio
         }
 
         @Override
-        public int getComplexity() {
-            return Function.addComplexity(COMPLEXITY_REGEX, UnaryFunction.super.getComplexity());
+        public int getOwnComplexity() {
+            return COMPLEXITY_REGEX;
         }
 
         @Override
@@ -482,8 +482,8 @@ public class RegexpReplaceVarcharFunctionFactory extends RegexpReplaceStrFunctio
         }
 
         @Override
-        public int getComplexity() {
-            return Function.addComplexity(COMPLEXITY_REGEX, UnaryFunction.super.getComplexity());
+        public int getOwnComplexity() {
+            return COMPLEXITY_REGEX;
         }
 
         @Override

@@ -361,6 +361,7 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
             OpenCountingRecordCursorFactory base = new OpenCountingRecordCursorFactory(select("select * from t"));
             try (RuntimeConstGateRecordCursorFactory gate = new RuntimeConstGateRecordCursorFactory(base, new ConstBoolFilter(false))) {
                 try (RecordCursor cursor = gate.getCursor(sqlExecutionContext)) {
+                    Assert.assertTrue("a parent may skip the rows of the gate", cursor.isKnownEmpty());
                     Assert.assertFalse("false predicate must yield no rows", cursor.hasNext());
                 }
                 Assert.assertEquals("base must not be opened when the predicate is false", 0, base.openCount);

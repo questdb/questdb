@@ -2553,34 +2553,24 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         if (n < 2) {
             return;
         }
+        if (call == null) {
+            RuntimeConstFunction.foldBoundaryArgs(args, n);
+            return;
+        }
         boolean isAllConstOrRuntimeConst = true;
         boolean hasRuntimeConst = false;
         for (int i = 0; i < n; i++) {
-            final boolean isRuntimeConstant;
-            final boolean isConstant;
-            if (call != null) {
-                final int flags = call.argumentAt(i).getFunctionFlags();
-                isRuntimeConstant = (flags & BoundExpression.RUNTIME_CONSTANT) != 0;
-                isConstant = (flags & BoundExpression.CONSTANT) != 0;
-            } else {
-                final Function arg = args.getQuick(i);
-                isRuntimeConstant = arg != null && arg.isRuntimeConstant();
-                isConstant = arg != null && !isRuntimeConstant && arg.isConstant();
-            }
-            if (!isRuntimeConstant && !isConstant) {
-                isAllConstOrRuntimeConst = false;
-            } else if (isRuntimeConstant) {
-                // a function is never both constant and runtime constant (see Function.isRuntimeConstant)
+            final int flags = call.argumentAt(i).getFunctionFlags();
+            if ((flags & BoundExpression.RUNTIME_CONSTANT) != 0) {
                 hasRuntimeConst = true;
+            } else if ((flags & BoundExpression.CONSTANT) == 0) {
+                isAllConstOrRuntimeConst = false;
             }
         }
         if (hasRuntimeConst && !isAllConstOrRuntimeConst) {
             for (int i = 0; i < n; i++) {
                 final Function arg = args.getQuick(i);
-                final boolean isFoldable = call != null
-                        ? RuntimeConstFunction.isFoldable(arg, call.argumentAt(i).getFunctionFlags())
-                        : RuntimeConstFunction.isFoldable(arg);
-                if (isFoldable) {
+                if (RuntimeConstFunction.isFoldable(arg, call.argumentAt(i).getFunctionFlags())) {
                     args.setQuick(i, RuntimeConstFunction.newInstance(arg));
                 }
             }

@@ -143,6 +143,10 @@ public class RecordArray extends RecordChain {
         return getAddress(rowToOffset(rowIndex), columnIndex);
     }
 
+    public long getNextRecordIndex() {
+        return nextRecordIndex;
+    }
+
     @Override
     public boolean hasNext() {
         if (nextRecordIndex < size) {

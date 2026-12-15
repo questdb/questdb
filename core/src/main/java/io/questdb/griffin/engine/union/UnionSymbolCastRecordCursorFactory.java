@@ -150,6 +150,11 @@ public class UnionSymbolCastRecordCursorFactory extends AbstractRecordCursorFact
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return RecordCursorFactory.areFunctionsStableWithinExecution(functions) && base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return false;
     }

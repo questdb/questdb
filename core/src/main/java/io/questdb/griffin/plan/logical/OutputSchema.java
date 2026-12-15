@@ -71,6 +71,7 @@ public final class OutputSchema implements Mutable {
     private int idScanCount;
     private int nameIndexedCount;
     private int nameScanCount;
+    private int nameScope;
     private int timestampIndex = -1;
 
     public OutputSchema add(int columnId, CharSequence name, int type, boolean isVisible) {
@@ -222,6 +223,7 @@ public final class OutputSchema implements Mutable {
         idScanCount = 0;
         nameIndexedCount = 0;
         nameScanCount = 0;
+        nameScope = 0;
         timestampIndex = -1;
     }
 
@@ -312,28 +314,32 @@ public final class OutputSchema implements Mutable {
 
     /**
      * Resolves a visible source reference, returning -1 when absent or {@link #COLUMN_AMBIGUOUS}
-     * when several columns match. A null qualifier searches the whole current scope.
+     * when several columns match. A null qualifier searches the whole current scope, and a column of the
+     * {@link #setNameScope name scope} hides the later columns that share its name.
      * The ordinary name lookup above intentionally retains projection-alias precedence.
      */
     public int getColumnIndexQuiet(CharSequence qualifier, CharSequence name, int lo, int hi) {
         int index = -1;
         if (isNameIndexWorthwhile()) {
+            boolean isAmbiguous = false;
             for (int i = findIndexedColumn(name, lo, hi); i > -1; i = sameNamePrevious.getQuick(i)) {
                 if (qualifier == null || Chars.equalsIgnoreCaseNc(qualifier, columnQualifiers.getQuick(i))) {
-                    if (index != -1) {
-                        return COLUMN_AMBIGUOUS;
-                    }
+                    // the chain leads from the last column of the name to the first
+                    isAmbiguous = index != -1 && (index < nameScope || i >= nameScope);
                     index = i;
+                    if (isAmbiguous && i < nameScope) {
+                        break;
+                    }
                 }
             }
-            return index;
+            return isAmbiguous ? COLUMN_AMBIGUOUS : index;
         }
         for (int i = 0, n = columnNames.size(); i < n; i++) {
             final CharSequence column = columnNames.getQuick(i);
             if (isReferenceable(i) && (qualifier == null || Chars.equalsIgnoreCaseNc(qualifier, columnQualifiers.getQuick(i)))
                     && column.length() == hi - lo && Chars.equalsIgnoreCase(column, name, lo, hi)) {
                 if (index != -1) {
-                    return COLUMN_AMBIGUOUS;
+                    return index < nameScope && i >= nameScope ? index : COLUMN_AMBIGUOUS;
                 }
                 index = i;
             }
@@ -527,6 +533,15 @@ public final class OutputSchema implements Mutable {
 
     public void setColumnType(int index, int type) {
         columnTypes.setQuick(index, type);
+    }
+
+    /**
+     * Makes the first {@code columnCount} columns hide the later ones that share their names from
+     * {@link #getColumnIndexQuiet(CharSequence, CharSequence, int, int)}, as an ON clause sees the inputs up to its own
+     * join; 0 gives every column the same standing.
+     */
+    public void setNameScope(int columnCount) {
+        nameScope = columnCount;
     }
 
     public void setSymbolTableStatic(int index, boolean isStatic) {

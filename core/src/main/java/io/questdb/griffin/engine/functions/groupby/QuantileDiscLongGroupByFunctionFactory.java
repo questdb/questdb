@@ -55,8 +55,13 @@ public class QuantileDiscLongGroupByFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public Constness getConstness() {
+        return Constness.ROW;
+    }
+
+    @Override
     public int getGroupByFlags(@Transient ObjList<BoundExpression> args, BindCallContext bindContext) {
-        return BoundExpression.SCALAR_STATE | (args.getQuick(0).getFunctionFlags() & BoundExpression.NO_PARALLELISM);
+        return BoundExpression.SCALAR_STATE;
     }
 
     @Override
@@ -70,11 +75,6 @@ public class QuantileDiscLongGroupByFunctionFactory implements FunctionFactory {
                 | GroupByFunction.SAMPLE_BY_FILL_NONE
                 | GroupByFunction.SAMPLE_BY_FILL_NULL
                 | GroupByFunction.SAMPLE_BY_FILL_PREVIOUS;
-    }
-
-    @Override
-    public boolean ignoresArgParallelism() {
-        return true;
     }
 
     @Override

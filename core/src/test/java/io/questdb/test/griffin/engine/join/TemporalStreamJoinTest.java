@@ -423,13 +423,16 @@ public class TemporalStreamJoinTest extends AbstractCairoTest {
             final String sql = "SELECT l.ts, b.s, b.dynamic_symbol, b.v, b.n FROM l " + join
                     + " JOIN (" + sub + ") b ON b.s = l.s AND b.s = l.v";
             final String expected = TestUtils.printSqlToString(engine, context, sql.replace("FROM r ", "FROM r_hash "), new StringSink());
-            // The join checks the repeated key on the master row and emits each master row once, so it knows its size.
+            // The repeated key matches only left rows whose s and v are equal. The join checks the second pair on the
+            // master row and keeps every left row, so no filter runs on l and the size is known.
             final String oracle = sql.replace("FROM r ", "FROM r_hash ");
             assertQuery(oracle).withEngine(engine).withContext(context).noLeakCheck()
-                    .timestamp("ts").expectSize().noRandomAccess().returns(expected);
+                    .timestamp("ts").expectSize().noRandomAccess().withPlanContaining("keyCheck: s=v").withPlanNotContaining("Filter")
+                    .returns(expected);
             assertQuery(sql).withEngine(engine).withContext(context).noLeakCheck()
                     .timestamp("ts").expectSize().noRandomAccess().columnType(1, ColumnType.SYMBOL).columnType(2, ColumnType.SYMBOL)
-                    .withPlanContaining("Materialize", "Stream Group By", lightJoinPlan(true), "keyCheck: s=v").returns(expected);
+                    .withPlanContaining("Materialize", "Stream Group By", lightJoinPlan(true), "keyCheck: s=v")
+                    .withPlanNotContaining("Filter").returns(expected);
         });
     }
 

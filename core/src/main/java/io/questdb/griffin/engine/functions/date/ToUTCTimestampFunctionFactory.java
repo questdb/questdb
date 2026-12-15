@@ -214,6 +214,11 @@ public class ToUTCTimestampFunctionFactory implements FunctionFactory, Monotonic
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_STRING_OP;
+        }
+
+        @Override
         public Function getLeft() {
             return timestampFunc;
         }

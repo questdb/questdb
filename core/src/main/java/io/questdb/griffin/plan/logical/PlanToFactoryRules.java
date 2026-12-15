@@ -271,7 +271,7 @@ public final class PlanToFactoryRules {
 
     /**
      * The selection a HORIZON JOIN reads the filter of its slave through: the {@link #temporalSlaveProjection} that
-     * keeps the names of its input columns and the designated timestamp of its input; null otherwise.
+     * keeps the designated timestamp of its input, under any name; null otherwise.
      */
     public static ProjectPlan horizonSlaveProjection(LogicalPlan slave) {
         final ProjectPlan project = temporalSlaveProjection(slave);
@@ -282,18 +282,9 @@ public final class PlanToFactoryRules {
         if (timestampIndex < 0) {
             return null;
         }
-        final OutputSchema output = project.getOutput();
-        final OutputSchema input = project.getChild().getOutput();
-        for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
-            final int index = input.getColumnIndexById(((ColumnExpression) project.getExpressions().getQuick(i)).getColumnId());
-            if (!Chars.equals(output.getColumnName(i), input.getColumnName(index))) {
-                return null;
-            }
-            if (i == timestampIndex && index != PhysicalProperties.timestampIndex(project.getChild())) {
-                return null;
-            }
-        }
-        return project;
+        final int inputId = ((ColumnExpression) project.getExpressions().getQuick(timestampIndex)).getColumnId();
+        final LogicalPlan input = project.getChild();
+        return input.getOutput().getColumnIndexById(inputId) == PhysicalProperties.timestampIndex(input) ? project : null;
     }
 
     /**
@@ -570,12 +561,12 @@ public final class PlanToFactoryRules {
     /**
      * True when the factory of the relational join step at {@code position} of the join's ordered inputs can keep its
      * master's designated timestamp: the join leads with its first input, see {@link LogicalPlans#isFirstInputLeading},
-     * and the step neither null-extends its master nor may emit its rows in another order than its master's, see
-     * {@link JoinInput#isMasterOrderLost}. A markout step designates none.
+     * and the step neither drops the timestamp, see {@link JoinInput#isMasterTimestampDropped}, nor may emit its rows in
+     * another order than its master's, see {@link JoinInput#isMasterOrderLost}. A markout step designates none.
      */
     public static boolean isMasterTimestampKept(JoinPlan join, int position) {
         final JoinInput step = join.getOrderedInputs().getQuick(position);
-        return LogicalPlans.isFirstInputLeading(join) && !step.getJoinType().isMasterNulling() && !step.isMasterOrderLost();
+        return LogicalPlans.isFirstInputLeading(join) && !step.isMasterTimestampDropped() && !step.isMasterOrderLost();
     }
 
     /**

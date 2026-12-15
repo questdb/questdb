@@ -191,11 +191,11 @@ public final class AsOfJoinFastRecordCursorFactory extends AbstractJoinRecordCur
 
         @Override
         public void close() {
-            super.close();
             masterSinkTarget.close();
             slaveSinkTarget.close();
             Misc.free(symbolTranslatingRecord);
             symbolShortCircuit.close();
+            super.close();
         }
 
         @Override

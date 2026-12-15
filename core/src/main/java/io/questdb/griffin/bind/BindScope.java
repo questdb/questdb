@@ -576,6 +576,10 @@ final class BindScope implements Mutable {
 
     static final class JoinScope implements Mutable {
         /**
+         * Per join input, the number of columns of the join's output up to the last one of the input.
+         */
+        final IntList columnEnds = new IntList();
+        /**
          * The equalities between two columns of one join input that the join graph derived, pending binding as filters.
          */
         final ObjList<JoinEquality> derivedEqualities = new ObjList<>();
@@ -588,26 +592,40 @@ final class BindScope implements Mutable {
          */
         final ObjList<ExpressionNode> onNodes = new ObjList<>();
         final ObjList<ExpressionNode> residualNodes = new ObjList<>();
+        /**
+         * Per residual conjunct, the input whose ON clause spells it, -1 for WHERE, which resolves the conjunct's names;
+         * {@link #residualOrigins} holds -1 also for an ON conjunct that filters the joined rows.
+         */
+        final IntList residualClauses = new IntList();
         final IntList residualOrigins = new IntList();
         final IntList windowJoinAggregateSteps = new IntList();
+        /**
+         * The input whose ON clause resolves the names read now, -1 for WHERE.
+         */
+        int nameClause = -1;
 
         @Override
         public void clear() {
+            columnEnds.clear();
             derivedEqualities.clear();
             hintAliasModels.clear();
             hintAliases.clear();
             onNodes.clear();
             residualNodes.clear();
+            residualClauses.clear();
             residualOrigins.clear();
             windowJoinAggregateSteps.clear();
+            nameClause = -1;
         }
 
         void measure(Meter meter) {
+            meter.of(columnEnds);
             meter.of(derivedEqualities);
             meter.of(hintAliasModels);
             meter.of(hintAliases);
             meter.of(onNodes);
             meter.of(residualNodes);
+            meter.of(residualClauses);
             meter.of(residualOrigins);
             meter.of(windowJoinAggregateSteps);
         }

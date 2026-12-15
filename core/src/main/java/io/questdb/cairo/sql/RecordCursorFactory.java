@@ -71,6 +71,22 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
     int SCAN_DIRECTION_FORWARD = 1;
     int SCAN_DIRECTION_OTHER = 0;
 
+    static boolean areFunctionsStableWithinExecution(@Nullable ObjList<? extends Function> functions) {
+        if (functions != null) {
+            for (int i = 0, n = functions.size(); i < n; i++) {
+                final Function f = functions.getQuick(i);
+                if (f != null && !f.isStableWithinExecution()) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    static boolean isFunctionStableWithinExecution(@Nullable Function function) {
+        return function == null || function.isStableWithinExecution();
+    }
+
     /**
      * Changes the page frame sizes for this factory.
      *
@@ -148,6 +164,16 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
         return null;
     }
 
+    /**
+     * Returns the master child factory along which the LIMIT of the legacy planner may walk to a scan that reads a
+     * negative LIMIT from its tail, or null when this factory takes no part in that. Only the legacy planner asks a
+     * factory, and this goes with the io.questdb.legacy package; the cursors of the new planner answer it through
+     * {@link RecordCursor#expectLastRows(long)} and {@link RecordCursor#remainingMasterRowCount()}.
+     */
+    default @Nullable RecordCursorFactory getTailWindowBase() {
+        return null;
+    }
+
     default IntList getColumnCrossIndex() {
         return null;
     }
@@ -215,6 +241,11 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
      * tables are valid when it returns, and {@link #getCursor} hands that
      * primary over. Closing a shared cursor closes a primary the factory has
      * not handed over.
+     * <p>
+     * The cursor reads the state that the primary cursor of this factory builds. Do not
+     * read its rows, nor a size that it computes by reading rows, before
+     * {@link #getCursor(SqlExecutionContext)} of this factory has returned in the same
+     * execution.
      *
      * @param executionContext SQL execution context
      * @param sharedId         unique consumer identifier (0-based)
@@ -315,11 +346,38 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
     }
 
     /**
+     * Returns true if rewinding an already-open cursor via {@link RecordCursor#toTop()} yields
+     * the same rows and column values on every pass within the current execution.
+     * <p>
+     * Unlike {@link #isLegacyStableWithinExecution()}, which governs separate {@link #getCursor} opens, this property
+     * assumes a single already-open cursor: factories backed by an open file descriptor such as {@code read_parquet()}
+     * remain rewind-stable even though a second {@code getCursor} open could observe external file changes.
+     * <p>
+     * Only the legacy planner asks a factory, and this goes with the io.questdb.legacy package; the new planner
+     * derives the fact from the bound plan.
+     */
+    default boolean isStableAcrossRewinds() {
+        return isLegacyStableWithinExecution();
+    }
+
+    /**
      * Returns true if every cursor open within one execution yields the same rows. Only the legacy planner asks a
      * factory, and this goes with the io.questdb.legacy package; the new planner derives the fact from the bound plan.
      */
     default boolean isLegacyStableWithinExecution() {
         return !isNonDeterministic();
+    }
+
+    /**
+     * Returns {@code true} if this factory blocks direct scan-limit pushdown or
+     * O(1) size/skip negative-limit evaluation (for example, an INNER hash join,
+     * a LEFT hash/nested-loop join, an UNNEST, or a post-join filter), making
+     * two-phase tail-windowing worthwhile when combined with a join.
+     *
+     * @return {@code true} if this operator benefits from tail-windowing
+     */
+    default boolean isTailWindowBlocking() {
+        return false;
     }
 
     /**
@@ -433,6 +491,22 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
      * @return true if page frame cursor is supported
      */
     default boolean supportsPageFrameCursor() {
+        return false;
+    }
+
+    /**
+     * Returns {@code true} if {@link #getPageFrameCursor(SqlExecutionContext, int)}
+     * supports reversing this factory's natural scan order (for example,
+     * {@code ORDER_DESC} for a forward scan or {@code ORDER_ASC} for a backward
+     * scan) without assertions or silent forward fallback.
+     * <p>
+     * Fail-safe: defaults to {@code false} so factories that only support forward
+     * page frames (such as {@code read_parquet()}, deferred single-symbol filters,
+     * or multi-key covering index merges) are excluded from tail-windowing.
+     *
+     * @return {@code true} if reverse-order page frames are supported
+     */
+    default boolean supportsReversePageFrameCursor() {
         return false;
     }
 

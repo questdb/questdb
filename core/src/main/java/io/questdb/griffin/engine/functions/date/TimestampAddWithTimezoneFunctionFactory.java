@@ -457,6 +457,11 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory,
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_STRING_OP;
+        }
+
+        @Override
         public Function getFunc0() {
             return timestampFunc;
         }

@@ -69,7 +69,7 @@ public class AsyncGroupBySharedCursor implements RecordCursor {
         final MapRecordCursor mapCursor = this.mapCursor;
         this.mapCursor = null;
         Throwable failure = Misc.freeBestEffort(null, mapCursor);
-        failure = Function.cursorClosedBestEffort(failure, recordFunctions);
+        failure = GroupByUtils.closeSharedFunctions(failure, recordFunctions);
         if (primaryCursor.getHandover().releaseShared()) {
             failure = primaryCursor.closeUnderlyingBestEffort(failure);
         }
@@ -123,7 +123,7 @@ public class AsyncGroupBySharedCursor implements RecordCursor {
     public void toTop() {
         if (mapCursor != null) {
             mapCursor.toTop();
-            GroupByUtils.toTop(recordFunctions);
+            GroupByUtils.toTopSharedFunctions(recordFunctions);
         }
     }
 

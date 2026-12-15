@@ -55,6 +55,7 @@ import io.questdb.griffin.engine.functions.groupby.MaxTimestampGroupByFunction;
 import io.questdb.griffin.engine.functions.groupby.MinTimestampGroupByFunction;
 import io.questdb.griffin.engine.groupby.GroupByFunctionsUpdater;
 import io.questdb.griffin.engine.groupby.GroupByRecordCursorFactory;
+import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.griffin.engine.groupby.SimpleMapValue;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.DirectLongList;
@@ -210,6 +211,15 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        final AsyncFilterContext filterCtx = frameSequence.getAtom().getFilterContext();
+        return RecordCursorFactory.areFunctionsStableWithinExecution(groupByFunctions)
+                && RecordCursorFactory.isFunctionStableWithinExecution(filterCtx.getFilter(-1))
+                && RecordCursorFactory.areFunctionsStableWithinExecution(filterCtx.getBindVarFunctions())
+                && base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean isLegacyStableWithinExecution() {
         for (int i = 0, n = groupByFunctions.size(); i < n; i++) {
             if (!groupByFunctions.getQuick(i).isStableWithinExecution()) {
@@ -276,24 +286,13 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
                 throw th;
             }
         }
-        // Donate the owner state to the consumer's aligned clones before they initialize, so
-        // stateful functions inside aggregate arguments - such as cursor comparisons caching a
-        // scalar sub-query result - never re-run their expensive and potentially
-        // nondeterministic initialization in a shared consumer. The donation is open-order
-        // independent: it marks the clones state-inherited so their init skips
-        // self-execution, and the donated value itself is never read - shared consumers only
-        // materialize the owner's map value through VirtualRecord - while the owner initializes
-        // exactly once in the atom when the primary cursor opens.
-        assert groupByFunctions.size() == sharedFunctions.size();
+        // The owner functions run their initialization once per query, stateful ones such as scalar sub-queries
+        // inside aggregate arguments included, and donate their state to every shared consumer.
         try {
-            for (int i = 0, n = groupByFunctions.size(); i < n; i++) {
-                groupByFunctions.getQuick(i).offerStateTo(sharedFunctions.getQuick(i));
-            }
-            shared.of(executionContext, frameSequence);
+            GroupByUtils.initSharedFunctions(groupByFunctions, sharedFunctions, frameSequence.getSymbolTableSource(), executionContext);
+            shared.of();
             return shared;
         } catch (Throwable th) {
-            Function.cursorClosedBestEffort(th, sharedFunctions);
-            Misc.clearObjListBestEffort(th, sharedFunctions);
             if (handover.releaseShared()) {
                 cursor.closeUnderlyingBestEffort(th);
             }

@@ -41,6 +41,7 @@ import io.questdb.test.griffin.fuzz.expr.BindContext;
 import io.questdb.test.griffin.fuzz.expr.ColumnRefExpr;
 import io.questdb.test.griffin.fuzz.expr.ExpressionGenerator;
 import io.questdb.test.griffin.fuzz.types.ColumnKind;
+import io.questdb.test.griffin.fuzz.types.SymbolType;
 
 /**
  * Equi-join GROUP BY across two WAL tables: the shape that the fused parallel hash join GROUP BY
@@ -282,6 +283,17 @@ public final class HashJoinGroupByClause {
         }
         if (rnd.nextBoolean()) {
             conjuncts.add(predicate(rnd, r, RIGHT_ALIAS, ctx));
+        }
+        // A RIGHT or FULL join NULL-extends l, so SqlOptimiser copies a WHERE conjunct that drops the
+        // NULL row of l into the scan of l. Over an indexed SYMBOL column, an equality or an IN list
+        // turns that scan into an index scan, which the fused plan's build cannot walk, so it compiles
+        // the build without the copy. The predicate generator rarely draws a bare column against
+        // constants, so this draws one.
+        if (isMasterNullExtended && rnd.nextBoolean()) {
+            final String symbolPredicate = symbolPredicate(rnd, l, LEFT_ALIAS);
+            if (symbolPredicate != null) {
+                conjuncts.add(symbolPredicate);
+            }
         }
         // An interval on a table's designated timestamp becomes an interval scan, and with one
         // on either input an INNER join without a SYMBOL key compiles both orientations and
@@ -599,6 +611,38 @@ public final class HashJoinGroupByClause {
 
     private static String predicate(Rnd rnd, Input input, String alias, BindContext ctx) {
         return new PredicateGenerator(rnd, 1).generate(input.columns, alias, ctx);
+    }
+
+    /**
+     * An equality or an IN list of the column against values of {@link SymbolType#DOMAIN}, over a
+     * SYMBOL column that the input exposes, or null when it exposes none. An indexed column takes
+     * two draws in three when the input has one. The values are literals in the bind variant too.
+     */
+    private static String symbolPredicate(Rnd rnd, Input input, String alias) {
+        final ObjList<FuzzColumn> symbols = new ObjList<>();
+        final ObjList<FuzzColumn> indexed = new ObjList<>();
+        for (int i = 0, n = input.columns.size(); i < n; i++) {
+            final FuzzColumn column = input.columns.getQuick(i);
+            if (column.getType() == SymbolType.INSTANCE) {
+                symbols.add(column);
+                if (column.isIndexed()) {
+                    indexed.add(column);
+                }
+            }
+        }
+        if (symbols.size() == 0) {
+            return null;
+        }
+        final ObjList<FuzzColumn> pool = indexed.size() > 0 && rnd.nextInt(3) != 0 ? indexed : symbols;
+        final StringSink sql = new StringSink();
+        sql.put(alias).put('.').put(pool.getQuick(rnd.nextInt(pool.size())).getName());
+        final String[] domain = SymbolType.DOMAIN;
+        if (rnd.nextBoolean()) {
+            sql.put(" = '").put(domain[rnd.nextInt(domain.length)]).put('\'');
+        } else {
+            sql.put(" IN ('").put(domain[rnd.nextInt(domain.length)]).put("', '").put(domain[rnd.nextInt(domain.length)]).put("')");
+        }
+        return sql.toString();
     }
 
     /**

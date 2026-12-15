@@ -116,9 +116,12 @@ public abstract class AbstractKeyedAsOfJoinRecordCursor extends AbstractAsOfJoin
 
     @Override
     public void close() {
-        super.close();
-        if (keyCheck != null) {
-            keyCheck.cursorClosed();
+        try {
+            super.close();
+        } finally {
+            if (keyCheck != null) {
+                keyCheck.cursorClosed();
+            }
         }
     }
 

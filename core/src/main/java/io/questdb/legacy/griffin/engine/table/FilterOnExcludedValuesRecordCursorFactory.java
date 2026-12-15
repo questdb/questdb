@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
@@ -190,6 +191,13 @@ public class FilterOnExcludedValuesRecordCursorFactory extends AbstractPageFrame
         } finally {
             symbolMapReader = null;
         }
+    }
+
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return RecordCursorFactory.isFunctionStableWithinExecution(filter)
+                && RecordCursorFactory.areFunctionsStableWithinExecution(keyExcludedValueFunctions)
+                && partitionFrameCursorFactory.isLegacyStableWithinExecution();
     }
 
     @Override

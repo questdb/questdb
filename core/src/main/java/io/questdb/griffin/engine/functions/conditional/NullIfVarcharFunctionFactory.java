@@ -70,6 +70,11 @@ public class NullIfVarcharFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_NONE;
+        }
+
+        @Override
         public Function getLeft() {
             return varcharFunc1;
         }

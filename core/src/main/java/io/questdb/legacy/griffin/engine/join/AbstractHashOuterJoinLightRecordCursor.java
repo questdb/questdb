@@ -33,8 +33,6 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.join.AbstractJoinCursor;
-import io.questdb.griffin.engine.join.LongChain;
 import io.questdb.griffin.engine.table.SymbolTranslatingRecord;
 import io.questdb.std.Misc;
 import org.jetbrains.annotations.Nullable;
@@ -59,7 +57,28 @@ public abstract class AbstractHashOuterJoinLightRecordCursor extends AbstractJoi
             LongChain slaveChain,
             @Nullable SymbolTranslatingRecord translatingRecord
     ) {
-        super(columnSplit);
+        this(columnSplit, joinKeyMap, slaveChain, translatingRecord, null);
+    }
+
+    public AbstractHashOuterJoinLightRecordCursor(
+            int columnSplit,
+            Map joinKeyMap,
+            LongChain slaveChain,
+            @Nullable SymbolTranslatingRecord translatingRecord,
+            @Nullable CoalescedTagSpec tagSpec
+    ) {
+        this(columnSplit, joinKeyMap, slaveChain, translatingRecord, tagSpec, false);
+    }
+
+    public AbstractHashOuterJoinLightRecordCursor(
+            int columnSplit,
+            Map joinKeyMap,
+            LongChain slaveChain,
+            @Nullable SymbolTranslatingRecord translatingRecord,
+            @Nullable CoalescedTagSpec tagSpec,
+            boolean isFullOuterJoin
+    ) {
+        super(columnSplit, tagSpec, isFullOuterJoin);
         isOpen = false;
         this.joinKeyMap = joinKeyMap;
         this.slaveChain = slaveChain;
@@ -161,6 +180,7 @@ public abstract class AbstractHashOuterJoinLightRecordCursor extends AbstractJoi
             joinKeyMap.setMemoryTracker(sqlExecutionContext.getMemoryTracker());
             joinKeyMap.reopen();
         }
+        initDynamicSymbolDicts(sqlExecutionContext);
         if (translatingRecord != null) {
             translatingRecord.setMemoryTracker(sqlExecutionContext.getMemoryTracker());
         }

@@ -147,11 +147,6 @@ public class RegexpReplaceStrFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public int getComplexity() {
-            return Function.addComplexity(COMPLEXITY_REGEX, value.getComplexity());
-        }
-
-        @Override
         public Function getLeft() {
             return value;
         }
@@ -159,6 +154,11 @@ public class RegexpReplaceStrFunctionFactory implements FunctionFactory {
         @Override
         public Function getRight() {
             return replacement;
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_REGEX;
         }
 
         @Override

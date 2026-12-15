@@ -109,6 +109,11 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return RecordCursorFactory.areFunctionsStableWithinExecution(groupByFunctions) && base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean isLegacyStableWithinExecution() {
         for (int i = 0, n = groupByFunctions.size(); i < n; i++) {
             if (!groupByFunctions.getQuick(i).isStableWithinExecution()) {
@@ -168,16 +173,10 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
             }
         }
         try {
-            // donate the owner state to the consumer's aligned clones before they initialize
-            assert groupByFunctions.size() == sharedFunctions.size();
-            for (int i = 0, n = groupByFunctions.size(); i < n; i++) {
-                groupByFunctions.getQuick(i).offerStateTo(sharedFunctions.getQuick(i));
-            }
-            shared.of(cursor.baseCursor, executionContext);
+            GroupByUtils.initSharedFunctions(groupByFunctions, sharedFunctions, cursor.baseCursor, executionContext);
+            shared.of();
             return shared;
         } catch (Throwable th) {
-            Misc.clearObjListBestEffort(th, sharedFunctions);
-            Function.cursorClosedBestEffort(th, sharedFunctions);
             if (cursor.handover.releaseShared()) {
                 cursor.closeUnderlyingBestEffort(th);
             }
@@ -298,8 +297,7 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
                 return;
             }
             isOpen = false;
-            Throwable failure = Misc.clearObjListBestEffort(null, groupByFunctions);
-            failure = Function.cursorClosedBestEffort(failure, groupByFunctions);
+            Throwable failure = GroupByUtils.closeSharedFunctions(null, groupByFunctions);
             if (primaryCursor.handover.releaseShared()) {
                 failure = primaryCursor.closeUnderlyingBestEffort(failure);
             }
@@ -344,11 +342,10 @@ public class GroupByNotKeyedRecordCursorFactory extends AbstractRecordCursorFact
         @Override
         public void toTop() {
             isExhausted = false;
-            GroupByUtils.toTop(groupByFunctions);
+            GroupByUtils.toTopSharedFunctions(groupByFunctions);
         }
 
-        void of(RecordCursor baseCursor, SqlExecutionContext executionContext) throws SqlException {
-            Function.init(groupByFunctions, baseCursor, executionContext, null);
+        void of() {
             isExhausted = false;
             isOpen = true;
         }

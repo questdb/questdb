@@ -249,11 +249,14 @@ public final class FilteredAsOfJoinFastRecordCursorFactory extends AbstractJoinR
 
         @Override
         public void close() {
-            super.close();
             masterSinkTarget.close();
             slaveSinkTarget.close();
             Misc.free(symbolTranslatingRecord);
-            filterCursorClosed();
+            try {
+                super.close();
+            } finally {
+                filterCursorClosed();
+            }
         }
 
         @Override

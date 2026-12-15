@@ -207,14 +207,10 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
             }
         }
         try {
-            for (int i = 0, n = recordFunctions.size(); i < n; i++) {
-                recordFunctions.getQuick(i).offerStateTo(sharedFunctions.getQuick(i));
-            }
-            Function.init(sharedFunctions, frameSequence.getSymbolTableSource(), executionContext, null);
+            GroupByUtils.initSharedFunctions(recordFunctions, sharedFunctions, frameSequence.getSymbolTableSource(), executionContext);
             shared.of(cursor);
             return shared;
         } catch (Throwable th) {
-            Function.cursorClosedBestEffort(th, sharedFunctions);
             if (handover.releaseShared()) {
                 cursor.closeUnderlyingBestEffort(th);
             }
@@ -234,8 +230,20 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        final AsyncGroupByAtom atom = frameSequence.getAtom();
+        final AsyncFilterContext filterCtx = atom.getFilterContext();
+        return RecordCursorFactory.areFunctionsStableWithinExecution(atom.getOwnerKeyFunctions())
+                && RecordCursorFactory.areFunctionsStableWithinExecution(atom.getOwnerGroupByFunctions())
+                && RecordCursorFactory.areFunctionsStableWithinExecution(recordFunctions)
+                && RecordCursorFactory.isFunctionStableWithinExecution(filterCtx.getFilter(-1))
+                && RecordCursorFactory.areFunctionsStableWithinExecution(filterCtx.getBindVarFunctions())
+                && base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean supportsSharedCursors() {
-        return true;
+        return sharedRecordFunctions != null;
     }
 
     @Override

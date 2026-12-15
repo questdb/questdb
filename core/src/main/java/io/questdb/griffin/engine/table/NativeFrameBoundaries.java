@@ -36,6 +36,9 @@ import org.jetbrains.annotations.Nullable;
  * Where a native partition's page frames begin and end.
  */
 final class NativeFrameBoundaries {
+    // Caps the worker divisor during frame ramp-up so high-core servers (W > 16) do not emit
+    // hundreds of tiny frames while keeping Wave 1 bounded (<= ~44K rows at dispatch.limit=32).
+    static final int MAX_RAMP_WORKER_DIVISOR = 16;
     private final LongList columnTops = new LongList();
     // Exclusive high row of each frame, in order. A frame's low row is the previous entry, or 0.
     private final LongList frameHis = new LongList();

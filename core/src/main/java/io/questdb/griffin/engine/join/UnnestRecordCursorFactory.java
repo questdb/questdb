@@ -37,8 +37,10 @@ import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory {
     private final ObjList<CharSequence> columnNames;
@@ -83,19 +85,23 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory {
     public RecordCursor getCursor(
             SqlExecutionContext executionContext
     ) throws SqlException {
-        RecordCursor baseCursor = baseFactory.getCursor(executionContext);
+        final RecordCursor baseCursor = baseFactory.getCursor(executionContext);
         try {
-            Function.init(
-                    functions, baseCursor, executionContext, null
-            );
+            final MemoryTracker memoryTracker = executionContext.getMemoryTracker();
+            for (int i = 0, n = sources.size(); i < n; i++) {
+                sources.getQuick(i).setMemoryTracker(memoryTracker);
+            }
+            Function.init(functions, baseCursor, executionContext, null);
             cursor.of(
                     baseCursor,
                     executionContext.getCircuitBreaker()
             );
             return cursor;
-        } catch (Throwable ex) {
-            Misc.free(baseCursor);
-            throw ex;
+        } catch (Throwable th) {
+            Misc.free(baseCursor, th);
+            Function.cursorClosedBestEffort(th, functions);
+            clearSourcesBestEffort(th, sources);
+            throw th;
         }
     }
 
@@ -152,6 +158,21 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory {
         CairoException.rethrowCleanupFailure(failure);
     }
 
+    private static @Nullable Throwable clearSourcesBestEffort(@Nullable Throwable failure, ObjList<UnnestSource> sources) {
+        for (int i = 0, n = sources.size(); i < n; i++) {
+            try {
+                sources.getQuick(i).clear();
+            } catch (Throwable th) {
+                if (failure == null) {
+                    failure = th;
+                } else if (failure != th) {
+                    failure.addSuppressed(th);
+                }
+            }
+        }
+        return failure;
+    }
+
     private static class UnnestRecordCursor implements NoRandomAccessRecordCursor {
         // getCursor() initializes the factory's functions, and close() releases their cursor state
         private final ObjList<Function> functions;
@@ -182,8 +203,21 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory {
 
         @Override
         public void close() {
-            baseCursor = Misc.free(baseCursor);
-            Function.cursorClosed(functions);
+            if (baseCursor != null) {
+                final RecordCursor baseCursor = this.baseCursor;
+                this.baseCursor = null;
+                Throwable failure = Misc.freeBestEffort(null, baseCursor);
+                failure = Function.cursorClosedBestEffort(failure, functions);
+                failure = clearSourcesBestEffort(failure, sources);
+                CairoException.rethrowCleanupFailure(failure);
+            }
+        }
+
+        @Override
+        public void expectLimitedIteration() {
+            // UNNEST reads its base as it returns rows and skips the rows of an empty array: the cap limits how
+            // far the tasks of the base run ahead, never the rows it returns
+            baseCursor.expectLimitedIteration();
         }
 
         @Override

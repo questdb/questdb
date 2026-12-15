@@ -491,6 +491,15 @@ final class JoinBinder implements Mutable {
         }
         final JoinGraph graph = ctx.planNodes.joinGraphs.next();
         final int onKeyBase = onKeyEqualities.size();
+        joinScope.columnEnds.clear();
+        for (int i = 0, columnCount = 0, n = inputs.size(); i < n; i++) {
+            final JoinInput input = inputs.getQuick(i);
+            // a standalone UNNEST hides the one-row source before it
+            final boolean isStandalone = input.getUnnest() != null && input.getUnnest().isStandalone();
+            columnCount = (isStandalone ? 0 : columnCount) + input.getSourceOutput().getColumnCount();
+            joinScope.columnEnds.add(columnCount);
+        }
+        assert joinScope.columnEnds.getLast() == join.getOutput().getColumnCount();
         try {
             final ExpressionNode whereConstants = collectJoinGraph(join, graph, source, where, dependencyBase, modelBase, hasBarriers);
             joinScope.derivedEqualities.addAll(joinGraphBuilder.getSourceFilters());
@@ -515,9 +524,11 @@ final class JoinBinder implements Mutable {
                 JoinKeyRules.validateJoinKeys(ctx, join, dependency);
                 validateTemporalKeys(step, dependency, masterTimestampId);
                 if (step.getJoinType().isBarrier()) {
+                    setOnScope(join, i);
                     bindJoinOnResidual(joinScope.onNodes.getQuick(i), join, step, source, i, onKeyBase, executionContext);
                 }
                 bindJoinResiduals(join, graph, source, i, executionContext);
+                setOnScope(join, -1);
                 bindTolerance(join, step, joinModel(source, modelBase, i), masterTimestampId);
             }
             join.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, inputs.size()));
@@ -544,12 +555,14 @@ final class JoinBinder implements Mutable {
             }
             join.setGraph(graph);
         } finally {
+            setOnScope(join, -1);
             joinGraphBuilder.reset();
             onKeyEqualities.setPos(onKeyBase);
             onKeyEqualityInputs.setPos(onKeyBase);
             joinScope.derivedEqualities.clear();
             joinScope.onNodes.clear();
             joinScope.residualNodes.clear();
+            joinScope.residualClauses.clear();
             joinScope.residualOrigins.clear();
             firstForwardJoinReference = null;
         }
@@ -759,6 +772,7 @@ final class JoinBinder implements Mutable {
         for (int i = 0, n = residuals.size(); i < n; i++) {
             if (origins.getQuick(i) == origin) {
                 final ExpressionNode residual = residuals.getQuick(i);
+                setOnScope(join, joinScope.residualClauses.getQuick(i));
                 final int scopeInput = origin < 0 ? lastInput : Math.max(origin, lastJoinReferenceSource(residual, join));
                 final BoundExpression conjunct = bindJoinConjunct(residual, conjunction, false, join, source, scopeInput, origin, executionContext);
                 if (LogicalPlans.constantTruth(conjunct) < 0) {
@@ -986,6 +1000,7 @@ final class JoinBinder implements Mutable {
         graph.clear();
         joinGraphBuilder.collect(join, graph);
         joinScope.residualNodes.clear();
+        joinScope.residualClauses.clear();
         joinScope.residualOrigins.clear();
         joinScope.onNodes.clear();
         joinScope.onNodes.setPos(join.getInputs().size());
@@ -1000,12 +1015,14 @@ final class JoinBinder implements Mutable {
             final JoinKind type = join.getInputs().getQuick(i).getJoinType();
             if (type == JoinKind.RIGHT_OUTER || type == JoinKind.FULL_OUTER) {
                 final ExpressionNode criteria = joinModel(source, modelBase, i).getJoinCriteria();
+                setOnScope(join, i);
                 if (criteria != null && !hasOwnJoinKey(criteria, join, i)) {
                     nonEquiNullingJoinInputs.add(i);
                 }
             }
         }
         final boolean hasNonEquiNullingJoin = nonEquiNullingJoinInputs.size() > 0;
+        setOnScope(join, -1);
         splitJoinTerms(where, JoinTerms.CONSTANT, join, -1);
         final ExpressionNode whereConstants = selectedTerms;
         collectJoinConditions(rejectedTerms, join, -1, hasBarriers, hasNonEquiNullingJoin);
@@ -1017,6 +1034,7 @@ final class JoinBinder implements Mutable {
             final QueryModel occurrence = joinModel(source, modelBase, i);
             final JoinInput slave = join.getInputs().getQuick(i);
             final boolean isBarrier = slave.getJoinType().isBarrier();
+            setOnScope(join, i);
             ExpressionNode onCriteria = occurrence.getJoinCriteria();
             if (isLatestFilteredOn(join, source, modelBase, i)) {
                 splitJoinTerms(onCriteria, JoinTerms.LATEST_FILTER, join, 0);
@@ -1090,6 +1108,7 @@ final class JoinBinder implements Mutable {
                         ctx.qualifiedJoinName(slave.getBindingAlias(), column.token), column.position, i);
             }
         }
+        setOnScope(join, -1);
         for (int i = 0, n = nullingJoinBoundaries.size(); i < n; i++) {
             final int boundary = nullingJoinBoundaries.getQuick(i);
             constrainNullingJoinConsumers(join, boundary);
@@ -1488,8 +1507,19 @@ final class JoinBinder implements Mutable {
         }
         final BindScope.JoinScope joinScope = ctx.scope().join();
         joinScope.residualNodes.add(conjunct);
+        joinScope.residualClauses.add(joinScope.nameClause);
         joinScope.residualOrigins.add(origin);
         return null;
+    }
+
+    /**
+     * Resolves the names read from here on as the ON clause of the input {@code input} does, or WHERE for -1: a column
+     * of an input up to that one hides the columns of later inputs that share its name.
+     */
+    private void setOnScope(JoinPlan join, int input) {
+        final BindScope.JoinScope joinScope = ctx.scope().join();
+        joinScope.nameClause = input;
+        join.getOutput().setNameScope(input < 0 ? 0 : joinScope.columnEnds.getQuick(input));
     }
 
     /**

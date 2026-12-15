@@ -26,6 +26,7 @@ package io.questdb.cairo;
 
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Abstract base class for record cursor factory implementations.
@@ -45,6 +46,9 @@ public abstract class AbstractRecordCursorFactory implements RecordCursorFactory
      * The record metadata.
      */
     private RecordMetadata metadata;
+    // Set while a shared owner holds this factory, see setSharedOwner(): close() then reports to it that a place of the
+    // factory tree dropped the factory, instead of closing it.
+    private SharedOwner sharedOwner;
 
     /**
      * Constructs a new record cursor factory.
@@ -57,6 +61,11 @@ public abstract class AbstractRecordCursorFactory implements RecordCursorFactory
 
     @Override
     public final void close() {
+        final SharedOwner sharedOwner = this.sharedOwner;
+        if (sharedOwner != null) {
+            sharedOwner.releaseHome();
+            return;
+        }
         if (!closed) {
             closed = true;
             _close();
@@ -79,9 +88,38 @@ public abstract class AbstractRecordCursorFactory implements RecordCursorFactory
     }
 
     /**
+     * Returns {@code true} while a {@link SharedOwner} holds this factory because several places of a factory tree
+     * share it. Only the legacy planner shares a factory this way.
+     */
+    public final boolean hasSharedOwner() {
+        return sharedOwner != null;
+    }
+
+    /**
+     * Hands the factory to the owner that holds it while several places of a factory tree share it, or, with null,
+     * back to the place that holds it. While a shared owner holds the factory, {@link #close()} does not close it.
+     *
+     * @param sharedOwner the owner of the factory, or null
+     */
+    public final void setSharedOwner(@Nullable SharedOwner sharedOwner) {
+        this.sharedOwner = sharedOwner;
+    }
+
+    /**
      * Closes resources held by this factory. Subclasses should override to release resources.
      */
     protected void _close() {
         // nothing to do
+    }
+
+    /**
+     * Holds a factory that several places of a factory tree share, until no place reads it.
+     */
+    public interface SharedOwner {
+
+        /**
+         * Reports that a place of the factory tree dropped the factory.
+         */
+        void releaseHome();
     }
 }

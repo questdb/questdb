@@ -153,6 +153,14 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return RecordCursorFactory.areFunctionsStableWithinExecution(keyFunctions)
+                && RecordCursorFactory.areFunctionsStableWithinExecution(groupByFunctions)
+                && RecordCursorFactory.areFunctionsStableWithinExecution(recordFunctions)
+                && base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean isLegacyStableWithinExecution() {
         for (int i = 0, n = keyFunctions.size(); i < n; i++) {
             if (!keyFunctions.getQuick(i).isStableWithinExecution()) {
@@ -214,14 +222,10 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
             }
         }
         try {
-            for (int i = 0, n = recordFunctions.size(); i < n; i++) {
-                recordFunctions.getQuick(i).offerStateTo(sharedFunctions.getQuick(i));
-            }
-            Function.init(sharedFunctions, cursor.managedCursor, executionContext, null);
+            GroupByUtils.initSharedFunctions(recordFunctions, sharedFunctions, cursor.managedCursor, executionContext);
             shared.of(cursor.dataMap);
             return shared;
         } catch (Throwable th) {
-            Function.cursorClosedBestEffort(th, sharedFunctions);
             if (cursor.handover.releaseShared()) {
                 cursor.closeUnderlyingBestEffort(th);
             }
@@ -337,7 +341,7 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
             final RecordCursor mapCursor = this.baseCursor;
             this.baseCursor = null;
             Throwable failure = Misc.freeBestEffort(null, mapCursor);
-            failure = Function.cursorClosedBestEffort(failure, getFunctions());
+            failure = GroupByUtils.closeSharedFunctions(failure, getFunctions());
             if (primaryCursor.handover.releaseShared()) {
                 failure = primaryCursor.closeUnderlyingBestEffort(failure);
             }
@@ -359,6 +363,14 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
         @Override
         public long preComputedStateSize() {
             return 0;
+        }
+
+        @Override
+        public void toTop() {
+            if (baseCursor != null) {
+                baseCursor.toTop();
+                GroupByUtils.toTopSharedFunctions(getFunctions());
+            }
         }
 
         private void buildMapConditionally() {

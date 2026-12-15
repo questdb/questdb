@@ -34,6 +34,13 @@ import io.questdb.std.Misc;
 
 public interface QuaternaryFunction extends Function {
 
+    default int childrenComplexity() {
+        return Function.addComplexity(
+                Function.addComplexity(getFunc0().getComplexity(), getFunc1().getComplexity()),
+                Function.addComplexity(getFunc2().getComplexity(), getFunc3().getComplexity())
+        );
+    }
+
     @Override
     default void close() {
         Throwable failure = Misc.freeBestEffort(Misc.freeBestEffort(null, getFunc0()), getFunc1());
@@ -50,10 +57,12 @@ public interface QuaternaryFunction extends Function {
 
     @Override
     default int getComplexity() {
-        return Function.addComplexity(
-                Function.addComplexity(getFunc0().getComplexity(), getFunc1().getComplexity()),
-                Function.addComplexity(getFunc2().getComplexity(), getFunc3().getComplexity())
-        );
+        return Function.addComplexity(getOwnComplexity(), childrenComplexity());
+    }
+
+    @Override
+    default int getOwnComplexity() {
+        return UnaryFunction.defaultCompositeOwnComplexity(this);
     }
 
     Function getFunc0();
@@ -106,15 +115,27 @@ public interface QuaternaryFunction extends Function {
 
     @Override
     default boolean isRuntimeConstant() {
-        final boolean arc = getFunc0().isRuntimeConstant();
-        final boolean brc = getFunc1().isRuntimeConstant();
-        final boolean crc = getFunc2().isRuntimeConstant();
-        final boolean drc = getFunc3().isRuntimeConstant();
-        return (arc || brc || crc || drc)
-                && (arc || getFunc0().isConstant())
-                && (brc || getFunc1().isConstant())
-                && (crc || getFunc2().isConstant())
-                && (drc || getFunc3().isConstant());
+        final Function f3 = getFunc3();
+        final boolean drc = f3.isRuntimeConstant();
+        if (!drc && !f3.isConstant()) {
+            return false;
+        }
+        final Function f2 = getFunc2();
+        final boolean crc = f2.isRuntimeConstant();
+        if (!crc && !f2.isConstant()) {
+            return false;
+        }
+        final Function f1 = getFunc1();
+        final boolean brc = f1.isRuntimeConstant();
+        if (!brc && !f1.isConstant()) {
+            return false;
+        }
+        final Function f0 = getFunc0();
+        final boolean arc = f0.isRuntimeConstant();
+        if (arc) {
+            return true;
+        }
+        return (brc || crc || drc) && f0.isConstant();
     }
 
     @Override
@@ -133,6 +154,14 @@ public interface QuaternaryFunction extends Function {
             getFunc2().offerStateTo(other.getFunc2());
             getFunc3().offerStateTo(other.getFunc3());
         }
+    }
+
+    @Override
+    default void releaseOversizedBuffers(long maxBytes) {
+        getFunc0().releaseOversizedBuffers(maxBytes);
+        getFunc1().releaseOversizedBuffers(maxBytes);
+        getFunc2().releaseOversizedBuffers(maxBytes);
+        getFunc3().releaseOversizedBuffers(maxBytes);
     }
 
     @Override

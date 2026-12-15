@@ -165,6 +165,11 @@ public class SelectedRecordCursorFactory extends AbstractRecordCursorFactory {
     }
 
     @Override
+    public RecordCursorFactory getTailWindowBase() {
+        return base;
+    }
+
+    @Override
     public RecordCursor getSharedCursor(SqlExecutionContext executionContext, int sharedId) throws SqlException {
         if (!needsProjection) {
             return base.getSharedCursor(executionContext, sharedId);
@@ -244,6 +249,11 @@ public class SelectedRecordCursorFactory extends AbstractRecordCursorFactory {
     @Override
     public boolean supportsPageFrameCursor() {
         return base.supportsPageFrameCursor();
+    }
+
+    @Override
+    public boolean supportsReversePageFrameCursor() {
+        return base.supportsReversePageFrameCursor();
     }
 
     @Override
@@ -671,6 +681,16 @@ public class SelectedRecordCursorFactory extends AbstractRecordCursorFactory {
         public @Nullable PageFrame next(long skipTarget) {
             PageFrame baseFrame = baseCursor.next(skipTarget);
             return baseFrame != null ? pageFrame.of(baseFrame) : null;
+        }
+
+        @Override
+        public void rampUpFrameSizes(int firstFrameRowCount) {
+            baseCursor.rampUpFrameSizes(firstFrameRowCount);
+        }
+
+        @Override
+        public void rampUpFrameSizes(int firstFrameRowCount, boolean isParquetPrefixCapped) {
+            baseCursor.rampUpFrameSizes(firstFrameRowCount, isParquetPrefixCapped);
         }
 
         @Override

@@ -32,6 +32,9 @@ import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.ArrayFunction;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
@@ -105,6 +108,11 @@ public class MultiApproxPercentileLongGroupByFunction extends ArrayFunction impl
     }
 
     @Override
+    public void cursorClosedShared() {
+        percentileFunc.cursorClosed();
+    }
+
+    @Override
     public ArrayView getArray(Record rec) {
         if (out == null) {
             out = new DirectArray();
@@ -163,6 +171,16 @@ public class MultiApproxPercentileLongGroupByFunction extends ArrayFunction impl
     }
 
     @Override
+    public void initShared(
+            GroupByFunction primary,
+            SymbolTableSource symbolTableSource,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        ((MultiApproxPercentileLongGroupByFunction) primary).percentileFunc.offerStateTo(percentileFunc);
+        percentileFunc.init(symbolTableSource, executionContext);
+    }
+
+    @Override
     public void initSharedFrom(GroupByFunction primary) {
         this.valueIndex = primary.getValueIndex();
         this.histograms = ((MultiApproxPercentileLongGroupByFunction) primary).histograms;
@@ -203,5 +221,10 @@ public class MultiApproxPercentileLongGroupByFunction extends ArrayFunction impl
     @Override
     public boolean supportsParallelism() {
         return false;
+    }
+
+    @Override
+    public void toTopShared() {
+        percentileFunc.toTop();
     }
 }

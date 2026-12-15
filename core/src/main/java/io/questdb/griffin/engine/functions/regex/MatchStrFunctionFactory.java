@@ -143,8 +143,8 @@ public class MatchStrFunctionFactory implements NullRejectingFunctionFactory {
         }
 
         @Override
-        public int getComplexity() {
-            return Function.addComplexity(COMPLEXITY_REGEX, UnaryFunction.super.getComplexity());
+        public int getOwnComplexity() {
+            return COMPLEXITY_REGEX;
         }
 
         @Override
@@ -185,11 +185,6 @@ public class MatchStrFunctionFactory implements NullRejectingFunctionFactory {
         }
 
         @Override
-        public int getComplexity() {
-            return Function.addComplexity(COMPLEXITY_REGEX, fun.getComplexity());
-        }
-
-        @Override
         public Function getLeft() {
             return fun;
         }
@@ -197,6 +192,11 @@ public class MatchStrFunctionFactory implements NullRejectingFunctionFactory {
         @Override
         public Function getRight() {
             return pattern;
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_REGEX;
         }
 
         @Override

@@ -29,11 +29,9 @@ import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.SqlUtil;
-import io.questdb.griffin.engine.functions.BinaryFunction;
-import io.questdb.griffin.engine.functions.GroupByFunction;
 import org.jetbrains.annotations.NotNull;
 
-public class PercentileContDoubleGroupByFunction extends PercentileDiscDoubleGroupByFunction implements BinaryFunction, GroupByFunction {
+public class PercentileContDoubleGroupByFunction extends PercentileDiscDoubleGroupByFunction {
     private final int[] indices = new int[2];
 
     public PercentileContDoubleGroupByFunction(@NotNull CairoConfiguration configuration, @NotNull Function arg, @NotNull Function percentileFunc, int percentilePos) {

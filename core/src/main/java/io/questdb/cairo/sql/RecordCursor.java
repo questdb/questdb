@@ -27,6 +27,7 @@ package io.questdb.cairo.sql;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.DirectLongLongSortedList;
 import io.questdb.std.IntHashSet;
+import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
@@ -141,6 +142,13 @@ public interface RecordCursor extends RecordRandomAccess, Closeable, SymbolTable
     void close();
 
     /**
+     * Appends each {@link PageFrameMemoryPool} owned by this cursor or its child cursors
+     * to {@code out} in deterministic order (master before slave for joins).
+     */
+    default void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+    }
+
+    /**
      * Signals the cursor that the outer cursor reads only its last {@code rowCount} rows, as a negative LIMIT does.
      * From its next {@link #toTop()} the cursor may return only those rows, in its order, when it finds them without
      * reading the rows before them, so that it counts, skips and returns no more than {@code rowCount} rows.
@@ -151,8 +159,8 @@ public interface RecordCursor extends RecordRandomAccess, Closeable, SymbolTable
     /**
      * Signals the cursor that outer code/cursor will do a limited iteration through
      * the rows, e.g. it implements LIMIT N. In such a case, some parallel cursors
-     * like async filtered cursor may optimize their execution by limiting the number
-     * of dispatched page frame tasks.
+     * like async filtered cursor may optimize their execution by sizing the page
+     * frame tasks they dispatch ahead of the reader to the rows that it reads.
      */
     default void expectLimitedIteration() {
     }
@@ -225,6 +233,21 @@ public interface RecordCursor extends RecordRandomAccess, Closeable, SymbolTable
      * @return true if more records are available and the cursor has advanced, false otherwise
      */
     boolean hasNext();
+
+    /**
+     * Returns whether the cursor knows, without reading a row, that it has no rows, such as the
+     * cursor of an empty table, the cursor of a gate whose runtime constant is false, or a join
+     * that such a cursor empties. A parent can then skip work for the rows, such as building a hash
+     * table, without reordering the reads of its children.
+     * <p>
+     * An open cursor answers from state it set when it opened, so the answer is cheap and stays the
+     * same for the execution. False does not mean that the cursor has rows.
+     *
+     * @return true if the cursor has no rows, false if it may have rows
+     */
+    default boolean isKnownEmpty() {
+        return false;
+    }
 
     /**
      * Returns whether {@link #size()} can answer in O(1) from already-loaded metadata
@@ -322,6 +345,16 @@ public interface RecordCursor extends RecordRandomAccess, Closeable, SymbolTable
     long preComputedStateSize();
 
     /**
+     * Maps a row id produced by this cursor's records to the underlying page-frame row id
+     * whose upper bits encode the page-frame index. Cursors that map logical row indices through
+     * an indirection list override this so callers can inspect the true frame index without
+     * invoking {@link #recordAt(Record, long)}.
+     */
+    default long resolveBaseRowId(long rowId) {
+        return rowId;
+    }
+
+    /**
      * The number of rows the cursor returns, after the row {@link #hasNext()} returned last, that come from the same
      * row of its innermost master: the cursor at the bottom of the master inputs of its joins. A cursor whose rows are
      * their own master rows returns 0; one that cannot tell without reading those rows returns -1, the default.
@@ -412,6 +445,28 @@ public interface RecordCursor extends RecordRandomAccess, Closeable, SymbolTable
      * @see #calculateSize(SqlExecutionCircuitBreaker, Counter)
      */
     long size();
+
+    /**
+     * Cancels an active tail-window mode on the underlying scan source when a
+     * parent operator (such as {@code HashJoinLight} swapping a smaller master
+     * to become the hash build side) must read the cursor in full instead of
+     * stepping backwards by frame. No-op when not tail-windowed.
+     */
+    default void cancelTailWindow() {
+    }
+
+    /**
+     * Returns the underlying table row count of a tail-windowed cursor whose
+     * {@link #size()} reports {@code -1} while tail-windowing is active, or
+     * {@code -1} when the underlying size is unknown or the cursor is not
+     * tail-windowed. Used by {@code HashJoinLight} to preserve its runtime
+     * build/probe side swap decision.
+     *
+     * @return the underlying row count, or {@code -1}
+     */
+    default long getTailWindowOriginalSize() {
+        return -1;
+    }
 
     /**
      * Returns a cheap O(1) row-count estimate from already-loaded metadata without opening
