@@ -46,8 +46,10 @@ import java.util.regex.Pattern;
  * Compares a LIMIT over joins with the rows of the same query without the LIMIT. The queries join two to
  * four tables with INNER, LEFT, CROSS, ASOF and LT joins, and a sixth of them also unnest an array of the
  * first table. Most of them filter the first table, whose filter a LIMIT over the joins may stop early; they
- * may also filter a joined table, or two tables at once, which filters after the joins. A filter of the first table that stopped at the LIMIT returned too few rows
- * wherever a join or a filter after it dropped rows, see JoinScanLimitTest.
+ * may also filter a joined table, or two tables at once, which filters after the joins, and compare a join key with
+ * a column of the joined table, which a hash join checks itself. A runtime constant empties some of the tables. A
+ * filter of the first table that stopped at the LIMIT returned too few rows wherever a join or a filter after it
+ * dropped rows, see JoinScanLimitTest.
  * <p>
  * Without an ORDER BY the LIMIT may return any rows of the query, in any order, as long as it returns the
  * right number of them, because the planner picks the join order and the side each join hashes for each query
@@ -62,6 +64,8 @@ import java.util.regex.Pattern;
 public class JoinScanLimitFuzzTest extends AbstractCairoTest {
     // queries that the coverage test draws from a fixed seed
     private static final int CORPUS_SIZE = 1_000;
+    // an INNER join that compares its key with another column of the table it joins
+    private static final Pattern KEY_COMPARISON = Pattern.compile("(?<!LEFT) JOIN \\S+ ON c\\d = c\\d AND c\\d <= v");
     private static final Pattern LIMIT_FIRST_ROWS = Pattern.compile(" LIMIT \\d+$");
     private static final Pattern LIMIT_LAST_ROWS = Pattern.compile(" LIMIT -\\d+$");
     private static final Pattern LIMIT_LAST_ROWS_RANGE = Pattern.compile(" LIMIT -\\d+, -\\d+$");
@@ -101,6 +105,9 @@ public class JoinScanLimitFuzzTest extends AbstractCairoTest {
         int lastRowsRangeCount = 0;
         int unnestCount = 0;
         int unfilteredCount = 0;
+        int openedTableCount = 0;
+        int emptiedTableCount = 0;
+        int keyComparisonCount = 0;
         for (int i = 0; i < CORPUS_SIZE; i++) {
             final Query query = generateQuery(rnd);
             final String limit = generateLimit(rnd);
@@ -110,6 +117,9 @@ public class JoinScanLimitFuzzTest extends AbstractCairoTest {
             filterAfterJoinCount += query.hasFilterAfterJoin ? 1 : 0;
             unnestCount += query.hasUnnest ? 1 : 0;
             unfilteredCount += query.hasFirstTableFilter ? 0 : 1;
+            openedTableCount += query.sql.contains("now() >") ? 1 : 0;
+            emptiedTableCount += query.sql.contains("now() <") ? 1 : 0;
+            keyComparisonCount += KEY_COMPARISON.matcher(query.sql).find() ? 1 : 0;
             scanLimitCount += !query.hasInnerJoin && !query.hasFilterAfterJoin ? 1 : 0;
             if (LIMIT_FIRST_ROWS.matcher(limit).find()) {
                 firstRowsCount++;
@@ -124,6 +134,7 @@ public class JoinScanLimitFuzzTest extends AbstractCairoTest {
         final String counts = "inner=" + innerCount + ", left=" + leftCount + ", timeSeries=" + timeSeriesCount
                 + ", filterAfterJoin=" + filterAfterJoinCount + ", scanLimit=" + scanLimitCount
                 + ", firstRows=" + firstRowsCount + ", lastRows=" + lastRowsCount + ", range=" + rangeCount
+                + ", openedTable=" + openedTableCount + ", emptiedTable=" + emptiedTableCount + ", keyComparison=" + keyComparisonCount
                 + ", lastRowsRange=" + lastRowsRangeCount + ", unnest=" + unnestCount + ", unfiltered=" + unfilteredCount
                 + " of " + CORPUS_SIZE;
         Assert.assertEquals(counts, CORPUS_SIZE, firstRowsCount + lastRowsCount + rangeCount + lastRowsRangeCount);
@@ -138,6 +149,9 @@ public class JoinScanLimitFuzzTest extends AbstractCairoTest {
         Assert.assertTrue(counts, lastRowsRangeCount * 5 >= CORPUS_SIZE);
         Assert.assertTrue(counts, unnestCount * 10 >= CORPUS_SIZE);
         Assert.assertTrue(counts, unfilteredCount * 10 >= CORPUS_SIZE);
+        Assert.assertTrue(counts, openedTableCount * 10 >= CORPUS_SIZE);
+        Assert.assertTrue(counts, emptiedTableCount * 10 >= CORPUS_SIZE);
+        Assert.assertTrue(counts, keyComparisonCount * 20 >= CORPUS_SIZE);
     }
 
     // Appends an ON condition of the table at index joined over a table joined before it: mostly an equality
@@ -145,14 +159,25 @@ public class JoinScanLimitFuzzTest extends AbstractCairoTest {
     private static void appendJoinCondition(Rnd rnd, StringBuilder sql, int[] tables, int joined) {
         final int left = tables[rnd.nextInt(joined)];
         final int right = tables[joined];
-        switch (rnd.nextInt(8)) {
+        switch (rnd.nextInt(9)) {
             case 0 -> sql.append('c').append(left).append(" < c").append(right);
             case 1 ->
                     sql.append('c').append(left).append(" = c").append(right).append(" OR c").append(left).append(" = c").append(right).append(" + 2");
             case 2 ->
                     sql.append('c').append(left).append(" = c").append(right).append(" AND v").append(right).append(" > 1");
+            case 3 ->
+                    sql.append('c').append(left).append(" = c").append(right).append(" AND c").append(left).append(" <= v").append(right).append(" + 1");
             default -> sql.append('c').append(left).append(" = c").append(right);
         }
+    }
+
+    // Appends a table, in one of ten cases under a runtime constant filter, true or false.
+    private static void appendTable(Rnd rnd, StringBuilder sql, int table) {
+        if (rnd.nextInt(10) == 0) {
+            sql.append("(SELECT * FROM t").append(table).append(" WHERE now() ").append(rnd.nextBoolean() ? '>' : '<')
+                    .append(" '1971-01-01T00:00:00.000000Z') ");
+        }
+        sql.append('t').append(table);
     }
 
     // Appends a predicate on one table: comparisons of the INT and DOUBLE columns, IS [NOT] NULL, and
@@ -217,7 +242,8 @@ public class JoinScanLimitFuzzTest extends AbstractCairoTest {
             tables[i] = tables[j];
             tables[j] = tmp;
         }
-        final StringBuilder sql = new StringBuilder("SELECT * FROM t").append(tables[0]);
+        final StringBuilder sql = new StringBuilder("SELECT * FROM ");
+        appendTable(rnd, sql, tables[0]);
         // whether the join of each table keeps every row it reads: LEFT, ASOF, LT
         final boolean[] isOuterJoined = new boolean[modelCount];
         boolean hasInnerJoin = false;
@@ -226,18 +252,24 @@ public class JoinScanLimitFuzzTest extends AbstractCairoTest {
         for (int joined = 1; joined < modelCount; joined++) {
             final int r = rnd.nextInt(100);
             if (r < 30) {
-                sql.append(" JOIN t").append(tables[joined]).append(" ON ");
+                sql.append(" JOIN ");
+                appendTable(rnd, sql, tables[joined]);
+                sql.append(" ON ");
                 appendJoinCondition(rnd, sql, tables, joined);
                 hasInnerJoin = true;
             } else if (r < 55) {
-                sql.append(" LEFT JOIN t").append(tables[joined]).append(" ON ");
+                sql.append(" LEFT JOIN ");
+                appendTable(rnd, sql, tables[joined]);
+                sql.append(" ON ");
                 appendJoinCondition(rnd, sql, tables, joined);
                 isOuterJoined[joined] = true;
                 hasLeftJoin = true;
             } else if (r < 70) {
-                sql.append(" CROSS JOIN t").append(tables[joined]);
+                sql.append(" CROSS JOIN ");
+                appendTable(rnd, sql, tables[joined]);
             } else {
-                sql.append(r < 85 ? " ASOF JOIN t" : " LT JOIN t").append(tables[joined]);
+                sql.append(r < 85 ? " ASOF JOIN " : " LT JOIN ");
+                appendTable(rnd, sql, tables[joined]);
                 if (rnd.nextBoolean()) {
                     sql.append(" ON t").append(tables[0]).append(".k = t").append(tables[joined]).append(".k");
                 }

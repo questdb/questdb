@@ -869,6 +869,31 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testHashJoinFiltersItsRows() throws Exception {
+        // The hash join evaluates the second ON conjunct itself, over the rows of w: the key equates t.k with w.k. It
+        // holds for the keys 11 and 12, so rows 5, 6 and 8 of t join, and row 5 fails t.x > 1. The last rows of t join
+        // none, so the LIMIT reads older ones.
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            final String sql = "SELECT t.id, w.k FROM t JOIN w ON w.k = t.k AND length(w.sym) + t.k > 11";
+            for (String where : new String[]{"", " WHERE t.x > 1"}) {
+                assertQuery(sql + where + " LIMIT -2")
+                        .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
+                        .withPlanContaining("filter: 11<length(w.sym)+w.k", LAST_ROWS_READ)
+                        .returns("id\tk\n6\t11\n8\t12\n");
+                assertTailWindowQuery(sql + where + " LIMIT -1", "id\tk\n8\t12\n");
+                assertTailWindowQuery(sql + where + " LIMIT -2, -1", "id\tk\n6\t11\n");
+                assertTailWindowQuery(sql + where + " LIMIT -5", where.isEmpty() ? "id\tk\n5\t11\n6\t11\n8\t12\n" : "id\tk\n6\t11\n8\t12\n");
+                assertQuery(sql + where + " LIMIT 1, 2")
+                        .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
+                        .withPlanNotContaining(LAST_ROWS_READ)
+                        .returns(where.isEmpty() ? "id\tk\n6\t11\n" : "id\tk\n8\t12\n");
+            }
+            assertTailWindowQuery(sql + " ORDER BY t.ts DESC LIMIT -2", "id\tk\n6\t11\n5\t11\n");
+        });
+    }
+
+    @Test
     public void testHashJoinLightSwapCancelsTailWindow() throws Exception {
         assertMemoryLeak(() -> {
             // small (4 rows) < big (12 rows): HashJoinLight swaps sides to hash small and probe big.
@@ -963,6 +988,84 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                 sqlExecutionContext.setJitMode(callerJit);
                 sqlExecutionContext.setParallelFilterEnabled(callerParallel);
             }
+        });
+    }
+
+    @Test
+    public void testKeylessLeftJoinAfterRightJoin() throws Exception {
+        // The planner runs the LEFT join on q after the RIGHT join, which returns the unmatched row of w last, so the
+        // rows of the last rows of t are not the last rows of the query. A filter of t leaves an INNER join on w. Row 5
+        // of t, the only one with q.v > t.x, fails that filter.
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            final String sql = "SELECT t.id, q.v, w.k FROM t LEFT JOIN q ON q.v > t.x RIGHT JOIN w ON w.k = t.k";
+            final String[][] limits = {
+                    {" LIMIT -2", "8\tnull\t12\nnull\tnull\t13\n"},
+                    {" LIMIT -6, -3", "5\t5\t11\n5\t6\t11\n6\tnull\t11\n"},
+                    {" LIMIT 2", "4\tnull\t10\n5\t5\t11\n"},
+                    {" LIMIT 2, 4", "5\t6\t11\n6\tnull\t11\n"},
+                    {" LIMIT -20", "4\tnull\t10\n5\t5\t11\n5\t6\t11\n6\tnull\t11\n7\tnull\t10\n8\tnull\t12\nnull\tnull\t13\n"}
+            };
+            for (String[] limit : limits) {
+                assertQuery(sql + limit[0])
+                        .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
+                        .withPlanContaining("outerJoinCheck: true")
+                        .withPlanNotContaining(LAST_ROWS_READ)
+                        .returns("id\tv\tk\n" + limit[1]);
+            }
+            assertTailWindowQuery(sql + " WHERE t.x > 1 LIMIT -2", "id\tv\tk\n7\tnull\t10\n8\tnull\t12\n");
+        });
+    }
+
+    @Test
+    public void testKnownEmptyInputs() throws Exception {
+        // An input whose runtime constant filter is false holds no rows, which the joins learn as they open. One factory
+        // reads both with the filter true and with it false.
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            final String gatedT = "(SELECT * FROM t WHERE $1 = 1)";
+            final String gatedW = "(SELECT * FROM w WHERE $1 = 1)";
+            final String gatedQ = "(SELECT * FROM q WHERE $1 = 1)";
+            final String[][] queries = {
+                    {"SELECT t.id, w.k FROM t JOIN " + gatedW + " w ON w.k = t.k LIMIT -2", "id\tk\n7\t10\n8\t12\n", "id\tk\n"},
+                    {"SELECT t.id, w.k FROM t JOIN " + gatedW + " w ON w.k = t.k WHERE t.x > 1 LIMIT -2", "id\tk\n7\t10\n8\t12\n", "id\tk\n"},
+                    {"SELECT t.id, w.k FROM t JOIN " + gatedW + " w ON w.k = t.k AND length(w.sym) + t.k > 11 LIMIT -2", "id\tk\n6\t11\n8\t12\n", "id\tk\n"},
+                    {"SELECT t.id, w.k FROM " + gatedT + " t JOIN w ON w.k = t.k LIMIT -2", "id\tk\n7\t10\n8\t12\n", "id\tk\n"},
+                    {"SELECT t.id, w.k FROM " + gatedT + " t JOIN w ON w.k = t.k WHERE t.x > 1 LIMIT -2", "id\tk\n7\t10\n8\t12\n", "id\tk\n"},
+                    {"SELECT t.id, w.k FROM " + gatedT + " t LEFT JOIN w ON w.k = t.k LIMIT -3", "id\tk\n8\t12\n9\tnull\n10\tnull\n", "id\tk\n"},
+                    {"SELECT t.id, w.k FROM t LEFT JOIN " + gatedW + " w ON w.k = t.k LIMIT -3", "id\tk\n8\t12\n9\tnull\n10\tnull\n", "id\tk\n8\tnull\n9\tnull\n10\tnull\n"},
+                    {"SELECT t.id, q.v FROM t CROSS JOIN " + gatedQ + " q WHERE q.v > 0 LIMIT -3", "id\tv\n9\t6\n10\t5\n10\t6\n", "id\tv\n"},
+                    {"SELECT t.id, q.v FROM " + gatedT + " t CROSS JOIN q WHERE q.v > 0 LIMIT -3", "id\tv\n9\t6\n10\t5\n10\t6\n", "id\tv\n"}
+            };
+            for (String[] query : queries) {
+                bindVariableService.clear();
+                bindVariableService.setInt(0, 1);
+                try (RecordCursorFactory factory = select(query[0])) {
+                    planSink.of(factory, sqlExecutionContext);
+                    // the hash join may hash a t under a runtime constant filter, whichever rows the LIMIT keeps
+                    final boolean isLastRowsRead = !query[0].endsWith(gatedT + " t JOIN w ON w.k = t.k LIMIT -2");
+                    Assert.assertEquals(query[0], isLastRowsRead, planSink.getSink().toString().contains(LAST_ROWS_READ));
+                    for (int gate : new int[]{1, 0, 0, 1}) {
+                        bindVariableService.setInt(0, gate);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            assertCursorTwoPass(gate == 1 ? query[1] : query[2], cursor, factory.getMetadata());
+                        }
+                    }
+                }
+            }
+
+            // the join that knows its slave is empty reads no row of t
+            try (RecordCursorFactory factory = select(queries[0][0])) {
+                final LastRowsRecordCursorFactory lastRows = findLastRows(factory);
+                for (int gate : new int[]{0, 1}) {
+                    bindVariableService.setInt(0, gate);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertEquals(gate == 1, cursor.hasNext());
+                        Assert.assertEquals(gate == 1, lastRows.getFrameCount() > 0);
+                    }
+                }
+            }
+            bindVariableService.clear();
         });
     }
 
