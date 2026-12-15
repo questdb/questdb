@@ -1454,6 +1454,32 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testKeylessLeftJoinAfterRightJoinTakesNoImpliedKey() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (id INT, k INT, x INT)");
+            execute("CREATE TABLE b (id INT, k INT, x INT)");
+            execute("CREATE TABLE c (id INT)");
+            execute("INSERT INTO a VALUES (1, 1, 5), (2, NULL, 1), (3, 3, 9)");
+            execute("INSERT INTO b VALUES (1, 1, 3), (2, NULL, 4), (3, 3, 20)");
+            execute("INSERT INTO c VALUES (1), (4), (5)");
+            assertQuery("SELECT a.id aid, b.id bid, c.id cid FROM a LEFT JOIN b ON a.x > b.x RIGHT JOIN c ON a.id = c.id WHERE a.k = b.k ORDER BY 3")
+                    .noLeakCheck()
+                    .withPlanContaining("""
+                            Filter filter: a.k=b.k
+                                        Nested Loop Left Join
+                                          filter: b.x<a.x
+                                          outerJoinCheck: true
+                            """)
+                    .returns("""
+                            aid\tbid\tcid
+                            1\t1\t1
+                            null\tnull\t4
+                            null\tnull\t5
+                            """);
+        });
+    }
+
+    @Test
     public void testLaterJoinOnCompositeKeyAndInterveningOperators() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE a (x INT, w INT, tag INT)");
