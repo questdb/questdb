@@ -824,6 +824,114 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFilterCursorClosedReleasesNativeStateLightAndFullFat() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE sym_a AS (SELECT x::INT AS w, ('sym_' || x)::SYMBOL AS s FROM long_sequence(1_000))");
+            execute("CREATE TABLE sym_b AS (SELECT x::INT AS k, (CASE WHEN x = 1 THEN 'other_1' ELSE 'sym_' || x END)::SYMBOL AS s FROM long_sequence(1_000))");
+
+            final String bigPad = "x".repeat(64 * 1024);
+            execute("CREATE TABLE json_a (w INT, s SYMBOL, j VARCHAR)");
+            execute("CREATE TABLE json_b (k INT, s SYMBOL, j VARCHAR)");
+            execute("INSERT INTO json_a VALUES (1, 'aaa', '{\"p\":\"aaa\",\"pad\":\"" + bigPad + "\"}'), (2, 'bbb', '{\"p\":\"zzz\"}')");
+            execute("INSERT INTO json_b VALUES (1, 'bbb', '{\"p\":\"bbb\",\"pad\":\"" + bigPad + "\"}'), (2, 'bbb', '{\"p\":\"zzz\"}')");
+
+            final String[][] joinSpecs = {{"LEFT", "Left"}, {"RIGHT", "Right"}, {"FULL", "Full"}};
+            final StringSink sink = new StringSink();
+
+            for (String isLegacyPlanner : new String[]{"false", "true"}) {
+                setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, isLegacyPlanner);
+                for (boolean isFullFat : new boolean[]{false, true}) {
+                    final String modeSuffix = isFullFat ? "" : " Light";
+                    for (String[] joinSpec : joinSpecs) {
+                        final String kw = joinSpec[0];
+                        final String planJoin = joinSpec[1];
+
+                        // 1. SYMBOL <> SYMBOL ON filter: EqSymFunctionFactory.Func grows a
+                        // DirectIntIntHashMap (NATIVE_UNORDERED_MAP) that cursor.close() must shrink
+                        // back to its initial capacity while the factory stays cached/open.
+                        final String symSql = "SELECT a.w, b.k FROM sym_a a " + kw + " JOIN sym_b b ON a.s <> b.s WHERE a.w = b.k";
+                        try (RecordCursorFactory factory = compile(symSql, isFullFat)) {
+                            assertPlanContains(factory, "Hash " + planJoin + " Outer Join" + modeSuffix);
+                            assertPlanContains(factory, "impliedKey: true");
+                            assertPlanContains(factory, "filter: a.s!=b.s");
+
+                            final long mapAfterCompile = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_UNORDERED_MAP);
+                            for (int run = 0; run < 2; run++) {
+                                sink.clear();
+                                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                    CursorPrinter.println(cursor, factory.getMetadata(), sink);
+                                }
+                                TestUtils.assertEquals("w\tk\n1\t1\n", sink);
+                                Assert.assertEquals(
+                                        "NATIVE_UNORDERED_MAP retained after cursor close (legacy=" + isLegacyPlanner + ", fullFat=" + isFullFat + ", join=" + kw + ", run=" + run + ")",
+                                        mapAfterCompile,
+                                        Unsafe.getMemUsedByTag(MemoryTag.NATIVE_UNORDERED_MAP)
+                                );
+                            }
+                        }
+
+                        // 2. json_extract() ON filter: JsonExtractFunction allocates a pointer
+                        // DirectUtf8Sink (NATIVE_DIRECT_UTF8_SINK) in init() that cursor.close() must
+                        // release on both normal completion and partial filter.init() failure.
+                        final String jsonSql = "SELECT a.w, b.k FROM json_a a " + kw + " JOIN json_b b ON json_extract(a.j, '$.p') <> json_extract(b.j, '$.p') AND a.s IN ($1, 'none') WHERE a.w = b.k";
+                        bindVariableService.clear();
+                        bindVariableService.setStr(0, "aaa");
+                        try (RecordCursorFactory factory = compile(jsonSql, isFullFat)) {
+                            assertPlanContains(factory, "Hash " + planJoin + " Outer Join" + modeSuffix);
+                            assertPlanContains(factory, "impliedKey: true");
+
+                            final long utf8SinkAfterCompile = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                            for (int run = 0; run < 2; run++) {
+                                sink.clear();
+                                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                    CursorPrinter.println(cursor, factory.getMetadata(), sink);
+                                }
+                                TestUtils.assertEquals("w\tk\n1\t1\n", sink);
+                                Assert.assertEquals(
+                                        "NATIVE_DIRECT_UTF8_SINK retained after cursor close (legacy=" + isLegacyPlanner + ", fullFat=" + isFullFat + ", join=" + kw + ", run=" + run + ")",
+                                        utf8SinkAfterCompile,
+                                        Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK)
+                                );
+                            }
+
+                            // Rebinding $1 as INT throws in InSymbolFunctionFactory.init() after both
+                            // json_extract() calls already initialized; getCursor()'s catch closes the
+                            // cursor and must release those pointer sinks without breaking reuse.
+                            bindVariableService.clear();
+                            bindVariableService.setInt(0, 42);
+                            try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                                Assert.fail("Expected SqlException for invalid bind type (legacy=" + isLegacyPlanner + ", fullFat=" + isFullFat + ", join=" + kw + ")");
+                            } catch (SqlException expected) {
+                                TestUtils.assertContains(expected.getFlyweightMessage(), "inconvertible types");
+                            }
+                            Assert.assertEquals(
+                                    "NATIVE_DIRECT_UTF8_SINK retained after failed filter.init() (legacy=" + isLegacyPlanner + ", fullFat=" + isFullFat + ", join=" + kw + ")",
+                                    utf8SinkAfterCompile,
+                                    Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK)
+                            );
+
+                            bindVariableService.clear();
+                            bindVariableService.setStr(0, "aaa");
+                            sink.clear();
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                CursorPrinter.println(cursor, factory.getMetadata(), sink);
+                            }
+                            TestUtils.assertEquals("w\tk\n1\t1\n", sink);
+                            Assert.assertEquals(
+                                    "NATIVE_DIRECT_UTF8_SINK retained after recovery run (legacy=" + isLegacyPlanner + ", fullFat=" + isFullFat + ", join=" + kw + ")",
+                                    utf8SinkAfterCompile,
+                                    Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK)
+                            );
+                        } finally {
+                            bindVariableService.clear();
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testGroupByOverImpliedKeyOuterJoinDoesNotFuse() throws Exception {
         assertMemoryLeak(() -> {
             Assert.assertTrue(sqlExecutionContext.isParallelHashJoinGroupByEnabled());
