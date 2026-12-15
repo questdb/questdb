@@ -3279,6 +3279,104 @@ public class OuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWhereFailingOverNullExtendedRowKeepsJoinOuter() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (k INT, c CHAR, n INT, lat DOUBLE)");
+            execute("CREATE TABLE b (k INT)");
+            execute("CREATE TABLE b2 (k INT)");
+            execute("INSERT INTO a VALUES (1, '5', 3, 0.5)");
+            execute("INSERT INTO b VALUES (1)");
+            execute("INSERT INTO b2 VALUES (1), (2)");
+            // On a row the join NULL-extends, the cast of the NULL CHAR to DOUBLE fails, as lpad() does past its length
+            // limit and geo_distance_meters() for a latitude past 90, so no WHERE is false there: the join stays outer,
+            // and fails once it NULL-extends a row
+            for (String join : new String[]{"RIGHT", "FULL"}) {
+                final String outerJoin = "Hash " + (join.equals("RIGHT") ? "Right" : "Full") + " Outer Join Light";
+                assertQuery("SELECT a.k, a.c, b.k FROM a " + join + " JOIN b ON a.k = b.k WHERE a.c::double < 10")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining(outerJoin)
+                        .returns("""
+                                k\tc\tk1
+                                1\t5\t1
+                                """);
+                assertQuery("SELECT a.k, a.n, b.k FROM a " + join + " JOIN b ON a.k = b.k WHERE lpad('a', coalesce(a.n, 2_000_000_000)) = '  a'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining(outerJoin)
+                        .returns("""
+                                k\tn\tk1
+                                1\t3\t1
+                                """);
+                assertQuery("SELECT a.k, a.lat, b.k FROM a " + join + " JOIN b ON a.k = b.k WHERE geo_distance_meters(0.0, 0.0, coalesce(a.lat, 100.0), 0.0) > 10")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining(outerJoin)
+                        .returns("""
+                                k\tlat\tk1
+                                1\t0.5\t1
+                                """);
+                assertExceptionNoLeakCheck(
+                        "SELECT a.k, b2.k FROM a " + join + " JOIN b2 ON a.k = b2.k WHERE geo_distance_meters(0.0, 0.0, coalesce(a.lat, 100.0), 0.0) > 10",
+                        -1,
+                        "latitude must be between -90 and 90 [value=100.0]"
+                );
+                assertExceptionNoLeakCheck(
+                        "SELECT a.k, b2.k FROM a " + join + " JOIN b2 ON a.k = b2.k WHERE a.c::double < 10",
+                        -1,
+                        "inconvertible value"
+                );
+                assertExceptionNoLeakCheck(
+                        "SELECT a.k, b2.k FROM a " + join + " JOIN b2 ON a.k = b2.k WHERE lpad('a', coalesce(a.n, 2_000_000_000)) = '  a'",
+                        -1,
+                        "breached memory limit set for lpad(SI)"
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testWhereFoldsConstantCallsOverNullExtendedRow() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (k INT, x DOUBLE, f FLOAT)");
+            execute("CREATE TABLE b2 (k INT)");
+            execute("INSERT INTO a VALUES (1, 5.0, 5.0)");
+            execute("INSERT INTO b2 VALUES (1), (2)");
+            for (String join : new String[]{"RIGHT", "FULL"}) {
+                final String outerJoin = "Hash " + (join.equals("RIGHT") ? "Right" : "Full") + " Outer Join Light";
+                // on the row the join NULL-extends, ceil() reads the FLOAT 1.0 and the array its element 1.0, so the
+                // WHERE holds there and the join stays outer
+                assertQuery("SELECT a.k, a.f, b2.k FROM a " + join + " JOIN b2 ON a.k = b2.k WHERE ceil(coalesce(a.f, 0.5::float)) < 2")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining(outerJoin)
+                        .returns("""
+                                k\tf\tk1
+                                null\tnull\t2
+                                """);
+                assertQuery("SELECT a.k, a.x, b2.k FROM a " + join + " JOIN b2 ON a.k = b2.k WHERE ARRAY[coalesce(a.x, 1.0), 2.0][1] < 5")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining(outerJoin)
+                        .returns("""
+                                k\tx\tk1
+                                null\tnull\t2
+                                """);
+                // sqrt(-1) is NaN, which reads as NULL, so the WHERE is false on a row with no a: the RIGHT JOIN runs as
+                // its INNER JOIN and the FULL JOIN as its LEFT JOIN
+                assertQuery("SELECT a.k, a.x, b2.k FROM a " + join + " JOIN b2 ON a.k = b2.k WHERE sqrt(coalesce(a.x, -1.0)) < 10")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanNotContaining(join.equals("RIGHT") ? "Outer" : "Full")
+                        .returns("""
+                                k\tx\tk1
+                                1\t5.0\t1
+                                """);
+            }
+        });
+    }
+
+    @Test
     public void testWhereReadsInfiniteOperandOfNullExtendedRow() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE a (k INT, x DOUBLE, s SHORT)");
