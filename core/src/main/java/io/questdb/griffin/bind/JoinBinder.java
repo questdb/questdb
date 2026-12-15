@@ -66,6 +66,10 @@ final class JoinBinder implements Mutable {
     private final CairoConfiguration configuration;
     private final BindContext ctx;
     private final IntHashSet deferredJoinInputs = new IntHashSet();
+    // the inputs of the ASOF and LT steps whose ON clause binding wraps in a filter, and in filteredTemporalSteps those
+    // steps, stacked by the joins being bound, so that unbindJoinGraph() can restore them
+    private final ObjList<LogicalPlan> filteredTemporalInputs = new ObjList<>();
+    private final IntList filteredTemporalSteps;
     private final IntHashSet forwardLeftJoinInputs = new IntHashSet();
     private final IntList inputModels;
     private final JoinGraphBuilder joinGraphBuilder;
@@ -85,6 +89,8 @@ final class JoinBinder implements Mutable {
     private final IntList onKeyEqualityInputs;
     private final IntList orderedPendingInputs;
     private final IntList orderedVisitedInputs;
+    // the join types that outerJoinReduction reports, stacked by the joins being bound
+    private final ObjList<JoinKind> reducedTypes = new ObjList<>();
     private int equalityLeftIndex = -1;
     private int equalityRightIndex = -1;
     private ExpressionNode firstForwardJoinReference;
@@ -98,6 +104,7 @@ final class JoinBinder implements Mutable {
      * make the join order cyclic.
      */
     private boolean isForwardLeftKeyFiltered;
+    private OuterJoinReduction outerJoinReduction;
     private ExpressionNode rejectedTerms;
     private ExpressionNode selectedTerms;
 
@@ -114,6 +121,7 @@ final class JoinBinder implements Mutable {
         this.configuration = configuration;
         this.lateralBinder = lateralBinder;
         this.joinGraphBuilder = joinGraphBuilder;
+        this.filteredTemporalSteps = temporaries.newIntList();
         this.inputModels = temporaries.newIntList();
         this.latestConjuncts = temporaries.newIntList();
         this.lateralDependencyInputs = temporaries.newIntList();
@@ -135,6 +143,8 @@ final class JoinBinder implements Mutable {
      * join graph builder.
      */
     public void reset() {
+        filteredTemporalInputs.clear();
+        filteredTemporalSteps.clear();
         inputModels.clear();
         joinGraphBuilder.reset();
         latestConjuncts.clear();
@@ -142,6 +152,7 @@ final class JoinBinder implements Mutable {
         lateralDependencyParents.clear();
         onKeyEqualities.clear();
         onKeyEqualityInputs.clear();
+        reducedTypes.clear();
         equalityLeftIndex = -1;
         equalityRightIndex = -1;
         firstForwardJoinReference = null;
@@ -149,6 +160,10 @@ final class JoinBinder implements Mutable {
         isForwardLeftKeyFiltered = false;
         rejectedTerms = null;
         selectedTerms = null;
+    }
+
+    void setOuterJoinReduction(@Nullable OuterJoinReduction outerJoinReduction) {
+        this.outerJoinReduction = outerJoinReduction;
     }
 
     private static void bindTolerance(JoinPlan join, JoinInput step, QueryModel occurrence, int masterTimestampId) throws SqlException {
@@ -210,6 +225,23 @@ final class JoinBinder implements Mutable {
         }
         for (int i = 1, n = join.getInputs().indexOf(slave); i < n; i++) {
             if (join.getInputs().getQuick(i).getJoinType().isMasterNulling()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether a LEFT, RIGHT or FULL input of the join has a conjunct of its graph to filter the rows after it, which
+     * may reduce it, see {@link OuterJoinReduction}.
+     */
+    private static boolean hasReducibleInput(JoinPlan join, JoinGraph graph) {
+        if (graph.getResiduals().size() == 0) {
+            return false;
+        }
+        final ObjList<JoinInput> inputs = join.getInputs();
+        for (int i = 1, n = inputs.size(); i < n; i++) {
+            if (inputs.getQuick(i).getJoinType().isOuter()) {
                 return true;
             }
         }
@@ -473,13 +505,53 @@ final class JoinBinder implements Mutable {
     }
 
     /**
-     * Binds the join's conditions in source order and leaves its order to the optimiser:
+     * Binds the join's conditions, see {@link #bindJoinGraph}, and leaves its order to the optimiser. When filters drop
+     * every row that LEFT, RIGHT or FULL inputs NULL-extend on a side, see {@link OuterJoinReduction}, binds them again
+     * as the join types of the spelling that states the reduced joins, so that the graph keys and filters the join as
+     * it does that spelling. A join whose graph holds no conjunct after an outer input binds once.
+     */
+    private void bindJoinConditions(JoinPlan join, QueryModel source, ExpressionNode where, @Nullable WhereConjuncts conjuncts,
+                                    int latestConjunctBase, int dependencyBase, int modelBase, SqlExecutionContext executionContext) throws SqlException {
+        final ObjList<JoinInput> inputs = join.getInputs();
+        final int filteredTemporalBase = filteredTemporalSteps.size();
+        try {
+            JoinGraph graph = bindJoinGraph(join, source, where, conjuncts, latestConjunctBase, dependencyBase, modelBase, executionContext);
+            if (outerJoinReduction != null && hasReducibleInput(join, graph)) {
+                final int typeBase = reducedTypes.size();
+                try {
+                    if (outerJoinReduction.reduce(join, graph, reducedTypes, executionContext)) {
+                        unbindJoinGraph(join, filteredTemporalBase);
+                        for (int i = 0, n = inputs.size(); i < n; i++) {
+                            inputs.getQuick(i).setJoinType(reducedTypes.getQuick(typeBase + i));
+                        }
+                        reducedTypes.setPos(typeBase);
+                        graph = bindJoinGraph(join, source, where, conjuncts, latestConjunctBase, dependencyBase, modelBase, executionContext);
+                    }
+                } finally {
+                    reducedTypes.setPos(typeBase);
+                }
+            }
+            final int lastInput = inputs.size() - 1;
+            for (int i = 0; i <= lastInput; i++) {
+                if (!LogicalPlans.canPushJoinFilter(inputs, i, lastInput)) {
+                    ctx.stopTimestampIntrinsics(inputs.getQuick(i).getSourceOutput());
+                }
+            }
+            join.setGraph(graph);
+        } finally {
+            filteredTemporalSteps.setPos(filteredTemporalBase);
+            filteredTemporalInputs.setPos(filteredTemporalBase);
+        }
+    }
+
+    /**
+     * Binds the join's conditions in source order:
      * collects the keys and constraints into the join's graph, checks that the join semantics admit an order, the
      * key types, the time series inputs and TOLERANCE, binds the outer ON residuals, and binds every other conjunct
      * into the graph for the optimiser to place. The conjuncts the caller adds to WHERE that {@link #latestConjuncts}
-     * holds from {@code latestConjunctBase} on already run before LATEST ON.
+     * holds from {@code latestConjunctBase} on already run before LATEST ON. Returns the graph.
      */
-    private void bindJoinConditions(JoinPlan join, QueryModel source, ExpressionNode where, @Nullable WhereConjuncts conjuncts,
+    private JoinGraph bindJoinGraph(JoinPlan join, QueryModel source, ExpressionNode where, @Nullable WhereConjuncts conjuncts,
                                     int latestConjunctBase, int dependencyBase, int modelBase, SqlExecutionContext executionContext) throws SqlException {
         final BindScope.JoinScope joinScope = ctx.scope().join();
         final ObjList<JoinInput> inputs = join.getInputs();
@@ -525,7 +597,6 @@ final class JoinBinder implements Mutable {
             }
             join.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, inputs.size()));
 
-            final int lastInput = inputs.size() - 1;
             bindWhereConjuncts(join, graph, source, conjuncts, latestConjunctBase, executionContext);
             bindJoinResiduals(join, graph, source, -1, executionContext);
             final ObjList<JoinEquality> derivedEqualities = joinScope.derivedEqualities;
@@ -539,12 +610,7 @@ final class JoinBinder implements Mutable {
                 graph.addResidual(conjunct, owners);
             }
             bindJoinConstants(join, graph, source, whereConstants, hasBarriers, executionContext);
-            for (int i = 0, n = inputs.size(); i < n; i++) {
-                if (!LogicalPlans.canPushJoinFilter(join.getInputs(), i, lastInput)) {
-                    ctx.stopTimestampIntrinsics(inputs.getQuick(i).getSourceOutput());
-                }
-            }
-            join.setGraph(graph);
+            return graph;
         } finally {
             setOnScope(join, -1);
             joinGraphBuilder.reset();
@@ -728,6 +794,8 @@ final class JoinBinder implements Mutable {
                             .put(" join expression [expr='").put(unsupported).put("']");
                 }
                 final BoundExpression outerKeys = bindJoinConjunct(onFilter, onFilter, hasKeyConjuncts, join, source, input, input, executionContext);
+                filteredTemporalSteps.add(input);
+                filteredTemporalInputs.add(slave.getInput());
                 slave.setInput(ctx.planNodes.filters.next().of(slave.getInput(), outerKeys, outerKeys.getPosition()));
             } else {
                 validateOuterJoinColumns(onFilter, join.getOutput());
@@ -1657,6 +1725,24 @@ final class JoinBinder implements Mutable {
         };
         selectedTerms = isSelected ? expression : null;
         rejectedTerms = isSelected ? null : expression;
+    }
+
+    /**
+     * Undoes what {@link #bindJoinGraph} did to the join and its inputs, so that it binds them again: drops the filter
+     * conjuncts and the ON residuals it bound, and restores the inputs it wrapped in the ON filter of an ASOF or LT
+     * step, which {@link #filteredTemporalSteps} holds from {@code filteredTemporalBase} on.
+     */
+    private void unbindJoinGraph(JoinPlan join, int filteredTemporalBase) {
+        final ObjList<JoinInput> inputs = join.getInputs();
+        join.clearFilterConjuncts();
+        for (int i = 0, n = inputs.size(); i < n; i++) {
+            inputs.getQuick(i).setOnResidual(null);
+        }
+        for (int i = filteredTemporalSteps.size() - 1; i >= filteredTemporalBase; i--) {
+            inputs.getQuick(filteredTemporalSteps.getQuick(i)).setInput(filteredTemporalInputs.getQuick(i));
+        }
+        filteredTemporalSteps.setPos(filteredTemporalBase);
+        filteredTemporalInputs.setPos(filteredTemporalBase);
     }
 
     /**

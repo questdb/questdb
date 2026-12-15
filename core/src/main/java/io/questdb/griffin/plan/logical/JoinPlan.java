@@ -97,6 +97,16 @@ public final class JoinPlan extends LogicalPlan {
     }
 
     /**
+     * Drops the filter conjuncts binding added, see {@link #addFilterConjunct}, so that it binds the join's conditions
+     * again.
+     */
+    public void clearFilterConjuncts() {
+        checkRewritable("JoinPlan.clearFilterConjuncts");
+        filterConjunctOrigins.clear();
+        filterConjuncts.clear();
+    }
+
+    /**
      * The input whose ON clause states each filter conjunct, or -1 for WHERE.
      */
     public IntList getFilterConjunctOrigins() {

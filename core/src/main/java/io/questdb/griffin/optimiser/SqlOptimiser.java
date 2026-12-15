@@ -33,6 +33,7 @@ import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TableFunctionSources;
+import io.questdb.griffin.bind.OuterJoinReduction;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ColumnExpression;
@@ -85,6 +86,7 @@ public final class SqlOptimiser implements Mutable {
     private final OptimiserContext context;
     private final FilterPushdown filterPushdown;
     private final NullRowEvaluator nullRowEvaluator;
+    private final WrittenOrderReduction outerJoinReduction;
     private final OperatorPlanning operatorPlanning;
     private final ObjList<OptimiserPass> passes = new ObjList<>(16);
     private final ColumnExpression tmpColumn = new ColumnExpression();
@@ -154,6 +156,7 @@ public final class SqlOptimiser implements Mutable {
         final AggregateInputOrder aggregateInputOrder = new AggregateInputOrder();
         filterPushdown = new FilterPushdown(context, aggregateInputOrder, nullRowEvaluator, tmpExpressions, filters, tmpColumnMap,
                 tmpSlaveKeys, tmpValues, tmpPairs, tmpConjuncts);
+        outerJoinReduction = new WrittenOrderReduction(context, filterPushdown);
         final ProjectionMerge projectionMerge = new ProjectionMerge(context, tmpProjectionIds);
         passes.add(new LateralBodySimplification(filterPushdown, projectionMerge));
         passes.add(new Decorrelation(context, planNodes, copier, characterStore, tmpConjuncts, tmpIndexes, tmpValues,
@@ -194,6 +197,14 @@ public final class SqlOptimiser implements Mutable {
     @TestOnly
     public int getNullRowEvaluatorCapacity() {
         return nullRowEvaluator.getCapacity();
+    }
+
+    /**
+     * The decision binding asks for which outer inputs of a join the filters after them reduce, see
+     * {@link OuterJoinReduction}.
+     */
+    public OuterJoinReduction getOuterJoinReduction() {
+        return outerJoinReduction;
     }
 
     @TestOnly

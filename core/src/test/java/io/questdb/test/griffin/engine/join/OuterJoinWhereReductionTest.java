@@ -36,6 +36,18 @@ import org.junit.Test;
 public class OuterJoinWhereReductionTest extends AbstractCairoTest {
 
     @Test
+    public void testCascadeReducesEarlierFullJoin() throws Exception {
+        // a.x > 0 drops the rows that RIGHT JOIN c NULL-extends on its master side, so it runs as an INNER join, whose
+        // ON clause c.x > b.x then drops the rows that FULL JOIN b NULL-extends on its own side; a.x > 0 drops those it
+        // NULL-extends on its master side, so FULL JOIN b runs as an INNER join too
+        assertReduced(
+                "a FULL JOIN b ON a.k = b.k RIGHT JOIN c ON c.x > b.x",
+                "a.x > 0",
+                "a JOIN b ON a.k = b.k JOIN c ON c.x > b.x"
+        );
+    }
+
+    @Test
     public void testChainReducesOnlyRejectedJoins() throws Exception {
         // c.x > 0 drops the rows whose c is NULL, which FULL JOIN d NULL-extends on its master side, so it runs as LEFT
         // JOIN d. RIGHT JOIN c preserves c, and b is NULL in rows c.x > 0 keeps, so both stay.
@@ -54,6 +66,21 @@ public class OuterJoinWhereReductionTest extends AbstractCairoTest {
                 "b.x > 0",
                 "a JOIN b ON a.k = b.k LEFT JOIN c ON b.k = c.k"
         );
+    }
+
+    @Test
+    public void testForwardReferenceOfReducedJoinFails() throws Exception {
+        // the ON clause of the written FULL JOIN reads c, which joins later, so the query fails although WHERE reduces
+        // the FULL JOIN to INNER, whose ON clause may read c
+        assertMemoryLeak(() -> {
+            createTables();
+            final String query = query("a FULL JOIN b ON b.x > c.x JOIN c ON c.k = a.k", "a.x > 0 AND b.x > 0");
+            assertExceptionNoLeakCheck(query, query.indexOf("c.x"), "join condition references a table joined later [column=c.x]");
+            assertSqlCursors(
+                    query("a JOIN c ON c.k = a.k JOIN b ON b.x > c.x", "a.x > 0 AND b.x > 0"),
+                    query("a JOIN b ON b.x > c.x JOIN c ON c.k = a.k", "a.x > 0 AND b.x > 0")
+            );
+        });
     }
 
     @Test

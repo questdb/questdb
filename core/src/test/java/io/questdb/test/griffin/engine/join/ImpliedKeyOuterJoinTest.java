@@ -517,9 +517,12 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 execute("CREATE TABLE c (k " + cfg[2] + ")");
                 execute("INSERT INTO c VALUES (" + cfg[5] + ")");
 
-                assertQuery("SELECT a.x ax, b.x bx FROM a RIGHT JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k WHERE a.x > 0 ORDER BY 1, 2")
+                // a.x > 0 drops the rows that the RIGHT JOIN NULL-extends, so it binds as the INNER join of its INNER
+                // JOIN spelling, which keys on the equalities that INNER joins merge, whatever types they pair
+                final String innerJoinSpelling = "SELECT a.x ax, b.x bx FROM a JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k WHERE a.x > 0 ORDER BY 1, 2";
+                assertQuery(innerJoinSpelling.replace("a JOIN b", "a RIGHT JOIN b"))
                         .noLeakCheck()
-                        .withPlanContaining("Cross Join")
+                        .withPlanOf(innerJoinSpelling)
                         .withPlanNotContaining("impliedKey", "Outer Join")
                         .returns("ax\tbx\n5\t2\n");
                 assertQuery("SELECT a.x ax, b.x bx FROM a LEFT JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2")
