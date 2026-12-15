@@ -14039,13 +14039,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             Limit value: -10000 skip-rows: baseRows-10000 take-rows-max: 10000
-                              tail-window: true
                                 SelectedRecord
                                     Hash Join Light
                                       condition: w.k=t.k
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: t
+                                        Last Rows
+                                          limit: 10000
+                                            PageFrame
+                                                Row backward scan
+                                                Frame backward scan on: t
                                         Hash
                                             PageFrame
                                                 Row forward scan
@@ -14089,13 +14090,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             Limit left: -10000 right: -2 skip-rows: baseRows-10000 take-rows-max: 9998
-                              tail-window: true
                                 SelectedRecord
                                     Hash Join Light
                                       condition: w.k=t.k
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: t
+                                        Last Rows
+                                          limit: 10000
+                                            PageFrame
+                                                Row backward scan
+                                                Frame backward scan on: t
                                         Hash
                                             PageFrame
                                                 Row forward scan
@@ -14123,13 +14125,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             Limit value: -10000 skip-rows: baseRows-10000 take-rows-max: 10000
-                              tail-window: true
                                 SelectedRecord
                                     Filter filter: 0<q.v
                                         AsOf Join Fast
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: t
+                                            Last Rows
+                                              limit: 10000
+                                                PageFrame
+                                                    Row backward scan
+                                                    Frame backward scan on: t
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: q
@@ -14163,15 +14166,15 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .assertsPlan(String.format("""
                                     Limit value: -10000 skip-rows: baseRows-10000 take-rows-max: 10000
-                                      tail-window: true
                                         SelectedRecord
                                             Hash Join Light
                                               condition: w.k=t.k
                                                 %s workers: 1
+                                                  limit: 10000
                                                   filter: 1<x
                                                     PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: t
+                                                        Row backward scan
+                                                        Frame backward scan on: t
                                                 Hash
                                                     PageFrame
                                                         Row forward scan
@@ -14197,7 +14200,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                     """, filterNode));
                 }
 
-                // Bind-variable LIMIT :n toggles tail-window: true dynamically at the maxNegativeLimit boundary.
+                // Bind-variable LIMIT :n reads the last rows of t up to the maxNegativeLimit boundary, all of them past it.
                 final String bindSql = "SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT :n";
                 bindVariableService.clear();
                 bindVariableService.setLong("n", -10_000);
@@ -14205,13 +14208,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .assertsPlan("""
                                 Limit value: :n::long[-10000] skip-rows: baseRows-10000 take-rows-max: 10000
-                                  tail-window: true
                                     SelectedRecord
                                         Filter filter: 0<q.v
                                             AsOf Join Fast
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: t
+                                                Last Rows
+                                                  limit: 10000
+                                                    PageFrame
+                                                        Row backward scan
+                                                        Frame backward scan on: t
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: q
@@ -14225,9 +14229,10 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                     SelectedRecord
                                         Filter filter: 0<q.v
                                             AsOf Join Fast
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: t
+                                                Last Rows
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: q
@@ -14241,16 +14246,17 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                     SelectedRecord
                                         Filter filter: 0<q.v
                                             AsOf Join Fast
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: t
+                                                Last Rows
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: q
                                 """);
                 bindVariableService.clear();
 
-                // RIGHT JOIN is excluded from tail-windowing.
+                // a RIGHT JOIN returns the rows of w without a match last, so it reads every row of t
                 assertQuery("SELECT t.id, w.k FROM t RIGHT JOIN w ON t.k = w.k LIMIT -10")
                         .noLeakCheck()
                         .assertsPlan("""
@@ -14267,7 +14273,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                                     Frame forward scan on: w
                                 """);
 
-                // Tight per-query memory limit (200 KiB < 240_016 B at LIMIT -10_000) preserves tail-window: true.
+                // The last rows are read within 200 KiB: the LIMIT of 10_000 rows reserves no memory for rows t does not hold.
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 200 * 1024L);
                 assertQuery("SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 LIMIT -10_000")
                         .noLeakCheck()
@@ -14276,13 +14282,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         .sizeMayVary()
                         .withPlan("""
                                 Limit value: -10000 skip-rows: baseRows-10000 take-rows-max: 10000
-                                  tail-window: true
                                     SelectedRecord
                                         Filter filter: 0<q.v
                                             AsOf Join Fast
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: t
+                                                Last Rows
+                                                  limit: 10000
+                                                    PageFrame
+                                                        Row backward scan
+                                                        Frame backward scan on: t
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: q
