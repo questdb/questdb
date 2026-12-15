@@ -237,7 +237,7 @@ public class TelemetrySendJob extends SynchronizedJob implements QuietCloseable 
             }
 
             final long upperBoundMicros = Micros.floorHH(nowMicros);
-            uploader.beginAddBody(currentInstanceRow);
+            uploader.beginAddBody();
             final long bindCursor = cycleHasCursor ? cycleCursorMicros : Long.MIN_VALUE + 1L;
             final TelemetryReader.ReadStatus usageStatus = reader.readUsageRows(bindCursor, upperBoundMicros, uploader.getUsageRowSink());
             if (usageStatus == TelemetryReader.ReadStatus.EMPTY) {
@@ -251,24 +251,8 @@ public class TelemetrySendJob extends SynchronizedJob implements QuietCloseable 
                 return;
             }
 
-            final long oversizedHour = uploader.getOversizedHourMicros();
-            if (oversizedHour != Long.MIN_VALUE) {
-                // The lookahead contains the oldest rows. Reread only this hour from the end,
-                // reserving space for its WAL summaries. Never trim a multi-hour backlog.
-                final int rawLimit = uploader.getRawRowBudget();
-                uploader.beginAddBody(currentInstanceRow);
-                if (!endCycleUnlessOk(reader.readUsageRows(oversizedHour, oversizedHour + Micros.HOUR_MICROS, -rawLimit, uploader.getUsageRowSink()))) {
-                    return;
-                }
-                if (!uploader.isFullBatch()) {
-                    // The source changed between reads. Do not advance on a short or oversized reread.
-                    failCycle(-1L);
-                    return;
-                }
-                LOG.debug().$("capped oversized telemetry hour [hour=").$(oversizedHour).$(", rawRows=").$(rawLimit).I$();
-            }
             if (!uploader.finishAddBody(currentInstanceRow)) {
-                LOG.debug().$("oldest telemetry hour exceeds the request body cap").$();
+                LOG.debug().$("telemetry /add body exceeds the request cap").$();
                 failCycle(-1L);
                 return;
             }
@@ -277,11 +261,9 @@ public class TelemetrySendJob extends SynchronizedJob implements QuietCloseable 
                 return;
             }
             hasCursor = true;
-            cursorMicros = uploader.getBatchEndMicros();
+            cursorMicros = upperBoundMicros;
             lastDeliveryAtLastSync = deliveryAtCycleStart;
-            // A capped read cannot see beyond that hour. Check for later closed hours on the next tick.
-            final boolean checkBacklog = uploader.hasMoreUsage() || (oversizedHour != Long.MIN_VALUE && cursorMicros < upperBoundMicros);
-            succeedCycle(checkBacklog ? Micros.MINUTE_MICROS : nextNormalIntervalMicros());
+            succeedCycle();
         } finally {
             reader.closeCursors();
             uploader.disconnect();
@@ -293,12 +275,8 @@ public class TelemetrySendJob extends SynchronizedJob implements QuietCloseable 
     }
 
     private void succeedCycle() {
-        succeedCycle(nextNormalIntervalMicros());
-    }
-
-    private void succeedCycle(long delayMicros) {
         consecutiveFailures = 0;
         hasPreviousCycleFailed = false;
-        nextRunNanos = monotonicNanos.getAsLong() + microsToNanos(delayMicros);
+        nextRunNanos = monotonicNanos.getAsLong() + microsToNanos(nextNormalIntervalMicros());
     }
 }

@@ -70,7 +70,6 @@ public class TelemetryReader implements QuietCloseable {
     private static final String INSTANCE_SQL = "SELECT id, enabled, version, os, package, instance_name, instance_type, instance_desc FROM "
             + TelemetryConfigLogger.TELEMETRY_CONFIG_TABLE_NAME
             + " LIMIT -1";
-    static final int MAX_USAGE_ROWS = 10_000;
     private static Log LOG = LogFactory.getLog(TelemetryReader.class);
     private final BindVariableServiceImpl bindVariableService;
     private final NetworkSqlExecutionCircuitBreaker circuitBreaker;
@@ -222,18 +221,12 @@ public class TelemetryReader implements QuietCloseable {
     }
 
     /**
-     * Streams the usage rows with {@code fromMicros <= created < toMicros} into {@code sink}, in
-     * ascending source time. Read one extra raw row so the sink can detect a cut hour.
-     * Pass {@code Long.MIN_VALUE} or {@code Long.MIN_VALUE + 1} for {@code fromMicros} when
-     * no lower bound is known. Returns OK when at least one row reached the sink, even if
-     * the sink stopped the scan early.
+     * Streams the usage rows with {@code fromMicros <= created < toMicros} into {@code sink}
+     * in ascending source time. Pass {@code Long.MIN_VALUE} or {@code Long.MIN_VALUE + 1} for
+     * {@code fromMicros} when no lower bound is known. Returns OK when at least one row
+     * reached the sink, even if the sink stopped the scan early.
      */
     public ReadStatus readUsageRows(long fromMicros, long toMicros, @NotNull UsageRowSink sink) {
-        return readUsageRows(fromMicros, toMicros, MAX_USAGE_ROWS + 1, sink);
-    }
-
-    // A negative limit selects the newest raw rows of one oversized hour.
-    ReadStatus readUsageRows(long fromMicros, long toMicros, int rawLimit, @NotNull UsageRowSink sink) {
         if (engine.isClosing()) {
             return ReadStatus.CLOSING;
         }
@@ -247,7 +240,6 @@ public class TelemetryReader implements QuietCloseable {
             executionContext.initNow();
             bindVariableService.setTimestamp(0, boundFrom);
             bindVariableService.setTimestamp(1, toMicros);
-            bindVariableService.setLong(2, rawLimit);
             if (usageFactory == null) {
                 final RecordCursorFactory factory = compile(usageSql);
                 if (!hasExpectedUsageSchema(factory.getMetadata())) {
@@ -284,7 +276,7 @@ public class TelemetryReader implements QuietCloseable {
 
     private static String buildUsageSql(CharSequence systemTableNamePrefix) {
         final String walTable = "\"" + systemTableNamePrefix + TelemetryWalTask.TABLE_NAME + "\"";
-        // Bound raw input before sorting it with WAL, for both the lookahead and the single-hour reread.
+        // The collector takes lastUpdated from the last row, even when only WAL has data in the latest hour.
         return """
                 SELECT * FROM (
                     SELECT created::long, 1000::short, case when v > 32_767 or v < 0 then 32_767::short else v::short end FROM (
@@ -300,7 +292,7 @@ public class TelemetryReader implements QuietCloseable {
                     )
                     UNION ALL
                     SELECT created::long, event, origin FROM (
-                        SELECT created, event, origin FROM %2$s WHERE created >= $1 AND created < $2 ORDER BY created ASC LIMIT $3
+                        SELECT created, event, origin FROM %2$s WHERE created >= $1 AND created < $2 LIMIT -10_000
                     )
                 ) ORDER BY 1 ASC
                 """.formatted(walTable, TelemetryTask.TABLE_NAME);
