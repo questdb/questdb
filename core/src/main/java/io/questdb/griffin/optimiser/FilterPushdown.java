@@ -1105,13 +1105,15 @@ final class FilterPushdown implements OptimiserPass {
     /**
      * Returns the first conjunct that selects values of the single SYMBOL partition key with
      * literals. Filtering the key before LATEST BY keeps the latest row of every selected key. The
-     * rule applies only on the root's column-projection chain over a plain table scan, and only when
-     * every other conjunct compares a column with a constant; under LIMIT without ORDER BY on the
-     * key, the selector must name a single key because the keyed cursor emits rows in key order.
+     * rule applies over a plain table scan, and only when every other conjunct compares a column
+     * with a constant. The keyed cursor emits rows in key order: on the root's column-projection
+     * chain, the selector must name a single key under LIMIT without ORDER BY on the key; elsewhere,
+     * such as in a join input, an operator above may read the order of the rows, so the selector
+     * must name a single key, of which LATEST BY emits at most one row.
      */
     private BoundExpression latestKeySelector(LatestByPlan latest, FilterPlan filter, LogicalPlan crossed) {
         final BoundExpression predicate = filter.getPredicate();
-        if (!isLatestKeyScope || latest.getKeyColumnIds().size() != 1 || !(latest.getChild() instanceof ScanPlan scan)) {
+        if (latest.getKeyColumnIds().size() != 1 || !(latest.getChild() instanceof ScanPlan scan)) {
             return null;
         }
         final int keyId = latest.getKeyColumnIds().getQuick(0);
@@ -1137,6 +1139,9 @@ final class FilterPushdown implements OptimiserPass {
         tmpExpressions.clear();
         if (selector == null) {
             return null;
+        }
+        if (!isLatestKeyScope) {
+            return isSingleKeySelector(selector) ? selector : null;
         }
         boolean hasKeyOrder = false;
         if (latestKeySort != null) {

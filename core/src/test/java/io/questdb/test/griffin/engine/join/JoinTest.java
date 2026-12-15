@@ -10621,6 +10621,52 @@ public class JoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDerivedKeyFilterSelectsLatestOnPartitionOfJoinInput() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE trades (sym SYMBOL, grp SYMBOL, px DOUBLE, tts TIMESTAMP) TIMESTAMP(tts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO trades VALUES
+                    ('A', 'g1', 10.0, '2024-01-01T00:00:10.000000Z'),
+                    ('B', 'g1', 20.0, '2024-01-01T00:00:20.000000Z'),
+                    ('A', 'g2', 30.0, '2024-01-02T00:00:30.000000Z'),
+                    ('C', 'g2', 40.0, '2024-01-02T00:00:40.000000Z')
+                    """);
+            execute("CREATE TABLE instruments (sym SYMBOL, lot INT)");
+            execute("INSERT INTO instruments VALUES ('A', 100), ('B', 200), ('C', 300)");
+            // a filter on the PARTITION BY column keeps or drops whole partitions, so LATEST ON looks up A alone
+            for (String join : new String[]{"JOIN", "LEFT JOIN"}) {
+                final String bySym = "SELECT i.sym, t.px, i.lot FROM instruments i " + join
+                        + " (SELECT * FROM trades LATEST ON tts PARTITION BY sym) t ON t.sym = i.sym WHERE i.sym = 'A'";
+                assertQuery(bySym)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("LatestByValueDeferredFiltered", "symbolFilter: sym='A'")
+                        .withPlanNotContaining("LatestByDeferredListValuesFiltered", "Filter filter:")
+                        .returns("""
+                                sym\tpx\tlot
+                                A\t30.0\t100
+                                """);
+                assertSqlCursors(
+                        "SELECT i.sym, t.px, i.lot FROM instruments i " + join + " (SELECT sym, px FROM "
+                                + "(SELECT *, row_number() OVER (PARTITION BY sym ORDER BY tts DESC) rn FROM trades) WHERE rn = 1) t"
+                                + " ON t.sym = i.sym WHERE i.sym = 'A'",
+                        bySym
+                );
+            }
+            // LATEST ON picks trade B of g1 and trade C of g2, so no trade of A joins; with sym = 'A' in the scan, it
+            // would pick trades A of g1 and g2
+            final String byGrp = "SELECT i.sym, t.px, i.lot FROM instruments i JOIN"
+                    + " (SELECT * FROM trades LATEST ON tts PARTITION BY grp) t ON t.sym = i.sym WHERE i.sym = 'A'";
+            assertQuery(byGrp)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Filter filter: sym='A'", "LatestByDeferredListValuesFiltered")
+                    .withPlanNotContaining("symbolFilter:")
+                    .returns("sym\tpx\tlot\n");
+        });
+    }
+
+    @Test
     public void testJoinKeyMovedOntoFirstTableFiltersAfterLatestOn() throws Exception {
         // LATEST ON picks the latest trade of each grp before the joins, so the join on i.sym = t.sym with i.sym = 'A'
         // reads the trades that LATEST ON picked. With t.sym = 'A' in the scan of trades, LATEST ON would pick trade A
@@ -10661,6 +10707,8 @@ public class JoinTest extends AbstractCairoTest {
                     sym\tpx\tlot
                     A\t30.0\t100
                     """;
+            // trades runs first, and the planner derives i.sym = 'A' only onto inputs that run after instruments, so
+            // LATEST ON reads every sym; testDerivedKeyFilterSelectsLatestOnPartitionOfJoinInput covers the other order
             assertQuery("SELECT t.sym, t.px, i.lot FROM trades t" + joins + " LATEST ON tts PARTITION BY sym ORDER BY t.px")
                     .noLeakCheck()
                     .withPlanContaining(

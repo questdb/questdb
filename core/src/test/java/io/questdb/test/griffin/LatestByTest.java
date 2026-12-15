@@ -636,7 +636,15 @@ public class LatestByTest extends AbstractCairoTest {
     public void testLatestKeyPushdownRejectedModels() throws Exception {
         assertMemoryLeak(() -> {
             createLatestKeyFixture("models", "");
-            assertLatestKeyRejectedModel("SELECT v FROM (SELECT s, v + 1 v FROM models LATEST ON ts PARTITION BY s) WHERE s = 'a'", "v\n12.0\n");
+            // LATEST ON emits at most one row for a single key, which no order above it can tell apart, so a selector of
+            // one key moves below a computed column; one of two keys stays above it
+            assertQuery("SELECT v FROM (SELECT s, v + 1 v FROM models LATEST ON ts PARTITION BY s) WHERE s = 'a'")
+                    .withPlanContaining("symbolFilter: s='a'")
+                    .withPlanNotContaining("Filter filter:")
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .returns("v\n12.0\n");
+            assertLatestKeyRejectedModel("SELECT v FROM (SELECT s, v + 1 v FROM models LATEST ON ts PARTITION BY s) WHERE s IN ('a', 'b') ORDER BY v", "v\n12.0\n21.0\n");
             assertLatestKeyRejectedModel("SELECT v FROM (SELECT v s, v FROM models LATEST ON ts PARTITION BY s) WHERE s = 11", "v\n11.0\n");
             assertLatestKeyRejectedModel("SELECT v FROM (SELECT s, v FROM models WHERE v = 1 LATEST ON ts PARTITION BY s) WHERE s = 'a'", "v\n1.0\n");
             assertLatestKeyRejectedModel("SELECT v FROM (SELECT s, v FROM models WHERE ts < '2024-01-02' LATEST ON ts PARTITION BY s) WHERE s = 'a'", "v\n1.0\n");
@@ -3776,8 +3784,12 @@ public class LatestByTest extends AbstractCairoTest {
                             null	null	700
                             null	null	100
                             """);
+            // pa.id < 4 drops every row the RIGHT JOIN NULL-extends, so it runs as an INNER JOIN, but pa.id < 4 still
+            // filters the rows LATEST ON picked, as the RIGHT JOIN placed it
             assertQuery("SELECT pa.id, pb.v, pc.w FROM pa RIGHT JOIN pb ON pa.x = pb.k JOIN pc ON pc.k = pb.k AND pa.id < 4 LATEST ON ts PARTITION BY s")
                     .noRandomAccess()
+                    .withPlanContaining("LatestByDeferredListValuesFiltered\n", "id<4")
+                    .withPlanNotContaining("Outer")
                     .returns("id\tv\tw\n");
             assertQuery("SELECT pa.id, pb.v FROM pa LEFT JOIN pb ON pa.x = pb.k AND pa.id < 4 LATEST ON ts PARTITION BY s")
                     .noRandomAccess()
