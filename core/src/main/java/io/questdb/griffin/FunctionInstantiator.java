@@ -97,6 +97,7 @@ import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.RetainedCapacity;
@@ -281,36 +282,24 @@ public final class FunctionInstantiator implements Mutable {
             OutputSchema input,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        final int mark = instantiations.getPos();
-        try {
-            final InstantiationArguments frame = instantiations.next();
-            final int count = arguments == null ? 0 : arguments.size();
-            if (frame.prepare(count)) {
-                hasOversizedInstantiationFrame = true;
-            }
-            try {
-                for (int i = 0; i < count; i++) {
-                    frame.functions.setQuick(i, instantiateNew(arguments.getQuick(i), input, null, executionContext));
-                    frame.positions.setQuick(i, positions.getQuick(i));
-                }
-                final Function function = resolver.createFunction(
-                        overload,
-                        position,
-                        name,
-                        count == 0 ? null : frame.functions,
-                        count == 0 ? null : frame.positions,
-                        executionContext
-                );
-                return function.isConstant() ? resolver.functionToConstant(function, position) : function;
-            } catch (Throwable th) {
-                Misc.freeObjList(frame.functions, th);
-                throw th;
-            } finally {
-                frame.clear();
-            }
-        } finally {
-            instantiations.rewind(mark);
-        }
+        return evaluateConstantCall(overload, position, name, arguments, positions, input, executionContext, false);
+    }
+
+    /**
+     * Evaluates the call as {@link #evaluateConstantCall} does, but returns the function itself when its constant
+     * would read another value than the function reads as an argument of an instantiated expression, see
+     * {@link #isValueKeptByConstant}.
+     */
+    public Function evaluateConstantCallAsInstantiated(
+            FunctionFactoryDescriptor overload,
+            int position,
+            CharSequence name,
+            @Nullable @Transient ObjList<BoundExpression> arguments,
+            @Nullable @Transient IntList positions,
+            OutputSchema input,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        return evaluateConstantCall(overload, position, name, arguments, positions, input, executionContext, true);
     }
 
     /**
@@ -581,6 +570,19 @@ public final class FunctionInstantiator implements Mutable {
     }
 
     /**
+     * Whether the constant {@link FunctionResolver#functionToConstant} folds the constant {@code function} into reads
+     * the value the function reads: a DOUBLE or FLOAT constant reads an infinity as NULL.
+     */
+    private static boolean isValueKeptByConstant(Function function) {
+        final int tag = ColumnType.tagOf(function.getType());
+        if (tag != ColumnType.DOUBLE && tag != ColumnType.FLOAT) {
+            return true;
+        }
+        final double value = function.getDouble(null);
+        return Double.isNaN(value) || Numbers.isFinite(value);
+    }
+
+    /**
      * Consumes the input and returns its only owning root.
      */
     private Function convertUpdateFunction(Function function, int targetType, int position, SqlExecutionContext executionContext) throws SqlException {
@@ -591,6 +593,55 @@ public final class FunctionInstantiator implements Mutable {
             }
         }
         return targetType == ColumnType.SYMBOL && function instanceof NullConstant ? SymbolConstant.NULL : function;
+    }
+
+    private Function evaluateConstantCall(
+            FunctionFactoryDescriptor overload,
+            int position,
+            CharSequence name,
+            @Nullable @Transient ObjList<BoundExpression> arguments,
+            @Nullable @Transient IntList positions,
+            OutputSchema input,
+            SqlExecutionContext executionContext,
+            boolean isValueKept
+    ) throws SqlException {
+        final int mark = instantiations.getPos();
+        try {
+            final InstantiationArguments frame = instantiations.next();
+            final int count = arguments == null ? 0 : arguments.size();
+            if (frame.prepare(count)) {
+                hasOversizedInstantiationFrame = true;
+            }
+            try {
+                for (int i = 0; i < count; i++) {
+                    frame.functions.setQuick(i, instantiateNew(arguments.getQuick(i), input, null, executionContext));
+                    frame.positions.setQuick(i, positions.getQuick(i));
+                }
+                final Function function = resolver.createFunction(
+                        overload,
+                        position,
+                        name,
+                        count == 0 ? null : frame.functions,
+                        count == 0 ? null : frame.positions,
+                        executionContext
+                );
+                final boolean isFolded;
+                try {
+                    isFolded = function.isConstant() && (!isValueKept || isValueKeptByConstant(function));
+                } catch (Throwable th) {
+                    Misc.free(function, th);
+                    throw th;
+                }
+                return isFolded ? resolver.functionToConstant(function, position) : function;
+            } catch (Throwable th) {
+                Misc.freeObjList(frame.functions, th);
+                throw th;
+            } finally {
+                frame.clear();
+            }
+        } finally {
+            instantiations.rewind(mark);
+        }
     }
 
     private boolean hasSharedBoundArgument(FunctionExpression call, OutputSchema input) {

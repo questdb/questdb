@@ -90,9 +90,11 @@ public interface CallBinder {
     ConstantExpression constant(Function function, int position);
 
     /**
-     * The call, every argument of which is a constant, as binding folds it: the bound constant of its value, or the
-     * call with the flags of the function its factory builds when that function holds no value a constant can; null
-     * when the function cannot be built or fails, as it then does in every execution.
+     * The call, every argument of which is a constant, folded as binding folds it where the fold keeps the value the
+     * call has as a part of an instantiated expression: the bound constant of its value, or the call with the flags of
+     * the function its factory builds when that function holds no value a constant can, or one a constant reads
+     * otherwise, such as an infinity a DOUBLE constant reads as NULL; null when the function cannot be built or fails,
+     * as it then does in every execution.
      */
     @Nullable
     BoundExpression foldConstantCall(FunctionExpression call, SqlExecutionContext executionContext);

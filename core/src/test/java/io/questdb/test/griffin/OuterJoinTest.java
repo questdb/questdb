@@ -3270,6 +3270,13 @@ public class OuterJoinTest extends AbstractCairoTest {
                                 k\ts\tk1
                                 null\t0\t2
                                 """);
+                assertQuery("SELECT a.k, a.x, b2.k FROM a " + join + " JOIN b2 ON a.k = b2.k WHERE -ln(coalesce(a.x, 0)) > 0")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("""
+                                k\tx\tk1
+                                null\tnull\t2
+                                """);
             }
             for (int i = 0; i < 2; i++) {
                 bindVariableService.clear();
