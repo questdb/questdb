@@ -20529,12 +20529,14 @@ public class JoinTest extends AbstractCairoTest {
                     56
             );
 
-            // Exact row values for probe-side-only RIGHT, non-swapped FULL, swapped FULL, and
-            // non-swappable UNION ALL FULL (per-bucket matched flag without matchIdsMap).
+            // Exact row values for probe-side-only RIGHT, non-swapped FULL, swapped FULL
+            // (|po_s_small|=4 < |po_m|=5), and non-swappable UNION ALL FULL (per-bucket matched flag without matchIdsMap).
             execute("CREATE TABLE po_m (id INT, k INT, x INT, y INT)");
             execute("INSERT INTO po_m VALUES (1, 1, 1, 1), (2, 1, 1, 9), (3, 2, 2, 9), (4, 3, 3, 3), (5, 9, 9, 9)");
             execute("CREATE TABLE po_s (id INT, k INT)");
             execute("INSERT INTO po_s VALUES (10, 1), (11, 1), (20, 2), (30, 3), (40, 4)");
+            execute("CREATE TABLE po_s_small (id INT, k INT)");
+            execute("INSERT INTO po_s_small VALUES (10, 1), (11, 1), (20, 2), (40, 4)");
             final String expectedPoRight = """
                     aid\tbid
                     null\t20
@@ -20554,13 +20556,27 @@ public class JoinTest extends AbstractCairoTest {
                     4\t30
                     5\tnull
                     """;
+            final String expectedPoSwappedFull = """
+                    aid\tbid
+                    null\t2
+                    null\t3
+                    null\t4
+                    null\t5
+                    10\t1
+                    11\t1
+                    20\tnull
+                    40\tnull
+                    """;
             final String poRightSql = "SELECT a.id aid, b.id bid FROM po_m a RIGHT JOIN po_s b ON a.k = b.k AND a.x = a.y ORDER BY aid, bid";
             final String poFullSql = "SELECT a.id aid, b.id bid FROM po_m a FULL JOIN po_s b ON a.k = b.k AND a.x = a.y ORDER BY aid, bid";
+            final String poSwappedFullSql = "SELECT a.id aid, b.id bid FROM po_s_small a FULL JOIN po_m b ON a.k = b.k AND b.x = b.y ORDER BY aid, bid";
             final String poNonSwapFullSql = "SELECT a.id aid, b.id bid FROM (SELECT id, k, x, y FROM po_m UNION ALL SELECT id, k, x, y FROM po_m WHERE false) a FULL JOIN po_s b ON a.k = b.k AND a.x = a.y ORDER BY aid, bid";
             assertQuery(poRightSql).noLeakCheck().returns(expectedPoRight);
             assertQuery(poRightSql).noLeakCheck().fullFatJoins().returns(expectedPoRight);
             assertQuery(poFullSql).noLeakCheck().returns(expectedPoFull);
             assertQuery(poFullSql).noLeakCheck().fullFatJoins().returns(expectedPoFull);
+            assertQuery(poSwappedFullSql).noLeakCheck().returns(expectedPoSwappedFull);
+            assertQuery(poSwappedFullSql).noLeakCheck().fullFatJoins().returns(expectedPoSwappedFull);
             assertQuery(poNonSwapFullSql)
                     .noLeakCheck()
                     .withPlanContaining("Hash Full Outer Join Light", "Union All")
@@ -20662,8 +20678,11 @@ public class JoinTest extends AbstractCairoTest {
             execute("INSERT INTO ts_fifo VALUES (11, 1, 0.0), (10, 1, 999.0), (20, 999, 999.0)");
 
             // Unmatched key 999 has lat=999.0 and must never be evaluated when probing only key 2.
+            // Use 3-row tm2_full (|tm2_full|=3 >= |ts2|=2) for FULL JOIN so light stays non-swapped (build-side lazy skip).
             execute("CREATE TABLE tm2 (id INT, k INT)");
             execute("INSERT INTO tm2 VALUES (1, 2)");
+            execute("CREATE TABLE tm2_full (id INT, k INT)");
+            execute("INSERT INTO tm2_full VALUES (1, 2), (2, 2), (3, 99)");
             execute("CREATE TABLE ts2 (id INT, k INT, lat DOUBLE)");
             execute("INSERT INTO ts2 VALUES (1, 2, 0.0), (2, 999, 999.0)");
             final String expectedSafeRight = """
@@ -20671,12 +20690,19 @@ public class JoinTest extends AbstractCairoTest {
                     null\t2
                     1\t1
                     """;
+            final String expectedSafeFull = """
+                    aid\tbid
+                    null\t2
+                    1\t1
+                    2\t1
+                    3\tnull
+                    """;
             final String safeRightSql = "SELECT a.id aid, b.id bid FROM tm2 a RIGHT JOIN ts2 b ON a.k = b.k AND geo_distance_meters(b.lat, 0.0, 0.0, 0.0) >= 0.0 ORDER BY aid, bid";
             assertQuery(safeRightSql).noLeakCheck().returns(expectedSafeRight);
             assertQuery(safeRightSql).noLeakCheck().fullFatJoins().returns(expectedSafeRight);
-            final String safeFullSql = "SELECT a.id aid, b.id bid FROM tm2 a FULL JOIN ts2 b ON a.k = b.k AND geo_distance_meters(b.lat, 0.0, 0.0, 0.0) >= 0.0 ORDER BY aid, bid";
-            assertQuery(safeFullSql).noLeakCheck().returns(expectedSafeRight);
-            assertQuery(safeFullSql).noLeakCheck().fullFatJoins().returns(expectedSafeRight);
+            final String safeFullSql = "SELECT a.id aid, b.id bid FROM tm2_full a FULL JOIN ts2 b ON a.k = b.k AND geo_distance_meters(b.lat, 0.0, 0.0, 0.0) >= 0.0 ORDER BY aid, bid";
+            assertQuery(safeFullSql).noLeakCheck().returns(expectedSafeFull);
+            assertQuery(safeFullSql).noLeakCheck().fullFatJoins().returns(expectedSafeFull);
 
             // Empty master must never evaluate slave-only filter.
             final String emptyMasterRight = "SELECT a.id aid, b.id bid FROM (SELECT * FROM tm2 WHERE false) a RIGHT JOIN ts2 b ON a.k = b.k AND geo_distance_meters(b.lat, 0.0, 0.0, 0.0) >= 0.0 ORDER BY aid, bid";
@@ -20754,7 +20780,7 @@ public class JoinTest extends AbstractCairoTest {
                                 fullResult = sink.toString();
                             }
                             final int totalRows = fullResult.split("\n").length - 1;
-                            final boolean expectsBuildCompaction = !isFullFat || !query.equals(partialQueries[2]);
+                            final boolean hasBuildCompaction = !isFullFat || !query.equals(partialQueries[2]);
                             // Open a fresh cursor per stop point so buckets are still unsealed:
                             // k=0 exercises toTop() before map build (!isMapBuilt), k=1 stops mid-bucket-1 (start=0),
                             // k=3 stops mid-bucket-2 before first fail (start=-1, filteredRowIds populated),
@@ -20771,7 +20797,7 @@ public class JoinTest extends AbstractCairoTest {
                                         final long memNow = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_LONG_LIST);
                                         if (memAfterFirstAbort < 0) {
                                             memAfterFirstAbort = memNow;
-                                            if (k >= 1 && expectsBuildCompaction) {
+                                            if (k >= 1 && hasBuildCompaction) {
                                                 Assert.assertTrue(
                                                         "expected build-side compaction allocation for " + query + " (fullFat=" + isFullFat + ", k=" + k + ")",
                                                         memAfterFirstAbort > memBeforeCursor
@@ -20827,8 +20853,9 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(crossLimitSwappedFullSql).noLeakCheck().noRandomAccess().expectSize().fullFatJoins().returns("count\n1000\n");
 
             // 3. Reusing one compiled factory across build-table mutations clears compacted bucket states.
+            // Keep |pm|=6 >= |ps|=5 so light FULL JOIN stays non-swapped and compacts/clears filteredRowIds across runs.
             execute("CREATE TABLE pm (id INT, k DOUBLE)");
-            execute("INSERT INTO pm VALUES (1, 1.0), (2, 1.0), (3, 2.0), (4, 2.0)");
+            execute("INSERT INTO pm VALUES (1, 1.0), (2, 1.0), (3, 2.0), (4, 2.0), (5, 99.0), (6, 99.0)");
             execute("CREATE TABLE ps (id INT, x DOUBLE, y DOUBLE)");
             final String reuseRightSql = "SELECT a.id aid, b.id bid FROM pm a RIGHT JOIN ps b ON a.k = b.x AND a.k = b.y ORDER BY aid, bid";
             final String reuseFullSql = "SELECT a.id aid, b.id bid FROM pm a FULL JOIN ps b ON a.k = b.x AND a.k = b.y ORDER BY aid, bid";
@@ -20860,6 +20887,8 @@ public class JoinTest extends AbstractCairoTest {
                                 2\t12
                                 3\t20
                                 4\t20
+                                5\tnull
+                                6\tnull
                                 """);
                         // Flip bucket 1.0 to EMPTY and bucket 2.0 to ALL_PASS, plus add untouched bucket 3.0.
                         execute("TRUNCATE TABLE ps");
@@ -20883,6 +20912,27 @@ public class JoinTest extends AbstractCairoTest {
                                 3\t21
                                 4\t20
                                 4\t21
+                                5\tnull
+                                6\tnull
+                                """);
+                        // Re-populate a fresh mixed bucket after clearing.
+                        execute("TRUNCATE TABLE ps");
+                        execute("INSERT INTO ps VALUES (100, 1.0, 1.0), (101, 9.0, 1.0)");
+                        assertFactory(rightFactory).noLeakCheck().withContext(sqlExecutionContext).returns("""
+                                aid\tbid
+                                null\t101
+                                1\t100
+                                2\t100
+                                """);
+                        assertFactory(fullFactory).noLeakCheck().withContext(sqlExecutionContext).returns("""
+                                aid\tbid
+                                null\t101
+                                1\t100
+                                2\t100
+                                3\tnull
+                                4\tnull
+                                5\tnull
+                                6\tnull
                                 """);
                     }
                 }
@@ -21021,6 +21071,63 @@ public class JoinTest extends AbstractCairoTest {
                     4
             );
 
+            execute("CREATE TABLE il_a (id INT, k INT)");
+            execute("INSERT INTO il_a VALUES (1, 1), (2, 1), (3, null)");
+            execute("CREATE TABLE il_b (id INT, x LONG, y INT)");
+            execute("INSERT INTO il_b VALUES (10, 1L, 1), (11, 9L, 1), (12, null, null)");
+            final String ilMixSql = "SELECT a.id aid, b.id bid FROM il_a a RIGHT JOIN il_b b ON a.k = b.x AND a.k = b.y ORDER BY aid, bid";
+            final String expectedIlMix = """
+                    aid\tbid
+                    null\t11
+                    1\t10
+                    2\t10
+                    3\t12
+                    """;
+            assertQuery(ilMixSql).noLeakCheck().returns(expectedIlMix);
+            assertQuery(ilMixSql).noLeakCheck().fullFatJoins().returns(expectedIlMix);
+
+            // FULL OUTER JOIN compacted-bucket replay must restore hasSlave(true) after a map miss
+            // and after a BUCKET_EMPTY hit (light non-swapped, light swapped, default-config UNION ALL
+            // full-fat, and explicit fullFatJoins).
+            execute("CREATE TABLE fs_hs_m (id INT, k INT)");
+            execute("INSERT INTO fs_hs_m VALUES (1, 1), (2, 99), (3, 1), (4, 2), (5, 1)");
+            execute("CREATE TABLE fs_hs_s (id INT, k INT, ok INT)");
+            execute("INSERT INTO fs_hs_s VALUES (10, 1, 1), (11, 1, 0), (12, 1, 1), (20, 2, 0)");
+            final String expectedFsHs = """
+                    aid\tbid
+                    null\t11
+                    null\t20
+                    1\t10
+                    1\t12
+                    2\tnull
+                    3\t10
+                    3\t12
+                    4\tnull
+                    5\t10
+                    5\t12
+                    """;
+            final String expectedFsHsSwapped = """
+                    aid\tbid
+                    null\t2
+                    null\t4
+                    10\t1
+                    10\t3
+                    10\t5
+                    11\tnull
+                    12\t1
+                    12\t3
+                    12\t5
+                    20\tnull
+                    """;
+            final String fsHsSql = "SELECT a.id aid, b.id bid FROM fs_hs_m a FULL JOIN fs_hs_s b ON a.k = b.k AND b.ok = 1 ORDER BY aid, bid";
+            final String fsHsUnionSql = "SELECT a.id aid, b.id bid FROM fs_hs_m a FULL JOIN (SELECT * FROM fs_hs_s UNION ALL SELECT * FROM fs_hs_s WHERE false) b ON a.k = b.k AND b.ok = 1 ORDER BY aid, bid";
+            final String fsHsSwappedSql = "SELECT a.id aid, b.id bid FROM fs_hs_s a FULL JOIN fs_hs_m b ON a.k = b.k AND a.ok = 1 ORDER BY aid, bid";
+            assertQuery(fsHsSql).noLeakCheck().returns(expectedFsHs);
+            assertQuery(fsHsSql).noLeakCheck().fullFatJoins().returns(expectedFsHs);
+            assertQuery(fsHsUnionSql).noLeakCheck().returns(expectedFsHs);
+            assertQuery(fsHsSwappedSql).noLeakCheck().returns(expectedFsHsSwapped);
+            assertQuery(fsHsSwappedSql).noLeakCheck().fullFatJoins().returns(expectedFsHsSwapped);
+
             // 5. Large mixed bucket (> 1,024 pass and > 1,024 fail) exercises DirectLongList growth,
             // backfill, and circuit-breaker checks on RIGHT, non-swapped FULL, and swapped FULL.
             execute("CREATE TABLE lm AS (SELECT CASE WHEN x <= 5 THEN 1.0 ELSE 9.0 END AS k FROM long_sequence(3_000))");
@@ -21036,48 +21143,50 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(largeSwappedFullSql).noLeakCheck().noRandomAccess().expectSize().returns("count\n10795\n");
             assertQuery(largeSwappedFullSql).noLeakCheck().noRandomAccess().expectSize().fullFatJoins().returns("count\n10795\n");
 
-            // Tripping circuit breaker inside FULL JOIN recordBucketFail() (both backfill i==1024
+            // Tripping circuit breaker inside RIGHT and FULL JOIN recordBucketFail() (both backfill i==1024
             // and fail-loop bucketFailed==1024) cancels cleanly on a single hasNext() with zero leaks.
             // Leading 1,300 PASS + 1,300 FAIL + trailing 1 PASS (reversed for light LIFO) ensures the
             // 1,301st hasNext() never leaves the bucket, so the only breaker checks in that call are:
             // hasNext() entry (#1), backfill i=0 (#2), backfill i=1024 (#3), and bucketFailed=1024 (#4).
             execute("CREATE TABLE ls_cancel_fifo AS (SELECT CASE WHEN x <= 1_300 OR x = 2_601 THEN 1.0 ELSE 2.0 END AS x, 1.0 AS y FROM long_sequence(2_601))");
             execute("CREATE TABLE ls_cancel_lifo AS (SELECT CASE WHEN x = 1 OR x > 1_301 THEN 1.0 ELSE 2.0 END AS x, 1.0 AS y FROM long_sequence(2_601))");
-            for (boolean isFullFat : new boolean[]{false, true}) {
-                final String cancelSql = isFullFat
-                        ? "SELECT * FROM lm a FULL JOIN ls_cancel_fifo b ON a.k = b.x AND a.k = b.y"
-                        : "SELECT * FROM lm a FULL JOIN ls_cancel_lifo b ON a.k = b.x AND a.k = b.y";
-                for (int tripAfterChecks : new int[]{3, 4}) {
-                    final AtomicInteger tripCountdown = new AtomicInteger(Integer.MAX_VALUE);
-                    final SqlExecutionCircuitBreaker trippingBreaker = new CountingSqlExecutionCircuitBreaker(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER) {
-                        @Override
-                        public void statefulThrowExceptionIfTripped() {
-                            super.statefulThrowExceptionIfTripped();
-                            if (tripCountdown.decrementAndGet() == 0) {
-                                throw CairoException.queryCancelled();
+            for (String joinKind : new String[]{"RIGHT JOIN", "FULL JOIN"}) {
+                for (boolean isFullFat : new boolean[]{false, true}) {
+                    final String cancelSql = isFullFat
+                            ? "SELECT * FROM lm a " + joinKind + " ls_cancel_fifo b ON a.k = b.x AND a.k = b.y"
+                            : "SELECT * FROM lm a " + joinKind + " ls_cancel_lifo b ON a.k = b.x AND a.k = b.y";
+                    for (int tripAfterChecks : new int[]{3, 4}) {
+                        final AtomicInteger tripCountdown = new AtomicInteger(Integer.MAX_VALUE);
+                        final SqlExecutionCircuitBreaker trippingBreaker = new CountingSqlExecutionCircuitBreaker(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER) {
+                            @Override
+                            public void statefulThrowExceptionIfTripped() {
+                                super.statefulThrowExceptionIfTripped();
+                                if (tripCountdown.decrementAndGet() == 0) {
+                                    throw CairoException.queryCancelled();
+                                }
                             }
-                        }
 
-                        @Override
-                        public void statefulThrowExceptionIfTrippedNoThrottle() {
-                            statefulThrowExceptionIfTripped();
-                        }
-                    };
-                    try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1);
-                         SqlCompiler compiler = engine.getSqlCompiler()) {
-                        ctx.with(AllowAllSecurityContext.INSTANCE, bindVariableService, new Rnd(), -1, trippingBreaker);
-                        compiler.setFullFatJoins(isFullFat);
-                        try (RecordCursorFactory factory = select(compiler, cancelSql, ctx);
-                             RecordCursor cursor = factory.getCursor(ctx)) {
-                            for (int i = 0; i < 1_300; i++) {
-                                Assert.assertTrue(cursor.hasNext());
+                            @Override
+                            public void statefulThrowExceptionIfTrippedNoThrottle() {
+                                statefulThrowExceptionIfTripped();
                             }
-                            tripCountdown.set(tripAfterChecks);
-                            cursor.hasNext();
-                            Assert.fail("expected cancellation inside FULL JOIN recordBucketFail() (fullFat=" + isFullFat + ", trip=" + tripAfterChecks + ")");
-                        } catch (CairoException e) {
-                            Assert.assertTrue(e.isInterruption());
-                            Assert.assertEquals(0, tripCountdown.get());
+                        };
+                        try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1);
+                             SqlCompiler compiler = engine.getSqlCompiler()) {
+                            ctx.with(AllowAllSecurityContext.INSTANCE, bindVariableService, new Rnd(), -1, trippingBreaker);
+                            compiler.setFullFatJoins(isFullFat);
+                            try (RecordCursorFactory factory = select(compiler, cancelSql, ctx);
+                                 RecordCursor cursor = factory.getCursor(ctx)) {
+                                for (int i = 0; i < 1_300; i++) {
+                                    Assert.assertTrue(cursor.hasNext());
+                                }
+                                tripCountdown.set(tripAfterChecks);
+                                cursor.hasNext();
+                                Assert.fail("expected cancellation inside " + joinKind + " recordBucketFail() (fullFat=" + isFullFat + ", trip=" + tripAfterChecks + ")");
+                            } catch (CairoException e) {
+                                Assert.assertTrue(e.isInterruption());
+                                Assert.assertEquals(0, tripCountdown.get());
+                            }
                         }
                     }
                 }
@@ -21168,17 +21277,29 @@ public class JoinTest extends AbstractCairoTest {
                 SqlCodeGenerator.ALLOW_FUNCTION_MEMOIZATION = isPrevMemo;
             }
 
-            // Multi-row buckets ([1, 0, 1] and [0, 0]) ensure every cursor exits the 1-row fast path
-            // and seals via 0-arg sealCompactedBucket() in both LIFO and FIFO orders.
-            execute("CREATE TABLE geo_b (id INT, k GEOHASH(1b), flag INT)");
-            execute("INSERT INTO geo_b VALUES (10, ##0, 1), (11, ##0, 0), (12, ##0, 1), (20, ##1, 0), (21, ##1, 0)");
+            // Multi-row buckets ([1, 1] ALL_PASS, [1, 0, 1] mixed, and [0, 0] EMPTY across 4 keys)
+            // ensure every cursor exits the 1-row fast path and seals via 0-arg sealCompactedBucket()
+            // in both LIFO and FIFO orders; re-probing a random key overwrites a [0, 0] bucket with
+            // BUCKET_ALL_PASS, failing flag == 1 even under -da.
+            execute("CREATE TABLE geo_b (id INT, k GEOHASH(2b), flag INT)");
+            execute("""
+                    INSERT INTO geo_b VALUES
+                    (10, ##00, 1), (11, ##00, 1),
+                    (12, ##01, 1), (13, ##01, 0), (14, ##01, 1),
+                    (20, ##10, 0), (21, ##10, 0),
+                    (22, ##11, 0), (23, ##11, 0)""");
             execute("CREATE TABLE vc_b (id INT, k VARCHAR, flag INT)");
-            execute("INSERT INTO vc_b VALUES (10, 'a', 1), (11, 'a', 0), (12, 'a', 1), (20, 'b', 0), (21, 'b', 0)");
+            execute("""
+                    INSERT INTO vc_b VALUES
+                    (10, 'a', 1), (11, 'a', 1),
+                    (12, 'b', 1), (13, 'b', 0), (14, 'b', 1),
+                    (20, 'c', 0), (21, 'c', 0),
+                    (22, 'd', 0), (23, 'd', 0)""");
             final String[] volatileDomainQueries = {
-                    "SELECT a.id aid, b.id bid, b.flag FROM (SELECT x::INT AS id, rnd_geohash(1) AS k FROM long_sequence(50)) a RIGHT JOIN geo_b b ON a.k = b.k AND b.flag = 1",
-                    "SELECT a.id aid, b.id bid, b.flag FROM (SELECT x::INT AS id, rnd_geohash(1) AS k FROM long_sequence(50)) a FULL JOIN geo_b b ON a.k = b.k AND b.flag = 1",
-                    "SELECT a.id aid, b.id bid, b.flag FROM (SELECT x::INT AS id, rnd_varchar('a', 'b') AS k FROM long_sequence(50)) a RIGHT JOIN vc_b b ON a.k = b.k AND b.flag = 1",
-                    "SELECT a.id aid, b.id bid, b.flag FROM (SELECT x::INT AS id, rnd_varchar('a', 'b') AS k FROM long_sequence(50)) a FULL JOIN vc_b b ON a.k = b.k AND b.flag = 1"
+                    "SELECT a.id aid, b.id bid, b.flag FROM (SELECT x::INT AS id, rnd_geohash(2) AS k FROM long_sequence(100)) a RIGHT JOIN geo_b b ON a.k = b.k AND b.flag = 1",
+                    "SELECT a.id aid, b.id bid, b.flag FROM (SELECT x::INT AS id, rnd_geohash(2) AS k FROM long_sequence(100)) a FULL JOIN geo_b b ON a.k = b.k AND b.flag = 1",
+                    "SELECT a.id aid, b.id bid, b.flag FROM (SELECT x::INT AS id, rnd_varchar('a', 'b', 'c', 'd') AS k FROM long_sequence(100)) a RIGHT JOIN vc_b b ON a.k = b.k AND b.flag = 1",
+                    "SELECT a.id aid, b.id bid, b.flag FROM (SELECT x::INT AS id, rnd_varchar('a', 'b', 'c', 'd') AS k FROM long_sequence(100)) a FULL JOIN vc_b b ON a.k = b.k AND b.flag = 1"
             };
             for (boolean isFullFat : new boolean[]{false, true}) {
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
@@ -21187,35 +21308,41 @@ public class JoinTest extends AbstractCairoTest {
                         try (RecordCursorFactory factory = select(compiler, sql, sqlExecutionContext);
                              RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                             final Record rec = cursor.getRecord();
-                            boolean hasUnmatched11 = false;
-                            boolean hasUnmatched20 = false;
-                            boolean hasUnmatched21 = false;
+                            int matchedRows = 0;
+                            int unmatchedFailBitmask = 0;
+                            final int[] nullSlaveCountByAid = new int[101];
                             while (cursor.hasNext()) {
                                 final int aid = rec.getInt(0);
                                 final int bid = rec.getInt(1);
                                 final int flag = rec.getInt(2);
                                 if (aid != Numbers.INT_NULL && bid != Numbers.INT_NULL) {
                                     Assert.assertEquals("matched row violated b.flag = 1: " + sql, 1, flag);
-                                }
-                                if (aid == Numbers.INT_NULL && bid == 11) {
-                                    hasUnmatched11 = true;
-                                } else if (aid == Numbers.INT_NULL && bid == 20) {
-                                    hasUnmatched20 = true;
-                                } else if (aid == Numbers.INT_NULL && bid == 21) {
-                                    hasUnmatched21 = true;
+                                    matchedRows++;
+                                } else if (aid == Numbers.INT_NULL) {
+                                    Assert.assertEquals("passing build row unexpectedly unmatched (bid=" + bid + "): " + sql, 0, flag);
+                                    switch (bid) {
+                                        case 13 -> unmatchedFailBitmask |= 1;
+                                        case 20 -> unmatchedFailBitmask |= 2;
+                                        case 21 -> unmatchedFailBitmask |= 4;
+                                        case 22 -> unmatchedFailBitmask |= 8;
+                                        case 23 -> unmatchedFailBitmask |= 16;
+                                        default -> Assert.fail("unexpected unmatched bid=" + bid + ": " + sql);
+                                    }
+                                } else {
+                                    Assert.assertTrue("duplicate (aid=" + aid + ", null) row: " + sql, ++nullSlaveCountByAid[aid] == 1);
                                 }
                             }
-                            Assert.assertTrue("expected unmatched row bid=11: " + sql, hasUnmatched11);
-                            Assert.assertTrue("expected unmatched row bid=20: " + sql, hasUnmatched20);
-                            Assert.assertTrue("expected unmatched row bid=21: " + sql, hasUnmatched21);
+                            Assert.assertTrue("expected matched rows > 0: " + sql, matchedRows > 0);
+                            Assert.assertEquals("expected all five flag=0 rows unmatched: " + sql, 31, unmatchedFailBitmask);
                         }
                     }
                 }
             }
 
-            // 7. Unstable build-side VirtualRecordCursorFactory (systimestamp() in a VIEW/subquery,
-            // through EXCEPT/INTERSECT AbstractSetRecordCursorFactory, or through ConditionalScanFilterRecordCursorFactory)
-            // disables light bucket caching so subsequent probes observe the updated clock.
+            // 7. Unstable build-side VirtualRecordCursorFactory (direct, through generic getBaseFactory()
+            // wrappers Limit/Filter, through EXCEPT/INTERSECT AbstractSetRecordCursorFactory, or through
+            // ConditionalScanFilterRecordCursorFactory) disables light bucket caching so subsequent probes
+            // observe the updated clock.
             execute("CREATE TABLE clk_m (id INT, k INT)");
             execute("INSERT INTO clk_m VALUES (1, 1), (2, 1)");
             execute("CREATE TABLE clk_s (id INT, k INT, cutoff TIMESTAMP)");
@@ -21228,10 +21355,16 @@ public class JoinTest extends AbstractCairoTest {
             final long tAfter = MicrosFormatUtils.parseTimestamp("2026-01-01T00:00:09.000000Z");
             SqlCodeGenerator.ALLOW_FUNCTION_MEMOIZATION = true;
             try {
-                // RIGHT JOIN <= across direct view, EXCEPT, and INTERSECT:
+                // RIGHT JOIN <= across direct view, Limit/Filter generic getBaseFactory() wrappers, EXCEPT, and INTERSECT:
                 // probe 1 sees tBefore <= cutoff (matches), probe 2 sees tAfter > cutoff (does not match).
+                final String clkLimitRightSql = "SELECT a.id aid, b.id bid, b.cutoff >= b.st ok FROM clk_m a RIGHT JOIN (SELECT id, k, systimestamp() AS st, cutoff FROM clk_s LIMIT 10) b ON a.k = b.k AND b.st <= b.cutoff";
+                final String clkFilterRightSql = "SELECT a.id aid, b.id bid, b.cutoff >= b.st ok FROM clk_m a RIGHT JOIN (SELECT id, k, st, cutoff FROM clk_v WHERE st >= '2020-01-01T00:00:00.000000Z') b ON a.k = b.k AND b.st <= b.cutoff";
+                assertQuery(clkLimitRightSql).noLeakCheck().assertsPlanContaining("Hash Right Outer Join Light", "Limit", "VirtualRecord");
+                assertQuery(clkFilterRightSql).noLeakCheck().assertsPlanContaining("Hash Right Outer Join Light", "Filter", "VirtualRecord");
                 final String[] clkRightLeQueries = {
                         "SELECT a.id aid, b.id bid, b.cutoff >= b.st ok FROM clk_m a RIGHT JOIN clk_v b ON a.k = b.k AND b.st <= b.cutoff",
+                        clkLimitRightSql,
+                        clkFilterRightSql,
                         "SELECT a.id aid, b.id bid, b.cutoff >= b.st ok FROM clk_m a RIGHT JOIN clk_v_except b ON a.k = b.k AND b.st <= b.cutoff",
                         "SELECT a.id aid, b.id bid, b.cutoff >= b.st ok FROM clk_m a RIGHT JOIN clk_v_intersect b ON a.k = b.k AND b.st <= b.cutoff"
                 };
@@ -21267,17 +21400,20 @@ public class JoinTest extends AbstractCairoTest {
                     Assert.assertTrue(rec.getBool(2));
                     Assert.assertFalse(clkFullExceptGe, cursor.hasNext());
                 }
-                // Swapped light FULL JOIN >= (|build|=1 < |clk_m|=2) across direct view
+                // Swapped light FULL JOIN >= (|build|=1 < |clk_m|=2) across direct view, Limit wrapper,
                 // and ConditionalScanFilterRecordCursorFactory (runtime now() and NULL-passing bind var WHERE):
                 // probe 1 sees tBefore < cutoff (no match), probe 2 sees tAfter >= cutoff (must match, not stale BUCKET_EMPTY).
+                final String clkLimitSwappedFullSql = "SELECT a.id aid, a.cutoff <= a.st ok, b.id bid FROM (SELECT id, k, systimestamp() AS st, cutoff FROM clk_s LIMIT 10) a FULL JOIN clk_m b ON a.k = b.k AND a.st >= a.cutoff";
                 final String clkCondNowSql = "SELECT a.id aid, a.cutoff <= a.st ok, b.id bid FROM clk_v a FULL JOIN clk_m b ON a.k = b.k AND a.st >= a.cutoff WHERE a.cutoff != now()";
                 final String clkCondBindSql = "SELECT a.id aid, a.cutoff <= a.st ok, b.id bid FROM clk_v a FULL JOIN clk_m b ON a.k = b.k AND a.st >= a.cutoff WHERE a.id != $1";
+                assertQuery(clkLimitSwappedFullSql).noLeakCheck().assertsPlanContaining("Hash Full Outer Join Light", "Limit", "VirtualRecord");
                 assertQuery(clkCondNowSql).noLeakCheck().assertsPlanContaining("Conditional Filter", "Hash Full Outer Join Light");
                 bindVariableService.clear();
                 bindVariableService.setInt(0, 999);
                 assertQuery(clkCondBindSql).noLeakCheck().assertsPlanContaining("Conditional Filter", "Hash Full Outer Join Light");
                 final String[] clkSwappedFullGeQueries = {
                         "SELECT a.id aid, a.cutoff <= a.st ok, b.id bid FROM clk_v a FULL JOIN clk_m b ON a.k = b.k AND a.st >= a.cutoff",
+                        clkLimitSwappedFullSql,
                         clkCondNowSql,
                         clkCondBindSql
                 };
@@ -21340,17 +21476,19 @@ public class JoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .fullFatJoins()
                     .returns("aid\tbid\n1\t10\n2\tnull\n");
-            assertQuery("SELECT a.id aid, b.id bid FROM clk_m a LEFT JOIN clk_s b ON a.k = b.k AND b.id = 10 ORDER BY aid")
+            execute("CREATE TABLE disp_s (id INT, k INT)");
+            execute("INSERT INTO disp_s VALUES (10, 1), (11, 1)");
+            assertQuery("SELECT a.id aid, b.id bid FROM clk_m a LEFT JOIN disp_s b ON a.k = b.k AND b.id = 10 ORDER BY aid, bid")
                     .noLeakCheck()
                     .returns("aid\tbid\n1\t10\n2\t10\n");
-            assertQuery("SELECT a.id aid, b.id bid FROM clk_m a LEFT JOIN clk_s b ON a.k = b.k AND b.id = 10 ORDER BY aid")
+            assertQuery("SELECT a.id aid, b.id bid FROM clk_m a LEFT JOIN disp_s b ON a.k = b.k AND b.id = 10 ORDER BY aid, bid")
                     .noLeakCheck()
                     .fullFatJoins()
                     .returns("aid\tbid\n1\t10\n2\t10\n");
             // Downgraded RIGHT JOIN -> INNER JOIN (physicalJoinType == JOIN_INNER with outerJoinExpressionClause != null).
-            final String downgradedRightSql = "SELECT a.id aid, b.id bid FROM clk_m a RIGHT JOIN clk_s b ON a.k = b.k AND b.id = 10 WHERE a.id IS NOT NULL ORDER BY aid";
-            assertQuery(downgradedRightSql).noLeakCheck().withPlanContaining("Hash Join Light").returns("aid\tbid\n1\t10\n2\t10\n");
-            assertQuery(downgradedRightSql).noLeakCheck().fullFatJoins().withPlanContaining("Hash Join").returns("aid\tbid\n1\t10\n2\t10\n");
+            final String downgradedRightSql = "SELECT a.id aid, b.id bid FROM clk_m a RIGHT JOIN disp_s b ON a.k = b.k AND b.id = 10 WHERE a.id IS NOT NULL ORDER BY aid, bid";
+            assertQuery(downgradedRightSql).noLeakCheck().withPlanContaining("Filter filter: b.id=10", "Hash Join Light").returns("aid\tbid\n1\t10\n2\t10\n");
+            assertQuery(downgradedRightSql).noLeakCheck().fullFatJoins().withPlanContaining("Filter filter: b.id=10", "Hash Join").returns("aid\tbid\n1\t10\n2\t10\n");
             // Genuine keyless implied-key outer joins (master-only, slave-only, and downgraded FULL->LEFT with physicalImpliedKey).
             execute("CREATE TABLE ik_a (id INT, k INT)");
             execute("INSERT INTO ik_a VALUES (1, 1), (2, 1), (3, null)");

@@ -528,9 +528,9 @@ public class JoinMemoryTrackerTest extends AbstractCairoTest {
         // non-random-access full-fat factories.
         assertMemoryLeak(() -> {
             // Keep |m| >= |s| so FULL OUTER JOIN keeps s on the build side (no swap) and exercises
-            // build-side compaction. s_fail_first has row 1 failing (pass-first in light LIFO,
-            // fail-first in full-fat FIFO); s_pass_first has row 20_000 failing (fail-first in
-            // light LIFO, pass-first backfill in full-fat FIFO).
+            // build-side compaction. s has row 1 failing (pass-first in light LIFO, fail-first in
+            // full-fat FIFO); s_pf has row 20_000 failing (fail-first in light LIFO, pass-first
+            // backfill in full-fat FIFO).
             executeWithoutQueryMemoryLimit("CREATE TABLE m AS (SELECT CASE WHEN x <= 2 THEN 1.0 ELSE 9.0 END AS k FROM long_sequence(25_000))");
             executeWithoutQueryMemoryLimit("CREATE TABLE s AS (SELECT CASE WHEN x = 1 THEN 2.0 ELSE 1.0 END AS x, 1.0 AS y FROM long_sequence(20_000))");
             executeWithoutQueryMemoryLimit("CREATE TABLE s_pf AS (SELECT CASE WHEN x = 20_000 THEN 2.0 ELSE 1.0 END AS x, 1.0 AS y FROM long_sequence(20_000))");
@@ -546,7 +546,7 @@ public class JoinMemoryTrackerTest extends AbstractCairoTest {
             assertUsesFactory(unionRightSql, HashOuterJoinFilteredRecordCursorFactory.class);
             assertUsesFactory(unionFullSql, HashOuterJoinFilteredRecordCursorFactory.class);
 
-            // Under a tight limit, mixed-bucket compaction breaches via MemoryTracker with zero leaks.
+            // Under a tight limit, buildMap() LongChain growth breaches via MemoryTracker with zero leaks.
             setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_LIGHT_VALUE_PAGE_SIZE, 64 * 1024L);
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 128 * 1024L);
             assertQueryBreaches(rightSql);

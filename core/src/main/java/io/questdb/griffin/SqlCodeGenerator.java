@@ -6068,16 +6068,16 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             if (filter != null) {
                 // Only light build-side compaction caches filter verdicts across probe rows:
                 // slave is build-side for RIGHT/FULL, and master can be swapped to build-side for FULL.
-                final boolean lightMasterOnly = isMasterOnlyFilter
+                final boolean isLightMasterOnly = isMasterOnlyFilter
                         && (masterNullKeyColIndices != null
                         || joinType != IQueryModel.JOIN_FULL_OUTER
                         || !hasUnstableVirtualProjection(master));
-                final boolean lightSlaveOnly = isSlaveOnlyFilter
+                final boolean isLightSlaveOnly = isSlaveOnlyFilter
                         && (masterNullKeyColIndices != null
                         || !hasUnstableVirtualProjection(slave));
                 final boolean hasSingleSideState = masterNullKeyColIndices == null
                         && (joinType == IQueryModel.JOIN_RIGHT_OUTER || joinType == IQueryModel.JOIN_FULL_OUTER)
-                        && (lightSlaveOnly || lightMasterOnly);
+                        && (isLightSlaveOnly || isLightMasterOnly);
                 if (hasSingleSideState) {
                     valueTypes.add(INT); // per-bucket filter/match state or compacted slice offset
                 }
@@ -6092,8 +6092,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         slaveKeyCopier,
                         masterMetadata.getColumnCount(),
                         filter,
-                        lightMasterOnly,
-                        lightSlaveOnly,
+                        isLightMasterOnly,
+                        isLightSlaveOnly,
                         masterNullKeyColIndices,
                         masterNullKeyColTypes,
                         context,

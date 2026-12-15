@@ -809,8 +809,8 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
                     }
                 } finally {
                     slaveChain.of(resumeOffset);
-                    final boolean restored = slaveChain.hasNext();
-                    assert restored;
+                    final boolean isRestored = slaveChain.hasNext();
+                    assert isRestored;
                 }
             }
             if ((++bucketFailed & 1023) == 0) {
@@ -1336,8 +1336,8 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
                     }
                 } finally {
                     slaveChain.of(resumeOffset);
-                    final boolean restored = slaveChain.hasNext();
-                    assert restored;
+                    final boolean isRestored = slaveChain.hasNext();
+                    assert isRestored;
                 }
             }
             if ((++bucketFailed & 1023) == 0) {
