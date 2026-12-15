@@ -2952,6 +2952,8 @@ public class WalWriterTest extends AbstractCairoTest {
         // KEY_FILE_RESERVED (8192) for new_col.pk on the squash-target partition, while the header
         // still points at a head entry in the entry region. The fix sizes the mapping from the
         // header's regionLimit instead, so a lagging length no longer matters.
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_HOT_COMMITS, 0);
         node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 1);
         node1.setProperty(PropertyKey.CAIRO_O3_MID_PARTITION_MAX_SPLITS, 1);
         node1.setProperty(PropertyKey.CAIRO_O3_LAST_PARTITION_MAX_SPLITS, 1);

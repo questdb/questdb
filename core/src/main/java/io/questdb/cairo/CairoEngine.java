@@ -6417,6 +6417,10 @@ public class CairoEngine implements Closeable, WriterSource {
                         .put(tableName).put(']');
             }
 
+            // Trim and close cached merge-append partition frames before hard-linking directories into the rebased
+            // table so newToken inherits no preallocated tail slack and oldWriter retains no open partition FDs.
+            oldWriter.releaseCompositeFramesBeforeRebase();
+
             try (Path src = new Path(); Path dst = new Path()) {
                 // Build the clone in a hidden ".rebase/" staging dir (mirrors ".download"/".checkpoint").
                 // Startup table-dir scans only consider immediate db-root children that are complete tables
@@ -6631,10 +6635,13 @@ public class CairoEngine implements Closeable, WriterSource {
                 dependentViewGraph.removeView(oldToken);
             }
         } finally {
-            if (oldWriter != null) {
-                oldWriter.close();
+            try {
+                if (oldWriter != null) {
+                    oldWriter.close();
+                }
+            } finally {
+                unlockTableCreate(oldToken);
             }
-            unlockTableCreate(oldToken);
         }
         enqueueCompileView(newToken);
         return newToken;

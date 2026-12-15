@@ -3664,6 +3664,9 @@ public class CheckpointTest extends AbstractCairoTest {
             setProperty(PropertyKey.CAIRO_LEGACY_SNAPSHOT_INSTANCE_ID, snapshotId);
             setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 512);
             setProperty(PropertyKey.CAIRO_O3_MID_PARTITION_MAX_SPLITS, 50);
+            // createCompositeIndexedDay writes 3 generations to s.pv.0; threshold 3 keeps s.pv.1 absent
+            // before the checkpoint and triggers an in-place seal into s.pv.1 on the post-checkpoint commit.
+            setProperty(PropertyKey.CAIRO_POSTING_SEAL_GEN_THRESHOLD, 3);
 
             createCompositeIndexedDay("ci_indexed", ", INDEX(s TYPE POSTING)", true);
             createCompositeIndexedDay("ci_plain", "", true);

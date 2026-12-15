@@ -8975,6 +8975,8 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         // prove the table moved the way the arithmetic says before any root is
         // published against it.
         long anchorRowPosition = Numbers.LONG_NULL;
+        // The batch minimum the chain's freezes left, which holds once the splice publishes.
+        long chainMinSeenTs = Long.MAX_VALUE;
         // Whether this resume follows the correction's own keys, as decideRepairRoute
         // settled it. A keyed resume folds into the isolated runtime and knows its exact
         // output-row delta from the WAL decomposition, with the two pre-repair table
@@ -9628,6 +9630,9 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             boolean isRepairAbandoned = false;
             boolean isCleanupCompleted = false;
             try {
+                // Only a published root moves the batch minimum: the splice below adopts the chain's.
+                chainMinSeenTs = instance.getMinSeenTsSinceCheckpoint();
+                instance.forceSetMinSeenTsSinceCheckpoint(Math.min(chainMinSeenTs, boundaryFreezingCursor.getSupersededMinSeenTs()));
                 // Drops the boundary schedule and the runtime this turn handed the freeze
                 // cursor; its counter is already read back into capturedBoundaries. The merge
                 // keeps the counts it ended on, which the tail below still reads.
@@ -9773,6 +9778,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     openSegmentRepairPhases.timelinePublicationNanos += System.nanoTime() - timelineSpliceStart;
                 }
                 if (timelineSplice != null) {
+                    instance.forceSetMinSeenTsSinceCheckpoint(chainMinSeenTs);
                     // When the newest rows the view held left it - an upsert moved them out of
                     // the filter, or a REPLACE_RANGE deleted them - the replay ends below a root
                     // the splice kept. The splice froze every boundary above the replay's last
