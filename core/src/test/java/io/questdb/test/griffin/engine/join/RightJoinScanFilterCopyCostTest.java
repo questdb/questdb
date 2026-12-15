@@ -1769,16 +1769,20 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                 final String sql = deepCoalesce.toString();
                 if (n > 1_000) {
                     assertQuery(sql).noLeakCheck().failsWith("expression is too deeply nested [max=1000]");
-                    continue;
+                    node1.setProperty(PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH, 4_000);
                 }
-                assertQuery(sql)
-                        .noLeakCheck()
-                        .returns("id\tk\n1\t1\n");
-                final String deepCoalescePlan = explainPlan(sql);
-                final int deepCoalesceHjIdx = deepCoalescePlan.indexOf("Hash Join Light");
-                Assert.assertTrue(deepCoalescePlan, deepCoalesceHjIdx >= 0);
-                Assert.assertFalse(deepCoalescePlan, deepCoalescePlan.substring(0, deepCoalesceHjIdx).contains("Filter"));
-                Assert.assertTrue(deepCoalescePlan, deepCoalescePlan.substring(deepCoalesceHjIdx).contains("Filter"));
+                try {
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .returns("id\tk\n1\t1\n");
+                    final String deepCoalescePlan = explainPlan(sql);
+                    final int deepCoalesceHjIdx = deepCoalescePlan.indexOf("Hash Join Light");
+                    Assert.assertTrue(deepCoalescePlan, deepCoalesceHjIdx >= 0);
+                    Assert.assertFalse(deepCoalescePlan, deepCoalescePlan.substring(0, deepCoalesceHjIdx).contains("Filter"));
+                    Assert.assertTrue(deepCoalescePlan, deepCoalescePlan.substring(deepCoalesceHjIdx).contains("Filter"));
+                } finally {
+                    node1.setProperty(PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH, 1_000);
+                }
             }
 
             for (int addDepth : new int[]{900, 3_400}) {
@@ -1794,16 +1798,20 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                 final String deepAddSql = deepAdd.toString();
                 if (addDepth > 1_000) {
                     assertQuery(deepAddSql).noLeakCheck().failsWith("expression is too deeply nested [max=1000]");
-                    continue;
+                    node1.setProperty(PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH, 4_000);
                 }
-                assertQuery(deepAddSql)
-                        .noLeakCheck()
-                        .returns("id\tk\n1\t1\n2\t2\n");
-                final String deepAddPlan = explainPlan(deepAddSql);
-                final int deepAddHjIdx = deepAddPlan.indexOf("Hash Join Light");
-                Assert.assertTrue(deepAddPlan, deepAddHjIdx >= 0);
-                Assert.assertFalse(deepAddPlan, deepAddPlan.substring(0, deepAddHjIdx).contains("Filter"));
-                Assert.assertTrue(deepAddPlan, deepAddPlan.substring(deepAddHjIdx).contains("Filter"));
+                try {
+                    assertQuery(deepAddSql)
+                            .noLeakCheck()
+                            .returns("id\tk\n1\t1\n2\t2\n");
+                    final String deepAddPlan = explainPlan(deepAddSql);
+                    final int deepAddHjIdx = deepAddPlan.indexOf("Hash Join Light");
+                    Assert.assertTrue(deepAddPlan, deepAddHjIdx >= 0);
+                    Assert.assertFalse(deepAddPlan, deepAddPlan.substring(0, deepAddHjIdx).contains("Filter"));
+                    Assert.assertTrue(deepAddPlan, deepAddPlan.substring(deepAddHjIdx).contains("Filter"));
+                } finally {
+                    node1.setProperty(PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH, 1_000);
+                }
             }
         });
     }

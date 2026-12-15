@@ -61,8 +61,9 @@ final class GuardedReadSplit implements OptimiserPass {
     private final ObjList<BoundExpression> conjuncts = new ObjList<>();
     private final OptimiserContext context;
     private final LogicalPlanCopier copier;
+    // the joins the GROUP BY over them may fuse into; the walk meets an aggregate before the join under it
+    private final ObjList<JoinPlan> fusibleJoins = new ObjList<>();
     private final PlanNodePools planNodes;
-    private JoinPlan fusibleJoin;
     private final PlanRewriter inputSplits = this::split;
 
     GuardedReadSplit(OptimiserContext context, PlanNodePools planNodes, LogicalPlanCopier copier) {
@@ -80,7 +81,7 @@ final class GuardedReadSplit implements OptimiserPass {
     public void clear() {
         conjuncts.clear();
         copier.clear();
-        fusibleJoin = null;
+        fusibleJoins.clear();
     }
 
     @Override
@@ -103,8 +104,10 @@ final class GuardedReadSplit implements OptimiserPass {
     private LogicalPlan split(LogicalPlan plan) throws SqlException {
         if (plan instanceof AggregatePlan aggregate) {
             final JoinPlan join = HashJoinAggregationPlanning.fusibleJoin(context, aggregate);
-            fusibleJoin = join != null ? join : fusibleJoin;
-        } else if (plan instanceof JoinPlan join && join != fusibleJoin) {
+            if (join != null) {
+                fusibleJoins.add(join);
+            }
+        } else if (plan instanceof JoinPlan join && !fusibleJoins.contains(join)) {
             final ObjList<JoinInput> steps = join.getOrderedInputs();
             for (int i = 0, n = steps.size(); i < n; i++) {
                 final JoinInput step = steps.getQuick(i);

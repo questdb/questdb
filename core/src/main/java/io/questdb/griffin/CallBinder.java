@@ -89,9 +89,10 @@ public interface CallBinder {
     ConstantExpression constant(Function function, int position);
 
     /**
-     * The {@link NullValue} of a predicate that reads no column: {@link NullValue#MAY_FAIL} when its function cannot be
-     * built, or it is constant throughout and evaluating it fails, true or false for any other constant, and unknown
-     * for a value an execution decides.
+     * The {@link NullValue} of a predicate that reads no column: unknown for a value an execution decides, which it
+     * does not evaluate, so that the plan does not depend on the values bind variables hold at compile time;
+     * {@link NullValue#MAY_FAIL} for a constant whose function cannot be built or fails, and true or false for any
+     * other constant.
      */
     int evaluatePredicate(BoundExpression predicate, SqlExecutionContext executionContext);
 

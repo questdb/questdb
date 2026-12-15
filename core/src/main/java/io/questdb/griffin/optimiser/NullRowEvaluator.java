@@ -27,8 +27,11 @@ package io.questdb.griffin.optimiser;
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.OrderingFunctionFactory;
+import io.questdb.griffin.engine.functions.bool.AndFunctionFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
@@ -69,6 +72,8 @@ final class NullRowEvaluator implements Mutable {
     private final ObjList<ArgumentValues> argumentValues = new ObjList<>();
     private final OptimiserContext context;
     private final RetainedCapacity depthRoom = new RetainedCapacity(0);
+    // the NullValue of the expression fold() returned last
+    private int foldedValue;
     private @Nullable IntPredicate nullColumns;
     private int usedDepths;
 
@@ -184,6 +189,17 @@ final class NullRowEvaluator implements Mutable {
     }
 
     /**
+     * The predicate over the row whose every column it reads is NULL, see
+     * {@link BoundExpressionRewriter#overNullRow(BoundExpression)}, with each boolean call whose value there holds in
+     * every execution in place of that value, and each AND and OR over a constant in place of what the constant
+     * leaves, as binding folds them, see {@link AndFunctionFactory#bindCall}. So the function built for each call
+     * declares the constness it has, as a function built over a constant argument folds it.
+     */
+    BoundExpression overNullRow(BoundExpression predicate) throws SqlException {
+        return fold(predicate, 0);
+    }
+
+    /**
      * Whether a constant holds the NULL of the type, see {@link ConstantExpression#ofNullOfType}.
      */
     static boolean isNullRepresentable(int type) {
@@ -223,15 +239,9 @@ final class NullRowEvaluator implements Mutable {
      * timestamps of different precision converts the coarser one, which fails for a value out of the finer one's range.
      */
     private int callNullValue(FunctionExpression call, int depth) {
-        if (depth == argumentValues.size()) {
-            argumentValues.add(new ArgumentValues());
-        }
-        usedDepths = Math.max(usedDepths, depth + 1);
-        final IntList values = argumentValues.getQuick(depth).values;
+        final IntList values = argumentsAt(depth).values;
         values.clear();
         final FunctionFactoryDescriptor overload = call.getOverload();
-        boolean hasCoarseTime = false;
-        boolean hasNanoTime = false;
         for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
             final BoundExpression argument = call.argumentAt(i);
             final int value = NullValue.ofArgument(argument, nullValueOf(argument, depth + 1), parameterType(overload, i, argument));
@@ -239,18 +249,97 @@ final class NullRowEvaluator implements Mutable {
                 return NullValue.MAY_FAIL;
             }
             values.add(value);
+        }
+        return callValue(call, values);
+    }
+
+    /**
+     * The {@link NullValue} of the call whose arguments have the values, see {@link #callNullValue}.
+     */
+    private static int callValue(FunctionExpression call, IntList values) {
+        boolean hasCoarseTime = false;
+        boolean hasNanoTime = false;
+        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+            final BoundExpression argument = call.argumentAt(i);
             final int type = argument.getDataType();
             if (ColumnType.isTimestampNano(type)) {
                 hasNanoTime = true;
-            } else if (value != NullValue.NULL && !(argument instanceof ConstantExpression)) {
+            } else if (values.getQuick(i) != NullValue.NULL && !(argument instanceof ConstantExpression)) {
                 hasCoarseTime |= isCoarseTime(type);
             }
         }
         if (hasCoarseTime && hasNanoTime) {
             return NullValue.MAY_FAIL;
         }
-        final int value = overload.getFactory().getNullArgumentValue(call.getArguments(), values);
+        final int value = call.getOverload().getFactory().getNullArgumentValue(call.getArguments(), values);
         return call.isCast() ? NullValue.ofCast(value, values.getQuick(0), call.argumentAt(0).getDataType(), call.getDataType()) : value;
+    }
+
+    private ArgumentValues argumentsAt(int depth) {
+        if (depth == argumentValues.size()) {
+            argumentValues.add(new ArgumentValues());
+        }
+        usedDepths = Math.max(usedDepths, depth + 1);
+        return argumentValues.getQuick(depth);
+    }
+
+    /**
+     * The expression over the NULL row, folded, see {@link #overNullRow(BoundExpression)}; sets {@link #foldedValue} to
+     * its {@link NullValue}. A call whose arguments may fail stays, as it may fail; a constant call whose factory
+     * declares no value over them folds to the value it evaluates to.
+     */
+    private BoundExpression fold(BoundExpression expression, int depth) throws SqlException {
+        final BoundExpressionRewriter rewriter = context.getRewriter();
+        if (!(expression instanceof FunctionExpression call)) {
+            foldedValue = nullValueOf(expression, depth);
+            return rewriter.overNullRow(expression);
+        }
+        final ArgumentValues frame = argumentsAt(depth);
+        final IntList values = frame.values;
+        final ObjList<BoundExpression> arguments = frame.arguments;
+        values.clear();
+        arguments.clear();
+        try {
+            final FunctionFactoryDescriptor overload = call.getOverload();
+            boolean isFallible = false;
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                final BoundExpression argument = call.argumentAt(i);
+                arguments.add(fold(argument, depth + 1));
+                final int value = NullValue.ofArgument(argument, foldedValue, parameterType(overload, i, argument));
+                isFallible |= value == NullValue.MAY_FAIL;
+                values.add(value);
+            }
+            if (call.isAnd() || call.isOr()) {
+                // a constant decides the AND and the OR, or leaves the other argument, which the function then skips
+                final boolean identity = call.isAnd();
+                for (int i = 0; i < 2; i++) {
+                    if (arguments.getQuick(i) instanceof ConstantExpression constant) {
+                        final int kept = constant.getBooleanValue() == identity ? 1 - i : i;
+                        foldedValue = values.getQuick(kept);
+                        return arguments.getQuick(kept);
+                    }
+                }
+            }
+            final int value = isFallible ? NullValue.MAY_FAIL : callValue(call, values);
+            final boolean isBoolean = ColumnType.isBoolean(call.getDataType());
+            if (isBoolean && (value == NullValue.TRUE || value == NullValue.FALSE)) {
+                foldedValue = value;
+                return rewriter.newBooleanConstant(value == NullValue.TRUE, call.getPosition());
+            }
+            final FunctionExpression folded = rewriter.overNullRow(call, arguments);
+            if (isBoolean && value == NullValue.UNKNOWN
+                    && (folded.getFunctionFlags() & (BoundExpression.CONSTANT | BoundExpression.NON_DETERMINISTIC)) == BoundExpression.CONSTANT) {
+                final int evaluated = context.evaluatePredicate(folded);
+                if (evaluated == NullValue.TRUE || evaluated == NullValue.FALSE) {
+                    foldedValue = evaluated;
+                    return rewriter.newBooleanConstant(evaluated == NullValue.TRUE, call.getPosition());
+                }
+            }
+            foldedValue = value;
+            return folded;
+        } finally {
+            arguments.clear();
+        }
     }
 
     /**
@@ -269,10 +358,14 @@ final class NullRowEvaluator implements Mutable {
     }
 
     private static final class ArgumentValues {
+        // the arguments fold() rewrote, which it clears before it returns
+        private final ObjList<BoundExpression> arguments = new ObjList<>();
+        private final RetainedRoom argumentRoom = new RetainedRoom(arguments.capacity());
         private final IntList values = new IntList();
         private final RetainedRoom room = new RetainedRoom(values.capacity());
 
         private void trim() {
+            argumentRoom.clearAndTrim(arguments);
             room.clearAndTrim(values);
         }
     }

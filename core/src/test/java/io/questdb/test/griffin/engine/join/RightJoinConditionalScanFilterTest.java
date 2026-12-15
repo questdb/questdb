@@ -25,6 +25,13 @@
 package io.questdb.test.griffin.engine.join;
 
 import io.questdb.PropertyKey;
+import java.util.function.Supplier;
+import io.questdb.std.Misc;
+import io.questdb.std.IntList;
+import io.questdb.griffin.engine.table.ConditionalFilterRecordCursorFactory;
+import io.questdb.griffin.engine.functions.bool.GuardedFilterFunctionFactory;
+import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
@@ -66,6 +73,7 @@ import org.junit.Test;
  * a LIMIT between the joins and the filter, which keeps the filter above the joins, whatever values it binds.
  */
 public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
+    private static final String[] EXECUTION_STOP_MESSAGES = {"cancelled by user", "guard read failed", "guard out of memory", "guard denied"};
     private static final String EXPECTED_ASYNC_FILTER = JitUtil.isJitSupported() ? "Async JIT Filter" : "Async Filter";
 
     @Test
@@ -483,6 +491,191 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 sqlExecutionContext.setJitMode(origJit);
                 sqlExecutionContext.setParallelFilterEnabled(origParallel);
             }
+        });
+    }
+
+    @Test
+    public void testGuardFailuresPickTheOpenReadOrStopTheExecution() throws Exception {
+        assertMemoryLeak(() -> {
+            final TestBoolean guard = new TestBoolean(false);
+            try (ConditionalFilterRecordCursorFactory factory = new ConditionalFilterRecordCursorFactory(
+                    select("SELECT x FROM long_sequence(1)"),
+                    select("SELECT x FROM long_sequence(2)"),
+                    guard
+            )) {
+                guard.value = false;
+                assertFactory(factory).withContext(sqlExecutionContext).expectSize().returns("x\n1\n");
+                guard.value = true;
+                assertFactory(factory).withContext(sqlExecutionContext).expectSize().returns("x\n1\n2\n");
+                guard.value = false;
+                final ObjList<Supplier<RuntimeException>> valueFailures = valueFailures();
+                for (int i = 0, n = valueFailures.size(); i < n; i++) {
+                    guard.failure = valueFailures.getQuick(i);
+                    assertFactory(factory).withContext(sqlExecutionContext).expectSize().returns("x\n1\n2\n");
+                }
+                final ObjList<Supplier<RuntimeException>> stops = executionStops();
+                for (int i = 0, n = stops.size(); i < n; i++) {
+                    guard.failure = stops.getQuick(i);
+                    final int cursorClosedCount = guard.cursorClosedCount;
+                    try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                        Assert.fail("the guard failure must stop the execution");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), EXECUTION_STOP_MESSAGES[i]);
+                    }
+                    Assert.assertEquals(cursorClosedCount + 1, guard.cursorClosedCount);
+                }
+                guard.failure = null;
+                guard.value = false;
+                assertFactory(factory).withContext(sqlExecutionContext).expectSize().returns("x\n1\n");
+            }
+            Assert.assertEquals(1, guard.closeCount);
+        });
+    }
+
+    @Test
+    public void testGuardedFilterFailuresPassTheRowOrStopTheExecution() throws Exception {
+        assertMemoryLeak(() -> {
+            final TestBoolean guard = new TestBoolean(false);
+            final TestBoolean filter = new TestBoolean(false);
+            try (Function function = newGuardedFilter(guard, filter)) {
+                guard.value = false;
+                function.init(null, sqlExecutionContext);
+                Assert.assertFalse(function.getBool(null));
+                filter.value = true;
+                Assert.assertTrue(function.getBool(null));
+                filter.value = false;
+                guard.value = true;
+                function.init(null, sqlExecutionContext);
+                Assert.assertTrue(function.getBool(null));
+                guard.value = false;
+                final ObjList<Supplier<RuntimeException>> valueFailures = valueFailures();
+                for (int i = 0, n = valueFailures.size(); i < n; i++) {
+                    guard.failure = valueFailures.getQuick(i);
+                    function.init(null, sqlExecutionContext);
+                    Assert.assertTrue(function.getBool(null));
+                }
+                final ObjList<Supplier<RuntimeException>> stops = executionStops();
+                for (int i = 0, n = stops.size(); i < n; i++) {
+                    guard.failure = stops.getQuick(i);
+                    try {
+                        function.init(null, sqlExecutionContext);
+                        Assert.fail("the guard failure must stop the execution");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), EXECUTION_STOP_MESSAGES[i]);
+                    }
+                }
+            }
+            Assert.assertEquals(1, guard.closeCount);
+            Assert.assertEquals(1, filter.closeCount);
+
+            for (boolean isGuardTrue : new boolean[]{false, true}) {
+                final TestBoolean constantGuard = new TestBoolean(true);
+                final TestBoolean constantFilter = new TestBoolean(true);
+                constantGuard.value = isGuardTrue;
+                try (Function function = newGuardedFilter(constantGuard, constantFilter)) {
+                    Assert.assertTrue(function.isConstant());
+                    Assert.assertEquals(isGuardTrue, function.getBool(null));
+                }
+                Assert.assertEquals(1, constantGuard.closeCount);
+                Assert.assertEquals(1, constantFilter.closeCount);
+            }
+
+            final TestBoolean stoppingGuard = new TestBoolean(true);
+            final TestBoolean constantFilter = new TestBoolean(true);
+            stoppingGuard.failure = CairoException::queryCancelled;
+            final ObjList<Function> args = new ObjList<>();
+            args.add(stoppingGuard);
+            args.add(constantFilter);
+            final IntList positions = new IntList();
+            positions.add(0);
+            positions.add(0);
+            try {
+                GuardedFilterFunctionFactory.DESCRIPTOR.getFactory().newInstance(0, args, positions, configuration, sqlExecutionContext);
+                Assert.fail("the guard failure must stop the compilation");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "cancelled by user");
+            } finally {
+                Misc.freeObjList(args);
+            }
+            Assert.assertEquals(1, stoppingGuard.closeCount);
+            Assert.assertEquals(1, constantFilter.closeCount);
+        });
+    }
+
+    @Test
+    public void testConditionalReadReportsWhatBothReadsHave() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE cr (k INT, s SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO cr VALUES (2, 'a', '2024-01-05T01:00:00.000000Z'), (1, 'b', '2024-01-06T01:00:00.000000Z')");
+            final String open = "SELECT k, s, ts FROM cr";
+            final String bothRows = """
+                    k\ts\tts
+                    1\tb\t2024-01-06T01:00:00.000000Z
+                    2\ta\t2024-01-05T01:00:00.000000Z
+                    """;
+            assertConditionalRead("SELECT k, s, ts FROM cr WHERE ts >= '2024-01-06'", open, 2, "k\ts\tts\n1\tb\t2024-01-06T01:00:00.000000Z\n");
+            assertConditionalRead("SELECT k, s, ts FROM cr WHERE s = 'a'", open, 2, "k\ts\tts\n2\ta\t2024-01-05T01:00:00.000000Z\n");
+            assertConditionalRead("SELECT k, s, ts FROM cr ORDER BY ts DESC", open, 2, bothRows);
+            // the sort by k designates no timestamp, so neither does the read
+            assertConditionalRead("SELECT k, s, ts FROM cr ORDER BY k", open, -1, bothRows);
+        });
+    }
+
+    // Over the NULL row, x = 0 is false and so is the AND over it, which leaves the OR its other argument: the guard
+    // folds as binding folds a constant, so the AND that would fold to a constant once built never reaches the plan.
+    @Test
+    public void testGuardFoldsConstantsOverNullRow() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE gf0 (x INT, tn INT, y INT)");
+            execute("INSERT INTO gf0 VALUES (0, 5, 1), (1, 5, 2), (2, 9, NULL), (NULL, 1, 3)");
+            execute("CREATE TABLE gf1 (k INT)");
+            execute("INSERT INTO gf1 VALUES (0), (1), (2), (7), (NULL)");
+            final String sql = """
+                    SELECT gf0.x, gf0.y, gf1.k FROM gf0 RIGHT JOIN gf1 ON gf0.x = gf1.k
+                    WHERE (gf0.x = 0 AND gf0.tn <= $1) OR gf0.y = $2
+                    ORDER BY gf1.k, gf0.x
+                    """;
+            final String refSql = """
+                    SELECT x, y, k FROM (
+                        SELECT gf0.x, gf0.y, gf0.tn, gf1.k FROM gf0 RIGHT JOIN gf1 ON gf0.x = gf1.k LIMIT 1_000_000_000
+                    ) WHERE (x = 0 AND tn <= $1) OR y = $2
+                    ORDER BY k, x
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 5);
+            bindVariableService.setInt(1, 2);
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Conditional Filter guard: null=$1::int");
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("null=0");
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .assertBinds(cases(
+                            BindVarTuple.ok("both match", "x\ty\tk\n0\t1\t0\n1\t2\t1\n", s -> {
+                                s.setInt(0, 5);
+                                s.setInt(1, 2);
+                            }),
+                            BindVarTuple.ok("tn bound too low", "x\ty\tk\n1\t2\t1\n", s -> {
+                                s.setInt(0, 4);
+                                s.setInt(1, 2);
+                            }),
+                            BindVarTuple.ok("NULL y keeps the NULL-extended row", "x\ty\tk\n0\t1\t0\n2\tnull\t2\nnull\tnull\t7\n", s -> {
+                                s.setInt(0, 5);
+                                s.setInt(1, Numbers.INT_NULL);
+                            })
+                    ));
+            assertMatchesReferenceForBinds(sql, refSql,
+                    s -> {
+                        s.setInt(0, 5);
+                        s.setInt(1, 2);
+                    },
+                    s -> {
+                        s.setInt(0, Numbers.INT_NULL);
+                        s.setInt(1, Numbers.INT_NULL);
+                    }
+            );
         });
     }
 
@@ -1353,6 +1546,16 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                     """,
             };
 
+            // ILIKE is false over a NULL value whatever the pattern, so the WHERE clause of the queries with two bind
+            // variables drops every row that NULL-extends ik0: their joins reduce, and they plan as these spellings. The
+            // FULL joins become LEFT joins, as the rows that NULL-extend ik1 and ik3 stay: ik1.k = ik0.k holds when
+            // both are NULL.
+            final String[] reducedQueries = {
+                    null,
+                    null,
+                    queries[2].replace("RIGHT JOIN", "INNER JOIN"),
+                    queries[3].replace("FULL JOIN", "LEFT JOIN"),
+            };
             for (int q = 0; q < queries.length; q++) {
                 final boolean isTwoBind = q >= 2;
                 bindVariableService.clear();
@@ -1362,9 +1565,13 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 } else {
                     bindVariableService.setInt(0, 1);
                 }
-                assertQuery(queries[q])
-                        .noLeakCheck()
-                        .assertsPlanContaining("impliedKey: true", " unless ");
+                if (reducedQueries[q] == null) {
+                    assertQuery(queries[q])
+                            .noLeakCheck()
+                            .assertsPlanContaining("impliedKey: true", " unless ");
+                } else {
+                    Assert.assertEquals(explainPlan(reducedQueries[q]), explainPlan(queries[q]));
+                }
 
                 try (RecordCursorFactory factory = select(queries[q])) {
                     for (int pass = 0; pass < 2; pass++) {
@@ -5085,5 +5292,110 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 + " FROM t_types CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t_types.k LIMIT 1_000_000_000"
                 + ") t_types WHERE t_types." + col + " = $1 ORDER BY t_types.k, t_types.k1";
         assertConditionalPlanAndMatchesReference(sql, refSql, binds);
+    }
+
+    // the failures each come with the flag that stops the execution, in the order of EXECUTION_STOP_MESSAGES
+    private static ObjList<Supplier<RuntimeException>> executionStops() {
+        final ObjList<Supplier<RuntimeException>> stops = new ObjList<>();
+        stops.add(CairoException::queryCancelled);
+        stops.add(() -> CairoException.critical(5).put("guard read failed"));
+        stops.add(() -> CairoException.nonCritical().setOutOfMemory(true).put("guard out of memory"));
+        stops.add(() -> CairoException.authorization().put("guard denied"));
+        return stops;
+    }
+
+    private static Function newGuardedFilter(Function guard, Function filter) throws SqlException {
+        final ObjList<Function> args = new ObjList<>();
+        args.add(guard);
+        args.add(filter);
+        final IntList positions = new IntList();
+        positions.add(0);
+        positions.add(0);
+        return GuardedFilterFunctionFactory.DESCRIPTOR.getFactory().newInstance(0, args, positions, configuration, sqlExecutionContext);
+    }
+
+    private static ObjList<Supplier<RuntimeException>> valueFailures() {
+        final ObjList<Supplier<RuntimeException>> failures = new ObjList<>();
+        failures.add(() -> CairoException.nonCritical().put("`null` is not a valid stride"));
+        failures.add(() -> ImplicitCastException.inconvertibleValue(0, "x", ColumnType.STRING, ColumnType.TIMESTAMP));
+        failures.add(UnsupportedOperationException::new);
+        return failures;
+    }
+
+    // the read reports only the properties both reads have
+    private void assertConditionalRead(String filteredSql, String openSql, int timestampIndex, String filteredRows) throws Exception {
+        final boolean isFilteredSizeKnown;
+        try (
+                RecordCursorFactory filtered = select(filteredSql);
+                RecordCursor cursor = filtered.getCursor(sqlExecutionContext)
+        ) {
+            isFilteredSizeKnown = cursor.size() >= 0;
+        }
+        final TestBoolean guard = new TestBoolean(false);
+        final RecordCursorFactory filtered = select(filteredSql);
+        final RecordCursorFactory open = select(openSql);
+        try (ConditionalFilterRecordCursorFactory factory = new ConditionalFilterRecordCursorFactory(filtered, open, guard)) {
+            final int direction = open.getScanDirection();
+            Assert.assertEquals(filtered.getScanDirection() == direction ? direction : RecordCursorFactory.SCAN_DIRECTION_OTHER, factory.getScanDirection());
+            Assert.assertEquals(timestampIndex, factory.getMetadata().getTimestampIndex());
+            Assert.assertEquals(
+                    filtered.hasTableScanTimestamp() && open.hasTableScanTimestamp() && filtered.getScanDirection() == open.getScanDirection(),
+                    factory.hasTableScanTimestamp()
+            );
+            Assert.assertEquals(filtered.usesIndex() || open.usesIndex(), factory.usesIndex());
+            Assert.assertEquals(filtered.recordCursorSupportsRandomAccess() && open.recordCursorSupportsRandomAccess(), factory.recordCursorSupportsRandomAccess());
+            Assert.assertEquals(filtered.isStableAcrossRewinds() && open.isStableAcrossRewinds(), factory.isStableAcrossRewinds());
+            guard.isRandom = true;
+            Assert.assertTrue(factory.isNonDeterministic());
+            guard.isRandom = false;
+            assertFactory(factory).withContext(sqlExecutionContext).expectSize(isFilteredSizeKnown).returns(filteredRows);
+            guard.value = true;
+            assertFactory(factory).withContext(sqlExecutionContext).expectSize().returns("""
+                    k\ts\tts
+                    2\ta\t2024-01-05T01:00:00.000000Z
+                    1\tb\t2024-01-06T01:00:00.000000Z
+                    """);
+        }
+    }
+
+    private static final class TestBoolean extends BooleanFunction {
+        private final boolean isConstant;
+        private int closeCount;
+        private int cursorClosedCount;
+        private Supplier<RuntimeException> failure;
+        private boolean isRandom;
+        private boolean value;
+
+        private TestBoolean(boolean isConstant) {
+            this.isConstant = isConstant;
+        }
+
+        @Override
+        public void close() {
+            closeCount++;
+        }
+
+        @Override
+        public void cursorClosed() {
+            cursorClosedCount++;
+        }
+
+        @Override
+        public boolean getBool(Record rec) {
+            if (failure != null) {
+                throw failure.get();
+            }
+            return value;
+        }
+
+        @Override
+        public boolean isConstant() {
+            return isConstant;
+        }
+
+        @Override
+        public boolean isRandom() {
+            return isRandom;
+        }
     }
 }

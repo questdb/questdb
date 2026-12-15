@@ -86,7 +86,9 @@ public final class GuardedFilterFunctionFactory implements FunctionFactory {
 
     /**
      * Evaluates the guard, which reads no column, for the execution and returns whether it is false, so that the filter
-     * applies. A guard that fails does not fail the execution, which may read no row the conjunct fails on.
+     * applies. A guard that fails on a value does not fail the execution, which may read no row the conjunct fails on;
+     * a critical error, and one that stops the execution, as an interruption, a cancellation, the memory limit or a
+     * denied permission, propagates.
      */
     public static boolean isFilterApplied(Function guard, SqlExecutionContext executionContext) throws SqlException {
         final SqlExecutionResources resources = executionContext.getExecutionResources();
@@ -95,7 +97,7 @@ public final class GuardedFilterFunctionFactory implements FunctionFactory {
             guard.init(null, executionContext);
             return !guard.getBool(null);
         } catch (CairoException e) {
-            if (e.isInterruption() || e.isOutOfMemory()) {
+            if (e.isCritical() || e.isInterruption() || e.isCancellation() || e.isOutOfMemory() || e.isAuthorizationError()) {
                 throw e;
             }
             return false;
@@ -139,9 +141,9 @@ public final class GuardedFilterFunctionFactory implements FunctionFactory {
         final Function guard = args.getQuick(0);
         final Function filter = args.getQuick(1);
         if (guard.isConstant() && filter.isConstant()) {
+            // The instantiator folds a constant function by reading it without init(), which would skip the guard.
             final boolean isPassing = !isFilterApplied(guard, sqlExecutionContext) || filter.getBool(null);
-            Misc.free(guard);
-            Misc.free(filter);
+            CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
             return BooleanConstant.of(isPassing);
         }
         return new GuardedFilterFunction(guard, filter);

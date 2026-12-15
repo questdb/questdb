@@ -235,6 +235,40 @@ final class HashJoinAggregationPlanning implements Mutable {
     }
 
     /**
+     * The join under the column projections and filters the aggregate reads, when its GROUP BY may fuse into it by
+     * the logical plan alone: it computes aggregates, without grouping sets, all of which run in parallel, no filter
+     * reads a projection that computes columns, and the join is fusible, see {@link #isFusibleJoin}; null otherwise.
+     * Adds the projections and filters it passes to the lists, when given.
+     */
+    private static @Nullable JoinPlan joinUnder(
+            AggregatePlan aggregate,
+            @Nullable ObjList<ProjectPlan> projections,
+            @Nullable ObjList<FilterPlan> filters
+    ) {
+        if (aggregate.hasGroupingSets() || aggregate.getAggregates().size() == 0 || !OperatorPlanning.hasParallelFunctions(aggregate)) {
+            return null;
+        }
+        LogicalPlan input = aggregate.getChild();
+        while (input instanceof ProjectPlan || input instanceof FilterPlan) {
+            if (input instanceof ProjectPlan project) {
+                if (projections != null) {
+                    projections.add(project);
+                }
+            } else {
+                final FilterPlan filter = (FilterPlan) input;
+                if (LogicalPlans.skipRenames(filter.getChild()) instanceof ProjectPlan project && LogicalPlans.isComputedProjection(project)) {
+                    return null;
+                }
+                if (filters != null) {
+                    filters.add(filter);
+                }
+            }
+            input = input.inputAt(0);
+        }
+        return input instanceof JoinPlan join && isFusibleJoin(join) ? join : null;
+    }
+
+    /**
      * True when the workers can evaluate the expression in parallel within one execution: it supports parallelism, is
      * stable within the execution and reads neither a sub-query nor an outer column.
      */
@@ -585,8 +619,8 @@ final class HashJoinAggregationPlanning implements Mutable {
      * as far as the plan decides it before physical planning; null for none.
      */
     static @Nullable JoinPlan fusibleJoin(OptimiserContext context, AggregatePlan aggregate) {
-        if (aggregate.hasGroupingSets() || aggregate.getAggregates().size() == 0
-                || !(LogicalPlans.skipProjectsAndFilters(aggregate.getChild()) instanceof JoinPlan join) || !isFusibleJoin(join)) {
+        final JoinPlan join = joinUnder(aggregate, null, null);
+        if (join == null) {
             return null;
         }
         final ScanPlan master = frameScan(LogicalPlans.skipProjects(join.getOrderedInputs().getQuick(0).getInput()));
@@ -617,24 +651,11 @@ final class HashJoinAggregationPlanning implements Mutable {
      */
     HashJoinAggregation plan(AggregatePlan aggregate) throws SqlException {
         clear();
-        if (aggregate.hasSharedConsumers() || aggregate.hasGroupingSets() || aggregate.getAggregates().size() == 0
-                || !OperatorPlanning.hasParallelFunctions(aggregate)) {
+        if (aggregate.hasSharedConsumers()) {
             return null;
         }
-        LogicalPlan input = aggregate.getChild();
-        while (input instanceof ProjectPlan || input instanceof FilterPlan) {
-            if (input instanceof ProjectPlan project) {
-                projections.add(project);
-            } else {
-                final FilterPlan filter = (FilterPlan) input;
-                if (LogicalPlans.skipRenames(filter.getChild()) instanceof ProjectPlan project && LogicalPlans.isComputedProjection(project)) {
-                    return null;
-                }
-                filters.add(filter);
-            }
-            input = input.inputAt(0);
-        }
-        if (!(input instanceof JoinPlan join) || !isFusibleJoin(join)) {
+        final JoinPlan join = joinUnder(aggregate, projections, filters);
+        if (join == null) {
             return null;
         }
         final JoinInput first = join.getOrderedInputs().getQuick(0);

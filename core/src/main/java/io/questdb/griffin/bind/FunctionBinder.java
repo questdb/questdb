@@ -607,8 +607,11 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
 
     @Override
     public int evaluatePredicate(BoundExpression predicate, SqlExecutionContext executionContext) {
+        if (!predicate.walk(constantNodeTest)) {
+            return NullValue.UNKNOWN;
+        }
         try (Function function = ctx.functionInstantiator.instantiate(predicate, ctx.emptySchema, executionContext)) {
-            return !predicate.walk(constantNodeTest) ? NullValue.UNKNOWN : function.getBool(null) ? NullValue.TRUE : NullValue.FALSE;
+            return function.getBool(null) ? NullValue.TRUE : NullValue.FALSE;
         } catch (SqlException | ImplicitCastException e) {
             return NullValue.MAY_FAIL;
         } catch (CairoException e) {

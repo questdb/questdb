@@ -309,7 +309,8 @@ final class NullExtendedFilterCopy implements OptimiserPass {
                 if (sources.getQuick(i) == source) {
                     final BoundExpression conjunct = rewriter.copy(conjuncts.getQuick(i));
                     copy = rewriter.combineConjunction(copy,
-                            isGuarded ? conjunct : rewriter.newGuardedFilter(i == first ? guard : rewriter.copy(guard), conjunct),
+                            isGuarded || guard instanceof ConstantExpression ? conjunct
+                                    : rewriter.newGuardedFilter(i == first ? guard : rewriter.copy(guard), conjunct),
                             conjunct.getPosition());
                 }
             }
@@ -338,14 +339,17 @@ final class NullExtendedFilterCopy implements OptimiserPass {
             if (nullRowEvaluator.nullRowValue(conjunct) == NullValue.TRUE) {
                 continue;
             }
-            final BoundExpression overNullRow = rewriter.overNullRow(conjunct);
+            final BoundExpression overNullRow = nullRowEvaluator.overNullRow(conjunct);
             if (classify(conjunct) == FAILS_PER_EXECUTION) {
                 fallible = rewriter.newEagerConjunction(fallible, overNullRow);
             } else {
                 infallible = rewriter.combineConjunction(infallible, overNullRow, conjunct.getPosition());
             }
         }
-        final BoundExpression guard = rewriter.combineConjunction(fallible, infallible, conjuncts.getQuick(first).getPosition());
+        // a constant over the conjuncts that cannot fail still leaves the others to evaluate
+        final BoundExpression guard = fallible != null && infallible instanceof ConstantExpression constant
+                ? constant.getBooleanValue() ? fallible : rewriter.newEagerConjunction(fallible, infallible)
+                : rewriter.combineConjunction(fallible, infallible, conjuncts.getQuick(first).getPosition());
         if (guard == null) {
             return null;
         }

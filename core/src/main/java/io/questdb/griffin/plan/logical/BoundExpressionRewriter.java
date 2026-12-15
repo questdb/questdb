@@ -363,6 +363,10 @@ public final class BoundExpressionRewriter implements Mutable {
         return checkDepth(expression, substituteColumn0(expression, columnId, value), value.getPosition());
     }
 
+    public BoundExpression newBooleanConstant(boolean value, int position) {
+        return constants.next().ofBoolean(value, position);
+    }
+
     public BoundExpression newFalseConstant(int position) {
         return constants.next().ofBoolean(false, position);
     }
@@ -389,6 +393,14 @@ public final class BoundExpressionRewriter implements Mutable {
      */
     public BoundExpression overNullRow(BoundExpression expression) {
         return map(expression, nullRow, true);
+    }
+
+    /**
+     * The call over its arguments over the NULL row, which the caller rewrote, see {@link #overNullRow(BoundExpression)},
+     * with the flags those arguments give it, see {@link #substitutedFlags}.
+     */
+    public FunctionExpression overNullRow(FunctionExpression call, ObjList<BoundExpression> arguments) {
+        return substituted(call, arguments);
     }
 
     /**
