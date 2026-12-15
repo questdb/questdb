@@ -56,6 +56,7 @@ public final class JoinInput implements PlanFactSource {
     private CharSequence bindingAlias;
     private BuildSide buildSide;
     private BuildSideRule buildSideRule;
+    private long deferredNullKeyBatchRows;
     private FilterPlan.Algorithm filterAlgorithm;
     private int hints;
     private LogicalPlan input;
@@ -141,6 +142,7 @@ public final class JoinInput implements PlanFactSource {
         bindingAlias = null;
         buildSide = null;
         buildSideRule = null;
+        deferredNullKeyBatchRows = 0;
         filterAlgorithm = null;
         hints = 0;
         input = null;
@@ -207,6 +209,16 @@ public final class JoinInput implements PlanFactSource {
     public BuildSideRule getBuildSideRule() {
         PlanFacts.checkDecided(isAlgorithmDecided(), "JoinInput.buildSideRule");
         return buildSideRule;
+    }
+
+    /**
+     * The most rows of the NULL key chain the light RIGHT or FULL hash join step matches in one pass over its probed
+     * rows once the probe ends, which operator planning records from the LIMIT over the join, see
+     * {@link PlanToFactoryRules#deferredNullKeyBatchRows}; 0 for a step that matches them as it probes.
+     */
+    public long getDeferredNullKeyBatchRows() {
+        PlanFacts.checkDecided(isAlgorithmDecided(), "JoinInput.deferredNullKeyBatchRows");
+        return deferredNullKeyBatchRows;
     }
 
     /**
@@ -590,6 +602,7 @@ public final class JoinInput implements PlanFactSource {
         this.algorithm = algorithm;
         buildSide = null;
         buildSideRule = null;
+        deferredNullKeyBatchRows = 0;
     }
 
     public void setBuildSide(BuildSide buildSide) {
@@ -604,6 +617,10 @@ public final class JoinInput implements PlanFactSource {
     public void setBuildSide(BuildSide buildSide, BuildSideRule rule) {
         this.buildSide = buildSide;
         buildSideRule = rule;
+    }
+
+    public void setDeferredNullKeyBatchRows(long deferredNullKeyBatchRows) {
+        this.deferredNullKeyBatchRows = deferredNullKeyBatchRows;
     }
 
     public void setDecorrelated(boolean isDecorrelated) {
@@ -726,6 +743,7 @@ public final class JoinInput implements PlanFactSource {
         visitor.fact("bindingAlias", bindingAlias);
         visitor.fact("buildSide", buildSide);
         visitor.fact("buildSideRule", buildSideRule);
+        visitor.fact("deferredNullKeyBatchRows", deferredNullKeyBatchRows);
         visitor.fact("filterAlgorithm", filterAlgorithm);
         visitor.fact("hints", hints);
         visitor.fact("isDependent", isDependent);

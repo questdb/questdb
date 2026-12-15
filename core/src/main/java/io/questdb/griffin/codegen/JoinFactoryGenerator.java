@@ -811,7 +811,8 @@ final class JoinFactoryGenerator implements Mutable {
                             PlanToFactoryRules.isMatchFilterPerMasterRow(step),
                             nullKeyGate,
                             keyTableRead,
-                            step.getBuildSide()
+                            step.getBuildSide(),
+                            step.getDeferredNullKeyBatchRows()
                     );
                 }
 

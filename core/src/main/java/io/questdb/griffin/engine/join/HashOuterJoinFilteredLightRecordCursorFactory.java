@@ -66,6 +66,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
 
     private final BuildSide buildSide;
     private final int columnSplit;
+    private final long deferredNullKeyBatchRows;
     private final JoinSymbolTableSource filterSymbolTableSource;
     private final boolean isFilterPerMasterRow;
     private final JoinKind joinType;
@@ -108,12 +109,16 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             boolean isFilterPerMasterRow,
             @Nullable RecordCursorFactory nullKeyGate,
             @Nullable JoinKeyTableRead keyTableRead,
-            @Nullable BuildSide buildSide
+            @Nullable BuildSide buildSide,
+            long deferredNullKeyBatchRows
     ) {
         super(metadata, joinCondition, masterFactory, slaveFactory);
+        assert deferredNullKeyBatchRows == 0 || joinType.isMasterNulling() && nullKeyMatch == NullKeyMatch.PER_PAIR
+                : "deferred NULL key match of a join that NULL-extends no hashed slave row";
         assert buildSide != BuildSide.SMALLER || joinType.isMasterNulling() && masterFactory.recordCursorSupportsRandomAccess()
                 && (nullExtension == JoinNullExtension.BY_KEYS || slaveNullKeyCheck != null) : "hashed master lacks random access or a slave NULL key check";
         this.buildSide = buildSide;
+        this.deferredNullKeyBatchRows = deferredNullKeyBatchRows;
         this.filter = filter;
         this.nullExtension = nullExtension;
         this.nullKeyCheck = nullKeyCheck;
@@ -230,6 +235,9 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         if (keyTableRead != null) {
             sink.attr("keyTable").val(keyTableRead.table());
         }
+        if (deferredNullKeyBatchRows > 0) {
+            sink.attr("nullKeyMatchBatch").val(deferredNullKeyBatchRows);
+        }
         if (symbolTranslatingRecord != null) {
             sink.attr("symbolKeyJoin").val(true);
         }
@@ -291,7 +299,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         AbstractHashOuterJoinFilteredLightRecordCursor(int columnSplit, Map joinKeyMap, LongChain slaveChain) {
             super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord);
             nullKeys = new HashOuterJoinNullKeys(new NullKeyChains(), filter, joinKeyMap, masterKeySink, nullExtension, nullKeyCheck, slaveNullKeyCheck,
-                    nullKeyMatch, nullKeyGate, keyTableRead, getMetadata());
+                    nullKeyMatch, nullKeyGate, keyTableRead, getMetadata(), deferredNullKeyBatchRows);
         }
 
         @Override
@@ -312,6 +320,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         @Override
         public void toTop() {
             super.toTop();
+            nullKeys.restartDeferredRows();
             filter.toTop();
             if (nullKeyCheck != null) {
                 nullKeyCheck.toTop();
@@ -493,6 +502,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         private final Record masterNullRecord;
         private final FullOuterJoinRecord record;
         private boolean isHashedNullExtended;
+        private boolean isProbeEnded;
         private boolean isProbedNullExtended;
         private MapRecordCursor mapCursor;
         private RecordSink masterCursorSink;
@@ -552,52 +562,15 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                 hasMaster(true);
             }
 
-            if (slaveChainCursor != null) {
-                while (slaveChainCursor.hasNext()) {
-                    circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-                    slaveCursor.recordAt(slaveRecord, slaveChainCursor.next());
-                    if (filter.getBool(record)) {
-                        nullKeys.recordMatch(slaveRecord, matchIdsMap);
-                        return true;
-                    }
-                }
-                slaveChainCursor = null;
+            if (!isProbeEnded && hasNextProbed()) {
+                return true;
             }
-
-            while (masterCursor.hasNext()) {
-                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-                hasSlave(true);
-                MapKey key = joinKeyMap.withKey();
-                key.put(masterRecord, masterCursorSink);
-                MapValue value = key.findValue();
-                if (isHashedNullExtended) {
-                    nullKeys.matchNullKeyRows(record, slaveRecord, matchIdsMap, value);
-                }
-                if (value != null && !nullKeys.isChainSkipped(record, value)) {
-                    slaveChainCursor = slaveChain.getCursor(value.getInt(0));
-                    while (slaveChainCursor.hasNext()) {
-                        circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-                        slaveCursor.recordAt(slaveRecord, slaveChainCursor.next());
-                        hasSlave(true);
-                        if (filter.getBool(record)) {
-                            nullKeys.recordMatch(slaveRecord, matchIdsMap);
-                            return true;
-                        }
-                    }
-                }
-                slaveChainCursor = null;
-                if (isProbedNullExtended && !nullKeys.isMasterRowDropped(masterRecord, record, value)) {
-                    hasSlave(false);
-                    return true;
-                }
-            }
-
             if (!isHashedNullExtended) {
                 return false;
             }
-            nullKeys.endMaster();
-            hasMaster(false);
-            hasSlave(true);
+            if (nullKeys.isMatchDeferred()) {
+                return hasNextDeferred();
+            }
             // Take the cursor only now: the probe's withKey() can grow the map and move its memory.
             if (mapCursor == null) {
                 mapCursor = joinKeyMap.getCursor();
@@ -639,6 +612,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             super.toTop();
             unmatchedChainCursor = null;
             mapCursor = null;
+            isProbeEnded = false;
             hasMaster(true);
             if (!isMapBuilt) {
                 matchIdsMap.clear();
@@ -651,6 +625,83 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             } else {
                 record.hasMaster(value);
             }
+        }
+
+        /**
+         * Moves to the next row of the NULL key chain no probed row passes the ON residual with, once the probe ended,
+         * for a join that defers matching them, see {@link HashOuterJoinNullKeys#isMatchDeferred}: reads the probed rows
+         * once, from the first, for each batch of the chain's rows until each row of the batch is matched or the probed
+         * rows end, and returns the rows of the batch left unmatched. False past the last row of the chain.
+         */
+        private boolean hasNextDeferred() {
+            while (!nullKeys.nextDeferredRow()) {
+                if (!nullKeys.loadDeferredRows(slaveRecord, matchIdsMap)) {
+                    return false;
+                }
+                hasMaster(true);
+                masterCursor.toTop();
+                while (masterCursor.hasNext()) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                    if (!nullKeys.matchDeferredRows(record, slaveRecord, matchIdsMap)) {
+                        break;
+                    }
+                }
+                hasMaster(false);
+            }
+            return true;
+        }
+
+        /**
+         * Moves to the next row the probe emits: a pair of rows that passes the ON residual, or a probed row the join
+         * NULL-extends; false once the probed rows end, when the join records that the probe ended.
+         */
+        private boolean hasNextProbed() {
+            if (slaveChainCursor != null) {
+                while (slaveChainCursor.hasNext()) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                    slaveCursor.recordAt(slaveRecord, slaveChainCursor.next());
+                    if (filter.getBool(record)) {
+                        nullKeys.recordMatch(slaveRecord, matchIdsMap);
+                        return true;
+                    }
+                }
+                slaveChainCursor = null;
+            }
+
+            while (masterCursor.hasNext()) {
+                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                hasSlave(true);
+                MapKey key = joinKeyMap.withKey();
+                key.put(masterRecord, masterCursorSink);
+                MapValue value = key.findValue();
+                if (isHashedNullExtended) {
+                    nullKeys.matchNullKeyRows(record, slaveRecord, matchIdsMap, value);
+                }
+                if (value != null && !nullKeys.isChainSkipped(record, value)) {
+                    slaveChainCursor = slaveChain.getCursor(value.getInt(0));
+                    while (slaveChainCursor.hasNext()) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                        slaveCursor.recordAt(slaveRecord, slaveChainCursor.next());
+                        hasSlave(true);
+                        if (filter.getBool(record)) {
+                            nullKeys.recordMatch(slaveRecord, matchIdsMap);
+                            return true;
+                        }
+                    }
+                }
+                slaveChainCursor = null;
+                if (isProbedNullExtended && !nullKeys.isMasterRowDropped(masterRecord, record, value)) {
+                    hasSlave(false);
+                    return true;
+                }
+            }
+            isProbeEnded = true;
+            if (isHashedNullExtended) {
+                nullKeys.endMaster();
+                hasMaster(false);
+                hasSlave(true);
+            }
+            return false;
         }
 
         private void hasSlave(boolean value) {
@@ -704,6 +755,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             }
             this.mapCursor = Misc.free(mapCursor);
             this.unmatchedChainCursor = null;
+            this.isProbeEnded = false;
             this.masterCursor = masterCursor;
             this.slaveCursor = slaveCursor;
         }

@@ -35,6 +35,7 @@ import io.questdb.std.IntHashSet;
 import io.questdb.std.Chars;
 import io.questdb.std.LongList;
 import io.questdb.std.NumericException;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
@@ -590,6 +591,76 @@ public final class PlanToFactoryRules {
     public static boolean isMasterReadByRowId(JoinInput step) {
         return step.getJoinType() == JoinKind.SPLICE || step.getAlgorithm() == JoinInput.Algorithm.MARKOUT
                 || step.isAlgorithmDecided() && (step.getBuildSide() == BuildSide.MASTER || step.getBuildSide() == BuildSide.SMALLER);
+    }
+
+    /**
+     * The rows of the NULL key chain the light RIGHT or FULL hash join step under the LIMIT, see
+     * {@link #deferredNullKeyStep}, matches in one pass over its probed rows once the probe ends: the rows the LIMIT
+     * reads, when it reads the first rows of the join, up to a count of constant bounds, see
+     * {@link io.questdb.griffin.engine.LimitBounds#rowCount}; 0 when it reads no row, reads the last rows, or only
+     * execution knows its bounds, as for a bind variable, which then leaves the join to match them as it probes.
+     */
+    public static long deferredNullKeyBatchRows(LimitPlan limit) {
+        if (!(limit.getLo() instanceof ConstantExpression loConstant)) {
+            return 0;
+        }
+        final long lo = LogicalPlans.limitValue(loConstant);
+        if (lo == Numbers.LONG_NULL || lo < 0) {
+            return 0;
+        }
+        if (limit.getHi() == null) {
+            return lo;
+        }
+        if (!(limit.getHi() instanceof ConstantExpression hiConstant)) {
+            return 0;
+        }
+        final long hi = LogicalPlans.limitValue(hiConstant);
+        return hi == Numbers.LONG_NULL || hi < 0 ? 0 : Math.max(lo, hi);
+    }
+
+    /**
+     * The step of the join under the LIMIT and its projections that may defer matching the rows of its NULL key chain
+     * to its probed rows until the probe ends, see {@link JoinInput#getDeferredNullKeyBatchRows}, when
+     * {@link #isNullKeyMatchDeferrable}. Null otherwise.
+     */
+    public static @Nullable JoinInput deferredNullKeyStep(LimitPlan limit) {
+        if (!(LogicalPlans.skipProjects(limit.getChild()) instanceof JoinPlan join) || join.getOrderedInputs().size() < 2) {
+            return null;
+        }
+        final JoinInput step = join.getOrderedInputs().getLast();
+        return isNullKeyMatchDeferrable(join, step) ? step : null;
+    }
+
+    /**
+     * Whether the join step may defer matching the rows of its NULL key chain to its probed rows until the probe ends,
+     * so that the rows of that chain come out before the join matches them all: the step joins the two inputs of the
+     * join with a light RIGHT or FULL hash join NULL-extended by its ON residual, see
+     * {@link JoinNullExtension#BY_ON_RESIDUAL}, whose pairs of rows decide the ON residual, see
+     * {@link NullKeyMatch#PER_PAIR}. Each deferred pass reads the probed rows again, so the ON residual must give a pair
+     * the same answer each time within an execution, see {@link LogicalPlans#isOrderIndependent}, and each input must
+     * read its rows again at the cost of the scan alone, see {@link #isScanReread}: the join hashes either at execution.
+     */
+    public static boolean isNullKeyMatchDeferrable(JoinPlan join, JoinInput step) {
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        return ordered.size() == 2 && ordered.getQuick(1) == step && step.isAlgorithmDecided()
+                && step.getAlgorithm() == JoinInput.Algorithm.LIGHT_HASH
+                && (step.getJoinType() == JoinKind.FULL_OUTER || step.getJoinType() == JoinKind.RIGHT_OUTER)
+                && nullKeyMatch(step) == NullKeyMatch.PER_PAIR && LogicalPlans.isOrderIndependent(step.getMatchFilter())
+                && isScanReread(ordered.getQuick(0).getInput()) && isScanReread(step.getInput());
+    }
+
+    /**
+     * Whether reading the rows of the input again costs the scan of a table alone: a scan without a residual filter,
+     * under projections whose values stay the same within an execution, see {@link LogicalPlans#isStableWithinExecution}.
+     */
+    private static boolean isScanReread(LogicalPlan input) {
+        while (input instanceof ProjectPlan project) {
+            if (!LogicalPlans.isStableWithinExecution(project.getExpressions())) {
+                return false;
+            }
+            input = project.getChild();
+        }
+        return input instanceof ScanPlan scan && scan.getResidual() == null;
     }
 
     /**

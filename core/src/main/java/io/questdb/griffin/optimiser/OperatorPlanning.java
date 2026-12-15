@@ -1066,11 +1066,14 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * Decides which operator applies the LIMIT and, over a sort, how the sort implements it, and the copy a LIMIT
-     * operator that counts its rows reads them again from, see {@link RowCopyPlanning#copyInput}.
+     * Decides which operator applies the LIMIT and, over a sort, how the sort implements it, the copy a LIMIT
+     * operator that counts its rows reads them again from, see {@link RowCopyPlanning#copyInput}, and how many rows of
+     * its NULL key chain a RIGHT or FULL join under it matches per pass over its probed rows, see
+     * {@link JoinOperatorPlanning#planDeferredNullKeyMatch}.
      */
     private void planLimit(LimitPlan limit, boolean isTimestampRequired) throws SqlException {
         planLimitApplication(limit, isTimestampRequired);
+        JoinOperatorPlanning.planDeferredNullKeyMatch(limit);
         rowCopyPlanning.copyInput(limit, 0);
     }
 
