@@ -411,6 +411,46 @@ public class LateralEqualityChainCompileTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLongChains() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, NULL), (3, 9)");
+
+            createWideTable("t_lazy", 20);
+            execute("INSERT INTO t_lazy VALUES (10, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 99)");
+            final StringBuilder lazySql = new StringBuilder(
+                    "SELECT o.id, l.tid, l.n FROM o JOIN LATERAL (SELECT t.id tid, count(*) n FROM t_lazy t WHERE "
+            );
+            for (int i = 0; i < 20; i++) {
+                if (i > 0) {
+                    lazySql.append(" AND ");
+                }
+                lazySql.append("t.c").append(i).append(" = t.c").append(i + 1);
+            }
+            lazySql.append(" AND t.c0 = o.k GROUP BY t.id) l ORDER BY 1, 2");
+            assertQuery(lazySql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ttid\tn
+                            1\t10\t1
+                            """);
+
+            for (int e : new int[]{50, 100, 200, 400}) {
+                final String tbl = "t_" + e;
+                createWideTable(tbl, e);
+                assertQuery(buildSingleTableChainSql(tbl, e, e, true, true, true))
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("id\ttid\tn\n");
+                assertQuery(buildWorstEndpointSql(tbl, e, e, true))
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("id\ttid\tn\n");
+            }
+        });
+    }
+
+    @Test
     public void testResidualConjunctCompactionPreservesOrderAndPredicates() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE o (id INT, k INT, lo INT, hi INT)");
@@ -610,6 +650,62 @@ public class LateralEqualityChainCompileTest extends AbstractCairoTest {
                             id\ttid\tn
                             1\t10\t1
                             2\t12\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testSingleLateralKeyAfterWideChainAndUnknownNames() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 1)");
+            createWideTable("t_wide", 400);
+            execute("CREATE TABLE t_small (id INT, c0 INT, c1 INT, c2 INT)");
+            execute("INSERT INTO t_small VALUES (10, 1, 1, 1)");
+
+            assertQuery(buildSingleTableChainSql("t_wide", 400, 400, true, true, true))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("id\ttid\tn\n");
+
+            final String unknownTableSql = """
+                    SELECT o.id, l.tid
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT t.id tid, count(*) n
+                        FROM t_small t
+                        WHERE ghost.c0 = t.c0 AND t.c0 = o.k AND t.c1 = o.k
+                        GROUP BY t.id
+                    ) l
+                    """;
+            assertExceptionNoLeakCheck(unknownTableSql, unknownTableSql.indexOf("ghost.c0"), "Invalid table name or alias");
+            final String unknownColumnSql = """
+                    SELECT o.id, l.tid
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT t.id tid, count(*) n
+                        FROM t_small t
+                        WHERE t.no_such_col = t.c0 AND t.c0 = o.k AND t.c1 = o.k
+                        GROUP BY t.id
+                    ) l
+                    """;
+            assertExceptionNoLeakCheck(unknownColumnSql, unknownColumnSql.indexOf("t.no_such_col"), "Invalid column");
+
+            assertQuery("""
+                    SELECT o.id, l.tid, l.n
+                    FROM o
+                    JOIN LATERAL (
+                        SELECT t.id tid, count(*) n
+                        FROM t_small t
+                        WHERE t.c1 = t.c2 AND t.c0 = t.c1 AND t.c0 = o.k AND t.c2 = o.k
+                        GROUP BY t.id
+                    ) l
+                    ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\ttid\tn
+                            1\t10\t1
                             """);
         });
     }

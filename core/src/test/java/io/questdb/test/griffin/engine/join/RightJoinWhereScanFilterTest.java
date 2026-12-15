@@ -39,6 +39,7 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.BindVariableTestSetter;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -1547,6 +1548,775 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNullRejectionAsOfJoinWhere() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            assertQuery("SELECT a.id, b.k FROM a ASOF JOIN b ON a.id = b.id WHERE b.k = 10 AND b.k = 10")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 10);
+            assertQuery("SELECT a.id, b.k FROM a ASOF JOIN b ON a.id = b.id WHERE b.k = 10 + 0")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+            assertQuery("SELECT a.id, b.k FROM a ASOF JOIN b ON a.id = b.id WHERE b.k = $1 AND (b.k + 1) > $1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+            assertQuery("SELECT a.id, b.k FROM a ASOF JOIN b ON a.id = b.id WHERE b.k = length('1234567890')")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+        });
+    }
+
+    @Test
+    public void testNullRejectionBindVariablesAndRuntimeConstants() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            final String nonRejectBindSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE coalesce(a.x, 1000) > $1";
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 5);
+            // true on the NULL row of a when $1 < 1000: the RIGHT JOIN stays, and reads a filtered unless that holds
+            assertQuery(nonRejectBindSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Hash Right Outer Join", "Conditional Filter guard: $0::int<1000");
+            assertBindQuery(
+                    nonRejectBindSql,
+                    BindVarTuple.ok("int 5", "id\tk\n1\t10\nnull\t20\n", s -> s.setInt(0, 5)),
+                    BindVarTuple.ok("int 2000", "id\tk\n", s -> s.setInt(0, 2000))
+            );
+
+            // false on the NULL row of a for any $1 and $2, so these run as their INNER JOIN spelling
+            final String rejectBindSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE (a.x + 1) > $1";
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 5);
+            assertQuery(rejectBindSql).noLeakCheck().assertsPlanOf(rejectBindSql.replace("RIGHT JOIN", "JOIN"));
+            assertBindQuery(
+                    rejectBindSql,
+                    BindVarTuple.ok("int 5", "id\tk\n1\t10\n", s -> s.setInt(0, 5)),
+                    BindVarTuple.ok("int null", "id\tk\n", s -> s.setInt(0, Numbers.INT_NULL)),
+                    BindVarTuple.ok("int min+1", "id\tk\n1\t10\n", s -> s.setInt(0, Integer.MIN_VALUE + 1))
+            );
+
+            final String rejectBetweenBindSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE (a.x + 1) BETWEEN $1 AND $2";
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            bindVariableService.setInt(1, 20);
+            assertQuery(rejectBetweenBindSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanOf(rejectBetweenBindSql.replace("RIGHT JOIN", "JOIN"))
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+
+            final String nonEffConstSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE (a.x + 1) > length('abc')";
+            assertQuery(nonEffConstSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("filter: 3<x+1");
+            assertQuery(nonEffConstSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+
+            final String runtimeConstSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE dateadd('s', 1, a.ts) < now()";
+            // now() folds into the interval of the scan at compile time, so the plans of two compilations differ
+            assertQuery(runtimeConstSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Hash Join Light")
+                    .withPlanNotContaining("Outer")
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+
+            final String compoundBindSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE a.x = (0 * $1)";
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 7);
+            assertQuery(compoundBindSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            """);
+
+            final String bindThenConstOr = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id"
+                    + " WHERE a.x = $1 OR a.y = (1 + 19)";
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 999);
+            assertQuery(bindThenConstOr)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+
+            final String transitiveBindKeySql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE a.id = $1";
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            assertQuery(transitiveBindKeySql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+
+            final String bareColCompoundConstSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE a.x > (1 + 8)";
+            assertQuery(bareColCompoundConstSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+
+            final String constFuncSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE a.x + 1 = abs(11)";
+            assertQuery(constFuncSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+
+            final String innerOnBindTransitiveSql = "SELECT a.id, d.k, b.k, c.k FROM a"
+                    + " INNER JOIN b d ON d.id = a.id"
+                    + " RIGHT JOIN b ON a.id = b.id"
+                    + " INNER JOIN b c ON c.id = a.id AND a.id = $1";
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            assertQuery(innerOnBindTransitiveSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk\tk1\tk2
+                            1\t10\t10\t10
+                            """);
+        });
+    }
+
+    @Test
+    public void testNullRejectionCheapAndExpensiveRejectorsAfterRightJoins() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (id INT, x INT, y INT, s VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE b (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE c (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE d (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO a VALUES
+                    (1, 10, 20, 'alpha', '2024-01-01T00:00:00.000000Z'),
+                    (2, null, 20, 'beta', '2024-01-01T01:00:00.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO b VALUES
+                    (1, 10, '2024-01-01T00:00:00.000000Z'),
+                    (3, 30, '2024-01-01T01:00:00.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO c VALUES
+                    (1, 10, '2024-01-01T00:00:00.000000Z'),
+                    (3, 30, '2024-01-01T01:00:00.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO d VALUES
+                    (1, 10, '2024-01-01T00:00:00.000000Z'),
+                    (3, 30, '2024-01-01T01:00:00.000000Z')
+                    """);
+
+            final String expThenCheapSql = "SELECT a.id, b.k, d.k, c.k FROM a RIGHT JOIN b ON a.id > 0"
+                    + " RIGHT JOIN d ON d.id = a.id INNER JOIN c ON c.id = a.id AND c.id = b.id"
+                    + " WHERE md5(a.s) IS NOT NULL AND a.x = 10";
+            assertQuery(expThenCheapSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk\tk1\tk2
+                            1\t10\t10\t10
+                            """);
+
+            // c.id = a.id drops every row the RIGHT JOIN NULL-extends, so the join runs as its INNER JOIN spelling
+            final String reducedUnstableSql = "SELECT a.id, b.k, c.k FROM a RIGHT JOIN b ON a.id > 0"
+                    + " INNER JOIN c ON c.id = a.id AND c.id = b.id WHERE a.x > rnd_int(0, 10, 0)";
+            assertQuery(reducedUnstableSql).noLeakCheck().assertsPlanOf(reducedUnstableSql.replace("RIGHT JOIN", "JOIN"));
+
+            // a.id IS NULL keeps the rows the RIGHT JOIN NULL-extends, and the unstable filter stays above it
+            final String cachedUnstableSql = "SELECT a.id, b.k, c.k FROM a RIGHT JOIN b ON a.id > 0"
+                    + " INNER JOIN c ON c.id = b.id WHERE a.x > rnd_int(0, 10, 0) OR a.id IS NULL";
+            final String unstablePlan = planOf(cachedUnstableSql);
+            final int rightJoinPos = unstablePlan.indexOf("Nested Loop Right Join");
+            Assert.assertTrue(unstablePlan, rightJoinPos > 0);
+            Assert.assertFalse(unstablePlan, unstablePlan.substring(rightJoinPos).contains("rnd_int"));
+
+            final String innerOnSql = "SELECT a.id, b.k, c.k FROM a RIGHT JOIN b ON a.id > 0"
+                    + " INNER JOIN c ON c.id = a.id AND c.id = b.id AND a.x = 10";
+            assertQuery(innerOnSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk\tk1
+                            1\t10\t10
+                            """);
+
+            final String multiTableGtSql = "SELECT a.id, b.k, c.k FROM a RIGHT JOIN b ON a.id > 0"
+                    + " INNER JOIN c ON c.id = a.id AND c.id = b.id WHERE b.k > c.k - 1 AND a.x > b.k - 1";
+            assertQuery(multiTableGtSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk\tk1
+                            1\t10\t10
+                            """);
+
+            final String transitiveKeySql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE a.id = 1";
+            assertQuery(transitiveKeySql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+        });
+    }
+
+    @Test
+    public void testNullRejectionDeepPredicates() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            final int deep = 12_000;
+
+            final StringBuilder deepBindSql = new StringBuilder(
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE a.s ~ '[' AND "
+            );
+            for (int i = 0; i < deep; i++) {
+                deepBindSql.append("coalesce(a.x, ");
+            }
+            deepBindSql.append("$1");
+            for (int i = 0; i < deep; i++) {
+                deepBindSql.append(')');
+            }
+            deepBindSql.append(" = 1");
+
+            final StringBuilder deepRenameSql = new StringBuilder(
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE "
+            );
+            for (int i = 0; i < deep; i++) {
+                deepRenameSql.append("coalesce(a.x, ");
+            }
+            deepRenameSql.append("no_such_probe_func(a.x)");
+            for (int i = 0; i < deep; i++) {
+                deepRenameSql.append(')');
+            }
+            deepRenameSql.append(" = 1");
+
+            final StringBuilder deepSubquerySql = new StringBuilder(
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE a.s ~ '[' AND "
+            );
+            for (int i = 0; i < deep; i++) {
+                deepSubquerySql.append("coalesce(a.x, ");
+            }
+            deepSubquerySql.append("(SELECT 1)");
+            for (int i = 0; i < deep; i++) {
+                deepSubquerySql.append(')');
+            }
+            deepSubquerySql.append(" = 1");
+
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 10);
+            assertCompileFailsContaining(deepBindSql, "expression is too deeply nested [max=1000]");
+            assertCompileFailsContaining(deepRenameSql, "expression is too deeply nested [max=1000]");
+            assertCompileFailsContaining(deepSubquerySql, "expression is too deeply nested [max=1000]");
+
+            setProperty(PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH, 2_000);
+
+            final int endToEndDepth = 1_500;
+            final StringBuilder multiArgSql = new StringBuilder(
+                    "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE "
+            );
+            for (int i = 0; i < endToEndDepth; i++) {
+                multiArgSql.append("coalesce(a.x, ");
+            }
+            multiArgSql.append("coalesce(a.x, a.x, 1 + 2)");
+            for (int i = 0; i < endToEndDepth; i++) {
+                multiArgSql.append(')');
+            }
+            multiArgSql.append(" = 10");
+            assertQuery(multiArgSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+        });
+    }
+
+    @Test
+    public void testNullRejectionInLateralBody() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            final String nonRejectLateral = "SELECT a.id, l.k FROM a CROSS JOIN LATERAL ("
+                    + "SELECT r.k FROM b JOIN b b2 ON b2.id = b.id AND b2.id = a.id"
+                    + " RIGHT JOIN b r ON r.id = b.id WHERE coalesce(b.k, 1000) > 1"
+                    + ") l ORDER BY a.id, l.k";
+            assertQuery(nonRejectLateral)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            1\t20
+                            2\t10
+                            2\t20
+                            """);
+
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 5);
+            final String bindRejectLateral = "SELECT a.id, l.k FROM a CROSS JOIN LATERAL ("
+                    + "SELECT r.k FROM b JOIN b b2 ON b2.id = b.id AND b2.id = a.id"
+                    + " RIGHT JOIN b r ON r.id = b.id WHERE (b.k + 1) > $1"
+                    + ") l ORDER BY a.id, l.k";
+            assertQuery(bindRejectLateral)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+
+            final String crossModelLateral = "SELECT a.id, l.k FROM a CROSS JOIN LATERAL ("
+                    + "SELECT r.k FROM b JOIN b b2 ON b2.id = b.id AND b2.id = a.id"
+                    + " RIGHT JOIN b r ON r.id = b.id WHERE b.k + r.k > 10"
+                    + ") l ORDER BY a.id, l.k";
+            assertQuery(crossModelLateral)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+        });
+    }
+
+    @Test
+    public void testNullRejectionLeftDeepOr() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            assertQuery(buildLeftOrQuery(12, false))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+        });
+    }
+
+    @Test
+    public void testNullRejectionMultiArgExpressionsSubQueriesAndErrors() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseTables();
+
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 10);
+            final String inWithBind = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE a.x IN (1, 1 + 2, $1)";
+            assertQuery(inWithBind)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+
+            final String inConst = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE a.x IN (1, 2 + 8, 3 + 4)";
+            assertQuery(inConst)
+                    .noLeakCheck()
+                    .assertsPlanContaining("filter: x in [1,7,10]");
+            assertQuery(inConst)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+
+            final String caseUnstable = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id"
+                    + " WHERE CASE WHEN a.x = 10 THEN 1 + 2 WHEN a.x = 2 THEN rnd_int(0, 5, 0) ELSE 3 END > 0";
+            assertQuery(caseUnstable)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Async Filter");
+
+            final String caseQueryArg = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id"
+                    + " WHERE CASE WHEN a.x >= (SELECT k FROM b LIMIT 1) THEN 1 ELSE 0 END > 0";
+            assertQuery(caseQueryArg)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+
+            final String queryRhs = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE a.x >= (SELECT k FROM b LIMIT 1)";
+            assertQuery(queryRhs)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+            final String queryLhs = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE (a.x >= (SELECT k FROM b LIMIT 1)) OR a.x = 10";
+            assertQuery(queryLhs)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+
+            final String constCase = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id"
+                    + " WHERE a.x = CASE WHEN 1 = 2 THEN 5 ELSE 10 END";
+            assertQuery(constCase)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+
+            final String nonRejectBetween = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id"
+                    + " WHERE coalesce(a.x, 1000) BETWEEN (1 + 0) AND (2000 + 0)";
+            assertQuery(nonRejectBetween)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            null\t20
+                            """);
+
+            final String badRegexInWhere = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE a.flag = ('a' ~ '[')";
+            assertExceptionNoLeakCheck(badRegexInWhere, 75, "Unclosed character class");
+
+            final String badRegexOnCol = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE a.s ~ '['";
+            assertExceptionNoLeakCheck(badRegexOnCol, 65, "Unclosed character class");
+
+            final String nonBoolWhere = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE a.x + 1";
+            assertExceptionNoLeakCheck(nonBoolWhere, 62, "boolean expression expected");
+
+            final String unstableLhs = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE (rnd_int(0, 5, 0) + 1) = a.x";
+            assertQuery(unstableLhs)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Async");
+            final String twoExpensive = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id"
+                    + " WHERE md5(a.s) IS NOT NULL AND sha256(a.s) IS NOT NULL";
+            assertQuery(twoExpensive)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+
+            final String spliceSql = "SELECT a.id, b.k FROM a SPLICE JOIN b WHERE a.x = 10";
+            assertQuery(spliceSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+
+            final String nonNullableSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id"
+                    + " WHERE a.flag = false AND a.by = 0 AND a.sh = 0";
+            assertQuery(nonNullableSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            null\t20
+                            """);
+            final String nonNullableJoinKeySql = "SELECT a.id, r.id FROM a RIGHT JOIN"
+                    + " (SELECT 1 id, true flag UNION ALL SELECT 2 id, false flag) r"
+                    + " ON a.flag = r.flag WHERE a.flag = false";
+            assertQuery(nonNullableJoinKeySql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tid1
+                            null\t2
+                            """);
+        });
+    }
+
+    @Test
+    public void testNullRejectionNonRejectingComparisons() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            assertQuery("SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE coalesce(a.x, 1000) > 5 AND coalesce(a.x, 1000) > 6")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            null\t20
+                            """);
+        });
+    }
+
+    @Test
+    public void testNullRejectionRightDeepConstantOr() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            assertQuery(buildRightDeepConstOrQuery(10, false))
+                    .noLeakCheck()
+                    .assertsPlanContaining("filter: x=10");
+            assertQuery(buildRightDeepConstOrQuery(10, false))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+            assertQuery(buildRightDeepConstOrQuery(10, true))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            null\t20
+                            """);
+        });
+    }
+
+    @Test
+    public void testNullRejectionWidePredicates() throws Exception {
+        assertMemoryLeak(() -> {
+            final int maxCols = 128;
+            final StringBuilder waDdl = new StringBuilder("CREATE TABLE wa (id INT");
+            for (int i = 0; i < maxCols; i++) {
+                waDdl.append(", c").append(i).append(" INT");
+            }
+            waDdl.append(", ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute(waDdl.toString());
+
+            final StringBuilder wbwDdl = new StringBuilder("CREATE TABLE wbw (id INT, k INT");
+            for (int i = 0; i < 64; i++) {
+                wbwDdl.append(", b").append(i).append(" INT");
+            }
+            wbwDdl.append(", ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute(wbwDdl.toString());
+
+            execute("CREATE TABLE wb (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE wc (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+
+            final StringBuilder waIns = new StringBuilder("INSERT INTO wa VALUES ");
+            appendWideRow(waIns, 1, maxCols, 1, false, "2024-01-01T00:00:00.000000Z");
+            waIns.append(", ");
+            appendWideRow(waIns, 2, maxCols, 1, true, "2024-01-01T01:00:00.000000Z");
+            waIns.append(", ");
+            appendWideRow(waIns, 3, maxCols, 0, false, "2024-01-01T02:00:00.000000Z");
+            waIns.append(", ");
+            appendWideRow(waIns, 5, maxCols, 1, false, "2024-01-01T04:00:00.000000Z");
+            execute(waIns.toString());
+
+            final StringBuilder wbwIns = new StringBuilder("INSERT INTO wbw VALUES ");
+            appendWideBRow(wbwIns, 1, 10, 64, 1, false, "2024-01-01T00:00:00.000000Z");
+            wbwIns.append(", ");
+            appendWideBRow(wbwIns, 2, 20, 64, 1, true, "2024-01-01T01:00:00.000000Z");
+            wbwIns.append(", ");
+            appendWideBRow(wbwIns, 3, 30, 64, 0, false, "2024-01-01T02:00:00.000000Z");
+            execute(wbwIns.toString());
+
+            execute("""
+                    INSERT INTO wb VALUES
+                    (1, 10, '2024-01-01T00:00:00.000000Z'),
+                    (2, 20, '2024-01-01T01:00:00.000000Z'),
+                    (3, 30, '2024-01-01T02:00:00.000000Z'),
+                    (4, 40, '2024-01-01T03:00:00.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO wc VALUES
+                    (1, 100, '2024-01-01T00:00:00.000000Z'),
+                    (2, 200, '2024-01-01T01:00:00.000000Z'),
+                    (3, 300, '2024-01-01T02:00:00.000000Z')
+                    """);
+
+            final String wide64RightSql = buildWideBalancedArithQuery("RIGHT", "wa.c", 64, "> 0");
+            final String wide64FullSql = buildWideBalancedArithQuery("FULL", "wa.c", 64, "> 0") + " ORDER BY wa.id";
+            final String wide64BalancedOrSql = buildWideBalancedOrQuery(64) + " ORDER BY wa.id";
+            final String wide64FlatOrSql = buildWideFlatOrQuery(64) + " ORDER BY wa.id";
+            final String wide64BindSql = buildWideBalancedArithQuery("RIGHT", "wa.c", 64, "> $1");
+            final String wide64AsofSql = "SELECT wa.id, wbw.k FROM wa ASOF JOIN wbw ON wa.id = wbw.id WHERE "
+                    + buildBalancedSum("wbw.b", 0, 64) + " > 0";
+            final String wide64LeftInnerSql = "SELECT wa.id, wbw.k, wc.k FROM wa LEFT JOIN wbw ON wa.id = wbw.id"
+                    + " INNER JOIN wc ON wa.id = wc.id WHERE wbw.id = wc.id AND "
+                    + buildBalancedSum("wbw.b", 0, 64) + " > 0";
+            final String wide32OtherIneqSql = "SELECT wa.id, wb.k FROM wa ASOF JOIN wb ON wa.id = wb.id WHERE wb.k > (wa.c0 + WA.C0 + "
+                    + buildBalancedSum("wa.c", 1, 32) + ")";
+            final String caseDupSql = "SELECT wa.id, wb.k FROM wa RIGHT JOIN wb ON wa.id = wb.id WHERE (wa.c0 + WA.C0 + wa.C1 + WA.c1) > 2";
+
+            final String badWideSql = "SELECT wa.id, wb.k FROM wa RIGHT JOIN wb ON wa.id = wb.id WHERE ("
+                    + buildBalancedSum("wa.c", 0, 64) + " + no_such_wide_func(wa.c0)) > 0";
+            assertExceptionNoLeakCheck(badWideSql, badWideSql.indexOf("no_such_wide_func"), "unknown function name: no_such_wide_func");
+
+            assertQuery(wide64RightSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Hash Join Light")
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+            assertQuery(wide64FullSql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            5\tnull
+                            """);
+            assertQuery(wide64BalancedOrSql)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Join Light")
+                    .returns("""
+                            id\tk
+                            1\t10
+                            2\t20
+                            """);
+            assertQuery(wide64FlatOrSql)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Join Light")
+                    .returns("""
+                            id\tk
+                            1\t10
+                            2\t20
+                            """);
+            assertQuery(wide64AsofSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+            assertQuery(wide64LeftInnerSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk\tk1
+                            1\t10\t100
+                            """);
+            assertQuery(wide32OtherIneqSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            3\t30
+                            """);
+            assertQuery(caseDupSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Hash Join Light")
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+            assertBindQuery(
+                    wide64BindSql,
+                    BindVarTuple.ok("int 0", "id\tk\n1\t10\n", s -> s.setInt(0, 0)),
+                    BindVarTuple.ok("int 100", "id\tk\n", s -> s.setInt(0, 100)),
+                    BindVarTuple.ok("int null", "id\tk\n", s -> s.setInt(0, Numbers.INT_NULL)),
+                    BindVarTuple.ok("int -1", "id\tk\n1\t10\n3\t30\n", s -> s.setInt(0, -1))
+            );
+
+            execute("CREATE TABLE mt (id INT, i INT, l LONG, d DOUBLE, s VARCHAR, flag BOOLEAN, sh SHORT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO mt VALUES (1, 1, 2, 3.5, 'ok', true, 5, '2024-01-01T00:00:00.000000Z')");
+            assertQuery("SELECT mt.id, wb.k FROM mt RIGHT JOIN wb ON mt.id = wb.id WHERE (mt.i + mt.l + mt.d > 0) AND length(mt.s) > 0")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Hash Join Light")
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+            assertQuery("SELECT mt.id, wb.k FROM mt RIGHT JOIN wb ON mt.id = wb.id WHERE (mt.i + mt.l > 0) OR (mt.flag = false AND mt.sh = 0) ORDER BY wb.k")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            null\t20
+                            null\t30
+                            null\t40
+                            """);
+        });
+    }
+
+    @Test
+    public void testNullRejectionWideSumAndNestedSubQuery() throws Exception {
+        assertMemoryLeak(() -> {
+            final StringBuilder ddl = new StringBuilder("CREATE TABLE wide (id INT");
+            for (int i = 0; i < 18; i++) {
+                ddl.append(", c").append(i).append(" INT");
+            }
+            ddl.append(", ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute(ddl.toString());
+            execute("CREATE TABLE r (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO wide VALUES (1, 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1, '2024-01-01T00:00:00.000000Z')");
+            execute("INSERT INTO r VALUES (1, 10, '2024-01-01T00:00:00.000000Z'), (2, 20, '2024-01-01T01:00:00.000000Z')");
+
+            final StringBuilder widePred = new StringBuilder("wide.c0");
+            for (int i = 1; i < 18; i++) {
+                widePred.append(" + wide.c").append(i);
+            }
+            final String wideSql = "SELECT wide.id, r.k FROM wide RIGHT JOIN r ON wide.id = r.id WHERE " + widePred + " = 18";
+            final String smallSql = "SELECT wide.id, r.k FROM wide RIGHT JOIN r ON wide.id = r.id WHERE wide.c0 = 1";
+            assertQuery(wideSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+            assertQuery(smallSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            1\t10
+                            """);
+
+            final String nestedSql = "SELECT sub.id, r2.k FROM ("
+                    + "SELECT wide.id, coalesce(wide.c0, 0) AS v FROM wide RIGHT JOIN r ON wide.id = r.id"
+                    + ") sub RIGHT JOIN r r2 ON sub.id = r2.id WHERE sub.v = 0";
+            assertQuery(nestedSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tk
+                            """);
+        });
+    }
+
+    @Test
     public void testOperandNullOnNullRowWithBindVariables() throws Exception {
         // < > and BETWEEN are false for a NULL operand whatever the bind variables hold, so an operand that
         // reads several columns of t0 and is NULL on its NULL row rejects that row in every execution of the
@@ -2269,6 +3039,156 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             execute("INSERT INTO np VALUES (1, 0), (2, 1), (NULL, 2), (1, 3)");
             assertScanFilteredCount("SELECT count(*) FROM np t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.c = 1", 3, true);
         });
+    }
+
+    private static void appendBalancedOr(StringBuilder sb, int lo, int hi) {
+        if (hi - lo == 1) {
+            sb.append("wa.c").append(lo).append(" = 1");
+            return;
+        }
+        final int mid = (lo + hi) >>> 1;
+        sb.append('(');
+        appendBalancedOr(sb, lo, mid);
+        sb.append(" OR ");
+        appendBalancedOr(sb, mid, hi);
+        sb.append(')');
+    }
+
+    private static void appendBalancedSum(StringBuilder sb, String prefix, int lo, int hi) {
+        if (hi - lo == 1) {
+            sb.append(prefix).append(lo);
+            return;
+        }
+        final int mid = (lo + hi) >>> 1;
+        sb.append('(');
+        appendBalancedSum(sb, prefix, lo, mid);
+        sb.append(" + ");
+        appendBalancedSum(sb, prefix, mid, hi);
+        sb.append(')');
+    }
+
+    private static void appendWideBRow(StringBuilder sb, int id, int k, int cols, int val, boolean nullFirst, String ts) {
+        sb.append('(').append(id).append(", ").append(k);
+        for (int i = 0; i < cols; i++) {
+            sb.append(", ");
+            if (i == 0 && nullFirst) {
+                sb.append("null");
+            } else {
+                sb.append(val);
+            }
+        }
+        sb.append(", '").append(ts).append("')");
+    }
+
+    private static void appendWideRow(StringBuilder sb, int id, int cols, int val, boolean nullFirst, String ts) {
+        sb.append('(').append(id);
+        for (int i = 0; i < cols; i++) {
+            sb.append(", ");
+            if (i == 0 && nullFirst) {
+                sb.append("null");
+            } else {
+                sb.append(val);
+            }
+        }
+        sb.append(", '").append(ts).append("')");
+    }
+
+    private static String buildBalancedSum(String prefix, int lo, int hi) {
+        final StringBuilder sb = new StringBuilder();
+        appendBalancedSum(sb, prefix, lo, hi);
+        return sb.toString();
+    }
+
+    private static String buildLeftOrQuery(int depth, boolean nonRejecting) {
+        final StringBuilder sb = new StringBuilder(
+                "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE "
+        );
+        if (nonRejecting) {
+            sb.append("a.x IS NULL OR ");
+        }
+        for (int i = 1; i <= depth; i++) {
+            if (i > 1) {
+                sb.append(" OR ");
+            }
+            sb.append("a.x = ").append(i);
+        }
+        return sb.toString();
+    }
+
+    private static String buildRightDeepConstOrQuery(int depth, boolean nonRejecting) {
+        final StringBuilder sb = new StringBuilder(
+                "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE "
+        );
+        for (int i = 0; i < depth; i++) {
+            sb.append("1 = 2 OR (");
+        }
+        sb.append(nonRejecting ? "a.x IS NULL" : "a.x = 10");
+        for (int i = 0; i < depth; i++) {
+            sb.append(")");
+        }
+        return sb.toString();
+    }
+
+    private static String buildWideBalancedArithQuery(String joinType, String prefix, int cols, String cmpSuffix) {
+        return "SELECT wa.id, wb.k FROM wa " + joinType + " JOIN wb ON wa.id = wb.id WHERE "
+                + buildBalancedSum(prefix, 0, cols) + " " + cmpSuffix;
+    }
+
+    private static String buildWideBalancedOrQuery(int cols) {
+        final StringBuilder sb = new StringBuilder("SELECT wa.id, wb.k FROM wa RIGHT JOIN wb ON wa.id = wb.id WHERE ");
+        appendBalancedOr(sb, 0, cols);
+        return sb.toString();
+    }
+
+    private static String buildWideFlatOrQuery(int cols) {
+        final StringBuilder sb = new StringBuilder("SELECT wa.id, wb.k FROM wa RIGHT JOIN wb ON wa.id = wb.id WHERE ");
+        for (int i = 0; i < cols; i++) {
+            if (i > 0) {
+                sb.append(" OR ");
+            }
+            sb.append("wa.c").append(i).append(" = 1");
+        }
+        return sb.toString();
+    }
+
+    private void assertBindQuery(String sql, BindVarTuple... tuples) throws Exception {
+        final ObjList<BindVarTuple> list = new ObjList<>(tuples.length);
+        for (BindVarTuple tuple : tuples) {
+            list.add(tuple);
+        }
+        assertQuery(sql)
+                .noLeakCheck()
+                .noRandomAccess()
+                .assertBinds(list);
+    }
+
+    private static void assertCompileFailsContaining(CharSequence sql, String message) {
+        try (RecordCursorFactory ignored = select(sql)) {
+            Assert.fail("compiled: " + sql.subSequence(0, Math.min(sql.length(), 120)));
+        } catch (SqlException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), message);
+        }
+    }
+
+    private void createBaseTables() throws Exception {
+        execute("CREATE TABLE a (id INT, x INT, y INT, s VARCHAR, flag BOOLEAN, by BYTE, sh SHORT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE b (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO a VALUES
+                (1, 10, 20, 'alpha', true, 1, 1, '2024-01-01T00:00:00.000000Z'),
+                (2, null, 20, 'beta', true, 2, 2, '2024-01-01T01:00:00.000000Z')
+                """);
+        execute("""
+                INSERT INTO b VALUES
+                (1, 10, '2024-01-01T00:00:00.000000Z'),
+                (3, 20, '2024-01-01T01:00:00.000000Z')
+                """);
+    }
+
+    private String planOf(String sql) throws Exception {
+        sink.clear();
+        printSql("EXPLAIN " + sql);
+        return sink.toString();
     }
 
     private void assertBindCounts(String sql, boolean isScanFiltered, BindVarTuple... cases) throws Exception {

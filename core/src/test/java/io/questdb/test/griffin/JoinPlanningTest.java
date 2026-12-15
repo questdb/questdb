@@ -2149,6 +2149,66 @@ public class JoinPlanningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testForwardLeftJoinsNoOrderServesFailAtTheColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            for (int i = 0; i < 10; i++) {
+                execute("CREATE TABLE g" + i + " (a" + i + " INT, b" + i + " INT)");
+            }
+            final String equiReadBack = """
+                    SELECT g0.a0, g2.a2, g4.a4
+                    FROM g0
+                    LEFT JOIN g2 ON g2.a2 = g3.a3
+                    JOIN g3 ON g3.a3 = g0.a0 AND g3.b3 >= g2.b2
+                    RIGHT JOIN g4 ON g4.a4 <= g0.a0
+                    RIGHT JOIN g6 ON g6.a6 <= g4.a4
+                    """;
+            assertExceptionNoLeakCheck(equiReadBack, equiReadBack.indexOf("g3.a3"), "join condition references a table joined later [column=g3.a3]");
+
+            execute("CREATE TABLE t (k INT, v INT)");
+            execute("INSERT INTO t VALUES (1, 10), (2, 20)");
+            execute("CREATE TABLE u (k INT, v INT)");
+            execute("INSERT INTO u VALUES (1, 10), (3, 30)");
+            // the RIGHT join that l1 reads keeps rows l1 never joins to
+            final String acrossRightJoin = """
+                    SELECT t0.k
+                    FROM t t0
+                    LEFT JOIN t l1 ON l1.k = r1.k
+                    RIGHT JOIN u r1 ON r1.k = t0.k
+                    RIGHT JOIN u r2 ON r2.k = r1.k
+                    """;
+            assertExceptionNoLeakCheck(acrossRightJoin, acrossRightJoin.indexOf("r1.k"), "join condition references a table joined later [column=r1.k]");
+            final String invalidInBranch = """
+                    SELECT t0.k
+                    FROM t t0
+                    LEFT JOIN u l1 ON l1.k = m1.k
+                    JOIN t m1 ON m1.k = t0.k
+                    RIGHT JOIN u r1 ON r1.k = m1.k
+                    RIGHT JOIN u r2 ON r2.k = r1.k
+                    UNION ALL
+                    SELECT t0.k
+                    FROM t t0
+                    LEFT JOIN u l1 ON l1.k = no_such_col
+                    RIGHT JOIN u r1 ON r1.k = t0.k
+                    """;
+            assertExceptionNoLeakCheck(invalidInBranch, invalidInBranch.indexOf("no_such_col"), "Invalid column: no_such_col");
+            assertQuery("""
+                    SELECT t0.k, l1.k lk, r1.k rk
+                    FROM t t0
+                    LEFT JOIN t l1 ON l1.v >= t0.v
+                    RIGHT JOIN u r1 ON r1.k = t0.k
+                    ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            k\tlk\trk
+                            null\tnull\t3
+                            1\t1\t1
+                            1\t2\t1
+                            """);
+        });
+    }
+
+    @Test
     public void testForwardLeftJoinsOfEachLevelAndBranch() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (k INT, v INT)");
@@ -2387,6 +2447,111 @@ public class JoinPlanningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLongChainsOfOuterJoinsCompileToTheirRows() throws Exception {
+        assertMemoryLeak(() -> {
+            for (int i = 0; i <= 241; i++) {
+                execute("CREATE TABLE q" + i + " (k INT, j INT)");
+            }
+            // CROSS joins before equi FULL joins
+            assertChainCount(blockChain(80, 2, (sb, a) -> sb
+                    .append(" CROSS JOIN q").append(a)
+                    .append(" FULL JOIN q").append(a + 1).append(" ON q").append(a + 1).append(".k = q").append(a).append(".k")), 0);
+            // CROSS joins before INNER and equi RIGHT joins
+            assertChainCount(blockChain(60, 3, (sb, a) -> sb
+                    .append(" CROSS JOIN q").append(a)
+                    .append(" JOIN q").append(a + 1).append(" ON q").append(a + 1).append(".k = q").append(a).append(".k")
+                    .append(" RIGHT JOIN q").append(a + 2).append(" ON q").append(a + 2).append(".k = q").append(a + 1).append(".k")), 0);
+            // an INNER join keyed to a CROSS join behind non-equi FULL joins
+            assertChainCount(blockChain(80, 3, (sb, a) -> sb
+                    .append(" CROSS JOIN q").append(a)
+                    .append(" JOIN q").append(a + 1).append(" ON q").append(a + 1).append(".k = q").append(a).append(".k")
+                    .append(" FULL JOIN q").append(a + 2).append(" ON q").append(a + 2).append(".k > q").append(a + 1).append(".k")), 0);
+            // an INNER join keyed to two tables behind non-equi RIGHT joins
+            assertChainCount(blockChain(60, 4, (sb, a) -> sb
+                    .append(" CROSS JOIN q").append(a)
+                    .append(" JOIN q").append(a + 1).append(" ON q").append(a + 1).append(".k = q").append(a).append(".k")
+                    .append(" JOIN q").append(a + 2).append(" ON q").append(a + 2).append(".k = q").append(a).append(".k AND q")
+                    .append(a + 2).append(".j = q").append(a + 1).append(".j")
+                    .append(" RIGHT JOIN q").append(a + 3).append(" ON q").append(a + 3).append(".k > q").append(a + 2).append(".k")), 0);
+            // non-equi FULL joins, each followed by an INNER join
+            final StringBuilder fullAndInner = new StringBuilder("SELECT count(*) FROM q0");
+            for (int t = 1; t <= 80; t++) {
+                fullAndInner.append(t % 2 == 1 ? " FULL JOIN q" : " JOIN q").append(t).append(" ON q").append(t)
+                        .append(t % 2 == 1 ? ".k > q" : ".k = q").append(t - 1).append(".k");
+            }
+            assertChainCount(fullAndInner.toString(), 0);
+            // non-equi FULL joins, a LEFT join without a key and FULL joins keyed to the first table
+            final StringBuilder keylessLeft = new StringBuilder("SELECT count(*) FROM q0");
+            for (int i = 1; i <= 40; i++) {
+                keylessLeft.append(" FULL JOIN q").append(i).append(" ON q").append(i).append(".k > q").append(i - 1).append(".k");
+            }
+            keylessLeft.append(" LEFT JOIN q41 ON true");
+            for (int i = 42; i < 82; i++) {
+                keylessLeft.append(" FULL JOIN q").append(i).append(" ON q").append(i).append(".k = q0.k");
+            }
+            assertChainCount(keylessLeft.toString(), 0);
+        });
+    }
+
+    @Test
+    public void testLongChainsOfWideTablesCompileToTheirRows() throws Exception {
+        assertMemoryLeak(() -> {
+            for (int i = 0; i < 160; i++) {
+                final StringBuilder ddl = new StringBuilder("CREATE TABLE w").append(i).append(" (c").append(i).append(" INT");
+                for (int c = 1; c < 10; c++) {
+                    ddl.append(", p").append(i).append('_').append(c).append(" INT");
+                }
+                execute(ddl.append(')').toString());
+                execute("INSERT INTO w" + i + " (c" + i + ") VALUES (1)");
+            }
+            for (int i = 0; i < 200; i++) {
+                execute("CREATE TABLE dup_a" + i + " (k_a" + i + " INT, s" + i + " INT)");
+                execute("CREATE TABLE dup_b" + i + " (k_b" + i + " INT, s" + i + " INT)");
+            }
+            final StringBuilder wideA = new StringBuilder("CREATE TABLE wide_a (k0 INT");
+            final StringBuilder wideB = new StringBuilder("CREATE TABLE wide_b (k1 INT");
+            for (int c = 1; c < 200; c++) {
+                wideA.append(", a_col_").append(c).append(" INT");
+                wideB.append(", b_col_").append(c).append(" INT");
+            }
+            execute(wideA.append(')').toString());
+            execute(wideB.append(')').toString());
+            execute("INSERT INTO wide_a (k0) VALUES (1), (2)");
+            execute("INSERT INTO wide_b (k1) VALUES (2), (3)");
+
+            final StringBuilder unqualified = new StringBuilder("SELECT count(*) FROM w0");
+            final StringBuilder qualified = new StringBuilder("SELECT count(*) FROM w0");
+            final StringBuilder sparse = new StringBuilder("SELECT count(*) FROM w0 LEFT JOIN w1 ON c1 = c0");
+            for (int i = 1; i < 160; i++) {
+                unqualified.append(" FULL JOIN w").append(i).append(" ON c").append(i).append(" = c").append(i - 1);
+            }
+            for (int i = 1; i < 100; i++) {
+                qualified.append(" FULL JOIN w").append(i).append(" ON w").append(i).append(".c").append(i)
+                        .append(" = w").append(i - 1).append(".c").append(i - 1);
+                if (i > 1) {
+                    sparse.append(" LEFT JOIN w").append(i).append(" ON w").append(i).append(".c").append(i)
+                            .append(" = w").append(i - 1).append(".c").append(i - 1);
+                }
+            }
+            assertChainCount(unqualified.toString(), 1);
+            assertChainCount(qualified.toString(), 1);
+            assertChainCount(sparse.toString(), 1);
+            assertChainCount("SELECT count(*) FROM wide_a LEFT JOIN wide_b ON k1 = k0", 2);
+            assertChainCount("SELECT count(*) FROM wide_a FULL JOIN wide_b ON k1 = k0", 3);
+
+            // each name s<i> belongs to two tables, and no ON clause reads it
+            final StringBuilder shared = new StringBuilder("SELECT count(*) FROM dup_a0");
+            for (int i = 1; i < 200; i++) {
+                shared.append(" LEFT JOIN dup_a").append(i).append(" ON k_a").append(i).append(" = k_a").append(i - 1);
+            }
+            for (int i = 0; i < 200; i++) {
+                shared.append(" LEFT JOIN dup_b").append(i).append(" ON k_b").append(i).append(" = k_a").append(i);
+            }
+            assertChainCount(shared.toString(), 0);
+        });
+    }
+
+    @Test
     public void testMixedSourceConjunctsCompareTimestampLiteralsExactly() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE lp_join_ts_l(id INT,ts TIMESTAMP) TIMESTAMP(ts)");
@@ -2411,6 +2576,44 @@ public class JoinPlanningTest extends AbstractCairoTest {
                     assertRowsOnly(factory, "lid\trid\n1\t1\n2\tnull\n");
                 }
             }
+        });
+    }
+
+    @Test
+    public void testOnColumnOfEarlierInputAcrossCrossAndRightJoins() throws Exception {
+        assertMemoryLeak(() -> {
+            createChainTables(70);
+            for (int i = 0; i < 70; i++) {
+                execute("INSERT INTO t" + i + " VALUES (1, 0)");
+            }
+            execute("CREATE TABLE s_early (k70 INT, w INT)");
+            execute("INSERT INTO s_early VALUES (1, 10)");
+            execute("CREATE TABLE s_use1 (k71 INT, val71 INT)");
+            execute("INSERT INTO s_use1 VALUES (1, 100)");
+            execute("CREATE TABLE s_cross (k72 INT)");
+            execute("INSERT INTO s_cross VALUES (1), (2)");
+            execute("CREATE TABLE s_mid (k73 INT, w INT)");
+            execute("INSERT INTO s_mid VALUES (1, -5)");
+            execute("CREATE TABLE s_right (k74 INT)");
+            execute("INSERT INTO s_right VALUES (1), (99)");
+            execute("CREATE TABLE s_late (k75 INT, w INT)");
+            execute("INSERT INTO s_late VALUES (1, -9)");
+            // w of s_use1's ON clause names s_early.w; s_mid and s_late, which have w too, join later
+            assertQuery(unqualifiedChain(70, "LEFT JOIN").replace("count(*)", "s_right.k74, s_use1.val71")
+                    + " LEFT JOIN s_early ON k70 = c69"
+                    + " LEFT JOIN s_use1 ON k71 = k70 AND w > 0"
+                    + " CROSS JOIN s_cross"
+                    + " LEFT JOIN s_mid ON k73 = k70"
+                    + " RIGHT JOIN s_right ON k74 = k70"
+                    + " LEFT JOIN s_late ON k75 = k74"
+                    + " ORDER BY s_right.k74, s_use1.val71")
+                    .noLeakCheck()
+                    .returns("""
+                            k74\tval71
+                            1\t100
+                            1\t100
+                            99\tnull
+                            """);
         });
     }
 
@@ -2452,6 +2655,49 @@ public class JoinPlanningTest extends AbstractCairoTest {
                 execute("CREATE TABLE IF NOT EXISTS t (k INT)");
                 assertExceptionNoLeakCheck(forward, forward.indexOf("w = 10"), "Ambiguous column [name=w]");
             }
+        });
+    }
+
+    @Test
+    public void testOuterJoinChainsBehindRightAndFullJoins() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT)");
+            execute("INSERT INTO t VALUES (1), (null)");
+            // a0 RIGHT JOIN a1..a10 on a0's key keep a0 = 1 and a0 = null; the WHERE keys the LEFT joins without one
+            final StringBuilder impliedKeys = new StringBuilder("SELECT count(*) FROM t a0");
+            for (int p = 1; p <= 10; p++) {
+                impliedKeys.append(" RIGHT JOIN t a").append(p).append(" ON a").append(p).append(".k = a0.k");
+            }
+            for (int j = 1; j <= 10; j++) {
+                impliedKeys.append(" LEFT JOIN t a").append(10 + j).append(" ON true");
+            }
+            impliedKeys.append(" WHERE ");
+            for (int j = 1; j <= 10; j++) {
+                impliedKeys.append(j > 1 ? " AND " : "").append('a').append(10 + j).append(".k = a0.k");
+            }
+            assertCount(impliedKeys.toString(), 2);
+
+            execute("CREATE TABLE tx (k INT, x INT)");
+            execute("INSERT INTO tx VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)");
+            final String keyed = "SELECT count() FROM tx a0 RIGHT JOIN tx a1 ON a1.k > a0.k RIGHT JOIN tx a2 ON a2.k > a1.k"
+                    + " JOIN tx a3 ON a3.k = a2.k AND a3.x > 0 JOIN tx a4 ON a4.k = a3.k AND a4.x > 0";
+            assertCount(keyed, 15);
+            assertCount("SELECT count() FROM ("
+                    + "SELECT a2.k a2k FROM (SELECT a1.k a1k FROM tx a0 RIGHT JOIN tx a1 ON a1.k > a0.k) p0 "
+                    + "RIGHT JOIN tx a2 ON a2.k > p0.a1k) p1 "
+                    + "JOIN tx a3 ON a3.k = p1.a2k AND a3.x > 0 JOIN tx a4 ON a4.k = a3.k AND a4.x > 0", 15);
+            final String keyless = "SELECT count() FROM tx a0 FULL JOIN tx a1 ON a1.k > a0.k FULL JOIN tx a2 ON a2.k > a1.k"
+                    + " JOIN tx a3 ON a3.x > 0 JOIN tx a4 ON a4.x > 0";
+            assertCount(keyless, 500);
+            assertCount("SELECT count() FROM ("
+                    + "SELECT a2.k a2k FROM (SELECT a1.k a1k FROM tx a0 FULL JOIN tx a1 ON a1.k > a0.k) p0 "
+                    + "FULL JOIN tx a2 ON a2.k > p0.a1k) p1 "
+                    + "JOIN tx a3 ON a3.x > 0 JOIN tx a4 ON a4.x > 0", 500);
+
+            execute("CREATE TABLE ti (k INT, k2 INT)");
+            execute("INSERT INTO ti VALUES (1, 2), (2, 2)");
+            assertCount("SELECT count() FROM ti a0 RIGHT JOIN ti r1 ON r1.k = a0.k RIGHT JOIN ti r2 ON r2.k = r1.k"
+                    + " LEFT JOIN ti l1 ON l1.k = r2.k AND l1.k = a0.k LEFT JOIN ti l2 ON l2.k = r2.k AND l2.k = a0.k", 2);
         });
     }
 
@@ -2563,6 +2809,48 @@ public class JoinPlanningTest extends AbstractCairoTest {
         assertAnchoredLeadingInputStreamsDisconnectedComponent("m ASOF JOIN q");
     }
 
+    @Test
+    public void testTimeSeriesJoinAfterLongKeyedChain() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE trades (sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE quotes (sym SYMBOL, bid DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE r (id INT)");
+            for (int i = 0; i <= 200; i++) {
+                execute("CREATE TABLE c" + i + " (id INT, p INT, sym SYMBOL)");
+            }
+            for (int j = 1; j <= 100; j++) {
+                execute("CREATE TABLE z" + j + " (id INT)");
+            }
+            assertChainCount(timeSeriesJoinAfterChain(200, 0), 0);
+            assertChainCount(timeSeriesJoinAfterChain(100, 100), 0);
+        });
+    }
+
+    private static String blockChain(int blocks, int blockSize, BlockAppender appender) {
+        final StringBuilder sb = new StringBuilder("SELECT count(*) FROM q0");
+        for (int b = 0; b < blocks; b++) {
+            appender.append(sb, b * blockSize + 1);
+        }
+        return sb.toString();
+    }
+
+    private static String timeSeriesJoinAfterChain(int chainLength, int deferredKeyCount) {
+        final StringBuilder sb = new StringBuilder("SELECT count(*) FROM trades t CROSS JOIN c0");
+        for (int i = 1; i <= chainLength; i++) {
+            sb.append(" JOIN c").append(i).append(" ON c").append(i).append(".p = c").append(i - 1).append(".id");
+        }
+        sb.append(" AND c").append(chainLength).append(".sym = t.sym ASOF JOIN quotes q ON (q.sym = t.sym)");
+        if (deferredKeyCount > 0) {
+            sb.append(" RIGHT JOIN r ON r.id = c0.id");
+            for (int j = 1; j <= deferredKeyCount; j++) {
+                final int i = 1 + (j - 1) % chainLength;
+                sb.append(" JOIN z").append(j).append(" ON z").append(j).append(".id = r.id AND c").append(i)
+                        .append(".sym = c").append(i - 1).append(".sym");
+            }
+        }
+        return sb.toString();
+    }
+
     private static String unqualifiedChain(int inputCount, String joinType) {
         final StringBuilder sql = new StringBuilder("SELECT count(*) FROM t0");
         for (int i = 1; i < inputCount; i++) {
@@ -2621,6 +2909,11 @@ public class JoinPlanningTest extends AbstractCairoTest {
             TestUtils.assertEquals(message, e.getFlyweightMessage());
             Assert.assertEquals(position, e.getPosition());
         }
+    }
+
+    // a cursor over a join of 100 or more tables keeps more than the usual 64 KiB after close, one small block per join
+    private void assertChainCount(String sql, long count) throws Exception {
+        assertQuery(sql).noLeakCheck().noRandomAccess().expectSize().noMemoryUsageCheck().returns("count\n" + count + "\n");
     }
 
     private void assertCount(String sql, long count) throws Exception {
@@ -2699,6 +2992,11 @@ public class JoinPlanningTest extends AbstractCairoTest {
         execute("CREATE TABLE lp_kl_d (k INT, v INT)");
         execute("INSERT INTO lp_kl_d VALUES (2, 1), (5, 2), (null, 3), (2, 0)");
         execute("CREATE TABLE lp_kl_e (id INT, y INT, s SYMBOL)");
+    }
+
+    @FunctionalInterface
+    private interface BlockAppender {
+        void append(StringBuilder sb, int firstTableIndex);
     }
 
     private static class FailingOpenFactory extends AbstractRecordCursorFactory {
