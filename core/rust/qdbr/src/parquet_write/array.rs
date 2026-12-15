@@ -211,9 +211,17 @@ impl Iterator for DefLevelsIterator<'_> {
     }
 }
 
+/// Maximum number of repetition/definition level entries emitted to preserve
+/// leading non-zero dimensions of a single zero-element array (e.g. `[2, 0]`).
+/// Shapes whose leading product exceeds this cap (or overflows `usize`) collapse
+/// to a single empty outer list `(0, 1)` to prevent unbounded level expansion,
+/// OOM, and `i32` page-header overflow.
+const MAX_EMPTY_ARRAY_PREFIX_LEVELS: usize = 1024;
+
 /// For a zero-element array, returns `(k, count)` where `k` is the index of
 /// the first zero dimension and `count` is the product of `shape[..k]`
-/// (or 1 when `k == 0`).
+/// (or 1 when `k == 0`). Collapses to `(0, 1)` if the product overflows
+/// `usize` or exceeds [`MAX_EMPTY_ARRAY_PREFIX_LEVELS`].
 #[inline]
 fn empty_array_prefix(shape: &[i32]) -> (usize, usize) {
     let mut count = 1usize;
@@ -221,9 +229,12 @@ fn empty_array_prefix(shape: &[i32]) -> (usize, usize) {
         if dim <= 0 {
             return (i, count);
         }
-        count *= dim as usize;
+        match count.checked_mul(dim as usize) {
+            Some(next) if next <= MAX_EMPTY_ARRAY_PREFIX_LEVELS => count = next,
+            _ => return (0, 1),
+        }
     }
-    (shape.len(), count)
+    (0, 1)
 }
 
 // Def-level iterator used only when a page contains nested empty ND arrays (e.g. [2, 0]).
@@ -324,20 +335,29 @@ pub fn array_to_page(
     let mut num_values = column_top;
     let mut has_nested_empty = false;
     for entry in aux.iter() {
-        if let Some((shape, arr_data)) = parser.get_array_data(entry) {
+        let add = if let Some((shape, arr_data)) = parser.get_array_data(entry) {
             if arr_data.is_empty() {
                 let (k, count) = empty_array_prefix(shape);
                 if k > 0 {
                     has_nested_empty = true;
                 }
-                num_values += count;
+                count
             } else {
-                num_values += arr_data.len();
+                arr_data.len()
             }
         } else {
             null_count += 1;
-            num_values += 1;
-        }
+            1
+        };
+        num_values = num_values
+            .checked_add(add)
+            .ok_or_else(|| fmt_err!(InvalidLayout, "array page level count overflow"))?;
+    }
+    if i32::try_from(num_values).is_err() {
+        return Err(fmt_err!(
+            InvalidLayout,
+            "array page num_values {num_values} exceeds i32::MAX"
+        ));
     }
 
     let max_rep_level = dim as u32;
@@ -516,16 +536,22 @@ fn build_array_page(
     options: WriteOptions,
     encoding: Encoding,
 ) -> ParquetResult<DataPage> {
+    let num_values_i32 = i32::try_from(num_values).map_err(|_| {
+        fmt_err!(
+            InvalidLayout,
+            "array page num_values {num_values} exceeds i32::MAX"
+        )
+    })?;
     let header = match options.version {
         Version::V1 => DataPageHeader::V1(DataPageHeaderV1 {
-            num_values: num_values as i32,
+            num_values: num_values_i32,
             encoding: encoding.into(),
             definition_level_encoding: Encoding::Rle.into(),
             repetition_level_encoding: Encoding::Rle.into(),
             statistics,
         }),
         Version::V2 => DataPageHeader::V2(DataPageHeaderV2 {
-            num_values: num_values as i32,
+            num_values: num_values_i32,
             encoding: encoding.into(),
             num_nulls: null_count as i32,
             num_rows: num_rows as i32,
@@ -1486,6 +1512,158 @@ mod tests {
                     (vec![0, 1], vec![2, 2]),
                     (vec![0, 2, 2, 1, 2, 2], vec![3, 3, 3, 3, 3, 3]),
                 ]
+            );
+        }
+
+        // 2D with column_top > 0 and nested empty shapes ([1, 0], [2, 0]).
+        {
+            let mut data = Vec::new();
+            let mut aux = Vec::new();
+            make_row(&[1, 0], &mut data, &mut aux);
+            make_row(&[2, 0], &mut data, &mut aux);
+
+            let mut pt = PrimitiveType::from_physical("element".to_string(), PhysicalType::Double);
+            pt.field_info.repetition = Repetition::Optional;
+            let Page::Data(page) = array_to_page(pt, 2, &aux, &data, 2, options, Encoding::Plain)?
+            else {
+                panic!("expected DataPage");
+            };
+            let DataPageHeader::V2(hdr) = page.header() else {
+                panic!("expected V2 header");
+            };
+            assert_eq!(hdr.num_rows, 4);
+            assert_eq!(hdr.num_values, 2 + 1 + 2);
+            let rep_len = hdr.repetition_levels_byte_length as usize;
+            let def_len = hdr.definition_levels_byte_length as usize;
+            let buf = page.buffer();
+            let mut iter = LevelsIterator::try_new(
+                hdr.num_values as usize,
+                2,
+                4,
+                &buf[..rep_len],
+                &buf[rep_len..rep_len + def_len],
+            )?;
+            assert_eq!(
+                collect_levels(&mut iter)?,
+                vec![
+                    (vec![0], vec![0]),
+                    (vec![0], vec![0]),
+                    (vec![0], vec![2]),
+                    (vec![0, 1], vec![2, 2]),
+                ]
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_array_to_page_caps_overflowing_and_large_empty_nd_shapes() -> ParquetResult<()> {
+        use parquet2::schema::types::PhysicalType;
+        use parquet2::schema::Repetition;
+
+        let options = WriteOptions {
+            write_statistics: false,
+            compression: CompressionOptions::Uncompressed,
+            version: Version::V2,
+            row_group_size: None,
+            data_page_size: None,
+            raw_array_encoding: false,
+            bloom_filter_fpp: 0.01,
+            min_compression_ratio: 0.0,
+        };
+
+        let make_row =
+            |shape: &[i32], elems: &[f64], data: &mut Vec<u8>, aux: &mut Vec<[u8; 16]>| {
+                let offset = data.len();
+                for &d in shape {
+                    data.extend_from_slice(&d.to_le_bytes());
+                }
+                if !shape.len().is_multiple_of(2) {
+                    data.extend_from_slice(&0i32.to_le_bytes());
+                }
+                for &v in elems {
+                    data.extend_from_slice(&v.to_le_bytes());
+                }
+                let size = data.len() - offset;
+                let mut entry = [0u8; 16];
+                entry[0..8].copy_from_slice(&(offset as u64).to_le_bytes());
+                entry[8..16].copy_from_slice(&(size as u64).to_le_bytes());
+                aux.push(entry);
+            };
+
+        // 4D empty array whose leading dimensions multiply to 2^66 (overflows usize to 0 in release)
+        // followed by a normal 4D row: must neither panic nor drop Row 0.
+        {
+            let mut data = Vec::new();
+            let mut aux = Vec::new();
+            make_row(
+                &[4_194_304, 4_194_304, 4_194_304, 0],
+                &[],
+                &mut data,
+                &mut aux,
+            );
+            make_row(&[1, 1, 1, 1], &[1.0], &mut data, &mut aux);
+
+            let mut pt = PrimitiveType::from_physical("element".to_string(), PhysicalType::Double);
+            pt.field_info.repetition = Repetition::Optional;
+            let Page::Data(page) = array_to_page(pt, 4, &aux, &data, 0, options, Encoding::Plain)?
+            else {
+                panic!("expected DataPage");
+            };
+            let DataPageHeader::V2(hdr) = page.header() else {
+                panic!("expected V2 header");
+            };
+            assert_eq!(hdr.num_rows, 2);
+            assert_eq!(hdr.num_values, 2);
+            let rep_len = hdr.repetition_levels_byte_length as usize;
+            let def_len = hdr.definition_levels_byte_length as usize;
+            let buf = page.buffer();
+            let mut iter = LevelsIterator::try_new(
+                hdr.num_values as usize,
+                4,
+                6,
+                &buf[..rep_len],
+                &buf[rep_len..rep_len + def_len],
+            )?;
+            assert_eq!(
+                collect_levels(&mut iter)?,
+                vec![(vec![0], vec![1]), (vec![0], vec![6])]
+            );
+        }
+
+        // Large empty prefix (> MAX_EMPTY_ARRAY_PREFIX_LEVELS) collapses to (0, 1) without OOM,
+        // while small shapes in the same page retain their leading dimensions.
+        {
+            let mut data = Vec::new();
+            let mut aux = Vec::new();
+            make_row(&[10_000_000, 0], &[], &mut data, &mut aux);
+            make_row(&[2, 0], &[], &mut data, &mut aux);
+
+            let mut pt = PrimitiveType::from_physical("element".to_string(), PhysicalType::Double);
+            pt.field_info.repetition = Repetition::Optional;
+            let Page::Data(page) = array_to_page(pt, 2, &aux, &data, 0, options, Encoding::Plain)?
+            else {
+                panic!("expected DataPage");
+            };
+            let DataPageHeader::V2(hdr) = page.header() else {
+                panic!("expected V2 header");
+            };
+            assert_eq!(hdr.num_rows, 2);
+            assert_eq!(hdr.num_values, 3);
+            let rep_len = hdr.repetition_levels_byte_length as usize;
+            let def_len = hdr.definition_levels_byte_length as usize;
+            let buf = page.buffer();
+            let mut iter = LevelsIterator::try_new(
+                hdr.num_values as usize,
+                2,
+                4,
+                &buf[..rep_len],
+                &buf[rep_len..rep_len + def_len],
+            )?;
+            assert_eq!(
+                collect_levels(&mut iter)?,
+                vec![(vec![0], vec![1]), (vec![0, 1], vec![2, 2])]
             );
         }
 

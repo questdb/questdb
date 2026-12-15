@@ -2530,7 +2530,9 @@ impl ParquetDecoder {
                         }
                         page_row_start = page_end;
                     } else {
-                        if page_row_start >= row_group_hi {
+                        if page_row_start >= row_group_hi
+                            || (!FILL_NULLS && filter_idx >= filter_count)
+                        {
                             break;
                         }
 
@@ -2620,6 +2622,9 @@ impl ParquetDecoder {
                             })?;
                         }
                         page_row_start = page_end;
+                        if !FILL_NULLS && filter_idx >= filter_count {
+                            break;
+                        }
                     }
                 }
             };

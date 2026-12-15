@@ -43,6 +43,12 @@ pub(super) fn decode_array_page_filtered<T: DataPageSlicer, const FILL_NULLS: bo
     let max_rep_level = page.descriptor.max_rep_level;
     let max_def_level = page.descriptor.max_def_level;
 
+    if max_rep_level < 1 {
+        return Err(fmt_err!(
+            InvalidLayout,
+            "invalid array max repetition level {max_rep_level}"
+        ));
+    }
     if max_rep_level > ARRAY_NDIMS_LIMIT as i16 {
         return Err(fmt_err!(
             Unsupported,
@@ -215,6 +221,12 @@ pub(super) fn decode_array_page<T: DataPageSlicer>(
     let max_rep_level = page.descriptor.max_rep_level;
     let max_def_level = page.descriptor.max_def_level;
 
+    if max_rep_level < 1 {
+        return Err(fmt_err!(
+            InvalidLayout,
+            "invalid array max repetition level {max_rep_level}"
+        ));
+    }
     if max_rep_level > ARRAY_NDIMS_LIMIT as i16 {
         return Err(fmt_err!(
             Unsupported,
@@ -1388,5 +1400,132 @@ mod tests {
         assert_eq!(dims.iter().product::<u32>(), 0);
         drop(bufs);
         assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn decode_foreign_3d_empty_and_2d_empty_plus_null_leaf() {
+        let tas = TestAllocatorState::new();
+
+        // DuckDB/Arrow fully-nullable 3D LIST (max_rep = 3, max_def = 7):
+        //   0: []             -> (0, 1) -> [0, 0, 0]
+        //   1: [[]]           -> (0, 3) -> [1, 0, 0]
+        //   2: [[[]]]         -> (0, 5) -> [1, 1, 0]
+        //   3: [[[], []]]     -> (0, 5), (2, 5) -> [1, 2, 0]
+        {
+            let rep = [0u32, 0, 0, 0, 2];
+            let def = [1u32, 3, 5, 5, 5];
+            let mut rep_buf = Vec::new();
+            let mut def_buf = Vec::new();
+            encode_u32(&mut rep_buf, rep.into_iter(), rep.len(), get_bit_width(3)).unwrap();
+            encode_u32(&mut def_buf, def.into_iter(), def.len(), get_bit_width(7)).unwrap();
+            let mut levels = LevelsIterator::try_new(rep.len(), 3, 7, &rep_buf, &def_buf).unwrap();
+            let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+            let empty: &[u8] = &[];
+            let mut slicer = DataPageFixedSlicer::<8>::new(empty, 0);
+            decode_array_rows_generic(&mut levels, 3, 7, 0, 4, &mut slicer, &mut bufs).unwrap();
+
+            assert_eq!(bufs.aux_vec.len(), 4 * ARRAY_AUX_SIZE);
+            let shape_3d = |row: usize| -> [u32; 3] {
+                let base = row * ARRAY_AUX_SIZE;
+                let off =
+                    u64::from_le_bytes(bufs.aux_vec[base..base + 8].try_into().unwrap()) as usize;
+                let len = u64::from_le_bytes(bufs.aux_vec[base + 8..base + 16].try_into().unwrap())
+                    as usize;
+                assert_eq!(len, 16);
+                [
+                    u32::from_le_bytes(bufs.data_vec[off..off + 4].try_into().unwrap()),
+                    u32::from_le_bytes(bufs.data_vec[off + 4..off + 8].try_into().unwrap()),
+                    u32::from_le_bytes(bufs.data_vec[off + 8..off + 12].try_into().unwrap()),
+                ]
+            };
+            assert_eq!(shape_3d(0), [0, 0, 0]);
+            assert_eq!(shape_3d(1), [1, 0, 0]);
+            assert_eq!(shape_3d(2), [1, 1, 0]);
+            assert_eq!(shape_3d(3), [1, 2, 0]);
+        }
+
+        // DuckDB/Arrow fully-nullable 2D LIST (max_rep = 2, max_def = 5):
+        //   row [[], [NULL]] -> (0, 3), (1, 4): first entry has no leaf, second has null leaf.
+        {
+            let rep = [0u32, 1];
+            let def = [3u32, 4];
+            let mut rep_buf = Vec::new();
+            let mut def_buf = Vec::new();
+            encode_u32(&mut rep_buf, rep.into_iter(), rep.len(), get_bit_width(2)).unwrap();
+            encode_u32(&mut def_buf, def.into_iter(), def.len(), get_bit_width(5)).unwrap();
+            let mut levels = LevelsIterator::try_new(rep.len(), 2, 5, &rep_buf, &def_buf).unwrap();
+            let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+            let empty: &[u8] = &[];
+            let mut slicer = DataPageFixedSlicer::<8>::new(empty, 0);
+            decode_array_rows_2d(&mut levels, 5, 0, 1, &mut slicer, &mut bufs).unwrap();
+
+            assert_eq!(bufs.aux_vec.len(), ARRAY_AUX_SIZE);
+            let len = u64::from_le_bytes(bufs.aux_vec[8..16].try_into().unwrap()) as usize;
+            assert_eq!(len, 24); // 8-byte shape [2, 1] + 2 NaN f64s
+            assert_eq!(
+                u32::from_le_bytes(bufs.data_vec[0..4].try_into().unwrap()),
+                2
+            );
+            assert_eq!(
+                u32::from_le_bytes(bufs.data_vec[4..8].try_into().unwrap()),
+                1
+            );
+            assert!(f64::from_le_bytes(bufs.data_vec[8..16].try_into().unwrap()).is_nan());
+            assert!(f64::from_le_bytes(bufs.data_vec[16..24].try_into().unwrap()).is_nan());
+        }
+
+        assert_eq!(tas.rss_mem_used(), 0);
+    }
+
+    #[test]
+    fn decode_array_page_rejects_zero_max_rep_level() {
+        use parquet2::metadata::Descriptor;
+        use parquet2::page::{DataPageHeader, DataPageHeaderV2};
+        use parquet2::schema::types::{PhysicalType, PrimitiveType};
+
+        let tas = TestAllocatorState::new();
+        let header = DataPageHeader::V2(DataPageHeaderV2 {
+            num_values: 1,
+            encoding: parquet2::encoding::Encoding::Plain.into(),
+            num_nulls: 0,
+            num_rows: 1,
+            definition_levels_byte_length: 0,
+            repetition_levels_byte_length: 0,
+            is_compressed: Some(false),
+            statistics: None,
+        });
+        let descriptor = Descriptor {
+            primitive_type: PrimitiveType::from_physical("a".to_string(), PhysicalType::Double),
+            max_def_level: 4,
+            max_rep_level: 0,
+        };
+        let page = DataPage {
+            header: &header,
+            descriptor: &descriptor,
+            buffer: &[],
+        };
+        let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+        let empty: &[u8] = &[];
+        let mut slicer = DataPageFixedSlicer::<8>::new(empty, 0);
+        let err = decode_array_page(&page, 0, 1, &mut slicer, &mut bufs)
+            .expect_err("max_rep_level == 0 must return InvalidLayout");
+        assert!(matches!(err.reason(), ParquetErrorReason::InvalidLayout));
+
+        let err_filtered = decode_array_page_filtered::<_, false>(
+            &page,
+            0,
+            1,
+            0,
+            0,
+            1,
+            &[0],
+            &mut slicer,
+            &mut bufs,
+        )
+        .expect_err("filtered max_rep_level == 0 must return InvalidLayout");
+        assert!(matches!(
+            err_filtered.reason(),
+            ParquetErrorReason::InvalidLayout
+        ));
     }
 }

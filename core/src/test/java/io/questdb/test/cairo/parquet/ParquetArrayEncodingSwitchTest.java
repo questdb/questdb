@@ -62,6 +62,12 @@ public class ParquetArrayEncodingSwitchTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testO3RewriteAfterAddColumnWhenRawArrayEncodingMatches() throws Exception {
+        testO3RewriteAfterAddColumn(false, false);
+        testO3RewriteAfterAddColumn(true, true);
+    }
+
+    @Test
     public void testO3RewriteAfterDropColumnWhenRawArrayEncodingFlipped() throws Exception {
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_RAW_ARRAY_ENCODING_ENABLED, "true");
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4);
@@ -199,6 +205,7 @@ public class ParquetArrayEncodingSwitchTest extends AbstractCairoTest {
 
             setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_RAW_ARRAY_ENCODING_ENABLED, String.valueOf(afterRaw));
             execute("ALTER TABLE " + table + " ADD COLUMN k INT");
+            execute("ALTER TABLE " + table + " ADD COLUMN arr_new DOUBLE[]");
             drainWalQueue();
 
             // O3 row inside row group 2 merges that group while row groups 0 and 1 are untouched by the O3 batch.

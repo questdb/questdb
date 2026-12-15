@@ -237,12 +237,15 @@ mod tests {
 
     #[test]
     fn read_prefers_qdb_meta_id_over_parquet_field_id() {
+        use crate::parquet::qdb_metadata::{QdbMeta, QDB_META_KEY};
+        use parquet2::read::read_metadata_with_size;
+
         let tas = TestAllocatorState::new();
         let allocator = tas.allocator();
 
-        // A single INT column. The writer stamps its id (4) into BOTH the
-        // parquet field_id and the QdbMeta id, so a freshly written file has
-        // them equal.
+        // A single INT column. ParquetWriter now omits parquet field_id, so we
+        // stamp a synthetic conflicting field_id = Some(4) into the thrift schema
+        // while setting QdbMeta id = Some(9) to prove QdbMeta takes precedence.
         let row_count = 4;
         let (_buff, column) =
             create_fix_column(4, row_count, ColumnType::new(ColumnTypeTag::Int, 0), 4, "c");
@@ -253,23 +256,33 @@ mod tests {
             .with_statistics(false)
             .finish(partition)
             .expect("parquet writer");
-        let mut bytes = buf.into_inner();
+        let raw_bytes = buf.into_inner();
+        let len = raw_bytes.len();
+        let meta_len = i32::from_le_bytes(raw_bytes[len - 8..len - 4].try_into().unwrap()) as usize;
+        let mut thrift = read_metadata_with_size(&mut Cursor::new(&raw_bytes), len as u64)
+            .unwrap()
+            .into_thrift();
 
-        // Rewrite ONLY the QdbMeta column id (4 -> 9) in the footer JSON, leaving
-        // the parquet field_id at 4. The single-digit edit preserves the thrift
-        // string length. A correct reader now reports 9, proving it prefers the
-        // QdbMeta id over the field_id.
-        let needle = b"\"id\":4";
-        let occurrences = bytes.windows(needle.len()).filter(|w| *w == needle).count();
-        assert_eq!(
-            occurrences, 1,
-            "expected exactly one QdbMeta id token to patch"
-        );
-        let pos = bytes
-            .windows(needle.len())
-            .position(|w| w == needle)
-            .unwrap();
-        bytes[pos + needle.len() - 1] = b'9';
+        let col_elem = thrift
+            .schema
+            .iter_mut()
+            .find(|e| e.name == "c")
+            .expect("column c");
+        col_elem.field_id = Some(4);
+        assert_eq!(col_elem.field_id, Some(4));
+
+        if let Some(kvs) = thrift.key_value_metadata.as_mut() {
+            let kv = kvs
+                .iter_mut()
+                .find(|kv| kv.key == QDB_META_KEY)
+                .expect("questdb metadata");
+            let mut qdb_meta = QdbMeta::deserialize(kv.value.as_ref().unwrap()).unwrap();
+            qdb_meta.schema[0].id = Some(9);
+            kv.value = Some(qdb_meta.serialize().unwrap());
+        }
+
+        let mut bytes = raw_bytes[..len - 8 - meta_len].to_vec();
+        parquet2::write::end_file(&mut bytes, &thrift).unwrap();
 
         let mut temp_file = NamedTempFile::new().expect("Failed to create temp file");
         temp_file
@@ -283,8 +296,6 @@ mod tests {
         assert_eq!(meta.columns.len(), 1);
         // The QdbMeta id (9) wins over the parquet field_id (4).
         assert_eq!(meta.columns[0].id, 9);
-        // The QdbMeta still parses, so the column type is recovered: the patch
-        // diverged the id without corrupting the metadata.
         assert_eq!(
             meta.columns[0].column_type.unwrap(),
             ColumnType::new(ColumnTypeTag::Int, 0)
