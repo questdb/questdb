@@ -43,7 +43,6 @@ import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.ops.CreateTableOperationFuture;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.log.Log;
@@ -72,6 +71,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Lock;
 
 import static org.junit.Assert.*;
 
@@ -457,6 +457,71 @@ public class CreateTableTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateTableAfterDropBusyWhileRoleSwitchWaits() throws Exception {
+        // pg-wire and HTTP run DDL under the role-switch read lock. A CREATE that waits there for the pools of a dropped
+        // table's directory fails as busy as soon as a role switch, such as a demote, waits for the write lock: the
+        // switch, and every fenced commit queued behind it, would otherwise wait for the pools too. The engine's clock
+        // stands still, so the CREATE's own timeout never ends the wait.
+        assertMemoryLeak(() -> {
+            final long createThread = Thread.currentThread().threadId();
+            final TableToken droppedToken = createAndDropNonWalTable();
+            final CountDownLatch release = new CountDownLatch(1);
+            final AtomicReference<Throwable> holderError = new AtomicReference<>();
+            final Thread holder = startPoolsHolder(droppedToken, release, holderError);
+            final CountDownLatch isWaiting = new CountDownLatch(1);
+            final AtomicBoolean isSwitched = new AtomicBoolean();
+            final AtomicReference<Throwable> switchError = new AtomicReference<>();
+            final Thread roleSwitch = new Thread(() -> {
+                try {
+                    assertTrue(isWaiting.await(30, TimeUnit.SECONDS));
+                    final Lock writeLock = engine.getRoleSwitchWriteLock();
+                    if (writeLock.tryLock(30, TimeUnit.SECONDS)) {
+                        isSwitched.set(true);
+                        writeLock.unlock();
+                    }
+                } catch (Throwable th) {
+                    switchError.set(th);
+                } finally {
+                    // ends a CREATE that kept waiting past the role switch
+                    release.countDown();
+                }
+            }, "role-switch");
+            roleSwitch.start();
+            engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
+                if (event == PoolListener.EV_LOCK_BUSY && thread == createThread && Chars.equals(tableToken.getTableName(), "t")) {
+                    isWaiting.countDown();
+                }
+            });
+            setEngineMillis(0);
+            final Lock readLock = engine.getRoleSwitchReadLock();
+            readLock.lock();
+            try {
+                assertExceptionNoLeakCheck("CREATE TABLE t (x INT)", 13, "table busy [reason=busyTableReaderMetaPool]");
+            } finally {
+                readLock.unlock();
+                engine.setPoolListener(null);
+                setEngineMillis(-1);
+                isWaiting.countDown();
+                roleSwitch.join();
+                holder.join();
+            }
+            assertNull(holderError.get());
+            assertNull(switchError.get());
+            assertTrue("the role switch did not get the write lock", isSwitched.get());
+            assertNull(engine.getTableTokenIfExists("t"));
+            execute("CREATE TABLE t (x INT)");
+            assertQuery("SELECT count() FROM t")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            0
+                            """);
+        });
+    }
+
+    @Test
     public void testCreateTableAfterDropKeepsNameFromRacingCreate() throws Exception {
         // A CTAS IF NOT EXISTS of the name of a dropped non-WAL table waits for the pools of the table's directory,
         // while another session creates a WAL table of the name, whose directory is its own. The CTAS keeps the name
@@ -599,16 +664,23 @@ public class CreateTableTest extends AbstractCairoTest {
                     if (event == PoolListener.EV_LOCK_BUSY && thread == createThread && Chars.equals(tableToken.getTableName(), "t")) {
                         switch (busyCount.incrementAndGet()) {
                             case 1 -> isWaiting.countDown();
-                            // the CREATE has slept 1 + 2 + 4 + 8 + 16 ms between its attempts
-                            case 6 -> release.countDown();
+                            // the CREATE has slept 1 + 2 + 4 + 8 + 16 ms between its attempts, and its next attempt
+                            // finds the pools free
+                            case 6 -> {
+                                release.countDown();
+                                TestUtils.unchecked(() -> holder.join());
+                            }
                         }
                     }
                 });
+                // the clock stands still, so the spin lock timeout cannot end the wait before the pools are free
+                setEngineMillis(0);
                 try {
                     execute(create);
                 } finally {
                     isCreateDone.set(true);
                     engine.setPoolListener(null);
+                    setEngineMillis(-1);
                     isWaiting.countDown();
                     release.countDown();
                     holder.join();
@@ -645,7 +717,12 @@ public class CreateTableTest extends AbstractCairoTest {
                     if (event == PoolListener.EV_LOCK_BUSY && thread == createThread && Chars.equals(tableToken.getTableName(), "t")) {
                         switch (busyCount.incrementAndGet()) {
                             case 2 -> setEngineMillis(spinLockTimeout);
-                            case 3 -> release.countDown();
+                            case 3 -> {
+                                // The CREATE holds no pool here: a busy attempt fails at the table metadata pool,
+                                // which it locks first. Its next attempt, 4 ms on, finds the pools free.
+                                release.countDown();
+                                TestUtils.unchecked(() -> holder.join());
+                            }
                         }
                     }
                 });
@@ -1395,14 +1472,7 @@ public class CreateTableTest extends AbstractCairoTest {
         // the CREATE checked the name before another session made the table
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (x INT)");
-            try (
-                    SqlExecutionContextImpl staleContext = new SqlExecutionContextImpl(engine, 1) {
-                        @Override
-                        public int getTableStatus(Path path, CharSequence tableName) {
-                            return TableUtils.TABLE_DOES_NOT_EXIST;
-                        }
-                    }.with(sqlExecutionContext.getSecurityContext(), bindVariableService)
-            ) {
+            try (SqlExecutionContext staleContext = newContextMissing("t")) {
                 for (String create : new String[]{"CREATE TABLE t (x INT)", "CREATE TABLE t AS (SELECT x::INT x FROM long_sequence(3))"}) {
                     try {
                         execute(create, staleContext);

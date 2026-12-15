@@ -6038,6 +6038,10 @@ public class CairoEngine implements Closeable, WriterSource {
      * until opening the table fails. Retries a busy lock with a growing sleep, because every failed pool lock logs,
      * for at most the spin lock timeout. The caller keeps the name throughout, so that no other session makes a table
      * of that name in the meantime.
+     * <p>
+     * Stops retrying as soon as a role switch, such as a demote, waits for the role-switch read lock that the calling
+     * execution holds, as pg-wire and HTTP run DDL, see {@link #isRoleSwitchWaitingForCurrentReadHold()}: the switch,
+     * and every fenced commit queued behind it, would otherwise wait for the pools too.
      *
      * @return null when the pools are locked, or the reason of the last failed attempt
      */
@@ -6047,7 +6051,7 @@ public class CairoEngine implements Closeable, WriterSource {
         long sleepMillis = 1;
         while (true) {
             final String lockedReason = lockAll(tableToken, "createTable", true);
-            if (lockedReason == null || clock.getTicks() > deadline) {
+            if (lockedReason == null || clock.getTicks() > deadline || isRoleSwitchWaitingForCurrentReadHold()) {
                 return lockedReason;
             }
             Os.sleep(sleepMillis);
