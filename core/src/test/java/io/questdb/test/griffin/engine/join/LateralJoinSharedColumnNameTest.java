@@ -354,7 +354,7 @@ public class LateralJoinSharedColumnNameTest extends AbstractCairoTest {
             assertQuery("SELECT o.id oid, l.* FROM wo o JOIN LATERAL"
                     + " (SELECT * FROM wa a JOIN wb b ON b.x = a.x WHERE a.x = o.k AND b.id > o.k) l ORDER BY 1, 2")
                     .noLeakCheck()
-                    .withPlanContaining("Filter filter: a.x<b.id")
+                    .withPlanContaining("Hash Join Light\n", "filter: b.x<b.id")
                     .expectSize()
                     .returns("""
                             oid\tid\tx\tid1\tx1

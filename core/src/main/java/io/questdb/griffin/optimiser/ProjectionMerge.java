@@ -433,35 +433,26 @@ final class ProjectionMerge implements OptimiserPass {
         final ObjList<BoundExpression> expressions = project.getExpressions();
         final ObjList<BoundExpression> innerExpressions = inner.getExpressions();
         final OutputSchema innerOutput = inner.getOutput();
+        tmpIds.clear();
         for (int i = 0, n = expressions.size(); i < n; i++) {
             final BoundExpression expression = expressions.getQuick(i);
             if (expression instanceof ColumnExpression column) {
                 final int index = innerOutput.getColumnIndexById(column.getColumnId());
                 if (index < 0 || !(innerExpressions.getQuick(index) instanceof ColumnExpression)
-                        && (column.isCast() || column.getDataType() != innerExpressions.getQuick(index).getDataType())) {
+                        && (column.isCast() || column.getDataType() != innerExpressions.getQuick(index).getDataType() || !tmpIds.add(column.getColumnId()))) {
                     return false;
                 }
             } else if (!readsPassedColumns(expression, inner)) {
                 return false;
             }
         }
-        boolean hasDroppedValue = false;
-        for (int k = 0, m = innerExpressions.size(); k < m; k++) {
-            if (!(innerExpressions.getQuick(k) instanceof ColumnExpression)) {
-                final int columnId = innerOutput.getColumnId(k);
-                int references = 0;
-                for (int i = 0, n = expressions.size(); i < n; i++) {
-                    if (expressions.getQuick(i) instanceof ColumnExpression column && column.getColumnId() == columnId) {
-                        references++;
-                    }
-                }
-                if (references > 1) {
-                    return false;
-                }
-                hasDroppedValue |= references == 0;
+        int computedCount = 0;
+        for (int i = 0, n = innerExpressions.size(); i < n; i++) {
+            if (!(innerExpressions.getQuick(i) instanceof ColumnExpression)) {
+                computedCount++;
             }
         }
-        if (hasDroppedValue) {
+        if (tmpIds.size() < computedCount) {
             final OutputSchema input = inner.getChild().getOutput();
             for (int i = 0, n = innerExpressions.size(); i < n; i++) {
                 if (!LogicalPlans.readsOnly(innerExpressions.getQuick(i), input)) {
