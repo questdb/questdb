@@ -1441,7 +1441,9 @@ public class PostingIndexWriter implements IndexWriter {
         return valueMemSize;
     }
 
-    /** Whether this writer still holds the table writer's save point callback. */
+    /**
+     * Whether this writer still holds the table writer's save point callback.
+     */
     @TestOnly
     public boolean hasSealSavePointCallbackForTesting() {
         return isSealCoveredBySavePoint != SEAL_NOT_COVERED;
