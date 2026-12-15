@@ -120,6 +120,12 @@ public class SymbolIndexRowCursorFactory implements SymbolFunctionRowCursorFacto
         return symbolFunction == null || symbolFunction.isStableWithinExecution();
     }
 
+    // the key is fixed when the factory is built
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return true;
+    }
+
     @Override
     public boolean isUsingIndex() {
         return true;

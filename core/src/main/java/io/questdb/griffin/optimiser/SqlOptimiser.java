@@ -33,6 +33,7 @@ import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TableFunctionSources;
+import io.questdb.griffin.bind.OuterJoinReduction;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ColumnExpression;
@@ -84,6 +85,8 @@ public final class SqlOptimiser implements Mutable {
     private final IntHashSet columnIds;
     private final OptimiserContext context;
     private final FilterPushdown filterPushdown;
+    private final NullRowEvaluator nullRowEvaluator;
+    private final WrittenOrderReduction outerJoinReduction;
     private final OperatorPlanning operatorPlanning;
     private final ObjList<OptimiserPass> passes = new ObjList<>(16);
     private final ColumnExpression tmpColumn = new ColumnExpression();
@@ -138,6 +141,7 @@ public final class SqlOptimiser implements Mutable {
         final IntIntHashMap substitution = temporaries.idMap;
         final UniqueColumnNames takenNames = temporaries.uniqueNames;
         context = new OptimiserContext(rewriter, callBinder, functionSources, planNodes, planTables, characterStore);
+        nullRowEvaluator = new NullRowEvaluator(context);
         final ObjectPool<ConstantExpression> constants = planNodes.constants;
         final ObjectPool<FilterPlan> filters = planNodes.filters;
         final ObjectPool<LimitPlan> limits = planNodes.limits;
@@ -146,18 +150,22 @@ public final class SqlOptimiser implements Mutable {
         final ColumnReads columnReads = new ColumnReads();
         final LogicalPlanCopier copier = new LogicalPlanCopier(context, planNodes, new IntIntHashMap());
         passes.add(new SampleByLowering(context, planNodes, characterStore, takenNames));
-        passes.add(new JoinOrdering(context, columnReads, filters, new JoinOrderSolver(context, planNodes, columnIds, tmpIndexes, tmpValues, tmpSlaveKeys, tmpKeys,
+        final JoinOrdering joinOrdering = new JoinOrdering(context, columnReads, filters, new JoinOrderSolver(context, planNodes, columnIds, tmpIndexes, tmpValues, tmpSlaveKeys, tmpKeys,
                 tmpOrder, tmpPending, temporaries.readyInputs, temporaries.joinChildren, temporaries.joinChildrenPool, temporaries.joinTypes,
-                temporaries.joinDependencies, temporaries.longs), tmpConjuncts));
+                temporaries.joinDependencies, temporaries.longs), tmpConjuncts);
+        passes.add(joinOrdering);
+        final AggregateInputOrder aggregateInputOrder = new AggregateInputOrder();
+        filterPushdown = new FilterPushdown(context, aggregateInputOrder, nullRowEvaluator, tmpExpressions, filters, tmpColumnMap,
+                tmpSlaveKeys, tmpValues, tmpPairs, tmpConjuncts);
+        outerJoinReduction = new WrittenOrderReduction(context, joinOrdering, filterPushdown);
+        final ProjectionMerge projectionMerge = new ProjectionMerge(context, tmpProjectionIds);
+        passes.add(new LateralBodySimplification(filterPushdown, projectionMerge));
         passes.add(new Decorrelation(context, planNodes, copier, characterStore, tmpConjuncts, tmpIndexes, tmpValues,
                 tmpKeys, tmpSlaveKeys, tmpOrder, tmpPending, tmpPairs, tmpPlans, tmpSchema, tmpSteps, substitution, tmpColumnMap, takenNames, planReadIds));
-        final AggregateInputOrder aggregateInputOrder = new AggregateInputOrder();
-        final ProjectionMerge projectionMerge = new ProjectionMerge(context, tmpProjectionIds);
         passes.add(new SumNormalisation(context, characterStore, takenNames, tmpKeys, columnIds, substitution, tmpSlaveKeys, tmpIndexes, tmpValues));
         passes.add(new AggregateRewrite(context, projectionMerge, tmpProjection, tmpColumn, tmpKeys));
-        filterPushdown = new FilterPushdown(context, aggregateInputOrder, tmpExpressions, filters, tmpColumnMap,
-                tmpSlaveKeys, tmpValues, tmpPairs, tmpConjuncts);
         passes.add(filterPushdown);
+        passes.add(new NullExtendedFilterCopy(context, filterPushdown, nullRowEvaluator, filters));
         // Inlining copies a source after placement moved its filters into it.
         passes.add(new SourceReadInlining(context, planNodes, copier, columnReads, filterPushdown));
         // Nesting comes before pruning, which fills the read sets of the join steps that nesting builds.
@@ -171,6 +179,7 @@ public final class SqlOptimiser implements Mutable {
         // The endpoint LIMIT reads the input that the merge leaves, a table read through at most a filter.
         passes.add(new TimestampEndpointLimit(constants, limits, sorts));
         passes.add(new NegativeLimitReversal(constants, sorts, tmpIndexes, tmpPlans));
+        passes.add(new GuardedReadSplit(context, planNodes, copier));
         passes.add(new OrderPlanning(configuration, functionFactoryCache, columnIds));
         operatorPlanning = new OperatorPlanning(configuration, context, planNodes);
         accessPathPlanning = new AccessPathPlanning(configuration, context, operatorPlanning, tmpConjuncts, tmpExpressions, tmpKeys, tmpValues);
@@ -178,17 +187,25 @@ public final class SqlOptimiser implements Mutable {
 
     /**
      * Ends the statement: forgets its facts, see {@link #reset()}, and trims the room the passes keep to what the
-     * recent statements needed, see {@link FilterPushdown#endStatement()}. The compiler calls it when it clears.
+     * recent statements needed, see {@link NullRowEvaluator#clear()}. The compiler calls it when it clears.
      */
     @Override
     public void clear() {
         reset();
-        filterPushdown.endStatement();
+        nullRowEvaluator.clear();
     }
 
     @TestOnly
     public int getNullRowEvaluatorCapacity() {
-        return filterPushdown.getNullRowEvaluatorCapacity();
+        return nullRowEvaluator.getCapacity();
+    }
+
+    /**
+     * The decision binding asks for which outer inputs of a join the filters after them reduce, see
+     * {@link OuterJoinReduction}.
+     */
+    public OuterJoinReduction getOuterJoinReduction() {
+        return outerJoinReduction;
     }
 
     @TestOnly

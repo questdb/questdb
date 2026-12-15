@@ -274,6 +274,14 @@ public final class SqlBinder implements Mutable {
     }
 
     /**
+     * Sets the decision that reduces the outer inputs of each join the binder binds before it builds the join's
+     * graph, see {@link OuterJoinReduction}; null reduces none. {@link #clear()} leaves it as it is.
+     */
+    public void setOuterJoinReduction(@Nullable OuterJoinReduction outerJoinReduction) {
+        joinBinder.setOuterJoinReduction(outerJoinReduction);
+    }
+
+    /**
      * Makes the statements the binder binds, until the caller resets it, reject a bare name of their own select list
      * that names no column but a zero-argument function, as the SQL of a materialized view must call such a function
      * with parentheses, see {@link BindContext#promoteNoArgFunctions}. {@link #clear()} leaves it as it is.

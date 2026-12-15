@@ -45,7 +45,7 @@ import org.jetbrains.annotations.Nullable;
  * Iterates on slave factory in outer loop and on master factory in inner loop
  * and returns all row pairs matching filter plus all unmatched rows from slave factory.
  */
-public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory implements OuterJoinRecordSource {
+public class NestedLoopRightJoinRecordCursorFactory extends AbstractLegacyJoinRecordCursorFactory implements OuterJoinRecordSource {
     private NestedLoopRightRecordCursor cursor;
     private Function filter;
     private boolean isCursorOpened;

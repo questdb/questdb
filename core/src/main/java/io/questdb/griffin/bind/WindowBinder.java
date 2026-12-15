@@ -1014,16 +1014,19 @@ final class WindowBinder implements Mutable {
                 : -1;
     }
 
-    private boolean validateWindowAggregation(ExpressionNode expression) throws SqlException {
+    /**
+     * The position of the expression when it is itself a window call, -1 otherwise.
+     */
+    private int validateWindowAggregation(ExpressionNode expression) throws SqlException {
         if (expression.windowExpression != null) {
-            return true;
+            return expression.position;
         }
         final int position = findUnaggregatedWindowFunctionPosition(expression);
         if (position >= 0) {
             throw windowInAggregation(position);
         }
         validateAggregateOverWindow(expression);
-        return false;
+        return -1;
     }
 
     private void validateWindowClause(ExpressionNode expression, CharSequence name) throws SqlException {
@@ -1590,15 +1593,21 @@ final class WindowBinder implements Mutable {
      * Rejects window functions an aggregating block cannot evaluate.
      */
     void validateWindowAggregation(QueryModel model, QueryModel source) throws SqlException {
-        boolean hasTopLevelWindow = false;
+        int windowPosition = -1;
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
-            hasTopLevelWindow |= validateWindowAggregation(ctx.selectAst(model, i));
+            final int position = validateWindowAggregation(ctx.selectAst(model, i));
+            if (windowPosition < 0) {
+                windowPosition = position;
+            }
         }
         for (int i = 0, n = source.getOrderBy().size(); i < n; i++) {
-            hasTopLevelWindow |= validateWindowAggregation(source.getOrderBy().getQuick(i));
+            final int position = validateWindowAggregation(source.getOrderBy().getQuick(i));
+            if (windowPosition < 0) {
+                windowPosition = position;
+            }
         }
-        if (hasTopLevelWindow) {
-            throw windowInAggregation(0);
+        if (windowPosition >= 0) {
+            throw windowInAggregation(windowPosition);
         }
     }
 

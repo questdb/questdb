@@ -102,6 +102,16 @@ public interface RowCursorFactory extends Plannable, QuietCloseable {
     }
 
     /**
+     * The row cursor's part of {@link RecordCursorFactory#isStableAcrossRewinds()}: whether every pass over the
+     * frames of one open cursor selects the same rows. The record cursor prepares the row cursor factory once when it
+     * opens, so only what the row cursor evaluates for each row can change between passes. An unknown row cursor
+     * reports false.
+     */
+    default boolean isStableAcrossRewinds() {
+        return false;
+    }
+
+    /**
      * Indicates if the factory uses index
      *
      * @return true if the returned RowCursor is using an index, false otherwise

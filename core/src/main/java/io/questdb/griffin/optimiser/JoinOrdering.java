@@ -131,6 +131,36 @@ final class JoinOrdering implements OptimiserPass {
     }
 
     /**
+     * The ordered step of the join whose rows the conjunct of the graph at {@code residual} filters, see the class
+     * comment, 0 for the first input's; {@code hasBarriers} says whether the join has an outer or temporal step. The
+     * steps filter their rows with the conjuncts they take in the order of the graph.
+     */
+    int residualTarget(JoinPlan join, JoinGraph graph, int residual, boolean hasBarriers) {
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        final int last = ordered.size() - 1;
+        final BoundExpression conjunct = graph.getResiduals().getQuick(residual);
+        int target = lastOrderedInput(conjunct, join);
+        if (target < 0) {
+            return inputFreeTarget(hasBarriers, originPosition(graph, residual, join), last);
+        }
+        if (hasBarriers) {
+            final int origin = originPosition(graph, residual, join);
+            if (origin >= 0) {
+                if (!isTemporalAnchor(ordered, target, origin) || !LogicalPlans.hasSingleColumnSource(conjunct, join)) {
+                    target = Math.max(target, origin);
+                }
+            } else {
+                for (int k = target + 1; k <= last; k++) {
+                    if (ordered.getQuick(k).getJoinType().isMasterNulling()) {
+                        target = k;
+                    }
+                }
+            }
+        }
+        return target;
+    }
+
+    /**
      * The ordered step that a constant conjunct filters, see {@link #inputFreeTarget}. A false one stated in the ON
      * clause of an inner step empties the rows of every step up to the next RIGHT, FULL or SPLICE step, and filters the
      * last of them.
@@ -314,23 +344,7 @@ final class JoinOrdering implements OptimiserPass {
         final ObjList<BoundExpression> residuals = graph.getResiduals();
         for (int i = 0, n = residuals.size(); i < n; i++) {
             final BoundExpression residual = residuals.getQuick(i);
-            int target = lastOrderedInput(residual, join);
-            if (target < 0) {
-                target = inputFreeTarget(hasBarriers, originPosition(graph, i, join), last);
-            } else if (hasBarriers) {
-                final int origin = originPosition(graph, i, join);
-                if (origin >= 0) {
-                    if (!isTemporalAnchor(ordered, target, origin) || !LogicalPlans.hasSingleColumnSource(residual, join)) {
-                        target = Math.max(target, origin);
-                    }
-                } else {
-                    for (int k = target + 1; k <= last; k++) {
-                        if (ordered.getQuick(k).getJoinType().isMasterNulling()) {
-                            target = k;
-                        }
-                    }
-                }
-            }
+            final int target = residualTarget(join, graph, i, hasBarriers);
             placed.setQuick(target, context.getRewriter().combineConjunction(placed.getQuick(target), residual, residual.getPosition()));
         }
         final ObjList<BoundExpression> constantFilters = graph.getConstantFilters();

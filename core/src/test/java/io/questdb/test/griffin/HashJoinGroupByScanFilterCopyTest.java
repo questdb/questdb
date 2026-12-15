@@ -90,7 +90,8 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
             "INDEX TYPE POSTING EF",
             "INDEX TYPE POSTING INCLUDE (k, v)"
     };
-    // The plan of a query whose WHERE clause may accept NULL, which only the bind value decides.
+    // The plan of a query whose WHERE clause may accept NULL, which only the bind value decides: the build reads
+    // t0 by a copy of the clause unless the clause accepts the NULL row.
     private static final String OUTER_COUNT_PLAN = """
             Async Hash Join Group By workers: 4
               logicalJoinType: right outer
@@ -102,6 +103,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
               aggregation: scalar
               values: [count(*)]
               postJoinFilter: %s
+              buildFilter: %s
                 Probe
                     PageFrame
                         Row forward scan
@@ -144,14 +146,15 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                 BindVarTuple.ok("a again", "count\n1\n", s -> s.setStr(0, "a"))
                         ));
 
-                // A bare bind equality leaves the join outer and runs after it.
+                // A bare bind equality leaves the join outer and runs after it, and filters the build unless the
+                // bind value is NULL.
                 final String eqIntSql = "SELECT count(*)" + RIGHT_JOIN + " WHERE t0.v = $1";
                 bindVariableService.clear();
                 bindVariableService.setInt(0, 10);
                 assertQuery(eqIntSql)
                         .withContext(context)
                         .noLeakCheck()
-                        .assertsPlan(OUTER_COUNT_PLAN.formatted("t0.v=$0::int"));
+                        .assertsPlan(OUTER_COUNT_PLAN.formatted("t0.v=$0::int", "(v=$0::int unless null=$0::int)"));
                 assertQuery(eqIntSql)
                         .withContext(context)
                         .noLeakCheck()
@@ -169,7 +172,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                 assertQuery(eqSymSql)
                         .withContext(context)
                         .noLeakCheck()
-                        .assertsPlan(OUTER_COUNT_PLAN.formatted("t0.sym=$0::string"));
+                        .assertsPlan(OUTER_COUNT_PLAN.formatted("t0.sym=$0::string", "(sym=$0::string unless null::symbol=$0::string)"));
                 assertQuery(eqSymSql)
                         .withContext(context)
                         .noLeakCheck()
@@ -221,6 +224,39 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                     s.setStr(0, "2024-01-01T00:00");
                                     s.setStr(1, "2024-01-02T00:00");
                                 })
+                        ));
+            }
+        });
+    }
+
+    // string_agg() runs on one thread, so the GROUP BY cannot fuse into the join, and t0 reads either the rows the
+    // index selects or the whole table, as the bind value decides.
+    @Test
+    public void testAggregateWithoutParallelismReadsTheIndex() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables("SYMBOL INDEX");
+            try (SqlExecutionContextImpl context = fusedContext()) {
+                final String sql = "SELECT count(*), sum(t2.w), string_agg(t0.sym::VARCHAR, ',')" + RIGHT_JOIN + " WHERE t0.sym = $1";
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "a");
+                assertQuery(sql)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .assertsPlanContaining("Conditional Filter", "Index forward scan on: sym");
+                assertQuery(sql)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .assertsPlanNotContaining("unless", "Hash Join Group By");
+                assertQuery(sql)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .assertBinds(cases(
+                                BindVarTuple.ok("a", "count\tsum\tstring_agg\n3\t501\ta,a,a\n", s -> s.setStr(0, "a")),
+                                BindVarTuple.ok("b", "count\tsum\tstring_agg\n1\t200\tb\n", s -> s.setStr(0, "b")),
+                                BindVarTuple.ok("NULL", "count\tsum\tstring_agg\n3\t1700\t\n", s -> s.setStr(0, null)),
+                                BindVarTuple.ok("absent", "count\tsum\tstring_agg\n0\tnull\t\n", s -> s.setStr(0, "z"))
                         ));
             }
         });

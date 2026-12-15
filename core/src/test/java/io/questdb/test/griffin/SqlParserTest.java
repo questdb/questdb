@@ -5752,6 +5752,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
     public void testCrossJoinWithClause() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE customers (customerId INT, name STRING, age BYTE)");
+            // the first 10 rows of the CROSS join read at most 10 rows of either input
             assertQuery("with cust as (customers where name ~ 'X') select * from cust c cross join cust c1 where c1.age = 30  limit 10")
                     .noLeakCheck()
                     .assertsPlan("""
@@ -5759,6 +5760,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                 SelectedRecord
                                     Cross Join
                                         Async Filter workers: 1
+                                          limit: 10
                                           filter: name ~ X
                                             PageFrame
                                                 Row forward scan
@@ -18524,7 +18526,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
     public void testSelectGroupByAndWindow() throws Exception {
         assertSyntaxError(
                 "select sum(x), count() over() from tab",
-                0,
+                15,
                 "Window function is not allowed",
                 modelOf("tab").col("x", ColumnType.INT)
         );
@@ -19358,6 +19360,18 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                             Row forward scan
                                             Frame forward scan on: employees
                             """);
+        });
+    }
+
+    @Test
+    public void testStatementFollowedByTokenFreesItsFactory() throws Exception {
+        node1.setProperty(PropertyKey.DEV_MODE_ENABLED, true);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab (x LONG, ts TIMESTAMP) TIMESTAMP(ts)");
+            assertExceptionNoLeakCheck("SELECT x FROM tab WHERE alloc(64) = x; junk", 39, "unexpected token [junk]");
+            assertExceptionNoLeakCheck("CREATE TABLE copy AS (SELECT x FROM tab WHERE alloc(64) = x); junk", 62, "unexpected token [junk]");
+            assertExceptionNoLeakCheck("INSERT INTO tab SELECT x, ts FROM tab WHERE alloc(64) = x; junk", 59, "unexpected token [junk]");
+            assertExceptionNoLeakCheck("UPDATE tab SET x = 1 WHERE alloc(64) = x; junk", 42, "unexpected token [junk]");
         });
     }
 

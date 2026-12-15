@@ -49,11 +49,13 @@ import io.questdb.griffin.engine.window.WindowMapSpec;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.JoinInput;
+import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanTable;
+import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.UniqueColumnNames;
@@ -174,6 +176,11 @@ final class GenerationFrame implements Closeable, Mutable {
      */
     private final ObjList<LogicalPlan> sharedPlans = new ObjList<>();
     /**
+     * Whether the generator builds the master input of {@link #masterSuffixJoin}, the only build that may take
+     * {@link #masterSuffixLimit}, see {@link FilterFactoryGenerator#instantiateMasterSuffixLimit}.
+     */
+    boolean isMasterSuffixMasterBuilding;
+    /**
      * The MASTER_SUFFIX LIMIT the join is generated for until the generator builds the last rows read of the join's
      * master scan, see {@link #masterSuffixScan}; null otherwise.
      */
@@ -183,6 +190,10 @@ final class GenerationFrame implements Closeable, Mutable {
      * scan.
      */
     MasterSuffixRows masterSuffixRows;
+    /**
+     * The join under {@link #masterSuffixLimit}, see {@link PlanToFactoryRules#masterSuffixJoin}.
+     */
+    JoinPlan masterSuffixJoin;
     /**
      * The master scan of the join under {@link #masterSuffixLimit}.
      */
@@ -224,6 +235,8 @@ final class GenerationFrame implements Closeable, Mutable {
         joinKeys.clear();
         keyTableSteps.clear();
         keyTables.clear();
+        isMasterSuffixMasterBuilding = false;
+        masterSuffixJoin = null;
         masterSuffixLimit = null;
         masterSuffixRows = null;
         masterSuffixScan = null;

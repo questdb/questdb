@@ -66,6 +66,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 /**
@@ -75,8 +76,13 @@ import java.util.stream.Stream;
  */
 public class FilteredAsOfJoinTailWindowTest extends AbstractCairoTest {
     private static final long DAY_MICROS = 86_400_000_000L;
-    // the plan of a master that returns its last rows first: "Last Rows" and the parallel filters show the limit
-    private static final String LAST_ROWS_READ = "limit: ";
+    // the plan of a scan that returns its last rows first: "Last Rows", or a parallel filter, that shows the limit
+    // and reads its page frames through a backward scan
+    private static final Pattern LAST_ROWS_READ = Pattern.compile(
+            "(?m)^( *)(Last Rows|Async (JIT )?Filter workers: \\d+)\\n\\1  (fan-out )?limit: \\d+\\n(\\1  .*\\n)*?\\1 +Row backward scan$"
+    );
+    // a LIMIT any scan or filter stops at
+    private static final String SCAN_LIMIT = "limit: ";
 
     @Test
     public void testBindVariableReexecutionRepeatedToTopAndNonStableFilter() throws Exception {
@@ -119,7 +125,7 @@ public class FilteredAsOfJoinTailWindowTest extends AbstractCairoTest {
                  RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                 final String plan = planOf(factory, sqlExecutionContext);
                 Assert.assertTrue(plan, plan.contains("Filtered AsOf Join Fast"));
-                Assert.assertFalse(plan, plan.contains(LAST_ROWS_READ));
+                Assert.assertFalse(plan, plan.contains(SCAN_LIMIT));
                 Assert.assertEquals("", drainCursor(cursor));
                 cursor.toTop();
                 Assert.assertEquals("", drainCursor(cursor));
@@ -423,7 +429,7 @@ public class FilteredAsOfJoinTailWindowTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Filtered AsOf Join Fast")
-                    .withPlanContaining(LAST_ROWS_READ)
+                    .withPlanMatching(LAST_ROWS_READ)
                     .returns(expectedNullRows);
 
             // 2. INNER JOIN above ASOF JOIN (BYPASS WAL).
@@ -435,7 +441,7 @@ public class FilteredAsOfJoinTailWindowTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Filtered AsOf Join Fast")
-                    .withPlanContaining(LAST_ROWS_READ)
+                    .withPlanMatching(LAST_ROWS_READ)
                     .returns(expectedNullRows);
 
             // 3. UNNEST dropping middle row m2 (BYPASS WAL).
@@ -447,7 +453,7 @@ public class FilteredAsOfJoinTailWindowTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Filtered AsOf Join Fast")
-                    .withPlanContaining(LAST_ROWS_READ)
+                    .withPlanMatching(LAST_ROWS_READ)
                     .returns(expectedNullRows);
 
             // 4. WAL tables.
@@ -545,7 +551,7 @@ public class FilteredAsOfJoinTailWindowTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Filtered AsOf Join Fast")
-                    .withPlanContaining(LAST_ROWS_READ)
+                    .withPlanMatching(LAST_ROWS_READ)
                     .returns("""
                             id\tid1\tv
                             1\t0\t999
@@ -674,7 +680,7 @@ public class FilteredAsOfJoinTailWindowTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Filtered AsOf Join Fast")
-                    .withPlanContaining(LAST_ROWS_READ)
+                    .withPlanMatching(LAST_ROWS_READ)
                     .returns("id\tv\n");
 
             // Circuit breaker interruption during backward scan must abort cleanly without leaking.
@@ -1070,7 +1076,7 @@ public class FilteredAsOfJoinTailWindowTest extends AbstractCairoTest {
                         "SELECT m.id, s.v FROM m_inter m ASOF JOIN (SELECT * FROM s_spaced WHERE count_eq(v, 999)) s"
                 );
                 Assert.assertEquals(sRows, forwardStats.rows);
-                Assert.assertTrue(forwardStats.isFast && !forwardStats.isTailWindow);
+                Assert.assertTrue(forwardStats.isFast && !forwardStats.hasScanLimit);
                 // The master row after each of the 5 matches tests the matching row again.
                 Assert.assertEquals("a read without a LIMIT should evaluate S rows once", sRows + 5, forwardStats.evals);
 
@@ -1157,7 +1163,7 @@ public class FilteredAsOfJoinTailWindowTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("Filtered AsOf Join Fast")
-                    .withPlanContaining(LAST_ROWS_READ)
+                    .withPlanMatching(LAST_ROWS_READ)
                     .returns("""
                             id\tid1\tv
                             10\t1\t999
@@ -1199,7 +1205,8 @@ public class FilteredAsOfJoinTailWindowTest extends AbstractCairoTest {
                 rows,
                 CountingEqFunctionFactory.EVALS.get(),
                 plan.contains("Filtered AsOf Join Fast"),
-                plan.contains(LAST_ROWS_READ)
+                LAST_ROWS_READ.matcher(plan).find(),
+                plan.contains(SCAN_LIMIT)
         );
     }
 
@@ -1229,7 +1236,7 @@ public class FilteredAsOfJoinTailWindowTest extends AbstractCairoTest {
             Assert.assertEquals("second toTop() pass mismatch for " + fastSql, actual, drainCursor(cursor));
         }
         Assert.assertTrue("expected Filtered AsOf Join Fast in plan:\n" + plan, plan.contains("Filtered AsOf Join Fast"));
-        Assert.assertTrue("expected a read of the last rows in plan:\n" + plan, plan.contains(LAST_ROWS_READ));
+        Assert.assertTrue("expected a read of the last rows in plan:\n" + plan, LAST_ROWS_READ.matcher(plan).find());
         Assert.assertEquals("sql=" + fastSql, expected, actual);
     }
 
@@ -1307,6 +1314,6 @@ public class FilteredAsOfJoinTailWindowTest extends AbstractCairoTest {
         }
     }
 
-    private record EvalStats(long rows, long evals, boolean isFast, boolean isTailWindow) {
+    private record EvalStats(long rows, long evals, boolean isFast, boolean isTailWindow, boolean hasScanLimit) {
     }
 }

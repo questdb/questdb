@@ -100,11 +100,11 @@ public class LatestBySubQueryRecordCursorFactory extends AbstractTreeSetRecordCu
         }
     }
 
+    // The cursor reads the sub-query and computes its partition frames when it opens, and a rewind replays them.
     @Override
     public boolean isStableAcrossRewinds() {
         return (filter == null || filter.isStableWithinExecution())
-                && (recordCursorFactory == null || recordCursorFactory.isStableAcrossRewinds())
-                && partitionFrameCursorFactory.isLegacyStableWithinExecution();
+                && (recordCursorFactory == null || recordCursorFactory.isStableAcrossRewinds());
     }
 
     @Override

@@ -84,7 +84,7 @@ import org.jetbrains.annotations.Nullable;
  * @see AsOfJoinFastRecordCursorFactory
  * @see AbstractKeyedAsOfJoinRecordCursor
  */
-public final class AsOfJoinMemoizedRecordCursorFactory extends AbstractJoinRecordCursorFactory {
+public final class AsOfJoinMemoizedRecordCursorFactory extends AbstractLegacyJoinRecordCursorFactory {
     private static final ArrayColumnTypes TYPES_KEY = new ArrayColumnTypes();
     private static final ArrayColumnTypes TYPES_VALUE = new ArrayColumnTypes();
     private final boolean driveByCaching;

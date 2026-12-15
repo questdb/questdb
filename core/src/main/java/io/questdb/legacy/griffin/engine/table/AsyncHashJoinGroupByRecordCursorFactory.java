@@ -51,6 +51,7 @@ import io.questdb.griffin.engine.join.SymbolKeyTranslator;
 import io.questdb.griffin.engine.table.AsyncFilterContext;
 import io.questdb.griffin.engine.table.AsyncFilterUtils;
 import io.questdb.griffin.engine.table.GroupByMapFragment;
+import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
 import io.questdb.jit.CompiledFilter;
 import io.questdb.legacy.griffin.HashJoinGroupByFunctions;
 import io.questdb.legacy.griffin.HashJoinGroupByMetadata;

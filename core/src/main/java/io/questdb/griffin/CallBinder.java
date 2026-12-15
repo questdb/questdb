@@ -28,9 +28,11 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Binds new calls over bound expressions, so a stage after binding can build them without depending on the binder.
@@ -86,6 +88,22 @@ public interface CallBinder {
      * The bound constant that holds the value of the constant {@code function}.
      */
     ConstantExpression constant(Function function, int position);
+
+    /**
+     * The call, every argument of which is a constant, as binding folds it: the bound constant of its value, or the
+     * call with the flags of the function its factory builds when that function holds no value a constant can; null
+     * when the function cannot be built or fails, as it then does in every execution.
+     */
+    @Nullable
+    BoundExpression foldConstantCall(FunctionExpression call, SqlExecutionContext executionContext);
+
+    /**
+     * The {@link NullValue} of a predicate that reads no column: unknown for a value an execution decides, which it
+     * does not evaluate, so that the plan does not depend on the values bind variables hold at compile time;
+     * {@link NullValue#MAY_FAIL} for a constant whose function cannot be built or fails, and true or false for any
+     * other constant.
+     */
+    int evaluatePredicate(BoundExpression predicate, SqlExecutionContext executionContext);
 
     /**
      * The stack of the arguments of the calls being bound, see

@@ -246,6 +246,7 @@ import io.questdb.griffin.engine.groupby.vect.SumLongVectorAggregateFunction;
 import io.questdb.griffin.engine.groupby.vect.SumShortVectorAggregateFunction;
 import io.questdb.griffin.engine.groupby.vect.VectorAggregateFunction;
 import io.questdb.griffin.engine.groupby.vect.VectorAggregateFunctionConstructor;
+import io.questdb.griffin.engine.join.AbstractJoinRecordCursorFactory;
 import io.questdb.griffin.engine.join.ArrayUnnestSource;
 import io.questdb.griffin.engine.join.AsOfJoinLightNoKeyRecordCursorFactory;
 import io.questdb.griffin.engine.join.AsOfJoinNoKeyFastRecordCursorFactory;
@@ -366,7 +367,6 @@ import io.questdb.legacy.griffin.engine.groupby.SampleByFillValueNotKeyedRecordC
 import io.questdb.legacy.griffin.engine.groupby.SampleByFillValueRecordCursorFactory;
 import io.questdb.legacy.griffin.engine.groupby.SampleByFirstLastRecordCursorFactory;
 import io.questdb.legacy.griffin.engine.groupby.SampleByInterpolateRecordCursorFactory;
-import io.questdb.legacy.griffin.engine.join.AbstractJoinRecordCursorFactory;
 import io.questdb.legacy.griffin.engine.join.AsOfJoinDenseRecordCursorFactory;
 import io.questdb.legacy.griffin.engine.join.AsOfJoinDenseSingleSymbolRecordCursorFactory;
 import io.questdb.legacy.griffin.engine.join.AsOfJoinFastRecordCursorFactory;
@@ -417,10 +417,10 @@ import io.questdb.legacy.griffin.engine.table.HashJoinGroupByBuildChoiceRecordCu
 import io.questdb.legacy.griffin.engine.table.HorizonJoinSharedKeyCheckTemplate;
 import io.questdb.legacy.griffin.engine.table.LegacySelectedRecordCursorFactory;
 import io.questdb.legacy.griffin.engine.table.LegacyVirtualRecordCursorFactory;
-import io.questdb.legacy.griffin.engine.table.PageFrameRecordCursorFactory;
 import io.questdb.legacy.griffin.engine.table.PushdownFilterExtractor;
 import io.questdb.legacy.griffin.engine.table.RuntimeConstGateRecordCursorFactory;
 import io.questdb.legacy.griffin.engine.table.SymbolPatternIndexRecordCursorFactory;
+import io.questdb.legacy.griffin.engine.table.TailWindowPageFrameRecordCursorFactory;
 import io.questdb.legacy.griffin.engine.union.MergeUnionAllRecordCursorFactory;
 import io.questdb.legacy.griffin.engine.union.MergeUnionAllRecordCursorFactoryBuilder;
 import io.questdb.legacy.griffin.engine.window.LiveViewCheckpointFunctionCompiler;
@@ -1643,7 +1643,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     ) {
         if (filter == null) {
             final RowCursorFactory rcf = new LatestByValueDeferredIndexedRowCursorFactory(latestByIndex, symbolFunc);
-            return new PageFrameRecordCursorFactory(
+            return new TailWindowPageFrameRecordCursorFactory(
                     configuration,
                     metadata,
                     dfcFactory,
@@ -2730,55 +2730,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 && node.paramCount == 2
                 && node.type == OPERATION
                 && isAndKeyword(node.token);
-    }
-
-    /**
-     * The page frame scan of a table. {@code LiveViewCompiledPlan} decomposes the shared factory, and a live view has no
-     * LIMIT that would need the tail window of the legacy one.
-     */
-    private static RecordCursorFactory newPageFrameFactory(
-            SqlExecutionContext executionContext,
-            CairoConfiguration configuration,
-            RecordMetadata metadata,
-            PartitionFrameCursorFactory partitionFrameCursorFactory,
-            RowCursorFactory rowCursorFactory,
-            boolean followsOrderByAdvice,
-            @Nullable Function filter,
-            boolean framingSupported,
-            IntList columnIndexes,
-            IntList columnSizeShifts,
-            boolean supportsRandomAccess
-    ) {
-        if (executionContext.isLiveViewCompile()) {
-            return new io.questdb.griffin.engine.table.PageFrameRecordCursorFactory(
-                    configuration,
-                    metadata,
-                    partitionFrameCursorFactory,
-                    rowCursorFactory,
-                    followsOrderByAdvice,
-                    filter,
-                    framingSupported,
-                    columnIndexes,
-                    columnSizeShifts,
-                    supportsRandomAccess,
-                    io.questdb.griffin.engine.table.PageFrameRecordCursorFactory.isTimeFrameScan(
-                            metadata, partitionFrameCursorFactory, rowCursorFactory, framingSupported, columnIndexes, supportsRandomAccess, filter),
-                    false
-            );
-        }
-        return new PageFrameRecordCursorFactory(
-                configuration,
-                metadata,
-                partitionFrameCursorFactory,
-                rowCursorFactory,
-                followsOrderByAdvice,
-                filter,
-                framingSupported,
-                columnIndexes,
-                columnSizeShifts,
-                supportsRandomAccess,
-                false
-        );
     }
 
     private static boolean matchesScanFilterCopyKind(ExpressionNode node, byte kind) {
@@ -13748,7 +13699,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 symbolValueFunc = null;
                                 final PartitionFrameCursorFactory adoptedFrameFactory = partitionFrameCursorFactory;
                                 partitionFrameCursorFactory = null;
-                                return new PageFrameRecordCursorFactory(
+                                return new TailWindowPageFrameRecordCursorFactory(
                                         configuration,
                                         metadata,
                                         adoptedFrameFactory,
@@ -19429,8 +19380,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                             supportsRandomAccess
                                     );
                                 }
-                                return newPageFrameFactory(
-                                        executionContext,
+                                return new TailWindowPageFrameRecordCursorFactory(
                                         configuration,
                                         queryMeta,
                                         adoptedFrameFactory,
@@ -19440,7 +19390,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         false,
                                         columnIndexes,
                                         columnSizeShifts,
-                                        supportsRandomAccess
+                                        supportsRandomAccess,
+                                        false
                                 );
                             } finally {
                                 Misc.free(symbolFunc);
@@ -19694,8 +19645,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 // the factory owns the frames from the call on, freeing them on its own failure
                 final PartitionFrameCursorFactory adoptedFrameFactory = dfcFactory;
                 dfcFactory = null;
-                return newPageFrameFactory(
-                        executionContext,
+                return new TailWindowPageFrameRecordCursorFactory(
                         configuration,
                         queryMeta,
                         adoptedFrameFactory,
@@ -19705,7 +19655,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         true,
                         columnIndexes,
                         columnSizeShifts,
-                        supportsRandomAccess
+                        supportsRandomAccess,
+                        false
                 );
             } catch (Throwable e) {
                 Misc.free(dfcFactory);
@@ -19730,8 +19681,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             );
             RowCursorFactory rowCursorFactory = new PageFrameRowCursorFactory(order);
 
-            return newPageFrameFactory(
-                    executionContext,
+            return new TailWindowPageFrameRecordCursorFactory(
                     configuration,
                     queryMeta,
                     cursorFactory,
@@ -19741,7 +19691,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     true,
                     columnIndexes,
                     columnSizeShifts,
-                    supportsRandomAccess
+                    supportsRandomAccess,
+                    false
             );
         }
 
@@ -21020,7 +20971,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
 
             final PageFrameRowCursorFactory scanRowCursorFactory = new PageFrameRowCursorFactory(dfcFactory.getOrder());
-            scanDelegate = new PageFrameRecordCursorFactory(
+            scanDelegate = new TailWindowPageFrameRecordCursorFactory(
                     configuration,
                     queryMeta,
                     sharedFrameFactory,

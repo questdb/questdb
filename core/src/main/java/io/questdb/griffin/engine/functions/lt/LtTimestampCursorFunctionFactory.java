@@ -34,12 +34,12 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.BindCallContext;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.ComparisonFunction;
+import io.questdb.griffin.engine.functions.OrderingFunctionFactory;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
 import io.questdb.griffin.model.ComparedInstant;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -52,7 +52,7 @@ import io.questdb.std.Transient;
 import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.Nullable;
 
-public class LtTimestampCursorFunctionFactory implements FunctionFactory {
+public class LtTimestampCursorFunctionFactory implements OrderingFunctionFactory {
 
     @Override
     public @Nullable BoundExpression bindCall(

@@ -352,12 +352,23 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
     public void testPostJoinFiltersDoNotManufactureMisses() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            for (String predicate : new String[]{"p.country is null", "p.installed_kwp is null", "p.installed_kwp > 6", "p.country = 'ES'"}) {
+            // p.plant_id is null keeps the rows the LEFT JOIN NULL-extends, so the join stays outer, and the filter
+            // still drops every pair of plant 2
+            for (String predicate : new String[]{"p.country is null", "p.installed_kwp is null",
+                    "(p.installed_kwp > 6 or p.plant_id is null)", "(p.country = 'ES' or p.plant_id is null)"}) {
                 String sql = "select year(r.reading_ts) yr, count(*) pairs, count(p.plant_id) ids, "
                         + "sum(coalesce(p.installed_kwp, 0.0)) capacity" + OUTER + " where " + predicate;
                 try (Fixture f = new Fixture(sql)) {
                     f.assertResults(sql);
                 }
+            }
+            // false on the NULL row of p, these run the LEFT JOIN as its INNER JOIN spelling
+            for (String predicate : new String[]{"p.installed_kwp > 6", "p.country = 'ES'"}) {
+                String innerSql = "select year(r.reading_ts) yr, count(*) pairs, count(p.plant_id) ids, "
+                        + "sum(coalesce(p.installed_kwp, 0.0)) capacity" + INNER + " where " + predicate;
+                String sql = innerSql.replace(INNER, OUTER);
+                assertQuery(sql).noLeakCheck().assertsPlanOf(innerSql);
+                assertSqlCursors(innerSql, sql);
             }
         });
     }
@@ -2221,7 +2232,9 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
                     }
                     for (boolean isRejected : new boolean[]{false, true}) {
                         Hook hook = new Hook();
-                        String sql = (isKeyed ? AGGREGATES : SCALAR_AGGREGATES) + OUTER + (isRejected ? " where p.installed_kwp is not null" : " where p.installed_kwp is null");
+                        // p.plant_id is null passes the NULL row of p, so the join stays outer and the rejecting
+                        // filter runs on every pair
+                        String sql = (isKeyed ? AGGREGATES : SCALAR_AGGREGATES) + OUTER + (isRejected ? " where (p.installed_kwp is not null or p.plant_id is null)" : " where p.installed_kwp is null");
                         SqlExecutionCircuitBreaker previous = sqlExecutionContext.getCircuitBreaker();
                         AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine);
                         ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
@@ -2335,9 +2348,10 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
         frameRows = 1024;
     }
 
+    // p.plant_id is null passes the NULL row of p, so the join stays outer and the filter runs on every pair
     private static String mergeSql() {
         return "select r.plant_id, sum(r.energy_kwh) energy, avg(r.irradiance_wm2) irradiance, "
-                + "sum(p.installed_kwp) capacity, count(*) pairs" + OUTER + " where p.country is not null";
+                + "sum(p.installed_kwp) capacity, count(*) pairs" + OUTER + " where (p.country is not null or p.plant_id is null)";
     }
 
     private static void appendRow(List<String> rows, Record record, RecordMetadata metadata) {

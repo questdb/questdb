@@ -52,7 +52,7 @@ import io.questdb.std.Transient;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFactory {
+public class HashJoinLightRecordCursorFactory extends AbstractLegacyJoinRecordCursorFactory {
     private final int columnSplit;
     private final RecordSink masterSink;
     private final int @Nullable [] masterSymbolKeyColumnIndices;

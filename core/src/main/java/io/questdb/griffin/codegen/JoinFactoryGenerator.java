@@ -1124,12 +1124,33 @@ final class JoinFactoryGenerator implements Mutable {
         return filter == null ? joined : filterGenerator.generatePostJoin(frame, step, filter, joined, placementLo, executionContext);
     }
 
+    /**
+     * Builds the master input of the join. The build of the master input of the join a MASTER_SUFFIX LIMIT reads is
+     * the only one that may take that LIMIT, see {@link FilterFactoryGenerator#instantiateMasterSuffixLimit}: the
+     * generator builds the master input before the other inputs, and its scan is reached from the master input
+     * through projections and a filter only, see {@link PlanToFactoryRules#masterSuffixScan}. Another build of that
+     * scan plan, of a source read or of the gate of a NULL-extending step, follows its first build, see
+     * {@link SqlCodeGenerator#generate}, and reads every row.
+     */
+    private RecordCursorFactory generateMaster(GenerationFrame frame, JoinPlan join, LogicalPlan master, SqlExecutionContext executionContext)
+            throws SqlException {
+        if (frame.masterSuffixLimit == null || frame.masterSuffixJoin != join) {
+            return codeGenerator.generate(frame, master, executionContext);
+        }
+        frame.isMasterSuffixMasterBuilding = true;
+        try {
+            return codeGenerator.generate(frame, master, executionContext);
+        } finally {
+            frame.isMasterSuffixMasterBuilding = false;
+        }
+    }
+
     RecordCursorFactory generateJoin(GenerationFrame frame, JoinPlan join, SqlExecutionContext executionContext) throws SqlException {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         final JoinInput first = ordered.getQuick(0);
         final int pendingKeyTableCount = frame.pendingKeyTableCount();
         final int placementLo = frame.placementMark();
-        RecordCursorFactory master = codeGenerator.generate(frame, first.getInput(), executionContext);
+        RecordCursorFactory master = generateMaster(frame, join, first.getInput(), executionContext);
         CharSequence masterAlias = first.getBindingAlias();
         OutputSchema masterOutput = first.getOutput();
         try {

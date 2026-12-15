@@ -599,7 +599,7 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
      */
     public boolean supportsNegativeLimitPageFrame() {
         assert supportsPageFrameCursor();
-        return singleKeyPageFrameCursor != null;
+        return supportsReversePageFrameCursor();
     }
 
     @Override
@@ -612,7 +612,7 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
 
     @Override
     public boolean supportsReversePageFrameCursor() {
-        return supportsNegativeLimitPageFrame();
+        return supportsPageFrameCursor() && singleKeyPageFrameCursor != null;
     }
 
     /**

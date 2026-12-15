@@ -33,6 +33,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -84,6 +85,23 @@ public class JsonExtractTypedFunctionFactory implements FunctionFactory {
     @Override
     public Constness getConstness() {
         return Constness.RUNTIME_CONSTANT;
+    }
+
+    /**
+     * Over a NULL document or path the function returns the NULL of the target type, false for BOOLEAN and zero for
+     * SHORT, which has no NULL.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        if (argValues.getQuick(0) != NullValue.NULL && argValues.getQuick(1) != NullValue.NULL
+                || !(args.getQuick(2) instanceof ConstantExpression targetType) || targetType.getDataType() != ColumnType.INT) {
+            return NullValue.UNKNOWN;
+        }
+        return switch (ColumnType.tagOf(targetType.getInt())) {
+            case ColumnType.BOOLEAN -> NullValue.FALSE;
+            case ColumnType.SHORT -> NullValue.UNKNOWN;
+            default -> NullValue.NULL;
+        };
     }
 
     @Override

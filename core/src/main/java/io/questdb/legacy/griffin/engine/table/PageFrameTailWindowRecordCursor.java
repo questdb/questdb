@@ -51,7 +51,7 @@ import org.jetbrains.annotations.NotNull;
  */
 class PageFrameTailWindowRecordCursor extends AbstractPageFrameRecordCursor implements TailWindowCursor {
     private final boolean hasDescendingOrder;
-    private final PageFrameRecordCursorFactory owner;
+    private final TailWindowPageFrameRecordCursorFactory owner;
     private final int rampFirstFrameRowCount;
     private int activeFrameIndex = -1;
     private SqlExecutionCircuitBreaker circuitBreaker;
@@ -68,7 +68,7 @@ class PageFrameTailWindowRecordCursor extends AbstractPageFrameRecordCursor impl
             @NotNull CairoConfiguration configuration,
             @NotNull RecordMetadata metadata,
             int scanDirection,
-            @NotNull PageFrameRecordCursorFactory owner
+            @NotNull TailWindowPageFrameRecordCursorFactory owner
     ) {
         super(configuration, metadata);
         this.hasDescendingOrder = scanDirection == RecordCursorFactory.SCAN_DIRECTION_BACKWARD;

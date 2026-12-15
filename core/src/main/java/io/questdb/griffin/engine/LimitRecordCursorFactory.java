@@ -444,6 +444,8 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
                 // If baseSize was cheap to get, bounds would already have been sorted out in of().
                 // Now it's time to use the heavy-handed approach to getting baseSize.
                 calculateBaseSize();
+                assert masterSuffixRows == null || baseSize == 0 || baseSize >= lastRowCount || !masterSuffixRows.isFanOutCountReached()
+                        : "the join returned fewer rows than the fan-out count of its last master rows";
                 if (masterSuffixRows != null && baseSize < lastRowCount && masterSuffixRows.hasOlderRows(lastRowCount)) {
                     readOlderMasterRows();
                 }

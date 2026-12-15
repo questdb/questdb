@@ -46,10 +46,12 @@ import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 import io.questdb.std.datetime.CommonUtils;
 import org.jetbrains.annotations.Nullable;
 
@@ -92,6 +94,14 @@ public class TimestampAddFunctionFactory implements FunctionFactory, MonotonicTi
     @Override
     public String getSignature() {
         return "dateadd(AIN)";
+    }
+
+    /**
+     * NULL when the stride or the timestamp of a constant unit is. A unit that is not constant fails for a NULL stride.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return args.getQuick(0) instanceof ConstantExpression && NullValue.isAnyNull(argValues) ? NullValue.NULL : NullValue.UNKNOWN;
     }
 
     @Override

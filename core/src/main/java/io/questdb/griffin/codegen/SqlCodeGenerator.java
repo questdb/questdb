@@ -53,6 +53,7 @@ import io.questdb.griffin.engine.ExplainPlanFactory;
 import io.questdb.griffin.engine.LimitBounds;
 import io.questdb.griffin.engine.LimitRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.RecordComparatorCompiler;
+import io.questdb.griffin.engine.table.ConditionalFilterRecordCursorFactory;
 import io.questdb.griffin.engine.table.MasterSuffixRows;
 import io.questdb.griffin.model.ExecutionModel;
 import io.questdb.griffin.plan.logical.AggregatePlan;
@@ -63,6 +64,7 @@ import io.questdb.griffin.plan.logical.DomainReadPlan;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
+import io.questdb.griffin.plan.logical.GuardedReadPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LatestByPlan;
@@ -563,6 +565,23 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return selectPaired(base, producer.getOutput(), read.getOutput(), read.getTargetColumnIds());
     }
 
+    private RecordCursorFactory generateGuardedRead(GenerationFrame frame, GuardedReadPlan read, SqlExecutionContext executionContext) throws SqlException {
+        RecordCursorFactory filtered = null;
+        RecordCursorFactory open = null;
+        Function guard = null;
+        try {
+            filtered = generate(frame, read.getFiltered(), executionContext);
+            open = generate(frame, read.getOpen(), executionContext);
+            guard = functionInstantiator.instantiate(read.getGuard(), emptySchema, executionContext);
+            return new ConditionalFilterRecordCursorFactory(filtered, open, guard);
+        } catch (Throwable th) {
+            Misc.free(guard, th);
+            Misc.free(open, th);
+            Misc.free(filtered, th);
+            throw th;
+        }
+    }
+
     /**
      * Builds the factory of a decorrelation domain other consumers read, which the frame records for its reads, or
      * takes the one a read built before the generator reached the domain.
@@ -704,11 +723,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     RecordCursorFactory generateMasterSuffixLimit(GenerationFrame frame, LimitPlan limit, LogicalPlan limited, SqlExecutionContext executionContext)
             throws SqlException {
         final LimitPlan outerLimit = frame.masterSuffixLimit;
+        final JoinPlan outerJoin = frame.masterSuffixJoin;
         final ScanPlan outerScan = frame.masterSuffixScan;
         final MasterSuffixRows outerSuffixRows = frame.masterSuffixRows;
+        final boolean isOuterMasterBuilding = frame.isMasterSuffixMasterBuilding;
         frame.masterSuffixLimit = limit;
+        frame.masterSuffixJoin = PlanToFactoryRules.masterSuffixJoin(limit);
         frame.masterSuffixScan = PlanToFactoryRules.masterSuffixScan(limit);
         frame.masterSuffixRows = null;
+        frame.isMasterSuffixMasterBuilding = false;
         final RecordCursorFactory base;
         final MasterSuffixRows masterSuffixRows;
         try {
@@ -716,8 +739,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             masterSuffixRows = frame.masterSuffixRows;
         } finally {
             frame.masterSuffixLimit = outerLimit;
+            frame.masterSuffixJoin = outerJoin;
             frame.masterSuffixScan = outerScan;
             frame.masterSuffixRows = outerSuffixRows;
+            frame.isMasterSuffixMasterBuilding = isOuterMasterBuilding;
         }
         return new LimitRecordCursorFactory(base, instantiateLimit(limit, base, executionContext), masterSuffixRows);
     }
@@ -756,6 +781,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             case WindowJoinPlan windowJoin ->
                     joinGenerator.generateWindowJoin(frame, windowJoin, null, executionContext);
             case SetOperationPlan operation -> setOperationGenerator.generate(frame, operation, executionContext);
+            case GuardedReadPlan read -> generateGuardedRead(frame, read, executionContext);
             default -> generateUnary(frame, plan, executionContext);
         };
         return verifiedOperator(plan, factory);

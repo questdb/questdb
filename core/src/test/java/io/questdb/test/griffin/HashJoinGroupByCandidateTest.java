@@ -670,8 +670,12 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
                             "DOUBLE", "false", "false", "20"},
                     {select + "rn LEFT JOIN pn" + on + " WHERE rn.reading_ts >= $1 AND pn.installed_kwp > $2 ORDER BY 1",
                             "TIMESTAMP_NS DOUBLE", "true", "true", "2020-01-01T05", "2"},
+                    // pn.installed_kwp > $2 is false on the NULL row of pn whatever $2 binds, so the RIGHT JOIN runs
+                    // as its INNER JOIN spelling, the entry after it
                     {select + "pn RIGHT JOIN rn" + on + " WHERE rn.reading_ts >= $1 AND pn.installed_kwp > $2 ORDER BY 1",
-                            "TIMESTAMP_NS DOUBLE", "false", "false", "2020-01-01T05", "2"},
+                            "TIMESTAMP_NS DOUBLE", "true", "true", "2020-01-01T05", "2"},
+                    {select + "pn JOIN rn" + on + " WHERE rn.reading_ts >= $1 AND pn.installed_kwp > $2 ORDER BY 1",
+                            "TIMESTAMP_NS DOUBLE", "true", "true", "2020-01-01T05", "2"},
                     {select + "rn LEFT JOIN pn" + on + " AND pn.installed_kwp > $1 ORDER BY 1",
                             "DOUBLE", "true", "true", "2"},
                     {"SELECT pn.country, sum(rn.energy_kwh + $1) FROM rn JOIN pn" + on + " WHERE rn.energy_kwh > $1 ORDER BY 1",

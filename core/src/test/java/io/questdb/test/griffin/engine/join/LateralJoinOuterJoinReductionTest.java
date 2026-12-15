@@ -36,11 +36,11 @@ import org.junit.Assert;
 import org.junit.Test;
 
 /**
- * LateralJoinRewriter plans a RIGHT or FULL join of a LATERAL body whose ON clause reads the outer row
- * as an INNER join when a WHERE conjunct, or an ON conjunct of a later INNER join, drops every row that
- * the join NULL-extends. The INNER join reads each side once, where the outer join reads the side that
- * it keeps once per outer key. The tests check the plan of each rule that reduces a join and of each
- * shape that keeps it, and the rows of each query.
+ * The optimiser plans a RIGHT or FULL join of a LATERAL body whose ON clause reads the outer row as an
+ * INNER join when a WHERE conjunct, or an ON conjunct of a later INNER join, drops every row that the
+ * join NULL-extends. The INNER join reads each side once, where the outer join reads the side that it
+ * keeps once per outer key. The tests check the plan of each rule that reduces a join and of each shape
+ * that keeps it, and the rows of each query.
  * <p>
  * Per outer row, the RIGHT join of trades and refunds on t.x = r.k AND r.k = o.k returns refund 100
  * with trade 10 for o.k = 1 and refund 101 with trade 11 for o.k = 2, and NULL-extends the other
@@ -177,83 +177,9 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
         });
     }
 
-    // Each RIGHT join reduces only when all of them do. WHERE r.id > 0 drops the rows that the RIGHT
-    // join to xs NULL-extends, as r is NULL in them, but not those that the RIGHT join to refunds
-    // NULL-extends, so both keep their outer joins.
-    @Test
-    public void testKeepsBothRightJoinsWhenTheFirstKeepsItsRows() throws Exception {
-        assertMemoryLeak(() -> {
-            createTables();
-            assertQuery("SELECT o.id, l.tid, l.rid, l.v FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid, x.v FROM "
-                    + BODY + " RIGHT JOIN xs x ON x.k = r.k WHERE r.id > 0) l ORDER BY 1, 2, 3")
-                    .noLeakCheck()
-                    .expectSize()
-                    .withPlan("""
-                            Encode sort
-                              keys: [id, tid, rid]
-                                SelectedRecord
-                                    Hash Join
-                                      condition: l.__qdb_outer_ref__0_k=o.k
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: orders
-                                        Hash
-                                            SelectedRecord
-                                                Filter filter: 0<r.id
-                                                    Hash Right Outer Join
-                                                      condition: x.__qdb_outer_ref__2_k=r.__qdb_outer_ref__1_k and x.k=r.k
-                                                        Hash Right Outer Join
-                                                          condition: r.k=t.x
-                                                          filter: r.k=r.__qdb_outer_ref__1_k
-                                                            PageFrame
-                                                                Row forward scan
-                                                                Frame forward scan on: trades
-                                                            Hash
-                                                                SelectedRecord
-                                                                    Cross Join
-                                                                        SelectedRecord
-                                                                            GroupBy vectorized: true workers: 1
-                                                                              keys: [k]
-                                                                              values: [count(*)]
-                                                                                PageFrame
-                                                                                    Row forward scan
-                                                                                    Frame forward scan on: orders
-                                                                        PageFrame
-                                                                            Row forward scan
-                                                                            Frame forward scan on: refunds
-                                                        Hash
-                                                            SelectedRecord
-                                                                Cross Join
-                                                                    SelectedRecord
-                                                                        (Shared)
-                                                                            GroupBy vectorized: true workers: 1
-                                                                              keys: [k]
-                                                                              values: [count(*)]
-                                                                                PageFrame
-                                                                                    Row forward scan
-                                                                                    Frame forward scan on: orders
-                                                                    PageFrame
-                                                                        Row forward scan
-                                                                        Frame forward scan on: xs
-                            """)
-                    .returns("""
-                            id\ttid\trid\tv
-                            1\tnull\t101\t200
-                            1\tnull\t102\t300
-                            1\t10\t100\t100
-                            2\tnull\t100\t100
-                            2\tnull\t102\t300
-                            2\t11\t101\t200
-                            3\tnull\t100\t100
-                            3\tnull\t101\t200
-                            3\tnull\t102\t300
-                            """);
-        });
-    }
-
     // A FULL join keeps the trades that match no refund too, with r NULL, so WHERE on t alone leaves
-    // it the rows of a LEFT join, and WHERE on r alone those of a RIGHT join: LateralJoinRewriter keeps
-    // the decorrelated Cross Join, and codegen downgrades the t-rejected FULL join to Hash Left Outer Join.
+    // it the rows of a LEFT join, and WHERE on r alone those of a RIGHT join, which filters refunds as it
+    // reads them.
     @Test
     public void testKeepsFullJoinRejectedOnOneSide() throws Exception {
         assertMemoryLeak(() -> {
@@ -274,110 +200,23 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
             assertQuery(lateral("trades t FULL JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE r.id > 0"))
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("Hash Full Outer Join")
+                    .withPlanContaining("Hash Right Outer Join", "filter: 0<id")
                     .returns(ALL_ROWS);
         });
     }
 
-    // A body that reads the designated timestamp of its rows keeps its outer joins in LateralJoinRewriter
-    // (preserving the decorrelated Cross Join and the -1 timestamp index of the join metadata, while
-    // codegen downgrades the physical hash join to INNER). A window function, in the body, in a joined
-    // sub-query or in a branch of UNION ALL, and LATEST ON in a joined sub-query keep the decorrelated
-    // Cross Join and return the rows of the body. twap(), sparkline(), an ASOF join after the RIGHT join
-    // and SAMPLE BY ... ALIGN TO FIRST OBSERVATION, which the optimiser does not rewrite into GROUP BY,
-    // fail as the body does on its own; the INNER join to xs fails the last one with another error, as
-    // the outer-ref join drops the timestamp of trades.
+    // A RIGHT join before a nested LATERAL join, whose body reads it, reduces to Hash Join Light, and the
+    // layer then reads the outer row only through its join key.
     @Test
-    public void testKeepsOuterJoinsOfBodyThatReadsTheTimestamp() throws Exception {
-        assertMemoryLeak(() -> {
-            createTables();
-            assertQuery("SELECT o.id, l.tid, l.rid, l.rn FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid, row_number() OVER () rn FROM "
-                    + BODY + " WHERE t.id > 0) l ORDER BY 1, 2, 3")
-                    .noLeakCheck()
-                    .expectSize()
-                    .withPlanContaining("Cross Join")
-                    .returns("""
-                            id\ttid\trid\trn
-                            1\t10\t100\t1
-                            2\t11\t101\t1
-                            """);
-            assertQuery(lateral("trades t RIGHT JOIN (SELECT id, k, row_number() OVER () rn FROM refunds) r ON t.x = r.k AND r.k = o.k WHERE t.id > 0"))
-                    .noLeakCheck()
-                    .expectSize()
-                    .withPlanContaining("Cross Join")
-                    .returns(BOTH_TRADES);
-            assertQuery(lateral("trades t RIGHT JOIN (SELECT * FROM refunds LATEST ON ts PARTITION BY k) r ON t.x = r.k AND r.k = o.k WHERE t.id > 0"))
-                    .noLeakCheck()
-                    .expectSize()
-                    .withPlanContaining("Cross Join")
-                    .returns(BOTH_TRADES);
-            assertQuery(lateral(BODY + " WHERE t.id > 0 UNION ALL SELECT k, (row_number() OVER ())::INT FROM xs WHERE k = o.k"))
-                    .noLeakCheck()
-                    .expectSize()
-                    .withPlanContaining("Cross Join")
-                    .returns("""
-                            id\ttid\trid
-                            1\t1\t1
-                            1\t10\t100
-                            2\t2\t1
-                            2\t11\t101
-                            """);
-            assertException(
-                    "SELECT o.id, l.tw FROM orders o JOIN LATERAL (SELECT twap(t.id::double, t.ts) tw FROM " + BODY + " WHERE t.id > 0) l",
-                    53,
-                    "twap() requires the table's designated timestamp as the second argument"
-            );
-            // twap() inside an expression, as the left or right operand or as an argument of a function
-            // of three arguments
-            assertException(
-                    "SELECT o.id, l.tw FROM orders o JOIN LATERAL (SELECT twap(t.id::double, t.ts) + 1 tw FROM " + BODY + " WHERE t.id > 0) l",
-                    53,
-                    "twap() requires the table's designated timestamp as the second argument"
-            );
-            assertException(
-                    "SELECT o.id, l.tw FROM orders o JOIN LATERAL (SELECT 1 + twap(t.id::double, t.ts) tw FROM " + BODY + " WHERE t.id > 0) l",
-                    57,
-                    "twap() requires the table's designated timestamp as the second argument"
-            );
-            assertException(
-                    "SELECT o.id, l.tw FROM orders o JOIN LATERAL (SELECT coalesce(twap(t.id::double, t.ts), 0.0, 1.0) tw FROM " + BODY + " WHERE t.id > 0) l",
-                    62,
-                    "twap() requires the table's designated timestamp as the second argument"
-            );
-            assertException(
-                    "SELECT o.id, l.sp FROM orders o JOIN LATERAL (SELECT sparkline(t.id::double) sp FROM " + BODY + " WHERE t.id > 0) l",
-                    53,
-                    "sparkline() requires the base query to provide ascending designated timestamp order"
-            );
-            assertException(
-                    lateral(BODY + " ASOF JOIN trades t2 WHERE t.id > 0"),
-                    142,
-                    "left side of time series join has no timestamp"
-            );
-            assertQuery("SELECT o.id, l.c FROM orders o JOIN LATERAL (SELECT count() c FROM trades t RIGHT JOIN xs x ON t.x = x.k AND x.k = o.k "
-                    + "WHERE t.id > 0 SAMPLE BY 1h ALIGN TO FIRST OBSERVATION) l")
-                    .noLeakCheck()
-                    .failsWith("TIMESTAMP column is required but not provided");
-            assertQuery("SELECT o.id, l.c FROM orders o JOIN LATERAL (SELECT count() c FROM trades t JOIN xs x ON t.x = x.k AND x.k = o.k "
-                    + "WHERE t.id > 0 SAMPLE BY 1h ALIGN TO FIRST OBSERVATION) l")
-                    .noLeakCheck()
-                    .failsWith("base query does not provide designated TIMESTAMP column");
-        });
-    }
-
-    // The rewriter does not reduce a RIGHT join before a LATERAL join, which pairs each row with the
-    // rows of its body rather than by an ON clause (preserving the decorrelated Cross Join, while
-    // codegen executes the NULL-rejected RIGHT join as a physical Hash Join).
-    @Test
-    public void testKeepsRightJoinBeforeNestedLateralJoin() throws Exception {
+    public void testReducesRightJoinBeforeNestedLateralJoin() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
             assertQuery("SELECT o.id, l.tid, l.rid, l.mv FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid, z.mv FROM "
                     + BODY + " JOIN LATERAL (SELECT max(v) mv FROM xs WHERE xs.k = r.k) z WHERE t.id > 0) l ORDER BY 1, 2, 3")
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("condition: __qdb_outer_ref__1_k=k")
-                    .withPlanNotContaining("Cross Join")
+                    .withPlanContaining("Hash Left Outer Join Light", "Hash Join Light")
+                    .withPlanNotContaining("Cross Join", "Right")
                     .returns("""
                             id\ttid\trid\tmv
                             1\t10\t100\t100
@@ -387,7 +226,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
     }
 
     // A RIGHT join ahead of the first ON clause that reads the outer row runs once for all outer rows
-    // (no decorrelated Cross Join); codegen downgrades the NULL-rejected RIGHT join to Hash Join Light.
+    // (no decorrelated Cross Join), and reduces to Hash Join Light.
     @Test
     public void testKeepsRightJoinBeforeTheOuterRowIsRead() throws Exception {
         assertMemoryLeak(() -> {
@@ -406,10 +245,9 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
         });
     }
 
-    // A FROM sub-query or a joined sub-query that reads the outer row keeps every join of the layer in
-    // LateralJoinRewriter (preserving the decorrelated Cross Join), although x.v > 0 on the table xs
-    // and t.id > 0 drop the rows that the RIGHT join NULL-extends, and so does a LEFT join whose ON
-    // clause reads it.
+    // A FROM sub-query or a joined sub-query that reads the outer row joins the distinct outer values before
+    // the RIGHT join, the decorrelated Cross Join; a LEFT join whose ON clause reads it does not, and the
+    // RIGHT join reduces to Hash Join Light.
     @Test
     public void testKeepsRightJoinNextToCorrelatedSubQueryOrLeftJoin() throws Exception {
         assertMemoryLeak(() -> {
@@ -429,8 +267,8 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     + BODY + " LEFT JOIN xs x ON x.k = r.k AND x.k = o.k WHERE t.id > 0) l ORDER BY 1, 2, 3")
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("condition: __qdb_outer_ref__0_k=k")
-                    .withPlanNotContaining("Cross Join")
+                    .withPlanContaining("Hash Left Outer Join Light", "Hash Join Light")
+                    .withPlanNotContaining("Cross Join", "Right")
                     .returns("""
                             id\ttid\trid\tv
                             1\t10\t100\t100
@@ -439,8 +277,8 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
         });
     }
 
-    // A layer that does not read the outer row runs once for all outer rows (no decorrelated Cross Join);
-    // codegen downgrades the NULL-rejected RIGHT join to Hash Join Light.
+    // A layer that does not read the outer row runs once for all outer rows (no decorrelated Cross Join),
+    // and its RIGHT join reduces to Hash Join Light.
     @Test
     public void testKeepsRightJoinOfLayerThatDoesNotReadTheOuterRow() throws Exception {
         assertMemoryLeak(() -> {
@@ -455,12 +293,10 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
         });
     }
 
-    // Each conjunct keeps rows that the RIGHT join NULL-extends, for some outer row or some value, or
-    // reads no column whose type the rewriter knows, so the rewriter keeps the join: IS NULL and != hold on
-    // NULL; coalesce() turns NULL into a value; s holds 0, not NULL; an OR, and a conjunct on refunds,
-    // which the join keeps whole, keep the rows; = <= and >= hold when the NULL o.k of order 3 meets
-    // the NULL t.id; and the rewriter reads the type of a qualified column only (so unqualified s > 0 keeps
-    // the decorrelated Cross Join in the rewriter, while codegen downgrades it since 0 > 0 is false).
+    // Each conjunct keeps rows that the RIGHT join NULL-extends, for some outer row or some value, so the
+    // join stays: IS NULL and != hold on NULL; coalesce() turns NULL into a value; s holds 0, not NULL; an
+    // OR, and a conjunct on refunds, which the join keeps whole, keep the rows; = <= and >= hold when the
+    // NULL o.k of order 3 meets the NULL t.id. An unqualified s > 0 reduces it, as 0 > 0 is false.
     @Test
     public void testKeepsRightJoinOnConjunctThatMayKeepNullExtendedRows() throws Exception {
         assertMemoryLeak(() -> {
@@ -473,6 +309,8 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     """;
             final String[][] cases = {
                     {"t.id IS NULL", NULL_EXTENDED_ROWS},
+                    // NOT holds where the comparison of a NULL operand does not
+                    {"NOT (t.id > 0)", NULL_EXTENDED_ROWS},
                     {"t.id != 10", """
                             id\ttid\trid
                             1\tnull\t101
@@ -502,24 +340,6 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                             3\tnull\t102
                             """},
                     {"coalesce(t.id, t.c, 0) >= 0", ALL_ROWS},
-            };
-            for (String[] c : cases) {
-                assertQuery(lateral(BODY + " WHERE " + c[0]))
-                        .noLeakCheck()
-                        .expectSize()
-                        .withPlanContaining("Hash Right Outer Join")
-                        .returns(c[1]);
-            }
-            // Unqualified s > 0 is skipped by LateralJoinRewriter (keeps Cross Join), while
-            // SqlOptimiser proves 0 > 0 is false on the NULL SHORT row and codegen downgrades the join.
-            assertQuery(lateral(BODY + " WHERE s > 0"))
-                    .noLeakCheck()
-                    .expectSize()
-                    .withPlanContaining("Cross Join", "Hash Join")
-                    .withPlanNotContaining("Hash Right Outer Join")
-                    .returns(TRADE_10);
-            // the plans of <= and >= against the outer key do not know their size
-            final String[][] unsizedCases = {
                     {"t.id <= o.k", order3NullExtended},
                     {"t.id >= o.k", """
                             id\ttid\trid
@@ -530,12 +350,122 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                             3\tnull\t102
                             """},
             };
-            for (String[] c : unsizedCases) {
+            for (String[] c : cases) {
                 assertQuery(lateral(BODY + " WHERE " + c[0]))
                         .noLeakCheck()
+                        .expectSize()
                         .withPlanContaining("Hash Right Outer Join")
                         .returns(c[1]);
             }
+            // the INNER join keys the body by r.k = o.k, so the lateral join keys the outer rows by r.k
+            assertQuery(lateral(BODY + " WHERE s > 0"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("condition: l.__qdb_outer_ref__0_k=o.k", "Hash Join Light", "filter: 0<s")
+                    .withPlanNotContaining("Cross Join", "Hash Right Outer Join")
+                    .returns(TRADE_10);
+        });
+    }
+
+    // A body that reads the designated timestamp of its rows. A window function, in the body, in a joined
+    // sub-query or in a branch of UNION ALL, and LATEST ON in a joined sub-query return the rows of the
+    // body. The reduced join keys the body by r.k = o.k, so the window function partitions its rows by
+    // that key, LATEST ON reads refunds once, and no branch cross joins the outer keys. The output of a RIGHT join designates no timestamp,
+    // reduced or not, so twap(), an ASOF join after the RIGHT join and SAMPLE BY ... ALIGN TO FIRST
+    // OBSERVATION, which the optimiser does not rewrite into GROUP BY, fail as the body does on its own,
+    // where the INNER join to xs samples the timestamp of trades. sparkline() reads the order of the rows
+    // alone, which the reduced join keeps as the INNER join does.
+    @Test
+    public void testReadsTheTimestampOfReducedRightJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            assertQuery("SELECT o.id, l.tid, l.rid, l.rn FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid, row_number() OVER () rn FROM "
+                    + BODY + " WHERE t.id > 0) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("row_number() over (partition by [__qdb_outer_ref__0_k])", "condition: l.__qdb_outer_ref__0_k=o.k")
+                    .withPlanNotContaining("Cross Join")
+                    .returns("""
+                            id\ttid\trid\trn
+                            1\t10\t100\t1
+                            2\t11\t101\t1
+                            """);
+            assertQuery(lateral("trades t RIGHT JOIN (SELECT id, k, row_number() OVER () rn FROM refunds) r ON t.x = r.k AND r.k = o.k WHERE t.id > 0"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("condition: l.__qdb_outer_ref__0_k=o.k", "condition: r.k=t.x")
+                    .withPlanNotContaining("Cross Join")
+                    .returns(BOTH_TRADES);
+            assertQuery(lateral("trades t RIGHT JOIN (SELECT * FROM refunds LATEST ON ts PARTITION BY k) r ON t.x = r.k AND r.k = o.k WHERE t.id > 0"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("LatestByAllFiltered", "condition: l.__qdb_outer_ref__0_k=o.k")
+                    .withPlanNotContaining("Cross Join")
+                    .returns(BOTH_TRADES);
+            assertQuery(lateral(BODY + " WHERE t.id > 0 UNION ALL SELECT k, (row_number() OVER ())::INT FROM xs WHERE k = o.k"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Union All", "row_number() over (partition by [__qdb_outer_ref__0_1.__qdb_outer_ref__0_k])")
+                    .withPlanNotContaining("Cross Join")
+                    .returns("""
+                            id\ttid\trid
+                            1\t1\t1
+                            1\t10\t100
+                            2\t2\t1
+                            2\t11\t101
+                            """);
+            assertException(
+                    "SELECT o.id, l.tw FROM orders o JOIN LATERAL (SELECT twap(t.id::double, t.ts) tw FROM " + BODY + " WHERE t.id > 0) l",
+                    53,
+                    "twap() requires the table's designated timestamp as the second argument"
+            );
+            // twap() inside an expression, as the left or right operand or as an argument of a function
+            // of three arguments
+            assertException(
+                    "SELECT o.id, l.tw FROM orders o JOIN LATERAL (SELECT twap(t.id::double, t.ts) + 1 tw FROM " + BODY + " WHERE t.id > 0) l",
+                    53,
+                    "twap() requires the table's designated timestamp as the second argument"
+            );
+            assertException(
+                    "SELECT o.id, l.tw FROM orders o JOIN LATERAL (SELECT 1 + twap(t.id::double, t.ts) tw FROM " + BODY + " WHERE t.id > 0) l",
+                    57,
+                    "twap() requires the table's designated timestamp as the second argument"
+            );
+            assertException(
+                    "SELECT o.id, l.tw FROM orders o JOIN LATERAL (SELECT coalesce(twap(t.id::double, t.ts), 0.0, 1.0) tw FROM " + BODY + " WHERE t.id > 0) l",
+                    62,
+                    "twap() requires the table's designated timestamp as the second argument"
+            );
+            for (String join : new String[]{"RIGHT", "INNER"}) {
+                assertQuery("SELECT o.id, l.sp FROM orders o JOIN LATERAL (SELECT sparkline(t.id::double) sp FROM trades t "
+                        + join + " JOIN refunds r ON t.x < r.k + 5 AND r.k = o.k WHERE t.id > 0) l ORDER BY 1")
+                        .noLeakCheck()
+                        .withPlanNotContaining(OUTER_JOINS)
+                        .returns("""
+                                id\tsp
+                                1\t▁█
+                                2\t▁█
+                                3\t
+                                """);
+            }
+            assertException(
+                    lateral(BODY + " ASOF JOIN trades t2 WHERE t.id > 0"),
+                    142,
+                    "left side of time series join has no timestamp"
+            );
+            assertQuery("SELECT o.id, l.c FROM orders o JOIN LATERAL (SELECT count() c FROM trades t RIGHT JOIN xs x ON t.x = x.k AND x.k = o.k "
+                    + "WHERE t.id > 0 SAMPLE BY 1h ALIGN TO FIRST OBSERVATION) l")
+                    .noLeakCheck()
+                    .failsWith("TIMESTAMP column is required but not provided");
+            assertQuery("SELECT o.id, l.c FROM orders o JOIN LATERAL (SELECT count() c FROM trades t JOIN xs x ON t.x = x.k AND x.k = o.k "
+                    + "WHERE t.id > 0 SAMPLE BY 1h ALIGN TO FIRST OBSERVATION) l ORDER BY 1")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t1
+                            2\t1
+                            """);
         });
     }
 
@@ -643,7 +573,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
 
     // The reduction applies to every layer of the body: below GROUP BY, which returns 0 for order 3,
     // below SAMPLE BY, which the optimiser rewrites into a GROUP BY over timestamp_floor() of the
-    // timestamp of trades before the rewriter runs, in each branch of UNION ALL, and in the body of a
+    // timestamp of trades, in each branch of UNION ALL, and in the body of a
     // LATERAL join nested in the body.
     @Test
     public void testReducesRightJoinInEachLayerOfTheBody() throws Exception {
@@ -686,7 +616,7 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
         });
     }
 
-    // The rewriter reduces the joins of WAL tables as it does those of other tables.
+    // The joins of WAL tables reduce as those of other tables do.
     @Test
     public void testReducesRightJoinOfWalTables() throws Exception {
         assertMemoryLeak(() -> {
@@ -750,11 +680,11 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
         });
     }
 
-    // Each conjunct is false on the rows that the RIGHT join NULL-extends, so the rewriter plans the
+    // Each conjunct is false on the rows that the RIGHT join NULL-extends, so the optimiser plans the
     // join as an INNER join: < and > with a column of trades on one side, whatever the other side
     // reads, BETWEEN with the column as its value, and a conjunct that reads one column of trades and
     // constants and is false on the NULL of the column, or on the 0 of the SHORT column s, such as IN
-    // with an interval. The optimiser plans NOT (t.id > 0) as 0 >= t.id, which is false on NULL. t.x = 1
+    // with an interval. t.x = 1
     // implies the outer key 1 through the ON clause, and the filter that carries it into the outer key
     // sub-query must leave the keys of the joins as they are. A conjunct that reads no column proves
     // nothing, and the next one does.
@@ -781,7 +711,6 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     {"coalesce(t.id, 0) > 5", BOTH_TRADES},
                     {"t.s > 0", TRADE_10},
                     {"t.ts IN '1970'", BOTH_TRADES},
-                    {"NOT (t.id > 0)", NO_ROWS},
                     {"t.x = 1", TRADE_10},
                     {"t.x = 1 AND t.id > 0", TRADE_10},
                     {"1 < 2 AND t.id > 0", BOTH_TRADES},
@@ -851,6 +780,70 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                             3\tnull\t100\tnull
                             3\tnull\t101\tnull
                             3\tnull\t102\tnull
+                            """);
+        });
+    }
+
+    // Each RIGHT join reduces on its own. WHERE r.id > 0 drops the rows that the RIGHT join to xs
+    // NULL-extends, as r is NULL in them, but not those that the RIGHT join to refunds NULL-extends, so
+    // the first keeps its rows and the second joins INNER. xs reads no outer column, so the INNER join
+    // reads xs once, keyed by x.k alone, as no row of xs has to be kept for each outer row.
+    @Test
+    public void testReducesTheLastOfTwoRightJoinsWhenTheFirstKeepsItsRows() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            assertQuery("SELECT o.id, l.tid, l.rid, l.v FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid, x.v FROM "
+                    + BODY + " RIGHT JOIN xs x ON x.k = r.k WHERE r.id > 0) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan("""
+                            Encode sort
+                              keys: [id, tid, rid]
+                                SelectedRecord
+                                    Hash Join
+                                      condition: l.__qdb_outer_ref__0_k=o.k
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: orders
+                                        Hash
+                                            SelectedRecord
+                                                Hash Join Light
+                                                  condition: x.k=r.k
+                                                    Hash Right Outer Join
+                                                      condition: r.k=t.x
+                                                      filter: r.k=r."__qdb_outer_ref__0.__qdb_outer_ref__0_k"
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: trades
+                                                        Hash
+                                                            Cross Join
+                                                                Async JIT Filter workers: 1
+                                                                  filter: 0<id
+                                                                    PageFrame
+                                                                        Row forward scan
+                                                                        Frame forward scan on: refunds
+                                                                GroupBy vectorized: true workers: 1
+                                                                  keys: [k]
+                                                                  values: [count(*)]
+                                                                    PageFrame
+                                                                        Row forward scan
+                                                                        Frame forward scan on: orders
+                                                    Hash
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: xs
+                            """)
+                    .returns("""
+                            id\ttid\trid\tv
+                            1\tnull\t101\t200
+                            1\tnull\t102\t300
+                            1\t10\t100\t100
+                            2\tnull\t100\t100
+                            2\tnull\t102\t300
+                            2\t11\t101\t200
+                            3\tnull\t100\t100
+                            3\tnull\t101\t200
+                            3\tnull\t102\t300
                             """);
         });
     }

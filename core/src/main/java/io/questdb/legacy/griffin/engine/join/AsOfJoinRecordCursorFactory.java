@@ -53,7 +53,7 @@ import io.questdb.std.Transient;
 
 import static io.questdb.legacy.griffin.engine.join.AbstractAsOfJoinFastRecordCursor.scaleTimestamp;
 
-public class AsOfJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory {
+public class AsOfJoinRecordCursorFactory extends AbstractLegacyJoinRecordCursorFactory {
     private final IntList columnIndex;
     private final int mapEvacuationThreshold;
     private final RecordSink masterKeySink;

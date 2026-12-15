@@ -125,6 +125,13 @@ public class DeferredSymbolIndexFilteredRowCursorFactory implements FunctionBase
                 && (filter == null || filter.isStableWithinExecution());
     }
 
+    // the key is resolved once per open, and the filter runs on every row
+    @Override
+    public boolean isStableAcrossRewinds() {
+        final Function filter = cursor.getFilter();
+        return filter == null || filter.isStableWithinExecution();
+    }
+
     @Override
     public boolean isUsingIndex() {
         return true;

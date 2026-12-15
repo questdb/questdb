@@ -51,6 +51,7 @@ import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.ForwardingPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.GroupingPlan;
+import io.questdb.griffin.plan.logical.GuardedReadPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinSlave;
 import io.questdb.griffin.plan.logical.JoinInput;
@@ -347,7 +348,7 @@ final class ProjectionFactoryGenerator {
                     }
                 }
             }
-            case SetOperationPlan _ -> {
+            case GuardedReadPlan _, SetOperationPlan _ -> {
                 for (int i = 0, n = plan.inputCount(); i < n; i++) {
                     final OutputSchema input = plan.inputAt(i).getOutput();
                     for (int j = 0, m = input.getColumnCount(); j < m; j++) {

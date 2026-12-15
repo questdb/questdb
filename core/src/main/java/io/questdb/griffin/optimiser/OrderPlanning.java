@@ -37,6 +37,7 @@ import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
+import io.questdb.griffin.plan.logical.GuardedReadPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinKind;
@@ -532,6 +533,11 @@ final class OrderPlanning implements OptimiserPass {
             case FunctionSourcePlan _, ReadPlan _ -> {
             }
             case DistinctPlan distinct -> requireNothing(distinct.getChild(), requirement);
+            case GuardedReadPlan read -> {
+                for (int i = 0, n = read.inputCount(); i < n; i++) {
+                    require(read.inputAt(i), requirements.next().inputOf(requirement).rowOrderRequired(requirement.isRowOrderRequired()));
+                }
+            }
             case LimitPlan sortedLimit when LogicalPlans.hasSortUnderStableProjects(sortedLimit.getChild()) ->
                     requireSortedLimit(sortedLimit.getChild(), sortedLimit, requirement);
             case AggregatePlan aggregate -> requireAggregate(aggregate, requirement);

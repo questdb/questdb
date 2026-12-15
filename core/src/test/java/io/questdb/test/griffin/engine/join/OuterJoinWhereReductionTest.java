@@ -1,0 +1,297 @@
+/*******************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.test.griffin.engine.join;
+
+import io.questdb.griffin.SqlException;
+import io.questdb.test.AbstractCairoTest;
+import org.junit.Test;
+
+/**
+ * An outer join whose NULL-extended rows WHERE drops runs as the join its other spelling states: LEFT and RIGHT as
+ * INNER, FULL as LEFT, RIGHT or INNER. Each case checks that the query compiles to the plan of that spelling, and
+ * returns the rows of the written join, which a LIMIT between the joins and WHERE keeps from reducing.
+ */
+public class OuterJoinWhereReductionTest extends AbstractCairoTest {
+
+    @Test
+    public void testCascadeReducesEarlierFullJoin() throws Exception {
+        // a.x > 0 drops the rows that RIGHT JOIN c NULL-extends on its master side, so it runs as an INNER join, whose
+        // ON clause c.x > b.x then drops the rows that FULL JOIN b NULL-extends on its own side; a.x > 0 drops those it
+        // NULL-extends on its master side, so FULL JOIN b runs as an INNER join too
+        assertReduced(
+                "a FULL JOIN b ON a.k = b.k RIGHT JOIN c ON c.x > b.x",
+                "a.x > 0",
+                "a JOIN b ON a.k = b.k JOIN c ON c.x > b.x"
+        );
+    }
+
+    @Test
+    public void testChainReducesOnlyRejectedJoins() throws Exception {
+        // c.x > 0 drops the rows whose c is NULL, which FULL JOIN d NULL-extends on its master side, so it runs as LEFT
+        // JOIN d. RIGHT JOIN c preserves c, and b is NULL in rows c.x > 0 keeps, so both stay.
+        assertReduced(
+                "a LEFT JOIN b ON a.k = b.k RIGHT JOIN c ON c.k = a.k FULL JOIN d ON d.k = c.k",
+                "c.x > 0",
+                "a LEFT JOIN b ON a.k = b.k RIGHT JOIN c ON c.k = a.k LEFT JOIN d ON d.k = c.k"
+        );
+    }
+
+    @Test
+    public void testChainReducesRejectedLeftJoinBeforeKeptOne() throws Exception {
+        // b.x > 0 is false on the NULL row of b, and true or false on that of c
+        assertReduced(
+                "a LEFT JOIN b ON a.k = b.k LEFT JOIN c ON b.k = c.k",
+                "b.x > 0",
+                "a JOIN b ON a.k = b.k LEFT JOIN c ON b.k = c.k"
+        );
+    }
+
+    @Test
+    public void testConstantFilterKeepsRightJoin() throws Exception {
+        // a constant WHERE conjunct reads no input, so it reduces no join, and the join binds once, as written:
+        // b.k 4 matches no a.k, and the NULL b.k matches the NULL a.k
+        assertMemoryLeak(() -> {
+            createTables();
+            final String query = "SELECT a.k ak, b.k bk FROM a RIGHT JOIN b ON a.k = b.k WHERE 1 = 1 ORDER BY bk, ak";
+            assertQuery(query)
+                    .noLeakCheck()
+                    .withPlanOf("SELECT a.k ak, b.k bk FROM a RIGHT JOIN b ON a.k = b.k ORDER BY bk, ak")
+                    .withPlanContaining("Hash Right Outer Join")
+                    .returns("""
+                            ak\tbk
+                            null\tnull
+                            1\t1
+                            2\t2
+                            null\t4
+                            5\t5
+                            """);
+        });
+    }
+
+    @Test
+    public void testFallibleConjunctKeepsWrittenJoin() throws Exception {
+        // l.s > 100 may fail on a value of s, so the RIGHT JOIN binds as written and the conjunct stays behind the
+        // unstable one, which keeps the l rows of id 1 and 4 alone and so never reads the bad value of id 2; the scan
+        // of l runs l.v = 1, which drops id 4. The INNER JOIN spelling scans l by l.s > 100, which reads the bad value.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE l (id INT, s STRING, v INT)");
+            execute("INSERT INTO l VALUES (1, '200', 1), (2, 'bad', 1), (3, NULL, 1), (4, '300', 0)");
+            execute("CREATE TABLE r (id INT)");
+            execute("INSERT INTO r VALUES (1), (2), (3), (4), (9)");
+            final String query = "SELECT l.id, l.s FROM l RIGHT JOIN r ON l.id = r.id"
+                    + " WHERE (l.id IN (1, 4) OR r.id = rnd_int(100, 200, 0)) AND l.s > 100 AND l.v = 1";
+            assertQuery(query)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining(
+                            "Filter filter: ((l.id in [1,4] or r.id=rnd_int(100,200,0)) and 100<l.s)\n",
+                            "filter: v=1\n"
+                    )
+                    .withPlanNotContaining("Outer Join")
+                    .returns("""
+                            id\ts
+                            1\t200
+                            """);
+            assertQuery(query.replace("RIGHT JOIN", "JOIN"))
+                    .noLeakCheck()
+                    .failsWith("inconvertible value: `bad` [STRING -> INT]");
+        });
+    }
+
+    @Test
+    public void testForwardReferenceOfReducedJoinFails() throws Exception {
+        // the ON clause of the written FULL JOIN reads c, which joins later, so the query fails although WHERE reduces
+        // the FULL JOIN to INNER, whose ON clause may read c
+        assertMemoryLeak(() -> {
+            createTables();
+            final String query = query("a FULL JOIN b ON b.x > c.x JOIN c ON c.k = a.k", "a.x > 0 AND b.x > 0");
+            assertExceptionNoLeakCheck(query, query.indexOf("> c.x") + 2, "join condition references a table joined later [column=c.x]");
+            assertSqlCursors(
+                    query("a JOIN c ON c.k = a.k JOIN b ON b.x > c.x", "a.x > 0 AND b.x > 0"),
+                    query("a JOIN b ON b.x > c.x JOIN c ON c.k = a.k", "a.x > 0 AND b.x > 0")
+            );
+        });
+    }
+
+    @Test
+    public void testFullJoinKeptByCoalesceOfBothSides() throws Exception {
+        // coalesce(a.x, b.x) > 0 holds on the rows FULL JOIN NULL-extends on either side
+        assertKept("a FULL JOIN b ON a.k = b.k", "coalesce(a.x, b.x) > 0", "Hash Full Outer Join Light");
+    }
+
+    @Test
+    public void testFullJoinReducesToInner() throws Exception {
+        // a.x > b.x is false when either side is NULL
+        assertReduced("a FULL JOIN b ON a.k = b.k", "a.x > b.x", "a JOIN b ON a.k = b.k");
+    }
+
+    @Test
+    public void testFullJoinReducesToLeft() throws Exception {
+        // a.x > 0 drops the b rows that FULL JOIN NULL-extends a for
+        assertReduced("a FULL JOIN b ON a.k = b.k", "a.x > 0", "a LEFT JOIN b ON a.k = b.k");
+    }
+
+    @Test
+    public void testFullJoinReducesToRight() throws Exception {
+        // b.x > 0 drops the a rows that FULL JOIN NULL-extends b for
+        assertReduced("a FULL JOIN b ON a.k = b.k", "b.x > 0", "a RIGHT JOIN b ON a.k = b.k");
+    }
+
+    @Test
+    public void testImpliedKeyOfEarlierOuterJoin() throws Exception {
+        // b.x > 2 reduces LEFT JOIN b, whose key b.k = d.k and the keys of c then imply d.k = a.k, the key of LEFT JOIN d
+        assertReduced(
+                "a LEFT JOIN d ON a.x > d.x LEFT JOIN b ON b.k = d.k AND a.x > b.x JOIN c ON a.k = c.k AND b.k = c.k",
+                "b.x > 2",
+                "a LEFT JOIN d ON a.x > d.x JOIN b ON b.k = d.k AND a.x > b.x JOIN c ON a.k = c.k AND b.k = c.k"
+        );
+    }
+
+    @Test
+    public void testLeftJoinKeptByCoalesce() throws Exception {
+        // coalesce(b.x, 0) >= 0 is true on the NULL row of b
+        assertKept("a LEFT JOIN b ON a.k = b.k", "coalesce(b.x, 0) >= 0", "Hash Left Outer Join Light");
+    }
+
+    @Test
+    public void testLeftJoinKeptByIsNull() throws Exception {
+        // b.k IS NULL holds on the rows that the LEFT JOIN NULL-extends
+        assertKept("a LEFT JOIN b ON a.k = b.k", "b.k IS NULL", "Hash Left Outer Join Light");
+    }
+
+    @Test
+    public void testLeftJoinKeptByOrWithMaster() throws Exception {
+        // a.x > 15 holds on the a rows that the LEFT JOIN NULL-extends, whatever b.x > 0 says
+        assertKept("a LEFT JOIN b ON a.k = b.k", "b.x > 0 OR a.x > 15", "Hash Left Outer Join Light");
+    }
+
+    @Test
+    public void testLeftJoinReducesToInner() throws Exception {
+        assertReduced("a LEFT JOIN b ON a.k = b.k", "b.x > 0", "a JOIN b ON a.k = b.k");
+    }
+
+    @Test
+    public void testRightJoinReducesToInner() throws Exception {
+        assertReduced("a RIGHT JOIN b ON a.k = b.k", "a.x > 0", "a JOIN b ON a.k = b.k");
+    }
+
+    @Test
+    public void testTimeSeriesJoinAfterRightJoinBindsOnce() throws Exception {
+        // ASOF JOIN tq reads the timestamp of ta, which RIGHT JOIN tr drops, so the join binds once, as written,
+        // and the graph orders the ASOF join ahead of the RIGHT JOIN; ta.x > 0 then reduces the RIGHT JOIN after
+        // join ordering. tr.x 3 exceeds the ta.x of k 1 and 2, tr.x 0 that of k 2, and tr.x -5 none; ta.x > 0 keeps
+        // k 1, whose latest tq row of k 1 is v 10
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ta (k INT, x INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO ta VALUES
+                    (1, 1, '2024-01-01T00:01:00.000000Z'),
+                    (2, -1, '2024-01-01T00:02:00.000000Z'),
+                    (3, 5, '2024-01-01T00:03:00.000000Z')
+                    """);
+            execute("CREATE TABLE tr (x INT)");
+            execute("INSERT INTO tr VALUES (3), (0), (-5)");
+            execute("CREATE TABLE tq (k INT, v INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO tq VALUES
+                    (1, 10, '2024-01-01T00:00:00.000000Z'),
+                    (3, 30, '2024-01-01T00:02:00.000000Z'),
+                    (1, 11, '2024-01-01T00:04:00.000000Z')
+                    """);
+            assertQuery("SELECT ta.k, tr.x, tq.v FROM ta RIGHT JOIN tr ON tr.x > ta.x ASOF JOIN tq ON (tq.k = ta.k)"
+                    + " WHERE ta.x > 0 ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .withPlanOf("SELECT ta.k, tr.x, tq.v FROM ta ASOF JOIN tq ON (tq.k = ta.k) JOIN tr ON tr.x > ta.x"
+                            + " WHERE ta.x > 0 ORDER BY 1, 2, 3")
+                    .returns("""
+                            k\tx\tv
+                            1\t3\t10
+                            """);
+        });
+    }
+
+    private static String columns(String join) {
+        final StringBuilder columns = new StringBuilder();
+        for (char table = 'a'; table <= 'd'; table++) {
+            if (join.startsWith(table + " ") || join.contains(" " + table + " ")) {
+                if (!columns.isEmpty()) {
+                    columns.append(", ");
+                }
+                columns.append(table).append(".k ").append(table).append("k, ").append(table).append(".x ").append(table).append('x');
+            }
+        }
+        return columns.toString();
+    }
+
+    private static void createTables() throws SqlException {
+        execute("CREATE TABLE a (k INT, x INT)");
+        execute("INSERT INTO a VALUES (1, 10), (2, 20), (3, null), (null, 40), (5, 3), (7, 70)");
+        execute("CREATE TABLE b (k INT, x INT)");
+        execute("INSERT INTO b VALUES (1, 11), (2, null), (4, 41), (null, 42), (5, 1)");
+        execute("CREATE TABLE c (k INT, x INT)");
+        execute("INSERT INTO c VALUES (1, 12), (3, 32), (5, 52), (null, 2)");
+        execute("CREATE TABLE d (k INT, x INT)");
+        execute("INSERT INTO d VALUES (2, 23), (4, null), (6, 63), (1, 1)");
+    }
+
+    private static String orderBy(String columns) {
+        final StringBuilder orderBy = new StringBuilder(" ORDER BY 1");
+        for (int i = 2, n = columns.split(",").length; i <= n; i++) {
+            orderBy.append(", ").append(i);
+        }
+        return orderBy.toString();
+    }
+
+    private static String query(String join, String where) {
+        final String columns = columns(join);
+        return "SELECT " + columns + " FROM " + join + " WHERE " + where + orderBy(columns);
+    }
+
+    private static String reference(String join, String where) {
+        final String columns = columns(join);
+        return "SELECT * FROM (SELECT " + columns + " FROM " + join + " LIMIT 1_000_000) WHERE "
+                + where.replaceAll("\\b([a-d])\\.([kx])\\b", "$1$2") + orderBy(columns);
+    }
+
+    private void assertKept(String join, String where, String outerJoin) throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final String query = query(join, where);
+            assertSqlCursors(reference(join, where), query);
+            assertQuery(query).noLeakCheck().assertsPlanContaining(outerJoin);
+        });
+    }
+
+    private void assertReduced(String join, String where, String reducedJoin) throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final String query = query(join, where);
+            final String spelling = query(reducedJoin, where);
+            assertSqlCursors(reference(join, where), query);
+            assertSqlCursors(spelling, query);
+            assertQuery(query).noLeakCheck().assertsPlanOf(spelling);
+        });
+    }
+}

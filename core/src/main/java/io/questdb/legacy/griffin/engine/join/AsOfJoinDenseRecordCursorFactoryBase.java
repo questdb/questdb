@@ -81,7 +81,7 @@ import org.jetbrains.annotations.Nullable;
  * backward. In a typical case, this means they are able to entirely ignore most of the
  * slave rows.
  */
-public abstract class AsOfJoinDenseRecordCursorFactoryBase extends AbstractJoinRecordCursorFactory {
+public abstract class AsOfJoinDenseRecordCursorFactoryBase extends AbstractLegacyJoinRecordCursorFactory {
     protected static final ArrayColumnTypes TYPES_KEY = new ArrayColumnTypes();
     protected static final ArrayColumnTypes TYPES_VALUE = new ArrayColumnTypes();
     private final long toleranceInterval;

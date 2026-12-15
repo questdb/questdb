@@ -217,6 +217,11 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
     }
 
     @Override
+    public boolean isFanOutCountReached() {
+        return fanOut != null && rowCount >= rowLimit;
+    }
+
+    @Override
     public boolean isOpen() {
         return isOpen;
     }
@@ -385,6 +390,13 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
     /**
      * Buffers the rows of the frame that return rows above the scan, up to the one that completes the limit, and
      * returns how many rows above the scan they return.
+     * <p>
+     * The read leaves {@link #hasOlderRows} false, so the LIMIT never reads older rows than these. That loses no row:
+     * the counter counts the rows of each master row as the UNNEST over the scan does, the longest array of its
+     * sources, see {@link io.questdb.griffin.engine.join.UnnestFanOut}, where a count-only JSON source counts the
+     * elements the real one returns, and the planner keeps the count only under joins that return at least one row for each row of
+     * the UNNEST, or none at all over an empty table. So once the count reaches the limit, the join returns at least
+     * the rows the LIMIT keeps, or none. The LIMIT asserts it, see {@link MasterSuffixRows#isFanOutCountReached}.
      */
     private long collectFanOutRows(PageFrameReduceTask task) {
         final DirectLongList frameRows = task.getFilteredRows();

@@ -606,15 +606,15 @@ public class LimitTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 1);
         assertMemoryLeak(() -> {
             createJoinLimitTables();
-            // the slave filter rejects the master row 6
-            assertQuery("SELECT a.ts, a.l, b.v FROM t a LEFT JOIN sp b ON a.l = b.l WHERE a.i > 5 AND coalesce(b.v, 0) > 102 LIMIT 2")
+            // the slave filter rejects the master row 6, and keeps the rows the LEFT join NULL-extends
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a LEFT JOIN sp b ON a.l = b.l WHERE a.i > 5 AND coalesce(b.v, 104) > 102 LIMIT 2")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlan("""
                             Limit value: 2 skip-rows-max: 0 take-rows-max: 2
                                 SelectedRecord
-                                    Filter filter: 102<coalesce(b.v,0)
+                                    Filter filter: 102<coalesce(b.v,104)
                                         Hash Left Outer Join Light
                                           condition: b.l=a.l
                                             Async JIT Filter workers: 1
@@ -623,6 +623,33 @@ public class LimitTest extends AbstractCairoTest {
                                                     Row forward scan
                                                     Frame forward scan on: t
                                             Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: sp
+                            """)
+                    .returns("""
+                            ts\tl\tv
+                            1970-01-01T00:00:07.000000Z\t2\t103
+                            1970-01-01T00:00:08.000000Z\t3\tnull
+                            """);
+            // a slave filter that rejects the rows the LEFT join NULL-extends makes it an INNER join, which hashes
+            // the smaller input and so designates no timestamp
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a LEFT JOIN sp b ON a.l = b.l WHERE a.i > 5 AND coalesce(b.v, 0) > 102 LIMIT 2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlan("""
+                            Limit value: 2 skip-rows-max: 0 take-rows-max: 2
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: b.l=a.l
+                                        Async JIT Filter workers: 1
+                                          filter: 5<i
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
+                                        Hash
+                                            Async Filter workers: 1
+                                              filter: 102<coalesce(v,0)
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: sp
@@ -2789,7 +2816,8 @@ public class LimitTest extends AbstractCairoTest {
     public void testNegativeLimitReachesLeftJoinMasterUnderSlaveFilter() throws Exception {
         assertMemoryLeak(() -> {
             createJoinLimitTables();
-            assertQuery("SELECT a.ts, a.l, b.v FROM t a LEFT JOIN sp b ON a.l = b.l WHERE a.i > 5 AND coalesce(b.v, 0) > 100 LIMIT -3")
+            // coalesce(b.v, 101) > 100 keeps the rows the LEFT join NULL-extends, so the join stays
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a LEFT JOIN sp b ON a.l = b.l WHERE a.i > 5 AND coalesce(b.v, 101) > 100 LIMIT -3")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
@@ -2797,7 +2825,7 @@ public class LimitTest extends AbstractCairoTest {
                     .withPlan("""
                             Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
                                 SelectedRecord
-                                    Filter filter: 100<coalesce(b.v,0)
+                                    Filter filter: 100<coalesce(b.v,101)
                                         Hash Left Outer Join Light
                                           condition: b.l=a.l
                                             Async JIT Filter workers: 1
@@ -2813,11 +2841,18 @@ public class LimitTest extends AbstractCairoTest {
                             """)
                     .returns("""
                             ts\tl\tv
-                            1970-01-01T00:00:16.000000Z\t1\t102
-                            1970-01-01T00:00:17.000000Z\t2\t103
+                            1970-01-01T00:00:18.000000Z\t3\tnull
+                            1970-01-01T00:00:19.000000Z\t4\tnull
                             1970-01-01T00:00:20.000000Z\t0\t101
                             """);
-            // a filter that a NULL fails makes the join an INNER join
+            // a filter that a NULL fails makes the join an INNER join, coalesce(b.v, 0) > 100 as b.v > 100 does
+            assertSqlCursors(
+                    "SELECT a.ts, a.l, b.v FROM t a LEFT JOIN sp b ON a.l = b.l WHERE a.i > 5 AND b.v > 100 LIMIT -3",
+                    "SELECT a.ts, a.l, b.v FROM t a LEFT JOIN sp b ON a.l = b.l WHERE a.i > 5 AND coalesce(b.v, 0) > 100 LIMIT -3"
+            );
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a LEFT JOIN sp b ON a.l = b.l WHERE a.i > 5 AND coalesce(b.v, 0) > 100 LIMIT -3")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Hash Join Light", "filter: 100<coalesce(v,0)");
             assertQuery("SELECT a.ts, a.l, b.v FROM t a LEFT JOIN sp b ON a.l = b.l WHERE a.i > 5 AND b.v > 100 LIMIT -3")
                     .noLeakCheck()
                     .timestamp("ts")

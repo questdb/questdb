@@ -37,6 +37,7 @@ import io.questdb.griffin.engine.table.SelectedRecordCursorFactory;
 import io.questdb.griffin.optimiser.PlanVerifier;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BuildSide;
+import io.questdb.griffin.plan.logical.DomainReadPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.IndexOrder;
 import io.questdb.griffin.plan.logical.JoinInput;
@@ -883,15 +884,18 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             execute("INSERT INTO s VALUES ('2024-01-01T00:00:00.000000Z', 'a', 1), ('2024-01-01T01:00:00.000000Z', 'b', 2), ('2024-01-01T02:00:00.000000Z', 'a', 3)");
             final String parallel = "SELECT x, count() c FROM t GROUP BY x";
             final String serial = "SELECT x, string_agg(x::string, ',') s FROM t GROUP BY x";
-            assertSharedCursors(AggregatePlan.Algorithm.PARALLEL, Capability.YES, parallel);
+            // nothing else reads the rows, so the parallel and the serial one hold no functions for a shared cursor
+            assertSharedCursors(AggregatePlan.Algorithm.PARALLEL, Capability.NO, parallel);
             assertSharedCursors(AggregatePlan.Algorithm.VECTORISED, Capability.YES, "SELECT sym, count() c FROM s GROUP BY sym");
             assertSharedCursors(AggregatePlan.Algorithm.SERIAL, Capability.NO, serial);
             sqlExecutionContext.setParallelGroupByEnabled(false);
             try {
                 assertSharedCursors(AggregatePlan.Algorithm.SERIAL, Capability.NO, parallel);
+                assertDomainServesSharedCursors(AggregatePlan.Algorithm.SERIAL);
             } finally {
                 sqlExecutionContext.setParallelGroupByEnabled(true);
             }
+            assertDomainServesSharedCursors(AggregatePlan.Algorithm.PARALLEL);
             assertQuery(parallel + " ORDER BY x")
                     .expectSize()
                     .withPlanContaining("Async Group By")
@@ -1128,6 +1132,24 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
         ) {
             Assert.assertEquals(expected, PhysicalProperties.scanDirection(compiler.getPlanForTesting()));
             Assert.assertEquals(expected, ScanDirection.of(factory.getScanDirection()));
+        }
+    }
+
+    private static void assertDomainServesSharedCursors(AggregatePlan.Algorithm algorithm) throws Exception {
+        try (
+                SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                RecordCursorFactory ignore = compiler.compile("""
+                        SELECT t.x, l.x FROM t JOIN LATERAL (
+                            SELECT a.x FROM t a WHERE a.x = t.x AND a.ts >= t.ts
+                            UNION ALL
+                            SELECT b.x FROM t b WHERE b.x = t.x AND b.ts >= t.ts
+                        ) l
+                        """, sqlExecutionContext).getRecordCursorFactory()
+        ) {
+            final DomainReadPlan read = find(compiler.getPlanForTesting(), DomainReadPlan.class);
+            Assert.assertEquals(ReadPlan.Algorithm.SHARED, read.getAlgorithm());
+            Assert.assertEquals(algorithm, read.getProducer().getAlgorithm());
+            Assert.assertEquals(Capability.YES, PhysicalProperties.supportsSharedCursors(read.getProducer()));
         }
     }
 

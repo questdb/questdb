@@ -302,11 +302,21 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         .returns("k\t" + (sql.contains("b.id") ? "id" : "ch") + "\tk1\n");
             }
 
-            // A filter that reads both tables keeps the LEFT JOIN and the keys its ON clause states.
-            assertQuery("SELECT a.k, b.id, c.k FROM a LEFT JOIN b ON a.x = b.x INNER JOIN c ON a.k = c.k AND b.k = c.k WHERE b.id < length(a.s)")
+            // A filter that reads both tables and passes the NULL row of b keeps the LEFT JOIN and the keys its ON
+            // clause states.
+            assertQuery("SELECT a.k, b.id, c.k FROM a LEFT JOIN b ON a.x = b.x INNER JOIN c ON a.k = c.k AND b.k = c.k WHERE coalesce(b.id, 0) < length(a.s)")
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withPlanContaining("condition: c.k=a.k and c.k=b.k", "condition: b.x=a.x")
+                    .withPlanContaining("Hash Left Outer Join Light", "condition: c.k=a.k and c.k=b.k", "condition: b.x=a.x")
+                    .returns("k\tid\tk1\n");
+            // b.id < length(a.s) is false on the NULL row of b, whatever a holds, so the LEFT JOIN runs as the INNER
+            // join of its INNER JOIN spelling.
+            final String innerJoinSpelling = "SELECT a.k, b.id, c.k FROM a JOIN b ON a.x = b.x INNER JOIN c ON a.k = c.k AND b.k = c.k WHERE b.id < length(a.s)";
+            assertQuery(innerJoinSpelling.replace("a JOIN b", "a LEFT JOIN b"))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanOf(innerJoinSpelling)
+                    .withPlanNotContaining("Outer Join")
                     .returns("k\tid\tk1\n");
         });
     }
@@ -507,9 +517,12 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 execute("CREATE TABLE c (k " + cfg[2] + ")");
                 execute("INSERT INTO c VALUES (" + cfg[5] + ")");
 
-                assertQuery("SELECT a.x ax, b.x bx FROM a RIGHT JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k WHERE a.x > 0 ORDER BY 1, 2")
+                // a.x > 0 drops the rows that the RIGHT JOIN NULL-extends, so it binds as the INNER join of its INNER
+                // JOIN spelling, which keys on the equalities that INNER joins merge, whatever types they pair
+                final String innerJoinSpelling = "SELECT a.x ax, b.x bx FROM a JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k WHERE a.x > 0 ORDER BY 1, 2";
+                assertQuery(innerJoinSpelling.replace("a JOIN b", "a RIGHT JOIN b"))
                         .noLeakCheck()
-                        .withPlanContaining("Cross Join")
+                        .withPlanOf(innerJoinSpelling)
                         .withPlanNotContaining("impliedKey", "Outer Join")
                         .returns("ax\tbx\n5\t2\n");
                 assertQuery("SELECT a.x ax, b.x bx FROM a LEFT JOIN b ON b.x > 1 JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2")

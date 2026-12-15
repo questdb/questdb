@@ -221,6 +221,54 @@ final class HashJoinAggregationPlanning implements Mutable {
     }
 
     /**
+     * True when the join is an INNER, LEFT or RIGHT join of two inputs by keys.
+     */
+    private static boolean isFusibleJoin(JoinPlan join) {
+        if (join.getOrderedInputs().size() != 2) {
+            return false;
+        }
+        final JoinInput second = join.getOrderedInputs().getQuick(1);
+        final JoinKind kind = second.getJoinType();
+        return (kind == JoinKind.INNER || kind == JoinKind.LEFT_OUTER || kind == JoinKind.RIGHT_OUTER)
+                && second.isKeyed() && second.getNullExtension() != JoinNullExtension.BY_ON_RESIDUAL
+                && !join.getOrderedInputs().getQuick(0).isDependent() && !second.isDependent();
+    }
+
+    /**
+     * The join under the column projections and filters the aggregate reads, when its GROUP BY may fuse into it by
+     * the logical plan alone: it computes aggregates, without grouping sets, all of which run in parallel, no filter
+     * reads a projection that computes columns, and the join is fusible, see {@link #isFusibleJoin}; null otherwise.
+     * Adds the projections and filters it passes to the lists, when given.
+     */
+    private static @Nullable JoinPlan joinUnder(
+            AggregatePlan aggregate,
+            @Nullable ObjList<ProjectPlan> projections,
+            @Nullable ObjList<FilterPlan> filters
+    ) {
+        if (aggregate.hasGroupingSets() || aggregate.getAggregates().size() == 0 || !OperatorPlanning.hasParallelFunctions(aggregate)) {
+            return null;
+        }
+        LogicalPlan input = aggregate.getChild();
+        while (input instanceof ProjectPlan || input instanceof FilterPlan) {
+            if (input instanceof ProjectPlan project) {
+                if (projections != null) {
+                    projections.add(project);
+                }
+            } else {
+                final FilterPlan filter = (FilterPlan) input;
+                if (LogicalPlans.skipRenames(filter.getChild()) instanceof ProjectPlan project && LogicalPlans.isComputedProjection(project)) {
+                    return null;
+                }
+                if (filters != null) {
+                    filters.add(filter);
+                }
+            }
+            input = input.inputAt(0);
+        }
+        return input instanceof JoinPlan join && isFusibleJoin(join) ? join : null;
+    }
+
+    /**
      * True when the workers can evaluate the expression in parallel within one execution: it supports parallelism, is
      * stable within the execution and reads neither a sub-query nor an outer column.
      */
@@ -567,6 +615,24 @@ final class HashJoinAggregationPlanning implements Mutable {
     }
 
     /**
+     * The hash join of two filtered or whole table scans the GROUP BY of the aggregate may fuse into, see {@link #plan},
+     * as far as the plan decides it before physical planning; null for none.
+     */
+    static @Nullable JoinPlan fusibleJoin(OptimiserContext context, AggregatePlan aggregate) {
+        final JoinPlan join = joinUnder(aggregate, null, null);
+        if (join == null) {
+            return null;
+        }
+        final ScanPlan master = frameScan(LogicalPlans.skipProjects(join.getOrderedInputs().getQuick(0).getInput()));
+        final ScanPlan slave = frameScan(LogicalPlans.skipProjects(join.getOrderedInputs().getQuick(1).getInput()));
+        if (master == null || slave == null) {
+            return null;
+        }
+        return join.getOrderedInputs().getQuick(1).getJoinType() != JoinKind.RIGHT_OUTER
+                || BuildSide.smaller(context.tableRowBound(master), context.tableRowBound(slave), BuildSide.MASTER) == BuildSide.MASTER ? join : null;
+    }
+
+    /**
      * True when the source scans a table by the symbol keys its filter implies, from an index.
      */
     static boolean isIndexRead(LogicalPlan source) {
@@ -585,33 +651,17 @@ final class HashJoinAggregationPlanning implements Mutable {
      */
     HashJoinAggregation plan(AggregatePlan aggregate) throws SqlException {
         clear();
-        if (aggregate.hasSharedConsumers() || aggregate.hasGroupingSets() || aggregate.getAggregates().size() == 0
-                || !OperatorPlanning.hasParallelFunctions(aggregate)) {
+        if (aggregate.hasSharedConsumers()) {
             return null;
         }
-        LogicalPlan input = aggregate.getChild();
-        while (input instanceof ProjectPlan || input instanceof FilterPlan) {
-            if (input instanceof ProjectPlan project) {
-                projections.add(project);
-            } else {
-                final FilterPlan filter = (FilterPlan) input;
-                if (LogicalPlans.skipRenames(filter.getChild()) instanceof ProjectPlan project && LogicalPlans.isComputedProjection(project)) {
-                    return null;
-                }
-                filters.add(filter);
-            }
-            input = input.inputAt(0);
-        }
-        if (!(input instanceof JoinPlan join) || join.getOrderedInputs().size() != 2) {
+        final JoinPlan join = joinUnder(aggregate, projections, filters);
+        if (join == null) {
             return null;
         }
         final JoinInput first = join.getOrderedInputs().getQuick(0);
         final JoinInput second = join.getOrderedInputs().getQuick(1);
         final JoinKind kind = second.getJoinType();
-        if (kind != JoinKind.INNER && kind != JoinKind.LEFT_OUTER && kind != JoinKind.RIGHT_OUTER
-                || !second.isKeyed() || second.getNullExtension() == JoinNullExtension.BY_ON_RESIDUAL
-                || first.isDependent() || second.isDependent()
-                || PlanToFactoryRules.isSlaveEmptied(second) || PlanToFactoryRules.isMasterEmptied(second)) {
+        if (PlanToFactoryRules.isSlaveEmptied(second) || PlanToFactoryRules.isMasterEmptied(second)) {
             return null;
         }
         final LogicalPlan master = frameSource(first.getInput());

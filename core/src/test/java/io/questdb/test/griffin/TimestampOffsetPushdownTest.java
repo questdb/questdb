@@ -4218,10 +4218,11 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
     @Test
     public void testStrandedOffsetPredicateBehindLimitOrOuterJoin() throws Exception {
         // The pushdown of an and_offset wrapper can stop above a table scan even when the column stays
-        // a plain column all the way down: a LIMIT blocks it, a LEFT JOIN keeps a predicate on the slave
-        // after the join, and a projection over a table function has no table scan below it. There the
-        // wrapper reached the function compiler and failed with "unknown function name: and_offset". It
-        // now becomes a dateadd() filter where the pushdown stops.
+        // a plain column all the way down: a LIMIT blocks it, and a projection over a table function has
+        // no table scan below it. There the wrapper reached the function compiler and failed with
+        // "unknown function name: and_offset". It now becomes a dateadd() filter where the pushdown
+        // stops. An outer join no longer keeps it on the slave: the predicate is false over the
+        // NULL-extended row, so the join runs as its INNER JOIN spelling.
         assertMemoryLeak(() -> {
             createTradesWithReversedTimestamp();
             execute("""
@@ -4264,32 +4265,20 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             2024-01-01T00:00:21.000000Z\tS0
                             """);
 
-            // pushed into the marks scan, the predicate would keep the trades that match no mark
-            assertQuery("""
+            // dateadd() of the NULL m.ts is NULL, so the predicate drops every trade that matches no mark: the LEFT
+            // JOIN runs as its INNER JOIN spelling, whose marks scan takes the shifted interval, see the control below
+            final String innerJoinSpelling = """
                     SELECT * FROM (
                         SELECT dateadd('s', 1, ts) x, sym
-                        FROM (SELECT m.ts, t.sym FROM trades t LEFT JOIN marks m ON (sym))
+                        FROM (SELECT m.ts, t.sym FROM trades t JOIN marks m ON (sym))
                     )
                     WHERE x < '2024-01-01T00:01:30'
-                    """)
+                    """;
+            assertQuery(innerJoinSpelling.replace("t JOIN marks", "t LEFT JOIN marks"))
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withPlan("""
-                            VirtualRecord
-                              functions: [dateadd('s',1,ts),sym]
-                                SelectedRecord
-                                    Filter filter: dateadd('s',1,m.ts)<2024-01-01T00:01:30.000000Z
-                                        Hash Left Outer Join Light
-                                          condition: m.sym=t.sym
-                                          symbolKeyJoin: true
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: trades
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: marks
-                            """)
+                    .withPlanOf(innerJoinSpelling)
+                    .withPlanContaining("Interval forward scan on: marks")
                     .returns("""
                             x\tsym
                             2024-01-01T00:01:01.000000Z\tS1
@@ -4354,9 +4343,9 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             2024-01-01T00:01:01.000000Z\tS1
                             """);
 
-            // The pushdown clones the wrapper into every UNION branch. In the second branch an outer
-            // join keeps it on the slave after the join, and only the optimiser's pass over the union
-            // model rebuilds it there. The first branch still gets the shifted interval.
+            // The pushdown clones the predicate into every UNION branch. In the second branch it drops
+            // every t1 row that matches no t2 row, as dateadd() of the NULL ts2 is NULL, so the LEFT JOIN
+            // runs as its INNER JOIN spelling: both branches get the shifted interval.
             execute("CREATE TABLE t1 (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE t2 (id INT, ts2 TIMESTAMP) TIMESTAMP(ts2) PARTITION BY DAY");
             execute("""
@@ -4371,34 +4360,29 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                         (3, '2024-01-01T02:30:00')
                     """);
 
-            assertQuery("""
+            final String unionOfInnerJoin = """
                     SELECT * FROM (
                         SELECT dateadd('h', 1, ts) x, id
-                        FROM (SELECT id, ts FROM t1 UNION ALL SELECT t1.id, t2.ts2 ts FROM t1 LEFT JOIN t2 ON (id))
+                        FROM (SELECT id, ts FROM t1 UNION ALL SELECT t1.id, t2.ts2 ts FROM t1 JOIN t2 ON (id))
                     )
                     WHERE x > '2024-01-01T02:00:00'
-                    """)
+                    """;
+            assertQuery(unionOfInnerJoin.replace("t1 JOIN t2", "t1 LEFT JOIN t2"))
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withPlan("""
-                            VirtualRecord
-                              functions: [dateadd('h',1,ts),id]
-                                Union All
-                                    PageFrame
-                                        Row forward scan
-                                        Interval forward scan on: t1
-                                          intervals: [("2024-01-01T01:00:00.000001Z","MAX")]
+                    .withPlanOf(unionOfInnerJoin)
+                    .withPlanContaining("""
                                     SelectedRecord
-                                        Filter filter: 2024-01-01T02:00:00.000000Z<dateadd('h',1,t2.ts2)
-                                            Hash Left Outer Join Light
-                                              condition: t2.id=t1.id
+                                        Hash Join Light
+                                          condition: t2.id=t1.id
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t1
+                                            Hash
                                                 PageFrame
                                                     Row forward scan
-                                                    Frame forward scan on: t1
-                                                Hash
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: t2
+                                                    Interval forward scan on: t2
+                                                      intervals: [("2024-01-01T01:00:00.000001Z","MAX")]
                             """)
                     .returns("""
                             x\tid
@@ -4443,42 +4427,23 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                             2024-01-01T01:30:00.000000Z\t3
                             """);
 
-            // The same outer join inside the sub-query on the right side of a join: only the optimiser's
-            // pass over the nested models of the join slaves rebuilds the wrapper there
-            assertQuery("""
+            // The same join inside the sub-query on the right side of a join runs as its INNER JOIN
+            // spelling there too
+            final String nestedInnerJoin = """
                     SELECT a.id, s.x FROM t1 a JOIN (
                         SELECT * FROM (
                             SELECT dateadd('h', 1, ts) x, id
-                            FROM (SELECT t1.id, t2.ts2 ts FROM t1 LEFT JOIN t2 ON (id))
+                            FROM (SELECT t1.id, t2.ts2 ts FROM t1 JOIN t2 ON (id))
                         )
                         WHERE x > '2024-01-01T02:00:00'
                     ) s ON (id)
-                    """)
+                    """;
+            assertQuery(nestedInnerJoin.replace("t1 JOIN t2", "t1 LEFT JOIN t2"))
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
-                    .withPlan("""
-                            SelectedRecord
-                                Hash Join
-                                  condition: s.id=a.id
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: t1
-                                    Hash
-                                        VirtualRecord
-                                          functions: [dateadd('h',1,ts),id]
-                                            SelectedRecord
-                                                Filter filter: 2024-01-01T02:00:00.000000Z<dateadd('h',1,t2.ts2)
-                                                    Hash Left Outer Join Light
-                                                      condition: t2.id=t1.id
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: t1
-                                                        Hash
-                                                            PageFrame
-                                                                Row forward scan
-                                                                Frame forward scan on: t2
-                            """)
+                    .withPlanOf(nestedInnerJoin)
+                    .withPlanContaining("Interval forward scan on: t2")
                     .returns("""
                             id\tx
                             3\t2024-01-01T03:30:00.000000Z

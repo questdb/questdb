@@ -74,6 +74,7 @@ import io.questdb.griffin.plan.logical.ConstantValue;
 import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.griffin.plan.logical.OuterColumnExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.RequirementFact;
@@ -115,7 +116,8 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     private final ObjList<BoundExpression> callArguments = new ObjList<>();
     private final IntList callPositions;
     private final MonotonicTimestampFunctionFactory.ConstantArguments constantArguments = new MonotonicTimestampFunctionFactory.ConstantArguments();
-    // stops at a node that reads a column, a bind variable or a sub-query, see readConstantValue()
+    // stops at a node that reads a column, a bind variable or a sub-query, see readConstantValue() and
+    // evaluatePredicate()
     private final ExpressionVisitor constantNodeTest = expression ->
             expression.isConstant() && ReferencedColumns.referencedColumnId(expression) < 0 ? TreeWalk.CONTINUE : TreeWalk.STOP;
     private final ObjList<BoundExpression> conversionArguments = new ObjList<>(2);
@@ -601,6 +603,45 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         }
         validateNode(node);
         return true;
+    }
+
+    @Override
+    public int evaluatePredicate(BoundExpression predicate, SqlExecutionContext executionContext) {
+        if (!predicate.walk(constantNodeTest)) {
+            return NullValue.UNKNOWN;
+        }
+        try (Function function = ctx.functionInstantiator.instantiate(predicate, ctx.emptySchema, executionContext)) {
+            return function.getBool(null) ? NullValue.TRUE : NullValue.FALSE;
+        } catch (SqlException | ImplicitCastException e) {
+            return NullValue.MAY_FAIL;
+        } catch (CairoException e) {
+            if (e.isCritical() || isPassthroughFactoryError(e)) {
+                throw e;
+            }
+            return NullValue.MAY_FAIL;
+        }
+    }
+
+    @Override
+    public @Nullable BoundExpression foldConstantCall(FunctionExpression call, SqlExecutionContext executionContext) {
+        final FunctionFactoryDescriptor overload = call.getOverload();
+        final int position = call.getPosition();
+        try (Function folded = ctx.functionInstantiator.evaluateConstantCall(
+                overload, position, overload.getName(), call.getArguments(), call.getArgumentPositions(), ctx.emptySchema, executionContext
+        )) {
+            if (folded instanceof ConstantFunction && canMaterializeConstant(folded)) {
+                return constant(folded, position);
+            }
+            final int flags = FunctionFlags.of(folded);
+            return flags == call.getFunctionFlags() ? call : ctx.planNodes.functions.next().ofWithFlags(call, flags);
+        } catch (SqlException | ImplicitCastException e) {
+            return null;
+        } catch (CairoException e) {
+            if (e.isCritical() || isPassthroughFactoryError(e)) {
+                throw e;
+            }
+            return null;
+        }
     }
 
     @Override

@@ -53,7 +53,7 @@ import org.jetbrains.annotations.Nullable;
 import static io.questdb.legacy.griffin.engine.join.AbstractAsOfJoinFastRecordCursor.scaleTimestamp;
 
 // merge join of two cursors ordered by timestamp plus additional conditions
-public class LtJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFactory {
+public class LtJoinLightRecordCursorFactory extends AbstractLegacyJoinRecordCursorFactory {
     private final RecordSink masterKeySink;
     private final RecordSink slaveKeySink;
     private final long toleranceInterval;

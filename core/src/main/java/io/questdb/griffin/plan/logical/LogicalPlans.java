@@ -134,7 +134,7 @@ public final class LogicalPlans {
                     isOrderIndependent(filter.getPredicate()) && canPushSetTimestampThrough(filter, columnIndex);
             case SortPlan sort -> canPushSetTimestampThrough(sort, columnIndex);
             case SetOperationPlan operation -> canPushSetTimestampThrough(operation, columnIndex);
-            case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _,
+            case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _, GuardedReadPlan _,
                  HorizonJoinPlan _, JoinPlan _, LatestByPlan _, LimitPlan _, SampleByPlan _, SourceReadPlan _,
                  WindowJoinPlan _, WindowPlan _ -> false;
         };
@@ -260,6 +260,7 @@ public final class LogicalPlans {
                     plan = project.getChild();
                 }
                 case FilterPlan _, SortPlan _ -> plan = plan.inputAt(0);
+                case GuardedReadPlan read -> plan = read.getOpen();
                 case JoinPlan join -> {
                     final JoinInput source = join.getInputs().getQuick(joinColumnSource(join, id));
                     if (source.getUnnest() != null) {
@@ -308,8 +309,8 @@ public final class LogicalPlans {
             case SampleByPlan sample -> sample.isTimestampRequired();
             case HorizonJoinPlan _, WindowJoinPlan _ -> true;
             case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FilterPlan _, FunctionSourcePlan _,
-                 LatestByPlan _, LimitPlan _, ProjectPlan _, ScanPlan _, SetOperationPlan _, SortPlan _,
-                 SourceReadPlan _, WindowPlan _ -> false;
+                 GuardedReadPlan _, LatestByPlan _, LimitPlan _, ProjectPlan _, ScanPlan _, SetOperationPlan _,
+                 SortPlan _, SourceReadPlan _, WindowPlan _ -> false;
         };
     }
 
@@ -473,6 +474,14 @@ public final class LogicalPlans {
     public static boolean hasSingleColumnSource(BoundExpression expression, LogicalPlan input) {
         final LogicalPlan source = firstColumnSource(expression, input);
         return source == null || readsOnlySource(expression, input, source);
+    }
+
+    /**
+     * Whether every evaluation of the step's key filter, ON residual and post-join filter within one execution yields the
+     * same value for the same rows, so that joining the same inputs again matches the same rows.
+     */
+    public static boolean hasStableConditions(JoinInput step) {
+        return isStable(step.getKeyFilter()) && isStable(step.getOnResidual()) && isStable(step.getPostJoinFilter());
     }
 
     /**
@@ -984,8 +993,8 @@ public final class LogicalPlans {
      * evaluates it: a temporal or UNNEST step depends on the order of its inputs.
      */
     public static boolean isStableJoinStep(JoinInput step, boolean isParallelGroupByEnabled, IntHashSet readColumnIds) {
-        return step.getJoinType().isRelational() && isStable(step.getKeyFilter()) && isStable(step.getOnResidual())
-                && isStable(step.getPostJoinFilter()) && isResultStable(step.getInput(), isParallelGroupByEnabled, readColumnIds);
+        return step.getJoinType().isRelational() && hasStableConditions(step)
+                && isResultStable(step.getInput(), isParallelGroupByEnabled, readColumnIds);
     }
 
     /**
@@ -1630,7 +1639,7 @@ public final class LogicalPlans {
                 final int index = projectedColumnIndex(project, unorderedTimestampColumnId(project.getChild()));
                 yield index < 0 ? -1 : project.getOutput().getColumnId(index);
             }
-            case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _,
+            case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _, GuardedReadPlan _,
                  HorizonJoinPlan _, JoinPlan _, LatestByPlan _, LimitPlan _, SampleByPlan _, ScanPlan _,
                  SetOperationPlan _, SourceReadPlan _, WindowJoinPlan _, WindowPlan _ -> -1;
         };
@@ -1827,12 +1836,13 @@ public final class LogicalPlans {
 
     /**
      * The input that passes the column on under the same id: the input of a filter, a LIMIT, a sort, a DISTINCT, a
-     * LATEST BY or a window, or the first input of a join whose output holds the column; null for any other plan, or
+     * LATEST BY or a window, the open input of a guarded read, or the first input of a join whose output holds the column; null for any other plan, or
      * when no input of the join holds the column.
      */
     private static LogicalPlan passingInput(LogicalPlan plan, int columnId) {
         return switch (plan) {
             case DistinctPlan _, FilterPlan _, LatestByPlan _, LimitPlan _, SortPlan _, WindowPlan _ -> plan.inputAt(0);
+            case GuardedReadPlan read -> read.getOpen();
             case JoinPlan join -> {
                 for (int i = 0, n = join.inputCount(); i < n; i++) {
                     if (join.inputAt(i).getOutput().getColumnIndexById(columnId) >= 0) {
@@ -1895,6 +1905,9 @@ public final class LogicalPlans {
                     stability(distinct.getChild(), isParallelGroupByEnabled, readColumnIds) & RESULT_STABLE;
             case SetOperationPlan operation -> stability(operation.getLeft(), isParallelGroupByEnabled, readColumnIds)
                     & stability(operation.getRight(), isParallelGroupByEnabled, readColumnIds);
+            case GuardedReadPlan read -> isStable(read.getGuard())
+                    ? stability(read.getFiltered(), isParallelGroupByEnabled, readColumnIds)
+                    & stability(read.getOpen(), isParallelGroupByEnabled, readColumnIds) : 0;
             case DomainReadPlan _, HorizonJoinPlan _, SourceReadPlan _, WindowJoinPlan _ -> 0;
         };
     }

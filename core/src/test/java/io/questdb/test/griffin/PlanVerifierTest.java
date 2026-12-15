@@ -646,6 +646,30 @@ public class PlanVerifierTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDecorrelationCarrierOfLeftStepKeyedOnPrefixCarrier() {
+        // the LEFT step matches per outer row through carrier 1 of its master and null-extends its own columns: only
+        // its own carrier 5 stops holding the outer value, its column 6 holds the value the step joins or NULL
+        final JoinPlan inner = join(source(), source(5, 6));
+        final JoinInput left = inner.getInputs().getQuick(1);
+        left.setJoinType(JoinKind.LEFT_OUTER);
+        carriers.add(left, 1);
+        carriers.add(left, 5);
+        final JoinPlan outer = join(source(10, 11), inner);
+        final JoinInput step = outer.getInputs().getQuick(1);
+        carriers.add(step, 6);
+        verifier.recordBarrierJoins(outer);
+        verifier.verifyDecorrelation(outer, PASS, carriers);
+        carriers.add(step, 5);
+        verifier.recordBarrierJoins(outer);
+        try {
+            verifier.verifyDecorrelation(outer, PASS, carriers);
+            Assert.fail("expected " + PlanVerifier.DECORRELATION_CARRIER);
+        } catch (AssertionError e) {
+            TestUtils.assertContains(e.getMessage(), PlanVerifier.DECORRELATION_CARRIER);
+        }
+    }
+
+    @Test
     public void testDecorrelationCarrierUnresolved() {
         final JoinPlan join = join(source(), source(5, 6));
         carriers.add(join.getInputs().getQuick(1), 9);

@@ -353,11 +353,14 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
      * assumes a single already-open cursor: factories backed by an open file descriptor such as {@code read_parquet()}
      * remain rewind-stable even though a second {@code getCursor} open could observe external file changes.
      * <p>
+     * Fail-safe: a factory that does not override this reports {@code !isNonDeterministic()}, so an unknown shape
+     * never enables an optimization that rewinds it.
+     * <p>
      * Only the legacy planner asks a factory, and this goes with the io.questdb.legacy package; the new planner
      * derives the fact from the bound plan.
      */
     default boolean isStableAcrossRewinds() {
-        return isLegacyStableWithinExecution();
+        return !isNonDeterministic();
     }
 
     /**

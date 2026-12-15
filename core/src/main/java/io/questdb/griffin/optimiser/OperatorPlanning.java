@@ -45,6 +45,7 @@ import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.GroupingPlan;
+import io.questdb.griffin.plan.logical.GuardedReadPlan;
 import io.questdb.griffin.plan.logical.HashJoinAggregation;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
@@ -199,8 +200,8 @@ final class OperatorPlanning implements Mutable {
                     plan = windowJoin.getMaster();
                 }
                 case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _,
-                     HorizonJoinPlan _, JoinPlan _, LatestByPlan _, LimitPlan _, ProjectPlan _, SampleByPlan _,
-                     SetOperationPlan _, SortPlan _, SourceReadPlan _, WindowPlan _ -> {
+                     GuardedReadPlan _, HorizonJoinPlan _, JoinPlan _, LatestByPlan _, LimitPlan _, ProjectPlan _,
+                     SampleByPlan _, SetOperationPlan _, SortPlan _, SourceReadPlan _, WindowPlan _ -> {
                     return false;
                 }
             }
@@ -840,8 +841,8 @@ final class OperatorPlanning implements Mutable {
             case AggregatePlan aggregate ->
                     joinPlanning.isParallelHorizon((HorizonJoinPlan) aggregate.getChild(), hasParallelFunctions(aggregate), false);
             case null -> false;
-            case DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _, JoinPlan _, LatestByPlan _,
-                 LimitPlan _, ProjectPlan _, SampleByPlan _, ScanPlan _, SetOperationPlan _, SortPlan _,
+            case DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _, GuardedReadPlan _, JoinPlan _,
+                 LatestByPlan _, LimitPlan _, ProjectPlan _, SampleByPlan _, ScanPlan _, SetOperationPlan _, SortPlan _,
                  SourceReadPlan _, WindowJoinPlan _, WindowPlan _ -> false;
         };
     }
@@ -1564,7 +1565,7 @@ final class OperatorPlanning implements Mutable {
             case SampleByPlan sample -> planSampleBy(sample);
             case FillPlan fill -> planFill(fill);
             case LatestByPlan latest -> planLatestBy(latest);
-            case FunctionSourcePlan _, ProjectPlan _, ScanPlan _ -> {
+            case FunctionSourcePlan _, GuardedReadPlan _, ProjectPlan _, ScanPlan _ -> {
             }
         }
     }
@@ -1587,9 +1588,13 @@ final class OperatorPlanning implements Mutable {
      * True when the node requires the designated timestamp of its input at {@code inputIndex}, the ordered input of
      * a join: it consumes it, see {@link LogicalPlans#consumesInputTimestamp}, or its own consumer requires its timestamp,
      * {@code isTimestampRequired}, and its factory designates that input's, see
-     * {@link PhysicalProperties#timestampSource}. A sort designates its own key, so it requires nothing of its input.
+     * {@link PhysicalProperties#timestampSource}. A sort designates its own key, so it requires nothing of its input. A
+     * guarded read designates the timestamp only when both its inputs do.
      */
     boolean requiresInputTimestamp(LogicalPlan plan, int inputIndex, boolean isTimestampRequired) {
+        if (plan instanceof GuardedReadPlan) {
+            return isTimestampRequired;
+        }
         return LogicalPlans.consumesInputTimestamp(plan, inputIndex)
                 || isTimestampRequired && PhysicalProperties.timestampSource(plan) == inputIndex;
     }
