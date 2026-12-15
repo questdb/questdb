@@ -136,10 +136,9 @@ final class NullExtendedFilterCopy implements OptimiserPass {
         }
         final boolean isConnective = call.isAnd() || call.isOr() || call.isNot();
         final boolean isCheap = isConnective || call.getComparisonOperator() != null || call.isMembershipTest() || call.isCast()
-                || call.isNullPropagating() && !ColumnType.isDecimal(call.getDataType())
                 || call.getOverload().getFactory() instanceof CoalesceFunctionFactory
                 || call.getOverload().getFactory() instanceof BetweenTimestampFunctionFactory;
-        int result = isCheap || !LogicalPlans.readsColumn(call) ? INFALLIBLE : NOT_COPIED;
+        int result = isCheap || isFixedSizeArithmetic(call) ? INFALLIBLE : NOT_COPIED;
         for (int i = 0, n = call.getArgumentCount(); i < n && result != NOT_COPIED; i++) {
             final BoundExpression argument = call.argumentAt(i);
             int argumentResult = classify(argument);
@@ -152,6 +151,29 @@ final class NullExtendedFilterCopy implements OptimiserPass {
             result = Math.min(result, argumentResult);
         }
         return result;
+    }
+
+    /**
+     * Whether the call computes a value of a fixed size from column values of fixed sizes, as arithmetic does, or from
+     * no column at all. The cost of a call over text, a binary or an array, as md5() is, grows with the value, and a
+     * call that builds such a value needs a buffer for it in every copy.
+     */
+    private static boolean isFixedSizeArithmetic(FunctionExpression call) {
+        if (ColumnType.isVarSize(call.getDataType())) {
+            return false;
+        }
+        if (!LogicalPlans.readsColumn(call)) {
+            return true;
+        }
+        if (!call.isNullPropagating() || ColumnType.isDecimal(call.getDataType())) {
+            return false;
+        }
+        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+            if (ColumnType.isVarSize(call.argumentAt(i).getDataType())) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
