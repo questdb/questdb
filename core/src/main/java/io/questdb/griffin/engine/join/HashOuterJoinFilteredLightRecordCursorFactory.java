@@ -74,14 +74,26 @@ import org.jetbrains.annotations.Nullable;
  * or complex join conditions that use functions).
  */
 public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinRecordCursorFactory implements OuterJoinRecordSource {
+    // Lazy per-bucket filter state stored in joinKeyMap when a RIGHT/FULL outer join
+    // evaluates a build-side-only deterministic filter on first bucket hit. Values >= 0
+    // index a [count, rowId_0, ..., rowId_{count-1}] slice in filteredRowIds.
+    static final long BUCKET_ALL_PASS = -3L;
+    static final long BUCKET_EMPTY = -2L;
+    static final long BUCKET_UNFILTERED = -1L;
+    private static final int WALK_COMPACTING = 2;
+    private static final int WALK_NORMAL = 0;
+    private static final int WALK_UNFILTERED_PASS = 1;
 
     private final int columnSplit;
     private final JoinSymbolTableSource filterSymbolTableSource;
     // true when SqlOptimiser promoted join keys from a later INNER join or WHERE predicate
     private final boolean isImpliedKey;
-    // the filter reads no slave column, so the cursor evaluates it once per master row
+    // the filter reads no slave column, so outer join cursors evaluate it once per hit master row
+    // (or lazily per bucket when FULL JOIN swaps master to the build side)
     private final boolean isMasterOnlyFilter;
-    // the filter reads no master column, so the implied-key cursor evaluates slave existence once during build
+    // the filter reads no master column, so RIGHT/FULL outer join cursors evaluate it lazily per
+    // hit bucket (or once per probe row when FULL JOIN swaps slave to the probe side), and the
+    // implied-key cursor evaluates slave existence once during build
     private final boolean isSlaveOnlyFilter;
     private final int joinType;
     private final RecordSink masterKeySink;
@@ -94,6 +106,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
     private final @Nullable CoalescedTagSpec coalescedTagSpec;
     private AbstractHashOuterJoinLightRecordCursor cursor;
     private Function filter;
+    private @Nullable DirectLongList filteredRowIds;
     private @Nullable ObjList<JoinKeyFilter> joinKeyFilters;
     private Map joinKeyMap;
     private @Nullable ObjList<JoinKeyFilter> masterOnlyJoinKeyFilters;
@@ -214,6 +227,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         super(metadata, joinContext, masterFactory, slaveFactory);
         this.isMasterOnlyFilter = isMasterOnlyFilter;
         this.isSlaveOnlyFilter = isSlaveOnlyFilter;
+        assert !(isMasterOnlyFilter && isSlaveOnlyFilter);
         this.isImpliedKey = masterNullKeyColIndices != null;
         assert !isImpliedKey || (masterNullKeyColTypes != null && masterNullKeyColIndices.length == masterNullKeyColTypes.length && masterNullKeyColIndices.length > 0);
         this.masterNullKeyColIndices = masterNullKeyColIndices;
@@ -232,12 +246,19 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         try {
             this.masterKeySink = masterKeySink;
             this.slaveKeySink = slaveKeySink;
+            final boolean hasBuildSideBucketFilter = !isImpliedKey
+                    && ((joinType == IQueryModel.JOIN_RIGHT_OUTER && isSlaveOnlyFilter)
+                    || (joinType == IQueryModel.JOIN_FULL_OUTER && (isSlaveOnlyFilter || isMasterOnlyFilter)));
+            assert !hasBuildSideBucketFilter || (valueTypes.getColumnCount() >= 2 && valueTypes.getColumnType(1) == ColumnType.LONG);
             this.joinKeyMap = MapFactory.createUnorderedMap(configuration, joinColumnTypes, valueTypes, false, false);
             this.slaveChain = new LongChain(configuration.getSqlHashJoinLightValuePageSize(), configuration.getSqlHashJoinLightValueMaxPages(), true);
             this.columnSplit = columnSplit;
             this.joinType = joinType;
             if (joinType != IQueryModel.JOIN_LEFT_OUTER) {
                 matchIdsMap = MapFactory.createUnorderedMap(configuration, RecordIdSink.RECORD_ID_COLUMN_TYPE, ArrayColumnTypes.EMPTY, false, false);
+            }
+            if (hasBuildSideBucketFilter) {
+                this.filteredRowIds = new DirectLongList(16, MemoryTag.NATIVE_LONG_LIST, true);
             }
             this.filter = filter;
             this.filterSymbolTableSource = new JoinSymbolTableSource(columnSplit);
@@ -299,7 +320,8 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                                 NullRecordFactory.getInstance(masterFactory.getMetadata()),
                                 joinKeyMap,
                                 matchIdsMap,
-                                slaveChain
+                                slaveChain,
+                                filteredRowIds
                         );
                         break;
                     case IQueryModel.JOIN_FULL_OUTER:
@@ -309,7 +331,8 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                                 NullRecordFactory.getInstance(slaveFactory.getMetadata()),
                                 joinKeyMap,
                                 matchIdsMap,
-                                slaveChain
+                                slaveChain,
+                                filteredRowIds
                         );
                         break;
                     default:
@@ -319,6 +342,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             this.joinKeyMap = null;
             this.slaveChain = null;
             this.matchIdsMap = null;
+            this.filteredRowIds = null;
         }
 
         RecordCursor slaveCursor = slaveFactory.getCursor(executionContext);
@@ -495,6 +519,8 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         this.matchIdsMap = null;
         final LongChain slaveChain = this.slaveChain;
         this.slaveChain = null;
+        final DirectLongList filteredRowIds = this.filteredRowIds;
+        this.filteredRowIds = null;
         final SymbolTranslatingRecord symbolTranslatingRecord = this.symbolTranslatingRecord;
         this.symbolTranslatingRecord = null;
         Throwable failure = closeJoinOwnersBestEffort();
@@ -502,6 +528,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         failure = Misc.freeBestEffort(failure, filter);
         failure = Misc.freeBestEffort(failure, joinKeyMap);
         failure = Misc.freeBestEffort(failure, slaveChain);
+        failure = Misc.freeBestEffort(failure, filteredRowIds);
         if (matchIdsMap != joinKeyMap) {
             failure = Misc.freeBestEffort(failure, matchIdsMap);
         }
@@ -518,8 +545,18 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
     }
 
     private class HashFullOuterJoinLightRecordCursor extends AbstractHashOuterJoinLightRecordCursor {
+        private final @Nullable DirectLongList filteredRowIds;
         private final Map matchIdsMap;
         private final FullOuterJoinRecord record;
+        private long bucketCompactionStart = -1L;
+        private long bucketFailed;
+        private int bucketOriginalHead = LongChain.CHAIN_END;
+        private long bucketPassed;
+        private int bucketWalkMode = WALK_NORMAL;
+        private long compactedEnd;
+        private long compactedPos;
+        private boolean isBuildOnlyFilter;
+        private boolean isProbeOnlyFilter;
         // Tells the master scan from the sweep of unmatched slave rows. record.hasMaster() cannot:
         // when the sides are swapped, it reports the slave side, which the sweep keeps present.
         private boolean isScanningMaster;
@@ -534,20 +571,26 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                 Record slaveNullRecord,
                 Map joinKeyMap,
                 Map matchIdsMap,
-                LongChain slaveChain
+                LongChain slaveChain,
+                @Nullable DirectLongList filteredRowIds
         ) {
             super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord, coalescedTagSpec, true);
             record = tagSpec != null
                     ? new CoalescedTagFullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord, tagSpec, getDynamicSymbolDicts())
                     : new FullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord);
             this.matchIdsMap = matchIdsMap;
+            this.filteredRowIds = filteredRowIds;
             isOpen = false;
         }
 
         @Override
         public void close() {
+            abortBucketCompaction();
             if (isOpen) {
                 matchIdsMap.close();
+            }
+            if (filteredRowIds != null) {
+                filteredRowIds.close();
             }
             super.close();
             mapCursor = Misc.free(mapCursor);
@@ -577,22 +620,43 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         public boolean hasNext() {
             if (!isMapBuilt) {
                 Record keyRecord = symbolTranslatingRecord != null ? symbolTranslatingRecord : slaveCursor.getRecord();
-                populateRowIDHashMap(circuitBreaker, slaveCursor, joinKeyMap, slaveCursorSink, slaveChain, keyRecord);
+                if (isBuildOnlyFilter) {
+                    populateRowIDHashMapWithFilterState(circuitBreaker, slaveCursor, joinKeyMap, slaveCursorSink, slaveChain, keyRecord);
+                } else {
+                    populateRowIDHashMap(circuitBreaker, slaveCursor, joinKeyMap, slaveCursorSink, slaveChain, keyRecord);
+                }
                 isMapBuilt = true;
                 hasMaster(true);
                 isScanningMaster = true;
             }
 
+            if (compactedPos < compactedEnd) {
+                assert isScanningMaster && filteredRowIds != null;
+                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                slaveCursor.recordAt(slaveRecord, filteredRowIds.get(compactedPos++));
+                markSlaveMatched();
+                return true;
+            }
+
             if (slaveChainCursor != null) {
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                 while (slaveChainCursor.hasNext()) {
-                    slaveCursor.recordAt(slaveRecord, slaveChainCursor.next());
+                    final long rowId = slaveChainCursor.next();
+                    slaveCursor.recordAt(slaveRecord, rowId);
                     if (isScanningMaster) {
-                        if (filter.getBool(record)) {
-                            MapKey keys = matchIdsMap.withKey();
-                            keys.put(slaveRecord, RecordIdSink.RECORD_ID_SINK);
-                            keys.createValue();
+                        if (bucketWalkMode == WALK_UNFILTERED_PASS) {
+                            markSlaveMatched();
                             return true;
+                        }
+                        if (filter.getBool(record)) {
+                            if (bucketWalkMode == WALK_COMPACTING) {
+                                recordBucketPass(rowId);
+                            }
+                            markSlaveMatched();
+                            return true;
+                        }
+                        if (bucketWalkMode == WALK_COMPACTING) {
+                            recordBucketFail();
                         }
                     } else {
                         MapKey keys = matchIdsMap.withKey();
@@ -601,6 +665,11 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                             return true;
                         }
                     }
+                }
+                if (bucketWalkMode == WALK_COMPACTING) {
+                    sealCompactedBucket();
+                } else {
+                    bucketWalkMode = WALK_NORMAL;
                 }
                 slaveChainCursor = null;
             }
@@ -611,16 +680,67 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                 key.put(masterRecord, masterCursorSink);
                 MapValue value = key.findValue();
                 if (value != null) {
-                    slaveChainCursor = slaveChain.getCursor(value.getInt(0));
-                    while (slaveChainCursor.hasNext()) {
-                        slaveCursor.recordAt(slaveRecord, slaveChainCursor.next());
-                        hasSlave(true);
-                        if (filter.getBool(record)) {
-                            MapKey keys = matchIdsMap.withKey();
-                            keys.put(slaveRecord, RecordIdSink.RECORD_ID_SINK);
-                            keys.createValue();
+                    if (isBuildOnlyFilter) {
+                        final long bucketState = value.getLong(1);
+                        if (bucketState == BUCKET_EMPTY) {
+                            hasSlave(false);
                             return true;
                         }
+                        if (bucketState >= 0) {
+                            assert filteredRowIds != null;
+                            final long count = filteredRowIds.get(bucketState);
+                            assert count > 0;
+                            compactedPos = bucketState + 1;
+                            compactedEnd = compactedPos + count;
+                            slaveCursor.recordAt(slaveRecord, filteredRowIds.get(compactedPos++));
+                            hasSlave(true);
+                            markSlaveMatched();
+                            return true;
+                        }
+                        final int chainHead = value.getInt(0);
+                        slaveChainCursor = slaveChain.getCursor(chainHead);
+                        if (bucketState == BUCKET_ALL_PASS) {
+                            bucketWalkMode = WALK_UNFILTERED_PASS;
+                            final boolean hasFirst = slaveChainCursor.hasNext();
+                            assert hasFirst;
+                            slaveCursor.recordAt(slaveRecord, slaveChainCursor.next());
+                            hasSlave(true);
+                            markSlaveMatched();
+                            return true;
+                        }
+                        assert bucketState == BUCKET_UNFILTERED;
+                        bucketWalkMode = WALK_COMPACTING;
+                        bucketOriginalHead = chainHead;
+                        bucketPassed = 0;
+                        bucketFailed = 0;
+                        bucketCompactionStart = -1L;
+                        while (slaveChainCursor.hasNext()) {
+                            final long rowId = slaveChainCursor.next();
+                            slaveCursor.recordAt(slaveRecord, rowId);
+                            hasSlave(true);
+                            if (filter.getBool(record)) {
+                                recordBucketPass(rowId);
+                                markSlaveMatched();
+                                return true;
+                            }
+                            recordBucketFail();
+                        }
+                        sealCompactedBucket();
+                        slaveChainCursor = null;
+                        hasSlave(false);
+                        return true;
+                    } else if (!isProbeOnlyFilter || isFilterTrueForProbeRow()) {
+                        slaveChainCursor = slaveChain.getCursor(value.getInt(0));
+                        bucketWalkMode = isProbeOnlyFilter ? WALK_UNFILTERED_PASS : WALK_NORMAL;
+                        while (slaveChainCursor.hasNext()) {
+                            slaveCursor.recordAt(slaveRecord, slaveChainCursor.next());
+                            hasSlave(true);
+                            if (isProbeOnlyFilter || filter.getBool(record)) {
+                                markSlaveMatched();
+                                return true;
+                            }
+                        }
+                        bucketWalkMode = WALK_NORMAL;
                     }
                 }
                 slaveChainCursor = null;
@@ -628,6 +748,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                 return true;
             }
 
+            assert compactedPos == compactedEnd && bucketWalkMode == WALK_NORMAL;
             hasMaster(false);
             hasSlave(true);
             isScanningMaster = false;
@@ -668,6 +789,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
 
         @Override
         public void toTop() {
+            abortBucketCompaction();
             super.toTop();
             filter.toTop();
             // The next probe can grow the map, so hasNext() takes a fresh cursor after it.
@@ -676,7 +798,20 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             isScanningMaster = true;
             if (!isMapBuilt) {
                 matchIdsMap.clear();
+                if (filteredRowIds != null) {
+                    filteredRowIds.clear();
+                }
             }
+        }
+
+        private void abortBucketCompaction() {
+            if (bucketWalkMode == WALK_COMPACTING && bucketCompactionStart >= 0 && filteredRowIds != null && filteredRowIds.getAddress() != 0) {
+                filteredRowIds.setPos(bucketCompactionStart);
+            }
+            bucketCompactionStart = -1L;
+            bucketWalkMode = WALK_NORMAL;
+            compactedPos = 0;
+            compactedEnd = 0;
         }
 
         private void hasMaster(boolean value) {
@@ -695,13 +830,95 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             }
         }
 
+        private boolean isFilterTrueForProbeRow() {
+            // The filter reads no build-side column, so the null build side cannot change its value.
+            hasSlave(false);
+            return filter.getBool(record);
+        }
+
+        private void markSlaveMatched() {
+            MapKey keys = matchIdsMap.withKey();
+            keys.put(slaveRecord, RecordIdSink.RECORD_ID_SINK);
+            keys.createValue();
+        }
+
+        private void recordBucketFail() {
+            if (bucketFailed == 0 && bucketPassed > 0) {
+                assert filteredRowIds != null;
+                filteredRowIds.reopen();
+                bucketCompactionStart = filteredRowIds.size();
+                filteredRowIds.add(0L);
+                final int savedNext = slaveChainCursor.getNextOffset();
+                try {
+                    final LongChain.Cursor backfill = slaveChain.getCursor(bucketOriginalHead);
+                    for (long i = 0; i < bucketPassed; i++) {
+                        if ((i & 1023) == 0) {
+                            circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                        }
+                        final boolean hasEntry = backfill.hasNext();
+                        assert hasEntry;
+                        filteredRowIds.add(backfill.next());
+                    }
+                } finally {
+                    slaveChainCursor.of(savedNext);
+                }
+            }
+            if ((++bucketFailed & 1023) == 0) {
+                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+            }
+        }
+
+        private void recordBucketPass(long rowId) {
+            if (bucketFailed > 0) {
+                assert filteredRowIds != null;
+                if (bucketCompactionStart < 0) {
+                    filteredRowIds.reopen();
+                    bucketCompactionStart = filteredRowIds.size();
+                    filteredRowIds.add(0L);
+                }
+                filteredRowIds.add(rowId);
+            }
+            bucketPassed++;
+        }
+
+        private void sealCompactedBucket() {
+            assert bucketWalkMode == WALK_COMPACTING;
+            final MapKey key = joinKeyMap.withKey();
+            key.put(masterRecord, masterCursorSink);
+            final MapValue value = key.findValue();
+            assert value != null;
+            if (bucketPassed == 0) {
+                assert bucketCompactionStart < 0;
+                value.putLong(1, BUCKET_EMPTY);
+            } else if (bucketFailed == 0) {
+                assert bucketCompactionStart < 0;
+                value.putLong(1, BUCKET_ALL_PASS);
+            } else {
+                assert filteredRowIds != null && bucketCompactionStart >= 0;
+                final long count = filteredRowIds.size() - bucketCompactionStart - 1;
+                assert count == bucketPassed;
+                filteredRowIds.set(bucketCompactionStart, count);
+                value.putLong(1, bucketCompactionStart);
+            }
+            bucketCompactionStart = -1L;
+            bucketWalkMode = WALK_NORMAL;
+        }
+
         protected void of(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionContext sqlExecutionContext, boolean swapped) throws SqlException {
+            abortBucketCompaction();
             if (!isOpen) {
                 matchIdsMap.setMemoryTracker(sqlExecutionContext.getMemoryTracker());
                 matchIdsMap.reopen();
+                if (filteredRowIds != null) {
+                    filteredRowIds.setMemoryTracker(sqlExecutionContext.getMemoryTracker());
+                }
             }
             ofWithoutAdopt(masterCursor, slaveCursor, sqlExecutionContext);
             this.swapped = swapped;
+            this.isProbeOnlyFilter = swapped ? isSlaveOnlyFilter : isMasterOnlyFilter;
+            this.isBuildOnlyFilter = swapped ? isMasterOnlyFilter : isSlaveOnlyFilter;
+            assert !(isProbeOnlyFilter && isBuildOnlyFilter);
+            assert !isBuildOnlyFilter || filteredRowIds != null;
             // The filter source mirrors this cursor's getSymbolTable(): when swapped, master/slave
             // columns resolve against the swapped-back cursors.
             if (swapped) {
@@ -852,8 +1069,16 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
     }
 
     private class HashRightOuterJoinLightRecordCursor extends AbstractHashOuterJoinLightRecordCursor {
+        private final @Nullable DirectLongList filteredRowIds;
         private final Map matchIdsMap;
         private final RightOuterJoinRecord record;
+        private long bucketCompactionStart = -1L;
+        private long bucketFailed;
+        private int bucketOriginalHead = LongChain.CHAIN_END;
+        private long bucketPassed;
+        private int bucketWalkMode = WALK_NORMAL;
+        private long compactedEnd;
+        private long compactedPos;
         private MapRecordCursor mapCursor;
 
         public HashRightOuterJoinLightRecordCursor(
@@ -861,18 +1086,24 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                 Record nullRecord,
                 Map joinKeyMap,
                 Map matchIdsMap,
-                LongChain slaveChain
+                LongChain slaveChain,
+                @Nullable DirectLongList filteredRowIds
         ) {
             super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord);
             record = new RightOuterJoinRecord(columnSplit, nullRecord);
             this.matchIdsMap = matchIdsMap;
+            this.filteredRowIds = filteredRowIds;
             isOpen = false;
         }
 
         @Override
         public void close() {
+            abortBucketCompaction();
             if (isOpen) {
                 matchIdsMap.close();
+            }
+            if (filteredRowIds != null) {
+                filteredRowIds.close();
             }
             super.close();
             mapCursor = Misc.free(mapCursor);
@@ -888,21 +1119,42 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         public boolean hasNext() {
             if (!isMapBuilt) {
                 Record keyRecord = symbolTranslatingRecord != null ? symbolTranslatingRecord : slaveCursor.getRecord();
-                populateRowIDHashMap(circuitBreaker, slaveCursor, joinKeyMap, slaveKeySink, slaveChain, keyRecord);
+                if (isSlaveOnlyFilter) {
+                    populateRowIDHashMapWithFilterState(circuitBreaker, slaveCursor, joinKeyMap, slaveKeySink, slaveChain, keyRecord);
+                } else {
+                    populateRowIDHashMap(circuitBreaker, slaveCursor, joinKeyMap, slaveKeySink, slaveChain, keyRecord);
+                }
                 isMapBuilt = true;
                 record.hasMaster(true);
+            }
+
+            if (compactedPos < compactedEnd) {
+                assert record.hasMaster() && filteredRowIds != null;
+                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                slaveCursor.recordAt(slaveRecord, filteredRowIds.get(compactedPos++));
+                markSlaveMatched();
+                return true;
             }
 
             if (slaveChainCursor != null) {
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                 while (slaveChainCursor.hasNext()) {
-                    slaveCursor.recordAt(slaveRecord, slaveChainCursor.next());
+                    final long rowId = slaveChainCursor.next();
+                    slaveCursor.recordAt(slaveRecord, rowId);
                     if (record.hasMaster()) {
-                        if (filter.getBool(record)) {
-                            MapKey keys = matchIdsMap.withKey();
-                            keys.put(slaveRecord, RecordIdSink.RECORD_ID_SINK);
-                            keys.createValue();
+                        if (bucketWalkMode == WALK_UNFILTERED_PASS) {
+                            markSlaveMatched();
                             return true;
+                        }
+                        if (filter.getBool(record)) {
+                            if (bucketWalkMode == WALK_COMPACTING) {
+                                recordBucketPass(rowId);
+                            }
+                            markSlaveMatched();
+                            return true;
+                        }
+                        if (bucketWalkMode == WALK_COMPACTING) {
+                            recordBucketFail();
                         }
                     } else {
                         MapKey keys = matchIdsMap.withKey();
@@ -912,6 +1164,12 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                         }
                     }
                 }
+                if (bucketWalkMode == WALK_COMPACTING) {
+                    sealCompactedBucket();
+                } else {
+                    bucketWalkMode = WALK_NORMAL;
+                }
+                slaveChainCursor = null;
             }
 
             while (masterCursor.hasNext()) {
@@ -920,19 +1178,66 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                 key.put(masterRecord, masterKeySink);
                 MapValue value = key.findValue();
                 if (value != null) {
-                    slaveChainCursor = slaveChain.getCursor(value.getInt(0));
-                    while (slaveChainCursor.hasNext()) {
-                        slaveCursor.recordAt(slaveRecord, slaveChainCursor.next());
-                        if (filter.getBool(record)) {
-                            MapKey keys = matchIdsMap.withKey();
-                            keys.put(slaveRecord, RecordIdSink.RECORD_ID_SINK);
-                            keys.createValue();
+                    if (isSlaveOnlyFilter) {
+                        final long bucketState = value.getLong(1);
+                        if (bucketState == BUCKET_EMPTY) {
+                            continue;
+                        }
+                        if (bucketState >= 0) {
+                            assert filteredRowIds != null;
+                            final long count = filteredRowIds.get(bucketState);
+                            assert count > 0;
+                            compactedPos = bucketState + 1;
+                            compactedEnd = compactedPos + count;
+                            slaveCursor.recordAt(slaveRecord, filteredRowIds.get(compactedPos++));
+                            markSlaveMatched();
                             return true;
                         }
+                        final int chainHead = value.getInt(0);
+                        slaveChainCursor = slaveChain.getCursor(chainHead);
+                        if (bucketState == BUCKET_ALL_PASS) {
+                            bucketWalkMode = WALK_UNFILTERED_PASS;
+                            final boolean hasFirst = slaveChainCursor.hasNext();
+                            assert hasFirst;
+                            slaveCursor.recordAt(slaveRecord, slaveChainCursor.next());
+                            markSlaveMatched();
+                            return true;
+                        }
+                        assert bucketState == BUCKET_UNFILTERED;
+                        bucketWalkMode = WALK_COMPACTING;
+                        bucketOriginalHead = chainHead;
+                        bucketPassed = 0;
+                        bucketFailed = 0;
+                        bucketCompactionStart = -1L;
+                        while (slaveChainCursor.hasNext()) {
+                            final long rowId = slaveChainCursor.next();
+                            slaveCursor.recordAt(slaveRecord, rowId);
+                            if (filter.getBool(record)) {
+                                recordBucketPass(rowId);
+                                markSlaveMatched();
+                                return true;
+                            }
+                            recordBucketFail();
+                        }
+                        sealCompactedBucket();
+                        slaveChainCursor = null;
+                    } else if (!isMasterOnlyFilter || filter.getBool(record)) {
+                        slaveChainCursor = slaveChain.getCursor(value.getInt(0));
+                        bucketWalkMode = isMasterOnlyFilter ? WALK_UNFILTERED_PASS : WALK_NORMAL;
+                        while (slaveChainCursor.hasNext()) {
+                            slaveCursor.recordAt(slaveRecord, slaveChainCursor.next());
+                            if (isMasterOnlyFilter || filter.getBool(record)) {
+                                markSlaveMatched();
+                                return true;
+                            }
+                        }
+                        bucketWalkMode = WALK_NORMAL;
+                        slaveChainCursor = null;
                     }
                 }
             }
 
+            assert compactedPos == compactedEnd && bucketWalkMode == WALK_NORMAL;
             record.hasMaster(false);
             // Take the cursor only now: the probe's withKey() can grow the map and move its memory.
             if (mapCursor == null) {
@@ -956,6 +1261,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
 
         @Override
         public void toTop() {
+            abortBucketCompaction();
             super.toTop();
             filter.toTop();
             // The next probe can grow the map, so hasNext() takes a fresh cursor after it.
@@ -963,14 +1269,99 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             record.hasMaster(true);
             if (!isMapBuilt) {
                 matchIdsMap.clear();
+                if (filteredRowIds != null) {
+                    filteredRowIds.clear();
+                }
             }
+        }
+
+        private void abortBucketCompaction() {
+            if (bucketWalkMode == WALK_COMPACTING && bucketCompactionStart >= 0 && filteredRowIds != null && filteredRowIds.getAddress() != 0) {
+                filteredRowIds.setPos(bucketCompactionStart);
+            }
+            bucketCompactionStart = -1L;
+            bucketWalkMode = WALK_NORMAL;
+            compactedPos = 0;
+            compactedEnd = 0;
+        }
+
+        private void markSlaveMatched() {
+            MapKey keys = matchIdsMap.withKey();
+            keys.put(slaveRecord, RecordIdSink.RECORD_ID_SINK);
+            keys.createValue();
+        }
+
+        private void recordBucketFail() {
+            if (bucketFailed == 0 && bucketPassed > 0) {
+                assert filteredRowIds != null;
+                filteredRowIds.reopen();
+                bucketCompactionStart = filteredRowIds.size();
+                filteredRowIds.add(0L);
+                final int savedNext = slaveChainCursor.getNextOffset();
+                try {
+                    final LongChain.Cursor backfill = slaveChain.getCursor(bucketOriginalHead);
+                    for (long i = 0; i < bucketPassed; i++) {
+                        if ((i & 1023) == 0) {
+                            circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                        }
+                        final boolean hasEntry = backfill.hasNext();
+                        assert hasEntry;
+                        filteredRowIds.add(backfill.next());
+                    }
+                } finally {
+                    slaveChainCursor.of(savedNext);
+                }
+            }
+            if ((++bucketFailed & 1023) == 0) {
+                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+            }
+        }
+
+        private void recordBucketPass(long rowId) {
+            if (bucketFailed > 0) {
+                assert filteredRowIds != null;
+                if (bucketCompactionStart < 0) {
+                    filteredRowIds.reopen();
+                    bucketCompactionStart = filteredRowIds.size();
+                    filteredRowIds.add(0L);
+                }
+                filteredRowIds.add(rowId);
+            }
+            bucketPassed++;
+        }
+
+        private void sealCompactedBucket() {
+            assert bucketWalkMode == WALK_COMPACTING;
+            final MapKey key = joinKeyMap.withKey();
+            key.put(masterRecord, masterKeySink);
+            final MapValue value = key.findValue();
+            assert value != null;
+            if (bucketPassed == 0) {
+                assert bucketCompactionStart < 0;
+                value.putLong(1, BUCKET_EMPTY);
+            } else if (bucketFailed == 0) {
+                assert bucketCompactionStart < 0;
+                value.putLong(1, BUCKET_ALL_PASS);
+            } else {
+                assert filteredRowIds != null && bucketCompactionStart >= 0;
+                final long count = filteredRowIds.size() - bucketCompactionStart - 1;
+                assert count == bucketPassed;
+                filteredRowIds.set(bucketCompactionStart, count);
+                value.putLong(1, bucketCompactionStart);
+            }
+            bucketCompactionStart = -1L;
+            bucketWalkMode = WALK_NORMAL;
         }
 
         @Override
         protected void of(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionContext sqlExecutionContext) throws SqlException {
+            abortBucketCompaction();
             if (!isOpen) {
                 matchIdsMap.setMemoryTracker(sqlExecutionContext.getMemoryTracker());
                 matchIdsMap.reopen();
+                if (filteredRowIds != null) {
+                    filteredRowIds.setMemoryTracker(sqlExecutionContext.getMemoryTracker());
+                }
             }
             ofWithoutAdopt(masterCursor, slaveCursor, sqlExecutionContext);
             record.of(masterRecord, slaveRecord);

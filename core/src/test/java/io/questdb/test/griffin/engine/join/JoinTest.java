@@ -20379,6 +20379,443 @@ public class JoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRightAndFullJoinSingleSideFilterEvaluatedLazily() throws Exception {
+        // RIGHT and FULL joins evaluate deterministic build-side-only ON filters lazily on first
+        // hit of each bucket and probe-side-only ON filters once per hit probe row, while keeping
+        // non-deterministic filters evaluated per hash-chain entry.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE fm (id INT, k DOUBLE, x DOUBLE, y DOUBLE)");
+            execute("""
+                    INSERT INTO fm VALUES
+                    (1, 1.0, 1.0, 1.0),
+                    (2, 1.0, 2.0, 1.0),
+                    (3, 1.0, 1.0, 1.0),
+                    (4, 1.0, 1.0, 1.0),
+                    (5, 2.0, 2.0, 2.0),
+                    (6, 2.0, 2.0, 2.0),
+                    (7, 2.0, 2.0, 2.0),
+                    (8, 2.0, 2.0, 2.0),
+                    (9, 3.0, 3.0, 3.0),
+                    (10, 3.0, 3.0, 3.0),
+                    (11, 3.0, 3.0, 3.0),
+                    (12, 3.0, 3.0, 3.0),
+                    (13, 4.0, 4.0, 4.0),
+                    (14, 4.0, 4.0, 4.0),
+                    (15, 4.0, 4.0, 4.0),
+                    (16, 4.0, 4.0, 4.0),
+                    (17, null, null, null),
+                    (18, null, null, null),
+                    (19, 99.0, 99.0, 99.0)""");
+            // Slave buckets cover all four lazy compaction states plus an untouched bucket:
+            // k=1.0 -> EMPTY (3 fail), k=2.0 -> ALL_PASS (3 pass),
+            // k=3.0 -> COMPACTED with pass-first backfill (pass, pass, fail, pass in both scan orders),
+            // k=4.0 -> COMPACTED with fail-first / pass-last (fail, fail, pass),
+            // k=5.0 -> never probed (0 evaluations), k=null -> mixed NULL bucket.
+            execute("CREATE TABLE fs (id INT, x DOUBLE, y DOUBLE)");
+            execute("""
+                    INSERT INTO fs VALUES
+                    (101, 10.0, 1.0),
+                    (102, 11.0, 1.0),
+                    (103, 12.0, 1.0),
+                    (201, 2.0, 2.0),
+                    (202, 2.0, 2.0),
+                    (203, 2.0, 2.0),
+                    (301, 3.0, 3.0),
+                    (302, 99.0, 3.0),
+                    (303, 3.0, 3.0),
+                    (304, 3.0, 3.0),
+                    (401, 4.0, 4.0),
+                    (402, 99.0, 4.0),
+                    (403, 99.0, 4.0),
+                    (501, 5.0, 5.0),
+                    (502, 99.0, 5.0),
+                    (601, null, null),
+                    (602, 1.0, null)""");
+
+            final String rightSlaveSql = "SELECT a.id aid, b.id bid FROM fm a RIGHT JOIN fs b ON a.k = b.x AND a.k = b.y ORDER BY aid, bid";
+            final String expectedRightSlave = """
+                    aid\tbid
+                    null\t101
+                    null\t102
+                    null\t103
+                    null\t302
+                    null\t402
+                    null\t403
+                    null\t501
+                    null\t502
+                    null\t602
+                    5\t201
+                    5\t202
+                    5\t203
+                    6\t201
+                    6\t202
+                    6\t203
+                    7\t201
+                    7\t202
+                    7\t203
+                    8\t201
+                    8\t202
+                    8\t203
+                    9\t301
+                    9\t303
+                    9\t304
+                    10\t301
+                    10\t303
+                    10\t304
+                    11\t301
+                    11\t303
+                    11\t304
+                    12\t301
+                    12\t303
+                    12\t304
+                    13\t401
+                    14\t401
+                    15\t401
+                    16\t401
+                    17\t601
+                    18\t601
+                    """;
+            assertQuery(rightSlaveSql)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Right Outer Join Light", "condition: b.y=a.k", "filter: b.x=b.y")
+                    .returns(expectedRightSlave);
+            assertQuery(rightSlaveSql)
+                    .noLeakCheck()
+                    .fullFatJoins()
+                    .withPlanContaining("Hash Right Outer Join", "condition: b.y=a.k", "filter: b.x=b.y")
+                    .returns(expectedRightSlave);
+
+            final String fullSlaveSql = "SELECT a.id aid, b.id bid FROM fm a FULL JOIN fs b ON a.k = b.x AND a.k = b.y ORDER BY aid, bid";
+            final String expectedFullSlave = """
+                    aid\tbid
+                    null\t101
+                    null\t102
+                    null\t103
+                    null\t302
+                    null\t402
+                    null\t403
+                    null\t501
+                    null\t502
+                    null\t602
+                    1\tnull
+                    2\tnull
+                    3\tnull
+                    4\tnull
+                    5\t201
+                    5\t202
+                    5\t203
+                    6\t201
+                    6\t202
+                    6\t203
+                    7\t201
+                    7\t202
+                    7\t203
+                    8\t201
+                    8\t202
+                    8\t203
+                    9\t301
+                    9\t303
+                    9\t304
+                    10\t301
+                    10\t303
+                    10\t304
+                    11\t301
+                    11\t303
+                    11\t304
+                    12\t301
+                    12\t303
+                    12\t304
+                    13\t401
+                    14\t401
+                    15\t401
+                    16\t401
+                    17\t601
+                    18\t601
+                    19\tnull
+                    """;
+            assertQuery(fullSlaveSql)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Full Outer Join Light", "condition: b.y=a.k", "filter: b.x=b.y")
+                    .returns(expectedFullSlave);
+            assertQuery(fullSlaveSql)
+                    .noLeakCheck()
+                    .fullFatJoins()
+                    .withPlanContaining("Hash Full Outer Join", "condition: b.y=a.k", "filter: b.x=b.y")
+                    .returns(expectedFullSlave);
+
+            // Count exact filter evaluations: buckets 1(3), 2(3), 3(4), 4(3), null(2) evaluated once
+            // each; untouched bucket 5(2) evaluated 0 times => 15 evaluations instead of 56.
+            assertJoinFilterEvaluationCount(
+                    "SELECT a.id, b.id FROM fm a RIGHT JOIN fs b ON a.k = b.y AND test_latched_counter() AND b.x = b.y",
+                    39,
+                    15
+            );
+            assertJoinFilterEvaluationCount(
+                    "SELECT a.id, b.id FROM fm a FULL JOIN fs b ON a.k = b.y AND test_latched_counter() AND b.x = b.y",
+                    44,
+                    15
+            );
+            // Master-only filter on RIGHT and non-swapped FULL (19 master rows >= 17 slave rows):
+            // 18 hit master rows evaluated once each (row 19 misses the map => 0 evaluations).
+            assertJoinFilterEvaluationCount(
+                    "SELECT a.id, b.id FROM fm a RIGHT JOIN fs b ON a.k = b.y AND test_latched_counter() AND a.x = a.y",
+                    55,
+                    18
+            );
+            assertJoinFilterEvaluationCount(
+                    "SELECT a.id, b.id FROM fm a FULL JOIN fs b ON a.k = b.y AND test_latched_counter() AND a.x = a.y",
+                    57,
+                    18
+            );
+            // Non-deterministic filter must still run on every hash-chain entry (56 total).
+            assertJoinFilterEvaluationCount(
+                    "SELECT a.id, b.id FROM fm a RIGHT JOIN fs b ON a.k = b.y AND test_latched_counter() AND b.x + rnd_double() > -1",
+                    57,
+                    56
+            );
+            assertJoinFilterEvaluationCount(
+                    "SELECT a.id, b.id FROM fm a FULL JOIN fs b ON a.k = b.y AND test_latched_counter() AND b.x + rnd_double() > -1",
+                    58,
+                    56
+            );
+
+            // Swapped light FULL OUTER JOIN (|fs| = 17 < |fm| = 19):
+            // 1) logical master-only filter (a.x = a.y) becomes build-side lazy bucket filter on fs;
+            // 2) logical slave-only filter (b.x = b.y) becomes probe-side filter on fm.
+            final String swappedMasterOnlySql = "SELECT a.id aid, b.id bid FROM fs a FULL JOIN fm b ON a.x = b.k AND a.y = b.k ORDER BY aid, bid";
+            final String expectedSwappedMasterOnly = """
+                    aid\tbid
+                    null\t1
+                    null\t2
+                    null\t3
+                    null\t4
+                    null\t19
+                    101\tnull
+                    102\tnull
+                    103\tnull
+                    201\t5
+                    201\t6
+                    201\t7
+                    201\t8
+                    202\t5
+                    202\t6
+                    202\t7
+                    202\t8
+                    203\t5
+                    203\t6
+                    203\t7
+                    203\t8
+                    301\t9
+                    301\t10
+                    301\t11
+                    301\t12
+                    302\tnull
+                    303\t9
+                    303\t10
+                    303\t11
+                    303\t12
+                    304\t9
+                    304\t10
+                    304\t11
+                    304\t12
+                    401\t13
+                    401\t14
+                    401\t15
+                    401\t16
+                    402\tnull
+                    403\tnull
+                    501\tnull
+                    502\tnull
+                    601\t17
+                    601\t18
+                    602\tnull
+                    """;
+            assertQuery(swappedMasterOnlySql)
+                    .noLeakCheck()
+                    .withPlanContaining("Hash Full Outer Join Light", "condition: b.k=a.y", "filter: a.x=a.y")
+                    .returns(expectedSwappedMasterOnly);
+            assertQuery(swappedMasterOnlySql)
+                    .noLeakCheck()
+                    .fullFatJoins()
+                    .withPlanContaining("Hash Full Outer Join", "condition: b.k=a.y", "filter: a.x=a.y")
+                    .returns(expectedSwappedMasterOnly);
+            // Both swapped light (build-side lazy on fs: 15 hit rows) and non-swapped full-fat
+            // (probe-side on fs: 15 hit rows) evaluate the filter 15 times (bucket 5 misses).
+            assertJoinFilterEvaluationCount(
+                    "SELECT a.id, b.id FROM fs a FULL JOIN fm b ON a.y = b.k AND test_latched_counter() AND a.x = a.y",
+                    44,
+                    15
+            );
+            // Swapped light FULL with logical slave-only filter (b.x = b.y) becomes probe-side on fm
+            // (18 hit probe rows); non-swapped full-fat keeps fm as build side (18 hit build entries).
+            assertJoinFilterEvaluationCount(
+                    "SELECT a.id, b.id FROM fs a FULL JOIN fm b ON a.y = b.k AND test_latched_counter() AND b.x = b.y",
+                    57,
+                    18
+            );
+        });
+    }
+
+    @Test
+    public void testRightAndFullJoinSingleSideFilterSafetyAndEdgeCases() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Throwing slave-only filter on unmatched key, empty master, and past LIMIT.
+            execute("CREATE TABLE tm (id INT, k INT)");
+            execute("INSERT INTO tm VALUES (1, 1), (2, 1)");
+            execute("CREATE TABLE ts (id INT, k INT, s STRING)");
+            // Insert throwing row first so light (LIFO) walks '10' before 'bad', and another table
+            // in reverse so full-fat (FIFO) also walks '10' before 'bad'.
+            execute("INSERT INTO ts VALUES (10, 1, 'bad'), (11, 1, '10'), (20, 999, 'bad')");
+            execute("CREATE TABLE ts_fifo (id INT, k INT, s STRING)");
+            execute("INSERT INTO ts_fifo VALUES (11, 1, '10'), (10, 1, 'bad'), (20, 999, 'bad')");
+
+            // Unmatched key 999 has 'bad' and must never be evaluated when probing only key 1.
+            execute("CREATE TABLE tm2 (id INT, k INT)");
+            execute("INSERT INTO tm2 VALUES (1, 2)");
+            execute("CREATE TABLE ts2 (id INT, k INT, s STRING)");
+            execute("INSERT INTO ts2 VALUES (1, 2, '5'), (2, 999, 'bad')");
+            final String expectedSafeRight = """
+                    aid\tbid
+                    null\t2
+                    1\t1
+                    """;
+            final String safeRightSql = "SELECT a.id aid, b.id bid FROM tm2 a RIGHT JOIN ts2 b ON a.k = b.k AND b.s::INT > 0 ORDER BY aid, bid";
+            assertQuery(safeRightSql).noLeakCheck().returns(expectedSafeRight);
+            assertQuery(safeRightSql).noLeakCheck().fullFatJoins().returns(expectedSafeRight);
+            final String safeFullSql = "SELECT a.id aid, b.id bid FROM tm2 a FULL JOIN ts2 b ON a.k = b.k AND b.s::INT > 0 ORDER BY aid, bid";
+            assertQuery(safeFullSql).noLeakCheck().returns(expectedSafeRight);
+            assertQuery(safeFullSql).noLeakCheck().fullFatJoins().returns(expectedSafeRight);
+
+            // Empty master must never evaluate slave-only filter.
+            final String emptyMasterRight = "SELECT a.id aid, b.id bid FROM (SELECT * FROM tm2 WHERE false) a RIGHT JOIN ts2 b ON a.k = b.k AND b.s::INT > 0 ORDER BY aid, bid";
+            final String expectedEmptyMaster = """
+                    aid\tbid
+                    null\t1
+                    null\t2
+                    """;
+            assertQuery(emptyMasterRight).noLeakCheck().returns(expectedEmptyMaster);
+            assertQuery(emptyMasterRight).noLeakCheck().fullFatJoins().returns(expectedEmptyMaster);
+
+            // LIMIT 1 stops before the throwing row inside a hit bucket (light LIFO on ts, full-fat FIFO on ts_fifo).
+            assertQuery("SELECT a.id aid, b.id bid FROM tm a RIGHT JOIN ts b ON a.k = b.k AND b.s::INT > 0 LIMIT 1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("aid\tbid\n1\t11\n");
+            assertQuery("SELECT a.id aid, b.id bid FROM tm a RIGHT JOIN ts_fifo b ON a.k = b.k AND b.s::INT > 0 LIMIT 1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .fullFatJoins()
+                    .returns("aid\tbid\n1\t11\n");
+
+            // 2. Partial reads + toTop() abort mid-compaction cleanly across light and full-fat.
+            execute("CREATE TABLE pm (id INT, k DOUBLE)");
+            execute("INSERT INTO pm VALUES (1, 1.0), (2, 1.0), (3, 2.0), (4, 2.0)");
+            execute("CREATE TABLE ps (id INT, x DOUBLE, y DOUBLE)");
+            execute("INSERT INTO ps VALUES (10, 1.0, 1.0), (11, 9.0, 1.0), (12, 1.0, 1.0), (20, 2.0, 2.0), (21, 9.0, 2.0), (22, 9.0, 2.0)");
+            final String[] partialQueries = {
+                    "SELECT a.id aid, b.id bid FROM pm a RIGHT JOIN ps b ON a.k = b.x AND a.k = b.y",
+                    "SELECT a.id aid, b.id bid FROM pm a FULL JOIN ps b ON a.k = b.x AND a.k = b.y",
+                    "SELECT a.id aid, b.id bid FROM ps a FULL JOIN pm b ON a.x = b.k AND a.y = b.k"
+            };
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    compiler.setFullFatJoins(isFullFat);
+                    for (String query : partialQueries) {
+                        try (RecordCursorFactory factory = select(compiler, query, sqlExecutionContext)) {
+                            final String fullResult;
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                CursorPrinter.println(cursor, factory.getMetadata(), sink);
+                                fullResult = sink.toString();
+                            }
+                            final int totalRows = fullResult.split("\n").length - 1;
+                            // Stop at every k, call toTop() on the same cursor (isMapBuilt=true), and read in full.
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                for (int k = 1; k <= totalRows; k++) {
+                                    for (int i = 0; i < k; i++) {
+                                        Assert.assertTrue(cursor.hasNext());
+                                    }
+                                    cursor.toTop();
+                                    CursorPrinter.println(cursor, factory.getMetadata(), sink);
+                                    TestUtils.assertEquals(query + " (fullFat=" + isFullFat + ", toTop after " + k + ")", fullResult, sink);
+                                    cursor.toTop();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Reusing one compiled factory with different bind variables clears compacted states.
+            final String bindSql = "SELECT a.id aid, b.id bid FROM pm a RIGHT JOIN ps b ON a.k = b.y AND b.x = $1 ORDER BY aid, bid";
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    compiler.setFullFatJoins(isFullFat);
+                    try (RecordCursorFactory factory = select(compiler, bindSql, sqlExecutionContext)) {
+                        bindVariableService.clear();
+                        bindVariableService.setDouble(0, 1.0);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            CursorPrinter.println(cursor, factory.getMetadata(), sink);
+                            TestUtils.assertEquals("""
+                                    aid\tbid
+                                    null\t11
+                                    null\t20
+                                    null\t21
+                                    null\t22
+                                    1\t10
+                                    1\t12
+                                    2\t10
+                                    2\t12
+                                    """, sink);
+                        }
+                        bindVariableService.clear();
+                        bindVariableService.setDouble(0, 9.0);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            CursorPrinter.println(cursor, factory.getMetadata(), sink);
+                            TestUtils.assertEquals("""
+                                    aid\tbid
+                                    null\t10
+                                    null\t12
+                                    null\t20
+                                    1\t11
+                                    2\t11
+                                    3\t21
+                                    3\t22
+                                    4\t21
+                                    4\t22
+                                    """, sink);
+                        }
+                    }
+                }
+            }
+
+            // 4. Preserves exact DOUBLE (-0.0 / 0.0 / DOUBLE_TOLERANCE / NULL), FLOAT, and mixed types.
+            execute("CREATE TABLE dz_a (id INT, k DOUBLE)");
+            execute("INSERT INTO dz_a VALUES (1, 0.0), (2, -0.0), (3, 1.0), (4, 1.00000000001), (5, null)");
+            execute("CREATE TABLE dz_b (id INT, x DOUBLE, y DOUBLE)");
+            execute("INSERT INTO dz_b VALUES (10, 0.0, -0.0), (11, -0.0, 0.0), (12, 1.0, 1.00000000001), (13, 2.0, 3.0), (14, null, null)");
+            final String dzSql = "SELECT a.id aid, b.id bid FROM dz_a a RIGHT JOIN dz_b b ON a.k = b.x AND a.k = b.y ORDER BY aid, bid";
+            final String expectedDz = """
+                    aid\tbid
+                    null\t13
+                    1\t11
+                    2\t10
+                    4\t12
+                    5\t14
+                    """;
+            assertQuery(dzSql).noLeakCheck().returns(expectedDz);
+            assertQuery(dzSql).noLeakCheck().fullFatJoins().returns(expectedDz);
+
+            // 5. Large mixed bucket (> 1,024 entries) exercises DirectLongList growth and backfill breaker.
+            execute("CREATE TABLE lm AS (SELECT 1.0 AS k FROM long_sequence(5))");
+            execute("CREATE TABLE ls AS (SELECT CASE WHEN x <= 1_200 THEN 1.0 ELSE 2.0 END AS x, 1.0 AS y FROM long_sequence(2_500))");
+            final String largeSql = "SELECT count(*) FROM lm a RIGHT JOIN ls b ON a.k = b.x AND a.k = b.y";
+            // 5 * 1,200 matched + 1,300 unmatched = 7,300
+            assertQuery(largeSql).noLeakCheck().noRandomAccess().expectSize().returns("count\n7300\n");
+            assertQuery(largeSql).noLeakCheck().noRandomAccess().expectSize().fullFatJoins().returns("count\n7300\n");
+        });
+    }
+
+    @Test
     public void testRightJoinAfterInnerOverMixedTypeUnionDerivesKeyFilter() throws Exception {
         // The union widens INT and LONG to LONG, whose NULL record fails u.k = 5, so the filter drops every row
         // that RIGHT or FULL JOIN dq NULL-extends, and addTransitiveFilters() can filter bl by the key below the

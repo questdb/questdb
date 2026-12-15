@@ -233,6 +233,10 @@ public class LongChain implements Closeable, Mutable, Reopenable {
             return value;
         }
 
+        int getNextOffset() {
+            return nextOffset;
+        }
+
         void of(int startOffset) {
             this.nextOffset = startOffset;
         }

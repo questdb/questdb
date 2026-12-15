@@ -150,6 +150,37 @@ public abstract class AbstractHashOuterJoinRecordCursor extends AbstractJoinCurs
         return rowCount;
     }
 
+    protected static long populateRecordHashMapWithFilterState(
+            SqlExecutionCircuitBreaker circuitBreaker,
+            RecordCursor cursor,
+            Map map,
+            RecordSink recordSink,
+            RecordChain chain,
+            Record keyRecord
+    ) {
+        final Record record = cursor.getRecord();
+        long rowCount = 0;
+        // Consult the breaker before the build loop, so an empty build side still observes cancellation.
+        circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+        while (cursor.hasNext()) {
+            circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+
+            MapKey key = map.withKey();
+            key.put(keyRecord, recordSink);
+            MapValue value = key.createValue();
+            if (value.isNew()) {
+                long offset = chain.put(record, -1);
+                value.putLong(0, offset); // chain head offset
+                value.putLong(1, offset); // chain tail offset
+                value.putLong(2, HashOuterJoinFilteredLightRecordCursorFactory.BUCKET_UNFILTERED);
+            } else {
+                value.putLong(1, chain.put(record, value.getLong(1)));
+            }
+            rowCount++;
+        }
+        return rowCount;
+    }
+
     protected static void populateRecordHashMapWithMatchFlag(
             SqlExecutionCircuitBreaker circuitBreaker,
             RecordCursor cursor,

@@ -6041,10 +6041,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 );
             }
 
-            if (joinType == IQueryModel.JOIN_RIGHT_OUTER || joinType == IQueryModel.JOIN_FULL_OUTER) {
-                valueTypes.add(BOOLEAN);
-            }
             if (filter != null) {
+                final boolean hasBuildSideBucketFilter = masterNullKeyColIndices == null
+                        && ((joinType == IQueryModel.JOIN_RIGHT_OUTER && isSlaveOnlyFilter)
+                        || (joinType == IQueryModel.JOIN_FULL_OUTER && (isSlaveOnlyFilter || isMasterOnlyFilter)));
+                if (hasBuildSideBucketFilter) {
+                    valueTypes.add(LONG); // lazy per-bucket filter state / compacted slice offset
+                }
                 return new HashOuterJoinFilteredLightRecordCursorFactory(
                         configuration,
                         metadata,
@@ -6067,6 +6070,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         preservesScanOrder,
                         tagSpec
                 );
+            }
+
+            if (joinType == IQueryModel.JOIN_RIGHT_OUTER || joinType == IQueryModel.JOIN_FULL_OUTER) {
+                valueTypes.add(BOOLEAN);
             }
 
             return new HashOuterJoinLightRecordCursorFactory(
@@ -12055,14 +12062,19 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 boolean isMasterOnlyJoinFilter = false;
                                 boolean isSlaveOnlyJoinFilter = false;
                                 if (slaveModel.getOuterJoinExpressionClause() != null) {
-                                    // A LEFT JOIN filter (or implied-key outer join filter) that reads no slave column
-                                    // has one value per master row, so the cursor evaluates it once per master row
-                                    // instead of once per entry of the row's hash chain. Likewise, a slave-only filter
-                                    // on an implied-key outer join lets the cursor check slave existence once during
-                                    // build. A random or non-deterministic filter must run per entry.
-                                    isMasterOnlyJoinFilter = (physicalJoinType == IQueryModel.JOIN_LEFT_OUTER || physicalImpliedKey)
+                                    // A single-side outer join filter has one value per row of that side, so
+                                    // outer join cursors evaluate probe-side filters once per hit probe row
+                                    // and build-side filters lazily on first hit of each bucket (or once during
+                                    // build for implied-key existence checks). A random or non-deterministic
+                                    // filter must run per entry.
+                                    final boolean isOuterJoin = physicalJoinType == IQueryModel.JOIN_LEFT_OUTER
+                                            || physicalJoinType == IQueryModel.JOIN_RIGHT_OUTER
+                                            || physicalJoinType == IQueryModel.JOIN_FULL_OUTER;
+                                    isMasterOnlyJoinFilter = (isOuterJoin || physicalImpliedKey)
                                             && isSideOnlyExpression(slaveModel.getOuterJoinExpressionClause(), joinMetadata, masterMetadata.getColumnCount(), true);
-                                    isSlaveOnlyJoinFilter = physicalImpliedKey
+                                    isSlaveOnlyJoinFilter = (physicalJoinType == IQueryModel.JOIN_RIGHT_OUTER
+                                            || physicalJoinType == IQueryModel.JOIN_FULL_OUTER
+                                            || physicalImpliedKey)
                                             && !isMasterOnlyJoinFilter
                                             && isSideOnlyExpression(slaveModel.getOuterJoinExpressionClause(), joinMetadata, masterMetadata.getColumnCount(), false);
                                     joinFilter = compileJoinFilter(slaveModel.getOuterJoinExpressionClause(), joinMetadata, executionContext);
