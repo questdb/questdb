@@ -124,14 +124,12 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .expectSize()
                         .withPlan("""
-                                VirtualRecord
-                                  functions: [k,cnt]
-                                    GroupBy vectorized: false
-                                      keys: [k]
-                                      values: [count(*)]
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: tg
+                                GroupBy vectorized: false
+                                  keys: [k]
+                                  values: [count(*)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: tg
                                 """)
                         .returns("""
                                 k\tcnt

@@ -874,17 +874,18 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
 
     private static int findQualifiedColumn(CharSequence name, int dot, OutputSchema input, CharSequence inputAlias) {
         if (input.hasColumnQualifiers()) {
-            final CharSequence qualifier = QualifiedNames.findColumnQualifier(input, name, dot);
-            return qualifier != null ? getColumnIndexQuiet(input, qualifier, name, dot + 1, name.length()) : -1;
+            final int quote = QualifiedNames.isQuotedSlice(name, 0, dot) ? 1 : 0;
+            return getColumnIndexQuiet(input, name, quote, dot - quote, name, dot + 1, name.length());
         }
         return QualifiedNames.qualifierEqualsIgnoreCase(name, dot, inputAlias)
-                ? getColumnIndexQuiet(input, null, name, dot + 1, name.length()) : -1;
+                ? getColumnIndexQuiet(input, null, 0, 0, name, dot + 1, name.length()) : -1;
     }
 
-    private static int getColumnIndexQuiet(OutputSchema input, CharSequence qualifier, CharSequence name, int lo, int hi) {
-        final int index = input.getColumnIndexQuiet(qualifier, name, lo, hi);
+    private static int getColumnIndexQuiet(OutputSchema input, CharSequence qualifier, int qualifierLo, int qualifierHi,
+                                           CharSequence name, int lo, int hi) {
+        final int index = input.getColumnIndexQuiet(qualifier, qualifierLo, qualifierHi, name, lo, hi);
         return index != -1 || !SqlUtil.isQuoteProtectedAlias(name, lo, hi)
-                ? index : input.getColumnIndexQuiet(qualifier, name, lo + 1, hi - 1);
+                ? index : input.getColumnIndexQuiet(qualifier, qualifierLo, qualifierHi, name, lo + 1, hi - 1);
     }
 
     private static boolean hasOnlyColumnArguments(ExpressionNode node) {
@@ -2084,7 +2085,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         final CharSequence name = node.token;
         final int dot = qualifierEnd(node, input);
         if (dot < 0) {
-            return getColumnIndexQuiet(input, null, name, 0, name.length());
+            return getColumnIndexQuiet(input, null, 0, 0, name, 0, name.length());
         }
         return findQualifiedColumn(name, dot, input, inputAlias);
     }
@@ -2157,7 +2158,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     static int qualifierEnd(ExpressionNode node, @Nullable OutputSchema columns) {
         final CharSequence name = node.token;
         final int dot = Chars.indexOfLastUnquoted(name, '.');
-        return dot >= 0 && node.isQuoted && (columns == null || getColumnIndexQuiet(columns, null, name, 0, name.length()) >= 0) ? -1 : dot;
+        return dot >= 0 && node.isQuoted && (columns == null || getColumnIndexQuiet(columns, null, 0, 0, name, 0, name.length()) >= 0) ? -1 : dot;
     }
 
     static int resolveColumn(ExpressionNode node, OutputSchema input, CharSequence inputAlias) throws SqlException {
