@@ -45,9 +45,8 @@ import org.jetbrains.annotations.TestOnly;
 public final class JoinGraph implements Mutable {
     public static final ObjectFactory<JoinGraph> FACTORY = JoinGraph::new;
     /**
-     * The most values each int list of a cleared graph keeps room for. A join of tens of inputs states its edges in
-     * far fewer, while the ordering constraints of a chain of hundreds of outer joins grow with the square of its
-     * inputs. The cap is fixed rather than following recent use, as {@link OutputSchema#MAX_RETAINED_CAPACITY} is: a
+     * The most values each int list of a cleared graph keeps room for. A join of hundreds of inputs states its edges in
+     * far fewer. The cap is fixed rather than following recent use, as {@link OutputSchema#MAX_RETAINED_CAPACITY} is: a
      * pooled graph can sit unused for any number of statements.
      */
     public static final int MAX_RETAINED_CAPACITY = 4096;

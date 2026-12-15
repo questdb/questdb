@@ -909,6 +909,8 @@ final class OperatorPlanning implements Mutable {
                 && (factory == PlanToFactoryRules.AggregateFactory.GROUP_BY || factory == PlanToFactoryRules.AggregateFactory.COUNT)) {
             final HashJoinAggregation hashJoin = hashJoinPlanning.plan(aggregate);
             if (hashJoin != null) {
+                planFrameRead(hashJoin.getProbeInput());
+                planFrameRead(hashJoin.getBuildInput());
                 aggregate.setHashJoin(hashJoin);
                 return;
             }
@@ -992,6 +994,19 @@ final class OperatorPlanning implements Mutable {
                     : isParallelEnabled && isParallelResidual(scan) ? FilterPlan.Algorithm.PARALLEL : FilterPlan.Algorithm.SERIAL);
         }
         planResidualJit(scan);
+    }
+
+    /**
+     * Makes the table scan of an input of a fused hash join read page frames where it reads a symbol index, as
+     * {@link HashJoinAggregationPlanning} chose, and decides how its filter runs over them.
+     */
+    private void planFrameRead(LogicalPlan input) {
+        if (input instanceof FilterPlan filter && HashJoinAggregationPlanning.isIndexRead(input)) {
+            final ScanPlan scan = (ScanPlan) filter.getChild();
+            scan.readFrames();
+            ParquetPushdownPlanning.plan(scan, context.isParquetRowGroupPruningEnabled());
+            planFilter(filter);
+        }
     }
 
     /**

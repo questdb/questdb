@@ -149,7 +149,9 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
             // argument, a grouping key, a post-join filter, or an ON condition that reads the probe too.
             assertCandidate("select r.plant_id, count(p.name) from r left join p on r.plant_id=p.plant_id and p.name ~ 'x'", false);
             assertCandidate("select p.tag, sum(r.energy_kwh) from r left join p on r.plant_id=p.plant_id and p.tag = 't'", false);
-            assertCandidate("select r.plant_id, sum(r.energy_kwh) from r left join p on r.plant_id=p.plant_id where p.name ~ 'x'", false);
+            assertCandidate("select r.plant_id, sum(r.energy_kwh) from r left join p on r.plant_id=p.plant_id where p.name ~ 'x' or p.name is null", false);
+            // A post-join filter that rejects NULL makes the join INNER and filters the build instead.
+            assertCandidate("select r.plant_id, sum(r.energy_kwh) from r left join p on r.plant_id=p.plant_id where p.name ~ 'x'", true);
             assertCandidate("select r.plant_id, sum(r.energy_kwh) from r left join p on r.plant_id=p.plant_id and length(p.name) > r.plant_id", false);
             assertCandidate("select p.country, sum(r.energy_kwh) from p right join r on r.plant_id=p.plant_id and r.energy_kwh > 0", false);
             assertCandidate("select p.country, sum(r.energy_kwh) from r left join p on r.plant_id=p.plant_id and (p.installed_kwp > 0 or r.energy_kwh > 0)", false);

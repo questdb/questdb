@@ -157,9 +157,11 @@ public class HashJoinGroupByQualificationTest extends AbstractCairoTest {
                             String group = scenario % 2 == 0 ? "r.g, p.s" : "r.id, p.g, r.s";
                             // A RIGHT join keeps the ordinary plan when its build table holds more
                             // rows than the preserved one, or when the WHERE clause filters the
-                            // preserved input, the probe, which reduces the rows that it hashes.
-                            final boolean isFused = (j != 2 || pRows <= rRows) && (j != 4 || rRows <= pRows)
-                                    && ((j != 2 && j != 4) || (scenario % 6 != 3 && scenario % 6 != 5));
+                            // preserved input, the probe, which reduces the rows that it hashes. A
+                            // filter on the build that rejects NULL makes the join INNER.
+                            final boolean isInner = scenario % 6 == 2 || scenario % 6 == 5;
+                            final boolean isFused = isInner || (j != 2 || pRows <= rRows) && (j != 4 || rRows <= pRows)
+                                    && ((j != 2 && j != 4) || scenario % 6 != 3);
                             for (String key : new String[]{"r.id=p.id", "r.k=p.k"}) {
                                 String from = JOINS[j].replace("r.id=p.id", key) + on + where;
                                 if (rnd.nextInt(MATRIX_SAMPLE_SHARE) == 0) {
@@ -309,7 +311,7 @@ public class HashJoinGroupByQualificationTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testCoveringIndexInputsKeepOrdinaryPlans() throws Exception {
+    public void testCoveringIndexInputs() throws Exception {
         assertMemoryLeak(() -> {
             for (String table : new String[]{"r", "p"}) {
                 // r and p write 'a' and 'b' first in different orders, so the texts have different symbol keys.
@@ -331,7 +333,8 @@ public class HashJoinGroupByQualificationTest extends AbstractCairoTest {
                             try (RecordCursorFactory baseline = engine.select(sql, context)) {
                                 Assert.assertTrue(plan(baseline, context), plan(baseline, context).contains("CoveringIndex"));
                             }
-                            assertDifferential(sql, context, false);
+                            // 'a' is a quarter of the rows or more, so the fused plan reads page frames.
+                            assertDifferential(sql, context, true);
                         }
                         // Without a predicate on the indexed column, the covered key column is an ordinary input.
                         assertDifferential(select + (isKeyed ? " order by r.id" : ""), context, true);
@@ -469,8 +472,11 @@ public class HashJoinGroupByQualificationTest extends AbstractCairoTest {
                 // SYMBOL keys are eligible, also when the probe key column is indexed.
                 assertDifferential("select sum(r.d) from r join p on r.s=p.s", context, true);
                 assertDifferential("select p.s, sum(r.d) from r join p on r.s=p.s order by p.s", context, true);
+                // Half the rows of r hold 'a', so the fused plan filters its page frames rather than
+                // the ordinary one reading them from the index.
+                assertDifferential("select sum(r.d) from r join p on r.s=p.s where r.s='a'", context, true);
+                assertDifferential("select sum(r.d) from r join p on r.id=p.id where r.s='a'", context, true);
                 for (String sql : new String[]{
-                        "select sum(r.d) from r join p on r.s=p.s where r.s='a'",
                         "select sum(r.d) from r join p on r.id::long=p.id::long",
                         "select sum(r.d) from r join p on r.id+1=p.id",
                         "select sum(r.d) from r cross join p",
@@ -482,8 +488,7 @@ public class HashJoinGroupByQualificationTest extends AbstractCairoTest {
                         "select sum(d) from (select distinct r.d from r join p on r.id=p.id)",
                         "select sum(d) from (select r.d from r join p on r.id=p.id limit 1)",
                         "select sum(r.d) from r left join p on r.id=p.id and r.d>0",
-                        "select sum(r.d) from r left join p on r.id=p.id where r.d>p.d",
-                        "select sum(r.d) from r join p on r.id=p.id where r.s='a'"
+                        "select sum(r.d) from r left join p on r.id=p.id where r.d>p.d"
                 }) {
                     assertDifferential(sql, context, false);
                 }
@@ -562,7 +567,8 @@ public class HashJoinGroupByQualificationTest extends AbstractCairoTest {
                                 99\t9\t63.0
                                 """);
                 assertAgainstBaseline(queries, factories, context);
-                // A predicate on the indexed key selects the covering index and keeps the ordinary plan.
+                // A predicate on the indexed key selects the covering index in the ordinary plan, and the
+                // fused plan filters the page frames, as the keys it selects hold a good share of the rows.
                 for (String key : new String[]{"r.id=p.id", "r.k=p.k"}) {
                     for (String predicate : new String[]{"r.k='k1'", "r.k in ('k1','k9')"}) {
                         String sql = "select sum(r.d), count(*) from r join p on " + key + " where " + predicate;
@@ -570,7 +576,7 @@ public class HashJoinGroupByQualificationTest extends AbstractCairoTest {
                         try (RecordCursorFactory baseline = engine.select(sql, context)) {
                             Assert.assertTrue(plan(baseline, context), plan(baseline, context).contains("CoveringIndex"));
                         }
-                        assertDifferential(sql, context, false);
+                        assertDifferential(sql, context, true);
                     }
                     // A predicate on a covered value column does not select the index.
                     assertDifferential("select sum(r.d), count(*) from r join p on " + key + " where r.d > 0", context, true);

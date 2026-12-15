@@ -379,16 +379,8 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
     public void testJoinChainReturnsCapacity() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE c (k INT, j INT)");
-            final int tableCount = OutputSchema.MAX_RETAINED_CAPACITY / 2 + 8;
-            final StringSink sql = new StringSink();
-            sql.put("SELECT * FROM c t0");
-            for (int i = 1; i < tableCount; i++) {
-                if (i % 2 == 1) {
-                    sql.put(" FULL JOIN c t").put(i).put(" ON t").put(i).put(".k > t").put(i - 1).put(".k");
-                } else {
-                    sql.put(" JOIN c t").put(i).put(" ON t").put(i).put(".k = t").put(i - 1).put(".k AND t").put(i - 2).put(".j > 0");
-                }
-            }
+            // the graph states a few edges per input, two values each
+            final StringSink sql = nonEquiFullAndInnerChain(JoinGraph.MAX_RETAINED_CAPACITY / 4 + 8);
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                 compileAndClose(compiler, "SELECT 1");
                 compiler.clear();
@@ -417,6 +409,43 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
                 }
                 Assert.assertEquals(temporaryFloor, compiler.getTemporaryListCapacity());
                 Assert.assertEquals(retained, compiler.getJoinSchemaCapacity());
+            }
+        });
+    }
+
+    @Test
+    public void testJoinChainStatesLinearlyManyEdges() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE c (k INT, j INT)");
+            final int inputCount = 400;
+            final StringSink full = new StringSink();
+            final StringSink right = new StringSink();
+            final StringSink crossFull = new StringSink();
+            final StringSink forwardLeft = new StringSink();
+            full.put("SELECT count(*) FROM c t0");
+            right.put("SELECT count(*) FROM c t0");
+            crossFull.put("SELECT count(*) FROM c t0");
+            forwardLeft.put("SELECT count(*) FROM c t0");
+            for (int i = 1; i < inputCount; i++) {
+                full.put(" FULL JOIN c t").put(i).put(" ON t").put(i).put(".k = t").put(i - 1).put(".k");
+                right.put(" RIGHT JOIN c t").put(i).put(" ON t").put(i).put(".k > t").put(i - 1).put(".k");
+                if (i % 2 == 1) {
+                    crossFull.put(" CROSS JOIN c t").put(i);
+                } else {
+                    crossFull.put(" FULL JOIN c t").put(i).put(" ON t").put(i).put(".k = t").put(i - 1).put(".k");
+                }
+                if (i < inputCount - 1) {
+                    forwardLeft.put(" LEFT JOIN c t").put(i).put(" ON t").put(i).put(".k = t").put(inputCount - 1).put(".k");
+                } else {
+                    forwardLeft.put(" JOIN c t").put(i).put(" ON t").put(i).put(".k = t0.k");
+                }
+            }
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                for (CharSequence sql : new CharSequence[]{full, right, crossFull, forwardLeft, nonEquiFullAndInnerChain(inputCount)}) {
+                    compileAndClose(compiler, sql);
+                    final int capacity = compiler.getJoinGraphCapacity();
+                    Assert.assertTrue(sql.subSequence(0, 80) + ", edge values: " + capacity, capacity < 16 * inputCount);
+                }
             }
         });
     }
@@ -1552,6 +1581,19 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
             sink.put(')');
         }
         sink.repeat(")", chainCount - 1);
+        return sink;
+    }
+
+    private static StringSink nonEquiFullAndInnerChain(int inputCount) {
+        final StringSink sink = new StringSink();
+        sink.put("SELECT * FROM c t0");
+        for (int i = 1; i < inputCount; i++) {
+            if (i % 2 == 1) {
+                sink.put(" FULL JOIN c t").put(i).put(" ON t").put(i).put(".k > t").put(i - 1).put(".k");
+            } else {
+                sink.put(" JOIN c t").put(i).put(" ON t").put(i).put(".k = t").put(i - 1).put(".k AND t").put(i - 2).put(".j > 0");
+            }
+        }
         return sink;
     }
 

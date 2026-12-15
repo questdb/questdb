@@ -448,6 +448,7 @@ public final class PlanVerifier {
                 readColumn(output, indexColumnId);
             }
             predicate(output, scan.getResidual());
+            predicate(output, scan.getFrameResidual());
             for (int i = 0, n = scan.getIndexKeys().size(); i < n; i++) {
                 expression(output, scan.getIndexKeys().getQuick(i));
             }

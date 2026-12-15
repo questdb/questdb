@@ -214,6 +214,54 @@ public class OutputSchemaTest {
     }
 
     @Test
+    public void testQualifiedLookupReadsQualifierSlice() {
+        for (int padding : new int[]{0, 40}) {
+            final OutputSchema schema = new OutputSchema();
+            for (int i = 0; i < padding; i++) {
+                add(schema, i, "p" + i, "t" + i);
+            }
+            add(schema, 100, "k", "t1x");
+            add(schema, 101, "k", "T1");
+            add(schema, 102, "k", null);
+            // the wide schema answers from its index once it has been scanned a few times
+            for (int i = 0; i < 20; i++) {
+                final String reference = "\"t1\".K";
+                Assert.assertEquals(padding + 1, schema.getColumnIndexQuiet(reference, 1, 3, reference, 5, 6));
+                Assert.assertEquals(padding, schema.getColumnIndexQuiet("T1X.k", 0, 3, "T1X.k", 4, 5));
+                Assert.assertEquals(-1, schema.getColumnIndexQuiet("T1X.k", 0, 1, "T1X.k", 4, 5));
+                Assert.assertEquals(-1, schema.getColumnIndexQuiet("null.k", 0, 4, "null.k", 5, 6));
+                Assert.assertEquals(OutputSchema.COLUMN_AMBIGUOUS, schema.getColumnIndexQuiet(null, 0, 0, "k", 0, 1));
+            }
+        }
+    }
+
+    @Test
+    public void testQualifiedLookupRespectsNameScope() {
+        for (int padding : new int[]{0, 40}) {
+            final OutputSchema schema = new OutputSchema();
+            for (int i = 0; i < padding; i++) {
+                add(schema, i, "p" + i, "a");
+            }
+            add(schema, 100, "k", "a");
+            add(schema, 101, "dup", "a");
+            add(schema, 102, "dup", "a");
+            final int scope = schema.getColumnCount();
+            schema.setNameScope(scope);
+            add(schema, 103, "k", "a");
+            add(schema, 104, "late", "a");
+            add(schema, 105, "late", "a");
+            add(schema, 106, "once", "a");
+            for (int i = 0; i < 20; i++) {
+                Assert.assertEquals(padding, schema.getColumnIndexQuiet("a", "k", 0, 1));
+                Assert.assertEquals(OutputSchema.COLUMN_AMBIGUOUS, schema.getColumnIndexQuiet("a", "dup", 0, 3));
+                Assert.assertEquals(OutputSchema.COLUMN_AMBIGUOUS, schema.getColumnIndexQuiet("a", "late", 0, 4));
+                Assert.assertEquals(scope + 3, schema.getColumnIndexQuiet("a", "once", 0, 4));
+                Assert.assertEquals(-1, schema.getColumnIndexQuiet("b", "once", 0, 4));
+            }
+        }
+    }
+
+    @Test
     public void testRetainEveryColumnInPlaceKeepsTheSchema() {
         final OutputSchema schema = new OutputSchema();
         schema.add(1, "a", ColumnType.INT, true);
