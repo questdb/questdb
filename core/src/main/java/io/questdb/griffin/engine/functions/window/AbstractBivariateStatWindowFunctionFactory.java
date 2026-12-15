@@ -1069,7 +1069,7 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
             ringRestore.of(newStartOffset, capacity);
             source.forEachRow(ringRestore);
             if (ringRestore.rows != size) {
-                throw CairoException.critical(0)
+                throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
                         .put("live view checkpoint bivariate RANGE ring row count mismatch [expected=").put(size)
                         .put(", actual=").put(ringRestore.rows).put(']');
             }
@@ -1203,7 +1203,7 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
         // would cover pairs the ring does not hold, so no expiry could ever take them out.
         private void validateRestoredFrame(long count, long size) {
             if (count < 0 || count > size) {
-                throw CairoException.critical(0)
+                throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
                         .put("live view checkpoint bivariate RANGE frame size out of range [frameSize=").put(count)
                         .put(", rowCount=").put(size).put(']');
             }
@@ -1227,13 +1227,13 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
                 // value page; subtracting it from the carried sums on expiry would poison them
                 // for good.
                 if (!Numbers.isFinite(x) || !Numbers.isFinite(y)) {
-                    throw CairoException.critical(0)
+                    throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
                             .put("live view checkpoint bivariate RANGE ring pair is not finite");
                 }
                 // The slab is sized from the reader's row count; a replay running past it would
                 // write over whatever the arena appends next.
                 if (rows >= capacity) {
-                    throw CairoException.critical(0)
+                    throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
                             .put("live view checkpoint bivariate RANGE ring overflows its slab [capacity=")
                             .put(capacity).put(']');
                 }

@@ -36,8 +36,10 @@ import io.questdb.cairo.lv.LiveViewCheckpointMetaStore;
 import io.questdb.cairo.lv.LiveViewCheckpointRangeRingStateReader;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairPlan;
 import io.questdb.cairo.lv.LiveViewCheckpointSegmentDirectoryReader;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
+import io.questdb.cairo.lv.LiveViewState;
 import io.questdb.cairo.lv.LiveViewStatePageReader;
 import io.questdb.cairo.lv.LiveViewStatePageWriter;
 import io.questdb.cairo.map.Map;
@@ -49,6 +51,7 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.std.Chars;
+import io.questdb.std.DoubleList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.Path;
@@ -57,6 +60,8 @@ import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
+
+import java.io.IOException;
 
 /**
  * The stddev/variance family over a bounded, partitioned RANGE frame persists each
@@ -83,6 +88,11 @@ import org.junit.Test;
  * root, the view emits the plain query's exact bits, which a restore that re-summed the ring
  * would not. {@link #testBoundedRangeRestoreCarriesSumsAndRejectsCorruptRing()} pins both
  * restore paths of the production class and every corrupt-ring rejection directly.
+ * <p>
+ * Checkpoint data segments carry no checksum, so a damaged ring value reaches the restore. The
+ * {@code *NonFiniteRingValue*} cases prove that the refusal takes every route that restores a
+ * root where a damaged timeline belongs: past the refused roots to an older one, or straight to
+ * the rebuild when every root holds the damage.
  * <p>
  * The codec covers a bounded frame start only. The rejection cases pin that every
  * unbounded-start spelling stays out of a live view: the CREATE-time gates refuse the
@@ -112,7 +122,37 @@ public class LiveViewCheckpointStdDevRangeTest extends AbstractLiveViewTest {
     // A high bound below the current row: the ring holds pairs the frame has not reached yet.
     private static final String FRAME_LAGGED = "PARTITION BY sym ORDER BY ts RANGE BETWEEN '10' SECOND PRECEDING AND '3' SECOND PRECEDING";
     private static final String[] FUNCTIONS = {"stddev", "stddev_samp", "stddev_pop", "variance", "var_samp", "var_pop"};
+    // Rows per key the first commit of the long ring cases puts on the base's first day: enough for a seal to keep the
+    // ring's chunks and write only the rows of its own commit. Each of the three commits after it adds a chunk of
+    // LONG_RING_TAIL_ROWS rows, so the four roots hold one to four chunks and share each from the root that wrote it on.
+    private static final int LONG_RING_HEAD_ROWS = 300;
+    private static final String LONG_RING_PROJECTION = "var_samp(px) OVER (PARTITION BY sym ORDER BY ts "
+            + "RANGE BETWEEN '2' DAY PRECEDING AND CURRENT ROW) AS v";
+    private static final int LONG_RING_TAIL_ROWS = 2;
     private static final String[] NARROW_VIEWS = {"lv_lag", "lv_excl", "lv_issue"};
+    // The refusal of a ring value computeNext never buffers.
+    private static final String RING_VALUE_REFUSAL = "live view checkpoint stddev RANGE ring value is not finite";
+    // The view's rows after all RING_INDEX_COMMITS over RING_VALUE_FRAME, worked out by hand: a frame of two rows has the
+    // sample variance (px1 - px0)^2 / 2, and a frame of one row has none.
+    private static final String RING_VALUE_ROWS = """
+            ts\tsym\tv
+            2026-01-01T00:00:00.000000Z\ta\tnull
+            2026-01-02T00:00:00.000000Z\ta\tnull
+            2026-01-02T01:00:00.000000Z\ta\t4.5
+            2026-01-02T02:00:00.000000Z\ta\t18.0
+            2026-01-02T03:00:00.000000Z\ta\t4.5
+            2026-01-02T04:00:00.000000Z\ta\t18.0
+            2026-01-02T05:00:00.000000Z\ta\t40.5
+            2026-01-02T06:00:00.000000Z\ta\t72.0
+            2026-01-01T00:00:01.000000Z\tb\tnull
+            2026-01-02T00:00:01.000000Z\tb\tnull
+            2026-01-02T01:00:01.000000Z\tb\t450.0
+            2026-01-02T02:00:01.000000Z\tb\t1800.0
+            2026-01-02T03:00:01.000000Z\tb\t45000.0
+            2026-01-02T04:00:01.000000Z\tb\t36450.0
+            2026-01-02T05:00:01.000000Z\tb\t162450.0
+            2026-01-02T06:00:01.000000Z\tb\t180000.0
+            """;
     // Distinct ascending seconds per key per commit.
     private static final int ROWS_PER_COMMIT = 40;
     // Seconds in the short commit the near-head correction lands in.
@@ -445,6 +485,7 @@ public class LiveViewCheckpointStdDevRangeTest extends AbstractLiveViewTest {
                     Assert.fail("expected the in-RAM image's frame size to be rejected");
                 } catch (CairoException e) {
                     Assert.assertTrue(e.isCritical());
+                    Assert.assertEquals(CairoException.LV_CHECKPOINT_TIMELINE_INVALID, e.getErrno());
                     TestUtils.assertContains(e.getFlyweightMessage(), "live view checkpoint stddev RANGE frame size out of range");
                 }
 
@@ -635,6 +676,187 @@ public class LiveViewCheckpointStdDevRangeTest extends AbstractLiveViewTest {
         });
     }
 
+    @Test
+    public void testMidDrainFailureRestoresPastNonFiniteRingValue() throws Exception {
+        // A running view restores its runtime through a route of its own, which reads the refusal for itself.
+        final LiveViewMidDrainFault fault = new LiveViewMidDrainFault("ts", "px", "sym");
+        assertMemoryLeak(fault.facade(), () -> {
+            createTwinnedView("var_samp(px)", RING_VALUE_FRAME);
+            fault.of(engine.verifyTableName("fx").getDirName());
+            final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+            try (
+                    LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1);
+                    LiveViewEventRecorder events = new LiveViewEventRecorder()
+            ) {
+                for (int i = 0; i < 4; i++) {
+                    commitToBaseAndTwin(job, RING_INDEX_COMMITS[i]);
+                }
+                execute("ALTER TABLE fx DROP PARTITION LIST '2026-01-01'");
+                driveRefreshToQuiescence(job);
+                assertNoRefreshFaults("lv");
+                Assert.assertEquals("one root per commit", 4, checkpointTimelineIds(instance).size());
+                damageRingValueOfA(instance, 0, 1.0);
+
+                // The first commit drains on a turn of its own. The next two coalesce behind it into one turn, which
+                // feeds the first of them and fails at the second.
+                setCurrentMicros(instance.getLastFlushTimeUs());
+                events.start();
+                for (int i = 4; i < 7; i++) {
+                    execute("INSERT INTO fx (ts, sym, px, qty) VALUES " + RING_INDEX_COMMITS[i]);
+                    execute("INSERT INTO twin (ts, sym, px, qty) VALUES " + RING_INDEX_COMMITS[i]);
+                    if (i == 4) {
+                        drainWalQueue();
+                    }
+                }
+                drainWalQueue();
+                fault.arm(2);
+                drainJob(job);
+                Assert.assertTrue("the drain must have failed between its commits", fault.hasFired());
+                driveRefreshToQuiescence(job);
+
+                events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RESTORE_FALLBACK);
+                events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED);
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, "[view=lv, cause=mid-drain refresh failure, ");
+                events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
+                Assert.assertEquals(1, instance.getCheckpointRuntimeRestores());
+                Assert.assertEquals("only the injected fault", 1, instance.getRefreshFaultCount());
+                Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
+                assertViewPrintsLikePlain(
+                        "SELECT ts, sym, v FROM lv ORDER BY sym, ts",
+                        "(SELECT ts, sym, var_samp(px) OVER (" + RING_VALUE_FRAME + ") AS v FROM twin) ORDER BY sym, ts"
+                );
+
+                commitToBaseAndTwin(job, RING_INDEX_COMMITS[7]);
+                Assert.assertEquals("only the injected fault", 1, instance.getRefreshFaultCount());
+                Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
+                assertQuery("SELECT ts, sym, v FROM lv ORDER BY sym, ts").noLeakCheck().expectSize().returns(RING_VALUE_ROWS);
+            }
+        });
+    }
+
+    @Test
+    public void testNonFiniteRingValueFallsBackToPredecessorRoot() throws Exception {
+        // The newest ring of 'a' holds the px of 01:00 and 02:00. Word 0 is the older one.
+        assertCorruptStateWordFallsBackToPredecessorRoot(
+                "var_samp(px)",
+                RING_VALUE_FRAME,
+                ringValuePage(0),
+                0,
+                Double.doubleToRawLongBits(1.0),
+                Double.doubleToRawLongBits(Double.NaN),
+                RING_VALUE_ROWS
+        );
+    }
+
+    @Test
+    public void testNonFiniteRingValueInEveryRootRebuildsFromAppliedBase() throws Exception {
+        assertMemoryLeak(() -> {
+            final Rnd rnd = new Rnd(42, 4242);
+            // Every root holds the ring's oldest chunk.
+            createLongRingViewAndDamage(rnd, 0, false);
+            try (LiveViewEventRecorder events = new LiveViewEventRecorder()) {
+                events.start();
+                restartLiveViewsAndRecover();
+                events.assertLogged(LiveViewEvent.TIMELINE_RESTORE_FAILED, "newestRefusal=" + RING_VALUE_REFUSAL);
+                events.assertLogged(LiveViewEvent.RESTART_REBUILD);
+                events.assertNotLogged(LiveViewEvent.CORRUPT_ROOTS_RESTORE_FALLBACK, LiveViewEvent.REBUILD_REFUSED);
+            }
+            assertRebuiltFromAppliedBase("lv");
+            assertViewIsRefreshing();
+            assertLongRingRows();
+            commitToLongRingAcrossCleanRestart(rnd);
+        });
+    }
+
+    @Test
+    public void testNonFiniteRingValueInEveryRootStopsViewOverLossyBase() throws Exception {
+        assertMemoryLeak(() -> {
+            final Rnd rnd = new Rnd(42, 4242);
+            createLongRingViewAndDamage(rnd, 0, true);
+            try (LiveViewEventRecorder events = new LiveViewEventRecorder()) {
+                events.start();
+                restartLiveViewsAndRecover();
+                events.assertLogged(LiveViewEvent.TIMELINE_RESTORE_FAILED, "newestRefusal=" + RING_VALUE_REFUSAL);
+                events.assertLogged(LiveViewEvent.REBUILD_REFUSED, "[view=lv, cause=timeline restore failed, ");
+                events.assertNotLogged(LiveViewEvent.CORRUPT_ROOTS_RESTORE_FALLBACK, LiveViewEvent.REBUILD_REFUSED_RESTORE_RETRYING);
+            }
+            final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+            // No retry can mend the timeline, so the refused rebuild stops the view at once.
+            assertNoRefreshFaults("lv");
+            Assert.assertTrue("the refused rebuild must stop the view", instance.isCheckpointRecoveryBlocked());
+            Assert.assertFalse("a stopped view stays valid", instance.isInvalid());
+            assertLongRingRows();
+            // The base alone gets the next commit: the stopped view keeps the rows it had.
+            execute("INSERT INTO fx (ts, sym, px, qty) VALUES " + longRingRows(rnd, "2026-01-02T05", LONG_RING_TAIL_ROWS, null));
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+            }
+            assertLongRingRows();
+        });
+    }
+
+    @Test
+    public void testNonFiniteRingValueSharedByRootsFallsBackPastThem() throws Exception {
+        assertMemoryLeak(() -> {
+            final Rnd rnd = new Rnd(42, 4242);
+            // The second commit wrote chunk 1, so every root but the oldest holds it.
+            createLongRingViewAndDamage(rnd, 1, true);
+            try (LiveViewEventRecorder events = new LiveViewEventRecorder()) {
+                events.start();
+                restartLiveViewsAndRecover();
+                events.assertOnlyOnce(LiveViewEvent.CORRUPT_ROOTS_RESTORE_FALLBACK);
+                events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED, ", roots=3,");
+                events.assertNotLogged(LiveViewEvent.RESTART_REBUILD, LiveViewEvent.REBUILD_REFUSED);
+            }
+            assertRestoredFromTimeline("lv");
+            assertViewIsRefreshing();
+            assertLongRingRows();
+            commitToLongRingAcrossCleanRestart(rnd);
+        });
+    }
+
+    @Test
+    public void testSeedOverNonFiniteRingValueResweepsWithoutRetry() throws Exception {
+        assertMemoryLeak(() -> {
+            createBase();
+            for (String commit : RING_INDEX_COMMITS) {
+                execute("INSERT INTO fx (ts, sym, px, qty) VALUES " + commit);
+            }
+            drainWalQueue();
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS SELECT ts, sym, var_samp(px) OVER ("
+                    + RING_VALUE_FRAME + ") AS v FROM fx");
+            final LiveViewInstance seeding = engine.getLiveViewRegistry().getViewInstance("lv");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                // A turn sweeps one row and seals a root. The seventh sweeps the row of 'a' at 02:00.
+                for (int turn = 0; turn < 7; turn++) {
+                    job.run();
+                    drainWalQueue();
+                }
+            }
+            Assert.assertEquals(LiveViewState.SEED_STATE_SEEDING, seeding.getStateReader().getSeedState());
+            Assert.assertEquals(7, seeding.getSeedCheckpointDataOffset());
+            damageRingValueOfA(seeding, 0, 1.0);
+
+            engine.getLiveViewRegistry().clear();
+            engine.buildViewGraphs();
+            try (
+                    LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1);
+                    LiveViewEventRecorder events = new LiveViewEventRecorder()
+            ) {
+                events.start();
+                driveSeedToCompletion(job, "lv");
+                driveRefreshToQuiescence(job);
+                events.assertOnlyOnce(LiveViewEvent.SEED_CHECKPOINT_RESTORE_FAILED);
+                events.assertLogged(LiveViewEvent.SEED_CHECKPOINT_RESTORE_FAILED, RING_VALUE_REFUSAL);
+                events.assertNotLogged(LiveViewEvent.SEED_CHECKPOINT_RESTORE_RETRYING);
+            }
+            final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+            Assert.assertEquals(LiveViewState.SEED_STATE_ACTIVE, instance.getStateReader().getSeedState());
+            assertViewIsRefreshing();
+            assertQuery("SELECT ts, sym, v FROM lv ORDER BY sym, ts").noLeakCheck().expectSize().returns(RING_VALUE_ROWS);
+        });
+    }
+
     private static void assertCorruptRingRejected(
             WindowFunction function,
             Map map,
@@ -648,6 +870,8 @@ public class LiveViewCheckpointStdDevRangeTest extends AbstractLiveViewTest {
             Assert.fail("expected a corrupt-ring reject: " + expectedMessage);
         } catch (CairoException e) {
             Assert.assertTrue(e.isCritical());
+            // The errno a timeline restore falls back to an older root on.
+            Assert.assertEquals(CairoException.LV_CHECKPOINT_TIMELINE_INVALID, e.getErrno());
             TestUtils.assertContains(e.getFlyweightMessage(), "live view checkpoint stddev RANGE " + expectedMessage);
         }
     }
@@ -678,6 +902,14 @@ public class LiveViewCheckpointStdDevRangeTest extends AbstractLiveViewTest {
                 .concat(LiveViewCheckpointLayout.CHECKPOINT_DIR_NAME);
     }
 
+    // Sets the oldest value of a chunk of the ring 'a' has in the newest root to NaN, the way silent storage corruption
+    // could, after checking that it holds `expected`.
+    private static void damageRingValueOfA(LiveViewInstance instance, int chunk, double expected) throws IOException {
+        final long oldBits = overwriteCheckpointStateWord(
+                instance, Long.MAX_VALUE, 0, "a", ringValuePage(chunk), 0, Double.doubleToRawLongBits(Double.NaN));
+        Assert.assertEquals(Double.doubleToRawLongBits(expected), oldBits);
+    }
+
     private static String frameOf(String view) {
         return switch (view) {
             case "lv_cur" -> FRAME_CURRENT;
@@ -690,6 +922,23 @@ public class LiveViewCheckpointStdDevRangeTest extends AbstractLiveViewTest {
     // Issue #7873's lv2 frame over a single stddev_samp column.
     private static String issueProjection() {
         return "stddev_samp(px) OVER (" + FRAME_ISSUE + ") AS vol";
+    }
+
+    // `rows` ascending seconds from the start of `hour`, each with a row of 'a' and, half a second later, one of 'b'.
+    // Random prices keep the value pages raw, and make the running sums carry rounding. Adds the prices of 'a' to
+    // `pricesOfA`, when there is one.
+    private static String longRingRows(Rnd rnd, String hour, int rows, DoubleList pricesOfA) {
+        final StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < rows; i++) {
+            final String at = String.format("%s:%02d:%02d", hour, i / 60, i % 60);
+            final double priceOfA = rnd.nextDouble() * 100;
+            if (pricesOfA != null) {
+                pricesOfA.add(priceOfA);
+            }
+            sb.append(i > 0 ? ", ('" : "('").append(at).append(".000000Z', 'a', ").append(priceOfA).append(", 1.0), ('")
+                    .append(at).append(".500000Z', 'b', ").append(rnd.nextDouble() * 100).append(", 1.0)");
+        }
+        return sb.toString();
     }
 
     private static MapValue newValue(Map map, String key) {
@@ -727,6 +976,13 @@ public class LiveViewCheckpointStdDevRangeTest extends AbstractLiveViewTest {
                 (second % 86_400) / 3600,
                 (second % 3600) / 60,
                 second % 60
+        );
+    }
+
+    private void assertLongRingRows() throws Exception {
+        assertViewPrintsLikePlain(
+                "SELECT ts, sym, v FROM lv ORDER BY sym, ts",
+                "(SELECT ts, sym, " + LONG_RING_PROJECTION + " FROM twin) ORDER BY sym, ts"
         );
     }
 
@@ -914,8 +1170,52 @@ public class LiveViewCheckpointStdDevRangeTest extends AbstractLiveViewTest {
         drainWalQueue();
     }
 
+    // One commit, a restart that has nothing left to fall back from or rebuild, and one more commit.
+    private void commitToLongRingAcrossCleanRestart(Rnd rnd) throws Exception {
+        try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+            commitToBaseAndTwin(job, longRingRows(rnd, "2026-01-02T05", LONG_RING_TAIL_ROWS, null));
+        }
+        assertViewIsRefreshing();
+        assertLongRingRows();
+
+        try (LiveViewEventRecorder events = new LiveViewEventRecorder()) {
+            events.start();
+            restartLiveViewsAndRecover();
+            events.assertNotLogged(LiveViewEvent.CORRUPT_ROOTS_RESTORE_FALLBACK, LiveViewEvent.RESTART_REBUILD);
+        }
+        assertRestoredFromTimeline("lv");
+        try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+            commitToBaseAndTwin(job, longRingRows(rnd, "2026-01-02T06", LONG_RING_TAIL_ROWS, null));
+        }
+        assertViewIsRefreshing();
+        assertLongRingRows();
+    }
+
     private void createBase() throws Exception {
         execute("CREATE TABLE fx (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+    }
+
+    // Seals four roots over one long ring per key, then damages the oldest value of a chunk of the ring of 'a'. When
+    // `isBaseLossy`, the base has lost the day that holds the first commit.
+    private void createLongRingViewAndDamage(Rnd rnd, int chunk, boolean isBaseLossy) throws Exception {
+        createBaseAndTwin();
+        execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS SELECT ts, sym, " + LONG_RING_PROJECTION + " FROM fx");
+        final DoubleList pricesOfA = new DoubleList();
+        try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+            commitToBaseAndTwin(job, longRingRows(rnd, "2026-01-01T00", LONG_RING_HEAD_ROWS, pricesOfA));
+            for (int i = 0; i < 3; i++) {
+                commitToBaseAndTwin(job, longRingRows(rnd, "2026-01-02T0" + i, LONG_RING_TAIL_ROWS, pricesOfA));
+            }
+            if (isBaseLossy) {
+                execute("ALTER TABLE fx DROP PARTITION LIST '2026-01-01'");
+                driveRefreshToQuiescence(job);
+            }
+        }
+        assertNoRefreshFaults("lv");
+        final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+        Assert.assertEquals("one root per commit", 4, checkpointTimelineIds(instance).size());
+        final int firstRow = chunk == 0 ? 0 : LONG_RING_HEAD_ROWS + (chunk - 1) * LONG_RING_TAIL_ROWS;
+        damageRingValueOfA(instance, chunk, pricesOfA.getQuick(firstRow));
     }
 
     private void createViews(String[] views) throws Exception {

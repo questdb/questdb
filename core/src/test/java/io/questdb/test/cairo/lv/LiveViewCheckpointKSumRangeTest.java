@@ -81,7 +81,9 @@ import org.junit.Test;
  * root, which a restore that re-ran the compensated sum over the ring, or dropped the
  * compensation term, would not. {@link
  * #testBoundedRangeRestoreCarriesKahanPairAndRejectsCorruptRing()} pins both restore paths
- * and every corrupt-ring rejection directly.
+ * and every corrupt-ring rejection directly. {@link
+ * #testNonFiniteRingValueFallsBackToPredecessorRoot()} proves that a view whose newest root
+ * holds such a ring restarts from the root below it.
  * <p>
  * The codec covers a bounded frame start only. The rejection cases pin that every
  * unbounded-start spelling stays out of a live view: the CREATE-time gates refuse the
@@ -125,6 +127,27 @@ public class LiveViewCheckpointKSumRangeTest extends AbstractLiveViewTest {
     // Seconds per commit in the bit-exact case.
     private static final int KAHAN_COMMIT_SECONDS = 20;
     private static final String[] NARROW_VIEWS = {"lv_lag", "lv_excl", "lv_issue"};
+    // The view's rows after all RING_INDEX_COMMITS over RING_VALUE_FRAME, worked out by hand: the px of the row and of the
+    // one an hour below it, added.
+    private static final String RING_VALUE_ROWS = """
+            ts\tsym\tv
+            2026-01-01T00:00:00.000000Z\ta\t1.0
+            2026-01-02T00:00:00.000000Z\ta\t4.0
+            2026-01-02T01:00:00.000000Z\ta\t5.0
+            2026-01-02T02:00:00.000000Z\ta\t8.0
+            2026-01-02T03:00:00.000000Z\ta\t17.0
+            2026-01-02T04:00:00.000000Z\ta\t14.0
+            2026-01-02T05:00:00.000000Z\ta\t17.0
+            2026-01-02T06:00:00.000000Z\ta\t14.0
+            2026-01-01T00:00:01.000000Z\tb\t100.0
+            2026-01-02T00:00:01.000000Z\tb\t130.0
+            2026-01-02T01:00:01.000000Z\tb\t290.0
+            2026-01-02T02:00:01.000000Z\tb\t260.0
+            2026-01-02T03:00:01.000000Z\tb\t500.0
+            2026-01-02T04:00:01.000000Z\tb\t530.0
+            2026-01-02T05:00:01.000000Z\tb\t830.0
+            2026-01-02T06:00:01.000000Z\tb\t800.0
+            """;
     // Distinct ascending seconds per key per commit.
     private static final int ROWS_PER_COMMIT = 40;
     // Seconds in the short commit the near-head correction lands in.
@@ -425,6 +448,7 @@ public class LiveViewCheckpointKSumRangeTest extends AbstractLiveViewTest {
                     Assert.fail("expected the in-RAM image's frame size to be rejected");
                 } catch (CairoException e) {
                     Assert.assertTrue(e.isCritical());
+                    Assert.assertEquals(CairoException.LV_CHECKPOINT_TIMELINE_INVALID, e.getErrno());
                     TestUtils.assertContains(e.getFlyweightMessage(), "live view checkpoint ksum RANGE frame size out of range");
                 }
 
@@ -612,6 +636,20 @@ public class LiveViewCheckpointKSumRangeTest extends AbstractLiveViewTest {
         });
     }
 
+    @Test
+    public void testNonFiniteRingValueFallsBackToPredecessorRoot() throws Exception {
+        // The newest ring of 'a' holds the px of 01:00 and 02:00. Word 1 is the newer one.
+        assertCorruptStateWordFallsBackToPredecessorRoot(
+                "ksum(px)",
+                RING_VALUE_FRAME,
+                ringValuePage(0),
+                1,
+                Double.doubleToRawLongBits(7.0),
+                Double.doubleToRawLongBits(Double.NEGATIVE_INFINITY),
+                RING_VALUE_ROWS
+        );
+    }
+
     private static void assertCorruptRingRejected(
             WindowFunction function,
             Map map,
@@ -625,6 +663,8 @@ public class LiveViewCheckpointKSumRangeTest extends AbstractLiveViewTest {
             Assert.fail("expected a corrupt-ring reject: " + expectedMessage);
         } catch (CairoException e) {
             Assert.assertTrue(e.isCritical());
+            // The errno a timeline restore falls back to an older root on.
+            Assert.assertEquals(CairoException.LV_CHECKPOINT_TIMELINE_INVALID, e.getErrno());
             TestUtils.assertContains(e.getFlyweightMessage(), "live view checkpoint ksum RANGE " + expectedMessage);
         }
     }

@@ -86,7 +86,9 @@ import org.junit.Test;
  * {@link #testBoundedRangeContinuesBitExactlyAcrossRestartAndRepair()} proves on tick-like
  * data that every row after a restart and after a repair that restores the ring equals the
  * plain query's bit for bit. {@link #testBoundedRangeRestoreCarriesSumsAndRejectsCorruptRing()}
- * pins the carried words and every corrupt-ring rejection on the restore path directly.
+ * pins the carried words and every corrupt-ring rejection on the restore path directly. The
+ * {@code testNonFiniteRingValue*} cases prove that a view whose newest root holds such a ring
+ * restarts from the root below it.
  * <p>
  * The codec covers a bounded frame start only. The rejection cases pin that every
  * unbounded-start spelling stays out of a live view: the CREATE-time gates refuse the
@@ -119,6 +121,27 @@ public class LiveViewCheckpointBivarRangeTest extends AbstractLiveViewTest {
     // Issue #7873's lv2 view, verbatim.
     private static final String ISSUE_PROJECTION = "corr(px, qty) OVER (" + FRAME_ISSUE + ") AS c";
     private static final String[] NARROW_VIEWS = {"lv_lag", "lv_excl", "lv_issue"};
+    // The view's rows after all RING_INDEX_COMMITS over RING_VALUE_FRAME, worked out by hand: a frame of two rows has the
+    // sample covariance (px1 - px0) * (qty1 - qty0) / 2, and a frame of one row has none.
+    private static final String RING_VALUE_ROWS = """
+            ts\tsym\tv
+            2026-01-01T00:00:00.000000Z\ta\tnull
+            2026-01-02T00:00:00.000000Z\ta\tnull
+            2026-01-02T01:00:00.000000Z\ta\t7.5
+            2026-01-02T02:00:00.000000Z\ta\t9.0
+            2026-01-02T03:00:00.000000Z\ta\t4.5
+            2026-01-02T04:00:00.000000Z\ta\t15.0
+            2026-01-02T05:00:00.000000Z\ta\t13.5
+            2026-01-02T06:00:00.000000Z\ta\t-18.0
+            2026-01-01T00:00:01.000000Z\tb\tnull
+            2026-01-02T00:00:01.000000Z\tb\tnull
+            2026-01-02T01:00:01.000000Z\tb\t-30.0
+            2026-01-02T02:00:01.000000Z\tb\t-240.0
+            2026-01-02T03:00:01.000000Z\tb\t-1050.0
+            2026-01-02T04:00:01.000000Z\tb\t-810.0
+            2026-01-02T05:00:01.000000Z\tb\t-1140.0
+            2026-01-02T06:00:01.000000Z\tb\t-300.0
+            """;
     // Distinct ascending seconds per key per commit.
     private static final int ROWS_PER_COMMIT = 40;
     // Seconds in the short commit the near-head correction lands in.
@@ -458,6 +481,7 @@ public class LiveViewCheckpointBivarRangeTest extends AbstractLiveViewTest {
                     Assert.fail("expected the in-RAM image's frame size to be rejected");
                 } catch (CairoException e) {
                     Assert.assertTrue(e.isCritical());
+                    Assert.assertEquals(CairoException.LV_CHECKPOINT_TIMELINE_INVALID, e.getErrno());
                     TestUtils.assertContains(e.getFlyweightMessage(), "live view checkpoint bivariate RANGE frame size out of range");
                 }
 
@@ -665,6 +689,40 @@ public class LiveViewCheckpointBivarRangeTest extends AbstractLiveViewTest {
         });
     }
 
+    @Test
+    public void testNonFiniteRingValueFallsBackToPredecessorRoot() throws Exception {
+        // The newest ring of 'a' holds the pairs of 01:00 and 02:00, each as (qty, px). Word 1 is the px of the older one,
+        // the second half of its pair.
+        assertCorruptStateWordFallsBackToPredecessorRoot(
+                "covar_samp(px, qty)",
+                RING_VALUE_FRAME,
+                ringValuePage(0),
+                1,
+                Double.doubleToRawLongBits(1.0),
+                Double.doubleToRawLongBits(Double.POSITIVE_INFINITY),
+                RING_VALUE_ROWS
+        );
+    }
+
+    @Test
+    public void testNonFiniteRingValueInLastFunctionClearsWhatTheRestoreHolds() throws Exception {
+        // All three functions keep a RANGE ring. The newest one of 'c' holds four pairs, rows 21 to 24 of the key, and
+        // word 7 is the px of the last: the restore fills everything else before it meets the damage.
+        assertCorruptLastFunctionClearsWhatTheRestoreHolds(
+                """
+                        var_samp(px) OVER w AS vs,
+                        ksum(px) OVER w AS ks,
+                        covar_samp(px, qty) OVER w AS cv
+                        FROM %s
+                        WINDOW w AS (PARTITION BY sym ORDER BY ts RANGE BETWEEN '30' MINUTE PRECEDING AND CURRENT ROW)""",
+                "covar_samp",
+                ringValuePage(0),
+                7,
+                Double.doubleToRawLongBits(3_042.0),
+                Double.doubleToRawLongBits(Double.NaN)
+        );
+    }
+
     private static void assertCorruptRingRejected(
             WindowFunction function,
             Map map,
@@ -678,6 +736,8 @@ public class LiveViewCheckpointBivarRangeTest extends AbstractLiveViewTest {
             Assert.fail("expected a corrupt-ring reject: " + expectedMessage);
         } catch (CairoException e) {
             Assert.assertTrue(e.isCritical());
+            // The errno a timeline restore falls back to an older root on.
+            Assert.assertEquals(CairoException.LV_CHECKPOINT_TIMELINE_INVALID, e.getErrno());
             TestUtils.assertContains(e.getFlyweightMessage(), "live view checkpoint bivariate RANGE " + expectedMessage);
         }
     }

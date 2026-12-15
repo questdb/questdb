@@ -376,8 +376,10 @@ public class LiveViewCheckpointStdDevRowsTest extends AbstractLiveViewTest {
 
     @Test
     public void testCorruptRingIndexFallsBackToPredecessorRoot() throws Exception {
-        // One past the end of the ring of 'a', which is the first cell of the ring of 'b'.
-        assertCorruptRingIndexFallsBackToPredecessorRoot("var_samp(px)", RING_INDEX_WORD, RING_INDEX_RING_SIZE, RING_INDEX_ROWS);
+        // One past the end of the ring of 'a', which is the first cell of the ring of 'b'. Four rows went through the
+        // ring, so its index is back at 0.
+        assertCorruptStateWordFallsBackToPredecessorRoot(
+                "var_samp(px)", RING_INDEX_FRAME, 0, RING_INDEX_WORD, 0, RING_INDEX_RING_SIZE, RING_INDEX_ROWS);
     }
 
     @Test
@@ -388,7 +390,8 @@ public class LiveViewCheckpointStdDevRowsTest extends AbstractLiveViewTest {
     @Test
     public void testNegativeRingIndexFallsBackToPredecessorRoot() throws Exception {
         // One cell ahead of the ring of 'a', which is the first of the function's memory.
-        assertCorruptRingIndexFallsBackToPredecessorRoot("var_samp(px)", RING_INDEX_WORD, -1, RING_INDEX_ROWS);
+        assertCorruptStateWordFallsBackToPredecessorRoot(
+                "var_samp(px)", RING_INDEX_FRAME, 0, RING_INDEX_WORD, 0, -1, RING_INDEX_ROWS);
     }
 
     @Test

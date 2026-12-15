@@ -928,7 +928,7 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
             ringRestore.of(newStartOffset, capacity);
             source.forEachRow(ringRestore);
             if (ringRestore.rows != size) {
-                throw CairoException.critical(0)
+                throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
                         .put("live view checkpoint stddev RANGE ring row count mismatch [expected=").put(size)
                         .put(", actual=").put(ringRestore.rows).put(']');
             }
@@ -1041,7 +1041,7 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
         // the buffered pairs is a corrupt root, not a state to continue from.
         private void validateRestoredFrame(long count, long size) {
             if (count < 0 || count > size) {
-                throw CairoException.critical(0)
+                throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
                         .put("live view checkpoint stddev RANGE frame size out of range [frameSize=").put(count)
                         .put(", rowCount=").put(size).put(']');
             }
@@ -1064,13 +1064,13 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
                 // value page. The shared reader admits non-finite values for first/last/nth, so
                 // this re-asserts the invariant the running sums rely on.
                 if (!Numbers.isFinite(value)) {
-                    throw CairoException.critical(0)
+                    throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
                             .put("live view checkpoint stddev RANGE ring value is not finite");
                 }
                 // The slab is sized from the reader's row count; a replay running past it would
                 // write over whatever the arena appends next.
                 if (rows >= capacity) {
-                    throw CairoException.critical(0)
+                    throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
                             .put("live view checkpoint stddev RANGE ring overflows its slab [capacity=")
                             .put(capacity).put(']');
                 }

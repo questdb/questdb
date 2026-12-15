@@ -1351,6 +1351,10 @@ public interface WindowFunction extends Function {
      * {@link LiveViewCheckpointRingStateSource#getRowCount()} and fills it from
      * {@link LiveViewCheckpointRingStateSource#forEachRow}.
      * <p>
+     * An implementation that finds the stored ring unusable throws a {@link CairoException}
+     * with errno {@link CairoException#LV_CHECKPOINT_TIMELINE_INVALID}. A timeline restore
+     * falls back to an older root, and heals the refused one, on that errno alone.
+     * <p>
      * The default throws — only window functions that {@link #supportsCheckpointRingState()}
      * override.
      */

@@ -881,7 +881,7 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
             ringRestore.of(newStartOffset, capacity);
             source.forEachRow(ringRestore);
             if (ringRestore.rows != size) {
-                throw CairoException.critical(0)
+                throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
                         .put("live view checkpoint ksum RANGE ring row count mismatch [expected=").put(size)
                         .put(", actual=").put(ringRestore.rows).put(']');
             }
@@ -995,7 +995,7 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
         // past the buffered pairs is a corrupt root, not a state to continue from.
         private void validateRestoredFrame(long frameSize, long size) {
             if (frameSize < 0 || frameSize > size) {
-                throw CairoException.critical(0)
+                throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
                         .put("live view checkpoint ksum RANGE frame size out of range [frameSize=").put(frameSize)
                         .put(", rowCount=").put(size).put(']');
             }
@@ -1018,13 +1018,13 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
                 // value page. The shared reader admits non-finite values for first/last/nth, so
                 // this re-asserts the invariant the Kahan pair relies on.
                 if (!Numbers.isFinite(value)) {
-                    throw CairoException.critical(0)
+                    throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
                             .put("live view checkpoint ksum RANGE ring value is not finite");
                 }
                 // The slab is sized from the reader's row count; a replay running past it would
                 // write over whatever the arena appends next.
                 if (rows >= capacity) {
-                    throw CairoException.critical(0)
+                    throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
                             .put("live view checkpoint ksum RANGE ring overflows its slab [capacity=")
                             .put(capacity).put(']');
                 }

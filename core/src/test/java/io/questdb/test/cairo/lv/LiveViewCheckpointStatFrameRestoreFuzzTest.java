@@ -35,6 +35,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointPageRef;
 import io.questdb.cairo.lv.LiveViewCheckpointPartitionMapEntry;
 import io.questdb.cairo.lv.LiveViewCheckpointRangeRingStateReader;
 import io.questdb.cairo.lv.LiveViewCheckpointRingSeal;
+import io.questdb.cairo.lv.LiveViewCheckpointRingStateSource;
 import io.questdb.cairo.lv.LiveViewCheckpointSegmentDirectoryReader;
 import io.questdb.cairo.lv.LiveViewCheckpointSegmentDirectoryWriter;
 import io.questdb.cairo.lv.LiveViewFunctionSnapshot;
@@ -62,11 +63,13 @@ import io.questdb.std.Rnd;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
 import java.io.Closeable;
+import java.util.Arrays;
 
 /**
  * White-box freeze/restore property fuzz for the five bounded-frame statistical window
@@ -88,9 +91,10 @@ import java.io.Closeable;
  * Sometimes a second restore follows the first at the same point, and sometimes the target is
  * a freshly compiled function rather than the one the previous restore filled. Ahead of some
  * restores of a ROWS function, the target gets one partition's state page with a ring index
- * outside the ring: it must refuse the page, and the restore after it must not notice. Right after
- * every restore each partition's in-RAM image must match the reference's byte for byte, which
- * is the freeze, restore, freeze stability of the codec.
+ * outside the ring, and ahead of some durable restores of a RANGE function one partition's ring
+ * with one of the {@link RingDamage} kinds: it must refuse the damage, and the restore after it
+ * must not notice. Right after every restore each partition's in-RAM image must match the
+ * reference's byte for byte, which is the freeze, restore, freeze stability of the codec.
  * <p>
  * RANGE cases run with an initial ring capacity of 1, 2, 4 and 32 rows, so restore points land
  * on wrapped rings, on rings that just grew and left a slab on the free list, on empty rings,
@@ -121,6 +125,7 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
     // Rounds the ROWS tests run per frame spelling: a ROWS function ignores the initial range
     // buffer size, so these rounds only draw more data.
     private static final int ROWS_ROUNDS = 4;
+    private static final String RING_OVERFLOW = "ring overflows its slab [capacity=";
     private static final int[] SINGLE_VALUE_RANGE_SLOTS = {2, 4, 5, 6};
     private static final String[] STDDEV_NAMES = {"stddev", "stddev_samp", "stddev_pop", "variance", "var_samp", "var_pop"};
     private static final int STDDEV_RING_INDEX_WORD = 3;
@@ -145,7 +150,7 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
 
     @Test
     public void testBivariateRangeRestoreFuzz() throws Exception {
-        assertRangeFuzz("BivarStatOverPartitionRangeFrameFunction", BIVARIATE_NAMES, true, BIVARIATE_RANGE_SLOTS);
+        assertRangeFuzz("BivarStatOverPartitionRangeFrameFunction", "bivariate", BIVARIATE_NAMES, true, BIVARIATE_RANGE_SLOTS);
     }
 
     @Test
@@ -155,12 +160,12 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
 
     @Test
     public void testKSumRangeRestoreFuzz() throws Exception {
-        assertRangeFuzz("KSumOverPartitionRangeFrameFunction", KSUM_NAMES, false, SINGLE_VALUE_RANGE_SLOTS);
+        assertRangeFuzz("KSumOverPartitionRangeFrameFunction", "ksum", KSUM_NAMES, false, SINGLE_VALUE_RANGE_SLOTS);
     }
 
     @Test
     public void testStdDevRangeRestoreFuzz() throws Exception {
-        assertRangeFuzz("StdDevOverPartitionRangeFrameFunction", STDDEV_NAMES, false, SINGLE_VALUE_RANGE_SLOTS);
+        assertRangeFuzz("StdDevOverPartitionRangeFrameFunction", "stddev", STDDEV_NAMES, false, SINGLE_VALUE_RANGE_SLOTS);
     }
 
     @Test
@@ -358,6 +363,7 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
 
     private void assertRangeFuzz(
             String className,
+            String family,
             String[] names,
             boolean isBivariate,
             int[] ringSlots
@@ -369,7 +375,7 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
                 setProperty(PropertyKey.CAIRO_SQL_ANALYTIC_INITIAL_RANGE_BUFFER_SIZE, bufferSize);
                 Assert.assertEquals(bufferSize, configuration.getSqlWindowInitialRangeBufferSize());
                 for (int spelling = 0; spelling < FRAME_SPELLINGS; spelling++) {
-                    runCase(rnd, className, names, isBivariate, true, spelling, ringSlots, stats);
+                    runCase(rnd, className, family, names, isBivariate, true, spelling, ringSlots, stats);
                 }
             }
             stats.assertExercised();
@@ -379,6 +385,11 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
             Assert.assertTrue("no restore point met a full ring", stats.fullRings > 0);
             Assert.assertTrue("no restore point met a ring holding rows the frame has not reached", stats.laggedRings > 0);
             Assert.assertTrue("no restore point met an empty ring", stats.emptyRings > 0);
+            for (RingDamage damage : RingDamage.values()) {
+                if (damage != RingDamage.SECOND_VALUE || isBivariate) {
+                    Assert.assertTrue("no ring damage of kind " + damage + " was refused", stats.refusedRingDamage[damage.ordinal()] > 0);
+                }
+            }
         });
     }
 
@@ -388,7 +399,7 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
             final RestoreStats stats = new RestoreStats();
             for (int round = 0; round < ROWS_ROUNDS; round++) {
                 for (int spelling = 0; spelling < FRAME_SPELLINGS; spelling++) {
-                    runCase(rnd, className, names, isBivariate, false, spelling, null, stats);
+                    runCase(rnd, className, null, names, isBivariate, false, spelling, null, stats);
                 }
             }
             stats.assertExercised();
@@ -408,6 +419,7 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
     private void runCase(
             Rnd rnd,
             String className,
+            String family,
             String[] names,
             boolean isBivariate,
             boolean isRange,
@@ -525,6 +537,10 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
                     final boolean isDurableRestore = r == restores - 1 ? isDurable : !isDurable;
                     if (isDurableRestore) {
                         if (isRange) {
+                            ringStore.seal(reference);
+                            if (rnd.nextInt(4) != 0) {
+                                ringStore.restoreDamagedRing(rnd, reference, restored, isBivariate, family, label, stats);
+                            }
                             ringStore.restore(reference, restored, rowTimestamp);
                         } else {
                             restoreStatePages(reference, restored, snapshot, label);
@@ -549,6 +565,104 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
         }
     }
 
+    /**
+     * Replays a ring of the production reader with one thing changed, the way a damaged data segment or a defect of the
+     * reader could.
+     */
+    private static final class DamagedRingSource implements LiveViewCheckpointRingStateSource {
+        private final RingDamage damage;
+        private final long damagedBits;
+        private final long damagedRow;
+        private final LiveViewCheckpointRingStateSource delegate;
+        private final long frameSize;
+        private final long lastRow;
+        private long row;
+
+        private DamagedRingSource(Rnd rnd, LiveViewCheckpointRingStateSource delegate, RingDamage damage) {
+            this.delegate = delegate;
+            this.damage = damage;
+            final long rowCount = delegate.getRowCount();
+            this.lastRow = rowCount - 1;
+            this.damagedRow = damage.isRowNeeded ? rnd.nextLong(rowCount) : -1;
+            this.damagedBits = Double.doubleToRawLongBits(switch (rnd.nextInt(3)) {
+                case 0 -> Double.NaN;
+                case 1 -> Double.POSITIVE_INFINITY;
+                default -> Double.NEGATIVE_INFINITY;
+            });
+            final int distance = 1 + rnd.nextInt(4);
+            this.frameSize = damage != RingDamage.FRAME_SIZE ? delegate.getFrameSize()
+                    : rnd.nextBoolean() ? rowCount + distance : -distance;
+        }
+
+        @Override
+        public void forEachRow(@NotNull RowConsumer consumer) {
+            row = 0;
+            delegate.forEachRow((timestamp, valueBits) -> {
+                final long bits = damage == RingDamage.VALUE && row == damagedRow ? damagedBits : valueBits;
+                for (int i = 0, n = replays(); i < n; i++) {
+                    consumer.accept(timestamp, bits);
+                }
+                row++;
+            });
+        }
+
+        @Override
+        public void forEachRow(@NotNull Decimal128RowConsumer consumer) {
+            row = 0;
+            delegate.forEachRow((timestamp, hi, lo) -> {
+                final long first = damage == RingDamage.VALUE && row == damagedRow ? damagedBits : hi;
+                final long second = damage == RingDamage.SECOND_VALUE && row == damagedRow ? damagedBits : lo;
+                for (int i = 0, n = replays(); i < n; i++) {
+                    consumer.accept(timestamp, first, second);
+                }
+                row++;
+            });
+        }
+
+        @Override
+        public void forEachRow(@NotNull Decimal256RowConsumer consumer) {
+            throw new AssertionError("a statistical ring replays one-word or two-word rows");
+        }
+
+        @Override
+        public void forEachTimestamp(@NotNull TimestampConsumer consumer) {
+            throw new AssertionError("a statistical ring replays one-word or two-word rows");
+        }
+
+        @Override
+        public long getFrameSize() {
+            return frameSize;
+        }
+
+        @Override
+        public long getRowCount() {
+            return delegate.getRowCount();
+        }
+
+        @Override
+        public long getScalarBits() {
+            return delegate.getScalarBits();
+        }
+
+        @Override
+        public long getScalarWord(int index) {
+            return delegate.getScalarWord(index);
+        }
+
+        @Override
+        public int getScalarWordCount() {
+            return delegate.getScalarWordCount();
+        }
+
+        // How many times the current row goes to the function.
+        private int replays() {
+            if (row != lastRow) {
+                return 1;
+            }
+            return damage == RingDamage.DROPPED_ROW ? 0 : damage == RingDamage.REPEATED_ROW ? 2 : 1;
+        }
+    }
+
     private static class RestoreStats {
         private long comparedFiniteRows;
         private long comparedRows;
@@ -559,6 +673,8 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
         private long inRamRestores;
         private long laggedRings;
         private long refusedRestores;
+        // By the ordinal of the RingDamage.
+        private final long[] refusedRingDamage = new long[RingDamage.values().length];
         private long restorePoints;
         private long wrappedRings;
 
@@ -568,6 +684,7 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
                     .$(", inRamRestores=").$(inRamRestores)
                     .$(", freshTargets=").$(freshTargets)
                     .$(", refusedRestores=").$(refusedRestores)
+                    .$(", refusedRingDamage=").$(Arrays.toString(refusedRingDamage))
                     .$(", comparedRows=").$(comparedRows)
                     .$(", comparedFiniteRows=").$(comparedFiniteRows)
                     .$(", wrappedRings=").$(wrappedRings)
@@ -609,6 +726,27 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
     }
 
     /**
+     * One thing {@link DamagedRingSource} changes in a ring, and what the refusal says about it. A
+     * ring that fills its slab refuses a repeated row with {@link #RING_OVERFLOW} instead.
+     */
+    private enum RingDamage {
+        DROPPED_ROW("ring row count mismatch [expected=", true),
+        FRAME_SIZE("frame size out of range [frameSize=", false),
+        REPEATED_ROW("ring row count mismatch [expected=", true),
+        // The second half of a pair, which only a bivariate ring holds.
+        SECOND_VALUE(" is not finite", true),
+        VALUE(" is not finite", true);
+
+        private final boolean isRowNeeded;
+        private final String refusal;
+
+        RingDamage(String refusal, boolean isRowNeeded) {
+            this.refusal = refusal;
+            this.isRowNeeded = isRowNeeded;
+        }
+    }
+
+    /**
      * The durable form of a RANGE function: every partition ring sealed through the production
      * ring seal into one data segment per restore point, then read back through the production
      * ring reader. Each seal passes the partition's entry from the previous seal as the
@@ -644,7 +782,93 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
             Misc.freeObjList(currentEntries);
         }
 
+        /**
+         * Reads the rings {@link #seal} just wrote back into {@code restored}, and makes them the
+         * boundary the next seal shares chunks with.
+         */
         private void restore(WindowFunction reference, WindowFunction restored, long boundaryTimestamp) {
+            restored.onCheckpointRestoreBegin();
+            final Map restoredMap = restored.getPartitionMap();
+            final MapRecordCursor cursor = reference.getPartitionMap().getCursor();
+            final MapRecord record = reference.getPartitionMap().getRecord();
+            final int keyIndex = reference.getCheckpointKeyStartIndex();
+            while (cursor.hasNext()) {
+                final CharSequence partitionKey = record.getStrA(keyIndex);
+                final int id = partitionId(partitionKey);
+                ringReader.of(checkpointsDir(dir), catalogue.reader, currentEntries.getQuick(id));
+                restored.restoreCheckpointRingState(ringReader, createValue(restoredMap, partitionKey));
+                hasPrevious[id] = true;
+            }
+
+            // The entries just written are the next seal's previous boundary.
+            for (int i = 0; i <= NULL_KEY_ID; i++) {
+                final LiveViewCheckpointPartitionMapEntry swap = previousEntries.getQuick(i);
+                previousEntries.setQuick(i, currentEntries.getQuick(i));
+                currentEntries.setQuick(i, swap);
+            }
+            previousBoundaryTimestamp = boundaryTimestamp;
+        }
+
+        /**
+         * Reads a random one of the rings {@link #seal} just wrote back through a
+         * {@link DamagedRingSource} and requires {@code restored} to refuse it.
+         */
+        private void restoreDamagedRing(
+                Rnd rnd,
+                WindowFunction reference,
+                WindowFunction restored,
+                boolean isBivariate,
+                String family,
+                String label,
+                RestoreStats stats
+        ) {
+            final RingDamage[] kinds = RingDamage.values();
+            RingDamage damage;
+            do {
+                damage = kinds[rnd.nextInt(kinds.length)];
+            } while (damage == RingDamage.SECOND_VALUE && !isBivariate);
+
+            int id = -1;
+            int candidates = 0;
+            final MapRecordCursor cursor = reference.getPartitionMap().getCursor();
+            final MapRecord record = reference.getPartitionMap().getRecord();
+            while (cursor.hasNext()) {
+                final int candidateId = partitionId(record.getStrA(reference.getCheckpointKeyStartIndex()));
+                ringReader.of(checkpointsDir(dir), catalogue.reader, currentEntries.getQuick(candidateId));
+                if ((!damage.isRowNeeded || ringReader.getRowCount() > 0) && rnd.nextInt(++candidates) == 0) {
+                    id = candidateId;
+                }
+            }
+            if (id == -1) {
+                return;
+            }
+
+            restored.onCheckpointRestoreBegin();
+            ringReader.of(checkpointsDir(dir), catalogue.reader, currentEntries.getQuick(id));
+            try {
+                restored.restoreCheckpointRingState(
+                        new DamagedRingSource(rnd, ringReader, damage),
+                        createValue(restored.getPartitionMap(), id == NULL_KEY_ID ? null : SYMBOLS[id])
+                );
+                Assert.fail(label + ": restored a ring with damage of kind " + damage);
+            } catch (CairoException e) {
+                Assert.assertTrue(label, e.isCritical());
+                Assert.assertEquals(label + ": " + damage, CairoException.LV_CHECKPOINT_TIMELINE_INVALID, e.getErrno());
+                final String message = Chars.toString(e.getFlyweightMessage());
+                TestUtils.assertContains(message, "live view checkpoint " + family + " RANGE ");
+                if (damage != RingDamage.REPEATED_ROW || !message.contains(RING_OVERFLOW)) {
+                    TestUtils.assertContains(message, damage.refusal);
+                }
+            }
+            stats.refusedRestores++;
+            stats.refusedRingDamage[damage.ordinal()]++;
+        }
+
+        /**
+         * Writes every ring of {@code reference} into a data segment of its own, next to the
+         * chunks it shares with the previous seal.
+         */
+        private void seal(WindowFunction reference) {
             final Map map = reference.getPartitionMap();
             final MapRecordCursor cursor = map.getCursor();
             final MapRecord record = map.getRecord();
@@ -678,25 +902,6 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
                     throw th;
                 }
             }
-
-            restored.onCheckpointRestoreBegin();
-            final Map restoredMap = restored.getPartitionMap();
-            cursor.toTop();
-            while (cursor.hasNext()) {
-                final CharSequence partitionKey = record.getStrA(keyIndex);
-                final int id = partitionId(partitionKey);
-                ringReader.of(checkpointsDir(dir), catalogue.reader, currentEntries.getQuick(id));
-                restored.restoreCheckpointRingState(ringReader, createValue(restoredMap, partitionKey));
-                hasPrevious[id] = true;
-            }
-
-            // The entries just written are the next seal's previous boundary.
-            for (int i = 0; i <= NULL_KEY_ID; i++) {
-                final LiveViewCheckpointPartitionMapEntry swap = previousEntries.getQuick(i);
-                previousEntries.setQuick(i, currentEntries.getQuick(i));
-                currentEntries.setQuick(i, swap);
-            }
-            previousBoundaryTimestamp = boundaryTimestamp;
         }
     }
 
