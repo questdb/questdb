@@ -59,7 +59,7 @@ import org.jetbrains.annotations.Nullable;
  * <p>
  * <strong>Important</strong>: the filter is tested <strong>before</strong> applying the crossindex projection!
  */
-public final class FilteredAsOfJoinFastRecordCursorFactory extends AbstractJoinRecordCursorFactory {
+public final class FilteredAsOfJoinFastRecordCursorFactory extends AbstractLegacyJoinRecordCursorFactory {
     private final FilteredAsOfJoinKeyedFastRecordCursor cursor;
     // Write the master columns at the key positions that share a slave column, see
     // SqlCodeGenerator.createSharedKeyCopier(). Both are null when no slave key column repeats.

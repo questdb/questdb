@@ -51,7 +51,7 @@ import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.legacy.griffin.engine.join.AbstractHashOuterJoinRecordCursor.populateRecordHashMap;
 
-public class HashJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory {
+public class HashJoinRecordCursorFactory extends AbstractLegacyJoinRecordCursorFactory {
     private final boolean isMasterRewindRecomputing;
     private final RecordSink masterKeySink;
     private final boolean preservesScanOrder;

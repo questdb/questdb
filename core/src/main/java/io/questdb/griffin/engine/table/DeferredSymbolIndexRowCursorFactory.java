@@ -155,6 +155,12 @@ public class DeferredSymbolIndexRowCursorFactory implements FunctionBasedRowCurs
         return symbol == null || symbol.isStableWithinExecution();
     }
 
+    // prepareCursor() resolves the key once per open
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return true;
+    }
+
     @Override
     public boolean isUsingIndex() {
         return true;

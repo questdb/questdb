@@ -115,11 +115,11 @@ public class FilterOnSubQueryRecordCursorFactory extends AbstractPageFrameRecord
         return partitionFrameCursorFactory.getOrder() == PartitionFrameCursorFactory.ORDER_ASC && isTimestampTableDesignated();
     }
 
+    // The cursor reads the sub-query and computes its partition frames when it opens, and a rewind replays them.
     @Override
     public boolean isStableAcrossRewinds() {
         return (filter == null || filter.isStableWithinExecution())
-                && recordCursorFactory.isStableAcrossRewinds()
-                && partitionFrameCursorFactory.isLegacyStableWithinExecution();
+                && recordCursorFactory.isStableAcrossRewinds();
     }
 
     @Override

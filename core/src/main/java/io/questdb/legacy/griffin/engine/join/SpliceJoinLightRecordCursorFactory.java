@@ -61,7 +61,7 @@ import static io.questdb.legacy.griffin.engine.join.AbstractAsOfJoinFastRecordCu
  * splice join optionally join on "tags", which in above example is currency pair field.
  * The join result will match rows where value of currency pair is the same.
  */
-public class SpliceJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFactory {
+public class SpliceJoinLightRecordCursorFactory extends AbstractLegacyJoinRecordCursorFactory {
     private static final long NULL_ROWID = -1;
     private static final int VAL_MASTER_NEXT = 1;
     private static final int VAL_MASTER_PREV = 0;

@@ -51,7 +51,7 @@ import org.jetbrains.annotations.Nullable;
  * Iterates on master factory in outer loop and on slave factory in inner loop
  * and returns all row pairs matching filter plus all unmatched rows from master and slave factory.
  */
-public class NestedLoopFullJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory implements OuterJoinRecordSource {
+public class NestedLoopFullJoinRecordCursorFactory extends AbstractLegacyJoinRecordCursorFactory implements OuterJoinRecordSource {
     private NestedLoopFullRecordCursor cursor;
     private Function filter;
     private boolean isCursorOpened;
@@ -87,8 +87,8 @@ public class NestedLoopFullJoinRecordCursorFactory extends AbstractJoinRecordCur
             matchIdsMap = MapFactory.createUnorderedMap(configuration, RecordIdSink.RECORD_ID_COLUMN_TYPE, ArrayColumnTypes.EMPTY, false, false);
             this.cursor = new NestedLoopFullRecordCursor(columnSplit, filter, matchIdsMap, masterNullRecord, slaveNullRecord, tagSpec);
         } catch (Throwable e) {
+            // the code generator frees the master, the slave and the filter when the constructor fails
             Misc.free(matchIdsMap);
-            close();
             throw e;
         }
     }

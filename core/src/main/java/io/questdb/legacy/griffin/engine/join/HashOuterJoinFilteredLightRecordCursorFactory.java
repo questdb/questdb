@@ -74,7 +74,7 @@ import org.jetbrains.annotations.Nullable;
  * Same as HashOuterJoinLightRecordCursorFactory but with added filtering (for non-equality
  * or complex join conditions that use functions).
  */
-public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinRecordCursorFactory implements OuterJoinRecordSource {
+public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractLegacyJoinRecordCursorFactory implements OuterJoinRecordSource {
 
     private final int columnSplit;
     private final JoinSymbolTableSource filterSymbolTableSource;

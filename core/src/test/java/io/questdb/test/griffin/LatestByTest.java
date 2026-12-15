@@ -3671,23 +3671,27 @@ public class LatestByTest extends AbstractCairoTest {
                             2	null
                             4	20
                             """);
-            assertQuery("SELECT pa.id, pb.v FROM pa RIGHT JOIN pb ON pa.x = pb.k AND pa.y = pb.k LATEST ON ts PARTITION BY s")
-                    .noRandomAccess()
+            // pa is the side a RIGHT join NULL-extends, so x = y filters it after LATEST ON, as in the INNER join, and
+            // one key joins it; the join returns the rows of pb that match nothing in hash order, which ORDER BY pins
+            assertQuery("SELECT pa.id, pb.v FROM pa RIGHT JOIN pb ON pa.x = pb.k AND pa.y = pb.k LATEST ON ts PARTITION BY s ORDER BY pb.v")
                     .withPlan("""
-                            SelectedRecord
-                                Hash Right Outer Join Light
-                                  condition: pb.k=pa.x and pb.k=pa.y
-                                    LatestByDeferredListValuesFiltered
-                                        Frame backward scan on: pa
-                                    Hash
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: pb
+                            Encode sort
+                              keys: [v]
+                                SelectedRecord
+                                    Hash Right Outer Join Light
+                                      condition: pb.k=pa.x
+                                        Filter filter: x=y
+                                            LatestByDeferredListValuesFiltered
+                                                Frame backward scan on: pa
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: pb
                             """)
                     .returns("""
                             id	v
-                            4	20
                             null	10
+                            4	20
                             null	50
                             """);
             assertQuery("SELECT pa.id, pb.v FROM pa FULL JOIN pb ON pa.x = pb.k AND pa.y = pb.k LATEST ON ts PARTITION BY s")

@@ -169,6 +169,14 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
         return partitionFrameCursorFactory.isLegacyStableWithinExecution();
     }
 
+    // The cursor computes its partition frames when it opens, and a rewind replays them, so only the row cursor and
+    // the filter can select other rows on another pass.
+    @Override
+    public boolean isStableAcrossRewinds() {
+        final Function filter = this.filter;
+        return rowCursorFactory.isStableAcrossRewinds() && (filter == null || filter.isStableWithinExecution());
+    }
+
     @Override
     public PageFrameCursor getPageFrameCursor(SqlExecutionContext executionContext, int order) throws SqlException {
         if (framingSupported) {

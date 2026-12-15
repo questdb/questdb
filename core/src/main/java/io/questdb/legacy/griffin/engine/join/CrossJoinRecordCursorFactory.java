@@ -40,7 +40,7 @@ import io.questdb.std.Misc;
 import org.jetbrains.annotations.Nullable;
 
 // This exec plan is filter-less Nested Loop
-public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory {
+public class CrossJoinRecordCursorFactory extends AbstractLegacyJoinRecordCursorFactory {
     private final CrossJoinRecordCursor cursor;
 
     public CrossJoinRecordCursorFactory(

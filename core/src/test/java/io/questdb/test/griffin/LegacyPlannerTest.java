@@ -127,15 +127,15 @@ public class LegacyPlannerTest extends AbstractCairoTest {
     // - ScalarSubQueryTimestampFunction reports itself stable, where master asked its factory; the legacy
     //   WhereClauseParser asks the sub-query before wrapping it.
     // - ScalarSubQueryTimestampFunction reports its factory's determinism from the constructor the legacy planner calls.
-    // - list(), rnd_bin(lo, hi, nullRate) and rnd_interval() report themselves non-deterministic, where master reported
-    //   them deterministic, so the legacy planner neither streams over them nor accepts them in a materialized view.
-    // - cancel_query, IN on SYMBOL, geo_distance_meters, geo_within_radius_latlon, within_box, within_radius and
-    //   json_extract propagate their arguments' determinism and within-execution stability.
+    // - list() and rnd_bin(lo, hi, nullRate) report themselves non-deterministic, where master reported them
+    //   deterministic, so the legacy planner neither streams over them nor accepts them in a materialized view.
+    // - IN on SYMBOL, geo_distance_meters and json_extract propagate their arguments' determinism and within-execution
+    //   stability.
     // - sleep() reports itself non-deterministic, where master reported it deterministic; the legacy FunctionParser
     //   wraps its CursorFunction in a LegacyCursorFunction, which keeps master's answer.
     private static final String SHARED_FUNCTION_STABILITY = """
-            cairo.sql.Function.isNonDeterministic: return false;
-            cairo.sql.Function.isStableWithinExecution: return !isNonDeterministic();
+            cairo.sql.Function.isNonDeterministic: return isRandom();
+            cairo.sql.Function.isStableWithinExecution: return !isNonDeterministic() && !isRandom();
             griffin.engine.functions.BinaryFunction.isNonDeterministic: return getLeft().isNonDeterministic() || getRight().isNonDeterministic();
             griffin.engine.functions.BinaryFunction.isStableWithinExecution: return getLeft().isStableWithinExecution() && getRight().isStableWithinExecution();
             griffin.engine.functions.MultiArgFunction.isNonDeterministic: final ObjList<Function> args = args(); for (int i = 0, n = args.size(); i < n; i++) { final Function function = args.getQuick(i); if (function.isNonDeterministic()) { return true; } } return false;
@@ -149,8 +149,7 @@ public class LegacyPlannerTest extends AbstractCairoTest {
             griffin.engine.functions.TernaryFunction.isStableWithinExecution: return getLeft().isStableWithinExecution() && getCenter().isStableWithinExecution() && getRight().isStableWithinExecution();
             griffin.engine.functions.UnaryFunction.isNonDeterministic: return getArg().isNonDeterministic();
             griffin.engine.functions.UnaryFunction.isStableWithinExecution: return getArg().isStableWithinExecution();
-            griffin.engine.functions.activity.CancelQueryFunctionFactory$Func.isNonDeterministic: return queryIdFunc.isNonDeterministic();
-            griffin.engine.functions.activity.CancelQueryFunctionFactory$Func.isStableWithinExecution: return queryIdFunc.isStableWithinExecution();
+            griffin.engine.functions.activity.CancelQueryFunctionFactory$Func.isStableWithinExecution: return false;
             griffin.engine.functions.bind.BinBindVariable.isNonDeterministic: return true;
             griffin.engine.functions.bind.BinBindVariable.isStableWithinExecution: return true;
             griffin.engine.functions.bind.BooleanBindVariable.isNonDeterministic: return true;
@@ -206,24 +205,16 @@ public class LegacyPlannerTest extends AbstractCairoTest {
             griffin.engine.functions.date.SysdateFunctionFactory$Func.isNonDeterministic: return true;
             griffin.engine.functions.date.SystimestampFunctionFactory$Func.isNonDeterministic: return true;
             griffin.engine.functions.date.TimestampSequenceFunctionFactory$TimestampSequenceFunction.isNonDeterministic: return true;
+            griffin.engine.functions.date.TimestampSequenceFunctionFactory$TimestampSequenceFunction.isStableWithinExecution: return false;
             griffin.engine.functions.date.TimestampSequenceFunctionFactory$TimestampSequenceVariableFunction.isNonDeterministic: return true;
+            griffin.engine.functions.date.TimestampSequenceFunctionFactory$TimestampSequenceVariableFunction.isStableWithinExecution: return false;
             griffin.engine.functions.date.TimestampShuffleFunctionFactory$TimestampShuffleFunction.isNonDeterministic: return true;
             griffin.engine.functions.geo.GeoDistanceMetersFunctionFactory$ConstPoint1GeoDistanceFunction.isNonDeterministic: return lat2Func.isNonDeterministic() || lon2Func.isNonDeterministic();
             griffin.engine.functions.geo.GeoDistanceMetersFunctionFactory$ConstPoint1GeoDistanceFunction.isStableWithinExecution: return lat2Func.isStableWithinExecution() && lon2Func.isStableWithinExecution();
             griffin.engine.functions.geo.GeoDistanceMetersFunctionFactory$GeoDistanceFunction.isNonDeterministic: return lat1Func.isNonDeterministic() || lon1Func.isNonDeterministic() || lat2Func.isNonDeterministic() || lon2Func.isNonDeterministic();
             griffin.engine.functions.geo.GeoDistanceMetersFunctionFactory$GeoDistanceFunction.isStableWithinExecution: return lat1Func.isStableWithinExecution() && lon1Func.isStableWithinExecution() && lat2Func.isStableWithinExecution() && lon2Func.isStableWithinExecution();
-            griffin.engine.functions.geo.GeoWithinRadiusLatLonFunctionFactory$ConstCenterGeoWithinRadiusLatLonFunction.isNonDeterministic: return latFunc.isNonDeterministic() || lonFunc.isNonDeterministic();
-            griffin.engine.functions.geo.GeoWithinRadiusLatLonFunctionFactory$ConstCenterGeoWithinRadiusLatLonFunction.isStableWithinExecution: return latFunc.isStableWithinExecution() && lonFunc.isStableWithinExecution();
-            griffin.engine.functions.geo.GeoWithinRadiusLatLonFunctionFactory$GeoWithinRadiusLatLonFunction.isNonDeterministic: return latFunc.isNonDeterministic() || lonFunc.isNonDeterministic() || centerLatFunc.isNonDeterministic() || centerLonFunc.isNonDeterministic() || radiusFunc.isNonDeterministic();
-            griffin.engine.functions.geo.GeoWithinRadiusLatLonFunctionFactory$GeoWithinRadiusLatLonFunction.isStableWithinExecution: return latFunc.isStableWithinExecution() && lonFunc.isStableWithinExecution() && centerLatFunc.isStableWithinExecution() && centerLonFunc.isStableWithinExecution() && radiusFunc.isStableWithinExecution();
-            griffin.engine.functions.geo.WithinBoxFunctionFactory$ConstBoxGeoWithinBoxFunction.isNonDeterministic: return xFunc.isNonDeterministic() || yFunc.isNonDeterministic();
-            griffin.engine.functions.geo.WithinBoxFunctionFactory$ConstBoxGeoWithinBoxFunction.isStableWithinExecution: return xFunc.isStableWithinExecution() && yFunc.isStableWithinExecution();
-            griffin.engine.functions.geo.WithinBoxFunctionFactory$GeoWithinBoxFunction.isNonDeterministic: return xFunc.isNonDeterministic() || yFunc.isNonDeterministic() || minXFunc.isNonDeterministic() || minYFunc.isNonDeterministic() || maxXFunc.isNonDeterministic() || maxYFunc.isNonDeterministic();
-            griffin.engine.functions.geo.WithinBoxFunctionFactory$GeoWithinBoxFunction.isStableWithinExecution: return xFunc.isStableWithinExecution() && yFunc.isStableWithinExecution() && minXFunc.isStableWithinExecution() && minYFunc.isStableWithinExecution() && maxXFunc.isStableWithinExecution() && maxYFunc.isStableWithinExecution();
-            griffin.engine.functions.geo.WithinRadiusFunctionFactory$ConstRadiusGeoWithinRadiusFunction.isNonDeterministic: return xFunc.isNonDeterministic() || yFunc.isNonDeterministic();
-            griffin.engine.functions.geo.WithinRadiusFunctionFactory$ConstRadiusGeoWithinRadiusFunction.isStableWithinExecution: return xFunc.isStableWithinExecution() && yFunc.isStableWithinExecution();
-            griffin.engine.functions.geo.WithinRadiusFunctionFactory$GeoWithinRadiusFunction.isNonDeterministic: return xFunc.isNonDeterministic() || yFunc.isNonDeterministic() || centerXFunc.isNonDeterministic() || centerYFunc.isNonDeterministic() || radiusFunc.isNonDeterministic();
-            griffin.engine.functions.geo.WithinRadiusFunctionFactory$GeoWithinRadiusFunction.isStableWithinExecution: return xFunc.isStableWithinExecution() && yFunc.isStableWithinExecution() && centerXFunc.isStableWithinExecution() && centerYFunc.isStableWithinExecution() && radiusFunc.isStableWithinExecution();
+            griffin.engine.functions.groupby.InterpolationGroupByFunction.isNonDeterministic: return wrappedFunction.isNonDeterministic();
+            griffin.engine.functions.groupby.InterpolationGroupByFunction.isStableWithinExecution: return wrappedFunction.isStableWithinExecution();
             griffin.engine.functions.json.JsonExtractFunction.isNonDeterministic: return json.isNonDeterministic() || path.isNonDeterministic();
             griffin.engine.functions.json.JsonExtractFunction.isStableWithinExecution: return json.isStableWithinExecution() && path.isStableWithinExecution();
             griffin.engine.functions.rnd.ListFunctionFactory$Func.isNonDeterministic: return true;
@@ -274,6 +265,7 @@ public class LegacyPlannerTest extends AbstractCairoTest {
             griffin.engine.functions.rnd.RndVarcharFunction.isNonDeterministic: return true;
             griffin.engine.functions.rnd.RndVarcharFunctionFactory$RndFixedVarcharFunction.isNonDeterministic: return true;
             griffin.engine.functions.rnd.RndVarcharListFunctionFactory$RndVarcharListFunction.isNonDeterministic: return true;
+            griffin.engine.functions.table.WaitWalFunction$WithSeqTxn.isStableWithinExecution: return false;
             griffin.engine.functions.table.WaitWalFunction.isNonDeterministic: return true;
             griffin.engine.functions.window.CadenceFunctionFactory$CadenceFunction.isNonDeterministic: return seedMode == SEED_MODE_RANDOM;
             griffin.model.CompiledTickExpression.isNonDeterministic: return true;
@@ -1334,6 +1326,57 @@ public class LegacyPlannerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testScansAnswerWhetherARewindReplaysTheirRows() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE r (ts TIMESTAMP, s SYMBOL INDEX, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO r VALUES ('2024-01-01', 'a', 1), ('2024-01-02', 'b', 2), ('2024-01-03', 'a', 3)");
+            execute("CREATE TABLE w (s SYMBOL, v LONG)");
+            execute("INSERT INTO w VALUES ('a', 10), ('b', 20)");
+            execute("CREATE TABLE tc (ts TIMESTAMP, val DOUBLE) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO tc VALUES ('2024-01-01T00:00:00', 10.0), ('2024-01-01T01:00:00', 20.0)");
+            execute("ALTER TABLE tc ADD COLUMN sym SYMBOL");
+            execute("INSERT INTO tc VALUES ('2024-01-01T02:00:00', 30.0, 'A')");
+            execute("ALTER TABLE tc ALTER COLUMN sym ADD INDEX TYPE POSTING INCLUDE (ts, val)");
+            setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+
+            // a scan computes its frames and its index key when the cursor opens, so only a filter that it evaluates
+            // for each row can select other rows on another pass
+            assertStableAcrossRewinds("SELECT * FROM r", "Row forward scan", true);
+            assertStableAcrossRewinds("SELECT * FROM r WHERE ts > dateadd('y', -100, now())", "Interval forward scan on: r", true);
+            assertStableAcrossRewinds("SELECT * FROM r WHERE s = 'a' AND v > now()::long", "filter: now()::long<v", true);
+            assertStableAcrossRewinds("SELECT * FROM r WHERE s = 'a' AND v > rnd_long(0, 3, 0)", "filter: rnd_long(0,3,0)<v", false);
+            // a join replays its rows when both of its inputs do
+            assertStableAcrossRewinds("SELECT * FROM r a JOIN w b ON a.s = b.s", "Hash Join", true);
+            assertStableAcrossRewinds(
+                    "SELECT * FROM (SELECT * FROM r WHERE s = 'a' AND v > rnd_long(0, 3, 0)) a JOIN w b ON a.s = b.s",
+                    "Hash Join",
+                    false
+            );
+            assertStableAcrossRewinds(
+                    "SELECT * FROM w a JOIN (SELECT * FROM r WHERE s = 'a' AND v > rnd_long(0, 3, 0)) b ON a.s = b.s",
+                    "Hash Join",
+                    false
+            );
+
+            // only a single key without a backup scans the covering index backward
+            assertCoveringReverseFrames("SELECT sym, val FROM tc WHERE sym = 'A'", true);
+            assertCoveringReverseFrames("SELECT sym, val FROM tc WHERE sym IN ('A', 'B')", false);
+            assertCoveringReverseFrames("SELECT sym, val FROM tc WHERE sym = null", false);
+
+            // the page frame scan of the legacy planner reads its last frames first for a negative LIMIT over a join
+            final String sql = "SELECT r.v, w.v FROM r LEFT JOIN w ON r.s = w.s LIMIT -2";
+            final StringSink plan = new StringSink();
+            printSql("EXPLAIN " + sql, plan);
+            TestUtils.assertContains(plan, "tail-window: true");
+            assertLegacyRows(sql, """
+                    v\tv1
+                    2\t20
+                    3\t10
+                    """);
+        });
+    }
+
+    @Test
     public void testServerPropertySelectsPlanner() throws Exception {
         assertMemoryLeak(() -> {
             Assert.assertFalse(new DefaultCairoConfiguration(root).isSqlLegacyPlannerEnabled());
@@ -2180,6 +2223,28 @@ public class LegacyPlannerTest extends AbstractCairoTest {
 
     // The name of the method or constructor whose body holds pos in a source stripped of comments and strings, or null
     // when no method holds it.
+    private static void assertCoveringReverseFrames(String sql, boolean expected) throws SqlException {
+        try (RecordCursorFactory factory = select(sql)) {
+            RecordCursorFactory covering = factory;
+            while (covering != null && !(covering instanceof CoveringIndexRecordCursorFactory)) {
+                covering = covering.getBaseFactory();
+            }
+            Assert.assertNotNull(sql, covering);
+            Assert.assertEquals(sql, expected, covering.supportsReversePageFrameCursor());
+        }
+    }
+
+    private static void assertStableAcrossRewinds(String sql, String planFragment, boolean expected) throws SqlException {
+        final int compilesBefore = COMPILER_FACTORY.getLegacyCompiles();
+        final StringSink plan = new StringSink();
+        printSql("EXPLAIN " + sql, plan);
+        TestUtils.assertContains(sql, plan, planFragment);
+        try (RecordCursorFactory factory = select(sql)) {
+            Assert.assertEquals(sql, compilesBefore + 2, COMPILER_FACTORY.getLegacyCompiles());
+            Assert.assertEquals(sql + '\n' + plan, expected, factory.isStableAcrossRewinds());
+        }
+    }
+
     private static void assertTableFunctionConstness(
             io.questdb.legacy.griffin.SqlCompiler compiler,
             FunctionParser parser,

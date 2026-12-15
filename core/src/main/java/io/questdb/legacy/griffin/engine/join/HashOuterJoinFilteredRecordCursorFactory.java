@@ -69,7 +69,7 @@ import static io.questdb.legacy.griffin.engine.join.HashOuterJoinFilteredLightRe
  * Same as HashOuterJoinRecordCursorFactory but with added filtering (for non-equality
  * or complex join conditions that use functions).
  */
-public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecordCursorFactory implements OuterJoinRecordSource {
+public class HashOuterJoinFilteredRecordCursorFactory extends AbstractLegacyJoinRecordCursorFactory implements OuterJoinRecordSource {
     private final int columnSplit;
     private final JoinSymbolTableSource filterSymbolTableSource;
     // true when SqlOptimiser promoted join keys from a later INNER join or WHERE predicate

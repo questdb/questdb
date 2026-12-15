@@ -51,7 +51,7 @@ import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.legacy.griffin.engine.join.HashOuterJoinFilteredLightRecordCursorFactory.outerJoinTypeToString;
 
-public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory implements OuterJoinRecordSource {
+public class HashOuterJoinRecordCursorFactory extends AbstractLegacyJoinRecordCursorFactory implements OuterJoinRecordSource {
     private final int columnSplit;
     private final int joinType;
     private final RecordSink masterSink;

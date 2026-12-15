@@ -50,7 +50,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.Rows;
 import org.jetbrains.annotations.Nullable;
 
-public final class AsOfJoinFastRecordCursorFactory extends AbstractJoinRecordCursorFactory {
+public final class AsOfJoinFastRecordCursorFactory extends AbstractLegacyJoinRecordCursorFactory {
     private final AsOfJoinKeyedFastRecordCursor cursor;
     // Write the master columns at the key positions that share a slave column, see
     // SqlCodeGenerator.createSharedKeyCopier(). Both are null when no slave key column repeats.

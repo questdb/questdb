@@ -54,7 +54,7 @@ import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.legacy.griffin.engine.join.AbstractAsOfJoinFastRecordCursor.scaleTimestamp;
 
-public class AsOfJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFactory {
+public class AsOfJoinLightRecordCursorFactory extends AbstractLegacyJoinRecordCursorFactory {
     private static final ArrayColumnTypes TYPES_VALUE = new ArrayColumnTypes();
 
     private final RecordSink masterKeyCopier;

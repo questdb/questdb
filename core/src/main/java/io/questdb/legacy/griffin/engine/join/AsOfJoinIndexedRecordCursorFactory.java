@@ -54,7 +54,7 @@ import org.jetbrains.annotations.Nullable;
  * This implementation uses the bitmap index to quickly find matching symbol values
  * instead of linear scanning through time-ordered records.
  */
-public final class AsOfJoinIndexedRecordCursorFactory extends AbstractJoinRecordCursorFactory {
+public final class AsOfJoinIndexedRecordCursorFactory extends AbstractLegacyJoinRecordCursorFactory {
     private final AsOfJoinIndexedRecordCursor cursor;
     private final int slaveSymbolColumnIndex;
     private final SymbolJoinKeyMapping symbolJoinKeyMapping;
