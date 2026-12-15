@@ -33,7 +33,6 @@ import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectFactory;
-
 import org.jetbrains.annotations.Nullable;
 
 import java.util.Objects;
