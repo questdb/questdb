@@ -917,10 +917,11 @@ public class LateralJoinNullRejectionTest extends AbstractCairoTest {
                             referenceStep(() -> bindIntLong(Numbers.INT_NULL, Numbers.LONG_NULL)),
                             rowsStep(() -> bindIntLong(10, Numbers.LONG_NULL), "")
                     );
-                    // the plan keeps the RIGHT join and runs both conjuncts after it
+                    // the plan keeps the RIGHT join and runs both conjuncts after it; the rows of the RIGHT join
+                    // also take a copy of t.i >= $1 that applies when $1 is not NULL, before the INNER join reads them
                     assertQuery(table[0] + lateralSql(innerOn)).noLeakCheck().assertsPlanContaining(
                             "Filter filter: t.i>=$0::int",
-                            "Filter filter: t.cl>=$1::long",
+                            "Filter filter: (t.cl>=$1::long and (t.i>=$0::int unless null>=$0::int))",
                             "Hash Right Outer Join"
                     );
 

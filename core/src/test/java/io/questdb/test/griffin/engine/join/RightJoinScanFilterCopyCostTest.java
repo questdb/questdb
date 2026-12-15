@@ -2277,10 +2277,11 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             final String hjGbFusedRetry = "SELECT b.k, count(a.id) cnt FROM a RIGHT JOIN b_big b ON a.id = b.k"
                     + " WHERE a.idx_sym = 's1' AND a.v > 0 AND a.id != 99"
                     + " GROUP BY b.k ORDER BY b.k";
+            // the WHERE clause reduces the RIGHT join to INNER, which fuses into the GROUP BY as the INNER JOIN does
             assertQuery(hjGbFusedRetry)
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("Hash Join Light", "Index forward scan on: idx_sym")
+                    .withPlanContaining("Async Hash Join Group By", "buildJitFilter: (idx_sym='s1' and 0<v and id!=99)")
                     .returns("""
                             k\tcnt
                             1\t1
@@ -2290,10 +2291,11 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     + " SELECT b.k, count(c.id) cnt FROM c RIGHT JOIN b_big b ON c.id = b.k"
                     + " WHERE c.idx_sym = 's1' AND c.v > 0"
                     + " GROUP BY b.k ORDER BY b.k";
+            // the build filter runs the conjuncts of the CTE and of the WHERE clause
             assertQuery(hjGbFusedMixed)
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("Hash Join Light", "Index forward scan on: idx_sym")
+                    .withPlanContaining("Async Hash Join Group By", "buildJitFilter: (id!=99 and -10<v and idx_sym='s1' and 0<v)")
                     .returns("""
                             k\tcnt
                             1\t1
@@ -2902,7 +2904,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             execute("INSERT INTO o_tag VALUES (1), (2)");
             execute("CREATE TABLE r_tag (id INT, s STRING)");
             execute("INSERT INTO r_tag VALUES (1, '200'), (2, 'bad')");
-            assertFailsAsInnerJoin("""
+            assertReturnsWhereInnerJoinFails("""
                     SELECT o.id, l.rid, l.s
                     FROM o_tag o
                     CROSS JOIN LATERAL (
@@ -2913,6 +2915,9 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                         WHERE o.id = 1 AND r.s > 100
                     ) l
                     ORDER BY o.id, l.rid
+                    """, """
+                    id\trid\ts
+                    1\t1\t200
                     """, "inconvertible value: `bad` [STRING -> INT]");
 
             assertQuery("""
@@ -3648,7 +3653,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     WHERE s > 100
                     ORDER BY id
                     """, "inconvertible value: `bad` [STRING -> INT]");
-            assertFailsAsInnerJoin("""
+            assertReturnsWhereInnerJoinFails("""
                     SELECT o.id, lat.lk, lat.cid
                     FROM b_sc o
                     CROSS JOIN LATERAL (
@@ -3659,6 +3664,9 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                         WHERE o.id = 1 AND d.dval > 100
                     ) lat
                     ORDER BY o.id, lat.lk, lat.cid
+                    """, """
+                    id\tlk\tcid
+                    1\t10\t1
                     """, "inconvertible value: `bad` [STRING -> INT]");
             assertQuery("""
                     SELECT sub.id, b.val
@@ -4317,6 +4325,19 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
         assertMatchesReference(sql, refSql);
         final String below = planFrom(sql, marker);
         Assert.assertEquals(sql + '\n' + below, expectPresent, below.contains(expectedSubstring));
+    }
+
+    /**
+     * The WHERE clause reduces the FULL join to a join that keeps every row of the sub-query whose conjunct reads the bad
+     * value, and that sub-query takes o.id = 1 through its correlated key, so it never reads the row of the outer row 2.
+     * The INNER JOIN spelling moves o.id = 1 into the first sub-query alone, as a transitive filter follows a key from
+     * its master column to its slave column only, so it reads the bad value and fails.
+     */
+    private void assertReturnsWhereInnerJoinFails(String sql, String expected, String innerJoinMessage) throws Exception {
+        final String innerSql = sql.replaceAll("(RIGHT|FULL OUTER|FULL) JOIN", "INNER JOIN");
+        Assert.assertNotEquals(innerSql, sql);
+        assertQuery(sql).noLeakCheck().expectSize().returns(expected);
+        assertQuery(innerSql).noLeakCheck().failsWith(innerJoinMessage);
     }
 
     private int exprComplexity(String expr) throws SqlException {
