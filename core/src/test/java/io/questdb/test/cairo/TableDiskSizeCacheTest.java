@@ -604,6 +604,50 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testEvictsOnlyTrimmedPartitionOnPreallocationTrim() throws Exception {
+        Assume.assumeTrue(isMergeAppend);
+        setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, Math.max(256 * 1024L, 4L * Files.PAGE_SIZE));
+        final long pageRows = Files.PAGE_SIZE / Long.BYTES;
+        final CacheFilesFacade ff = new CacheFilesFacade();
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            // Create P0 (untouched sealed partition) and fill P1 to one page.
+            execute("INSERT INTO x VALUES ('2024-01-01T00:00:00.000000Z', 1)");
+            execute("INSERT INTO x SELECT timestamp_sequence('2024-01-02T00:00:00.000000Z', 1_000L), x FROM long_sequence(" + pageRows + ")");
+            drainWalQueue();
+            // Second commit crosses a page boundary and enables geometric preallocation on P1.
+            execute("INSERT INTO x VALUES ('2024-01-02T01:00:00.000000Z', 2)");
+            drainWalQueue();
+            // Straddling commit keeps P1 cached and preallocated while P2 becomes the last partition.
+            execute("INSERT INTO x SELECT timestamp_sequence('2024-01-02T02:00:00.000000Z', 1_000L), x FROM long_sequence(" + pageRows + ") "
+                    + "UNION ALL SELECT '2024-01-03T00:00:00.000000Z'::TIMESTAMP, 3L");
+            drainWalQueue();
+            settle("x");
+
+            final long p1SizeBeforeRollover = partitionDirSize("2024-01-02");
+            // Rollover commit to P2 only evicts and trims P1 without changing P1's _txn metadata.
+            execute("INSERT INTO x VALUES ('2024-01-03T01:00:00.000000Z', 4)");
+            drainWalQueue();
+            Assert.assertTrue(partitionDirSize("2024-01-02") < p1SizeBeforeRollover);
+            assertSettled(ff, "2024-01-02");
+
+            // Consecutive backfill commits into sealed P1 re-preallocate it; writer close trims it without a _txn commit.
+            execute("INSERT INTO x SELECT timestamp_sequence('2024-01-02T03:00:00.000000Z', 1_000L), x FROM long_sequence(" + pageRows + ")");
+            drainWalQueue();
+            execute("INSERT INTO x SELECT timestamp_sequence('2024-01-02T04:00:00.000000Z', 1_000L), x FROM long_sequence(" + pageRows + ")");
+            drainWalQueue();
+            execute("INSERT INTO x SELECT timestamp_sequence('2024-01-02T05:00:00.000000Z', 1_000L), x FROM long_sequence(" + pageRows + ")");
+            drainWalQueue();
+            settle("x");
+
+            final long p1SizeBeforeClose = partitionDirSize("2024-01-02");
+            engine.releaseAllWriters();
+            Assert.assertTrue(partitionDirSize("2024-01-02") < p1SizeBeforeClose);
+            assertSettled(ff, "2024-01-02");
+        });
+    }
+
+    @Test
     public void testEvictsRetiredTables() throws Exception {
         configOverrideMangleTableDirNames(false);
         assertMemoryLeak(() -> {
@@ -1918,6 +1962,19 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             TableUtils.safeReadTxn(txReader, configuration.getMillisecondClock(), configuration.getSpinLockTimeout());
             return getter.apply(txReader);
         }
+    }
+
+    private static long partitionDirSize(String partitionPrefix) {
+        final ObjList<String> sealedDirNames = sealedPartitionDirNames();
+        for (int i = 0, n = sealedDirNames.size(); i < n; i++) {
+            final String dirName = sealedDirNames.getQuick(i);
+            if (dirName.startsWith(partitionPrefix)) {
+                try (Path path = new Path()) {
+                    return Files.getDirSize(tableDir(path, "x").concat(dirName));
+                }
+            }
+        }
+        throw new AssertionError("sealed partition not found: " + partitionPrefix);
     }
 
     // directory names of the partitions of x other than the last one
