@@ -129,6 +129,7 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
                     Numbers.LONG_NULL
             );
         }
+        validateRowsBounds(windowContext);
 
         return windowContext.isIgnoreNulls() ?
                 this.generateIgnoreNullsFunction(position, args, configuration, windowContext) :
@@ -1017,9 +1018,6 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
          */
         @Override
         public void computeNext(Record record) {
-            if (frameLoBounded) {
-                checkRowsBufferSize(bufferSize);
-            }
             // map stores:
             // 0 - (0-based) index of oldest value [0, bufferSize]
             // 1 - native array start offset (relative to memory address)
@@ -1353,7 +1351,6 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
                 }
                 count++;
             } else {
-                checkRowsBufferSize(bufferSize);
                 long d = arg.getLong(record);
                 if (firstNotNullIdx != -1 && buffer.getLong((long) loIdx * Long.BYTES) != Numbers.LONG_NULL) {
                     firstNotNullIdx = -1;
@@ -2487,7 +2484,6 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             // map stores:
             // 0 - (0-based) index of oldest value [0, bufferSize]
             // 1 - native array start offset (relative to memory address)
@@ -3081,7 +3077,6 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
          */
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             if (!frameLoBounded && count > (bufferSize - frameSize)) {
                 firstValue = buffer.getLong(wrapRingIndex((long) loIdx + bufferSize - count, bufferSize) * Long.BYTES);
                 return;

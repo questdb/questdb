@@ -109,6 +109,7 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                     framingMode == WindowExpression.FRAMING_RANGE,
                     partitionByRecord);
         }
+        validateRowsBounds(windowContext);
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
@@ -1343,7 +1344,7 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
         // value and drops the value leaving the frame on the row that actually drops it, so that
         // value has to survive one row longer than the unfused ring keeps it. Only where the low
         // bound is bounded - with nothing ever leaving the frame there is nothing to defer.
-        private final int fusedRingSize;
+        private final long fusedRingSize;
         // holds fixed-size ring buffers of double values
         private final MemoryARW memory;
         // Deep copy of the partition-by key column types. The factory's
@@ -1386,7 +1387,7 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                 frameLoBounded = false;
             }
             frameIncludesCurrentValue = rowsHi == 0;
-            fusedRingSize = bufferSize + (frameLoBounded ? 1 : 0);
+            fusedRingSize = (long) bufferSize + (frameLoBounded ? 1 : 0);
             fusedEnteringOffset = frameSize - 1 + (frameLoBounded ? 1 : 0);
 
             this.memory = memory;
@@ -1437,9 +1438,9 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                 // could not fill, so this is the partition's first row and the ring is ours to
                 // allocate. NaN in every cell is "no value here yet", which the contribution
                 // predicate refuses exactly as it refuses a null argument.
-                ringOffset = memory.appendAddressFor((long) fusedRingSize * Double.BYTES) - memory.getPageAddress(0);
-                for (int i = 0; i < fusedRingSize; i++) {
-                    memory.putDouble(ringOffset + (long) i * Double.BYTES, Double.NaN);
+                ringOffset = memory.appendAddressFor(fusedRingSize * Double.BYTES) - memory.getPageAddress(0);
+                for (long i = 0; i < fusedRingSize; i++) {
+                    memory.putDouble(ringOffset + i * Double.BYTES, Double.NaN);
                 }
                 value.putLong(windowStateRingOffsetSlot, ringOffset);
                 loIdx = 0;
@@ -1520,7 +1521,6 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                 // projection before the cursor got here.
                 return;
             }
-            checkRowsBufferSize(bufferSize);
             // map stores:
             // 0 - sum, never store NaN in it
             // 1 - current number of non-null rows in frame
@@ -2137,13 +2137,12 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             double d = arg.getDouble(record);
 
             //compute value using top frame element (that could be current or previous row)
             double hiValue = d;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getDouble((long) wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Double.BYTES);
+                hiValue = buffer.getDouble(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Double.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
                 hiValue = buffer.getDouble((long) loIdx * Double.BYTES);
             }

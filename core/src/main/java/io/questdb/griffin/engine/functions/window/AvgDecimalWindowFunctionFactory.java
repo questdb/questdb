@@ -158,6 +158,8 @@ public class AvgDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             };
         }
 
+        validateRowsBounds(windowContext);
+
         return switch (tag) {
             case ColumnType.DECIMAL8 ->
                     newInstanceDecimal8(position, args, configuration, sqlExecutionContext, argType, argPos);
@@ -1760,7 +1762,6 @@ public class AvgDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
@@ -2333,14 +2334,13 @@ public class AvgDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             arg.getDecimal128(record, scratch);
             long inHigh = scratch.getHigh();
             long inLow = scratch.getLow();
             long hiH;
             long hiL;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                long off = (long) wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Decimal128.BYTES;
+                long off = wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Decimal128.BYTES;
                 hiH = buffer.getLong(off);
                 hiL = buffer.getLong(off + Long.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
@@ -3592,7 +3592,6 @@ public class AvgDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
@@ -4102,11 +4101,10 @@ public class AvgDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             short s = arg.getDecimal16(record);
             short hiValue = s;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getShort((long) wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Short.BYTES);
+                hiValue = buffer.getShort(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Short.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
                 hiValue = buffer.getShort((long) loIdx * Short.BYTES);
             }
@@ -5395,7 +5393,6 @@ public class AvgDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
@@ -6003,7 +6000,6 @@ public class AvgDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             arg.getDecimal256(record, scratch);
             long inHh = scratch.getHh();
             long inHl = scratch.getHl();
@@ -6023,7 +6019,7 @@ public class AvgDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 }
             } else {
                 long hiOff = frameLoBounded
-                        ? (long) wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Decimal256.BYTES
+                        ? wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Decimal256.BYTES
                         : (long) loIdx * Decimal256.BYTES;
                 readD256(buffer, hiOff, scratch);
                 if (!scratch.isNull()) {
@@ -7287,7 +7283,6 @@ public class AvgDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
@@ -7797,11 +7792,10 @@ public class AvgDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             int i = arg.getDecimal32(record);
             int hiValue = i;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getInt((long) wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Integer.BYTES);
+                hiValue = buffer.getInt(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Integer.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
                 hiValue = buffer.getInt((long) loIdx * Integer.BYTES);
             }
@@ -9015,7 +9009,6 @@ public class AvgDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
@@ -9549,12 +9542,11 @@ public class AvgDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             long d = arg.getDecimal64(record);
 
             long hiValue = d;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getLong((long) wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Long.BYTES);
+                hiValue = buffer.getLong(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Long.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
                 hiValue = buffer.getLong((long) loIdx * Long.BYTES);
             }
@@ -10766,7 +10758,6 @@ public class AvgDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
@@ -11276,11 +11267,10 @@ public class AvgDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             byte b = arg.getDecimal8(record);
             byte hiValue = b;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getByte((long) wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Byte.BYTES);
+                hiValue = buffer.getByte(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Byte.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
                 hiValue = buffer.getByte((long) loIdx * Byte.BYTES);
             }

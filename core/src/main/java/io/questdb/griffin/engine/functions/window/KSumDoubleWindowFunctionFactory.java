@@ -112,6 +112,7 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
                     framingMode == WindowExpression.FRAMING_RANGE,
                     partitionByRecord);
         }
+        validateRowsBounds(windowContext);
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
@@ -781,7 +782,6 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             // map stores:
             // 0 - sum
             // 1 - compensation (c)
@@ -1294,13 +1294,12 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             double d = arg.getDouble(record);
 
             // compute value using top frame element
             double hiValue = d;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getDouble((long) wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Double.BYTES);
+                hiValue = buffer.getDouble(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Double.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
                 hiValue = buffer.getDouble((long) loIdx * Double.BYTES);
             }

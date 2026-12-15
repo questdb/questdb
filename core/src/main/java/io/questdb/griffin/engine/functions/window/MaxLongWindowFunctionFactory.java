@@ -134,6 +134,7 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
                     partitionByRecord,
                     Numbers.LONG_NULL);
         }
+        validateRowsBounds(windowContext);
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
@@ -1316,7 +1317,7 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
         // (can be bigger than frame because we've to buffer values between rowsHi and current row )
         private final int bufferSize;
         private final LongComparator comparator;
-        private final int dequeBufferSize;
+        private final long dequeBufferSize;
         // holds another resizable ring buffers as monotonically decreasing deque
         private final MemoryARW dequeMemory;
         private final boolean frameIncludesCurrentValue;
@@ -1350,7 +1351,7 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
                 frameSize = (int) (rowsHi - rowsLo + (rowsHi < 0 ? 1 : 0));
                 bufferSize = (int) Math.abs(rowsLo);
                 frameLoBounded = true;
-                dequeBufferSize = (int) (rowsHi - rowsLo + 1);
+                dequeBufferSize = rowsHi - rowsLo + 1;
             } else {
                 frameSize = 1;
                 bufferSize = (int) Math.abs(rowsHi);
@@ -1414,7 +1415,6 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
          */
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             // map stores:
             // 0 - (0-based) index of oldest value {0, bufferSize}
             // 1 - native array start offset (relative to memory address)
@@ -1453,7 +1453,7 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
                     memory.putLong(startOffset + (long) i * Long.BYTES, Numbers.LONG_NULL);
                 }
                 if (frameLoBounded) {
-                    dequeStartOffset = dequeMemory.appendAddressFor((long) dequeBufferSize * Long.BYTES) - dequeMemory.getPageAddress(0);
+                    dequeStartOffset = dequeMemory.appendAddressFor(dequeBufferSize * Long.BYTES) - dequeMemory.getPageAddress(0);
                     if (l != Numbers.LONG_NULL && frameIncludesCurrentValue) {
                         dequeMemory.putLong(dequeStartOffset, l);
                         dequeEndIndex++;
@@ -1622,7 +1622,7 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
         @Override
         public long restoreCheckpointState(LiveViewStatePageReader source, long offset, MapValue value) {
             final long ringBytes = (long) bufferSize * Long.BYTES;
-            final long dequeBytes = (long) dequeBufferSize * Long.BYTES;
+            final long dequeBytes = dequeBufferSize * Long.BYTES;
             final long loIdx = source.getLong(offset);
             offset += Long.BYTES;
             final long newStartOffset = memory.appendAddressFor(ringBytes) - memory.getPageAddress(0);
@@ -1640,8 +1640,8 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
                 offset += Long.BYTES;
             }
             final long newDequeStartOffset = dequeMemory.appendAddressFor(dequeBytes) - dequeMemory.getPageAddress(0);
-            for (int i = 0; i < dequeBufferSize; i++) {
-                dequeMemory.putLong(newDequeStartOffset + (long) i * Long.BYTES, source.getLong(offset));
+            for (long i = 0; i < dequeBufferSize; i++) {
+                dequeMemory.putLong(newDequeStartOffset + i * Long.BYTES, source.getLong(offset));
                 offset += Long.BYTES;
             }
             value.putLong(0, loIdx);
@@ -1679,8 +1679,8 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
                 sink.putLong(memory.getLong(startOffset + (long) i * Long.BYTES));
             }
             final long dequeStartOffset = value.getLong(2);
-            for (int i = 0; i < dequeBufferSize; i++) {
-                sink.putLong(dequeMemory.getLong(dequeStartOffset + (long) i * Long.BYTES));
+            for (long i = 0; i < dequeBufferSize; i++) {
+                sink.putLong(dequeMemory.getLong(dequeStartOffset + i * Long.BYTES));
             }
         }
 
@@ -2238,13 +2238,12 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
          */
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             long l = arg.getLong(record);
 
             //compute value using top frame element (that could be current or previous row)
             long hiValue = l;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getLong((long) wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Long.BYTES);
+                hiValue = buffer.getLong(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Long.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
                 hiValue = buffer.getLong((long) loIdx * Long.BYTES);
             }

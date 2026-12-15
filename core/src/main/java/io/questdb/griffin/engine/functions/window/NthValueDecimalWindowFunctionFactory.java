@@ -175,14 +175,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
     ) throws SqlException {
         long rowsLo = windowContext.getRowsLo();
         long rowsHi = windowContext.getRowsHi();
-        if (windowContext.getFramingMode() == WindowExpression.FRAMING_ROWS) {
-            if (rowsLo != Long.MIN_VALUE && Math.abs(rowsLo) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsLoKindPos(), "frame start exceeds maximum supported size");
-            }
-            if (rowsHi != Long.MAX_VALUE && Math.abs(rowsHi) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsHiKindPos(), "frame end exceeds maximum supported size");
-            }
-        }
+        validateRowsBounds(windowContext);
 
         int framingMode = windowContext.getFramingMode();
         RecordSink partitionBySink = windowContext.getPartitionBySink();
@@ -340,14 +333,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
     ) throws SqlException {
         long rowsLo = windowContext.getRowsLo();
         long rowsHi = windowContext.getRowsHi();
-        if (windowContext.getFramingMode() == WindowExpression.FRAMING_ROWS) {
-            if (rowsLo != Long.MIN_VALUE && Math.abs(rowsLo) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsLoKindPos(), "frame start exceeds maximum supported size");
-            }
-            if (rowsHi != Long.MAX_VALUE && Math.abs(rowsHi) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsHiKindPos(), "frame end exceeds maximum supported size");
-            }
-        }
+        validateRowsBounds(windowContext);
 
         int framingMode = windowContext.getFramingMode();
         RecordSink partitionBySink = windowContext.getPartitionBySink();
@@ -505,14 +491,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
     ) throws SqlException {
         long rowsLo = windowContext.getRowsLo();
         long rowsHi = windowContext.getRowsHi();
-        if (windowContext.getFramingMode() == WindowExpression.FRAMING_ROWS) {
-            if (rowsLo != Long.MIN_VALUE && Math.abs(rowsLo) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsLoKindPos(), "frame start exceeds maximum supported size");
-            }
-            if (rowsHi != Long.MAX_VALUE && Math.abs(rowsHi) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsHiKindPos(), "frame end exceeds maximum supported size");
-            }
-        }
+        validateRowsBounds(windowContext);
 
         int framingMode = windowContext.getFramingMode();
         RecordSink partitionBySink = windowContext.getPartitionBySink();
@@ -670,14 +649,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
     ) throws SqlException {
         long rowsLo = windowContext.getRowsLo();
         long rowsHi = windowContext.getRowsHi();
-        if (windowContext.getFramingMode() == WindowExpression.FRAMING_ROWS) {
-            if (rowsLo != Long.MIN_VALUE && Math.abs(rowsLo) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsLoKindPos(), "frame start exceeds maximum supported size");
-            }
-            if (rowsHi != Long.MAX_VALUE && Math.abs(rowsHi) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsHiKindPos(), "frame end exceeds maximum supported size");
-            }
-        }
+        validateRowsBounds(windowContext);
 
         int framingMode = windowContext.getFramingMode();
         RecordSink partitionBySink = windowContext.getPartitionBySink();
@@ -836,14 +808,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         long rowsLo = windowContext.getRowsLo();
         long rowsHi = windowContext.getRowsHi();
 
-        if (windowContext.getFramingMode() == WindowExpression.FRAMING_ROWS) {
-            if (rowsLo != Long.MIN_VALUE && Math.abs(rowsLo) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsLoKindPos(), "frame start exceeds maximum supported size");
-            }
-            if (rowsHi != Long.MAX_VALUE && Math.abs(rowsHi) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsHiKindPos(), "frame end exceeds maximum supported size");
-            }
-        }
+        validateRowsBounds(windowContext);
 
         int framingMode = windowContext.getFramingMode();
         RecordSink partitionBySink = windowContext.getPartitionBySink();
@@ -1001,14 +966,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
     ) throws SqlException {
         long rowsLo = windowContext.getRowsLo();
         long rowsHi = windowContext.getRowsHi();
-        if (windowContext.getFramingMode() == WindowExpression.FRAMING_ROWS) {
-            if (rowsLo != Long.MIN_VALUE && Math.abs(rowsLo) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsLoKindPos(), "frame start exceeds maximum supported size");
-            }
-            if (rowsHi != Long.MAX_VALUE && Math.abs(rowsHi) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsHiKindPos(), "frame end exceeds maximum supported size");
-            }
-        }
+        validateRowsBounds(windowContext);
 
         int framingMode = windowContext.getFramingMode();
         RecordSink partitionBySink = windowContext.getPartitionBySink();
@@ -1849,7 +1807,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
@@ -2421,7 +2378,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             arg.getDecimal128(record, scratch);
 
             long effectiveCount = Math.min(count, bufferSize);
@@ -2433,7 +2389,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             if (currentFrameElements > 0 || (count == 0 && frameIncludesCurrentValue)) {
-                long frameStartIdx = wrapRingIndex(loIdx + bufferSize - effectiveCount, bufferSize);
+                long frameStartIdx = wrapRingIndex((long) loIdx + bufferSize - effectiveCount, bufferSize);
                 if (frameIncludesCurrentValue) {
                     if (n <= currentFrameElements) {
                         long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
@@ -3637,7 +3593,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
@@ -4195,7 +4150,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             short s = arg.getDecimal16(record);
 
             long effectiveCount = Math.min(count, bufferSize);
@@ -4207,7 +4161,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             if (currentFrameElements > 0 || (count == 0 && frameIncludesCurrentValue)) {
-                long frameStartIdx = wrapRingIndex(loIdx + bufferSize - effectiveCount, bufferSize);
+                long frameStartIdx = wrapRingIndex((long) loIdx + bufferSize - effectiveCount, bufferSize);
                 if (frameIncludesCurrentValue) {
                     if (n <= currentFrameElements) {
                         long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
@@ -5422,7 +5376,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
@@ -6001,7 +5954,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             arg.getDecimal256(record, scratch);
 
             long effectiveCount = Math.min(count, bufferSize);
@@ -6013,7 +5965,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             if (currentFrameElements > 0 || (count == 0 && frameIncludesCurrentValue)) {
-                long frameStartIdx = wrapRingIndex(loIdx + bufferSize - effectiveCount, bufferSize);
+                long frameStartIdx = wrapRingIndex((long) loIdx + bufferSize - effectiveCount, bufferSize);
                 if (frameIncludesCurrentValue) {
                     if (n <= currentFrameElements) {
                         long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
@@ -7227,7 +7179,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
@@ -7785,7 +7736,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             int v = arg.getDecimal32(record);
 
             long effectiveCount = Math.min(count, bufferSize);
@@ -7797,7 +7747,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             if (currentFrameElements > 0 || (count == 0 && frameIncludesCurrentValue)) {
-                long frameStartIdx = wrapRingIndex(loIdx + bufferSize - effectiveCount, bufferSize);
+                long frameStartIdx = wrapRingIndex((long) loIdx + bufferSize - effectiveCount, bufferSize);
                 if (frameIncludesCurrentValue) {
                     if (n <= currentFrameElements) {
                         long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
@@ -8978,7 +8928,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
@@ -9536,7 +9485,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             long d = arg.getDecimal64(record);
 
             long effectiveCount = Math.min(count, bufferSize);
@@ -9548,7 +9496,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             if (currentFrameElements > 0 || (count == 0 && frameIncludesCurrentValue)) {
-                long frameStartIdx = wrapRingIndex(loIdx + bufferSize - effectiveCount, bufferSize);
+                long frameStartIdx = wrapRingIndex((long) loIdx + bufferSize - effectiveCount, bufferSize);
                 if (frameIncludesCurrentValue) {
                     if (n <= currentFrameElements) {
                         long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
@@ -10728,7 +10676,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
@@ -11286,7 +11233,6 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             byte b = arg.getDecimal8(record);
 
             long effectiveCount = Math.min(count, bufferSize);
@@ -11298,7 +11244,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             if (currentFrameElements > 0 || (count == 0 && frameIncludesCurrentValue)) {
-                long frameStartIdx = wrapRingIndex(loIdx + bufferSize - effectiveCount, bufferSize);
+                long frameStartIdx = wrapRingIndex((long) loIdx + bufferSize - effectiveCount, bufferSize);
                 if (frameIncludesCurrentValue) {
                     if (n <= currentFrameElements) {
                         long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);

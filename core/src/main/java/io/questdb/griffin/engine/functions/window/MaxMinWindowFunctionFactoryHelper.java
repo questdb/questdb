@@ -66,8 +66,8 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
 
-import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.checkRowsBufferSize;
 import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.nextRingIndex;
+import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.validateRowsBounds;
 import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.wrapRingIndex;
 
 /**
@@ -148,6 +148,7 @@ public class MaxMinWindowFunctionFactoryHelper {
                     partitionByRecord,
                     Numbers.LONG_NULL);
         }
+        validateRowsBounds(windowContext);
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
@@ -1294,7 +1295,7 @@ public class MaxMinWindowFunctionFactoryHelper {
         // (can be bigger than frame because we've to buffer values between rowsHi and current row )
         protected final int bufferSize;
         protected final TimestampComparator comparator;
-        protected final int dequeBufferSize;
+        protected final long dequeBufferSize;
         // holds another resizable ring buffers as monotonically decreasing deque
         protected final MemoryARW dequeMemory;
         protected final boolean frameIncludesCurrentValue;
@@ -1328,7 +1329,7 @@ public class MaxMinWindowFunctionFactoryHelper {
                 frameSize = (int) (rowsHi - rowsLo + (rowsHi < 0 ? 1 : 0));
                 bufferSize = (int) Math.abs(rowsLo);
                 frameLoBounded = true;
-                dequeBufferSize = (int) (rowsHi - rowsLo + 1);
+                dequeBufferSize = rowsHi - rowsLo + 1;
             } else {
                 frameSize = 1;
                 bufferSize = (int) Math.abs(rowsHi);
@@ -1377,7 +1378,6 @@ public class MaxMinWindowFunctionFactoryHelper {
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             // map stores:
             // 0 - (0-based) index of oldest value {0, bufferSize}
             // 1 - native array start offset (relative to memory address)
@@ -1416,7 +1416,7 @@ public class MaxMinWindowFunctionFactoryHelper {
                     memory.putLong(startOffset + (long) i * Long.BYTES, Numbers.LONG_NULL);
                 }
                 if (frameLoBounded) {
-                    dequeStartOffset = dequeMemory.appendAddressFor((long) dequeBufferSize * Long.BYTES) - dequeMemory.getPageAddress(0);
+                    dequeStartOffset = dequeMemory.appendAddressFor(dequeBufferSize * Long.BYTES) - dequeMemory.getPageAddress(0);
                     if (l != Numbers.LONG_NULL && frameIncludesCurrentValue) {
                         dequeMemory.putLong(dequeStartOffset, l);
                         dequeEndIndex++;
@@ -1579,7 +1579,7 @@ public class MaxMinWindowFunctionFactoryHelper {
         @Override
         public long restoreCheckpointState(LiveViewStatePageReader source, long offset, MapValue value) {
             final long ringBytes = (long) bufferSize * Long.BYTES;
-            final long dequeBytes = (long) dequeBufferSize * Long.BYTES;
+            final long dequeBytes = dequeBufferSize * Long.BYTES;
             final long loIdx = source.getLong(offset);
             offset += Long.BYTES;
             final long newStartOffset = memory.appendAddressFor(ringBytes) - memory.getPageAddress(0);
@@ -1597,8 +1597,8 @@ public class MaxMinWindowFunctionFactoryHelper {
                 offset += Long.BYTES;
             }
             final long newDequeStartOffset = dequeMemory.appendAddressFor(dequeBytes) - dequeMemory.getPageAddress(0);
-            for (int i = 0; i < dequeBufferSize; i++) {
-                dequeMemory.putLong(newDequeStartOffset + (long) i * Long.BYTES, source.getLong(offset));
+            for (long i = 0; i < dequeBufferSize; i++) {
+                dequeMemory.putLong(newDequeStartOffset + i * Long.BYTES, source.getLong(offset));
                 offset += Long.BYTES;
             }
             value.putLong(0, loIdx);
@@ -1636,8 +1636,8 @@ public class MaxMinWindowFunctionFactoryHelper {
                 sink.putLong(memory.getLong(startOffset + (long) i * Long.BYTES));
             }
             final long dequeStartOffset = value.getLong(2);
-            for (int i = 0; i < dequeBufferSize; i++) {
-                sink.putLong(dequeMemory.getLong(dequeStartOffset + (long) i * Long.BYTES));
+            for (long i = 0; i < dequeBufferSize; i++) {
+                sink.putLong(dequeMemory.getLong(dequeStartOffset + i * Long.BYTES));
             }
         }
 
@@ -2034,13 +2034,12 @@ public class MaxMinWindowFunctionFactoryHelper {
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             long l = readArgValue(record);
 
             //compute value using top frame element (that could be current or previous row)
             long hiValue = l;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getLong((long) wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Long.BYTES);
+                hiValue = buffer.getLong(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Long.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
                 hiValue = buffer.getLong((long) loIdx * Long.BYTES);
             }

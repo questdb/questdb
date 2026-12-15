@@ -38,7 +38,9 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.model.IQueryModel;
+import io.questdb.griffin.model.WindowExpression;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimals;
@@ -195,14 +197,6 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
         }
     }
 
-    // Guards ROWS frame ring buffers against overflowed widths (e.g. Long.MIN_VALUE cast to
-    // int 0, tracked as questdb#7522) that previously divided by zero on the first modulo.
-    static void checkRowsBufferSize(int bufferSize) {
-        if (bufferSize <= 0) {
-            throw new ArithmeticException("/ by zero");
-        }
-    }
-
     static void expandRingBuffer(MemoryARW memory, RingBufferDesc desc, int recordSize) {
         desc.capacity <<= 1;
         long oldAddress = memory.getPageAddress(0) + desc.startOffset;
@@ -254,11 +248,22 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
         return idx == 0 ? capacity - 1 : idx - 1;
     }
 
-    static long wrapRingIndex(long idx, long capacity) {
-        return idx >= capacity ? idx - capacity : idx;
+    // Rejects ROWS bounds whose magnitude exceeds Integer.MAX_VALUE: ring-buffered ROWS
+    // functions narrow bounds to int sizes and require 1 <= frameSize <= bufferSize.
+    static void validateRowsBounds(WindowContext windowContext) throws SqlException {
+        if (windowContext.getFramingMode() == WindowExpression.FRAMING_ROWS) {
+            final long rowsLo = windowContext.getRowsLo();
+            final long rowsHi = windowContext.getRowsHi();
+            if (rowsLo != Long.MIN_VALUE && rowsLo < -Integer.MAX_VALUE) {
+                throw SqlException.$(windowContext.getRowsLoKindPos(), "frame start exceeds maximum supported size");
+            }
+            if (rowsHi != Long.MAX_VALUE && rowsHi < -Integer.MAX_VALUE) {
+                throw SqlException.$(windowContext.getRowsHiKindPos(), "frame end exceeds maximum supported size");
+            }
+        }
     }
 
-    static int wrapRingIndex(int idx, int capacity) {
+    static long wrapRingIndex(long idx, long capacity) {
         return idx >= capacity ? idx - capacity : idx;
     }
 

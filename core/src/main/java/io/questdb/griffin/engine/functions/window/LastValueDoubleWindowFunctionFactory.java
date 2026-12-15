@@ -104,6 +104,7 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
                     windowContext.getPartitionByRecord()
             );
         }
+        validateRowsBounds(windowContext);
         return windowContext.isIgnoreNulls() ?
                 this.generateIgnoreNullsFunction(position, args, configuration, windowContext) :
                 this.generateRespectNullsFunction(position, args, configuration, windowContext);
@@ -864,7 +865,6 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
@@ -1224,7 +1224,6 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             double d = arg.getDouble(record);
             this.lastValue = this.cacheValue;
             if (Numbers.isFinite(d) && frameIncludesCurrentValue) {
@@ -2273,7 +2272,6 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             // map stores:
             // 0 - (0-based) index of oldest value
             // 1 - native array start offset (relative to memory address)
@@ -2680,7 +2678,6 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             lastValue = buffer.getDouble((long) loIdx * Double.BYTES);
             buffer.putDouble((long) loIdx * Double.BYTES, arg.getDouble(record));
             loIdx = nextRingIndex(loIdx, bufferSize);

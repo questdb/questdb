@@ -65,8 +65,8 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
 
-import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.checkRowsBufferSize;
 import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.nextRingIndex;
+import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.validateRowsBounds;
 import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.wrapRingIndex;
 
 public class CountFunctionFactoryHelper {
@@ -101,6 +101,7 @@ public class CountFunctionFactoryHelper {
                     partitionByRecord,
                     0);
         }
+        validateRowsBounds(windowContext);
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
@@ -1208,7 +1209,7 @@ public class CountFunctionFactoryHelper {
         // value and gives back the row leaving the frame on the row that actually drops it, so
         // that row's flag has to survive one row longer than the unfused ring keeps it. Only
         // where the low bound is bounded - nothing ever leaves an unbounded one.
-        private final int fusedRingSize;
+        private final long fusedRingSize;
         private final IsRecordNotNull isRecordNotNull;
         // holds fixed-size ring buffers of boolean values
         private final MemoryARW memory;
@@ -1245,7 +1246,7 @@ public class CountFunctionFactoryHelper {
                 frameLoBounded = false;
             }
             frameIncludesCurrentValue = rowsHi == 0;
-            fusedRingSize = bufferSize + (frameLoBounded ? 1 : 0);
+            fusedRingSize = (long) bufferSize + (frameLoBounded ? 1 : 0);
             fusedEnteringOffset = frameSize - 1 + (frameLoBounded ? 1 : 0);
 
             this.memory = memory;
@@ -1295,7 +1296,7 @@ public class CountFunctionFactoryHelper {
                 // allocate. A false flag in every cell is "no row here yet", which is what the
                 // rows before a partition's first one contribute.
                 ringOffset = memory.appendAddressFor(fusedRingSize) - memory.getPageAddress(0);
-                for (int i = 0; i < fusedRingSize; i++) {
+                for (long i = 0; i < fusedRingSize; i++) {
                     memory.putBool(ringOffset + i, false);
                 }
                 value.putLong(windowStateRingOffsetSlot, ringOffset);
@@ -1358,7 +1359,6 @@ public class CountFunctionFactoryHelper {
                 // projection before the cursor got here.
                 return;
             }
-            checkRowsBufferSize(bufferSize);
             // map stores:
             // 0 - count, current number of non-null rows in frame
             // 1 - (0-based) index of oldest value [0, bufferSize]
@@ -1858,12 +1858,11 @@ public class CountFunctionFactoryHelper {
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             boolean originIsNotNull = isRecordNotNull.isNotNull(arg, record);
             boolean isNotNull = originIsNotNull;
 
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                isNotNull = buffer.getBool(wrapRingIndex(loIdx + frameSize - 1, bufferSize));
+                isNotNull = buffer.getBool(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize));
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
                 isNotNull = buffer.getBool(loIdx);
             }

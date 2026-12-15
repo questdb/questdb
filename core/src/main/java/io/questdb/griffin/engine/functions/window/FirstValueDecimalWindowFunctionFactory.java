@@ -140,6 +140,8 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
             };
         }
 
+        validateRowsBounds(windowContext);
+
         return switch (tag) {
             case ColumnType.DECIMAL8 -> windowContext.isIgnoreNulls()
                     ? generateDecimal8IgnoreNulls(position, args, configuration, windowContext, argType)
@@ -2113,9 +2115,6 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
 
         @Override
         public void computeNext(Record record) {
-            if (frameLoBounded) {
-                checkRowsBufferSize(bufferSize);
-            }
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
@@ -2380,7 +2379,6 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                 }
                 count++;
             } else {
-                checkRowsBufferSize(bufferSize);
                 buffer.getDecimal128((long) loIdx * Decimal128.BYTES, scratchAlt);
                 if (firstNotNullIdx != -1 && !scratchAlt.isNull()) {
                     firstNotNullIdx = -1;
@@ -3212,7 +3210,6 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
@@ -3690,7 +3687,6 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             arg.getDecimal128(record, scratch);
             if (!frameLoBounded && count == bufferSize) {
                 buffer.getDecimal128((long) loIdx * Decimal128.BYTES, firstValue);
@@ -3700,7 +3696,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
             if (count == 0 && frameIncludesCurrentValue) {
                 firstValue.copyFrom(scratch);
             } else if (count > bufferSize - frameSize) {
-                buffer.getDecimal128(wrapRingIndex(loIdx + bufferSize - count, bufferSize) * Decimal128.BYTES, firstValue);
+                buffer.getDecimal128(wrapRingIndex((long) loIdx + bufferSize - count, bufferSize) * Decimal128.BYTES, firstValue);
             } else {
                 firstValue.ofRawNull();
             }
@@ -4320,9 +4316,6 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
 
         @Override
         public void computeNext(Record record) {
-            if (frameLoBounded) {
-                checkRowsBufferSize(bufferSize);
-            }
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
@@ -4565,7 +4558,6 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                 }
                 count++;
             } else {
-                checkRowsBufferSize(bufferSize);
                 short d = arg.getDecimal16(record);
                 if (firstNotNullIdx != -1 && buffer.getShort((long) loIdx * Short.BYTES) != Decimals.DECIMAL16_NULL) {
                     firstNotNullIdx = -1;
@@ -5377,7 +5369,6 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
@@ -5845,7 +5836,6 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             short d = arg.getDecimal16(record);
             if (!frameLoBounded && count == bufferSize) {
                 firstValue = buffer.getShort((long) loIdx * Short.BYTES);
@@ -5855,7 +5845,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
             if (count == 0 && frameIncludesCurrentValue) {
                 firstValue = d;
             } else if (count > bufferSize - frameSize) {
-                firstValue = buffer.getShort(wrapRingIndex(loIdx + bufferSize - count, bufferSize) * Short.BYTES);
+                firstValue = buffer.getShort(wrapRingIndex((long) loIdx + bufferSize - count, bufferSize) * Short.BYTES);
             } else {
                 firstValue = Decimals.DECIMAL16_NULL;
             }
@@ -6492,9 +6482,6 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
 
         @Override
         public void computeNext(Record record) {
-            if (frameLoBounded) {
-                checkRowsBufferSize(bufferSize);
-            }
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
@@ -6762,7 +6749,6 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                 }
                 count++;
             } else {
-                checkRowsBufferSize(bufferSize);
                 buffer.getDecimal256((long) loIdx * Decimal256.BYTES, scratchAlt);
                 if (firstNotNullIdx != -1 && !scratchAlt.isNull()) {
                     firstNotNullIdx = -1;
@@ -7604,7 +7590,6 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
@@ -8090,7 +8075,6 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             arg.getDecimal256(record, scratch);
             if (!frameLoBounded && count == bufferSize) {
                 buffer.getDecimal256((long) loIdx * Decimal256.BYTES, firstValue);
@@ -8100,7 +8084,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
             if (count == 0 && frameIncludesCurrentValue) {
                 firstValue.copyRaw(scratch);
             } else if (count > bufferSize - frameSize) {
-                buffer.getDecimal256(wrapRingIndex(loIdx + bufferSize - count, bufferSize) * Decimal256.BYTES, firstValue);
+                buffer.getDecimal256(wrapRingIndex((long) loIdx + bufferSize - count, bufferSize) * Decimal256.BYTES, firstValue);
             } else {
                 firstValue.ofRawNull();
             }
@@ -8728,9 +8712,6 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
 
         @Override
         public void computeNext(Record record) {
-            if (frameLoBounded) {
-                checkRowsBufferSize(bufferSize);
-            }
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
@@ -8973,7 +8954,6 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                 }
                 count++;
             } else {
-                checkRowsBufferSize(bufferSize);
                 int d = arg.getDecimal32(record);
                 if (firstNotNullIdx != -1 && buffer.getInt((long) loIdx * Integer.BYTES) != Decimals.DECIMAL32_NULL) {
                     firstNotNullIdx = -1;
@@ -9785,7 +9765,6 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
@@ -10253,7 +10232,6 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             int d = arg.getDecimal32(record);
             if (!frameLoBounded && count == bufferSize) {
                 firstValue = buffer.getInt((long) loIdx * Integer.BYTES);
@@ -10263,7 +10241,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
             if (count == 0 && frameIncludesCurrentValue) {
                 firstValue = d;
             } else if (count > bufferSize - frameSize) {
-                firstValue = buffer.getInt(wrapRingIndex(loIdx + bufferSize - count, bufferSize) * Integer.BYTES);
+                firstValue = buffer.getInt(wrapRingIndex((long) loIdx + bufferSize - count, bufferSize) * Integer.BYTES);
             } else {
                 firstValue = Decimals.DECIMAL32_NULL;
             }
@@ -10873,9 +10851,6 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
 
         @Override
         public void computeNext(Record record) {
-            if (frameLoBounded) {
-                checkRowsBufferSize(bufferSize);
-            }
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
@@ -11118,7 +11093,6 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                 }
                 count++;
             } else {
-                checkRowsBufferSize(bufferSize);
                 long d = arg.getDecimal64(record);
                 if (firstNotNullIdx != -1 && buffer.getLong((long) loIdx * Long.BYTES) != Decimals.DECIMAL64_NULL) {
                     firstNotNullIdx = -1;
@@ -11930,7 +11904,6 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
@@ -12398,7 +12371,6 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             long d = arg.getDecimal64(record);
             if (!frameLoBounded && count == bufferSize) {
                 firstValue = buffer.getLong((long) loIdx * Long.BYTES);
@@ -12408,7 +12380,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
             if (count == 0 && frameIncludesCurrentValue) {
                 firstValue = d;
             } else if (count > bufferSize - frameSize) {
-                firstValue = buffer.getLong(wrapRingIndex(loIdx + bufferSize - count, bufferSize) * Long.BYTES);
+                firstValue = buffer.getLong(wrapRingIndex((long) loIdx + bufferSize - count, bufferSize) * Long.BYTES);
             } else {
                 firstValue = Decimals.DECIMAL64_NULL;
             }
@@ -13018,9 +12990,6 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
 
         @Override
         public void computeNext(Record record) {
-            if (frameLoBounded) {
-                checkRowsBufferSize(bufferSize);
-            }
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
@@ -13263,7 +13232,6 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                 }
                 count++;
             } else {
-                checkRowsBufferSize(bufferSize);
                 byte d = arg.getDecimal8(record);
                 if (firstNotNullIdx != -1 && buffer.getByte((long) loIdx * Byte.BYTES) != Decimals.DECIMAL8_NULL) {
                     firstNotNullIdx = -1;
@@ -14075,7 +14043,6 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
@@ -14543,7 +14510,6 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             byte d = arg.getDecimal8(record);
             if (!frameLoBounded && count == bufferSize) {
                 firstValue = buffer.getByte((long) loIdx * Byte.BYTES);
@@ -14553,7 +14519,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
             if (count == 0 && frameIncludesCurrentValue) {
                 firstValue = d;
             } else if (count > bufferSize - frameSize) {
-                firstValue = buffer.getByte(wrapRingIndex(loIdx + bufferSize - count, bufferSize) * Byte.BYTES);
+                firstValue = buffer.getByte(wrapRingIndex((long) loIdx + bufferSize - count, bufferSize) * Byte.BYTES);
             } else {
                 firstValue = Decimals.DECIMAL8_NULL;
             }

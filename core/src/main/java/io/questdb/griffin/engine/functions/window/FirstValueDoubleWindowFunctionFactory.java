@@ -104,6 +104,7 @@ public class FirstValueDoubleWindowFunctionFactory extends AbstractWindowFunctio
                     windowContext.getFramingMode() == WindowExpression.FRAMING_RANGE,
                     windowContext.getPartitionByRecord());
         }
+        validateRowsBounds(windowContext);
 
         return windowContext.isIgnoreNulls() ?
                 this.generateIgnoreNullsFunction(position, args, configuration, windowContext) :
@@ -855,9 +856,6 @@ public class FirstValueDoubleWindowFunctionFactory extends AbstractWindowFunctio
 
         @Override
         public void computeNext(Record record) {
-            if (frameLoBounded) {
-                checkRowsBufferSize(bufferSize);
-            }
             // map stores:
             // 0 - (0-based) index of oldest value [0, bufferSize]
             // 1 - native array start offset (relative to memory address)
@@ -1122,7 +1120,6 @@ public class FirstValueDoubleWindowFunctionFactory extends AbstractWindowFunctio
                 }
                 count++;
             } else {
-                checkRowsBufferSize(bufferSize);
                 double d = arg.getDouble(record);
                 if (firstNotNullIdx != -1 && Numbers.isFinite(buffer.getDouble((long) loIdx * Double.BYTES))) {
                     firstNotNullIdx = -1;
@@ -2012,7 +2009,6 @@ public class FirstValueDoubleWindowFunctionFactory extends AbstractWindowFunctio
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             // map stores:
             // 0 - (0-based) index of oldest value [0, bufferSize]
             // 1 - native array start offset (relative to memory address)
@@ -2487,7 +2483,6 @@ public class FirstValueDoubleWindowFunctionFactory extends AbstractWindowFunctio
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             if (!frameLoBounded && count > (bufferSize - frameSize)) {
                 firstValue = buffer.getDouble(wrapRingIndex((long) loIdx + bufferSize - count, bufferSize) * Double.BYTES);
                 return;

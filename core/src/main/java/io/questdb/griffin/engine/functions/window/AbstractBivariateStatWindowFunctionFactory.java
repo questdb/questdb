@@ -161,6 +161,7 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
                     partitionByRecord
             );
         }
+        validateRowsBounds(windowContext);
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
@@ -942,7 +943,6 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             // map stores:
             // 0 - sumX
             // 1 - sumXX
@@ -1472,14 +1472,13 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             double y = argY.getDouble(record);
             double x = argX.getDouble(record);
 
             double hiX;
             double hiY;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                long hiSlot = wrapRingIndex(loIdx + frameSize - 1, bufferSize);
+                long hiSlot = wrapRingIndex((long) loIdx + frameSize - 1, bufferSize);
                 hiX = buffer.getDouble(hiSlot * SLOT_SIZE);
                 hiY = buffer.getDouble(hiSlot * SLOT_SIZE + Double.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {

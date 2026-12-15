@@ -65,8 +65,8 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
 
-import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.checkRowsBufferSize;
 import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.nextRingIndex;
+import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.validateRowsBounds;
 import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.wrapRingIndex;
 
 /**
@@ -128,6 +128,7 @@ public class FirstValueWindowFunctionFactoryHelper {
                     Numbers.LONG_NULL
             );
         }
+        validateRowsBounds(windowContext);
 
         return windowContext.isIgnoreNulls() ?
                 generateIgnoreNullsFunction(
@@ -1186,9 +1187,6 @@ public class FirstValueWindowFunctionFactoryHelper {
          */
         @Override
         public void computeNext(Record record) {
-            if (frameLoBounded) {
-                checkRowsBufferSize(bufferSize);
-            }
             // map stores:
             // 0 - (0-based) index of oldest value [0, bufferSize]
             // 1 - native array start offset (relative to memory address)
@@ -1523,7 +1521,6 @@ public class FirstValueWindowFunctionFactoryHelper {
                 }
                 count++;
             } else {
-                checkRowsBufferSize(bufferSize);
                 long d = readArgValue(record);
                 if (firstNotNullIdx != -1 && buffer.getLong((long) loIdx * Long.BYTES) != Numbers.LONG_NULL) {
                     firstNotNullIdx = -1;
@@ -2707,7 +2704,6 @@ public class FirstValueWindowFunctionFactoryHelper {
          */
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             // map stores:
             // 0 - (0-based) index of oldest value [0, bufferSize]
             // 1 - native array start offset (relative to memory address)
@@ -3329,7 +3325,6 @@ public class FirstValueWindowFunctionFactoryHelper {
          */
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             if (!frameLoBounded && count > (bufferSize - frameSize)) {
                 firstValue = buffer.getLong(wrapRingIndex((long) loIdx + bufferSize - count, bufferSize) * Long.BYTES);
                 return;

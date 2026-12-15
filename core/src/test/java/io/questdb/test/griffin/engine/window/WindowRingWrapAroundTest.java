@@ -174,6 +174,47 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testOverIntRowsBoundsRejected() throws Exception {
+        assertMemoryLeak(() -> {
+            createTestTable();
+
+            final String[] funcs = {
+                    "avg(d)", "sum(d)", "max(d)", "min(d)", "count(d)", "ksum(d)",
+                    "stddev_samp(d)", "covar_samp(d, d2)",
+                    "first_value(d)", "first_value(d) IGNORE NULLS",
+                    "last_value(d)", "last_value(d) IGNORE NULLS",
+                    "nth_value(d, 1)",
+                    "max(l)", "min(l)", "first_value(l)", "last_value(l)", "nth_value(l, 1)",
+                    "max(dt)", "min(dt)", "first_value(dt)", "last_value(dt)", "nth_value(dt, 1)",
+                    "sum(dec8)", "avg(dec16)", "max(dec32)", "min(dec64)",
+                    "first_value(dec128)", "last_value(dec256)", "nth_value(dec64, 1)",
+            };
+
+            final String[][] invalidFrames = {
+                    {"ROWS BETWEEN 4_294_967_300 PRECEDING AND 3_000_000_000 PRECEDING", "frame start exceeds maximum supported size"},
+                    {"ROWS BETWEEN 4_294_967_300 PRECEDING AND 1_000_000_000 PRECEDING", "frame start exceeds maximum supported size"},
+                    {"ROWS BETWEEN 2_147_483_648 PRECEDING AND CURRENT ROW", "frame start exceeds maximum supported size"},
+                    {"ROWS BETWEEN UNBOUNDED PRECEDING AND 2_147_483_648 PRECEDING", "frame end exceeds maximum supported size"},
+                    {"ROWS BETWEEN UNBOUNDED PRECEDING AND 9_223_372_036_854_775_807 PRECEDING", "frame end exceeds maximum supported size"},
+            };
+
+            for (String fn : funcs) {
+                for (String part : new String[]{"", "PARTITION BY k "}) {
+                    for (String[] frame : invalidFrames) {
+                        final String sql = "SELECT " + fn + " OVER (" + part + "ORDER BY ts " + frame[0] + ") FROM tab";
+                        final int expectedPos = frame[1].startsWith("frame start")
+                                ? sql.indexOf("PRECEDING")
+                                : sql.lastIndexOf("PRECEDING");
+                        assertQuery(sql)
+                                .noLeakCheck()
+                                .fails(expectedPos, frame[1]);
+                    }
+                }
+            }
+        });
+    }
+
     private static void assertDecimalEq(BigDecimal expected, BigDecimal actual, String msg) {
         if (expected == null) {
             Assert.assertNull(msg, actual);

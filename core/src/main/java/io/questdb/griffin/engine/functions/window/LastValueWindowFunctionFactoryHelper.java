@@ -65,9 +65,9 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
 
-import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.checkRowsBufferSize;
 import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.nextRingIndex;
 import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.prevRingIndex;
+import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.validateRowsBounds;
 import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.wrapRingIndex;
 
 /**
@@ -131,6 +131,7 @@ public class LastValueWindowFunctionFactoryHelper {
                     Numbers.LONG_NULL
             );
         }
+        validateRowsBounds(windowContext);
         return windowContext.isIgnoreNulls() ?
                 generateIgnoreNullsFunction(
                         position,
@@ -1267,7 +1268,6 @@ public class LastValueWindowFunctionFactoryHelper {
          */
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
@@ -1758,7 +1758,6 @@ public class LastValueWindowFunctionFactoryHelper {
          */
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             long d = readArgValue(record);
             this.lastValue = this.cacheValue;
             if (d != Numbers.LONG_NULL && frameIncludesCurrentValue) {
@@ -3191,7 +3190,6 @@ public class LastValueWindowFunctionFactoryHelper {
          */
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             // map stores:
             // 0 - (0-based) index of oldest value
             // 1 - native array start offset (relative to memory address)
@@ -3737,7 +3735,6 @@ public class LastValueWindowFunctionFactoryHelper {
          */
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             lastValue = buffer.getLong((long) loIdx * Long.BYTES);
             buffer.putLong((long) loIdx * Long.BYTES, readArgValue(record));
             loIdx = nextRingIndex(loIdx, bufferSize);

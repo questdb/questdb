@@ -135,16 +135,7 @@ public class NthValueDoubleWindowFunctionFactory extends AbstractWindowFunctionF
                     windowContext.getPartitionByRecord()
             );
         }
-        // ROWS frame bounds map to int-sized ring-buffer indices; RANGE uses time deltas
-        // (microseconds/nanoseconds) and only ever participates in long arithmetic.
-        if (windowContext.getFramingMode() == WindowExpression.FRAMING_ROWS) {
-            if (rowsLo != Long.MIN_VALUE && Math.abs(rowsLo) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsLoKindPos(), "frame start exceeds maximum supported size");
-            }
-            if (rowsHi != Long.MAX_VALUE && Math.abs(rowsHi) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsHiKindPos(), "frame end exceeds maximum supported size");
-            }
-        }
+        validateRowsBounds(windowContext);
 
         int framingMode = windowContext.getFramingMode();
         RecordSink partitionBySink = windowContext.getPartitionBySink();
@@ -1109,7 +1100,6 @@ public class NthValueDoubleWindowFunctionFactory extends AbstractWindowFunctionF
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
@@ -1674,7 +1664,6 @@ public class NthValueDoubleWindowFunctionFactory extends AbstractWindowFunctionF
 
         @Override
         public void computeNext(Record record) {
-            checkRowsBufferSize(bufferSize);
             double d = arg.getDouble(record);
 
             long effectiveCount = Math.min(count, bufferSize);
