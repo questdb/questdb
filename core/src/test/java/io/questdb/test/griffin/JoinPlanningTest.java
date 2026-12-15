@@ -1713,6 +1713,67 @@ public class JoinPlanningTest extends AbstractCairoTest {
                         2	20	1	p	null	3
                         2	20	2	q	null	3
                         """);
+                // the LEFT JOIN also runs after a keyed INNER join after the outer join, reading the outer join's record
+                // through it; the INNER join on d.v keeps the rows the outer join NULL-extends for d.v 2 and 3
+                assertKeylessLeftJoin("RIGHT JOIN lp_kl_d d ON a.k = d.k JOIN lp_kl_b b2 ON b2.k = d.v", isFullFat, """
+                        Nested Loop Left Join
+                          filter: a.x>=c.y
+                          outerJoinCheck: true
+                            Hash Join%s
+                              condition: b2.k=d.v
+                                Hash Right Outer Join%s
+                                  condition: d.k=a.k
+                        """.formatted(light, light), """
+k	x	id	s	dk	v
+null	null	null		null	3
+null	null	null		5	2
+2	5	1	p	2	1
+2	20	1	p	2	1
+2	20	2	q	2	1
+                        """);
+                assertKeylessLeftJoin("RIGHT JOIN lp_kl_d d ON a.k = d.k AND a.x > d.v + 5 JOIN lp_kl_b b2 ON b2.k = d.v", isFullFat, """
+                        Nested Loop Left Join
+                          filter: a.x>=c.y
+                          outerJoinCheck: true
+                            Hash Join%s
+                              condition: b2.k=d.v
+                                Hash Right Outer Join%s
+                                  condition: d.k=a.k
+                                  filter: d.v+5<a.x
+                        """.formatted(light, light), """
+k	x	id	s	dk	v
+null	null	null		null	3
+null	null	null		5	2
+2	20	1	p	2	1
+2	20	2	q	2	1
+                        """);
+                // the INNER join on d.k keeps the row the outer join NULL-extends for d.k 2
+                assertKeylessLeftJoin("RIGHT JOIN lp_kl_d d ON a.x < d.v * 10 JOIN lp_kl_b b2 ON b2.k = d.k", isFullFat, """
+                        Nested Loop Left Join
+                          filter: a.x>=c.y
+                          outerJoinCheck: true
+                            Hash Join%s
+                              condition: b2.k=d.k
+                                Nested Loop Right Join
+                                  filter: a.x<d.v*10
+                        """.formatted(light), """
+k	x	id	s	dk	v
+null	null	null		2	0
+2	5	1	p	2	1
+                        """);
+                assertKeylessLeftJoin("FULL JOIN lp_kl_d d ON a.x < d.v * 10 JOIN lp_kl_b b2 ON b2.k = d.k", isFullFat, """
+                        Nested Loop Left Join
+                          filter: a.x>=c.y
+                          outerJoinCheck: true
+                            Hash Join%s
+                              condition: b2.k=d.k
+                                Nested Loop Full Join
+                                  filter: a.x<d.v*10
+                        """.formatted(light), """
+k	x	id	s	dk	v
+null	null	null		2	0
+2	5	1	p	2	1
+                        """);
                 assertKeylessLeftJoin("FULL JOIN lp_kl_d d ON a.x < d.v * 10", isFullFat, """
                         Nested Loop Left Join
                           filter: a.x>=c.y
@@ -1738,13 +1799,17 @@ public class JoinPlanningTest extends AbstractCairoTest {
 
     @Test
     public void testKeylessLeftJoinsAfterNullingJoinReturnsRowsAsWritten() throws Exception {
-        // the inner LIMIT of the reference keeps its LEFT JOIN before the outer join, the other one the WHERE after it
+        // the inner LIMIT of the reference keeps its LEFT JOIN before the outer join, the other one the WHERE after it;
+        // a keyed INNER join after the outer join, which the LEFT JOIN runs after, keeps some of the rows the outer join
+        // NULL-extends
         final String[] leftConditions = {"a.x >= c.y", "a.x IS NULL OR a.x > c.y", "true", "false", "c.id > 1", "a.x > 10", "c.s != 'p' AND a.x IS NOT NULL"};
         final String[] outerConditions = {"a.k = d.k", "a.k = d.k AND a.x > d.v + 5", "a.x < d.v * 10", "d.v > 1", "false"};
         final String[] filters = {"true", "c.id > 1", "c.id IS NULL", "c.s = 'q'", "a.k > 1", "a.k IS NULL", "d.k > 2", "d.v IS NULL", "a.k + c.id > 3", "coalesce(c.id, d.v) > 1", "a.k = d.v"};
+        final String[] tails = {"", " JOIN lp_kl_b b2 ON b2.k = d.v"};
         assertMemoryLeak(() -> {
             createTablesForKeylessLeftJoin();
             int liftedCount = 0;
+            int liftedPastInnerCount = 0;
             int queryCount = 0;
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 for (String table : new String[]{"lp_kl_c", "lp_kl_e"}) {
@@ -1752,17 +1817,24 @@ public class JoinPlanningTest extends AbstractCairoTest {
                         final String left = " FROM lp_kl_a a JOIN lp_kl_b b ON a.k = b.k LEFT JOIN " + table + " c ON " + leftCondition;
                         for (String outerCondition : outerConditions) {
                             for (String joinType : new String[]{"RIGHT", "FULL"}) {
-                                final String outer = " " + joinType + " JOIN lp_kl_d d ON " + outerCondition;
-                                for (String filter : filters) {
-                                    final String actual = "SELECT a.k, a.x, c.id, c.y, c.s, d.k dk, d.v" + left + outer
-                                            + " WHERE " + filter + " ORDER BY k, x, id, dk, v";
-                                    final String reference = "SELECT * FROM (SELECT q.*, d.k dk, d.v FROM (SELECT a.k, a.x, c.id, c.y, c.s" + left + " LIMIT 1_000) q"
-                                            + outer.replace("a.", "q.") + " LIMIT 1_000) WHERE "
-                                            + filter.replace("a.", "").replace("c.", "").replace("d.k", "dk").replace("d.v", "v") + " ORDER BY k, x, id, dk, v";
-                                    compiler.setFullFatJoins((queryCount++ & 1) == 1);
-                                    TestUtils.assertSqlCursors(compiler, sqlExecutionContext, reference, actual, LOG);
-                                    if (getPlanSink(actual).getSink().toString().contains("outerJoinCheck: true")) {
-                                        liftedCount++;
+                                for (String tail : tails) {
+                                    final String outer = " " + joinType + " JOIN lp_kl_d d ON " + outerCondition + tail;
+                                    for (String filter : filters) {
+                                        final String actual = "SELECT a.k, a.x, c.id, c.y, c.s, d.k dk, d.v" + left + outer
+                                                + " WHERE " + filter + " ORDER BY k, x, id, dk, v";
+                                        final String reference = "SELECT * FROM (SELECT q.*, d.k dk, d.v FROM (SELECT a.k, a.x, c.id, c.y, c.s" + left + " LIMIT 1_000) q"
+                                                + outer.replace("a.", "q.") + " LIMIT 1_000) WHERE "
+                                                + filter.replace("a.", "").replace("c.", "").replace("d.k", "dk").replace("d.v", "v") + " ORDER BY k, x, id, dk, v";
+                                        compiler.setFullFatJoins((queryCount++ & 1) == 1);
+                                        TestUtils.assertSqlCursors(compiler, sqlExecutionContext, reference, actual, LOG);
+                                        final String plan = getPlanSink(actual).getSink().toString();
+                                        final int check = plan.indexOf("outerJoinCheck: true");
+                                        if (check >= 0) {
+                                            liftedCount++;
+                                            if (!tail.isEmpty() && check < plan.indexOf("condition: b2.k=d.v")) {
+                                                liftedPastInnerCount++;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1771,6 +1843,85 @@ public class JoinPlanningTest extends AbstractCairoTest {
                 }
             }
             Assert.assertTrue(liftedCount + " of " + queryCount, liftedCount * 4 > queryCount);
+            // half of the queries have the INNER join
+            Assert.assertTrue(liftedPastInnerCount + " of " + queryCount, liftedPastInnerCount * 8 > queryCount);
+        });
+    }
+
+    @Test
+    public void testKeylessLeftJoinRunsAfterInnerJoinsAfterNullingJoin() throws Exception {
+        // the LEFT JOIN runs after the RIGHT JOIN and the keyed INNER joins after it that do not read its input, and
+        // before any other join; the reference keeps it before the RIGHT JOIN behind the LIMIT
+        final String[][] cases = {
+                // two keyed INNER joins
+                {" JOIN lp_kl_b b2 ON b2.k = d.v JOIN lp_kl_b b3 ON b3.k = d.k", """
+                        Nested Loop Left Join
+                          filter: a.x>=c.y
+                          outerJoinCheck: true
+                            Hash Join%s
+                              condition: b3.k=d.k
+                                Hash Join%s
+                                  condition: b2.k=d.v
+                                    Hash Right Outer Join%s
+                        """},
+                // the key of the INNER join reads the input of the LEFT JOIN, on either side
+                {" JOIN lp_kl_b b2 ON b2.k = c.id", """
+                        Hash Join%s
+                          condition: b2.k=c.id
+                            Nested Loop Left Join
+                              filter: a.x>=c.y
+                              outerJoinCheck: true
+                                Hash Right Outer Join%s
+                        """},
+                {" JOIN lp_kl_b b2 ON c.id = b2.k", """
+                        Hash Join%s
+                          condition: b2.k=c.id
+                            Nested Loop Left Join
+                              filter: a.x>=c.y
+                              outerJoinCheck: true
+                                Hash Right Outer Join%s
+                        """},
+                // a key-less CROSS join
+                {" CROSS JOIN lp_kl_b b2", """
+                        Cross Join
+                            Nested Loop Left Join
+                              filter: a.x>=c.y
+                              outerJoinCheck: true
+                                Hash Right Outer Join%s
+                        """},
+                // a later outer join
+                {" JOIN lp_kl_b b2 ON b2.k = d.v LEFT JOIN lp_kl_b b3 ON b3.k = d.k", """
+                        Hash Left Outer Join%s
+                          condition: b3.k=d.k
+                            Nested Loop Left Join
+                              filter: a.x>=c.y
+                              outerJoinCheck: true
+                                Hash Join%s
+                                  condition: b2.k=d.v
+                                    Hash Right Outer Join%s
+                        """}
+        };
+        assertMemoryLeak(() -> {
+            createTablesForKeylessLeftJoin();
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                for (String[] testCase : cases) {
+                    final String tail = testCase[0];
+                    final String actual = "SELECT a.k, a.x, c.id, d.k dk, d.v, b2.k b2k FROM lp_kl_a a JOIN lp_kl_b b ON a.k = b.k"
+                            + " LEFT JOIN lp_kl_c c ON a.x >= c.y RIGHT JOIN lp_kl_d d ON a.k = d.k" + tail + " ORDER BY k, x, id, dk, v, b2k";
+                    final String reference = "SELECT q.k, q.x, q.id, d.k dk, d.v, b2.k b2k FROM (SELECT a.k, a.x, c.id, c.y FROM lp_kl_a a"
+                            + " JOIN lp_kl_b b ON a.k = b.k LEFT JOIN lp_kl_c c ON a.x >= c.y LIMIT 1_000) q RIGHT JOIN lp_kl_d d ON q.k = d.k"
+                            + tail.replace("c.id", "q.id") + " ORDER BY k, x, id, dk, v, b2k";
+                    for (boolean isFullFat : new boolean[]{false, true}) {
+                        final String light = isFullFat ? "" : " Light";
+                        compiler.setFullFatJoins(isFullFat);
+                        TestUtils.assertSqlCursors(compiler, sqlExecutionContext, reference, actual, LOG);
+                        assertQuery(actual)
+                                .noLeakCheck()
+                                .withCompiler(compiler)
+                                .assertsPlanContaining(testCase[1].formatted(light, light, light).indent(8));
+                    }
+                }
+            }
         });
     }
 
@@ -1809,6 +1960,10 @@ public class JoinPlanningTest extends AbstractCairoTest {
             assertQuery(query + "a.k > 0")
                     .noLeakCheck()
                     .assertsPlanNotContaining("outerJoinCheck", "Outer Join");
+            // also when the LEFT JOIN runs after a keyed INNER join after the RIGHT JOIN
+            assertQuery(query.replace("WHERE", "JOIN lp_kl_b b2 ON b2.k = d.v WHERE") + "a.k > 0")
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("outerJoinCheck", "Outer Join");
             // the WHERE drops the rows that either of them NULL-extends
             assertQuery(query + "c.id > 1 ORDER BY k, id, dk")
                     .noLeakCheck()
@@ -1844,6 +1999,39 @@ public class JoinPlanningTest extends AbstractCairoTest {
                             2	2	2
                             2	2	2
                             """);
+            // a WHERE over a sub-query reaches its join after join ordering ran the LEFT JOIN after the keyed INNER join
+            // after the RIGHT JOIN: it drops the rows that the RIGHT JOIN NULL-extends, and those that the LEFT JOIN does
+            // unless it keeps a row with the columns of c alone NULL
+            final String left = "FROM lp_kl_a a JOIN lp_kl_b b ON a.k = b.k LEFT JOIN lp_kl_c c ON a.x >= c.y";
+            final String tail = " RIGHT JOIN lp_kl_d d ON a.k = d.k JOIN lp_kl_b b2 ON b2.k = d.v";
+            final String[][] filters = {
+                    {"p.id > 1", "Cross Join", """
+                            k	id	dk	b2k	ek
+                            2	2	2	1	2
+                            """},
+                    {"p.k + p.id > 2", "Cross Join", """
+                            k	id	dk	b2k	ek
+                            2	1	2	1	2
+                            2	1	2	1	2
+                            2	2	2	1	2
+                            """},
+                    {"coalesce(p.id, p.k) > 1", "Nested Loop Left Join", """
+                            k	id	dk	b2k	ek
+                            2	2	2	1	2
+                            """}
+            };
+            for (String[] filter : filters) {
+                final String actual = "SELECT p.k, p.id, p.dk, p.b2k, e.k ek FROM (SELECT a.k, c.id, d.k dk, b2.k b2k " + left + tail
+                        + ") p RIGHT JOIN lp_kl_b e ON p.k = e.k WHERE " + filter[0] + " ORDER BY id";
+                final String reference = "SELECT p.k, p.id, p.dk, p.b2k, e.k ek FROM (SELECT a.k, a.id, d.k dk, b2.k b2k FROM (SELECT a.k, c.id "
+                        + left + " LIMIT 1_000) a" + tail + " LIMIT 1_000) p RIGHT JOIN lp_kl_b e ON p.k = e.k WHERE " + filter[0] + " ORDER BY id";
+                assertSqlCursors(reference, actual);
+                assertQuery(actual)
+                        .noLeakCheck()
+                        .withPlanContaining(filter[1])
+                        .returns(filter[2]);
+                assertQuery(actual).noLeakCheck().assertsPlanNotContaining("outerJoinCheck", "Outer Join");
+            }
         });
     }
 

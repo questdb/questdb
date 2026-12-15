@@ -61,7 +61,7 @@ import org.jetbrains.annotations.Nullable;
  * Same as HashOuterJoinLightRecordCursorFactory but with added filtering (for non-equality
  * or complex join conditions that use functions).
  */
-public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinRecordCursorFactory {
+public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinRecordCursorFactory implements RightOuterJoinRecordSource {
 
     private final BuildSide buildSide;
     private final int columnSplit;
@@ -212,6 +212,11 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             Misc.free(cursor);
             throw e;
         }
+    }
+
+    @Override
+    public RightOuterJoinRecord getRightOuterJoinRecord() {
+        return cursor != null ? (RightOuterJoinRecord) cursor.getRecord() : null;
     }
 
     @Override

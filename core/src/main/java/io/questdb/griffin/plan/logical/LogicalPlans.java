@@ -812,6 +812,21 @@ public final class LogicalPlans {
     }
 
     /**
+     * The ordered position of the RIGHT or FULL step whose master NULL extension the {@link JoinKind#OUTER_CROSS} or
+     * {@link JoinKind#OUTER_LEFT} step at {@code position} reads, see {@link JoinKind#isMasterNullExtensionRead}: the
+     * step before it, past the INNER steps between an OUTER LEFT step and its outer step.
+     */
+    public static int masterNullingPosition(ObjList<JoinInput> ordered, int position) {
+        int outer = position - 1;
+        if (ordered.getQuick(position).getJoinType() == JoinKind.OUTER_LEFT) {
+            while (outer > 0 && ordered.getQuick(outer).getJoinType() == JoinKind.INNER) {
+                outer--;
+            }
+        }
+        return outer;
+    }
+
+    /**
      * True when every step of the join emits the rows each row of its master joins next to each other, in its master's
      * order, and they depend on that row alone, however often the join reads it: inner, cross, left outer, ASOF and LT
      * joins, and an UNNEST, with stable expressions. A step with keys other than an ASOF or LT join reads its slave once,

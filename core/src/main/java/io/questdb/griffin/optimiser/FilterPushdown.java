@@ -511,11 +511,31 @@ final class FilterPushdown implements OptimiserPass {
 
     /**
      * The ordered position after which a RIGHT or FULL step NULL-extends the columns of the step at {@code position} as
-     * those of its master: the outer step before an OUTER CROSS or OUTER LEFT step NULL-extends the columns of that
-     * step too.
+     * those of its master: the outer step an OUTER CROSS or OUTER LEFT step reads, see
+     * {@link LogicalPlans#masterNullingPosition}, NULL-extends the columns of that step too.
      */
     private static int masterPosition(ObjList<JoinInput> ordered, int position) {
-        return ordered.getQuick(position).getJoinType().isMasterNullExtensionRead() ? position - 2 : position;
+        return ordered.getQuick(position).getJoinType().isMasterNullExtensionRead()
+                ? LogicalPlans.masterNullingPosition(ordered, position) - 1 : position;
+    }
+
+    /**
+     * The ordered position of the OUTER CROSS or OUTER LEFT step that reads the master NULL extension of the RIGHT or
+     * FULL step at {@code outer}, see {@link LogicalPlans#masterNullingPosition}, or -1 when no step reads it.
+     */
+    private static int masterNullingReader(ObjList<JoinInput> ordered, int outer) {
+        for (int i = outer + 1, n = ordered.size(); i < n; i++) {
+            final JoinKind type = ordered.getQuick(i).getJoinType();
+            if (type.isMasterNullExtensionRead()) {
+                // an OUTER CROSS step directly follows its outer step, see PlanVerifier
+                assert LogicalPlans.masterNullingPosition(ordered, i) == outer : type;
+                return i;
+            }
+            if (type != JoinKind.INNER) {
+                return -1;
+            }
+        }
+        return -1;
     }
 
     /**
@@ -1788,16 +1808,20 @@ final class FilterPushdown implements OptimiserPass {
                 step.dropSlaveNullExtension();
             }
             if (isMasterRejected) {
+                // the reader follows the outer step past INNER steps, so find it while the step is still outer
+                final int readerPosition = masterNullingReader(ordered, i);
                 step.dropMasterNullExtension();
-                final JoinInput next = i + 1 < ordered.size() ? ordered.getQuick(i + 1) : null;
-                if (next != null && next.getJoinType() == JoinKind.OUTER_CROSS) {
-                    next.setJoinType(JoinKind.CROSS);
-                } else if (next != null && next.getJoinType() == JoinKind.OUTER_LEFT) {
-                    next.setJoinType(JoinKind.LEFT_OUTER);
-                    if (firstReadPosition <= i + 1 && i + 1 <= lastReadPosition
-                            && (firstReadPosition == lastReadPosition || isSideRejected(conjunct, i + 1, false))) {
-                        next.dropSlaveNullExtension();
-                        filterReducedStep(next);
+                final JoinInput reader = readerPosition < 0 ? null : ordered.getQuick(readerPosition);
+                if (reader != null && reader.getJoinType() == JoinKind.OUTER_CROSS) {
+                    reader.setJoinType(JoinKind.CROSS);
+                } else if (reader != null) {
+                    reader.setJoinType(JoinKind.LEFT_OUTER);
+                    // the conjunct reads the master side of the outer step, which the reader joins after
+                    assert firstReadPosition <= readerPosition;
+                    if (readerPosition <= lastReadPosition
+                            && (firstReadPosition == lastReadPosition || isSideRejected(conjunct, readerPosition, false))) {
+                        reader.dropSlaveNullExtension();
+                        filterReducedStep(reader);
                     }
                 }
             }

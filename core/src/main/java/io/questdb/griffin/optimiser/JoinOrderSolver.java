@@ -173,7 +173,7 @@ final class JoinOrderSolver implements Mutable {
      * input of the master side of a RIGHT or FULL step joins after that step, see {@link #liftKeylessInputs}:
      * decorrelation, which runs after ordering, adds domain inputs to the join and keys its steps on correlation
      * columns, see {@link CorrelationKeys}, while an {@link JoinKind#OUTER_CROSS} or {@link JoinKind#OUTER_LEFT} step
-     * must directly follow its outer step and hold no key.
+     * must follow its outer step with no other step between, or only INNER steps for the latter, and hold no key.
      */
     void order(JoinPlan join, boolean isTimestampRequired, IntHashSet readColumnIds, boolean isDecorrelated) throws SqlException {
         of(join, join.getGraph(), isTimestampRequired, readColumnIds);
@@ -434,6 +434,16 @@ final class JoinOrderSolver implements Mutable {
         return false;
     }
 
+    private boolean hasOrderingConstraint(int parent, int child) {
+        final IntList constraints = graph.getOrderingConstraints();
+        for (int i = 0, n = constraints.size(); i < n; i += 2) {
+            if (constraints.getQuick(i) == parent && constraints.getQuick(i + 1) == child) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private boolean hasOtherDependencyPath(JoinDependency source, int target) {
         pendingSources.clear();
         final IntHashSet sourceParents = source.getParents();
@@ -544,6 +554,29 @@ final class JoinOrderSolver implements Mutable {
                 }
             }
         }
+        return true;
+    }
+
+    /**
+     * True when the key-less LEFT input {@code source}, which {@link #isLiftable} lifts past a RIGHT or FULL step, can
+     * also join after the next step of the order, {@code step}: an INNER step, which holds a key, none of whose keys
+     * reads the input. The ordering constraints that order the outer step after the inputs of its master side, and the
+     * steps after the outer step after it, hold for an OUTER LEFT step through the outer step's record. The binder
+     * orders the input before an INNER step only for an ON conjunct of the step that reads the input, a key, or else
+     * one the graph places, which {@link #isLiftable} rejects: an INNER step has no ON residual of its own.
+     */
+    private boolean isLeftLiftedPast(JoinPlan join, int source, int step) {
+        if (joinTypes.getQuick(step) != JoinKind.INNER) {
+            return false;
+        }
+        final ObjList<JoinEquality> keys = dependencies.getQuick(step).getKeys();
+        assert keys.size() > 0 && join.getInputs().getQuick(step).getOnResidual() == null : "INNER step without a key or with an ON residual";
+        for (int k = 0, count = keys.size(); k < count; k++) {
+            if (keys.getQuick(k).getOtherSource(step) == source) {
+                return false;
+            }
+        }
+        assert !hasOrderingConstraint(source, step) : "ON conjunct of an INNER step reads a lifted input";
         return true;
     }
 
@@ -676,9 +709,12 @@ final class JoinOrderSolver implements Mutable {
      * the outer step keeps. Only INNER and CROSS steps may lie between the input and the outer step, and the input must
      * not be the first, see {@link #isLiftable}. A LEFT input stays before a keyed FULL step: that step keeps every
      * master row, so the ON clause would evaluate no less often, and more often for a master row that joins several
-     * rows. Per outer step it lifts the latest such input alone, which reads the outer step's record, and as an
-     * OUTER_CROSS step gates its master, see {@code OuterCrossJoinRecordCursorFactory}, so it must directly follow the
-     * outer step.
+     * rows. Per outer step it lifts the latest such input alone, which reads the outer step's record. An OUTER_CROSS
+     * step gates its master, see {@code OuterCrossJoinRecordCursorFactory}, so it directly follows the outer step. An
+     * OUTER_LEFT step also follows the keyed INNER steps after the outer step that do not read it, as a key-less LEFT
+     * input follows the keyed steps of a join without an outer step, see {@link JoinGraph#getLateInputs}: they read
+     * their master row by row, so the outer step's record describes the row the LEFT step reads, see
+     * {@link #isLeftLiftedPast}.
      */
     private void liftKeylessInputs(JoinPlan join, IntHashSet readColumnIds) {
         for (int outer = 2, n = bestOrder.size(); outer < n; outer++) {
@@ -693,8 +729,12 @@ final class JoinOrderSolver implements Mutable {
                 final JoinKind type = joinTypes.getQuick(source);
                 final boolean isLeft = type == JoinKind.LEFT_OUTER && isLeftLifted && isKeyless(source);
                 if ((type == JoinKind.CROSS || isLeft) && isLiftable(join, source, position, outer, readColumnIds)) {
+                    int target = outer;
+                    while (isLeft && target + 1 < n && isLeftLiftedPast(join, source, bestOrder.getQuick(target + 1))) {
+                        target++;
+                    }
                     bestOrder.removeIndex(position);
-                    bestOrder.insert(outer, source);
+                    bestOrder.insert(target, source);
                     joinTypes.setQuick(source, isLeft ? JoinKind.OUTER_LEFT : JoinKind.OUTER_CROSS);
                     break;
                 }

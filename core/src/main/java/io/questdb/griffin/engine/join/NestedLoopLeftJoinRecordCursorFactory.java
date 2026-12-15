@@ -38,14 +38,16 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Misc;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Nested Loop with filter join.
  * Iterates on master factory in outer loop and on slave factory in inner loop
  * and returns all row pairs matching filter plus all unmatched rows from master factory.
- * With the outer join check, the master's record is the {@link RightOuterJoinRecord} of a RIGHT or FULL join, read
- * directly or through a filter, and each row that join NULL-extended on its master side returns once, with no slave row
- * and without the filter evaluating.
+ * With the outer join check, the join reads the {@link RightOuterJoinRecord} of a RIGHT or FULL join, see
+ * {@link RightOuterJoinRecordSource}, whose master side holds the master of this join: each row that the RIGHT or FULL
+ * join NULL-extended on its master side returns once, with no slave row and without the filter evaluating. The joins
+ * between the two read their masters row by row, so the record describes the master row this join reads.
  */
 public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory {
     private final boolean isOuterJoinChecked;
@@ -59,13 +61,13 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
             int columnSplit,
             @NotNull Function filter,
             @NotNull Record nullRecord,
-            boolean isOuterJoinChecked
+            @Nullable RightOuterJoinRecordSource outerJoin
     ) {
         super(metadata, null, masterFactory, slaveFactory);
         this.filter = filter;
-        this.isOuterJoinChecked = isOuterJoinChecked;
+        this.isOuterJoinChecked = outerJoin != null;
         try {
-            this.cursor = new NestedLoopLeftRecordCursor(columnSplit, filter, nullRecord, isOuterJoinChecked);
+            this.cursor = new NestedLoopLeftRecordCursor(columnSplit, filter, nullRecord, outerJoin);
         } catch (Throwable th) {
             Misc.free(this, th);
             throw th;
@@ -135,17 +137,17 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
     private static class NestedLoopLeftRecordCursor extends AbstractJoinCursor {
         private final Function filter;
         private final JoinSymbolTableSource filterSymbolTableSource;
-        private final boolean isOuterJoinChecked;
+        private final @Nullable RightOuterJoinRecordSource outerJoin;
         private final OuterJoinRecord record;
         private SqlExecutionCircuitBreaker circuitBreaker;
         private boolean isMasterHasNextPending;
         private boolean isMatch;
         private boolean masterHasNext;
-        private RightOuterJoinRecord outerJoinRecord;
+        private @Nullable RightOuterJoinRecord outerJoinRecord;
 
-        public NestedLoopLeftRecordCursor(int columnSplit, Function filter, Record nullRecord, boolean isOuterJoinChecked) {
+        public NestedLoopLeftRecordCursor(int columnSplit, Function filter, Record nullRecord, @Nullable RightOuterJoinRecordSource outerJoin) {
             super(columnSplit);
-            this.isOuterJoinChecked = isOuterJoinChecked;
+            this.outerJoin = outerJoin;
             this.record = new OuterJoinRecord(columnSplit, nullRecord);
             this.filter = filter;
             this.filterSymbolTableSource = new JoinSymbolTableSource(columnSplit);
@@ -177,6 +179,7 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                 if (isMasterHasNextPending) {
                     masterHasNext = masterCursor.hasNext();
+                    assert !masterHasNext || outerJoin == null || outerJoinRecord != null : "master row of an unopened RIGHT or FULL join";
                     if (masterHasNext && outerJoinRecord != null) {
                         final boolean hasMaster = outerJoinRecord.hasMaster();
                         record.hasSlave(hasMaster);
@@ -247,7 +250,9 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
             isMasterHasNextPending = true;
             isMatch = false;
             circuitBreaker = executionContext.getCircuitBreaker();
-            outerJoinRecord = isOuterJoinChecked ? RightOuterJoinRecord.ofCursor(masterCursor) : null;
+            // the master cursor is open, so the RIGHT or FULL join under it opened its cursor unless a gate between the
+            // two holds no row, see RightOuterJoinRecordSource
+            outerJoinRecord = outerJoin != null ? outerJoin.getRightOuterJoinRecord() : null;
             this.masterCursor = masterCursor;
             this.slaveCursor = slaveCursor;
         }

@@ -60,7 +60,7 @@ import static io.questdb.griffin.engine.join.HashOuterJoinFilteredLightRecordCur
  * Same as HashOuterJoinRecordCursorFactory but with added filtering (for non-equality
  * or complex join conditions that use functions).
  */
-public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecordCursorFactory {
+public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecordCursorFactory implements RightOuterJoinRecordSource {
     private final int columnSplit;
     private final JoinSymbolTableSource filterSymbolTableSource;
     private final boolean isFilterPerMasterRow;
@@ -193,6 +193,11 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
             Misc.free(cursor);
             throw e;
         }
+    }
+
+    @Override
+    public RightOuterJoinRecord getRightOuterJoinRecord() {
+        return cursor != null ? (RightOuterJoinRecord) cursor.getRecord() : null;
     }
 
     @Override

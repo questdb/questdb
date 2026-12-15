@@ -51,7 +51,7 @@ import org.jetbrains.annotations.NotNull;
  * Iterates on master factory in outer loop and on slave factory in inner loop
  * and returns all row pairs matching filter plus all unmatched rows from master and slave factory.
  */
-public class NestedLoopFullJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory {
+public class NestedLoopFullJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory implements RightOuterJoinRecordSource {
     private NestedLoopFullRecordCursor cursor;
     private Function filter;
 
@@ -99,6 +99,11 @@ public class NestedLoopFullJoinRecordCursorFactory extends AbstractJoinRecordCur
             Misc.free(cursor);
             throw ex;
         }
+    }
+
+    @Override
+    public RightOuterJoinRecord getRightOuterJoinRecord() {
+        return (RightOuterJoinRecord) cursor.getRecord();
     }
 
     @Override
