@@ -34,6 +34,26 @@ import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
 public class EqBinaryFunctionFactory implements FunctionFactory {
+
+    public static boolean isEqual(BinarySequence lBin, BinarySequence rBin) {
+        if (lBin == rBin) {
+            return true;
+        }
+        if (lBin == null || rBin == null) {
+            return false;
+        }
+        int len = (int) lBin.length();
+        if (len != rBin.length()) {
+            return false;
+        }
+        for (int i = 0; i < len; i++) {
+            if (lBin.byteAt(i) != rBin.byteAt(i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     @Override
     public String getSignature() {
         return "=(UU)";
@@ -56,26 +76,7 @@ public class EqBinaryFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
-            return negated != equals(left.getBin(rec), right.getBin(rec));
-        }
-
-        private static boolean equals(BinarySequence lBin, BinarySequence rBin) {
-            if (lBin == rBin) {
-                return true;
-            }
-            if (lBin == null || rBin == null) {
-                return false;
-            }
-            int len = (int) lBin.length();
-            if (len != rBin.length()) {
-                return false;
-            }
-            for (int i = 0; i < len; i++) {
-                if (lBin.byteAt(i) != rBin.byteAt(i)) {
-                    return false;
-                }
-            }
-            return true;
+            return negated != isEqual(left.getBin(rec), right.getBin(rec));
         }
     }
 }
