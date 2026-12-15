@@ -270,6 +270,12 @@ public class QueryFuzzTest extends AbstractCairoTest {
     // Per-constant chance, in percent, of substituting a bindable literal
     // with a bind variable inside the bind variant.
     private static final int CONSTANT_BIND_PROBABILITY_PCT = 50;
+    // The seeds that a parallel join axis test takes before it fails on a path that none of them met,
+    // see assertAxisCoverage(). About one seed in twenty misses a path of its test, so this many miss
+    // one only when the generator or the planner has lost it, or made it many times rarer.
+    private static final int MAX_AXIS_SEEDS = 6;
+    // The same for the storage axes: a storage shape comes up in the tables of about one seed in three.
+    private static final int MAX_STORAGE_AXIS_SEEDS = 24;
     // Differential queries a shape needs before runFuzz holds it to MIN_ACCEPTED_PCT_PER_SHAPE.
     // Below this count the accepted rate is too noisy to assert on. FuzzConfig's default budget is
     // sized so every shape the run can draw clears this - at the old 100-query default only
@@ -307,6 +313,26 @@ public class QueryFuzzTest extends AbstractCairoTest {
             return 60_000;
         }
     };
+
+    @Test
+    public void testAxisCoverageAddsUpOverSeeds() {
+        // A path that one seed leaves out and another meets is covered, one that every seed leaves out
+        // is not, and a check that adds no path never passes for a covered one.
+        final AxisCoverage coverage = new AxisCoverage();
+        Assert.assertFalse(coverage.isComplete());
+        coverage.add("first", 3);
+        Assert.assertTrue(coverage.isComplete());
+        coverage.add("second", 0);
+        Assert.assertFalse(coverage.isComplete());
+        coverage.add("first", 0);
+        coverage.add("second", 0);
+        Assert.assertFalse(coverage.isComplete());
+        Assert.assertEquals("first 3, second 0", coverage.toString());
+        coverage.add("first", 0);
+        coverage.add("second", 2);
+        Assert.assertTrue(coverage.isComplete());
+        Assert.assertEquals("first 3, second 2", coverage.toString());
+    }
 
     @Test
     public void testBinomialLowerTail() {
@@ -1349,10 +1375,10 @@ public class QueryFuzzTest extends AbstractCairoTest {
     // The parallel join axis tests below pin seeds, and draw every query from the equi-join bands
     // (FuzzConfig.EQUI_JOIN_FOCUS_PROP) rather than one query in ten. The paths each test pins then
     // come up on almost any seed, and no change to the generators of the other shapes moves the
-    // test's queries. Each pinned seed's tables met its test's assertions under eight query streams
-    // other than the seed's own, drawn after the tables were built, so a change to the equi-join
-    // generators, which moves the seed's queries, leaves the test green as a rule; when it does
-    // not, most seeds still meet the assertions, and another one serves.
+    // test's queries. A change to the equi-join or the expression generators does move them, and may
+    // take a rare path off one seed, so a test whose seed misses a path goes on to the next seeds,
+    // see assertAxisCoverage(). The first seed meets every path as a rule, which keeps a test to one
+    // run; pin another one only to make the test faster.
 
     // Pins the first window of the parallel hash join's executions whose builds fan out, at the
     // default cap of a probe frame's 100,000 tuples per task. Frames of two rows and a ring budget of 192 bytes
@@ -1363,12 +1389,13 @@ public class QueryFuzzTest extends AbstractCairoTest {
     // rows with the ordinary plan's.
     @Test
     public void testParallelJoinCapBoundFirstWindowAxis() throws Exception {
-        withSystemProperties(
+        assertAxisCoverage(
+                8919,
+                136_066,
+                MAX_AXIS_SEEDS,
                 new String[][]{
                         {FuzzConfig.QUERIES_PROP, "300"},
                         {FuzzConfig.EQUI_JOIN_FOCUS_PROP, "true"},
-                        {"questdb.fuzz.s0", "8919"},
-                        {"questdb.fuzz.s1", "136066"},
                         {FuzzConfig.PARALLEL_JOIN_FRAMES_PROP, "2"},
                         {FuzzConfig.PARALLEL_JOIN_PROBE_FRAMES_PROP, "0"},
                         {FuzzConfig.PARALLEL_JOIN_RING_PROP, "192"},
@@ -1376,10 +1403,9 @@ public class QueryFuzzTest extends AbstractCairoTest {
                         {FuzzConfig.PARALLEL_JOIN_CAP_PROP, "0"},
                         {FuzzConfig.PARQUET_ROW_GROUP_PROP, "0"},
                 },
-                () -> runQueryFuzz(runner -> Assert.assertTrue(
-                        "cap-bound first windows " + runner.getParallelJoinCapBoundFirstWindowRuns(),
-                        runner.getParallelJoinCapBoundFirstWindowRuns() > 0
-                ))
+                (runner, coverage) -> {
+                    coverage.add("cap-bound first windows", runner.getParallelJoinCapBoundFirstWindowRuns());
+                }
         );
     }
 
@@ -1401,14 +1427,15 @@ public class QueryFuzzTest extends AbstractCairoTest {
     // reads two unfiltered tables (FuzzConfig.EQUI_JOIN_SWAP_PROP), which lets that join swap.
     @Test
     public void testParallelJoinFramePressureAxis() throws Exception {
-        withSystemProperties(
+        assertAxisCoverage(
+                15,
+                240_795,
+                MAX_AXIS_SEEDS,
                 new String[][]{
                         {FuzzConfig.QUERIES_PROP, "300"},
                         {FuzzConfig.EQUI_JOIN_FOCUS_PROP, "true"},
                         {FuzzConfig.EQUI_JOIN_SWAP_PROP, "true"},
                         {FuzzConfig.HASH_JOIN_PROP, "false"},
-                        {"questdb.fuzz.s0", "15"},
-                        {"questdb.fuzz.s1", "240795"},
                         {FuzzConfig.PARALLEL_JOIN_FRAMES_PROP, "2"},
                         {FuzzConfig.PARALLEL_JOIN_PROBE_FRAMES_PROP, "0"},
                         {FuzzConfig.PARALLEL_JOIN_RING_PROP, "192"},
@@ -1416,51 +1443,27 @@ public class QueryFuzzTest extends AbstractCairoTest {
                         {FuzzConfig.PARALLEL_JOIN_CAP_PROP, "1"},
                         {FuzzConfig.PARQUET_ROW_GROUP_PROP, "0"},
                 },
-                () -> runQueryFuzz(runner -> {
-                    final String counts = "aliased " + runner.getParallelJoinAliasedRuns()
-                            + ", single frame window " + runner.getParallelJoinSingleFrameWindowRuns()
-                            + ", narrowed " + runner.getParallelJoinNarrowedWindowRuns()
-                            + ", partial reads " + runner.getParallelJoinPartialReadChecks()
-                            + " (stacked " + runner.getParallelJoinPartialReadStacked()
-                            + ", swapped " + runner.getParallelJoinPartialReadSwapped()
-                            + ", continued " + runner.getParallelJoinPartialReadContinued()
-                            + ", past a first task's head " + runner.getParallelJoinPartialReadHeadContinued() + ")"
-                            + ", stepper copies " + runner.getParallelJoinStepperCopyRuns()
-                            + " (stacked " + runner.getParallelJoinStepperCopyStackedRuns()
-                            + ", swapped " + runner.getParallelJoinStepperCopySwappedRuns()
-                            + " of which stacked " + runner.getParallelJoinStepperCopySwappedStackedRuns()
-                            + ", switched " + runner.getParallelJoinStepperSwitchRuns()
-                            + " of which swapped " + runner.getParallelJoinStepperSwitchSwappedRuns()
-                            + ", in the first pass " + runner.getParallelJoinStepperFirstPassSwitchRuns() + ")"
-                            + ", first reads " + runner.getParallelJoinFirstReadRuns()
-                            + ", wide tuples " + runner.getParallelJoinWideRuns()
-                            + " (stacked " + runner.getParallelJoinWideStackedRuns()
-                            + ", swapped " + runner.getParallelJoinWideSwappedRuns() + ")"
-                            + ", factories executed again " + runner.getParallelJoinReexecutionChecks()
-                            + " (after an execution left part of the way " + runner.getParallelJoinReexecutionAbandoned() + ")";
-                    Assert.assertTrue(counts, runner.getParallelJoinAliasedRuns() > 0);
-                    Assert.assertTrue(counts, runner.getParallelJoinSingleFrameWindowRuns() > 0);
-                    Assert.assertTrue(counts, runner.getParallelJoinNarrowedWindowRuns() > 0);
-                    Assert.assertTrue(counts, runner.getParallelJoinPartialReadStacked() > 0);
-                    Assert.assertTrue(counts, runner.getParallelJoinPartialReadSwapped() > 0);
-                    Assert.assertTrue(counts, runner.getParallelJoinPartialReadContinued() > 0);
-                    Assert.assertTrue(counts, runner.getParallelJoinPartialReadHeadContinued() > 0);
-                    Assert.assertTrue(counts, runner.getParallelJoinStepperCopyRuns() > 0);
-                    Assert.assertTrue(counts, runner.getParallelJoinStepperSwitchRuns() > 0);
-                    // Some queries define their copies as they compile, apart from those that switch.
-                    Assert.assertTrue(counts, runner.getParallelJoinStepperCopyRuns() > runner.getParallelJoinStepperSwitchRuns());
-                    Assert.assertTrue(counts, runner.getParallelJoinStepperCopyStackedRuns() > 0);
-                    Assert.assertTrue(counts, runner.getParallelJoinStepperCopySwappedRuns() > 0);
-                    Assert.assertTrue(counts, runner.getParallelJoinStepperCopySwappedStackedRuns() > 0);
-                    Assert.assertTrue(counts, runner.getParallelJoinStepperFirstPassSwitchRuns() > 0);
-                    Assert.assertTrue(counts, runner.getParallelJoinFirstReadRuns() > 0);
-                    Assert.assertTrue(counts, runner.getParallelJoinWideStackedRuns() > 0);
-                    Assert.assertTrue(counts, runner.getParallelJoinWideSwappedRuns() > 0);
-                    // The factories of the joins ran again, some of them after an execution that
-                    // closed with rows unread.
-                    Assert.assertTrue(counts, runner.getParallelJoinReexecutionChecks() > 0);
-                    Assert.assertTrue(counts, runner.getParallelJoinReexecutionAbandoned() > 0);
-                })
+                (runner, coverage) -> {
+                    coverage.add("aliased", runner.getParallelJoinAliasedRuns());
+                    coverage.add("single frame window", runner.getParallelJoinSingleFrameWindowRuns());
+                    coverage.add("narrowed window", runner.getParallelJoinNarrowedWindowRuns());
+                    coverage.add("stacked partial reads", runner.getParallelJoinPartialReadStacked());
+                    coverage.add("swapped partial reads", runner.getParallelJoinPartialReadSwapped());
+                    coverage.add("continued partial reads", runner.getParallelJoinPartialReadContinued());
+                    coverage.add("partial reads past a first task's head", runner.getParallelJoinPartialReadHeadContinued());
+                    coverage.add("stepper copies", runner.getParallelJoinStepperCopyRuns());
+                    coverage.add("switched stepper copies", runner.getParallelJoinStepperSwitchRuns());
+                    coverage.add("stepper copies defined as the query compiled", runner.getParallelJoinStepperCopyRuns() - runner.getParallelJoinStepperSwitchRuns());
+                    coverage.add("stacked stepper copies", runner.getParallelJoinStepperCopyStackedRuns());
+                    coverage.add("swapped stepper copies", runner.getParallelJoinStepperCopySwappedRuns());
+                    coverage.add("swapped and stacked stepper copies", runner.getParallelJoinStepperCopySwappedStackedRuns());
+                    coverage.add("stepper copies switched to in the first pass", runner.getParallelJoinStepperFirstPassSwitchRuns());
+                    coverage.add("first reads", runner.getParallelJoinFirstReadRuns());
+                    coverage.add("stacked wide tuples", runner.getParallelJoinWideStackedRuns());
+                    coverage.add("swapped wide tuples", runner.getParallelJoinWideSwappedRuns());
+                    coverage.add("factories executed again", runner.getParallelJoinReexecutionChecks());
+                    coverage.add("factories executed again after an execution closed with rows unread", runner.getParallelJoinReexecutionAbandoned());
+                }
         );
     }
 
@@ -1472,12 +1475,13 @@ public class QueryFuzzTest extends AbstractCairoTest {
     // too; every such read returns the rows of the read without the pause.
     @Test
     public void testParallelJoinTimerRearmAxis() throws Exception {
-        withSystemProperties(
+        assertAxisCoverage(
+                8919,
+                136_066,
+                MAX_AXIS_SEEDS,
                 new String[][]{
                         {FuzzConfig.QUERIES_PROP, "300"},
                         {FuzzConfig.EQUI_JOIN_FOCUS_PROP, "true"},
-                        {"questdb.fuzz.s0", "8919"},
-                        {"questdb.fuzz.s1", "136066"},
                         {FuzzConfig.PARALLEL_JOIN_FRAMES_PROP, "2"},
                         {FuzzConfig.PARALLEL_JOIN_PROBE_FRAMES_PROP, "0"},
                         {FuzzConfig.PARALLEL_JOIN_RING_PROP, "192"},
@@ -1486,21 +1490,14 @@ public class QueryFuzzTest extends AbstractCairoTest {
                         {FuzzConfig.PARQUET_ROW_GROUP_PROP, "0"},
                         {FuzzConfig.HASH_JOIN_BUILD_PROP, "parallel"},
                 },
-                () -> runQueryFuzz(runner -> {
-                    final String counts = "paused reads " + runner.getParallelJoinTimerRearmChecks()
-                            + " (frames after the pause " + runner.getParallelJoinTimerRearmFrames()
-                            + ", continued " + runner.getParallelJoinTimerRearmContinued()
-                            + ", build rounds " + runner.getParallelJoinTimerRearmRounds()
-                            + ", fused GROUP BY builds " + runner.getParallelJoinTimerRearmFusedBuilds()
-                            + ", CROSS JOIN slaves " + runner.getParallelJoinTimerRearmCrossJoinSlaves()
-                            + ", INTERSECT sides " + runner.getParallelJoinTimerRearmIntersectSides() + ")";
-                    Assert.assertTrue(counts, runner.getParallelJoinTimerRearmFrames() > 0);
-                    Assert.assertTrue(counts, runner.getParallelJoinTimerRearmContinued() > 0);
-                    Assert.assertTrue(counts, runner.getParallelJoinTimerRearmRounds() > 0);
-                    Assert.assertTrue(counts, runner.getParallelJoinTimerRearmFusedBuilds() > 0);
-                    Assert.assertTrue(counts, runner.getParallelJoinTimerRearmCrossJoinSlaves() > 0);
-                    Assert.assertTrue(counts, runner.getParallelJoinTimerRearmIntersectSides() > 0);
-                })
+                (runner, coverage) -> {
+                    coverage.add("frames after the pause", runner.getParallelJoinTimerRearmFrames());
+                    coverage.add("continued", runner.getParallelJoinTimerRearmContinued());
+                    coverage.add("build rounds", runner.getParallelJoinTimerRearmRounds());
+                    coverage.add("fused GROUP BY builds", runner.getParallelJoinTimerRearmFusedBuilds());
+                    coverage.add("CROSS JOIN slaves", runner.getParallelJoinTimerRearmCrossJoinSlaves());
+                    coverage.add("INTERSECT sides", runner.getParallelJoinTimerRearmIntersectSides());
+                }
         );
     }
 
@@ -1514,12 +1511,13 @@ public class QueryFuzzTest extends AbstractCairoTest {
     // entries of a host of many cores.
     @Test
     public void testParallelJoinProbeFramesAxis() throws Exception {
-        withSystemProperties(
+        assertAxisCoverage(
+                8919,
+                136_066,
+                MAX_AXIS_SEEDS,
                 new String[][]{
                         {FuzzConfig.QUERIES_PROP, "300"},
                         {FuzzConfig.EQUI_JOIN_FOCUS_PROP, "true"},
-                        {"questdb.fuzz.s0", "8919"},
-                        {"questdb.fuzz.s1", "136066"},
                         {FuzzConfig.PARALLEL_JOIN_FRAMES_PROP, "0"},
                         {FuzzConfig.PARALLEL_JOIN_PROBE_FRAMES_PROP, "2"},
                         {FuzzConfig.PARALLEL_JOIN_RING_PROP, "0"},
@@ -1527,12 +1525,10 @@ public class QueryFuzzTest extends AbstractCairoTest {
                         {FuzzConfig.PARALLEL_JOIN_CAP_PROP, "1"},
                         {FuzzConfig.PARQUET_ROW_GROUP_PROP, "0"},
                 },
-                () -> runQueryFuzz(runner -> {
-                    final String counts = "aliased " + runner.getParallelJoinAliasedRuns()
-                            + ", partial reads " + runner.getParallelJoinPartialReadChecks();
-                    Assert.assertTrue(counts, runner.getParallelJoinAliasedRuns() > 0);
-                    Assert.assertTrue(counts, runner.getParallelJoinPartialReadChecks() > 0);
-                })
+                (runner, coverage) -> {
+                    coverage.add("aliased", runner.getParallelJoinAliasedRuns());
+                    coverage.add("partial reads", runner.getParallelJoinPartialReadChecks());
+                }
         );
     }
 
@@ -1545,20 +1541,20 @@ public class QueryFuzzTest extends AbstractCairoTest {
     // LIMIT under the rows a client reads first, so 600 queries draw several such executions.
     @Test
     public void testParallelJoinFirstReadFormsAxis() throws Exception {
-        withSystemProperties(
+        assertAxisCoverage(
+                8919,
+                136_066,
+                MAX_AXIS_SEEDS,
                 new String[][]{
                         {FuzzConfig.QUERIES_PROP, "600"},
                         {FuzzConfig.EQUI_JOIN_FOCUS_PROP, "true"},
-                        {"questdb.fuzz.s0", "8919"},
-                        {"questdb.fuzz.s1", "136066"},
                         {FuzzConfig.PARALLEL_JOIN_FRAMES_PROP, "2"},
                         {FuzzConfig.PARALLEL_JOIN_PROBE_FRAMES_PROP, "0"},
                         {FuzzConfig.PARQUET_ROW_GROUP_PROP, "0"},
                 },
-                () -> runQueryFuzz(runner -> Assert.assertTrue(
-                        "first-read forms " + runner.getParallelJoinFirstReadFormRuns(),
-                        runner.getParallelJoinFirstReadFormRuns() > 0
-                ))
+                (runner, coverage) -> {
+                    coverage.add("first-read forms", runner.getParallelJoinFirstReadFormRuns());
+                }
         );
     }
 
@@ -1569,20 +1565,20 @@ public class QueryFuzzTest extends AbstractCairoTest {
     // leave a small LIMIT fewer frames to dispatch than the probe has.
     @Test
     public void testParallelJoinLimitFormsAxis() throws Exception {
-        withSystemProperties(
+        assertAxisCoverage(
+                8919,
+                136_066,
+                MAX_AXIS_SEEDS,
                 new String[][]{
                         {FuzzConfig.QUERIES_PROP, "600"},
                         {FuzzConfig.EQUI_JOIN_FOCUS_PROP, "true"},
-                        {"questdb.fuzz.s0", "8919"},
-                        {"questdb.fuzz.s1", "136066"},
                         {FuzzConfig.PARALLEL_JOIN_FRAMES_PROP, "2"},
                         {FuzzConfig.PARALLEL_JOIN_PROBE_FRAMES_PROP, "0"},
                         {FuzzConfig.PARQUET_ROW_GROUP_PROP, "0"},
                 },
-                () -> runQueryFuzz(runner -> Assert.assertTrue(
-                        "LIMIT forms " + runner.getParallelJoinLimitFormRuns(),
-                        runner.getParallelJoinLimitFormRuns() > 0
-                ))
+                (runner, coverage) -> {
+                    coverage.add("LIMIT forms", runner.getParallelJoinLimitFormRuns());
+                }
         );
     }
 
@@ -1594,13 +1590,14 @@ public class QueryFuzzTest extends AbstractCairoTest {
     // entries that the frames of the other queries share.
     @Test
     public void testParallelJoinSingleEntryRingAxis() throws Exception {
-        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 0);
-        withSystemProperties(
+        assertAxisCoverage(
+                8919,
+                136_066,
+                MAX_AXIS_SEEDS,
+                () -> setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 0),
                 new String[][]{
                         {FuzzConfig.QUERIES_PROP, "300"},
                         {FuzzConfig.EQUI_JOIN_FOCUS_PROP, "true"},
-                        {"questdb.fuzz.s0", "8919"},
-                        {"questdb.fuzz.s1", "136066"},
                         {FuzzConfig.PARALLEL_JOIN_FRAMES_PROP, "3"},
                         {FuzzConfig.PARALLEL_JOIN_PROBE_FRAMES_PROP, "0"},
                         {FuzzConfig.PARALLEL_JOIN_RING_PROP, "1"},
@@ -1608,49 +1605,42 @@ public class QueryFuzzTest extends AbstractCairoTest {
                         {FuzzConfig.PARALLEL_JOIN_CAP_PROP, "0"},
                         {FuzzConfig.PARQUET_ROW_GROUP_PROP, "0"},
                 },
-                () -> runQueryFuzz(runner -> {
-                    final String counts = "aliased " + runner.getParallelJoinAliasedRuns()
-                            + ", single frame window " + runner.getParallelJoinSingleFrameWindowRuns()
-                            + ", partial reads " + runner.getParallelJoinPartialReadChecks()
-                            + ", stepper copies swapped and switched " + runner.getParallelJoinStepperSwitchSwappedRuns();
+                (runner, coverage) -> {
                     // A dispatch limit of zero leaves one entry, which no frame shares with another
-                    // in flight.
-                    Assert.assertEquals(counts, 0, runner.getParallelJoinAliasedRuns());
-                    Assert.assertTrue(counts, runner.getParallelJoinSingleFrameWindowRuns() > 0);
-                    Assert.assertTrue(counts, runner.getParallelJoinPartialReadChecks() > 0);
-                    Assert.assertTrue(counts, runner.getParallelJoinStepperSwitchSwappedRuns() > 0);
-                })
+                    // in flight, whatever the seed draws.
+                    Assert.assertEquals("aliased", 0, runner.getParallelJoinAliasedRuns());
+                    coverage.add("single frame window", runner.getParallelJoinSingleFrameWindowRuns());
+                    coverage.add("partial reads", runner.getParallelJoinPartialReadChecks());
+                    coverage.add("stepper copies swapped and switched", runner.getParallelJoinStepperSwitchSwappedRuns());
+                }
         );
     }
 
-    // Pins the storage shapes of the primary tables (see FuzzStorage) under the parallel hash join: a
-    // pinned seed's tables include a non-WAL and a non-partitioned table, column tops, in join keys
+    // Pins the storage shapes of the primary tables (see FuzzStorage) under the parallel hash join: the
+    // seeds' tables include a non-WAL and a non-partitioned table, column tops, in join keys
     // and in Parquet partitions of row groups of four rows, and a dropped column, and the parallel
     // join axis runs the operator over each of them, and the diff-shadow axis compares each with its
-    // plain shadow. The shapes come with the seed's tables, which no query generator draws.
+    // plain shadow. The shapes come with the seed's tables, which no query generator draws. Few seeds
+    // have tables of every shape, so the test may take more seeds than the others.
     @Test
     public void testParallelJoinStorageAxes() throws Exception {
-        withSystemProperties(
+        assertAxisCoverage(
+                127_704,
+                1_707_001,
+                MAX_STORAGE_AXIS_SEEDS,
                 new String[][]{
                         {FuzzConfig.QUERIES_PROP, "600"},
                         {FuzzConfig.EQUI_JOIN_FOCUS_PROP, "true"},
-                        {"questdb.fuzz.s0", "127704"},
-                        {"questdb.fuzz.s1", "1707001"},
                         {FuzzConfig.STORAGE_PROP, "true"},
                         {FuzzConfig.PARQUET_ROW_GROUP_PROP, "4"},
                 },
-                () -> runQueryFuzz(runner -> {
-                    final String counts = "column top keys " + runner.getParallelJoinOverColumnTopKeys()
-                            + ", Parquet column tops " + runner.getParallelJoinOverParquetColumnTops()
-                            + ", non-partitioned " + runner.getParallelJoinOverNonPartitioned()
-                            + ", non-WAL " + runner.getParallelJoinOverNonWal()
-                            + ", dropped columns " + runner.getParallelJoinOverDroppedColumns();
-                    Assert.assertTrue(counts, runner.getParallelJoinOverColumnTopKeys() > 0);
-                    Assert.assertTrue(counts, runner.getParallelJoinOverParquetColumnTops() > 0);
-                    Assert.assertTrue(counts, runner.getParallelJoinOverNonPartitioned() > 0);
-                    Assert.assertTrue(counts, runner.getParallelJoinOverNonWal() > 0);
-                    Assert.assertTrue(counts, runner.getParallelJoinOverDroppedColumns() > 0);
-                })
+                (runner, coverage) -> {
+                    coverage.add("column top keys", runner.getParallelJoinOverColumnTopKeys());
+                    coverage.add("Parquet column tops", runner.getParallelJoinOverParquetColumnTops());
+                    coverage.add("non-partitioned", runner.getParallelJoinOverNonPartitioned());
+                    coverage.add("non-WAL", runner.getParallelJoinOverNonWal());
+                    coverage.add("dropped columns", runner.getParallelJoinOverDroppedColumns());
+                }
         );
     }
 
@@ -1790,6 +1780,52 @@ public class QueryFuzzTest extends AbstractCairoTest {
                 }
             }
         }
+    }
+
+    private void assertAxisCoverage(long s0, long s1, int maxSeeds, String[][] properties, AxisCheck check) throws Exception {
+        assertAxisCoverage(s0, s1, maxSeeds, () -> {
+        }, properties, check);
+    }
+
+    /**
+     * Runs the query fuzz under the given properties on the seed {@code s0}, {@code s1}, then on
+     * {@code s0 + 1}, {@code s1} and so on, until every path that the check adds to the coverage has
+     * come up on one of the seeds, and fails once {@code maxSeeds} seeds leave a path out. A change to
+     * the generators moves the queries of every seed and may take a rare path off one, so a test that
+     * asked a single seed for all of its paths would fail on changes that lose none of them.
+     * <p>
+     * Only a missing path takes another seed: a wrong result, and an assertion that the check makes
+     * itself, fail the test on the seed that meets them. Each seed starts as a test of its own does,
+     * after {@link #tearDown()} and {@link #setUp()}, which drop the last seed's tables and
+     * configuration, so {@code seedSetup} sets the test's own properties for each.
+     */
+    private void assertAxisCoverage(
+            long s0,
+            long s1,
+            int maxSeeds,
+            ThrowingRunnable seedSetup,
+            String[][] properties,
+            AxisCheck check
+    ) throws Exception {
+        final AxisCoverage coverage = new AxisCoverage();
+        final String[][] seededProperties = Arrays.copyOf(properties, properties.length + 2);
+        seededProperties[properties.length + 1] = new String[]{"questdb.fuzz.s1", Long.toString(s1)};
+        for (int i = 0; i < maxSeeds; i++) {
+            if (i > 0) {
+                LOG.info().$("axis paths left out, taking the next seed [seedsRun=").$(i)
+                        .$(", paths=").$safe(coverage.toString())
+                        .I$();
+                tearDown();
+                setUp();
+            }
+            seededProperties[properties.length] = new String[]{"questdb.fuzz.s0", Long.toString(s0 + i)};
+            seedSetup.run();
+            withSystemProperties(seededProperties, () -> runQueryFuzz(runner -> check.check(runner, coverage)));
+            if (coverage.isComplete()) {
+                return;
+            }
+        }
+        Assert.fail("a path that none of " + maxSeeds + " seeds from " + s0 + ", " + s1 + " met: " + coverage);
     }
 
     // Runs a batch of generated queries from several owner fibers at once, each on a context of
@@ -2919,6 +2955,49 @@ public class QueryFuzzTest extends AbstractCairoTest {
                 // The run's only owner reads every query, so the pass may move the clock that the
                 // query workers share.
                 runner -> runner.enableTimerRearmPass(TIMER_REARM_CLOCK_OFFSET, TIMER_REARM_BREAKER_CONFIGURATION));
+    }
+
+    @FunctionalInterface
+    private interface AxisCheck {
+        void check(QueryRunner runner, AxisCoverage coverage);
+    }
+
+    /**
+     * How often each path that a parallel join axis test pins came up, over all the seeds that the
+     * test has run, see {@link #assertAxisCoverage}.
+     */
+    private static final class AxisCoverage {
+        private final LongList counts = new LongList();
+        private final ObjList<String> paths = new ObjList<>();
+
+        @Override
+        public String toString() {
+            final StringSink sink = new StringSink();
+            for (int i = 0, n = paths.size(); i < n; i++) {
+                sink.put(i > 0 ? ", " : "").put(paths.getQuick(i)).put(' ').put(counts.getQuick(i));
+            }
+            return sink.toString();
+        }
+
+        void add(String path, long count) {
+            final int index = paths.indexOf(path);
+            if (index < 0) {
+                paths.add(path);
+                counts.add(count);
+            } else {
+                counts.setQuick(index, counts.getQuick(index) + count);
+            }
+        }
+
+        // True once every path has come up. A check that added no path covers nothing.
+        boolean isComplete() {
+            for (int i = 0, n = paths.size(); i < n; i++) {
+                if (counts.getQuick(i) <= 0) {
+                    return false;
+                }
+            }
+            return paths.size() > 0;
+        }
     }
 
     @FunctionalInterface
