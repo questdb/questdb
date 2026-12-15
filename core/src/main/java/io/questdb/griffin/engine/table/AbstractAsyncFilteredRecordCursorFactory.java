@@ -102,8 +102,10 @@ public abstract class AbstractAsyncFilteredRecordCursorFactory<T extends AsyncFi
         PageFrameSequence<T> frameSequence = null;
         final int maxNegativeLimit;
         try {
-            cursor = new AsyncFilteredRecordCursor(configuration, filterResources.getFilter(), base.getScanDirection());
-            negativeLimitCursor = new AsyncFilteredNegativeLimitRecordCursor(configuration, base.getScanDirection());
+            // Frames without column data, as a covering index emits, are all listed before the first one is read.
+            final int rampStartRowCount = base.producesMaterializedPageFrames() ? configuration.getSqlPageFrameRampStartRows() : 0;
+            cursor = new AsyncFilteredRecordCursor(configuration, base.getScanDirection(), workerCount, rampStartRowCount);
+            negativeLimitCursor = new AsyncFilteredNegativeLimitRecordCursor(configuration, base.getScanDirection(), workerCount);
             final int columnCount = base.getMetadata().getColumnCount();
             final IntList columnTypes = new IntList(columnCount);
             for (int i = 0; i < columnCount; i++) {
@@ -203,9 +205,30 @@ public abstract class AbstractAsyncFilteredRecordCursorFactory<T extends AsyncFi
         return cursor;
     }
 
+    /**
+     * The page frame tasks the cursor of the first rows may keep in flight when it fetches its next frame.
+     */
+    @TestOnly
+    public int getDispatchLimit() {
+        return cursor.getDispatchLimit();
+    }
+
     @Override
     public @NotNull Function getFilter() {
         return frameSequence.getAtom().getFilter(-1);
+    }
+
+    @TestOnly
+    public PageFrameSequence<T> getFrameSequence() {
+        return frameSequence;
+    }
+
+    /**
+     * The page frame tasks the cursor of the last rows may keep in flight when it fetches its next frame.
+     */
+    @TestOnly
+    public int getNegativeLimitDispatchLimit() {
+        return negativeLimitCursor.getDispatchLimit();
     }
 
     @Override

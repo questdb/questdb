@@ -36,6 +36,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.cairo.sql.async.AdaptiveDispatchLimit;
 import io.questdb.cairo.sql.async.PageFrameReduceTask;
 import io.questdb.cairo.sql.async.PageFrameSequence;
 import io.questdb.log.Log;
@@ -43,9 +44,11 @@ import io.questdb.log.LogFactory;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.Misc;
 import io.questdb.std.NumericException;
+import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Rows;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * Used to handle the LIMIT -N clause with the descending timestamp order case. To do so, this cursor
@@ -70,7 +73,7 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
     // Each read of older rows covers this many times the rows read before it, so the join over the
     // master rows rewinds a logarithmic number of times.
     private static final long ROW_COUNT_GROWTH = 64;
-    private final int dispatchLimit;
+    private final AdaptiveDispatchLimit dispatchLimit;
     // Used for random access: we may have to deserialize Parquet page frame.
     private final PageFrameMemoryPool frameMemoryPool;
     private final boolean hasDescendingOrder;
@@ -111,7 +114,7 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
     private int unreadFrameIndex;
     private long unreadRowLimit;
 
-    public AsyncFilteredNegativeLimitRecordCursor(@NotNull CairoConfiguration configuration, int scanDirection) {
+    public AsyncFilteredNegativeLimitRecordCursor(@NotNull CairoConfiguration configuration, int scanDirection, int workerCount) {
         // close() only frees these once isOpen (set in of()), so a ctor failure must free the
         // already-allocated natives here; build them into locals so the catch can release them.
         PageFrameMemoryRecord record = null;
@@ -127,7 +130,7 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
         this.record = record;
         this.hasDescendingOrder = scanDirection == RecordCursorFactory.SCAN_DIRECTION_BACKWARD;
         this.frameMemoryPool = frameMemoryPool;
-        this.dispatchLimit = configuration.getSqlParallelFilterDispatchLimit();
+        this.dispatchLimit = new AdaptiveDispatchLimit(configuration.getSqlParallelFilterDispatchLimit(), workerCount);
     }
 
     @Override
@@ -141,9 +144,7 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
                             .I$();
 
                     collectOlderFrame(true);
-                    if (frameLimit > -1) {
-                        frameSequence.await();
-                    }
+                    cancelTasks();
                     frameSequence.reset();
                 }
             } finally {
@@ -151,6 +152,11 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
                 isOpen = false;
             }
         }
+    }
+
+    @Override
+    public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+        out.add(frameMemoryPool);
     }
 
     @Override
@@ -263,6 +269,17 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
         return frameSequence.buildInterruptionException();
     }
 
+    /**
+     * Has the workers skip the tasks they did not start, waits for the started ones, and so for the memory they hold.
+     * The frame sequence drops the cancellation when it rewinds.
+     */
+    private void cancelTasks() {
+        if (frameLimit > -1) {
+            frameSequence.cancel(SqlExecutionCircuitBreaker.STATE_OK);
+            frameSequence.await();
+        }
+    }
+
     private void collectOlderFrame(boolean forceCollect) {
         if (olderFrameCursor > -1) {
             frameSequence.collect(olderFrameCursor, forceCollect);
@@ -282,7 +299,7 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
         boolean allFramesActive = true;
         try {
             do {
-                final long cursor = frameSequence.next(dispatchLimit, false);
+                final long cursor = frameSequence.next(nextDispatchLimit(frameSequence.getTaskCount()), false);
                 if (cursor > -1) {
                     PageFrameReduceTask task = frameSequence.getTask(cursor);
                     LOG.debug()
@@ -297,13 +314,14 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
                         throw task.buildError();
                     }
 
-                    // Consider frame sequence status only if we haven't accumulated enough rows.
-                    allFramesActive &= frameSequence.isActive() || rowCount >= rowLimit;
+                    final boolean isFrameActive = frameSequence.isActive();
+                    allFramesActive &= isFrameActive;
                     final DirectLongList frameRows = task.getFilteredRows();
                     final long frameRowCount = frameRows.size();
                     frameIndex = task.getFrameIndex();
+                    dispatchLimit.onFrameCollected(isFrameActive ? frameRowCount : 0, frameSequence.getFrameRowCount(frameIndex));
 
-                    if (frameRowCount > 0 && rowCount < rowLimit + 1 && frameSequence.isActive()) {
+                    if (frameRowCount > 0 && isFrameActive) {
                         final long frameStartRowCount = rowCount;
                         // Copy rows into the buffer.
                         if (hasDescendingOrder) {
@@ -316,13 +334,15 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
                             }
                         }
 
-                        if (rowCount >= rowLimit) {
-                            hasOlderRows = rowCount - frameStartRowCount < frameRowCount || frameIndex < frameLimit;
-                            frameSequence.cancel(SqlExecutionCircuitBreaker.STATE_OK);
-                        }
+                        hasOlderRows = rowCount - frameStartRowCount < frameRowCount || frameIndex < frameLimit;
                     }
 
-                    frameSequence.collect(cursor, false);
+                    final boolean isLimitReached = rowCount >= rowLimit;
+                    frameSequence.collect(cursor, isLimitReached);
+                    if (isLimitReached) {
+                        // The frames past the limit hold no row the query returns, nor an error it reports.
+                        break;
+                    }
                 } else if (cursor == -2) {
                     break; // No frames to filter.
                 } else {
@@ -336,6 +356,7 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
         if (!allFramesActive) {
             throw buildInterruptionException();
         }
+        cancelTasks();
         rowLo = rowIndex;
         rowHi = rows.getCapacity();
     }
@@ -378,7 +399,7 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
         boolean isStopped = false;
         try {
             while (olderFramesLeft > 0) {
-                final long cursor = frameSequence.next(dispatchLimit, false);
+                final long cursor = frameSequence.next();
                 if (cursor > -1) {
                     olderFrameCursor = cursor;
                     olderFramesLeft--;
@@ -421,6 +442,10 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
         return false;
     }
 
+    private int nextDispatchLimit(int taskCount) {
+        return dispatchLimit.get(taskCount, frameSequence.getUpcomingAverageFrameRowCount(dispatchLimit.getInitialLimit()));
+    }
+
     private boolean nextOlderFrameRow() {
         while (olderFrameRowIndex == olderFrameRowHi - olderFrameRowLo) {
             if (!nextOlderFrame()) {
@@ -443,6 +468,7 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
 
     private void reset(long rowLimit) {
         this.rowLimit = rowLimit;
+        dispatchLimit.of(rowLimit);
         frameIndex = -1;
         rowIndex = rows.getCapacity();
         rowLo = rowIndex;
@@ -457,6 +483,14 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
 
     private long untouchedRowLimit(int frame) {
         return hasDescendingOrder ? -1 : frameRowCount(frame);
+    }
+
+    /**
+     * The page frame tasks the cursor may keep in flight when it fetches its next frame.
+     */
+    @TestOnly
+    int getDispatchLimit() {
+        return nextDispatchLimit(AdaptiveDispatchLimit.UNKNOWN_TASK_COUNT);
     }
 
     /**
