@@ -1873,8 +1873,10 @@ impl ParquetUpdater {
         let mut qdb_meta = if let Some(mut target) = self.target_qdb_meta.take() {
             let target_fields = self.parquet_file.schema().fields();
             for (i, col) in target.schema.iter_mut().enumerate() {
-                let col_id =
-                    resolve_column_id(col.id, target_fields.get(i).and_then(|f| f.get_field_info().id));
+                let col_id = resolve_column_id(
+                    col.id,
+                    target_fields.get(i).and_then(|f| f.get_field_info().id),
+                );
                 if col_id >= 0 {
                     col.column_top = self.kept_column_top(col_id);
                 }
@@ -1924,8 +1926,10 @@ impl ParquetUpdater {
             if col.column_type.tag() != ColumnTypeTag::Varchar {
                 continue;
             }
-            let col_id =
-                resolve_column_id(col.id, schema_fields.get(i).and_then(|f| f.get_field_info().id));
+            let col_id = resolve_column_id(
+                col.id,
+                schema_fields.get(i).and_then(|f| f.get_field_info().id),
+            );
             col.ascii = Some(
                 self.varchar_all_ascii
                     .get(&col_id)
@@ -10671,7 +10675,10 @@ mod tests {
         use crate::parquet::qdb_metadata::{QdbMeta, QdbMetaCol};
         use std::collections::HashMap;
 
-        let meta_col = |id: Option<i32>, tag: ColumnTypeTag, column_top: usize, ascii: Option<bool>| QdbMetaCol {
+        let meta_col = |id: Option<i32>,
+                        tag: ColumnTypeTag,
+                        column_top: usize,
+                        ascii: Option<bool>| QdbMetaCol {
             column_type: tag.into_type(),
             column_top,
             format: None,

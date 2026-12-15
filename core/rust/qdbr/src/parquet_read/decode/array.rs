@@ -687,9 +687,7 @@ fn append_array<T: DataPageSlicer>(
         append_array_null(aux_mem, data_mem)?;
         return Ok(0);
     }
-    if max_def_level >= max_rep_level + 2
-        && def_levels.iter().all(|&d| d < max_def_level - 1)
-    {
+    if max_def_level >= max_rep_level + 2 && def_levels.iter().all(|&d| d < max_def_level - 1) {
         return append_array_empty(aux_mem, data_mem, max_rep_level as usize);
     }
 
@@ -1098,7 +1096,9 @@ mod tests {
             let (off3, len3) = aux_entry(3);
             assert_eq!(len3, 16);
             assert_eq!(&bufs.data_vec[off3..off3 + 4], &1u32.to_le_bytes());
-            assert!(f64::from_le_bytes(bufs.data_vec[off3 + 8..off3 + 16].try_into().unwrap()).is_nan());
+            assert!(
+                f64::from_le_bytes(bufs.data_vec[off3 + 8..off3 + 16].try_into().unwrap()).is_nan()
+            );
             // Row 4: [] (empty, shape=[0], 8 bytes)
             let (off4, len4) = aux_entry(4);
             assert_eq!(len4, 8);
@@ -1124,9 +1124,18 @@ mod tests {
             )
             .unwrap();
             assert_eq!(fbufs.aux_vec.len(), 3 * ARRAY_AUX_SIZE);
-            assert_eq!(u64::from_le_bytes(fbufs.aux_vec[8..16].try_into().unwrap()), 0);
-            assert_eq!(u64::from_le_bytes(fbufs.aux_vec[24..32].try_into().unwrap()), 8);
-            assert_eq!(u64::from_le_bytes(fbufs.aux_vec[40..48].try_into().unwrap()), 8);
+            assert_eq!(
+                u64::from_le_bytes(fbufs.aux_vec[8..16].try_into().unwrap()),
+                0
+            );
+            assert_eq!(
+                u64::from_le_bytes(fbufs.aux_vec[24..32].try_into().unwrap()),
+                8
+            );
+            assert_eq!(
+                u64::from_le_bytes(fbufs.aux_vec[40..48].try_into().unwrap()),
+                8
+            );
             assert_eq!(&fbufs.data_vec[..], &[0u8; 16]);
         }
 
