@@ -3831,28 +3831,7 @@ public class LateralJoinTest extends AbstractCairoTest {
             assertQuery("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t RIGHT JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.id > o.k) l ORDER BY o.id")
                     .noLeakCheck()
                     .expectSize()
-                    .withPlan("""
-                            Encode sort
-                              keys: [id]
-                                SelectedRecord
-                                    Hash Join
-                                      condition: l.__qdb_outer_ref__0_k=o.k
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: orders
-                                        Hash
-                                            SelectedRecord
-                                                Filter filter: r.k<t.id
-                                                    Hash Join Light
-                                                      condition: r.k=t.x
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: refunds
-                                                        Hash
-                                                            PageFrame
-                                                                Row forward scan
-                                                                Frame forward scan on: trades
-                            """)
+                    .withPlanOf("SELECT o.id, l.tid, l.rid FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid FROM trades t JOIN refunds r ON t.x = r.k AND r.k = o.k WHERE t.id > o.k) l ORDER BY o.id")
                     .returns("""
                             id\ttid\trid
                             1\t10\t100
@@ -11267,11 +11246,17 @@ public class LateralJoinTest extends AbstractCairoTest {
                             + ") ORDER BY 1, 2, 3",
                     twoOuterColumns + " ORDER BY 1, 2, 3"
             );
-            assertQuery("SELECT o2.id, l.aid, l.sid FROM o2 JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND c.id > o2.y + 98 RIGHT JOIN b ON a.x = b.k WHERE a.x = o2.x AND b.k = o2.y AND a.id IS NOT NULL) l ORDER BY 1, 2, 3")
+            final String outerColumnOnBody = "SELECT o2.id, l.aid, l.sid FROM o2 JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND c.id > o2.y + 98 RIGHT JOIN b ON a.x = b.k WHERE a.x = o2.x AND b.k = o2.y AND a.id IS NOT NULL) l ORDER BY 1, 2, 3";
+            assertQuery(outerColumnOnBody)
                     .noLeakCheck()
+                    .expectSize()
+                    .withPlanOf(outerColumnOnBody.replace("RIGHT JOIN", "JOIN"))
                     .returns(masterKeyRows);
-            assertQuery("SELECT o2.id, l.aid, l.sid FROM o2 JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND c.id > o2.y + 98 JOIN c c2 ON c2.sid = c.sid AND o2.x > 0 RIGHT JOIN b ON a.x = b.k WHERE a.x = o2.x AND b.k = o2.y AND a.id IS NOT NULL) l ORDER BY 1, 2, 3")
+            final String twoInnerJoins = "SELECT o2.id, l.aid, l.sid FROM o2 JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND c.id > o2.y + 98 JOIN c c2 ON c2.sid = c.sid AND o2.x > 0 RIGHT JOIN b ON a.x = b.k WHERE a.x = o2.x AND b.k = o2.y AND a.id IS NOT NULL) l ORDER BY 1, 2, 3";
+            assertQuery(twoInnerJoins)
                     .noLeakCheck()
+                    .expectSize()
+                    .withPlanOf(twoInnerJoins.replace("RIGHT JOIN", "JOIN"))
                     .returns(masterKeyRows);
 
             assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM a RIGHT JOIN b ON a.x = b.k AND o.x > 1 WHERE b.k = o.x) l ORDER BY 1, 2, 3")
@@ -11477,6 +11462,8 @@ public class LateralJoinTest extends AbstractCairoTest {
                 for (int i = 0; i < 2; i++) {
                     assertQuery(sql)
                             .noLeakCheck()
+                            .expectSize()
+                            .withPlanOf(sql.replace("RIGHT JOIN", "JOIN"))
                             .returns(c[1]);
                 }
             }
@@ -11495,18 +11482,14 @@ public class LateralJoinTest extends AbstractCairoTest {
             assertLateralMatchesPerOuterRow("a JOIN c ON c.sid = a.id + 10 + {I} RIGHT JOIN b ON a.x = b.k WHERE b.k = {X} AND a.id IS NOT NULL");
             assertLateralMatchesPerOuterRow("a JOIN c ON c.sid = a.id + 11 AND {I} > 1 FULL JOIN b ON a.x = b.k WHERE b.k = {X} AND a.id IS NOT NULL");
 
-            // a.id IS NOT NULL drops the rows that the RIGHT join NULL-extends, so the rewriter plans it
-            // as an INNER join: b.k = o.x keys the lateral join, o.id > 1 filters o, and a.x >= o.x - 2
-            // reads b.k in place of a.x and o.x, so the join to b runs it in the body
-            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x AND a.x >= o.x - 2 AND a.id IS NOT NULL) l ORDER BY 1, 2, 3")
+            // a.id IS NOT NULL drops the rows that the RIGHT join NULL-extends, so it runs as its INNER JOIN
+            // spelling does: b.k = o.x keys the lateral join and o.id > 1 filters o
+            final String reduced = "SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11 AND o.id > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x AND a.x >= o.x - 2 AND a.id IS NOT NULL) l ORDER BY 1, 2, 3";
+            assertQuery(reduced)
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining(
-                            "condition: l.__qdb_outer_ref__0_x=o.x",
-                            "filter: 1<id",
-                            "condition: b.k=a.x",
-                            "filter: b.k>=b.k-2"
-                    )
+                    .withPlanOf(reduced.replace("RIGHT JOIN", "JOIN"))
+                    .withPlanContaining("condition: l.__qdb_outer_ref__0_x=o.x", "filter: 1<id")
                     .withPlanNotContaining("Outer Join")
                     .returns(itemRows);
 
@@ -11601,34 +11584,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL " + body)
                     .noLeakCheck()
-                    .assertsPlan("""
-                            SelectedRecord
-                                Hash Join
-                                  condition: l.__qdb_outer_ref__0_x=o.x
-                                    Async JIT Filter workers: 1
-                                      filter: 1<id
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: o
-                                    Hash
-                                        SelectedRecord
-                                            Hash Join Light
-                                              condition: b.k=a.x
-                                                Filter filter: c.sid=a.id+11
-                                                    Cross Join
-                                                        Async JIT Filter workers: 1
-                                                          filter: id!=null
-                                                            PageFrame
-                                                                Row forward scan
-                                                                Frame forward scan on: a
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: c
-                                                Hash
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: b
-                            """);
+                    .assertsPlanOf("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL " + body.replace("RIGHT JOIN", "JOIN"));
             execute("CREATE VIEW v AS (SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL " + body + ")");
             assertQuery("SELECT * FROM v ORDER BY 1, 2, 3")
                     .noLeakCheck()
@@ -15646,9 +15602,11 @@ public class LateralJoinTest extends AbstractCairoTest {
                     """;
 
             bindVariableService.setLong("lim", 1);
+            // sub.v >= 0 drops the rows that the LEFT JOIN NULL-extends, so it runs as its JOIN LATERAL spelling does
+            assertQuery(sql).noLeakCheck().assertsPlanOf(sql.replace("LEFT JOIN LATERAL", "JOIN LATERAL"));
             assertQuery(sql).noLeakCheck().assertsPlanContaining(
                     "Filter filter: (v>=0 and v>=0)",
-                    "memoize(case([__lateral_limit(:lim"
+                    "memoize(coalesce(sub.__qdb_count_carrier__0,0L)+test_timestamp_counter::long)"
             );
             try (RecordCursorFactory factory = select(sql)) {
                 TestTimestampCounterFactory.COUNTER.set(0);

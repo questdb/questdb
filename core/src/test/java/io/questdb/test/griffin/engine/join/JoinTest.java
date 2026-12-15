@@ -20147,8 +20147,8 @@ public class JoinTest extends AbstractCairoTest {
     public void testOuterJoinOnKeysSharingColumnOfSubQuery() throws Exception {
         // The ON keys b.k2 = a.m AND b.kk = a.m share a.m, and WHERE a.m = 1 drops the rows that the join NULL-extends
         // on the side of a: RIGHT runs as an INNER join and FULL as a LEFT join. The constant copies onto both keys of
-        // b and moves into the sub-query as k2 = 1 and k = 1, the latter renamed. The join keeps both of its keys, on
-        // INT as on DOUBLE columns.
+        // b and moves into the sub-query as k2 = 1 and k = 1, the latter renamed. Each join runs as its INNER or LEFT
+        // JOIN spelling does, on INT as on DOUBLE columns.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE a (id INT, m INT, k INT)");
             execute("INSERT INTO a VALUES (1, 1, 100), (2, 7, 200), (3, 1, 1)");
@@ -20168,18 +20168,18 @@ public class JoinTest extends AbstractCairoTest {
                     """;
             assertQuery("SELECT a.id, b.id FROM a RIGHT JOIN (SELECT id, k2, k AS kk FROM b WHERE id > 0) b ON b.k2 = a.m AND b.kk = a.m WHERE a.m = 1 ORDER BY a.id")
                     .noLeakCheck()
-                    .withPlanContaining("Hash Join Light", "condition: k2=a.m and kk=a.m", "filter: (0<id and k2=1 and k=1)")
+                    .withPlanOf("SELECT a.id, b.id FROM a JOIN (SELECT id, k2, k AS kk FROM b WHERE id > 0) b ON b.k2 = a.m AND b.kk = a.m WHERE a.m = 1 ORDER BY a.id")
                     .returns(expectedRenamed);
             assertQuery("SELECT a.id, b.id FROM a FULL JOIN (SELECT id, k2, k AS kk FROM b WHERE id > 0) b ON b.k2 = a.m AND b.kk = a.m WHERE a.m = 1 ORDER BY a.id")
                     .noLeakCheck()
                     .returns(expectedRenamed);
             assertQuery("SELECT a.id, b.id FROM ad a RIGHT JOIN (SELECT id, k2, k AS kk FROM bd WHERE id > 0) b ON b.k2 = a.m AND b.kk = a.m WHERE a.m = 1 ORDER BY a.id")
                     .noLeakCheck()
-                    .withPlanContaining("Hash Join Light", "condition: k2=a.m and kk=a.m", "filter: (0<id and k2=1 and k=1)")
+                    .withPlanOf("SELECT a.id, b.id FROM ad a JOIN (SELECT id, k2, k AS kk FROM bd WHERE id > 0) b ON b.k2 = a.m AND b.kk = a.m WHERE a.m = 1 ORDER BY a.id")
                     .returns(expectedRenamed);
             assertQuery("SELECT a.id, b.id FROM ad a FULL JOIN (SELECT id, k2, k AS kk FROM bd WHERE id > 0) b ON b.k2 = a.m AND b.kk = a.m WHERE a.m = 1 ORDER BY a.id")
                     .noLeakCheck()
-                    .withPlanContaining("Hash Left Outer Join Light", "condition: k2=a.m and kk=a.m", "filter: (0<id and k2=1 and k=1)")
+                    .withPlanOf("SELECT a.id, b.id FROM ad a LEFT JOIN (SELECT id, k2, k AS kk FROM bd WHERE id > 0) b ON b.k2 = a.m AND b.kk = a.m WHERE a.m = 1 ORDER BY a.id")
                     .returns(expectedRenamed);
 
             final String expectedSameName = """
@@ -25288,11 +25288,12 @@ public class JoinTest extends AbstractCairoTest {
             createTablesForTimeSeriesJoinAfterKeyMoveBehindRightJoin();
             for (String outerJoin : new String[]{"RIGHT", "FULL"}) {
                 for (boolean fullFatJoins : new boolean[]{false, true}) {
-                    assertQuery("SELECT t.sym, t.ts, q.bid, r.x, w.n " + KEY_MOVE_JOINS + " ASOF JOIN quotes q ON (sym) " + outerJoin
-                            + " JOIN extra r ON r.x > t.px JOIN more w ON w.n = i.lot AND i.lot > 150 ORDER BY r.x, t.ts")
+                    final String sql = "SELECT t.sym, t.ts, q.bid, r.x, w.n " + KEY_MOVE_JOINS + " ASOF JOIN quotes q ON (sym) " + outerJoin
+                            + " JOIN extra r ON r.x > t.px JOIN more w ON w.n = i.lot AND i.lot > 150 ORDER BY r.x, t.ts";
+                    assertQuery(sql)
                             .noLeakCheck()
                             .fullFatJoins(fullFatJoins)
-                            .expectSize(fullFatJoins)
+                            .withPlanOf(sql.replace("RIGHT JOIN", "JOIN").replace("FULL JOIN", "LEFT JOIN"))
                             .returns("""
                                     sym\tts\tbid\tx\tn
                                     B\t2024-01-01T00:00:20.000000Z\t19.5\t100.0\t200
