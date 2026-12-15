@@ -2732,6 +2732,55 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 && isAndKeyword(node.token);
     }
 
+    /**
+     * The page frame scan of a table. {@code LiveViewCompiledPlan} decomposes the shared factory, and a live view has no
+     * LIMIT that would need the tail window of the legacy one.
+     */
+    private static RecordCursorFactory newPageFrameFactory(
+            SqlExecutionContext executionContext,
+            CairoConfiguration configuration,
+            RecordMetadata metadata,
+            PartitionFrameCursorFactory partitionFrameCursorFactory,
+            RowCursorFactory rowCursorFactory,
+            boolean followsOrderByAdvice,
+            @Nullable Function filter,
+            boolean framingSupported,
+            IntList columnIndexes,
+            IntList columnSizeShifts,
+            boolean supportsRandomAccess
+    ) {
+        if (executionContext.isLiveViewCompile()) {
+            return new io.questdb.griffin.engine.table.PageFrameRecordCursorFactory(
+                    configuration,
+                    metadata,
+                    partitionFrameCursorFactory,
+                    rowCursorFactory,
+                    followsOrderByAdvice,
+                    filter,
+                    framingSupported,
+                    columnIndexes,
+                    columnSizeShifts,
+                    supportsRandomAccess,
+                    io.questdb.griffin.engine.table.PageFrameRecordCursorFactory.isTimeFrameScan(
+                            metadata, partitionFrameCursorFactory, rowCursorFactory, framingSupported, columnIndexes, supportsRandomAccess, filter),
+                    false
+            );
+        }
+        return new PageFrameRecordCursorFactory(
+                configuration,
+                metadata,
+                partitionFrameCursorFactory,
+                rowCursorFactory,
+                followsOrderByAdvice,
+                filter,
+                framingSupported,
+                columnIndexes,
+                columnSizeShifts,
+                supportsRandomAccess,
+                false
+        );
+    }
+
     private static boolean matchesScanFilterCopyKind(ExpressionNode node, byte kind) {
         return kind == REMOVE_ANY_SCAN_FILTER_COPY
                 ? node.scanFilterCopyKind != ExpressionNode.SCAN_FILTER_COPY_NONE
@@ -19380,7 +19429,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                             supportsRandomAccess
                                     );
                                 }
-                                return new PageFrameRecordCursorFactory(
+                                return newPageFrameFactory(
+                                        executionContext,
                                         configuration,
                                         queryMeta,
                                         adoptedFrameFactory,
@@ -19390,8 +19440,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         false,
                                         columnIndexes,
                                         columnSizeShifts,
-                                        supportsRandomAccess,
-                                        false
+                                        supportsRandomAccess
                                 );
                             } finally {
                                 Misc.free(symbolFunc);
@@ -19645,7 +19694,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 // the factory owns the frames from the call on, freeing them on its own failure
                 final PartitionFrameCursorFactory adoptedFrameFactory = dfcFactory;
                 dfcFactory = null;
-                return new PageFrameRecordCursorFactory(
+                return newPageFrameFactory(
+                        executionContext,
                         configuration,
                         queryMeta,
                         adoptedFrameFactory,
@@ -19655,8 +19705,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         true,
                         columnIndexes,
                         columnSizeShifts,
-                        supportsRandomAccess,
-                        false
+                        supportsRandomAccess
                 );
             } catch (Throwable e) {
                 Misc.free(dfcFactory);
@@ -19681,7 +19730,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             );
             RowCursorFactory rowCursorFactory = new PageFrameRowCursorFactory(order);
 
-            return new PageFrameRecordCursorFactory(
+            return newPageFrameFactory(
+                    executionContext,
                     configuration,
                     queryMeta,
                     cursorFactory,
@@ -19691,8 +19741,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     true,
                     columnIndexes,
                     columnSizeShifts,
-                    supportsRandomAccess,
-                    false
+                    supportsRandomAccess
             );
         }
 
