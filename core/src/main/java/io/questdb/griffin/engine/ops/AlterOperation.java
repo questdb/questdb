@@ -1093,6 +1093,56 @@ public class AlterOperation extends AbstractOperation implements Mutable {
         }
     }
 
+    public void validateDedupEnable(TableRecordMetadata metadata) {
+        final boolean hasMode = command == SET_DEDUP_ENABLE_WITH_MODE;
+        final int keyColumnIndexesLo = hasMode ? 1 : 0;
+        if (extraInfo.size() <= keyColumnIndexesLo) {
+            throw CairoException.nonCritical().put("invalid dedup enable statement, no dedup keys [table=")
+                    .put(tableToken.getTableName()).put(']');
+        }
+        final int dedupMode = hasMode ? (int) extraInfo.getQuick(0) : TableUtils.DEDUP_MODE_UPSERT;
+        if (dedupMode != TableUtils.DEDUP_MODE_UPSERT && dedupMode != TableUtils.DEDUP_MODE_SKIP) {
+            throw CairoException.nonCritical().put("invalid dedup mode [table=").put(tableToken.getTableName())
+                    .put(", mode=").put(dedupMode).put(']');
+        }
+        dedupKeyColumnIndexes.clear();
+        boolean hasTimestamp = false;
+        final int tsIndex = metadata.getTimestampIndex();
+        final int columnCount = metadata.getColumnCount();
+        for (int i = keyColumnIndexesLo, n = extraInfo.size(); i < n; i++) {
+            final long rawIndex = extraInfo.getQuick(i);
+            if (rawIndex < 0 || rawIndex >= columnCount) {
+                throw CairoException.nonCritical().put("invalid column index to make a dedup key [table=")
+                        .put(tableToken.getTableName()).put(", columnIndex=").put(rawIndex).put(']');
+            }
+            final int colIndex = (int) rawIndex;
+            final int columnType = metadata.getColumnType(colIndex);
+            if (columnType < 0) {
+                throw CairoException.nonCritical().put("invalid column used as deduplicate key, column is dropped [table=")
+                        .put(tableToken.getTableName()).put(", columnIndex=").put(colIndex).put(']');
+            }
+            if (io.questdb.cairo.ColumnType.isArray(columnType)) {
+                throw CairoException.nonCritical().put("deduplicate key column cannot be of ARRAY type [table=")
+                        .put(tableToken.getTableName()).put(", column=").put(metadata.getColumnName(colIndex)).put(']');
+            }
+            if (colIndex == tsIndex) {
+                hasTimestamp = true;
+            }
+            dedupKeyColumnIndexes.add(colIndex);
+        }
+        if (!hasTimestamp) {
+            throw CairoException.nonCritical().put("deduplicate key list must include dedicated timestamp column [table=")
+                    .put(tableToken.getTableName()).put(']');
+        }
+        dedupKeyColumnIndexes.sort();
+        for (int i = 1, n = dedupKeyColumnIndexes.size(); i < n; i++) {
+            if (dedupKeyColumnIndexes.getQuick(i) == dedupKeyColumnIndexes.getQuick(i - 1)) {
+                throw CairoException.nonCritical().put("duplicate column in deduplicate key list [table=")
+                        .put(tableToken.getTableName()).put(']');
+            }
+        }
+    }
+
     private void enableDeduplication(MetadataService svc, boolean hasMode) {
         // SET_DEDUP_ENABLE_WITH_MODE carries the dedup mode ahead of the dedup key writer indexes,
         // SET_DEDUP_ENABLE carries the indexes only and implies UPSERT

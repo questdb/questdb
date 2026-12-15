@@ -4731,11 +4731,6 @@ public class CairoEngine implements Closeable, WriterSource {
             if (metadata.getTtlHoursOrMonths() != 0) {
                 throw CairoException.nonCritical().put("TTL is not supported for Delta tables");
             }
-            for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
-                if (metadata.isDedupKey(i)) {
-                    throw CairoException.nonCritical().put("deduplication is not supported for Delta tables");
-                }
-            }
             TxReader tx = reader.getTxFile();
             for (int i = 0, n = tx.getPartitionCount(); i < n; i++) {
                 final long timestamp = tx.getPartitionTimestampByIndex(i);
@@ -6948,11 +6943,6 @@ public class CairoEngine implements Closeable, WriterSource {
         }
         if (struct.getTtlHoursOrMonths() != 0) {
             throw CairoException.nonCritical().put("TTL is not supported for Delta tables");
-        }
-        for (int i = 0, n = struct.getColumnCount(); i < n; i++) {
-            if (struct.isDedupKey(i)) {
-                throw CairoException.nonCritical().put("deduplication is not supported for Delta tables");
-            }
         }
         if (!isDeltaTableSupported()) {
             throw CairoException.nonCritical().put("Delta table writer is not available");

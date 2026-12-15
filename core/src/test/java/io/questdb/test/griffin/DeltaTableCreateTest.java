@@ -95,11 +95,21 @@ public class DeltaTableCreateTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testDedupRejected() throws Exception {
+    public void testDedupAllowed() throws Exception {
         assertMemoryLeak(() -> {
-            final String sql = "CREATE TABLE d (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY DELTA DEDUP UPSERT KEYS(ts)";
-            assertExceptionNoLeakCheck(sql, sql.indexOf("DEDUP"), "deduplication is not supported on Delta tables");
-            Assert.assertNull(engine.getTableTokenIfExists("d"));
+            execute("CREATE TABLE d (ts TIMESTAMP, k SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY DELTA DEDUP UPSERT KEYS(ts, k)");
+            assertMode("d", TableWriteMode.DELTA_RUNS, true, TableUtils.TABLE_FORMAT_NATIVE);
+            try (TableReader reader = engine.getReader(engine.verifyTableName("d"))) {
+                Assert.assertTrue(reader.getMetadata().isDedupKey(0));
+                Assert.assertTrue(reader.getMetadata().isDedupKey(1));
+                Assert.assertFalse(reader.getMetadata().isDedupKey(2));
+                Assert.assertEquals(TableUtils.DEDUP_MODE_UPSERT, reader.getMetadata().getDedupMode());
+            }
+            execute("CREATE TABLE d_skip (ts TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY DELTA DEDUP SKIP KEYS(ts, k)");
+            assertMode("d_skip", TableWriteMode.DELTA_RUNS, true, TableUtils.TABLE_FORMAT_NATIVE);
+            try (TableReader reader = engine.getReader(engine.verifyTableName("d_skip"))) {
+                Assert.assertEquals(TableUtils.DEDUP_MODE_SKIP, reader.getMetadata().getDedupMode());
+            }
         });
     }
 

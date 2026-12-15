@@ -1738,7 +1738,7 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
         }
 
         @Override
-        public long decodeSubframe(RowGroupBuffers buffers, int rowLo, int rowHi, int maxRows) {
+        public long decodeSubframe(RowGroupBuffers buffers, long rowLo, long rowHi, int maxRows) {
             if (useDefaultLeading) {
                 return PartitionFrameDecoder.super.decodeSubframe(buffers, rowLo, rowHi, maxRows);
             }
@@ -1746,7 +1746,7 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
                 throw CairoException.nonCritical().put("synthetic leading decode failure");
             }
             decodeLeadingCalls++;
-            final int requested = rowHi - rowLo;
+            final int requested = Math.toIntExact(rowHi - rowLo);
             final int survivors = survivorsPerFrame != null ? survivorsPerFrame[activeFrame] : totalRows;
             final int kept = Math.min(survivors, maxRows);
             lastDecodedRows = overrideDecodedRows != Integer.MIN_VALUE ? overrideDecodedRows : kept;
@@ -1756,18 +1756,18 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
                 // Simulate 2:1 dedup until frame end.
                 lastConsumedInput = kept < maxRows ? requested : Math.min(requested, kept * 2);
             }
-            return install(buffers, rowLo, lastDecodedRows);
+            return install(buffers, Math.toIntExact(rowLo), lastDecodedRows);
         }
 
         @Override
-        public long decodeTrailingSubframe(RowGroupBuffers buffers, int rowLo, int rowHi, int maxRows, boolean retainRuns) {
+        public long decodeTrailingSubframe(RowGroupBuffers buffers, long rowLo, long rowHi, int maxRows, boolean retainRuns) {
             decodeTrailingCalls++;
-            final int requested = rowHi - rowLo;
+            final int requested = Math.toIntExact(rowHi - rowLo);
             final int survivors = survivorsPerFrame != null ? survivorsPerFrame[activeFrame] : totalRows;
             final int kept = Math.min(survivors, maxRows);
             lastDecodedRows = kept;
             lastConsumedInput = kept < maxRows ? requested : Math.min(requested, kept * 2);
-            return install(buffers, rowHi - kept, kept);
+            return install(buffers, Math.toIntExact(rowHi - kept), kept);
         }
 
         @Override

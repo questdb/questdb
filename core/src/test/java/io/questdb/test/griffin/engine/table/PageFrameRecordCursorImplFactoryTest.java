@@ -3201,7 +3201,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
         }
 
         @Override
-        public long decodeSubframe(RowGroupBuffers buffers, int rowLo, int rowHi, int maxRows) {
+        public long decodeSubframe(RowGroupBuffers buffers, long rowLo, long rowHi, int maxRows) {
             leadingCalls++;
             if (lastProjectionPairCount == 0) {
                 emptyProjectionLeadingCalls++;
@@ -3209,7 +3209,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                 fullProjectionLeadingCalls++;
             }
             lastMaxRows = maxRows;
-            final int requested = rowHi - rowLo;
+            final int requested = Math.toIntExact(rowHi - rowLo);
             final int total = survivors[activeWindow];
             lastDecodedRows = Math.min(total, maxRows);
             lastConsumedInput = lastDecodedRows < maxRows ? requested : Math.min(requested, lastDecodedRows * 2);

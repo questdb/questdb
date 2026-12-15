@@ -2813,6 +2813,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 if (colIndex < 0) {
                     throw SqlException.position(lexer.lastTokenPosition()).put("deduplicate key column not found [column=").put(columnName).put(']');
                 }
+                if (ColumnType.isArray(tableMetadata.getColumnType(colIndex))) {
+                    throw SqlException.position(lexer.lastTokenPosition()).put("deduplicate key column cannot be of ARRAY type [column=").put(columnName).put(']');
+                }
 
                 if (colIndex == tableMetadata.getTimestampIndex()) {
                     tsIncludedInDedupColumns = true;

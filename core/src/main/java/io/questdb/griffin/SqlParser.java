@@ -5740,9 +5740,6 @@ public class SqlParser {
         }
 
         if (tok != null && (isDedupKeyword(tok) || isDeduplicateKeyword(tok))) {
-            if (builder.getWriteMode() == TableWriteMode.DELTA_RUNS) {
-                throw SqlException.$(lexer.lastTokenPosition(), "deduplication is not supported on Delta tables");
-            }
             if (!builder.isWalEnabled()) {
                 throw SqlException.position(lexer.getPosition()).put("deduplication is possible only on WAL tables");
             }
