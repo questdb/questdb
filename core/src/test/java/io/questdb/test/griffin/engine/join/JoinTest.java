@@ -20865,6 +20865,10 @@ public class JoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .returns("x\ty\tz\n");
+            // the ON clause of c1 cannot wait for c8: the FULL joins between them NULL-extend c1
+            final String forwardOn = sql.replace("c0 CROSS JOIN c1", "c0 JOIN c1 ON c1.k = c8.k").replace(" AND c1.k = c8.k", "");
+            assertExceptionNoLeakCheck(forwardOn, forwardOn.indexOf("ON c1.k = c8.k") + "ON c1.k = ".length(),
+                    "join condition references a table joined later [column=c8.k]");
 
             for (int i = 0; i <= 20; i++) {
                 execute("INSERT INTO a" + i + " VALUES (" + (i % 3) + "), (" + ((i + 1) % 3) + "), (null)");
