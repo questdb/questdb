@@ -1392,6 +1392,7 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
             final long partitionCount = source.getLong(offset);
             offset += Long.BYTES;
             final long loIdx = source.getLong(offset);
+            validateRestoredRingIndex(getName(), loIdx, bufferSize);
             offset += Long.BYTES;
             final long newStartOffset = memory.appendAddressFor(ringBytes) - memory.getPageAddress(0);
             for (int i = 0; i < bufferSize; i++) {

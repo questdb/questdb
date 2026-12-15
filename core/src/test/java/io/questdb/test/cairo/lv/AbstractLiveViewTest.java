@@ -25,37 +25,52 @@
 package io.questdb.test.cairo.lv;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.PartitionGeometry;
+import io.questdb.cairo.Reopenable;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.lv.LiveViewCheckpointContracts;
+import io.questdb.cairo.lv.LiveViewCheckpointFunctionDirectory;
+import io.questdb.cairo.lv.LiveViewCheckpointFunctionRoot;
 import io.questdb.cairo.lv.LiveViewCheckpointGenerationPin;
 import io.questdb.cairo.lv.LiveViewCheckpointLayout;
 import io.questdb.cairo.lv.LiveViewCheckpointLifecycle;
 import io.questdb.cairo.lv.LiveViewCheckpointMetaStore;
+import io.questdb.cairo.lv.LiveViewCheckpointPageRef;
+import io.questdb.cairo.lv.LiveViewCheckpointPartitionMapReader;
 import io.questdb.cairo.lv.LiveViewCheckpointRecoveryPhase;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairMarker;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairRoute;
+import io.questdb.cairo.lv.LiveViewCheckpointRoot;
 import io.questdb.cairo.lv.LiveViewCheckpointRowPositionDeltaReader;
 import io.questdb.cairo.lv.LiveViewCheckpointSegmentDirectoryReader;
+import io.questdb.cairo.lv.LiveViewCheckpointStatePageRef;
+import io.questdb.cairo.lv.LiveViewCheckpointTimelineEntry;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineReader;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineStoreWriter;
 import io.questdb.cairo.lv.LiveViewCompiledPlan;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInMemoryTier;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewRefreshStats;
 import io.questdb.cairo.lv.LiveViewState;
+import io.questdb.cairo.lv.LiveViewStatePageReader;
+import io.questdb.cairo.lv.LiveViewStatePageWriter;
+import io.questdb.cairo.map.MapKey;
+import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.vm.MemoryCARWImpl;
 import io.questdb.cairo.vm.api.MemoryCR;
 import io.questdb.cairo.wal.WalPurgeJob;
 import io.questdb.cairo.wal.WalUtils;
@@ -69,6 +84,7 @@ import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.mp.Job;
 import io.questdb.std.Chars;
 import io.questdb.std.LongList;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
@@ -87,6 +103,7 @@ import org.junit.Before;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
@@ -147,6 +164,22 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
     // tests set: the default count budget allows 5 faulting turns, and the 60s default duration
     // budget about 18 at the capped wait.
     protected static final int RETRY_BACKOFF_WAITS = 64;
+    // The rows of the damaged ring index cases, one commit each: a row of 'a', then one of 'b' a second later. The first
+    // commit alone sits on the base's first day. Every px is 1 modulo 3, so the sum of three of them divides by 3 and
+    // both the variance and the covariance of a full frame are exact.
+    protected static final String[] RING_INDEX_COMMITS = {
+            "('2026-01-01T00:00:00.000000Z', 'a', 1.0, 2.0), ('2026-01-01T00:00:01.000000Z', 'b', 100.0, 7.0)",
+            "('2026-01-02T00:00:00.000000Z', 'a', 4.0, 5.0), ('2026-01-02T00:00:01.000000Z', 'b', 130.0, 3.0)",
+            "('2026-01-02T01:00:00.000000Z', 'a', 1.0, 0.0), ('2026-01-02T01:00:01.000000Z', 'b', 160.0, 1.0)",
+            "('2026-01-02T02:00:00.000000Z', 'a', 7.0, 3.0), ('2026-01-02T02:00:01.000000Z', 'b', 100.0, 9.0)",
+            "('2026-01-02T03:00:00.000000Z', 'a', 10.0, 6.0), ('2026-01-02T03:00:01.000000Z', 'b', 400.0, 2.0)",
+            "('2026-01-02T04:00:00.000000Z', 'a', 4.0, 1.0), ('2026-01-02T04:00:01.000000Z', 'b', 130.0, 8.0)",
+            "('2026-01-02T05:00:00.000000Z', 'a', 13.0, 4.0), ('2026-01-02T05:00:01.000000Z', 'b', 700.0, 4.0)",
+            "('2026-01-02T06:00:00.000000Z', 'a', 1.0, 7.0), ('2026-01-02T06:00:01.000000Z', 'b', 100.0, 5.0)"
+    };
+    // The frame of the damaged ring index cases: a ring of two cells, addressed by the indexes 0 and 1.
+    protected static final String RING_INDEX_FRAME = "PARTITION BY sym ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW";
+    protected static final int RING_INDEX_RING_SIZE = 2;
     // Enough passes for the slowest seed in the suite (the parquet base test, which used 2000
     // when the helper was still copy-pasted). The loop exits as soon as the view leaves the
     // SEEDING state, so a generous bound costs nothing on the tests that converge quickly.
@@ -1018,6 +1051,75 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
     }
 
     /**
+     * Overwrites one 8-byte word of the state page {@code key} holds in the newest root below {@code belowTs}, the way
+     * silent storage corruption would: the data segment keeps its length, and it carries no checksum. Other roots share
+     * the page for as long as the partition gets no rows. {@code functionIndex} counts the view's window functions in
+     * the order a restore reads them. A root's partition map walks its keys in the byte order of their encoding, so of
+     * the keys 'a', 'b' and 'c' a restore reads 'a' first and 'c' last.
+     *
+     * @return the word's value before the overwrite
+     */
+    protected static long overwriteCheckpointStateWord(
+            LiveViewInstance instance,
+            long belowTs,
+            int functionIndex,
+            String key,
+            int word,
+            long bits
+    ) throws IOException {
+        final WindowFunction windowFunction = unwrapWindowFunctions(instance).getQuick(functionIndex);
+        final long[] pageSite = {-1, -1};
+        try (
+                Path dir = checkpointsDir(instance);
+                Path segment = new Path();
+                LiveViewCheckpointMetaStore store = new LiveViewCheckpointMetaStore(configuration);
+                LiveViewCheckpointTimelineReader timeline = new LiveViewCheckpointTimelineReader(configuration);
+                LiveViewCheckpointRoot root = new LiveViewCheckpointRoot(configuration);
+                LiveViewCheckpointFunctionDirectory functions = new LiveViewCheckpointFunctionDirectory(configuration);
+                LiveViewCheckpointFunctionRoot function = new LiveViewCheckpointFunctionRoot(configuration);
+                LiveViewCheckpointPartitionMapReader partitions = new LiveViewCheckpointPartitionMapReader(configuration)
+        ) {
+            store.of(dir);
+            timeline.of(dir);
+            partitions.of(dir);
+            try (LiveViewCheckpointGenerationPin pin = store.pin()) {
+                final LiveViewCheckpointTimelineEntry entry = new LiveViewCheckpointTimelineEntry();
+                Assert.assertTrue("no root below " + belowTs, timeline.predecessor(pin.getTimelineRootRef(), belowTs, entry));
+                root.of(dir, entry.rootRef);
+                final LiveViewCheckpointPageRef ref = new LiveViewCheckpointPageRef();
+                root.getFunctionDirectoryRef(ref);
+                functions.of(dir, ref);
+                Assert.assertTrue(
+                        "the root does not hold " + windowFunction.getName(),
+                        functions.find(windowFunction.checkpointFunctionIdentity().getEncoded(), ref)
+                );
+                function.of(dir, ref);
+                function.getPartitionMapRootRef(ref);
+                partitions.iterateAll(ref, partition -> {
+                    if (Chars.equalsNc(key, partition.getKeyMemory().getStrA(0))) {
+                        final LiveViewCheckpointStatePageRef page = partition.getStatePageRef(0);
+                        Assert.assertTrue("the page ends below the word", (word + 1L) * Long.BYTES <= page.getStoredLength());
+                        pageSite[0] = page.getSegmentId();
+                        pageSite[1] = page.getOffset();
+                    }
+                });
+            }
+            Assert.assertTrue("the root holds no partition of '" + key + "'", pageSite[0] >= 0);
+            LiveViewCheckpointLayout.dataSegmentPath(segment, dir, pageSite[0]);
+            try (RandomAccessFile file = new RandomAccessFile(segment.toString(), "rw")) {
+                // The segment is little-endian, and RandomAccessFile big-endian.
+                final long wordOffset = pageSite[1] + (long) word * Long.BYTES;
+                file.seek(wordOffset);
+                final long oldBits = Long.reverseBytes(file.readLong());
+                Assert.assertNotEquals("the overwrite must change the word", bits, oldBits);
+                file.seek(wordOffset);
+                file.writeLong(Long.reverseBytes(bits));
+                return oldBits;
+            }
+        }
+    }
+
+    /**
      * The generation the superblock of {@code instance}'s checkpoint timeline names.
      */
     protected static long publishedCheckpointGeneration(LiveViewInstance instance) {
@@ -1168,6 +1270,26 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
         return new Path().of(configuration.getDbRoot())
                 .concat(instance.getLiveViewToken())
                 .concat(LiveViewCheckpointLayout.CHECKPOINT_DIR_NAME);
+    }
+
+    private static MapValue createStringKeyValue(WindowFunction function, String key) {
+        final MapKey mapKey = function.getPartitionMap().withKey();
+        mapKey.putStr(key);
+        return mapKey.createValue();
+    }
+
+    // Writes the state image of a bounded ROWS function: the running sums, which fill the words ahead of the row count,
+    // the count itself in the word ahead of the ring index, the index, and the ring with a NaN in every third word.
+    private static void putRingStateImage(MemoryCARWImpl image, int indexWord, long index, int ringWords) {
+        image.jumpTo(0);
+        for (int i = 0; i < indexWord - 1; i++) {
+            image.putDouble(i + 1.25);
+        }
+        image.putLong(ringWords);
+        image.putLong(index);
+        for (int i = 0; i < ringWords; i++) {
+            image.putDouble(i % 3 == 1 ? Double.NaN : i + 100.5);
+        }
     }
 
     private static File retirementQueueFile(LiveViewInstance instance) {
@@ -1662,6 +1784,282 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
     }
 
     /**
+     * Damages the ring index of 'a' in the newest root of a view of {@code call} over {@link #RING_INDEX_FRAME}, after
+     * four of the {@link #RING_INDEX_COMMITS} and over a base that lost its first day, so that only the timeline can
+     * bring the view back. The ring of 'b' follows the ring of 'a' in the function's memory, so {@code index} 2 names a
+     * cell of 'b' and {@code index} -1 the memory ahead of both. The restart must refuse the root, restore from the one
+     * below it and heal the damaged one. Three more commits must print like the plain query, a second restart must
+     * restore the healed timeline as it is, and the last commit must leave {@code rows}.
+     *
+     * @param indexWord where the function's state image holds the ring index, in 8-byte words
+     * @param rows      the view's rows after all the commits
+     */
+    protected void assertCorruptRingIndexFallsBackToPredecessorRoot(
+            String call,
+            int indexWord,
+            long index,
+            String rows
+    ) throws Exception {
+        final String viewSql = "SELECT ts, sym, v FROM lv ORDER BY sym, ts";
+        final String plainSql = "(SELECT ts, sym, " + call + " OVER (" + RING_INDEX_FRAME + ") AS v FROM twin) ORDER BY sym, ts";
+        assertMemoryLeak(() -> {
+            createRingIndexView(call);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                for (int i = 0; i < 4; i++) {
+                    commitToBaseAndTwin(job, RING_INDEX_COMMITS[i]);
+                }
+                execute("ALTER TABLE fx DROP PARTITION LIST '2026-01-01'");
+                driveRefreshToQuiescence(job);
+            }
+            assertNoRefreshFaults("lv");
+            final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+            Assert.assertEquals("one root per commit", 4, checkpointTimelineIds(instance).size());
+            // Four rows went through a ring of two, so its index is back at 0.
+            Assert.assertEquals(0, overwriteCheckpointStateWord(instance, Long.MAX_VALUE, 0, "a", indexWord, index));
+
+            try (LiveViewEventRecorder events = new LiveViewEventRecorder()) {
+                events.start();
+                restartLiveViewsAndRecover();
+                events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RESTORE_FALLBACK);
+                events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED);
+                events.assertNotLogged(LiveViewEvent.RESTART_REBUILD, LiveViewEvent.REBUILD_REFUSED);
+            }
+            assertRestoredFromTimeline("lv");
+            assertViewIsRefreshing();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                for (int i = 4; i < 7; i++) {
+                    commitToBaseAndTwin(job, RING_INDEX_COMMITS[i]);
+                }
+            }
+            assertViewIsRefreshing();
+            assertViewPrintsLikePlain(viewSql, plainSql);
+
+            try (LiveViewEventRecorder events = new LiveViewEventRecorder()) {
+                events.start();
+                restartLiveViewsAndRecover();
+                events.assertNotLogged(LiveViewEvent.CORRUPT_ROOTS_RESTORE_FALLBACK, LiveViewEvent.RESTART_REBUILD);
+            }
+            assertRestoredFromTimeline("lv");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                commitToBaseAndTwin(job, RING_INDEX_COMMITS[7]);
+            }
+            assertViewIsRefreshing();
+            assertQuery(viewSql).noLeakCheck().expectSize().returns(rows);
+            assertViewPrintsLikePlain(viewSql, plainSql);
+        });
+    }
+
+    /**
+     * Damages the ring index of 'a' in the second of four roots of a running view of {@code call} over
+     * {@link #RING_INDEX_FRAME}, then commits rows just above that root. Their repair resumes from it, so it must
+     * refuse the root, rebuild the view from the base and go on from there.
+     */
+    protected void assertLateRowOverRootWithCorruptRingIndexRebuilds(String call, int indexWord) throws Exception {
+        final String viewSql = "SELECT ts, sym, v FROM lv ORDER BY sym, ts";
+        final String plainSql = "(SELECT ts, sym, " + call + " OVER (" + RING_INDEX_FRAME + ") AS v FROM fx) ORDER BY sym, ts";
+        assertMemoryLeak(() -> {
+            createRingIndexView(call);
+            try (
+                    LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1);
+                    LiveViewEventRecorder events = new LiveViewEventRecorder()
+            ) {
+                for (int i = 0; i < 4; i++) {
+                    commitToBaseAndTwin(job, RING_INDEX_COMMITS[i]);
+                }
+                final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                Assert.assertEquals(0, overwriteCheckpointStateWord(instance, ts("2026-01-02T00:30:00.000000Z"), 0, "a", indexWord, RING_INDEX_RING_SIZE));
+
+                events.start();
+                commitToBaseAndTwin(job, "('2026-01-02T00:30:00.000000Z', 'a', 16.0, 3.0), ('2026-01-02T00:30:01.000000Z', 'b', 190.0, 4.0)");
+                events.assertLogged(
+                        LiveViewEvent.O3_RESUME_ANCHOR_RESTORE_FAILED,
+                        "live view checkpoint ROWS ring index out of range [function="
+                                + call.substring(0, call.indexOf('(')) + ", index=2, ringSize=2]"
+                );
+                assertViewIsRefreshing();
+                assertViewPrintsLikePlain(viewSql, plainSql);
+
+                commitToBaseAndTwin(job, RING_INDEX_COMMITS[4]);
+                assertViewIsRefreshing();
+                assertViewPrintsLikePlain(viewSql, plainSql);
+            }
+        });
+    }
+
+    /**
+     * Restores hand-written state images of {@code call} over {@code frame}, whose ring holds {@code ringSize} rows,
+     * straight into the function. Every ring index outside the ring must be refused with the errno a timeline restore
+     * falls back to an older root on; the first and the last index of the ring must restore after those refusals, and
+     * freeze to the image they came from.
+     *
+     * @param indexWord       where the image holds the ring index, in 8-byte words; the map value holds it in the slot
+     *                        of the same number
+     * @param ringWordsPerRow the doubles the ring holds per row
+     */
+    protected void assertRestoreRejectsRingIndexOutOfRange(
+            String call,
+            String frame,
+            int ringSize,
+            int indexWord,
+            int ringWordsPerRow
+    ) throws Exception {
+        final String sql = "SELECT ts, sym, " + call + " OVER (" + frame + ") AS v FROM fx";
+        sqlExecutionContext.setLiveViewCompile(true);
+        try (
+                RecordCursorFactory factory = select(sql, sqlExecutionContext);
+                MemoryCARWImpl image = new MemoryCARWImpl(4096, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT);
+                MemoryCARWImpl frozen = new MemoryCARWImpl(4096, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)
+        ) {
+            final WindowFunction function = LiveViewCheckpointCompiledFunction.soleWindowFunction(factory, sql);
+            ((Reopenable) function).reopen();
+            function.onCheckpointRestoreBegin();
+            // 2^32 is index 0 to a decoder that narrows the word to an int.
+            for (long index : new long[]{Long.MIN_VALUE, -1, ringSize, ringSize + 1, 1L << 32, Long.MAX_VALUE}) {
+                putRingStateImage(image, indexWord, index, ringSize * ringWordsPerRow);
+                try {
+                    function.restoreCheckpointState(
+                            new LiveViewStatePageReader().of(image, 0, image.getAppendOffset()),
+                            0,
+                            createStringKeyValue(function, "k" + index)
+                    );
+                    Assert.fail(sql + " restored the ring index " + index);
+                } catch (CairoException e) {
+                    Assert.assertTrue(sql, e.isCritical());
+                    Assert.assertEquals(sql, CairoException.LV_CHECKPOINT_TIMELINE_INVALID, e.getErrno());
+                    // A sink prints the smallest long, the LONG NULL, as null.
+                    TestUtils.assertEquals(
+                            "live view checkpoint ROWS ring index out of range [function=" + call.substring(0, call.indexOf('('))
+                                    + ", index=" + (index == Long.MIN_VALUE ? "null" : Long.toString(index))
+                                    + ", ringSize=" + ringSize + ']',
+                            e.getFlyweightMessage()
+                    );
+                }
+            }
+            for (long index : new long[]{0, ringSize - 1}) {
+                putRingStateImage(image, indexWord, index, ringSize * ringWordsPerRow);
+                final long length = image.getAppendOffset();
+                function.onCheckpointRestoreBegin();
+                final MapValue value = createStringKeyValue(function, "k");
+                Assert.assertEquals(sql, length, function.restoreCheckpointState(new LiveViewStatePageReader().of(image, 0, length), 0, value));
+                Assert.assertEquals(sql, index, value.getLong(indexWord));
+                frozen.jumpTo(0);
+                final LiveViewStatePageWriter writer = new LiveViewStatePageWriter().of(frozen);
+                Assert.assertEquals(sql, length, writer.freeze(function, value));
+                for (long offset = 0; offset < length; offset += Long.BYTES) {
+                    Assert.assertEquals(sql + " at byte " + offset, image.getLong(offset), frozen.getLong(writer.getPageStart() + offset));
+                }
+            }
+        } finally {
+            sqlExecutionContext.setLiveViewCompile(false);
+        }
+    }
+
+    /**
+     * Damages the ring index of a key that got one row, on the base's first day, and none since: every root shares its
+     * state page, so a restart finds no root to fall back to. Over a complete base the restart must rebuild the view
+     * from it and seal a timeline a second restart restores. When {@code isBaseLossy}, the base has lost that day, and
+     * the restart must stop the view rather than drop the rows it alone still holds.
+     */
+    protected void assertRingIndexCorruptInEveryRoot(String call, int indexWord, boolean isBaseLossy) throws Exception {
+        final String viewSql = "SELECT ts, sym, v FROM lv ORDER BY sym, ts";
+        final String plainSql = "(SELECT ts, sym, " + call + " OVER (" + RING_INDEX_FRAME + ") AS v FROM twin) ORDER BY sym, ts";
+        assertMemoryLeak(() -> {
+            createRingIndexView(call);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                commitToBaseAndTwin(job, RING_INDEX_COMMITS[0] + ", ('2026-01-01T00:00:02.000000Z', 'c', 19.0, 8.0)");
+                for (int i = 1; i < 5; i++) {
+                    commitToBaseAndTwin(job, RING_INDEX_COMMITS[i]);
+                }
+                if (isBaseLossy) {
+                    execute("ALTER TABLE fx DROP PARTITION LIST '2026-01-01'");
+                    driveRefreshToQuiescence(job);
+                }
+            }
+            assertNoRefreshFaults("lv");
+            // One row went through the ring of 'c', so its index is at 1.
+            Assert.assertEquals(1, overwriteCheckpointStateWord(
+                    engine.getLiveViewRegistry().getViewInstance("lv"), Long.MAX_VALUE, 0, "c", indexWord, RING_INDEX_RING_SIZE));
+
+            try (LiveViewEventRecorder events = new LiveViewEventRecorder()) {
+                events.start();
+                restartLiveViewsAndRecover();
+                events.assertLogged(
+                        LiveViewEvent.TIMELINE_RESTORE_FAILED,
+                        "newestRefusal=live view checkpoint ROWS ring index out of range [function="
+                                + call.substring(0, call.indexOf('(')) + ", index=2, ringSize=2]"
+                );
+                events.assertLogged(LiveViewEvent.RESTART_REBUILD);
+                events.assertNotLogged(LiveViewEvent.CORRUPT_ROOTS_RESTORE_FALLBACK);
+                if (isBaseLossy) {
+                    events.assertLogged(LiveViewEvent.REBUILD_REFUSED, "[view=lv, cause=timeline restore failed, ");
+                } else {
+                    events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
+                }
+            }
+
+            final String lateCommit = RING_INDEX_COMMITS[5] + ", ('2026-01-02T04:00:02.000000Z', 'c', 22.0, 2.0)";
+            if (isBaseLossy) {
+                final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                Assert.assertTrue("the refused rebuild must stop the view", instance.isCheckpointRecoveryBlocked());
+                Assert.assertFalse("a stopped view stays valid", instance.isInvalid());
+                assertViewPrintsLikePlain(viewSql, plainSql);
+                // The base alone gets the next commit: the stopped view keeps the rows it had.
+                execute("INSERT INTO fx (ts, sym, px, qty) VALUES " + lateCommit);
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+                }
+                assertViewPrintsLikePlain(viewSql, plainSql);
+                return;
+            }
+
+            assertRebuiltFromAppliedBase("lv");
+            assertViewIsRefreshing();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                commitToBaseAndTwin(job, lateCommit);
+            }
+            assertViewIsRefreshing();
+            assertViewPrintsLikePlain(viewSql, plainSql);
+
+            restartLiveViewsAndRecover();
+            assertRestoredFromTimeline("lv");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                commitToBaseAndTwin(job, RING_INDEX_COMMITS[6] + ", ('2026-01-02T05:00:02.000000Z', 'c', 40.0, 6.0)");
+            }
+            assertViewIsRefreshing();
+            assertViewPrintsLikePlain(viewSql, plainSql);
+        });
+    }
+
+    /**
+     * Asserts the view {@code lv} is valid, not stopped by its recovery, and refreshed without a fault.
+     */
+    protected void assertViewIsRefreshing() {
+        final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+        Assert.assertNotNull(instance);
+        Assert.assertFalse(instance.isInvalid());
+        Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
+        assertNoRefreshFaults("lv");
+    }
+
+    /**
+     * Commits {@code values} to the base {@code fx} and to {@code twin}, a table of the same shape that loses no
+     * partition, and refreshes the live views to quiescence.
+     */
+    protected void commitToBaseAndTwin(LiveViewRefreshJob job, String values) throws Exception {
+        execute("INSERT INTO fx (ts, sym, px, qty) VALUES " + values);
+        execute("INSERT INTO twin (ts, sym, px, qty) VALUES " + values);
+        driveRefreshToQuiescence(job);
+    }
+
+    /**
+     * Creates the base {@code fx} and its {@code twin}, see {@link #commitToBaseAndTwin}.
+     */
+    protected void createBaseAndTwin() throws Exception {
+        execute("CREATE TABLE fx (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE TABLE twin (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+    }
+
+    /**
      * Moves the simulated clock to where the next refresh pass should run: the earliest deadline a
      * view backing off after a faulting turn waits for, or {@link #CLOCK_ADVANCE_MICROS} on when no
      * view is backing off.
@@ -2008,6 +2406,12 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
                 .timestamp("ts")
                 .sizeMayVary()
                 .returns(rows);
+    }
+
+    private void createRingIndexView(String call) throws Exception {
+        createBaseAndTwin();
+        execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS SELECT ts, sym, "
+                + call + " OVER (" + RING_INDEX_FRAME + ") AS v FROM fx");
     }
 
     private LiveViewInstance restoreWitnessInstance(String viewName) {

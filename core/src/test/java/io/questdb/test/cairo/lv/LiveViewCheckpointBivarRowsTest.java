@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.lv.LiveViewCheckpointDependency;
 import io.questdb.cairo.lv.LiveViewCheckpointDependency.NumericConvergence;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairPlan;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.griffin.SqlException;
@@ -58,6 +59,11 @@ import org.junit.Test;
  * half-NULL pair. {@link #testBoundedRowsContinuesBitExactlyAcrossRestart()} proves on
  * tick-like data that every row before and after a restart equals the plain query's bit for
  * bit, which only a restore that carries the five running sums verbatim achieves.
+ * <p>
+ * The ring index is the one word of the image that addresses memory, and the data segments
+ * carry no checksum. {@link #testBoundedRowsRestoreRejectsRingIndexOutOfRange()} and the
+ * {@code *RingIndex*} cases after it prove a restore refuses an index outside the ring, and
+ * that the view recovers from the refusal on every route that restores a root.
  */
 public class LiveViewCheckpointBivarRowsTest extends AbstractLiveViewTest {
 
@@ -71,6 +77,29 @@ public class LiveViewCheckpointBivarRowsTest extends AbstractLiveViewTest {
     private static final String FRAME_LAGGED = "PARTITION BY sym ORDER BY ts ROWS BETWEEN 10 PRECEDING AND 3 PRECEDING";
     private static final String[] FUNCTIONS = {"covar_samp", "covar_pop", "corr"};
     private static final String ISSUE_PROJECTION = "corr(px, qty) OVER (" + FRAME_ISSUE + ") AS c";
+    // The view's rows after all RING_INDEX_COMMITS: the sample covariance of each row and the two
+    // below it of its key, worked out by hand from their px and qty.
+    private static final String RING_INDEX_ROWS = """
+            ts\tsym\tv
+            2026-01-01T00:00:00.000000Z\ta\tnull
+            2026-01-02T00:00:00.000000Z\ta\t4.5
+            2026-01-02T01:00:00.000000Z\ta\t4.0
+            2026-01-02T02:00:00.000000Z\ta\t4.5
+            2026-01-02T03:00:00.000000Z\ta\t13.5
+            2026-01-02T04:00:00.000000Z\ta\t7.5
+            2026-01-02T05:00:00.000000Z\ta\t8.5
+            2026-01-02T06:00:00.000000Z\ta\t-4.5
+            2026-01-01T00:00:01.000000Z\tb\tnull
+            2026-01-02T00:00:01.000000Z\tb\t-60.0
+            2026-01-02T01:00:01.000000Z\tb\t-90.0
+            2026-01-02T02:00:01.000000Z\tb\t-120.0
+            2026-01-02T03:00:01.000000Z\tb\t-390.0
+            2026-01-02T04:00:01.000000Z\tb\t-625.0
+            2026-01-02T05:00:01.000000Z\tb\t-550.0
+            2026-01-02T06:00:01.000000Z\tb\t-465.0
+            """;
+    // Where the state image holds the ring index, in 8-byte words: it follows the five sums and the count.
+    private static final int RING_INDEX_WORD = 6;
     // Distinct ascending seconds per key per commit. Well above every frame width, so the
     // frames fill and the sealed roots carry a warmed-up ring.
     private static final int ROWS_PER_COMMIT = 40;
@@ -196,6 +225,23 @@ public class LiveViewCheckpointBivarRowsTest extends AbstractLiveViewTest {
                                     + "(); incremental snapshot is not supported for this function yet"
                     );
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testBoundedRowsRestoreRejectsRingIndexOutOfRange() throws Exception {
+        assertMemoryLeak(() -> {
+            createBase();
+            for (String fn : FUNCTIONS) {
+                final String call = fn + "(px, qty)";
+                assertRestoreRejectsRingIndexOutOfRange(call, FRAME_CURRENT, 10, RING_INDEX_WORD, 2);
+                assertRestoreRejectsRingIndexOutOfRange(call, FRAME_LAGGED, 10, RING_INDEX_WORD, 2);
+                assertRestoreRejectsRingIndexOutOfRange(call, FRAME_EXCLUDED, 6, RING_INDEX_WORD, 2);
+                // The smallest ring: 0 is its only index.
+                final String frame = "PARTITION BY sym ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW";
+                assertRestoreRejectsRingIndexOutOfRange(call, frame, 1, RING_INDEX_WORD, 2);
+                assertRestoreRejectsRingIndexOutOfRange(call, frame + " EXCLUDE CURRENT ROW", 1, RING_INDEX_WORD, 2);
             }
         });
     }
@@ -336,6 +382,85 @@ public class LiveViewCheckpointBivarRowsTest extends AbstractLiveViewTest {
         });
     }
 
+    @Test
+    public void testCorruptRingIndexFallsBackToPredecessorRoot() throws Exception {
+        // One past the end of the ring of 'a', which is the first cell of the ring of 'b'.
+        assertCorruptRingIndexFallsBackToPredecessorRoot("covar_samp(px, qty)", RING_INDEX_WORD, RING_INDEX_RING_SIZE, RING_INDEX_ROWS);
+    }
+
+    @Test
+    public void testCorruptRingIndexInLastFunctionClearsWhatTheRestoreHolds() throws Exception {
+        // The damage sits in the last partition of the last function, so the refusal comes after
+        // the restore filled two functions, one of them over a RANGE frame, and two rings of the
+        // third. The fallback must clear all of it before it restores the older root.
+        final String projection = """
+                stddev_samp(px) OVER w AS sd,
+                stddev_samp(px) OVER r AS sr,
+                covar_samp(px, qty) OVER w AS cv
+                FROM %s
+                WINDOW w AS (PARTITION BY sym ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW),
+                       r AS (PARTITION BY sym ORDER BY ts RANGE BETWEEN '90' MINUTE PRECEDING AND CURRENT ROW)""";
+        final String viewSql = "SELECT ts, sym, sd, sr, cv FROM lv ORDER BY sym, ts";
+        final String plainSql = "(SELECT ts, sym, " + projection.formatted("twin") + ") ORDER BY sym, ts";
+        assertMemoryLeak(() -> {
+            createBaseAndTwin();
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS SELECT ts, sym, " + projection.formatted("fx"));
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                commitToBaseAndTwin(job, threeKeyRows("2026-01-01T00", 0));
+                for (int i = 0; i < 4; i++) {
+                    commitToBaseAndTwin(job, threeKeyRows("2026-01-02T0" + i, 5 + 5 * i));
+                }
+                execute("ALTER TABLE fx DROP PARTITION LIST '2026-01-01'");
+                driveRefreshToQuiescence(job);
+            }
+            assertNoRefreshFaults("lv");
+            final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+            Assert.assertEquals("covar_samp", unwrapWindowFunctions(instance).getQuick(2).getName());
+            // 25 rows of 'c' went through a ring of two.
+            Assert.assertEquals(1, overwriteCheckpointStateWord(
+                    instance, Long.MAX_VALUE, 2, "c", RING_INDEX_WORD, RING_INDEX_RING_SIZE));
+
+            try (LiveViewEventRecorder events = new LiveViewEventRecorder()) {
+                events.start();
+                restartLiveViewsAndRecover();
+                events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RESTORE_FALLBACK);
+                events.assertLogged(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED);
+                events.assertNotLogged(LiveViewEvent.RESTART_REBUILD, LiveViewEvent.REBUILD_REFUSED);
+            }
+            assertRestoredFromTimeline("lv");
+            assertViewIsRefreshing();
+            assertViewPrintsLikePlain(viewSql, plainSql);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                for (int i = 4; i < 7; i++) {
+                    commitToBaseAndTwin(job, threeKeyRows("2026-01-02T0" + i, 5 + 5 * i));
+                }
+            }
+            assertViewIsRefreshing();
+            assertViewPrintsLikePlain(viewSql, plainSql);
+        });
+    }
+
+    @Test
+    public void testLateRowOverRootWithCorruptRingIndex() throws Exception {
+        assertLateRowOverRootWithCorruptRingIndexRebuilds("covar_samp(px, qty)", RING_INDEX_WORD);
+    }
+
+    @Test
+    public void testNegativeRingIndexFallsBackToPredecessorRoot() throws Exception {
+        // One cell ahead of the ring of 'a', which is the first of the function's memory.
+        assertCorruptRingIndexFallsBackToPredecessorRoot("covar_samp(px, qty)", RING_INDEX_WORD, -1, RING_INDEX_ROWS);
+    }
+
+    @Test
+    public void testRingIndexCorruptInEveryRootRebuildsFromAppliedBase() throws Exception {
+        assertRingIndexCorruptInEveryRoot("covar_samp(px, qty)", RING_INDEX_WORD, false);
+    }
+
+    @Test
+    public void testRingIndexCorruptInEveryRootStopsViewOverLossyBase() throws Exception {
+        assertRingIndexCorruptInEveryRoot("covar_samp(px, qty)", RING_INDEX_WORD, true);
+    }
+
     private static String projection(String frame) {
         final StringBuilder sb = new StringBuilder();
         for (int i = 0; i < FUNCTIONS.length; i++) {
@@ -379,6 +504,23 @@ public class LiveViewCheckpointBivarRowsTest extends AbstractLiveViewTest {
                     sb.append(", ");
                 }
                 sb.append(fn).append("(px, qty) OVER (").append(frame).append(") AS c").append(column++);
+            }
+        }
+        return sb.toString();
+    }
+
+    // Five rows each of 'a', 'b' and 'c', ten minutes apart in the given hour. The values are
+    // integers no two keys share, so every running sum is exact and a ring cell of one key read
+    // for another's changes its output.
+    private static String threeKeyRows(String hour, int firstRow) {
+        final StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 5; i++) {
+            final int row = firstRow + i;
+            for (int k = 0; k < 3; k++) {
+                sb.append(sb.isEmpty() ? "('" : ", ('").append(hour).append(':').append(i).append("0:0").append(k)
+                        .append(".000000Z', '").append((char) ('a' + k)).append("', ")
+                        .append(1_000 * (k + 1) + row * row % 89).append(".0, ")
+                        .append(100 * (k + 1) + row * 7 % 31).append(".0)");
             }
         }
         return sb.toString();

@@ -59,6 +59,11 @@ import org.junit.Test;
  * {@link #testBoundedRowsContinuesBitExactlyAcrossRestart()} proves on tick-like data that
  * every row before and after a restart equals the plain query's bit for bit, which only a
  * restore that carries the running sums verbatim achieves.
+ * <p>
+ * The ring index is the one word of the image that addresses memory, and the data segments
+ * carry no checksum. {@link #testBoundedRowsRestoreRejectsRingIndexOutOfRange()} and the
+ * {@code *RingIndex*} cases after it prove a restore refuses an index outside the ring, and
+ * that the view recovers from the refusal on every route that restores a root.
  */
 public class LiveViewCheckpointStdDevRowsTest extends AbstractLiveViewTest {
 
@@ -71,6 +76,29 @@ public class LiveViewCheckpointStdDevRowsTest extends AbstractLiveViewTest {
     // A high bound below the current row: the value entering the frame comes off the ring.
     private static final String FRAME_LAGGED = "PARTITION BY sym ORDER BY ts ROWS BETWEEN 10 PRECEDING AND 3 PRECEDING";
     private static final String[] FUNCTIONS = {"stddev", "stddev_samp", "stddev_pop", "variance", "var_samp", "var_pop"};
+    // The view's rows after all RING_INDEX_COMMITS: the sample variance of each row and the two
+    // below it of its key, worked out by hand from their px.
+    private static final String RING_INDEX_ROWS = """
+            ts\tsym\tv
+            2026-01-01T00:00:00.000000Z\ta\tnull
+            2026-01-02T00:00:00.000000Z\ta\t4.5
+            2026-01-02T01:00:00.000000Z\ta\t3.0
+            2026-01-02T02:00:00.000000Z\ta\t9.0
+            2026-01-02T03:00:00.000000Z\ta\t21.0
+            2026-01-02T04:00:00.000000Z\ta\t9.0
+            2026-01-02T05:00:00.000000Z\ta\t21.0
+            2026-01-02T06:00:00.000000Z\ta\t39.0
+            2026-01-01T00:00:01.000000Z\tb\tnull
+            2026-01-02T00:00:01.000000Z\tb\t450.0
+            2026-01-02T01:00:01.000000Z\tb\t900.0
+            2026-01-02T02:00:01.000000Z\tb\t900.0
+            2026-01-02T03:00:01.000000Z\tb\t25200.0
+            2026-01-02T04:00:01.000000Z\tb\t27300.0
+            2026-01-02T05:00:01.000000Z\tb\t81300.0
+            2026-01-02T06:00:01.000000Z\tb\t114300.0
+            """;
+    // Where the state image holds the ring index, in 8-byte words: it follows sum, sumSq and count.
+    private static final int RING_INDEX_WORD = 3;
     // Distinct ascending seconds per key per commit. Well above every frame width, so the
     // frames fill and the sealed roots carry a warmed-up ring.
     private static final int ROWS_PER_COMMIT = 40;
@@ -195,6 +223,23 @@ public class LiveViewCheckpointStdDevRowsTest extends AbstractLiveViewTest {
                                     + "(); incremental snapshot is not supported for this function yet"
                     );
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testBoundedRowsRestoreRejectsRingIndexOutOfRange() throws Exception {
+        assertMemoryLeak(() -> {
+            createBase();
+            for (String fn : FUNCTIONS) {
+                final String call = fn + "(px)";
+                assertRestoreRejectsRingIndexOutOfRange(call, FRAME_CURRENT, 10, RING_INDEX_WORD, 1);
+                assertRestoreRejectsRingIndexOutOfRange(call, FRAME_LAGGED, 10, RING_INDEX_WORD, 1);
+                assertRestoreRejectsRingIndexOutOfRange(call, FRAME_EXCLUDED, 6, RING_INDEX_WORD, 1);
+                // The smallest ring: 0 is its only index.
+                final String frame = "PARTITION BY sym ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW";
+                assertRestoreRejectsRingIndexOutOfRange(call, frame, 1, RING_INDEX_WORD, 1);
+                assertRestoreRejectsRingIndexOutOfRange(call, frame + " EXCLUDE CURRENT ROW", 1, RING_INDEX_WORD, 1);
             }
         });
     }
@@ -327,6 +372,33 @@ public class LiveViewCheckpointStdDevRowsTest extends AbstractLiveViewTest {
                 assertRepairResumedFromRoot();
             }
         });
+    }
+
+    @Test
+    public void testCorruptRingIndexFallsBackToPredecessorRoot() throws Exception {
+        // One past the end of the ring of 'a', which is the first cell of the ring of 'b'.
+        assertCorruptRingIndexFallsBackToPredecessorRoot("var_samp(px)", RING_INDEX_WORD, RING_INDEX_RING_SIZE, RING_INDEX_ROWS);
+    }
+
+    @Test
+    public void testLateRowOverRootWithCorruptRingIndex() throws Exception {
+        assertLateRowOverRootWithCorruptRingIndexRebuilds("var_samp(px)", RING_INDEX_WORD);
+    }
+
+    @Test
+    public void testNegativeRingIndexFallsBackToPredecessorRoot() throws Exception {
+        // One cell ahead of the ring of 'a', which is the first of the function's memory.
+        assertCorruptRingIndexFallsBackToPredecessorRoot("var_samp(px)", RING_INDEX_WORD, -1, RING_INDEX_ROWS);
+    }
+
+    @Test
+    public void testRingIndexCorruptInEveryRootRebuildsFromAppliedBase() throws Exception {
+        assertRingIndexCorruptInEveryRoot("var_samp(px)", RING_INDEX_WORD, false);
+    }
+
+    @Test
+    public void testRingIndexCorruptInEveryRootStopsViewOverLossyBase() throws Exception {
+        assertRingIndexCorruptInEveryRoot("var_samp(px)", RING_INDEX_WORD, true);
     }
 
     private static String projection(String frame) {

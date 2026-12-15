@@ -25,6 +25,7 @@
 package io.questdb.test.cairo.lv;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.Reopenable;
 import io.questdb.cairo.TableWriter;
@@ -85,7 +86,9 @@ import java.io.Closeable;
  *     <li>the in-RAM form a repair's scratch overlay uses, {@link LiveViewFunctionSnapshot}.</li>
  * </ul>
  * Sometimes a second restore follows the first at the same point, and sometimes the target is
- * a freshly compiled function rather than the one the previous restore filled. Right after
+ * a freshly compiled function rather than the one the previous restore filled. Ahead of some
+ * restores of a ROWS function, the target gets one partition's state page with a ring index
+ * outside the ring: it must refuse the page, and the restore after it must not notice. Right after
  * every restore each partition's in-RAM image must match the reference's byte for byte, which
  * is the freeze, restore, freeze stability of the codec.
  * <p>
@@ -105,6 +108,9 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
     // classes: BivarStatOverPartitionRangeFrameFunction keeps five sums ahead of them,
     // StdDevOverPartitionRangeFrameFunction and KSumOverPartitionRangeFrameFunction two.
     private static final int[] BIVARIATE_RANGE_SLOTS = {5, 7, 8, 9};
+    // Where the ROWS classes' state pages hold the ring index, in 8-byte words: after five sums
+    // and the row count here, after two sums and the count in STDDEV_RING_INDEX_WORD.
+    private static final int BIVARIATE_RING_INDEX_WORD = 6;
     private static final int FRAME_CURRENT = 0;
     private static final int FRAME_EXCLUDED = 2;
     private static final int FRAME_LAGGED = 1;
@@ -117,6 +123,7 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
     private static final int ROWS_ROUNDS = 4;
     private static final int[] SINGLE_VALUE_RANGE_SLOTS = {2, 4, 5, 6};
     private static final String[] STDDEV_NAMES = {"stddev", "stddev_samp", "stddev_pop", "variance", "var_samp", "var_pop"};
+    private static final int STDDEV_RING_INDEX_WORD = 3;
     private static final String[] SYMBOLS = {"a", "b", "c", "d", "e", "f", "g", "h"};
     // The NULL key's partition id, past every symbol's.
     private static final int NULL_KEY_ID = SYMBOLS.length;
@@ -247,6 +254,22 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
         throw new AssertionError("unexpected partition key " + key);
     }
 
+    /**
+     * A value that is no index of a ring of {@code ringSize} cells: just past its end, just below
+     * zero, anywhere in the long range, or an index of the ring once narrowed to an int.
+     */
+    private static long randomIndexOutsideRing(Rnd rnd, int ringSize) {
+        return switch (rnd.nextInt(4)) {
+            case 0 -> ringSize + rnd.nextInt(4);
+            case 1 -> -1 - rnd.nextInt(4);
+            case 2 -> {
+                final long index = rnd.nextLong();
+                yield index >= 0 && index < ringSize ? index - ringSize : index;
+            }
+            default -> ((1L + rnd.nextInt(1_000)) << 32) + rnd.nextInt(ringSize);
+        };
+    }
+
     private static double randomValue(Rnd rnd, int nullPct) {
         final int draw = rnd.nextInt(100);
         if (draw < nullPct) {
@@ -262,6 +285,41 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
         // Magnitudes from 1e-3 to 1e9 in one partition: the incremental sums keep rounding
         // residue that a fresh summation of the frame would not reproduce.
         return (rnd.nextDouble() - 0.5) * Math.pow(10, rnd.nextInt(13) - 3);
+    }
+
+    /**
+     * Freezes a random partition of {@code reference}, overwrites the page's ring index with a
+     * value outside the ring and requires {@code restored} to refuse the page.
+     */
+    private static void restoreDamagedStatePage(
+            Rnd rnd,
+            WindowFunction reference,
+            WindowFunction restored,
+            MemoryCARWImpl page,
+            int ringSize,
+            int ringIndexWord,
+            String label
+    ) {
+        restored.onCheckpointRestoreBegin();
+        final Map map = reference.getPartitionMap();
+        final MapRecordCursor cursor = map.getCursor();
+        final MapRecord record = map.getRecord();
+        for (int i = 0, n = 1 + rnd.nextInt((int) map.size()); i < n; i++) {
+            Assert.assertTrue(label, cursor.hasNext());
+        }
+        page.jumpTo(0);
+        final LiveViewStatePageWriter pageWriter = new LiveViewStatePageWriter();
+        final long length = pageWriter.of(page).freeze(reference, record.getValue());
+        final long index = randomIndexOutsideRing(rnd, ringSize);
+        page.putLong(pageWriter.getPageStart() + (long) ringIndexWord * Long.BYTES, index);
+        final MapValue value = createValue(restored.getPartitionMap(), record.getStrA(reference.getCheckpointKeyStartIndex()));
+        try {
+            restored.restoreCheckpointState(new LiveViewStatePageReader().of(page, pageWriter.getPageStart(), length), 0, value);
+            Assert.fail(label + ": restored the ring index " + index);
+        } catch (CairoException e) {
+            Assert.assertEquals(label, CairoException.LV_CHECKPOINT_TIMELINE_INVALID, e.getErrno());
+            TestUtils.assertContains(e.getFlyweightMessage(), "live view checkpoint ROWS ring index out of range [function=" + reference.getName() + ", index=");
+        }
     }
 
     /**
@@ -334,6 +392,7 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
                 }
             }
             stats.assertExercised();
+            Assert.assertTrue("no damaged ring index was refused", stats.refusedRestores > 0);
         });
     }
 
@@ -454,6 +513,10 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
                     openFunctions(restoredWindow, baseCursor);
                     stats.freshTargets++;
                 }
+                if (!isRange && rnd.nextBoolean()) {
+                    restoreDamagedStatePage(rnd, reference, restored, scratch, n, isBivariate ? BIVARIATE_RING_INDEX_WORD : STDDEV_RING_INDEX_WORD, label);
+                    stats.refusedRestores++;
+                }
                 final boolean isDurable = rnd.nextBoolean();
                 final int restores = rnd.nextInt(4) == 0 ? 2 : 1;
                 for (int r = 0; r < restores; r++) {
@@ -495,6 +558,7 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
         private long fullRings;
         private long inRamRestores;
         private long laggedRings;
+        private long refusedRestores;
         private long restorePoints;
         private long wrappedRings;
 
@@ -503,6 +567,7 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
                     .$(", durableRestores=").$(durableRestores)
                     .$(", inRamRestores=").$(inRamRestores)
                     .$(", freshTargets=").$(freshTargets)
+                    .$(", refusedRestores=").$(refusedRestores)
                     .$(", comparedRows=").$(comparedRows)
                     .$(", comparedFiniteRows=").$(comparedFiniteRows)
                     .$(", wrappedRings=").$(wrappedRings)
