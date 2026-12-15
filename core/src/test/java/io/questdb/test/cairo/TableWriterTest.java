@@ -503,6 +503,11 @@ public class TableWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testActivityStampRestartsOnUpdate() throws Exception {
+        assertUpdateRestartsActivityStamp(false);
+    }
+
+    @Test
     public void testActivityStampRestartsOnWalAttachIntoLiveRange() throws Exception {
         assertAttachIntoLiveRangeRestartsActivityStamp(true);
     }
@@ -510,6 +515,11 @@ public class TableWriterTest extends AbstractCairoTest {
     @Test
     public void testActivityStampRestartsOnWalRowAtLiveFloor() throws Exception {
         assertRowAtLiveFloorRestartsActivityStamp(true);
+    }
+
+    @Test
+    public void testActivityStampRestartsOnWalUpdate() throws Exception {
+        assertUpdateRestartsActivityStamp(true);
     }
 
     @Test
@@ -4878,6 +4888,56 @@ public class TableWriterTest extends AbstractCairoTest {
                                 1\t2024-01-01T01:00:00.000000Z
                                 3\t2024-01-02T00:00:00.000000Z
                                 2\t2024-01-05T00:00:00.000000Z
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    // An UPDATE rewrites rows in place, so one that rewrites rows of the live range restarts its IDLE window, as a commit
+    // of new rows does. One that rewrites only rows below the live floor, or matches no row, leaves the stamp alone.
+    private void assertUpdateRestartsActivityStamp(boolean isWal) throws Exception {
+        assertMemoryLeak(() -> {
+            final long liveDay = MicrosTimestampDriver.floor("2024-01-02");
+            final long firstCommitMicros = liveDay + 12 * Micros.HOUR_MICROS;
+            setCurrentMicros(firstCommitMicros);
+            try {
+                execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY" + (isWal ? " WAL" : " BYPASS WAL"));
+                execute("""
+                        INSERT INTO t VALUES
+                            (1, '2024-01-01T01:00:00.000000Z'),
+                            (2, '2024-01-02T01:00:00.000000Z')
+                        """);
+                drainWalQueue();
+                final TableToken token = engine.verifyTableName("t");
+                assertActivityStamp(token, firstCommitMicros);
+
+                // Below the live floor: the stamp stays.
+                setCurrentMicros(liveDay + 13 * Micros.HOUR_MICROS);
+                execute("UPDATE t SET x = 10 WHERE ts = '2024-01-01T01:00:00.000000Z'");
+                drainWalQueue();
+                assertActivityStamp(token, firstCommitMicros);
+
+                final long updateMicros = liveDay + 14 * Micros.HOUR_MICROS;
+                setCurrentMicros(updateMicros);
+                execute("UPDATE t SET x = 20 WHERE ts = '2024-01-02T01:00:00.000000Z'");
+                drainWalQueue();
+                assertActivityStamp(token, updateMicros);
+
+                // No row of the live day matches, so nothing is rewritten.
+                setCurrentMicros(liveDay + 15 * Micros.HOUR_MICROS);
+                execute("UPDATE t SET x = 30 WHERE ts = '2024-01-02T02:00:00.000000Z'");
+                drainWalQueue();
+                assertActivityStamp(token, updateMicros);
+                assertQuery("t")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                x\tts
+                                10\t2024-01-01T01:00:00.000000Z
+                                20\t2024-01-02T01:00:00.000000Z
                                 """);
             } finally {
                 setCurrentMicros(-1);
