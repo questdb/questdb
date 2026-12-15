@@ -200,6 +200,176 @@ public class AsyncHashJoinTuningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDeferredPayloadCopyOnWidenPastFirstReadRows() throws Exception {
+        // Default serial copy ratio (0.4): a 64-row probe against a 32-row build copies when
+        // unbounded (64 >= 12.8), skips copy for firstReadRows = 8 (8 < 12.8), and re-evaluates
+        // payload copy once the reader widens past the first window (e.g. a PG portal drain).
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS, Long.MAX_VALUE);
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 8);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT (x % 32)::INT k, x v, timestamp_sequence('2024-01-01', 60_000_000) ts " +
+                    "FROM long_sequence(64)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE dn AS (SELECT (x - 1)::INT k, x * 10 w1, x * 20 w2, x * 30 w3, x * 40 w4, " +
+                    "timestamp_sequence('2024-01-01', 3_600_000_000) dts FROM long_sequence(32)) TIMESTAMP(dts) PARTITION BY DAY");
+            execute("CREATE TABLE dp AS (SELECT (x - 1)::INT k, x * 10 w1, x * 20 w2, x * 30 w3, x * 40 w4, " +
+                    "timestamp_sequence('2024-01-01', 3_600_000_000) dts FROM long_sequence(32)) TIMESTAMP(dts) PARTITION BY DAY");
+            execute("ALTER TABLE dp CONVERT PARTITION TO PARQUET WHERE dts < '2024-01-02'");
+            // Small build (8 rows): already copies eagerly at firstReadRows = 8 (8 >= 3.2).
+            execute("CREATE TABLE dsmall AS (SELECT (x - 1)::INT k, x * 5 ws FROM long_sequence(8))");
+
+            for (String dim : new String[]{"dn", "dp"}) {
+                final String sql = "SELECT t.v, d.w1, d.w2, d.w3, d.w4 FROM t JOIN " + dim + " d ON t.k = d.k";
+                final String expected = ordinary(sql, sqlExecutionContext);
+
+                // 1. Single-frame probe (row-capped at 8): widens inside continueFrame() on row 9.
+                sqlExecutionContext.changePageFrameSizes(64, 64);
+                try (RecordCursorFactory factory = select(sql)) {
+                    final AsyncHashJoinRecordCursorFactory join = find(factory);
+                    Assert.assertNotNull(join);
+                    sqlExecutionContext.setFirstReadRows(8);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        for (int i = 0; i < 8; i++) {
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertFalse("must not copy within first window", join.getAtom().getStage(0).isPayloadCopied());
+                        }
+                        // Row 9 widens past firstReadRows and triggers deferred payload copy.
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertTrue("must copy on widen in continueFrame", join.getAtom().getStage(0).isPayloadCopied());
+                        int rows = 9;
+                        while (cursor.hasNext()) {
+                            rows++;
+                        }
+                        Assert.assertEquals(64, rows);
+                    } finally {
+                        sqlExecutionContext.setFirstReadRows(Long.MAX_VALUE);
+                    }
+                    sqlExecutionContext.setFirstReadRows(8);
+                    try {
+                        Assert.assertEquals(expected, result(factory, sqlExecutionContext));
+                    } finally {
+                        sqlExecutionContext.setFirstReadRows(Long.MAX_VALUE);
+                    }
+                }
+
+                // 2. Multi-frame probe (8 rows/frame): widens inside fetchNextFrame() on frame 1.
+                sqlExecutionContext.changePageFrameSizes(8, 8);
+                try (RecordCursorFactory factory = select(sql)) {
+                    final AsyncHashJoinRecordCursorFactory join = find(factory);
+                    Assert.assertNotNull(join);
+                    sqlExecutionContext.setFirstReadRows(8);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        for (int i = 0; i < 8; i++) {
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertFalse("must not copy within first frame", join.getAtom().getStage(0).isPayloadCopied());
+                        }
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertTrue("must copy on widen in fetchNextFrame", join.getAtom().getStage(0).isPayloadCopied());
+                    } finally {
+                        sqlExecutionContext.setFirstReadRows(Long.MAX_VALUE);
+                    }
+                    sqlExecutionContext.setFirstReadRows(8);
+                    try {
+                        Assert.assertEquals(expected, result(factory, sqlExecutionContext));
+                    } finally {
+                        sqlExecutionContext.setFirstReadRows(Long.MAX_VALUE);
+                    }
+                }
+
+                // 3. calculateSize() after first row under firstReadRows: skips non-enumerated copy.
+                sqlExecutionContext.changePageFrameSizes(8, 8);
+                try (RecordCursorFactory factory = select(sql)) {
+                    final AsyncHashJoinRecordCursorFactory join = find(factory);
+                    Assert.assertNotNull(join);
+                    sqlExecutionContext.setFirstReadRows(8);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertFalse(join.getAtom().getStage(0).isPayloadCopied());
+                        final RecordCursor.Counter counter = new RecordCursor.Counter();
+                        cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
+                        Assert.assertEquals(63, counter.get());
+                        Assert.assertFalse("count-only widen must skip non-enumerated copy", join.getAtom().getStage(0).isPayloadCopied());
+                    } finally {
+                        sqlExecutionContext.setFirstReadRows(Long.MAX_VALUE);
+                    }
+                }
+            }
+
+            // 4. Multi-stage star: stage 0 (dsmall, 8 rows) copies eagerly during build; stage 1
+            //    (dp, 32 rows) defers and copies on widen without re-copying stage 0.
+            final String starSql = "SELECT t.v, s.ws, d.w1 FROM t LEFT JOIN dsmall s ON t.k = s.k JOIN dp d ON t.k = d.k";
+            final String expectedStar = ordinary(starSql, sqlExecutionContext);
+            sqlExecutionContext.changePageFrameSizes(64, 64);
+            try (RecordCursorFactory factory = select(starSql)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(join);
+                sqlExecutionContext.setFirstReadRows(8);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertTrue(join.getAtom().getStage(0).isPayloadCopied());
+                    Assert.assertFalse(join.getAtom().getStage(1).isPayloadCopied());
+                    for (int i = 1; i < 8; i++) {
+                        Assert.assertTrue(cursor.hasNext());
+                    }
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertTrue(join.getAtom().getStage(0).isPayloadCopied());
+                    Assert.assertTrue(join.getAtom().getStage(1).isPayloadCopied());
+                } finally {
+                    sqlExecutionContext.setFirstReadRows(Long.MAX_VALUE);
+                }
+                sqlExecutionContext.setFirstReadRows(8);
+                try {
+                    Assert.assertEquals(expectedStar, result(factory, sqlExecutionContext));
+                } finally {
+                    sqlExecutionContext.setFirstReadRows(Long.MAX_VALUE);
+                }
+            }
+
+            // 5. SQL LIMIT 8 (not client firstReadRows): even when a selective join scans past
+            //    the first window to collect 8 matches, payload copy stays skipped.
+            execute("CREATE TABLE t_sel AS (SELECT CASE WHEN x > 16 THEN (x % 32)::INT ELSE 999 END k, x v, " +
+                    "timestamp_sequence('2024-01-01', 60_000_000) ts FROM long_sequence(64)) TIMESTAMP(ts) PARTITION BY DAY");
+            sqlExecutionContext.changePageFrameSizes(8, 8);
+            final String sqlLimit = "SELECT t_sel.v, d.w1, d.w2, d.w3, d.w4 FROM t_sel JOIN dn d ON t_sel.k = d.k LIMIT 8";
+            try (RecordCursorFactory factory = select(sqlLimit)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(join);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    int rows = 0;
+                    while (cursor.hasNext()) {
+                        rows++;
+                    }
+                    Assert.assertEquals(8, rows);
+                    Assert.assertFalse("SQL LIMIT must not trigger deferred full-probe copy", join.getAtom().getStage(0).isPayloadCopied());
+                }
+            }
+
+            // 6. Multi-frame first window (firstReadRows = 12 across two 8-row frames -> 2 frames
+            //    dispatched), followed by calculateSize() after reading row 1: drains the in-flight
+            //    frame before widening payload copy.
+            sqlExecutionContext.changePageFrameSizes(8, 8);
+            final String pairFiltered = "SELECT t.v, d.w1 FROM t LEFT JOIN dn d ON t.k = d.k AND d.w1 > t.v";
+            final long expectedPairCount = ordinaryRowCount(pairFiltered, sqlExecutionContext);
+            try (RecordCursorFactory factory = select(pairFiltered)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(join);
+                sqlExecutionContext.setFirstReadRows(12);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals(2, join.getDispatchedFrameCount());
+                    Assert.assertFalse(join.getAtom().getStage(0).isPayloadCopied());
+                    final RecordCursor.Counter counter = new RecordCursor.Counter();
+                    cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
+                    Assert.assertEquals(expectedPairCount - 1, counter.get());
+                    // Enumerated stage copies when calculateSize() widens past the first window.
+                    Assert.assertTrue(join.getAtom().getStage(0).isPayloadCopied());
+                } finally {
+                    sqlExecutionContext.setFirstReadRows(Long.MAX_VALUE);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testPayloadCopyRespectsLimitAndFirstReadRows() throws Exception {
         // Default probe ratios (0.4 serial, 0.125 parallel): a 64-row probe against a 32-row build
         // copies when unbounded (64 >= 0.4 * 32 = 12.8), and skips the copy when a SQL LIMIT or

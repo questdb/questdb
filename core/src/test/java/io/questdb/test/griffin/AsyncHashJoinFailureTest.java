@@ -118,6 +118,188 @@ public class AsyncHashJoinFailureTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBuildReducerFailureStopsSiblingsAndReleasesResources() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE f AS (SELECT (x % 8)::INT k, (x % 8)::LONG lk, x v, timestamp_sequence('2024-01-01', 60_000_000) ts " +
+                    "FROM long_sequence(64)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE d1 AS (SELECT (x % 8)::INT k, x * 10 w1, timestamp_sequence('2024-01-01', 60_000_000) ts " +
+                    "FROM long_sequence(128)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE d2 AS (SELECT (x % 8)::INT k, x * 20 w2, timestamp_sequence('2024-01-01', 60_000_000) ts " +
+                    "FROM long_sequence(128)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE d3 AS (SELECT (x % 8)::INT k, x * 30 w3, timestamp_sequence('2024-01-01', 60_000_000) ts " +
+                    "FROM long_sequence(128)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE d4 AS (SELECT (x % 8)::INT k, x * 40 w4, timestamp_sequence('2024-01-01', 60_000_000) ts " +
+                    "FROM long_sequence(128)) TIMESTAMP(ts) PARTITION BY DAY");
+
+            // 1. Concurrent small-stage build round (buildStage): stage 0 throws on its first row
+            //    and records the error on the unordered sequence so queued stages skip work.
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS, 10_000);
+            sqlExecutionContext.changePageFrameSizes(128, 128);
+            final String concurrentSql = """
+                    SELECT f.v, a.w1, b.w2, c.w3, e.w4
+                    FROM f
+                    JOIN (SELECT * FROM d1 WHERE test_latched_counter()) a ON f.k = a.k
+                    JOIN (SELECT * FROM d2 WHERE test_latched_counter()) b ON f.k = b.k
+                    JOIN (SELECT * FROM d3 WHERE test_latched_counter()) c ON f.k = c.k
+                    JOIN (SELECT * FROM d4 WHERE test_latched_counter()) e ON f.k = e.k
+                    """;
+            final AtomicInteger stageInvocations = new AtomicInteger();
+            TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                @Override
+                public boolean onGet(Record rec, int count) {
+                    if (stageInvocations.incrementAndGet() == 1) {
+                        throw CairoException.nonCritical().put("injected buildStage failure");
+                    }
+                    return true;
+                }
+            });
+            try (RecordCursorFactory factory = select(concurrentSql)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(join);
+                final CairoException e = Assert.assertThrows(CairoException.class, () -> {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        cursor.hasNext();
+                    }
+                });
+                TestUtils.assertContains(e.getFlyweightMessage(), "injected buildStage failure");
+                assertReleased(join);
+                // With sequence.onReducerError() + !sequence.isActive(), subsequent queued stages
+                // do not run all 4 * 128 = 512 rows after stage 0 fails on row 1.
+                Assert.assertTrue("expected early stop, got " + stageInvocations.get(), stageInvocations.get() < 4 * 128);
+            }
+
+            // 2. Large build in rounds (partitionFrame): frame 0 throws on row 1 so later queued
+            //    frames see !sequence.isActive() and skip work cleanly.
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS, 0);
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_ROWS_PER_PARTITION, 16);
+            sqlExecutionContext.changePageFrameSizes(8, 8);
+            final String largeSql = "SELECT f.v, a.w1 FROM f JOIN (SELECT * FROM d1 WHERE test_latched_counter()) a ON f.k = a.k";
+            final AtomicInteger frameInvocations = new AtomicInteger();
+            TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                @Override
+                public boolean onGet(Record rec, int count) {
+                    if (frameInvocations.incrementAndGet() == 1) {
+                        throw CairoException.nonCritical().put("injected partitionFrame failure");
+                    }
+                    return true;
+                }
+            });
+            try (RecordCursorFactory factory = select(largeSql)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(join);
+                final CairoException e = Assert.assertThrows(CairoException.class, () -> {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        cursor.hasNext();
+                    }
+                });
+                TestUtils.assertContains(e.getFlyweightMessage(), "injected partitionFrame failure");
+                assertReleased(join);
+                Assert.assertTrue("expected early stop, got " + frameInvocations.get(), frameInvocations.get() < 128);
+            }
+
+            // 3. Multi-worker failure across buildStage, partitionFrame, buildPartition,
+            //    copyFramePayload, and countPartitions (fused GROUP BY count): workers encountering
+            //    queued tasks after an error or cancellation observe !sequence.isActive() and
+            //    return early without executing extra work.
+            executeOnWorkers(WorkerPoolMode.LEGACY, 2, bindVariableService, configuration, LOG, (db, context) -> {
+                db.execute("CREATE TABLE f2 AS (SELECT (x % 16)::INT k, x v, timestamp_sequence('2024-01-01', 60_000_000) ts " +
+                        "FROM long_sequence(256)) TIMESTAMP(ts) PARTITION BY DAY", context);
+                db.execute("CREATE TABLE d_big AS (SELECT (x % 16)::INT k, x * 10 w, timestamp_sequence('2024-01-01', 10_000_000) ts " +
+                        "FROM long_sequence(2_048)) TIMESTAMP(ts) PARTITION BY DAY", context);
+
+                // 3a. Concurrent buildStage failure with 2 workers and 6 stages: a latch holds the
+                //     second worker on its first stage until the failing stage throws and cancels
+                //     the sequence, so subsequent already-queued stages deterministically hit
+                //     !sequence.isActive() and return early.
+                setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS, 100_000);
+                context.changePageFrameSizes(2_048, 2_048);
+                final String multiStageSql = """
+                        SELECT f2.v, a.w, b.w w2, c.w w3, d.w w4, e.w w5, g.w w6
+                        FROM f2
+                        JOIN (SELECT * FROM d_big WHERE test_latched_counter()) a ON f2.k = a.k
+                        JOIN (SELECT * FROM d_big WHERE test_latched_counter()) b ON f2.k = b.k
+                        JOIN (SELECT * FROM d_big WHERE test_latched_counter()) c ON f2.k = c.k
+                        JOIN (SELECT * FROM d_big WHERE test_latched_counter()) d ON f2.k = d.k
+                        JOIN (SELECT * FROM d_big WHERE test_latched_counter()) e ON f2.k = e.k
+                        JOIN (SELECT * FROM d_big WHERE test_latched_counter()) g ON f2.k = g.k
+                        """;
+                final AtomicInteger multiStageHits = new AtomicInteger();
+                final CountDownLatch failedStage = new CountDownLatch(1);
+                TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                    @Override
+                    public boolean onGet(Record rec, int count) {
+                        final int hit = multiStageHits.incrementAndGet();
+                        if (hit == 1) {
+                            failedStage.countDown();
+                            throw CairoException.nonCritical().put("injected multi-worker buildStage failure");
+                        }
+                        if (hit == 2) {
+                            try {
+                                failedStage.await(5, TimeUnit.SECONDS);
+                            } catch (InterruptedException ignored) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                        return true;
+                    }
+                });
+                try (RecordCursorFactory factory = db.select(multiStageSql, context)) {
+                    final CairoException e = Assert.assertThrows(CairoException.class, () -> {
+                        try (RecordCursor cursor = factory.getCursor(context)) {
+                            cursor.hasNext();
+                        }
+                    });
+                    TestUtils.assertContains(e.getFlyweightMessage(), "injected multi-worker buildStage failure");
+                }
+
+                // 3b. Large build rounds (partitionFrame, buildPartition, copyFramePayload,
+                //     countPartitions) with 2 workers and many frames/partitions: cancel during
+                //     each round so queued tasks hit !sequence.isActive() and onReducerError().
+                setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS, 0);
+                setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_ROWS_PER_PARTITION, 16);
+                setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_PARALLEL_MIN_PROBE_RATIO, "0");
+                context.changePageFrameSizes(16, 16);
+                TestLatchedCounterFunctionFactory.reset(null);
+                final String largeRoundSql = "SELECT f2.v, d_big.w FROM f2 JOIN d_big ON f2.k = d_big.k";
+                // Filtered build disables frame regions so fused GROUP BY count runs countPartitions() in rounds.
+                final String countRoundSql = "SELECT count(*) FROM f2 JOIN (SELECT * FROM d_big WHERE w > 0) d ON f2.k = d.k";
+                for (String roundSql : new String[]{largeRoundSql, countRoundSql}) {
+                    try (RecordCursorFactory factory = db.select(roundSql, context)) {
+                        for (int cancelAfter = 1; cancelAfter <= 16; cancelAfter++) {
+                            final int limit = cancelAfter;
+                            final AtomicInteger checks = new AtomicInteger();
+                            final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(db, 0) {
+                                @Override
+                                public void statefulThrowExceptionIfTrippedTimeThrottled() {
+                                    if (checks.incrementAndGet() >= limit) {
+                                        cancel();
+                                    }
+                                    super.statefulThrowExceptionIfTrippedTimeThrottled();
+                                }
+                            };
+                            final SqlExecutionCircuitBreaker prev = context.getCircuitBreaker();
+                            ((SqlExecutionContextImpl) context).with(breaker);
+                            try (RecordCursor cursor = factory.getCursor(context)) {
+                                //noinspection StatementWithEmptyBody
+                                while (cursor.hasNext()) {
+                                }
+                            } catch (CairoException e) {
+                                Assert.assertTrue(e.getMessage(), e.isInterruption());
+                            } finally {
+                                ((SqlExecutionContextImpl) context).with(prev);
+                            }
+                        }
+                    }
+                }
+            });
+
+            // 4. Subsequent clean execution succeeds on the same tables.
+            TestLatchedCounterFunctionFactory.reset(null);
+            assertParallelHashJoin(largeSql, sqlExecutionContext);
+        });
+    }
+
+    @Test
     public void testCancellationInsideEachBuildRound() throws Exception {
         // Every build runs in rounds, of many partitions, and copies its payload in a round too.
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS, 0);

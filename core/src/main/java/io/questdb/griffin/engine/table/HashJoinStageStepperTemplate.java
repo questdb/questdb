@@ -119,6 +119,19 @@ final class HashJoinStageStepperTemplate extends HashJoinStageStepper {
         if (isEnumerated) {
             return enumerate(slot, stage, s);
         }
+        if (slot.isCountOnly) {
+            // Count-only mode never reads a non-enumerated stage's payload, so look up the
+            // chain head directly without touching rowHeap or positioning the payload reader.
+            final FrozenHashJoinBuild.Probe probe = find(s);
+            final long head = probe.chainHead();
+            if (head == 0) {
+                if (isOuter) {
+                    return emit(slot, stage);
+                }
+                return true;
+            }
+            return s.isBuildUnique ? emit(slot, stage) : emitChain(slot, stage, probe.chainLength(head));
+        }
         final long entry;
         if (s.isBuildUnique) {
             // A build of one row per key positions its payload on the lookup itself.
@@ -130,15 +143,9 @@ final class HashJoinStageStepperTemplate extends HashJoinStageStepper {
                 entry = NO_MATCH;
             } else {
                 // The first match's locator serves a key of one row; a key of several rows hands
-                // its chain to the consumer instead, or, in a count, the chain's length.
+                // its chain to the consumer instead.
                 probe.next();
-                if (!probe.hasNext()) {
-                    entry = s.reader.locator();
-                } else if (slot.isCountOnly) {
-                    return emitChain(slot, stage, probe.chainLength(head));
-                } else {
-                    entry = HashJoinStageStepper.toChainEntry(head);
-                }
+                entry = probe.hasNext() ? HashJoinStageStepper.toChainEntry(head) : s.reader.locator();
             }
         }
         if (entry != NO_MATCH || isOuter) {

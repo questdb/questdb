@@ -309,25 +309,38 @@ public class AsyncHashJoinStackTest extends AbstractCairoTest {
     public void testConstructionFailureWhileStacking() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            // The first join, the second, its post-join filter and the third make four constructions;
-            // the residual of the second join is a regex, which has worker copies. Each construction
-            // fails in turn, after the joins before it gave up their specs.
+            // All three joins and the post-join filter accumulate on one spec and construct the
+            // factory once: failing construction 0 releases everything cleanly (including the
+            // regex worker copies), and failing after 1 construction succeeds.
             final String sql = "SELECT t.k, t.v, d1.w, d2.w2, d3.w3 FROM t LEFT JOIN d1 ON t.k = d1.k"
                     + " LEFT JOIN d2 ON t.lk = d2.lk AND (d2.q ~ 'q[12]' OR t.v > 30)"
                     + " LEFT JOIN d3 ON t.sym = d3.s"
                     + " WHERE d2.w2 IS NULL OR d2.w2 > d1.w";
             final String plan = assertStack(sql, 3);
             TestUtils.assertContains(plan, "postJoinFilter: ");
-            for (int constructions = 0; constructions < 4; constructions++) {
-                AsyncHashJoinRecordCursorFactory.setConstructorFailureForTesting(CairoException.nonCritical().put("injected construction failure"), constructions);
-                try {
-                    assertExceptionNoLeakCheck(sql, 0, "injected construction failure");
-                } finally {
-                    AsyncHashJoinRecordCursorFactory.setConstructorFailureForTesting(null);
-                }
+            AsyncHashJoinRecordCursorFactory.setConstructorFailureForTesting(CairoException.nonCritical().put("injected construction failure"), 0);
+            try {
+                assertExceptionNoLeakCheck(sql, 0, "injected construction failure");
+            } finally {
+                AsyncHashJoinRecordCursorFactory.setConstructorFailureForTesting(null);
             }
-            // The tables still work.
-            assertStack(sql, 3);
+            AsyncHashJoinRecordCursorFactory.setConstructorFailureForTesting(CairoException.nonCritical().put("injected construction failure"), 1);
+            try {
+                assertStack(sql, 3);
+            } finally {
+                AsyncHashJoinRecordCursorFactory.setConstructorFailureForTesting(null);
+            }
+            // Materializing a pending parallel hash join spec before UNNEST and before a
+            // subsequent join with a constant-false condition must produce exact results and
+            // release all resources cleanly.
+            assertParallelHashJoin(
+                    "SELECT t.v, d1.w, u.x FROM t JOIN d1 ON t.k = d1.k, UNNEST(ARRAY[1, 2]) u(x)",
+                    sqlExecutionContext
+            );
+            final String emptyInner = "SELECT t.v, d1.w, d2.w2 FROM t JOIN d1 ON t.k = d1.k JOIN d2 ON t.lk = d2.lk AND false";
+            try (RecordCursorFactory factory = select(emptyInner)) {
+                Assert.assertEquals(ordinary(emptyInner, sqlExecutionContext), result(factory, sqlExecutionContext));
+            }
         });
     }
 

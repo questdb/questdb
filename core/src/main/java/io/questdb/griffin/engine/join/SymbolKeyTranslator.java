@@ -150,6 +150,16 @@ public final class SymbolKeyTranslator implements QuietCloseable {
             MemoryTag.NATIVE_JOIN_MAP,
             false
     );
+    // Scratch deduplication set for sparse composite-key builds whose cursor can repeat a SYMBOL
+    // key; closed right after fillBuildMapInCursorOrder() and in close().
+    private final DirectIntIntHashMap seenBuildKeys = new DirectIntIntHashMap(
+            BUILD_MAP_INITIAL_CAPACITY,
+            BUILD_MAP_LOAD_FACTOR,
+            0,
+            0,
+            MemoryTag.NATIVE_JOIN_MAP,
+            false
+    );
     // The parallel hash join's keys of the frozen build, which a translation that left the views to
     // their own caches keeps with its dictionaries for widen(); null otherwise.
     @Nullable
@@ -208,6 +218,7 @@ public final class SymbolKeyTranslator implements QuietCloseable {
             cacheAddress = Unsafe.free(cacheAddress, cacheSize, MemoryTag.NATIVE_JOIN_MAP, memoryTracker);
         }
         buildMap.close();
+        seenBuildKeys.close();
         cacheSize = 0;
         cacheKeyCount = 0;
         isBuildMapped = false;
@@ -330,6 +341,39 @@ public final class SymbolKeyTranslator implements QuietCloseable {
             @Nullable MemoryTracker memoryTracker,
             SqlExecutionCircuitBreaker circuitBreaker
     ) {
+        of(
+                probeKeyTable,
+                buildKeyTable,
+                isProbeDictionaryEligible,
+                probeRowCount,
+                1,
+                isParallelHashJoin,
+                buildKeyCursor,
+                slotCacheCapacity,
+                memoryTracker,
+                circuitBreaker
+        );
+    }
+
+    /**
+     * Opens the translation as {@link #of(StaticSymbolTable, StaticSymbolTable, boolean, long, boolean, BuildKeyCursor, int, MemoryTracker, SqlExecutionCircuitBreaker)}
+     * does, scaling the parallel hash join's serial build-map fill threshold by
+     * {@code buildMapParallelism} ({@code min(workers, probeFrames)}): slot-cached lookups run in
+     * parallel across those frames, so the serial owner-thread fill pays off only once probe rows
+     * reach {@code ceil(fillKeyCount * buildMapParallelism / 4)}.
+     */
+    public void of(
+            StaticSymbolTable probeKeyTable,
+            StaticSymbolTable buildKeyTable,
+            boolean isProbeDictionaryEligible,
+            long probeRowCount,
+            int buildMapParallelism,
+            boolean isParallelHashJoin,
+            @Nullable BuildKeyCursor buildKeyCursor,
+            int slotCacheCapacity,
+            @Nullable MemoryTracker memoryTracker,
+            SqlExecutionCircuitBreaker circuitBreaker
+    ) {
         assert isParallelHashJoin == (buildKeyCursor != null);
         final int probeKeyCount = probeKeyTable.getSymbolCount();
         final int buildKeyCount = buildKeyTable.getSymbolCount();
@@ -343,7 +387,7 @@ public final class SymbolKeyTranslator implements QuietCloseable {
         if (!isParallelHashJoin) {
             isInProbeReach = isSharedCacheInProbeReach(probeKeyCount, probeRowCount, SHARED_CACHE_MAX_KEYS_PER_PROBE_ROW);
         } else if (isFilled) {
-            isInProbeReach = isSharedCacheInProbeReach(fillKeyCount, probeRowCount, JOIN_BUILD_MAP_MAX_BUILD_KEYS_PER_PROBE_ROW);
+            isInProbeReach = isBuildMapInProbeReach(fillKeyCount, probeRowCount, buildMapParallelism);
         } else {
             isInProbeReach = isSharedCacheInProbeReach(probeKeyCount, probeRowCount, JOIN_UNRESOLVED_CACHE_MAX_KEYS_PER_PROBE_ROW);
         }
@@ -391,6 +435,14 @@ public final class SymbolKeyTranslator implements QuietCloseable {
      * translating through their own caches.
      */
     public boolean widen(long probeRowCount, SqlExecutionCircuitBreaker circuitBreaker) {
+        return widen(probeRowCount, 1, circuitBreaker);
+    }
+
+    /**
+     * Widens a slot-cached translation to {@code probeRowCount} rows across up to
+     * {@code buildMapParallelism} concurrent probe frames.
+     */
+    public boolean widen(long probeRowCount, int buildMapParallelism, SqlExecutionCircuitBreaker circuitBreaker) {
         if (!isSlotCached) {
             return false;
         }
@@ -401,6 +453,7 @@ public final class SymbolKeyTranslator implements QuietCloseable {
                 buildKeyTable,
                 isProbeDictionaryEligible,
                 probeRowCount,
+                buildMapParallelism,
                 isParallelHashJoin,
                 buildKeyCursor,
                 slotCacheCapacity,
@@ -416,6 +469,14 @@ public final class SymbolKeyTranslator implements QuietCloseable {
     private static boolean isFillableFromBuild(int probeKeyCount, int buildKeyCount, boolean isParallelHashJoin) {
         return (isParallelHashJoin || buildKeyCount <= FILL_FROM_BUILD_MAX_KEY_COUNT)
                 && (long) buildKeyCount * FILL_FROM_BUILD_MIN_PROBE_RATIO <= probeKeyCount;
+    }
+
+    // True when the probe reads at least ceil(keyCount * parallelism / JOIN_BUILD_MAP_MAX_BUILD_KEYS_PER_PROBE_ROW)
+    // rows: slot-cached lookups run in parallel across min(workers, probeFrames) while build-map
+    // fill runs serially on the owner.
+    private static boolean isBuildMapInProbeReach(int keyCount, long probeRowCount, int parallelism) {
+        final long scaled = (long) keyCount * Math.max(1, parallelism);
+        return probeRowCount >= (scaled + JOIN_BUILD_MAP_MAX_BUILD_KEYS_PER_PROBE_ROW - 1) / JOIN_BUILD_MAP_MAX_BUILD_KEYS_PER_PROBE_ROW;
     }
 
     // True when the probe reads at least ceil(keyCount / maxKeysPerProbeRow) rows, which a dictionary
@@ -444,8 +505,11 @@ public final class SymbolKeyTranslator implements QuietCloseable {
         buildMap.reopen();
         cacheKeyCount = probeKeyCount;
         isBuildMapped = true;
+        if (buildKeyCount == 0) {
+            return;
+        }
         final long buildCursorKeyCount = buildKeyCursor.getKeyCount();
-        if (buildCursorKeyCount >= buildKeyCount) {
+        if (buildKeyCursor.isDistinct() && buildCursorKeyCount >= buildKeyCount) {
             for (int buildKey = 0; buildKey < buildKeyCount; buildKey++) {
                 if ((buildKey & FILL_FROM_BUILD_CHECK_MASK) == 0) {
                     circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
@@ -460,7 +524,8 @@ public final class SymbolKeyTranslator implements QuietCloseable {
     }
 
     // Fills the build map from a build of fewer keys than one per FILL_IN_KEY_ORDER_MAX_TEXTS_PER_BUILD_KEY
-    // texts of its dictionary: each key that the cursor yields looks its text up, in the cursor's order.
+    // texts of its dictionary: each distinct key that the cursor yields looks its text up, in the
+    // cursor's order. A composite-key cursor can repeat a SYMBOL key, so a scratch set deduplicates it.
     private void fillBuildMapInCursorOrder(
             StaticSymbolTable probeKeyTable,
             StaticSymbolTable buildKeyTable,
@@ -469,18 +534,37 @@ public final class SymbolKeyTranslator implements QuietCloseable {
             BuildKeyCursor buildKeyCursor,
             SqlExecutionCircuitBreaker circuitBreaker
     ) {
-        int lookupCount = 0;
-        buildKeyCursor.toTop(circuitBreaker);
-        while (buildKeyCursor.hasNext()) {
-            final int buildKey = buildKeyCursor.next();
-            // NULL's key, VALUE_IS_NULL, has no text, and the dictionary holds no text past its keys.
-            if (buildKey < 0 || buildKey >= buildKeyCount) {
-                continue;
+        final boolean deduplicate = !buildKeyCursor.isDistinct();
+        if (deduplicate) {
+            seenBuildKeys.setMemoryTracker(memoryTracker);
+            seenBuildKeys.reopen();
+        }
+        try {
+            int lookupCount = 0;
+            buildKeyCursor.toTop(circuitBreaker);
+            while (buildKeyCursor.hasNext()) {
+                final int buildKey = buildKeyCursor.next();
+                // NULL's key, VALUE_IS_NULL, has no text, and the dictionary holds no text past its keys.
+                if (buildKey < 0 || buildKey >= buildKeyCount) {
+                    continue;
+                }
+                if (deduplicate) {
+                    final int shifted = buildKey + BUILD_MAP_KEY_SHIFT;
+                    final long seenIndex = seenBuildKeys.keyIndex(shifted);
+                    if (seenIndex < 0) {
+                        continue;
+                    }
+                    seenBuildKeys.putAt(seenIndex, shifted, 1);
+                }
+                if ((lookupCount++ & FILL_FROM_BUILD_CHECK_MASK) == 0) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                }
+                putBuildKey(probeKeyTable, buildKeyTable, probeKeyCount, buildKey);
             }
-            if ((lookupCount++ & FILL_FROM_BUILD_CHECK_MASK) == 0) {
-                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+        } finally {
+            if (deduplicate) {
+                seenBuildKeys.close();
             }
-            putBuildKey(probeKeyTable, buildKeyTable, probeKeyCount, buildKey);
         }
     }
 
@@ -585,10 +669,14 @@ public final class SymbolKeyTranslator implements QuietCloseable {
         final int probeKey = probeKeyTable.keyOf(value);
         if (probeKey > -1 && probeKey < probeKeyCount) {
             final long index = buildMap.keyIndex(probeKey + BUILD_MAP_KEY_SHIFT);
-            // An entry fills once, as a dictionary holds a text once, unless the build yields its key
-            // again, as a composite key's column does. Should a build dictionary hold a text twice, the
-            // entry takes the key that keyOf() picks, as resolving the probe key lazily does.
-            buildMap.putAt(index, probeKey + BUILD_MAP_KEY_SHIFT, index > -1 ? buildKey : buildKeyTable.keyOf(value));
+            // An entry fills once, as a dictionary holds a text once. Should a build dictionary
+            // hold a text twice under two different keys, the entry takes the key that keyOf()
+            // picks, as resolving the probe key lazily does.
+            if (index > -1) {
+                buildMap.putAt(index, probeKey + BUILD_MAP_KEY_SHIFT, buildKey);
+            } else if (buildMap.valueAt(index) != buildKey) {
+                buildMap.putAt(index, probeKey + BUILD_MAP_KEY_SHIFT, buildKeyTable.keyOf(value));
+            }
         }
     }
 
@@ -722,6 +810,14 @@ public final class SymbolKeyTranslator implements QuietCloseable {
         long getKeyCount();
 
         boolean hasNext();
+
+        /**
+         * True when the cursor yields each build symbol key at most once (a single-column SYMBOL
+         * key), false when a key may repeat across composite keys.
+         */
+        default boolean isDistinct() {
+            return true;
+        }
 
         int next();
 

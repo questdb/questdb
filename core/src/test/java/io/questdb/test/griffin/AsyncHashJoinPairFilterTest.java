@@ -339,26 +339,25 @@ public class AsyncHashJoinPairFilterTest extends AbstractCairoTest {
     public void testConstructionFailureReleasesFilters() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            // The residual and the post-join filter are regexes, which have worker copies. The first
-            // construction fails, which leaves the residual to the compile to release, and the second,
-            // which leaves it the post-join filter too, along with the spec the first one built.
+            // The residual and the post-join filter are regexes, which have worker copies. Both
+            // accumulate on the spec so the factory constructs only once: failing the first
+            // construction releases the spec and filters cleanly, and failing after 1 construction
+            // succeeds (confirming only a single factory construction occurred).
             final String residual = "SELECT t.k, t.v, d.w FROM t LEFT JOIN d ON t.k = d.k AND d.vch ~ 'v[1-3]'";
             final String postFilter = residual + " WHERE d.w IS NULL OR t.str ~ 'str[12]'";
             for (String sql : new String[]{residual, postFilter}) {
-                for (int constructions = 0; constructions < 2; constructions++) {
-                    if (sql.equals(residual) && constructions > 0) {
-                        // A join without a post-join filter is constructed once.
-                        continue;
-                    }
-                    AsyncHashJoinRecordCursorFactory.setConstructorFailureForTesting(CairoException.nonCritical().put("injected construction failure"), constructions);
-                    try {
-                        assertExceptionNoLeakCheck(sql, 0, "injected construction failure");
-                    } finally {
-                        AsyncHashJoinRecordCursorFactory.setConstructorFailureForTesting(null);
-                    }
+                AsyncHashJoinRecordCursorFactory.setConstructorFailureForTesting(CairoException.nonCritical().put("injected construction failure"), 0);
+                try {
+                    assertExceptionNoLeakCheck(sql, 0, "injected construction failure");
+                } finally {
+                    AsyncHashJoinRecordCursorFactory.setConstructorFailureForTesting(null);
                 }
-                // The tables still work.
-                assertParallelHashJoin(sql, sqlExecutionContext);
+                AsyncHashJoinRecordCursorFactory.setConstructorFailureForTesting(CairoException.nonCritical().put("injected construction failure"), 1);
+                try {
+                    assertParallelHashJoin(sql, sqlExecutionContext);
+                } finally {
+                    AsyncHashJoinRecordCursorFactory.setConstructorFailureForTesting(null);
+                }
             }
         });
     }

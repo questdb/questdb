@@ -40,14 +40,17 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.AbstractPageFrameRecordCursor;
+import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import io.questdb.std.Rows;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -55,6 +58,8 @@ import org.jetbrains.annotations.Nullable;
 public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
     private final RecordCursorFactory base;
     private final LimitRecordCursor cursor;
+    @Nullable
+    private final ObjList<AsyncHashJoinRecordCursorFactory> limitBoundJoins;
     private ReverseLimitPageFrameRecordCursor reverseCursor;
 
     public LimitRecordCursorFactory(
@@ -63,9 +68,20 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             @Nullable Function hiFunction,
             int argPos
     ) {
+        this(base, loFunction, hiFunction, argPos, null);
+    }
+
+    public LimitRecordCursorFactory(
+            RecordCursorFactory base,
+            Function loFunction,
+            @Nullable Function hiFunction,
+            int argPos,
+            @Nullable ObjList<AsyncHashJoinRecordCursorFactory> limitBoundJoins
+    ) {
         super(base.getMetadata());
         this.base = base;
         this.cursor = new LimitRecordCursor(loFunction, hiFunction, argPos);
+        this.limitBoundJoins = limitBoundJoins;
     }
 
     public static long resolveLo(long lo, long hi, int position) throws SqlException {
@@ -85,10 +101,20 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
+        final boolean boundsEvaluated = limitBoundJoins != null;
+        if (boundsEvaluated) {
+            // Evaluate the LIMIT expressions once before opening base so every reachable
+            // parallel hash join receives the bound without re-parsing or re-evaluating the AST.
+            cursor.evalBounds(null, executionContext);
+            final long boundRows = cursor.getBoundRows();
+            for (int i = 0, n = limitBoundJoins.size(); i < n; i++) {
+                limitBoundJoins.getQuick(i).setLimitRows(boundRows);
+            }
+        }
         final RecordCursor baseCursor = base.getCursor(executionContext);
         try {
             final boolean supportsReverseScan = base.supportsReversePageFrameScan() && executionContext.getCairoEngine() != null;
-            cursor.of(baseCursor, executionContext, supportsReverseScan);
+            cursor.of(baseCursor, executionContext, supportsReverseScan, boundsEvaluated);
             if (cursor.canUseReversePageFrameScan(supportsReverseScan)) {
                 final long tailSkip = -cursor.hi;
                 final long take = cursor.hi - cursor.lo;
@@ -118,7 +144,7 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
                     }
                 }
                 final RecordCursor reopenedBase = base.getCursor(executionContext);
-                cursor.of(reopenedBase, executionContext, false);
+                cursor.of(reopenedBase, executionContext, false, true);
             }
             return cursor;
         } catch (Throwable th) {
@@ -495,16 +521,13 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             }
         }
 
-        void of(RecordCursor base, SqlExecutionContext executionContext, boolean supportsReverseScan) throws SqlException {
-            this.base = base;
-            this.circuitBreaker = executionContext.getCircuitBreaker();
-
-            // of() reads the limit functions once per execution and keeps their values, so it
-            // releases their cursor state as soon as it has the values
+        void evalBounds(@Nullable SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            // Reads the limit functions once per execution and keeps their values, so it
+            // releases their cursor state as soon as it has the values.
             try {
-                leftFunction.init(base, executionContext);
+                leftFunction.init(symbolTableSource, executionContext);
                 if (rightFunction != null) {
-                    rightFunction.init(base, executionContext);
+                    rightFunction.init(symbolTableSource, executionContext);
                 }
                 leftArg = leftFunction.getLong(null);
                 rightArg = rightFunction != null ? rightFunction.getLong(null) : 0;
@@ -530,6 +553,21 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
                     hi = lo;
                     lo = l;
                 }
+            }
+        }
+
+        long getBoundRows() {
+            final long limitRows = rightFunction != null
+                    ? (leftArg < 0 || rightArg < 0 ? -1 : Math.max(leftArg, rightArg))
+                    : leftArg;
+            return limitRows > 0 ? limitRows : Long.MAX_VALUE;
+        }
+
+        void of(RecordCursor base, SqlExecutionContext executionContext, boolean supportsReverseScan, boolean boundsEvaluated) throws SqlException {
+            this.base = base;
+            this.circuitBreaker = executionContext.getCircuitBreaker();
+            if (!boundsEvaluated) {
+                evalBounds(base, executionContext);
             }
 
             baseSize = -1;

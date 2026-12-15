@@ -1049,11 +1049,17 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
         // work-stealing strategy expects of its tasks.
         final int slotId = host.maybeAcquire(workerId, stealingSequence == sequence, breaker);
         try {
+            if (!sequence.isActive()) {
+                return;
+            }
             if (stage.isKeyStaged) {
                 stage.mapBuild.buildPartition(partition, breaker);
             } else {
                 stage.intBuild.buildPartition(partition, breaker);
             }
+        } catch (Throwable th) {
+            sequence.onReducerError(th);
+            throw th;
         } finally {
             host.release(slotId);
         }
@@ -1079,7 +1085,13 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
         final HashJoinBuildStage stage = host.getConcurrentStage(task);
         final int slotId = host.maybeAcquire(workerId, stealingSequence == sequence, breaker);
         try {
+            if (!sequence.isActive()) {
+                return;
+            }
             stage.buildOnOwner(slotId, breaker);
+        } catch (Throwable th) {
+            sequence.onReducerError(th);
+            throw th;
         } finally {
             host.release(slotId);
         }
@@ -1104,19 +1116,25 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
         // Copy readers are indexed from zero, the owner's first.
         final int reader = slotId + 1;
         try {
-            for (int partition = 0, n = stage.getPartitionCount(); partition < n; partition++) {
-                final long rowCount = stage.getSegmentRowCount(frameIndex, partition);
-                if (rowCount > 0) {
-                    final long lo = stage.getSegmentStart(frameIndex, partition);
-                    stage.buildFrames.copyRows(reader, stage.frozen, lo, lo + rowCount, breaker);
-                }
+            if (!sequence.isActive()) {
+                return;
             }
-        } finally {
             try {
-                stage.buildFrames.releaseCopyBuffers(reader);
+                for (int partition = 0, n = stage.getPartitionCount(); partition < n; partition++) {
+                    final long rowCount = stage.getSegmentRowCount(frameIndex, partition);
+                    if (rowCount > 0) {
+                        final long lo = stage.getSegmentStart(frameIndex, partition);
+                        stage.buildFrames.copyRows(reader, stage.frozen, lo, lo + rowCount, breaker);
+                    }
+                }
             } finally {
-                host.release(slotId);
+                stage.buildFrames.releaseCopyBuffers(reader);
             }
+        } catch (Throwable th) {
+            sequence.onReducerError(th);
+            throw th;
+        } finally {
+            host.release(slotId);
         }
     }
 
@@ -1137,6 +1155,9 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
         // As a build partition task, it holds no slot resource but takes a slot.
         final int slotId = host.maybeAcquire(workerId, stealingSequence == sequence, breaker);
         try {
+            if (!sequence.isActive()) {
+                return;
+            }
             final int partitionLo = task * stage.countTaskPartitionCount;
             final int partitionHi = partitionLo + stage.countTaskPartitionCount;
             if (stage.isKeyStaged) {
@@ -1144,6 +1165,9 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
             } else {
                 stage.intBuild.countPartitionKeyRows(partitionLo, partitionHi, breaker);
             }
+        } catch (Throwable th) {
+            sequence.onReducerError(th);
+            throw th;
         } finally {
             host.release(slotId);
         }
@@ -1224,6 +1248,9 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
         final HashJoinBuildStage stage = host.getBuildingStage();
         final int slotId = host.maybeAcquire(workerId, stealingSequence == sequence, breaker);
         try {
+            if (!sequence.isActive()) {
+                return;
+            }
             final PageFrameMemoryPool pool = stage.buildFilterContext.getMemoryPool(slotId);
             try {
                 final PageFrameMemory frameMemory = pool.navigateTo(frameIndex);
@@ -1248,6 +1275,9 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
             } finally {
                 pool.releaseDecodedFrameBuffers();
             }
+        } catch (Throwable th) {
+            sequence.onReducerError(th);
+            throw th;
         } finally {
             host.release(slotId);
         }
@@ -1752,6 +1782,11 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
      * @param isParallelHashJoin true for a parallel hash join's stage, false for the fused GROUP BY's
      */
     void bindSymbolKeyTranslation(long probeRowCount, boolean isParallelHashJoin, SqlExecutionCircuitBreaker circuitBreaker) {
+        bindSymbolKeyTranslation(probeRowCount, 1, isParallelHashJoin, circuitBreaker);
+    }
+
+    void bindSymbolKeyTranslation(long probeRowCount, int probeFrameCount, boolean isParallelHashJoin, SqlExecutionCircuitBreaker circuitBreaker) {
+        final int buildMapParallelism = isParallelHashJoin ? Math.max(1, Math.min(roundSlotCount - 1, probeFrameCount)) : 1;
         for (int key = 0, keyCount = symbolKeyCaches.size(); key < keyCount; key++) {
             final int probeColumn = symbolKeyProbeColumns.getQuick(key);
             final int buildColumn = symbolKeyBuildColumns.getQuick(key);
@@ -1763,7 +1798,7 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
             // The probe's shared table is the dictionary that its views read: a table's symbol map,
             // or the in-memory overlay of a live view, which can hold a text under two keys.
             final boolean isProbeDictionaryEligible = SymbolKeyTranslator.isEligibleProbeDictionary(probeSymbols.getSymbolTable(probeColumn));
-            cache.of(ownerProbeTable, ownerBuildTable, isProbeDictionaryEligible, probeRowCount, isParallelHashJoin,
+            cache.of(ownerProbeTable, ownerBuildTable, isProbeDictionaryEligible, probeRowCount, buildMapParallelism, isParallelHashJoin,
                     isParallelHashJoin ? symbolKeyBuildKeyCursors.getQuick(key) : null,
                     configuration.getSqlJoinSymbolTranslationCacheCapacity(), memoryTracker, circuitBreaker);
             for (int i = 0, n = slots.size(); i < n; i++) {
@@ -1778,18 +1813,19 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
 
     /**
      * Widens each SYMBOL key column's translation, which
-     * {@link #bindSymbolKeyTranslation(long, boolean, SqlExecutionCircuitBreaker)} bound for fewer
-     * rows, to a probe of {@code probeRowCount} rows: a key whose slots translate through caches of
-     * their own opens the shared translation, once the rows reach it, and points every slot's view at
-     * it, with the slot's own symbol tables. The owner of a parallel hash join calls it only while no
-     * probe task runs, so that no slot translates meanwhile; the probe task that it publishes next
-     * publishes the translation to the workers. On failure the caller runs {@link #clear()}, which releases
-     * what any key opened.
+     * {@link #bindSymbolKeyTranslation(long, int, boolean, SqlExecutionCircuitBreaker)} bound for fewer
+     * rows, to a probe of {@code probeRowCount} rows across {@code probeFrameCount} frames: a key whose
+     * slots translate through caches of their own opens the shared translation, once the rows reach it,
+     * and points every slot's view at it, with the slot's own symbol tables. The owner of a parallel hash
+     * join calls it only while no probe task runs, so that no slot translates meanwhile; the probe task
+     * that it publishes next publishes the translation to the workers. On failure the caller runs
+     * {@link #clear()}, which releases what any key opened.
      */
-    void widenSymbolKeyTranslation(long probeRowCount, SqlExecutionCircuitBreaker circuitBreaker) {
+    void widenSymbolKeyTranslation(long probeRowCount, int probeFrameCount, SqlExecutionCircuitBreaker circuitBreaker) {
+        final int buildMapParallelism = Math.max(1, Math.min(roundSlotCount - 1, probeFrameCount));
         for (int key = 0, keyCount = symbolKeyCaches.size(); key < keyCount; key++) {
             final SymbolKeyTranslator cache = symbolKeyCaches.getQuick(key);
-            if (cache.widen(probeRowCount, circuitBreaker)) {
+            if (cache.widen(probeRowCount, buildMapParallelism, circuitBreaker)) {
                 for (int i = 0, n = slots.size(); i < n; i++) {
                     slots.getQuick(i).getSymbolKeyView(key, isKeySourceSwapped).rebind(cache);
                 }
@@ -1999,6 +2035,11 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
                 buildFrames.copyPayload(frozen, circuitBreaker);
             }
             isPayloadCopied = true;
+            if (buildFrames.hasDecodedFrames()) {
+                for (int i = 0, n = slots.size(); i < n; i++) {
+                    HashJoinBuildFrames.clearDecodedCache((HashJoinPayloadSource.Reader) slots.getQuick(i).getProbe().getRecord());
+                }
+            }
         }
     }
 

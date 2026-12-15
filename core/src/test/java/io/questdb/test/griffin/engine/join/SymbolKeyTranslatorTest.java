@@ -333,6 +333,142 @@ public class SymbolKeyTranslatorTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBuildMapCompositeKeyDeduplicatesDenseAndSparseBuilds() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Dense composite key (M6): K >= B (8,000 composite keys over B = 4,096 dictionary
+            //    entries, holding only 100 distinct SYMBOL values). Because isDistinct() is false,
+            //    fillBuildMap() uses the bitmap key-order pass instead of walking all 4,096 texts.
+            final int[] denseKeys = new int[8_000];
+            for (int i = 0; i < denseKeys.length; i++) {
+                denseKeys[i] = (i % 100) * 41;
+            }
+            final GeneratedDictionary probe = new GeneratedDictionary(40_000, 1);
+            final GeneratedDictionary build = new GeneratedDictionary(4_096, 2, true);
+            final BuildKeys denseCursor = new BuildKeys(denseKeys.length, denseKeys, false);
+            try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(1 << 20);
+                 SymbolKeyTranslator translator = new SymbolKeyTranslator();
+                 SymbolKeyTranslator.View view = new SymbolKeyTranslator.View()) {
+                translator.of(probe, build, true, 10_000, 1, true, denseCursor, SLOT_CACHE_CAPACITY, tracker, NOOP);
+                Assert.assertTrue(translator.isBuildMapped());
+                Assert.assertTrue(translator.isFilledFromBuild());
+                Assert.assertEquals(1, denseCursor.toTopCalls);
+                Assert.assertEquals(denseKeys.length, denseCursor.nextCalls);
+                // Only the 100 present symbols are looked up in the probe dictionary, not all 4,096.
+                Assert.assertEquals(100, probe.keyOfCalls);
+                Assert.assertEquals(0, build.keyOfCalls);
+                Assert.assertEquals(8L * 256, translator.getSizeInBytes());
+                Assert.assertEquals(translator.getSizeInBytes(), tracker.getUsed());
+                view.of(translator, probe, build);
+                for (int i = 0; i < 100; i++) {
+                    final int bk = i * 41;
+                    Assert.assertEquals(bk, view.translate(bk * 2));
+                }
+                Assert.assertEquals(SymbolTable.VALUE_NOT_FOUND, view.translate(2));
+            }
+
+            // 2. Empty build dictionary with non-distinct cursor (buildKeyCount == 0): no zero-byte
+            //    bitmap allocation and empty buildMap.
+            final GeneratedDictionary emptyBuild = new GeneratedDictionary(0, 2, true);
+            final BuildKeys emptyCursor = new BuildKeys(0, new int[0], false);
+            try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(1 << 20);
+                 SymbolKeyTranslator translator = new SymbolKeyTranslator()) {
+                translator.of(probe, emptyBuild, true, 10_000, 1, true, emptyCursor, SLOT_CACHE_CAPACITY, tracker, NOOP);
+                Assert.assertTrue(translator.isBuildMapped());
+                Assert.assertEquals(0, emptyCursor.toTopCalls);
+            }
+
+            // 3. Sparse composite key (M8): K * 16 < B (500 composite keys over B = 10,000 texts,
+            //    covering 50 distinct symbols repeated 10 times each). seenBuildKeys deduplicates
+            //    every repeat so probe.keyOf is called 50 times (not 500) and build.keyOf 0 times.
+            final int[] sparseKeys = new int[500];
+            for (int i = 0; i < sparseKeys.length; i++) {
+                sparseKeys[i] = (i % 50) * 199;
+            }
+            final GeneratedDictionary sparseProbe = new GeneratedDictionary(100_000, 1);
+            final GeneratedDictionary sparseBuild = new GeneratedDictionary(10_000, 2, true);
+            final BuildKeys sparseCursor = new BuildKeys(sparseKeys.length, sparseKeys, false);
+            try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(1 << 20);
+                 SymbolKeyTranslator translator = new SymbolKeyTranslator();
+                 SymbolKeyTranslator.View view = new SymbolKeyTranslator.View()) {
+                translator.of(sparseProbe, sparseBuild, true, 1_000, 1, true, sparseCursor, SLOT_CACHE_CAPACITY, tracker, NOOP);
+                Assert.assertTrue(translator.isBuildMapped());
+                Assert.assertEquals(1, sparseCursor.toTopCalls);
+                Assert.assertEquals(sparseKeys.length, sparseCursor.nextCalls);
+                Assert.assertEquals(50, sparseProbe.keyOfCalls);
+                Assert.assertEquals(0, sparseBuild.keyOfCalls);
+                // 50 entries in 128 slots of 8 bytes; seenBuildKeys scratch map is closed and freed.
+                Assert.assertEquals(8L * 128, translator.getSizeInBytes());
+                Assert.assertEquals(translator.getSizeInBytes(), tracker.getUsed());
+                view.of(translator, sparseProbe, sparseBuild);
+                for (int i = 0; i < 50; i++) {
+                    final int bk = i * 199;
+                    Assert.assertEquals(bk, view.translate(bk * 2));
+                }
+                Assert.assertEquals(SymbolTable.VALUE_NOT_FOUND, view.translate(2));
+            }
+
+            // 4. OOM while growing seenBuildKeys releases all tracked memory cleanly.
+            try (LimitedMemoryTracker tightTracker = new LimitedMemoryTracker(512);
+                 SymbolKeyTranslator translator = new SymbolKeyTranslator()) {
+                final BuildKeys oomCursor = new BuildKeys(sparseKeys.length, sparseKeys, false);
+                final CairoException e = Assert.assertThrows(
+                        CairoException.class,
+                        () -> translator.of(sparseProbe, sparseBuild, true, 1_000, 1, true, oomCursor, SLOT_CACHE_CAPACITY, tightTracker, NOOP)
+                );
+                Assert.assertTrue(e.isOutOfMemory());
+                Assert.assertEquals(0, tightTracker.getUsed());
+            }
+
+            // 5. Duplicate text under two different build keys still resolves via buildKeyTable.keyOf().
+            final Dictionary dupProbe = new Dictionary(new String[]{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p"});
+            final Dictionary dupBuild = new Dictionary(true, "a", "a");
+            final BuildKeys dupCursor = new BuildKeys(2, new int[]{0, 1}, false);
+            try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(1 << 20);
+                 SymbolKeyTranslator translator = new SymbolKeyTranslator();
+                 SymbolKeyTranslator.View view = new SymbolKeyTranslator.View()) {
+                translator.of(dupProbe, dupBuild, true, 100, 1, true, dupCursor, SLOT_CACHE_CAPACITY, tracker, NOOP);
+                Assert.assertTrue(translator.isBuildMapped());
+                // key 1 had the same text as key 0 (different buildKey != 0), so keyOf() picked key 1.
+                Assert.assertEquals(1, dupBuild.keyOfCalls);
+                view.of(translator, dupProbe, dupBuild);
+                Assert.assertEquals(1, view.translate(0));
+            }
+        });
+    }
+
+    @Test
+    public void testBuildMapThresholdScalesWithParallelism() throws Exception {
+        assertMemoryLeak(() -> {
+            // 100 build keys over a 10,000-text probe dictionary:
+            //   parallelism = 1 -> threshold ceil(100 * 1 / 4) = 25
+            //   parallelism = 4 -> threshold ceil(100 * 4 / 4) = 100
+            //   parallelism = 8 -> threshold ceil(100 * 8 / 4) = 200
+            final int[] keys = new int[100];
+            for (int i = 0; i < 100; i++) {
+                keys[i] = i;
+            }
+            final GeneratedDictionary probe = new GeneratedDictionary(10_000, 1);
+            final GeneratedDictionary build = new GeneratedDictionary(100, 2, true);
+            final BuildKeys buildKeys = new BuildKeys(100, keys);
+            for (int parallelism : new int[]{1, 4, 8}) {
+                final long threshold = (100L * parallelism + 3) / 4;
+                try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(1 << 20);
+                     SymbolKeyTranslator translator = new SymbolKeyTranslator()) {
+                    translator.of(probe, build, true, threshold - 1, parallelism, true, buildKeys, SLOT_CACHE_CAPACITY, tracker, NOOP);
+                    Assert.assertTrue("parallelism " + parallelism, translator.isSlotCached());
+                    Assert.assertFalse("parallelism " + parallelism, translator.isBuildMapped());
+                    // Widening below threshold stays slot-cached; widening to threshold opens build map.
+                    Assert.assertFalse("parallelism " + parallelism, translator.widen(threshold - 1, parallelism, NOOP));
+                    Assert.assertTrue("parallelism " + parallelism, translator.isSlotCached());
+                    Assert.assertTrue("parallelism " + parallelism, translator.widen(threshold, parallelism, NOOP));
+                    Assert.assertFalse("parallelism " + parallelism, translator.isSlotCached());
+                    Assert.assertTrue("parallelism " + parallelism, translator.isBuildMapped());
+                }
+            }
+        });
+    }
+
+    @Test
     public void testBuildMapFillsFromTheKeysOfASparseBuild() throws Exception {
         assertMemoryLeak(() -> {
             // A build of 100 keys over a dictionary of 4,096 texts, fewer than one key per 16 texts, of which
@@ -382,7 +518,8 @@ public class SymbolKeyTranslatorTest extends AbstractCairoTest {
                         Assert.assertEquals(message, cursorKeys[i], build.valueOfKeys.getQuick(i));
                     }
                     Assert.assertEquals(message, 100 + repeatCount, probe.keyOfCalls);
-                    Assert.assertEquals(message, repeatCount, build.keyOfCalls);
+                    // Repeating the same buildKey does not re-probe buildKeyTable.keyOf().
+                    Assert.assertEquals(message, 0, build.keyOfCalls);
                     // 100 entries in 256 slots of eight bytes.
                     Assert.assertEquals(message, 8 * 256, translator.getSizeInBytes());
                     Assert.assertEquals(message, translator.getSizeInBytes(), tracker.getUsed());
@@ -1897,6 +2034,7 @@ public class SymbolKeyTranslatorTest extends AbstractCairoTest {
      * 1,024th key, as a walk of the build's storage would.
      */
     private static class BuildKeys implements SymbolKeyTranslator.BuildKeyCursor {
+        private final boolean isDistinct;
         private final long keyCount;
         private final int @Nullable [] keys;
         private SqlExecutionCircuitBreaker circuitBreaker;
@@ -1905,8 +2043,13 @@ public class SymbolKeyTranslatorTest extends AbstractCairoTest {
         private int toTopCalls;
 
         private BuildKeys(long keyCount, int @Nullable [] keys) {
+            this(keyCount, keys, true);
+        }
+
+        private BuildKeys(long keyCount, int @Nullable [] keys, boolean isDistinct) {
             this.keyCount = keyCount;
             this.keys = keys;
+            this.isDistinct = isDistinct;
         }
 
         @Override
@@ -1917,6 +2060,11 @@ public class SymbolKeyTranslatorTest extends AbstractCairoTest {
         @Override
         public boolean hasNext() {
             return index < getYieldCount();
+        }
+
+        @Override
+        public boolean isDistinct() {
+            return isDistinct;
         }
 
         @Override

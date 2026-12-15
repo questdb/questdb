@@ -1772,6 +1772,82 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBuildMapThresholdScalesWithWorkersAndFrames() throws Exception {
+        // Multi-frame probe across 4 workers: dp holds 20,000 build keys over f's 300,000 texts.
+        // With 1 worker (or 1 frame), threshold is ceil(20,000 / 4) = 5,000 rows; with 4 workers
+        // and >= 4 frames, threshold scales to ceil(20,000 * 4 / 4) = 20,000 rows.
+        assertMemoryLeak(() -> {
+            executeOnWorkers(WorkerPoolMode.LEGACY, 4, bindVariableService, configuration, LOG, (db, context) -> {
+                createTables(db, context);
+                // 8,000 rows split into 8 frames of 1,000 rows: exceeds 5,000 (1-worker threshold)
+                // but stays below 20,000 (4-worker threshold) -> stays slot-cached.
+                db.execute("CREATE TABLE f_mid (sym SYMBOL CAPACITY 524_288, k INT, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", context);
+                db.execute("INSERT INTO f_mid (sym, ts) SELECT sym, '2023-12-01'::TIMESTAMP + x FROM (SELECT sym, row_number() OVER () x FROM f)", context);
+                db.execute("INSERT INTO f_mid SELECT sym, k, v, timestamp_sequence('2024-01-01', 1_000) FROM f LIMIT 8_000", context);
+                db.execute("ALTER TABLE f_mid DROP PARTITION LIST '2023-12-01'", context);
+                context.changePageFrameSizes(1_000, 1_000);
+                final String sqlMid = "SELECT f_mid.v, dp.w FROM f_mid LEFT JOIN dp ON f_mid.sym = dp.sym";
+                final String expectedMid = ordinary(sqlMid, context);
+                try (RecordCursorFactory factory = db.select(sqlMid, context)) {
+                    final AsyncHashJoinRecordCursorFactory join = find(factory);
+                    Assert.assertNotNull(join);
+                    assertExecution(factory, join, expectedMid, j -> {
+                        final HashJoinBuildStage stage = j.getAtom().getStage(0);
+                        Assert.assertTrue("expected slot-cached below 4-worker threshold", stage.isSymbolKeySlotCached(0));
+                        Assert.assertFalse(stage.isSymbolKeyBuildMapped(0));
+                    }, context);
+                }
+
+                // 24,000 rows across 8 frames of 3,000 rows: reaches 20,000 (4-worker threshold) ->
+                // opens the build map.
+                db.execute("CREATE TABLE f_hi (sym SYMBOL CAPACITY 524_288, k INT, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", context);
+                db.execute("INSERT INTO f_hi (sym, ts) SELECT sym, '2023-12-01'::TIMESTAMP + x FROM (SELECT sym, row_number() OVER () x FROM f)", context);
+                db.execute("INSERT INTO f_hi SELECT sym, k, v, timestamp_sequence('2024-01-01', 1_000) FROM f LIMIT 24_000", context);
+                db.execute("ALTER TABLE f_hi DROP PARTITION LIST '2023-12-01'", context);
+                context.changePageFrameSizes(3_000, 3_000);
+                final String sqlHi = "SELECT f_hi.v, dp.w FROM f_hi LEFT JOIN dp ON f_hi.sym = dp.sym";
+                final String expectedHi = ordinary(sqlHi, context);
+                try (RecordCursorFactory factory = db.select(sqlHi, context)) {
+                    final AsyncHashJoinRecordCursorFactory join = find(factory);
+                    Assert.assertNotNull(join);
+                    assertExecution(factory, join, expectedHi, j -> {
+                        final HashJoinBuildStage stage = j.getAtom().getStage(0);
+                        Assert.assertFalse(stage.isSymbolKeySlotCached(0));
+                        Assert.assertTrue("expected build-mapped at 4-worker threshold", stage.isSymbolKeyBuildMapped(0));
+                    }, context);
+                }
+            });
+        });
+    }
+
+    @Test
+    public void testCompositeSymbolKeyDeduplicatesPaddedDictionary() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // Padded build dictionary (10,000 dropped pad texts + 50 live texts = 10,050 texts):
+            // 1. Dense composite key (M6): 12,000 composite (sym, k) keys >= 10,050 dictionary texts,
+            //    holding only 50 distinct live symbols -> buildMap holds only 50 entries (128 slots = 1,024B).
+            execute("CREATE TABLE d_dense (sym SYMBOL CAPACITY 16_384, k INT, w LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO d_dense (sym, ts) SELECT 'pad' || x, '2023-12-01'::TIMESTAMP + x FROM long_sequence(10_000)");
+            execute("INSERT INTO d_dense SELECT 'k' || (1 + x % 50), (x % 240)::INT, x, timestamp_sequence('2024-01-01', 1_000) FROM long_sequence(12_000)");
+            execute("ALTER TABLE d_dense DROP PARTITION LIST '2023-12-01'");
+
+            final String denseSql = "SELECT f.v, d.w FROM f JOIN d_dense d ON f.sym = d.sym AND f.k = d.k";
+            assertTranslation(denseSql, join -> assertBuildMap(join.getAtom().getStage(0), 0, 8L * 128));
+
+            // 2. Sparse composite key (M8): 500 composite (sym, k) keys (500 * 16 < 10,050),
+            //    holding only 25 distinct live symbols repeated 20 times each -> buildMap holds 25 entries (64 slots = 512B).
+            execute("CREATE TABLE d_sparse (sym SYMBOL CAPACITY 16_384, k INT, w LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO d_sparse (sym, ts) SELECT 'pad' || x, '2023-12-01'::TIMESTAMP + x FROM long_sequence(10_000)");
+            execute("INSERT INTO d_sparse SELECT 'k' || (1 + x % 25), (x % 20)::INT, x, timestamp_sequence('2024-01-01', 1_000) FROM long_sequence(500)");
+            execute("ALTER TABLE d_sparse DROP PARTITION LIST '2023-12-01'");
+
+            final String sparseSql = "SELECT f.v, d.w FROM f JOIN d_sparse d ON f.sym = d.sym AND f.k = d.k";
+            assertTranslation(sparseSql, join -> assertBuildMap(join.getAtom().getStage(0), 0, 8L * 64));
+        });
+    }
+
+    @Test
     public void testConcurrentStageBuildsListTheirKeysOnFiberWorkers() throws Exception {
         assertConcurrentStageBuildsListTheirKeys(WorkerPoolMode.FIBER_HOST);
     }

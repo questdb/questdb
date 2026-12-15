@@ -251,22 +251,27 @@ public class AsyncHashJoinStackSwapTest extends AbstractCairoTest {
     public void testConstructionFailureWhileStackingOverCandidate() throws Exception {
         assertMemoryLeak(() -> {
             createTables(12, 40);
-            // The first join, which may swap, the second, the third and the post-join filter make
-            // four constructions; each fails in turn, after the joins before it gave up their specs,
-            // and releases everything.
+            // The first join (which may swap), the second, the third, and the post-join filter
+            // accumulate on one spec and construct the factory once: failing construction 0 releases
+            // everything cleanly, and failing after 1 construction succeeds.
             final String sql = "SELECT l.v, r.w, a.w1, b.w2 FROM l JOIN r ON l.k = r.k"
                     + " LEFT JOIN d1 a ON l.ik = a.ik LEFT JOIN d2 b ON l.lk = b.lk AND l.s = b.q"
                     + " WHERE b.w2 IS NULL OR b.w2 > a.w1";
             final String plan = assertSwappedStack(sql, 3, true);
             TestUtils.assertContains(plan, "postJoinFilter: ");
-            for (int constructions = 0; constructions < 4; constructions++) {
-                AsyncHashJoinRecordCursorFactory.setConstructorFailureForTesting(CairoException.nonCritical().put("injected construction failure"), constructions);
-                try {
-                    assertExceptionNoLeakCheck(sql, 0, "injected construction failure");
-                } finally {
-                    AsyncHashJoinRecordCursorFactory.setConstructorFailureForTesting(null);
-                }
+            AsyncHashJoinRecordCursorFactory.setConstructorFailureForTesting(CairoException.nonCritical().put("injected construction failure"), 0);
+            try {
+                assertExceptionNoLeakCheck(sql, 0, "injected construction failure");
+            } finally {
+                AsyncHashJoinRecordCursorFactory.setConstructorFailureForTesting(null);
             }
+            AsyncHashJoinRecordCursorFactory.setConstructorFailureForTesting(CairoException.nonCritical().put("injected construction failure"), 1);
+            try (RecordCursorFactory factory = select(sql)) {
+                Assert.assertNotNull(find(factory));
+            } finally {
+                AsyncHashJoinRecordCursorFactory.setConstructorFailureForTesting(null);
+            }
+            assertSwappedStack(sql, 3, true);
             // A native memory limit just above what the process holds fails the compile at each of
             // its allocations in turn, the swapped key layouts' among them; every failure releases
             // what the compile took, and the first limit that admits the compile plans the stack.

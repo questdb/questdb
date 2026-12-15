@@ -314,6 +314,31 @@ public class PGAsyncHashJoinTest extends BasePGTest {
     }
 
     @Test
+    public void testPortalFetchSizeDrainsMultiColumnNativeAndParquetJoins() throws Exception {
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS, Long.MAX_VALUE);
+            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 8);
+            execute("CREATE TABLE f_pg AS (SELECT (x % 32)::INT k, x v, timestamp_sequence('2024-01-01', 60_000_000) ts " +
+                    "FROM long_sequence(128)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE dn_pg AS (SELECT (x - 1)::INT k, x * 10 w1, x * 20 w2, x * 30 w3, x * 40 w4, " +
+                    "timestamp_sequence('2024-01-01', 3_600_000_000) dts FROM long_sequence(32)) TIMESTAMP(dts) PARTITION BY DAY");
+            execute("CREATE TABLE dp_pg AS (SELECT (x - 1)::INT k, x * 10 w1, x * 20 w2, x * 30 w3, x * 40 w4, " +
+                    "timestamp_sequence('2024-01-01', 3_600_000_000) dts FROM long_sequence(32)) TIMESTAMP(dts) PARTITION BY DAY");
+            execute("ALTER TABLE dp_pg CONVERT PARTITION TO PARQUET WHERE dts < '2024-01-02'");
+
+            for (String dim : new String[]{"dn_pg", "dp_pg"}) {
+                final String sql = "SELECT f_pg.v, d.w1 + d.w2 + d.w3 + d.w4 FROM f_pg JOIN " + dim + " d ON f_pg.k = d.k";
+                final StringSink expected = new StringSink();
+                final StringSink actual = new StringSink();
+                withServer(false, WorkerPoolMode.LEGACY, port -> readInChunks(port, sql, expected, false));
+                withServer(true, WorkerPoolMode.LEGACY, port -> readInChunks(port, sql, actual, true));
+                Assert.assertEquals(2 * 2 * 128, countLines(expected));
+                TestUtils.assertEquals(expected, actual);
+            }
+        });
+    }
+
+    @Test
     public void testWalkingJoinReadSevenRowsAtATime() throws Exception {
         assertMemoryLeak(() -> {
             // f8 holds 96 probe rows, twelve frames of eight rows, and each meets the three rows of its

@@ -38,6 +38,7 @@ import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.join.HashOuterJoinLightRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.griffin.model.ExpressionNode;
@@ -321,6 +322,116 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
                 final String limit = parallel.substring(0, parallel.indexOf('\n'));
                 Assert.assertEquals(sql, ordinary.substring(0, ordinary.indexOf('\n')), limit);
                 TestUtils.assertContains(sql, limit, "$0::int");
+            }
+        });
+    }
+
+    @Test
+    public void testLimitWithScalarBooleanSubqueryPreservesWhereAndLatestOn() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("""
+                    CREATE TABLE cfg AS (
+                        SELECT
+                            x::INT id,
+                            x = 1 flag,
+                            timestamp_sequence('2024-01-01', 1_000_000) ts
+                        FROM long_sequence(5)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+
+            // M7: Scalar boolean subqueries with WHERE and LATEST ON inside LIMIT must keep
+            // their WHERE / LATEST ON intact (no AST re-parse after mutation) and still narrow
+            // the parallel hash join's first window.
+            final String[] queries = {
+                    JOIN_D1 + " LIMIT (SELECT flag FROM cfg WHERE id = 1)::int",
+                    JOIN_D1 + " LIMIT CASE WHEN NOT (SELECT flag FROM cfg WHERE id = 1) THEN 2 ELSE 1 END",
+                    JOIN_D1 + " LIMIT CASE WHEN NOT (SELECT flag FROM cfg WHERE id = 2) THEN 3 ELSE 1 END",
+                    JOIN_D1 + " LIMIT (SELECT flag FROM cfg WHERE id = 2)::int, (SELECT flag FROM cfg WHERE id = 1)::int + 2",
+                    JOIN_D1 + " LIMIT (SELECT flag FROM cfg WHERE id = 1 LATEST ON ts PARTITION BY id)::int",
+                    JOIN_D1 + " UNION ALL " + JOIN_D1 + " LIMIT CASE WHEN NOT (SELECT flag FROM cfg WHERE id = 2) THEN 3 ELSE 10 END",
+            };
+            for (String sql : queries) {
+                assertParallelHashJoin(sql, sqlExecutionContext);
+                // EXPLAIN must succeed identically without losing WHERE/LATEST ON.
+                try (RecordCursorFactory factory = select("EXPLAIN " + sql)) {
+                    Assert.assertFalse(printRows(factory).isEmpty());
+                }
+            }
+            // Verify first window narrowed to 1 frame for LIMIT 1 via scalar subquery.
+            assertDispatched(
+                    JOIN_D1 + " LIMIT (SELECT flag FROM cfg WHERE id = 1)::int",
+                    new int[]{1},
+                    new int[]{1}
+            );
+            // Multi-row scalar subquery in LIMIT must fail identically to the serial plan.
+            final String multiRow = JOIN_D1 + " LIMIT (SELECT flag FROM cfg)::int";
+            try (RecordCursorFactory factory = select(multiRow)) {
+                final SqlException e = Assert.assertThrows(SqlException.class, () -> {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        cursor.hasNext();
+                    }
+                });
+                TestUtils.assertContains(e.getFlyweightMessage(), "scalar sub-query returned more than one row");
+            }
+            // Invalid LIMIT <negative>, <positive> still fails cleanly.
+            final String badRange = JOIN_D1 + " LIMIT -5, 5";
+            try (RecordCursorFactory factory = select(badRange)) {
+                final SqlException e = Assert.assertThrows(SqlException.class, () -> {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        cursor.hasNext();
+                    }
+                });
+                TestUtils.assertContains(e.getFlyweightMessage(), "LIMIT <negative>, <positive> is not allowed");
+            }
+        });
+    }
+
+    @Test
+    public void testLimitSubqueryEvaluatesOnceAcrossUnionAll() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("CREATE TABLE flag_tbl AS (SELECT true flag FROM long_sequence(1))");
+
+            // M9: LimitRecordCursorFactory evaluates the LIMIT expression once per execution
+            // and pushes the bound to every reachable join, so a scalar boolean subquery runs
+            // once (not 2x for a single join or 4x for a 3-way UNION ALL).
+            final String singleSql = JOIN_D1 + " LIMIT (SELECT test_latched_counter() FROM flag_tbl)::int + 2";
+            final String unionSql = JOIN_D1 + " UNION ALL " + JOIN_D1 + " UNION ALL " + JOIN_D1
+                    + " LIMIT (SELECT test_latched_counter() FROM flag_tbl)::int + 2";
+            try {
+                for (String sql : new String[]{singleSql, unionSql}) {
+                    TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                    });
+                    try (RecordCursorFactory factory = select(sql)) {
+                        final ObjList<AsyncHashJoinRecordCursorFactory> joins = findAll(factory, sqlExecutionContext);
+                        Assert.assertEquals(sql.equals(singleSql) ? 1 : 3, joins.size());
+                        for (int pass = 1; pass <= 2; pass++) {
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                int rows = 0;
+                                while (cursor.hasNext()) {
+                                    rows++;
+                                }
+                                Assert.assertEquals(3, rows);
+                                Assert.assertEquals(sql, 1, joins.getQuick(0).getDispatchedFrameCount());
+                            }
+                            Assert.assertEquals(sql + ", pass " + pass, pass, TestLatchedCounterFunctionFactory.getCount());
+                        }
+                    }
+                }
+            } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
+            }
+
+            // Deterministic fixed-seed rnd_boolean() in LIMIT draws once per execution, matching
+            // the serial plan identically across a 3-way UNION ALL.
+            final String rndSql = JOIN_D1 + " UNION ALL " + JOIN_D1 + " UNION ALL " + JOIN_D1
+                    + " LIMIT (SELECT rnd_boolean())::int + 1";
+            sqlExecutionContext.getRandom().reset(42L, 99L);
+            final String expected = ordinaryRows(rndSql, sqlExecutionContext);
+            sqlExecutionContext.getRandom().reset(42L, 99L);
+            try (RecordCursorFactory factory = select(rndSql)) {
+                Assert.assertEquals(expected, printRows(factory));
             }
         });
     }
@@ -1583,6 +1694,11 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
         try (RecordCursorFactory factory = select(sql)) {
             if (sql.contains("$1")) {
                 bindVariableService.setInt(0, 1);
+                // Open the outer factory once so LimitRecordCursorFactory evaluates $1 and pushes
+                // the bound down to every reachable join before probing each join cursor directly.
+                try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertTrue(sql, ignored.hasNext());
+                }
             }
             final ObjList<AsyncHashJoinRecordCursorFactory> joins = findAll(factory, sqlExecutionContext);
             Assert.assertTrue(sql, joins.size() > 0);

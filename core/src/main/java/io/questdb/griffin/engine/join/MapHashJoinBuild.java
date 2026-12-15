@@ -1294,6 +1294,11 @@ public final class MapHashJoinBuild implements Closeable {
         }
 
         @Override
+        public boolean isDistinct() {
+            return keyTypes.getColumnCount() == 1;
+        }
+
+        @Override
         public int next() {
             assert mapCursor != null;
             return mapCursor.getRecord().getInt(recordColumn);

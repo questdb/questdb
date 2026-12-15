@@ -739,9 +739,9 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
      * once per execution, once the probe scan has cut its frames and before the first probe task; on
      * failure the cursor closes, whose clear() releases what the stages opened.
      */
-    void bindSymbolKeyTranslation(long probeRowCount, SqlExecutionCircuitBreaker circuitBreaker) {
+    void bindSymbolKeyTranslation(long probeRowCount, int probeFrameCount, SqlExecutionCircuitBreaker circuitBreaker) {
         for (int k = 0, n = executionStages.size(); k < n; k++) {
-            executionStages.getQuick(k).bindSymbolKeyTranslation(probeRowCount, true, circuitBreaker);
+            executionStages.getQuick(k).bindSymbolKeyTranslation(probeRowCount, probeFrameCount, true, circuitBreaker);
         }
     }
 
@@ -1015,6 +1015,9 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
                 }
             }
             final HashJoinBuildStage stage = executionStages.getQuick(k);
+            if (stage.isPayloadCopied()) {
+                continue;
+            }
             roundAtom.setBuildingStage(stage);
             stage.maybeCopyPayload(probeRows, isProbeFiltered, isProbeLimited, circuitBreaker, buildRounds);
         }
@@ -1193,9 +1196,9 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
      * execution, before it dispatches the first frame past the first window and while no probe task
      * runs; on failure the cursor's close() releases what the stages opened.
      */
-    void widenSymbolKeyTranslation(long probeRowCount, SqlExecutionCircuitBreaker circuitBreaker) {
+    void widenSymbolKeyTranslation(long probeRowCount, int probeFrameCount, SqlExecutionCircuitBreaker circuitBreaker) {
         for (int k = 0, n = executionStages.size(); k < n; k++) {
-            executionStages.getQuick(k).widenSymbolKeyTranslation(probeRowCount, circuitBreaker);
+            executionStages.getQuick(k).widenSymbolKeyTranslation(probeRowCount, probeFrameCount, circuitBreaker);
         }
     }
 

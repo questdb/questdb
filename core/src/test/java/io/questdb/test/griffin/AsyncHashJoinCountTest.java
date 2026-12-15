@@ -39,8 +39,10 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
+import io.questdb.griffin.engine.join.HashJoinPayloadSource;
 import io.questdb.griffin.engine.table.AsyncHashJoinAtom;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
+import io.questdb.griffin.engine.table.HashJoinBuildFrames;
 import io.questdb.griffin.engine.table.HashJoinBuildStage;
 import io.questdb.jit.JitUtil;
 import io.questdb.mp.WorkerPoolMode;
@@ -116,6 +118,83 @@ public class AsyncHashJoinCountTest extends AbstractCairoTest {
         TestLatchedCounterFunctionFactory.reset(null);
         sqlExecutionContext.restoreToDefaultPageFrameSizes();
         sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+    }
+
+    @Test
+    public void testCountOnlySkipsPayloadReaderPositioningOnUncopiedBuilds() throws Exception {
+        // Disable payload copying so every build stays uncopied; count-only stepping on
+        // non-enumerated stages must neither touch rowHeap nor position/decode payload readers.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_MIN_PROBE_RATIO, "1000000");
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_PARALLEL_MIN_PROBE_RATIO, "1000000");
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE tf AS (
+                        SELECT (x % 16)::INT k, (x % 16)::LONG lk, ('s' || (x % 8))::SYMBOL sym, x v,
+                            timestamp_sequence('2024-01-01', 60_000_000) ts
+                        FROM long_sequence(128)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            // Unique Parquet build (1 row per key).
+            execute("""
+                    CREATE TABLE du AS (
+                        SELECT (x - 1)::INT k, (x - 1)::LONG lk, x * 10 w,
+                            timestamp_sequence('2024-01-01', 3_600_000_000) ts
+                        FROM long_sequence(16)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("ALTER TABLE du CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-03'");
+            // Non-unique Parquet build (3 rows per key for keys 0..11).
+            execute("""
+                    CREATE TABLE dm AS (
+                        SELECT (x % 12)::INT k, (x % 12)::LONG lk, ('s' || (x % 6))::SYMBOL sym, x * 100 w,
+                            timestamp_sequence('2024-01-01', 3_600_000_000) ts
+                        FROM long_sequence(36)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("ALTER TABLE dm CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-03'");
+
+            sqlExecutionContext.changePageFrameSizes(16, 16);
+            sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
+
+            final String[] queries = {
+                    // Unique build, INT key, INNER and LEFT.
+                    "SELECT tf.v, du.w FROM tf JOIN du ON tf.k = du.k",
+                    "SELECT tf.v, du.w FROM tf LEFT JOIN du ON tf.k = du.k",
+                    // Non-unique build, INT key, INNER and LEFT.
+                    "SELECT tf.v, dm.w FROM tf JOIN dm ON tf.k = dm.k",
+                    "SELECT tf.v, dm.w FROM tf LEFT JOIN dm ON tf.k = dm.k",
+                    // Composite staged key (unique and non-unique).
+                    "SELECT tf.v, du.w FROM tf JOIN du ON tf.k = du.k AND tf.lk = du.lk",
+                    "SELECT tf.v, dm.w FROM tf LEFT JOIN dm ON tf.k = dm.k AND tf.sym = dm.sym",
+                    // Multi-stage star (unique + non-unique).
+                    "SELECT tf.v, du.w, dm.w w2 FROM tf LEFT JOIN du ON tf.k = du.k JOIN dm ON tf.lk = dm.lk",
+            };
+            for (String sql : queries) {
+                final String countSql = "SELECT count(*) FROM (" + sql + ")";
+                final long expectedCount = ordinaryRowCount(sql, sqlExecutionContext);
+                try (RecordCursorFactory factory = select(countSql)) {
+                    final AsyncHashJoinRecordCursorFactory join = find(factory);
+                    Assert.assertNotNull(countSql, join);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(countSql, cursor.hasNext());
+                        Assert.assertEquals(countSql, expectedCount, cursor.getRecord().getLong(0));
+                        final int workerCount = sqlExecutionContext.getSharedQueryWorkerCount();
+                        for (int s = 0, n = join.getSpec().getStageCount(); s < n; s++) {
+                            final HashJoinBuildStage stage = join.getAtom().getStage(s);
+                            Assert.assertFalse(countSql, stage.isPayloadCopied());
+                            for (int slotId = -1; slotId <= workerCount; slotId++) {
+                                final HashJoinPayloadSource.Reader reader = stage.getPayloadReader(slotId);
+                                Assert.assertNotNull(countSql, reader);
+                                Assert.assertEquals(countSql + ", stage " + s + ", slot " + slotId, 0, HashJoinBuildFrames.getRecordBindCount(reader));
+                                Assert.assertEquals(countSql + ", stage " + s + ", slot " + slotId, 0, HashJoinBuildFrames.getReaderFrameDecodeCount(reader));
+                            }
+                        }
+                    }
+                }
+                // Negative LIMIT also runs calculateSize() first and returns exact trailing rows.
+                assertParallelHashJoin(sql + " LIMIT -5", sqlExecutionContext);
+            }
+        });
     }
 
     @Test

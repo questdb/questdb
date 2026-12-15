@@ -307,6 +307,16 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
     }
 
     /**
+     * Releases decoded Parquet row-group buffers cached by a reader of these frames when a
+     * deferred payload copy supersedes direct Parquet reads.
+     */
+    static void clearDecodedCache(HashJoinPayloadSource.Reader reader) {
+        final Reader r = (Reader) reader;
+        r.recordFrameIndex = -1;
+        r.pool.clear();
+    }
+
+    /**
      * The times that a reader bound its page frame record to another frame, for a read that the
      * reader's address table cannot serve: a read of a Parquet frame, or of a wide decimal or a
      * LONG256 that the reader does not copy. Every other read of a native frame, var-size columns

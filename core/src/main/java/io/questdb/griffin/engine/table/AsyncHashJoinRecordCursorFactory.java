@@ -29,7 +29,6 @@ import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
-import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.RecordCursor;
@@ -126,10 +125,9 @@ public final class AsyncHashJoinRecordCursorFactory extends AbstractRecordCursor
     // True when the query's first rows need at most as many rows of the join; see
     // markClientRowSource().
     private boolean isClientRowSource;
-    // The upper bound of the LIMIT of the query over the join, null when it states none.
-    private Function limitHiFunction;
-    // The LIMIT of the query over the join, or its lower bound, null when it states none.
-    private Function limitLoFunction;
+    // The most rows of the join that an enclosing LIMIT reads in the current execution, pushed by
+    // LimitRecordCursorFactory after it evaluates the LIMIT once; Long.MAX_VALUE when none bounds it.
+    private long limitRows = Long.MAX_VALUE;
     private AsyncHashJoinSpec spec;
 
     /**
@@ -250,11 +248,13 @@ public final class AsyncHashJoinRecordCursorFactory extends AbstractRecordCursor
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         cursor.close();
         final SqlExecutionCircuitBreaker circuitBreaker = executionContext.getCircuitBreaker();
-        long limitRows = getLimitRows(executionContext);
+        long limitRows = this.limitRows;
+        boolean isFirstReadLimited = false;
         if (isClientRowSource) {
             final long firstReadRows = executionContext.getFirstReadRows();
-            if (firstReadRows > 0) {
-                limitRows = Math.min(limitRows, firstReadRows);
+            if (firstReadRows > 0 && firstReadRows < limitRows) {
+                limitRows = firstReadRows;
+                isFirstReadLimited = true;
             }
         }
         lastFirstWindowRowsForTesting = limitRows;
@@ -283,7 +283,7 @@ public final class AsyncHashJoinRecordCursorFactory extends AbstractRecordCursor
             final PageFrameCursor probeCursor = atom.ofOrientation(isSwapped);
             // The sequence owns the probe scan from here on, whether this returns or throws.
             frameSequence.of(probeCursor, probeInput.getMetadata(), executionContext, null);
-            cursor.of(frameSequence, buildRounds, circuitBreaker, limitRows);
+            cursor.of(frameSequence, buildRounds, circuitBreaker, limitRows, isFirstReadLimited);
             return cursor;
         } catch (Throwable th) {
             Misc.free(cursor, th);
@@ -388,11 +388,6 @@ public final class AsyncHashJoinRecordCursorFactory extends AbstractRecordCursor
         frameSequence = null;
         failure = Misc.freeBestEffort(failure, buildRounds);
         buildRounds = null;
-        // The LIMIT belongs to this join's rows, not to the spec's.
-        failure = Misc.freeBestEffort(failure, limitLoFunction);
-        limitLoFunction = null;
-        failure = Misc.freeBestEffort(failure, limitHiFunction);
-        limitHiFunction = null;
         CairoException.rethrowCleanupFailure(failure);
     }
 
@@ -432,34 +427,14 @@ public final class AsyncHashJoinRecordCursorFactory extends AbstractRecordCursor
     }
 
     /**
-     * Takes the LIMIT of a query over the join, which the factory then owns, as
-     * {@code AsyncFilteredRecordCursorFactory} takes the LIMIT of a query over its filter. The
-     * planner hands it over from the model that states the LIMIT, once that model's SELECT list
-     * compiled, so that the LIMIT reads its bind variables as the SELECT list typed them, to every
-     * join whose rows the LIMIT bounds: each operator between the LIMIT and the join reads at most
-     * one row of the join per row it returns. Each execution reads the LIMIT once: one that reads at
-     * most so many of the join's rows narrows the execution's first window to them, see
-     * {@link AsyncHashJoinRecordCursor}, and any other leaves the execution as it is. The LIMIT
-     * itself stays with its own factory, so the join returns its rows whatever the LIMIT reads. A
-     * LIMIT of two bounds hands its upper one over next, see {@link #ofLimitHi}. A join takes at most
-     * one LIMIT: a LIMIT of a query nearer the join keeps its own factory between the join and any
-     * LIMIT above it.
-     *
-     * @param limitLoFunction the LIMIT, or its lower bound, which reads 0 when the LIMIT states
-     *                        only its upper one
+     * Records the evaluated row bound of an enclosing LIMIT for the next execution, pushed by
+     * {@code LimitRecordCursorFactory} after it evaluates the LIMIT once per execution (and at
+     * compile time for constant LIMITs). A positive value narrows the execution's first window;
+     * {@code Long.MAX_VALUE} leaves the execution unbounded.
      */
-    public void ofLimit(Function limitLoFunction) {
-        assert this.limitLoFunction == null;
-        this.limitLoFunction = limitLoFunction;
-    }
-
-    /**
-     * Takes the upper bound of the LIMIT whose lower bound {@link #ofLimit} took, which the factory
-     * then owns; null for a LIMIT of one bound.
-     */
-    public void ofLimitHi(@Nullable Function limitHiFunction) {
-        assert this.limitLoFunction != null && this.limitHiFunction == null;
-        this.limitHiFunction = limitHiFunction;
+    public void setLimitRows(long limitRows) {
+        assert limitRows > 0;
+        this.limitRows = limitRows;
     }
 
     @Override
@@ -623,36 +598,6 @@ public final class AsyncHashJoinRecordCursorFactory extends AbstractRecordCursor
         }
     }
 
-    // The most rows of the join that the query's LIMIT reads in an execution, Long.MAX_VALUE when it
-    // cannot tell. LIMIT n reads n rows when n is positive; a NULL, zero or negative one leaves the
-    // execution as it is. LIMIT lo, hi returns the rows from lo to hi, its bounds swapped when lo is
-    // the larger, see LimitRecordCursorFactory, so it reads at most the larger bound when neither is
-    // negative; a negative bound, NULL included, counts rows from the end, which takes them all.
-    private long getLimitRows(SqlExecutionContext executionContext) throws SqlException {
-        if (limitLoFunction == null) {
-            return Long.MAX_VALUE;
-        }
-        final long limitLo;
-        try {
-            limitLoFunction.init(null, executionContext);
-            limitLo = limitLoFunction.getLong(null);
-        } finally {
-            limitLoFunction.cursorClosed();
-        }
-        long limitRows = limitLo;
-        if (limitHiFunction != null) {
-            final long hi;
-            try {
-                limitHiFunction.init(null, executionContext);
-                hi = limitHiFunction.getLong(null);
-            } finally {
-                limitHiFunction.cursorClosed();
-            }
-            limitRows = limitLo < 0 || hi < 0 ? -1 : Math.max(limitLo, hi);
-        }
-        return limitRows > 0 ? limitRows : Long.MAX_VALUE;
-    }
-
     @Override
     protected void _close() {
         Throwable failure = Misc.freeBestEffort(null, cursor);
@@ -661,10 +606,6 @@ public final class AsyncHashJoinRecordCursorFactory extends AbstractRecordCursor
         frameSequence = null;
         failure = Misc.freeBestEffort(failure, buildRounds);
         buildRounds = null;
-        failure = Misc.freeBestEffort(failure, limitLoFunction);
-        limitLoFunction = null;
-        failure = Misc.freeBestEffort(failure, limitHiFunction);
-        limitHiFunction = null;
         // The atoms borrowed the spec's inputs, which go last.
         failure = Misc.freeBestEffort(failure, spec);
         spec = null;

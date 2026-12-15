@@ -297,15 +297,6 @@ public final class AsyncHashJoinSpec implements QuietCloseable {
     }
 
     /**
-     * Lets go of the joined rows' metadata of the last join without freeing it, for a planner whose
-     * absorption of that join failed after {@link #addStage(HashJoinStageSpec, RecordMetadata)}: the
-     * planner frees that metadata itself, and then the spec, with the rest.
-     */
-    public void releaseMetadata() {
-        metadata = null;
-    }
-
-    /**
      * A flat record over the joined rows, whose sources the caller binds: the probe scan's frame
      * record and each stage's payload reader; see {@link MultiHashJoinRecord}. A candidate's record
      * holds the column map of the swapped orientation too, in which the probe scan is the right input

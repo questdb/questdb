@@ -186,6 +186,11 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
     private boolean isAllFramesActive;
     private boolean isBuilt;
     private boolean isOpen;
+    // True when client first-read pagination (rather than a SQL LIMIT) narrowed limitRows.
+    private boolean isFirstReadLimited;
+    // True while client first-read pagination held back payload copying for the first window, so
+    // the cursor re-evaluates payload copying once the reader widens past it.
+    private boolean isPayloadCopyDeferred;
     // True while the SYMBOL key translation covers the first window's probe rows alone, fewer than
     // the probe's; see widenSymbolKeyTranslation().
     private boolean isSymbolKeyTranslationNarrowed;
@@ -249,13 +254,15 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
             countTupleFrame(counter);
         }
         while (frameIndex < frameLimit) {
-            // A translation that the first window narrowed widens before the count dispatches a
-            // task, once the count collected the frames in flight: until then, a dispatch limit of
-            // one keeps next() from publishing a task or reducing one locally.
-            if (isSymbolKeyTranslationNarrowed && frameSequence.getDispatchedFrameCount() <= frameIndex + 1) {
+            // A translation or payload copy that the first window narrowed widens before the count
+            // dispatches a task, once the count collected the frames in flight: until then, a
+            // dispatch limit of one keeps next() from publishing a task or reducing one locally.
+            if ((isSymbolKeyTranslationNarrowed || isPayloadCopyDeferred)
+                    && frameSequence.getDispatchedFrameCount() <= frameIndex + 1) {
                 widenSymbolKeyTranslation();
+                widenPayloadCopy(true);
             }
-            cursor = frameSequence.next(isSymbolKeyTranslationNarrowed ? 1 : Integer.MAX_VALUE, true);
+            cursor = frameSequence.next((isSymbolKeyTranslationNarrowed || isPayloadCopyDeferred) ? 1 : Integer.MAX_VALUE, true);
             if (cursor > -1) {
                 final PageFrameReduceTask task = frameSequence.getTask(cursor);
                 // Completion-tracked next() throws any reducer error before returning the task.
@@ -443,13 +450,18 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
                 // task may write its cap of them.
                 ring.of(frameSequence, true, fanOutFrameRowCap != Long.MAX_VALUE, atom.getMaxTupleLocator(), atom.getMaxTupleChainHead());
                 firstWindow(ring.getDispatchLimit());
+                // When client firstReadRows narrowed the initial payload-copy decision below the
+                // full probe, re-evaluate payload copying once the reader widens past the first
+                // window (e.g. a PostgreSQL portal drained with a fetch size).
+                isPayloadCopyDeferred = isFirstReadLimited && firstWindowEnd > -1 && limitRows < probeRows;
                 // The first window's probe rows, its LIMIT's or its head's, bound the keys that the
                 // execution translates until it joins past them; every probe row's bound them
                 // without a first window.
+                final int translationFrames = firstWindowEnd > -1 ? firstWindowEnd + 1 : frameSequence.getFrameCount();
                 final long translationRows = firstWindowEnd > -1
                         ? (limitRows == Long.MAX_VALUE ? firstTaskRows : limitRows)
                         : probeRows;
-                atom.bindSymbolKeyTranslation(translationRows, circuitBreaker);
+                atom.bindSymbolKeyTranslation(translationRows, translationFrames, circuitBreaker);
                 isSymbolKeyTranslationNarrowed = translationRows < probeRows;
                 rampStart = computeRampStart(ring);
                 rampWindow = rampStart;
@@ -491,6 +503,7 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
                 // continues this frame first. The translation widens first, as the reader joins
                 // past the probe rows of the first window.
                 widenSymbolKeyTranslation();
+                widenPayloadCopy(false);
                 growRamp();
                 frameSequence.dispatchAhead(getWindow());
             }
@@ -614,6 +627,7 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
             if (frameIndex >= firstWindowEnd) {
                 // The next frame lies past the first window, whose frames the consumer collected.
                 widenSymbolKeyTranslation();
+                widenPayloadCopy(false);
             }
             cursor = frameSequence.next(getDispatchLimit(frameIndex + 1), false);
             if (cursor > -1) {
@@ -802,6 +816,19 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
     }
 
     /**
+     * Re-evaluates payload copying once the reader widens past client first-read pagination, while
+     * no probe task is in flight and no uncopied tuples remain in the ring.
+     */
+    private void widenPayloadCopy(boolean isCountOnly) {
+        if (isPayloadCopyDeferred) {
+            assert frameSequence.getDispatchedFrameCount() <= frameIndex + 1 : "probe tasks in flight";
+            assert chainStageCount == 0 && tupleIndex >= tupleCount : "uncopied tuples in ring";
+            isPayloadCopyDeferred = false;
+            atom.maybeCopyPayload(probeRowCount, false, isCountOnly, circuitBreaker, buildRounds);
+        }
+    }
+
+    /**
      * Widens the SYMBOL key translation that the first window narrowed to the whole probe's rows,
      * see {@link AsyncHashJoinAtom#widenSymbolKeyTranslation}, once per execution, while no probe
      * task runs: every frame that the sequence handed out is one that the consumer collected or holds,
@@ -810,7 +837,7 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
     private void widenSymbolKeyTranslation() {
         if (isSymbolKeyTranslationNarrowed) {
             assert frameSequence.getDispatchedFrameCount() <= frameIndex + 1 : "probe tasks in flight";
-            atom.widenSymbolKeyTranslation(probeRowCount, circuitBreaker);
+            atom.widenSymbolKeyTranslation(probeRowCount, frameSequence.getFrameCount(), circuitBreaker);
             isSymbolKeyTranslationNarrowed = false;
         }
     }
@@ -838,14 +865,17 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
             PageFrameSequence<AsyncHashJoinAtom> frameSequence,
             UnorderedPageFrameSequence<HashJoinBuildRoundAtom> buildRounds,
             SqlExecutionCircuitBreaker circuitBreaker,
-            long limitRows
+            long limitRows,
+            boolean isFirstReadLimited
     ) {
         this.frameSequence = frameSequence;
         this.buildRounds = buildRounds;
         this.atom = frameSequence.getAtom();
         this.circuitBreaker = circuitBreaker;
         this.limitRows = limitRows;
+        this.isFirstReadLimited = isFirstReadLimited;
         this.firstWindowEnd = -1;
+        this.isPayloadCopyDeferred = false;
         // The build binds the translation.
         this.isSymbolKeyTranslationNarrowed = false;
         // The build picks where the ramp starts.

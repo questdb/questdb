@@ -2546,13 +2546,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
      * @param buildKeyColumns the key columns of the build input, in key order
      */
     private static HashJoinGroupByKeys newParallelHashJoinStackSwapKeys(
-            AsyncHashJoinRecordCursorFactory stack,
+            AsyncHashJoinSpec spec,
             ListColumnFilter probeKeyColumns,
             RecordCursorFactory build,
             ListColumnFilter buildKeyColumns
     ) {
-        final int leftColumnCount = stack.getSpec().getLeftInput().getColumnMap().size();
-        final HashJoinGroupByKeys keys = newParallelHashJoinKeys(stack.getMetadata(), identityColumns(leftColumnCount),
+        final int leftColumnCount = spec.getLeftInput().getColumnMap().size();
+        final HashJoinGroupByKeys keys = newParallelHashJoinKeys(spec.getMetadata(), identityColumns(leftColumnCount),
                 probeKeyColumns, build, buildKeyColumns);
         assert keys != null : "the keys over the first stage's payload reconcile as those over the probe scan";
         return keys;
@@ -8105,6 +8105,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         IntList ordered = model.getOrderedJoinModels();
         JoinRecordMetadata joinMetadata = null;
         RecordCursorFactory master = null;
+        AsyncHashJoinSpec pendingParallelJoinSpec = null;
         CharSequence masterAlias = null;
         ObjList<RecordCursorFactory> pendingHorizonSlaves = null;
         ObjList<IQueryModel> pendingHorizonSlaveModels = null;
@@ -8168,6 +8169,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
                     // UNNEST join - no slave query to compile
                     if (slaveModel.getJoinType() == JOIN_UNNEST) {
+                        if (pendingParallelJoinSpec != null) {
+                            final AsyncHashJoinSpec specToBuild = pendingParallelJoinSpec;
+                            pendingParallelJoinSpec = null;
+                            master = buildParallelHashJoin(specToBuild, executionContext);
+                        }
                         assert master != null : "UNNEST requires a master factory";
                         master = generateUnnest(master, masterAlias, slaveModel, executionContext);
                         closeSlaveOnFailure = false;
@@ -8255,7 +8261,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     }
 
                     // check if this is the root of joins
-                    if (master == null) {
+                    if (master == null && pendingParallelJoinSpec == null) {
                         // This is an opportunistic check of order by clause
                         // to determine if we can get away ordering main record source only
                         // Ordering main record source could benefit from rowid access thus
@@ -8267,12 +8273,21 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     } else {
                         // not the root, join to "master"
                         final int joinType = slaveModel.getJoinType();
-                        if (isLatestByInput && isRandomAccessLostToStream(master)) {
+                        if (pendingParallelJoinSpec != null
+                                && joinType != IQueryModel.JOIN_INNER
+                                && joinType != IQueryModel.JOIN_LEFT_OUTER) {
+                            final AsyncHashJoinSpec specToBuild = pendingParallelJoinSpec;
+                            pendingParallelJoinSpec = null;
+                            master = buildParallelHashJoin(specToBuild, executionContext);
+                        }
+                        if (master != null && isLatestByInput && isRandomAccessLostToStream(master)) {
                             final RecordCursorFactory masterToMaterialize = master;
                             master = null;
                             master = materialize(masterToMaterialize, true);
                         }
-                        final RecordMetadata masterMetadata = master.getMetadata();
+                        final RecordMetadata masterMetadata = pendingParallelJoinSpec != null
+                                ? pendingParallelJoinSpec.getMetadata()
+                                : master.getMetadata();
                         final RecordMetadata slaveMetadata = slaveToFree.getMetadata();
 
                         switch (joinType) {
@@ -9253,7 +9268,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 isHorizonJoinCompleted = true;
                                 break;
                             default:
-                                processJoinContext(index == 1, isSameTable(master, slaveToFree), slaveModel.getJoinContext(), masterMetadata, slaveMetadata);
+                                processJoinContext(index == 1, master != null && isSameTable(master, slaveToFree), slaveModel.getJoinContext(), masterMetadata, slaveMetadata);
                                 joinMetadata = createJoinMetadata(masterAlias, masterMetadata, slaveModel.getName(), slaveMetadata, joinType == IQueryModel.JOIN_RIGHT_OUTER || joinType == IQueryModel.JOIN_FULL_OUTER ? -1 : masterMetadata.getTimestampIndex());
                                 if (slaveModel.getOuterJoinExpressionClause() != null) {
                                     joinFilter = compileJoinFilter(slaveModel.getOuterJoinExpressionClause(), joinMetadata, executionContext);
@@ -9265,6 +9280,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         slaveToFree = new EmptyTableRecordCursorFactory(slaveMetadata);
                                     } else if (joinType == IQueryModel.JOIN_INNER) {
                                         Misc.free(master);
+                                        Misc.free(pendingParallelJoinSpec);
+                                        pendingParallelJoinSpec = null;
                                         Misc.free(slaveToFree);
                                         return new EmptyTableRecordCursorFactory(joinMetadata);
                                     } else if (joinType == IQueryModel.JOIN_RIGHT_OUTER) {
@@ -9286,13 +9303,16 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 HashJoinGroupByKeys parallelHashJoinKeys = getParallelHashJoinKeys(
                                         model,
                                         master,
+                                        pendingParallelJoinSpec,
                                         slaveToFree,
                                         joinType,
                                         joinFilter,
                                         executionContext
                                 );
                                 HashJoinGroupByKeys parallelHashJoinSwapKeys = null;
-                                if (parallelHashJoinKeys != null && isParallelHashJoinSwapPossible(master, slaveToFree, joinType)) {
+                                if (parallelHashJoinKeys != null
+                                        && pendingParallelJoinSpec == null
+                                        && isParallelHashJoinSwapPossible(master, slaveToFree, joinType)) {
                                     // The join may swap its inputs at execution, as the ordinary plan
                                     // would, and hash the master, whose keys the slave's then probe.
                                     // The keys reconcile alike in both orientations, and both inputs
@@ -9308,16 +9328,17 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         parallelHashJoinKeys = null;
                                     }
                                 } else if (parallelHashJoinKeys != null
-                                        && master instanceof AsyncHashJoinRecordCursorFactory stack
-                                        && stack.getSpec().isSwapCandidate()) {
+                                        && pendingParallelJoinSpec != null
+                                        && pendingParallelJoinSpec.isSwapCandidate()) {
                                     // A later join of a stack whose first join may swap its inputs
                                     // reads the left input's columns, which an execution that swaps
                                     // them reads from the first stage's payload: the left input's
                                     // columns as compiled, which lead the master's columns.
-                                    parallelHashJoinSwapKeys = newParallelHashJoinStackSwapKeys(stack, listColumnFilterB, slaveToFree, listColumnFilterA);
+                                    parallelHashJoinSwapKeys = newParallelHashJoinStackSwapKeys(pendingParallelJoinSpec, listColumnFilterB, slaveToFree, listColumnFilterA);
                                 }
                                 if (parallelHashJoinKeys != null && isParallelHashJoinParquetVarSizeRead(
                                         master,
+                                        pendingParallelJoinSpec,
                                         slaveToFree,
                                         slaveModel,
                                         joinMetadata,
@@ -9332,19 +9353,17 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     // The parallel hash join steals the inputs' filters, which cannot
                                     // be undone, so it owns both inputs and the ON residual from here
                                     // on and frees them on failure, while the join's metadata stays
-                                    // with this frame until the factory adopts it.
-                                    final RecordCursorFactory masterToTransfer = master;
+                                    // with this frame until the spec adopts it. Stages accumulate in
+                                    // pendingParallelJoinSpec so the factory constructs once when the
+                                    // parallel join chain ends.
                                     final RecordCursorFactory slaveToTransfer = slaveToFree;
                                     final Function joinFilterToTransfer = joinFilter;
-                                    master = null;
                                     slaveToFree = null;
                                     joinFilter = null;
                                     closeSlaveOnFailure = false;
-                                    if (masterToTransfer instanceof AsyncHashJoinRecordCursorFactory join) {
-                                        // A star join's later join becomes a stage of the parallel
-                                        // hash join that its master is.
-                                        master = stackParallelHashJoin(
-                                                join,
+                                    if (pendingParallelJoinSpec != null) {
+                                        stackParallelHashJoin(
+                                                pendingParallelJoinSpec,
                                                 slaveToTransfer,
                                                 slaveModel,
                                                 joinMetadata,
@@ -9355,7 +9374,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                                 executionContext
                                         );
                                     } else {
-                                        master = generateParallelHashJoin(
+                                        final RecordCursorFactory masterToTransfer = master;
+                                        master = null;
+                                        pendingParallelJoinSpec = generateParallelHashJoinSpec(
                                                 masterToTransfer,
                                                 masterAlias,
                                                 slaveToTransfer,
@@ -9368,8 +9389,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                                 executionContext
                                         );
                                     }
+                                    joinMetadata = null;
                                     isParallelHashJoinPlanned = true;
                                 } else {
+                                    if (pendingParallelJoinSpec != null) {
+                                        final AsyncHashJoinSpec specToBuild = pendingParallelJoinSpec;
+                                        pendingParallelJoinSpec = null;
+                                        master = buildParallelHashJoin(specToBuild, executionContext);
+                                    }
                                     master = createHashJoin(
                                             joinMetadata,
                                             master,
@@ -9394,6 +9421,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     final RecordCursorFactory masterToFree = master;
                     master = null;
                     Misc.free(masterToFree, th);
+                    final AsyncHashJoinSpec specToFree = pendingParallelJoinSpec;
+                    pendingParallelJoinSpec = null;
+                    Misc.free(specToFree, th);
                     if (closeSlaveOnFailure) {
                         Misc.free(slaveToFree, th);
                     }
@@ -9406,7 +9436,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 // check if there are post-filters
                 ExpressionNode filterExpr = slaveModel.getPostJoinWhereClause();
                 if (filterExpr != null) {
-                    final RecordMetadata postJoinFilterMetadata = master.getMetadata();
+                    final RecordMetadata postJoinFilterMetadata = pendingParallelJoinSpec != null
+                            ? pendingParallelJoinSpec.getMetadata()
+                            : master.getMetadata();
                     // Compile the post-join filter ONCE, then branch on its runtime-constant-ness.
                     // From here on `filter` must be freed on every path that does not hand it to a
                     // retained factory. The enclosing join-loop catch frees `joinFilter`/`master`,
@@ -9423,6 +9455,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     ObjList<Function> postFilterPerWorkerFilters = null;
                     try {
                         if (filter.isRuntimeConstant()) {
+                            if (pendingParallelJoinSpec != null) {
+                                final AsyncHashJoinSpec specToBuild = pendingParallelJoinSpec;
+                                pendingParallelJoinSpec = null;
+                                master = buildParallelHashJoin(specToBuild, executionContext);
+                            }
                             // The whole post-join filter is a runtime constant (e.g. a scalar
                             // boolean sub-query used directly, now(), or a bind variable). Gate the
                             // join output behind a single per-execution evaluation instead of an
@@ -9434,8 +9471,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             // master's JoinRecordMetadata - no incrementRefCount is needed here.
                             master = new RuntimeConstGateRecordCursorFactory(master, filter, deepClone(expressionNodePool, filterExpr));
                         } else if (isParallelHashJoinPlanned && isParallelHashJoinFilter(filter)) {
+                            assert pendingParallelJoinSpec != null;
                             // The parallel hash join runs the filter on its workers, for each pair,
-                            // with worker copies that compile before the join gives up anything.
+                            // attached directly to the accumulated spec's last stage without
+                            // constructing an intermediate factory.
                             postFilterPerWorkerFilters = compileWorkerFiltersConditionally(
                                     executionContext,
                                     filter,
@@ -9443,15 +9482,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     filterExpr,
                                     postJoinFilterMetadata
                             );
-                            master = absorbParallelHashJoinPostFilter(
-                                    (AsyncHashJoinRecordCursorFactory) master,
-                                    filter,
-                                    postFilterPerWorkerFilters,
-                                    collectParallelHashJoinFilterColumns(filter, filterExpr, postJoinFilterMetadata),
-                                    executionContext
-                            );
+                            final IntHashSet filterColumns = collectParallelHashJoinFilterColumns(filter, filterExpr, postJoinFilterMetadata);
+                            final HashJoinStageSpec lastStage = pendingParallelJoinSpec.getStage(pendingParallelJoinSpec.getStageCount() - 1);
+                            lastStage.ofPostFilter(filter, postFilterPerWorkerFilters, filterColumns);
                             postFilterPerWorkerFilters = null;
-                        } else if (executionContext.isParallelFilterEnabled() && master.supportsPageFrameCursor()) {
+                        } else if (pendingParallelJoinSpec == null && executionContext.isParallelFilterEnabled() && master.supportsPageFrameCursor()) {
                             IntHashSet filterUsedColumnIndexes = new IntHashSet();
                             collectColumnIndexes(sqlNodeStack, postJoinFilterMetadata, filterExpr, filterUsedColumnIndexes);
 
@@ -9481,6 +9516,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             );
                             postFilterPerWorkerFilters = null;
                         } else {
+                            if (pendingParallelJoinSpec != null) {
+                                final AsyncHashJoinSpec specToBuild = pendingParallelJoinSpec;
+                                pendingParallelJoinSpec = null;
+                                master = buildParallelHashJoin(specToBuild, executionContext);
+                            }
                             master = new FilteredRecordCursorFactory(master, filter);
                         }
                     } catch (Throwable th) {
@@ -9489,6 +9529,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         throw th;
                     }
                 }
+            }
+
+            if (pendingParallelJoinSpec != null) {
+                final AsyncHashJoinSpec specToBuild = pendingParallelJoinSpec;
+                pendingParallelJoinSpec = null;
+                master = buildParallelHashJoin(specToBuild, executionContext);
             }
 
             if (pendingHorizonSlaves != null && pendingHorizonSlaves.size() > 0) {
@@ -9589,6 +9635,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
             return master;
         } catch (Throwable e) {
+            Misc.free(pendingParallelJoinSpec, e);
             Misc.free(master, e);
             executionContext.popIntervalModel();
             executionContext.popHasInterval();
@@ -10102,14 +10149,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 factory = null;
                 factory = materialize(base, false);
             }
-            // The parse above typed the LIMIT's bind variables, after the SELECT lists of this model
-            // and of the models below it, so the parses of the joins that take the LIMIT type none.
-            handOverLimit(factory, model, executionContext);
+            final ObjList<AsyncHashJoinRecordCursorFactory> limitBoundJoins = handOverLimit(factory, loFunc, hiFunc, executionContext);
             final Function adoptedLoFunc = loFunc;
             final Function adoptedHiFunc = hiFunc;
             loFunc = null;
             hiFunc = null;
-            return new LimitRecordCursorFactory(factory, adoptedLoFunc, adoptedHiFunc, getLimitPosition(model));
+            return limitBoundJoins != null
+                    ? new LimitRecordCursorFactory(factory, adoptedLoFunc, adoptedHiFunc, getLimitPosition(model), limitBoundJoins)
+                    : new LimitRecordCursorFactory(factory, adoptedLoFunc, adoptedHiFunc, getLimitPosition(model));
         } catch (Throwable e) {
             Misc.free(loFunc, e);
             Misc.free(hiFunc, e);
@@ -11249,28 +11296,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     /**
-     * Rebuilds a parallel hash join with a post-join filter in its last stage, which then runs on the
-     * workers, for each pair, rather than in a filter over the join. The join gives up its spec,
-     * frees what its executions use, and a new join takes the spec over. The caller compiled the
-     * filter, and its worker copies, against the join's metadata.
-     * <p>
-     * On success the new join owns the filter and its worker copies, and the old join holds nothing.
-     * On failure the method frees the spec and the caller keeps the filter, its worker copies and the
-     * old join, which holds nothing either, to free them.
+     * Constructs an {@link AsyncHashJoinRecordCursorFactory} from an accumulated spec, freeing
+     * the spec on failure.
      */
-    private RecordCursorFactory absorbParallelHashJoinPostFilter(
-            AsyncHashJoinRecordCursorFactory join,
-            Function filter,
-            @Nullable ObjList<Function> workerFilters,
-            @Nullable IntHashSet filterColumns,
+    private AsyncHashJoinRecordCursorFactory buildParallelHashJoin(
+            AsyncHashJoinSpec spec,
             SqlExecutionContext executionContext
     ) {
-        final AsyncHashJoinSpec spec = join.stealSpec();
-        final HashJoinStageSpec stage = spec.getStage(spec.getStageCount() - 1);
         try {
-            join.halfClose();
-            stage.ofPostFilter(filter, workerFilters, filterColumns);
-            // The constructor leaves the spec here when it fails, and takes it once it returns.
             return new AsyncHashJoinRecordCursorFactory(
                     executionContext.getCairoEngine(),
                     configuration,
@@ -11280,20 +11313,18 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     executionContext.getSharedQueryWorkerCount()
             );
         } catch (Throwable th) {
-            // The caller frees the filter and its worker copies, so the stage lets go of them first.
-            stage.ofPostFilter(null, null);
             Misc.free(spec, th);
             throw th;
         }
     }
 
     /**
-     * Plans the hash join of the first join of a query as a parallel hash join, whose eligibility
-     * {@link #getParallelHashJoinKeys} checked. The join's inputs compiled already, in the ordinary
-     * order, so their bind variables carry the types that the ordinary plan infers. An input with a
-     * filter gives it up to the join, see {@link #newParallelHashJoinInput}: the join runs it over
-     * the input's frames, on the workers, with the worker copies that this compiles first, before
-     * either input gives up anything.
+     * Plans the hash join of the first join of a query as a parallel hash join spec, whose
+     * eligibility {@link #getParallelHashJoinKeys} checked. The join's inputs compiled already, in
+     * the ordinary order, so their bind variables carry the types that the ordinary plan infers. An
+     * input with a filter gives it up to the join, see {@link #newParallelHashJoinInput}: the join
+     * runs it over the input's frames, on the workers, with the worker copies that this compiles
+     * first, before either input gives up anything.
      * <p>
      * A LEFT join's ON residual runs on the workers too, for each pair, against the joined rows'
      * metadata, with worker copies of its own. Its leading conjuncts that read the slave alone may
@@ -11304,12 +11335,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
      * master and probe it with the slave's frames.
      * <p>
      * The method owns both inputs and the ON residual on entry, and frees them on failure; the
-     * join's metadata stays with the caller until the factory adopts it.
+     * join's metadata stays with the caller until the spec adopts it.
      *
      * @param swapKeys the keys with the slave as the probe and the master as the build, for a join
      *                 that may swap its inputs; null for one that never swaps
      */
-    private RecordCursorFactory generateParallelHashJoin(
+    private AsyncHashJoinSpec generateParallelHashJoinSpec(
             RecordCursorFactory master,
             CharSequence masterAlias,
             RecordCursorFactory slave,
@@ -11384,16 +11415,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 stage.ofBuildOnFilter(buildOnFilter);
                 buildOnFilter = null;
             }
-            final AsyncHashJoinSpec spec = new AsyncHashJoinSpec(leftInput, stage, joinMetadata, isLeftOrderByAdviceFollowed, leftScanDirection);
-            // The constructor leaves the spec here when it fails, and takes it once it returns.
-            return new AsyncHashJoinRecordCursorFactory(
-                    executionContext.getCairoEngine(),
-                    configuration,
-                    executionContext.getMessageBus(),
-                    spec,
-                    reduceTaskFactory,
-                    workerCount
-            );
+            return new AsyncHashJoinSpec(leftInput, stage, joinMetadata, isLeftOrderByAdviceFollowed, leftScanDirection);
         } catch (Throwable th) {
             Misc.freeObjList(masterWorkerFilters, th);
             Misc.freeObjList(slaveWorkerFilters, th);
@@ -16524,7 +16546,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
      */
     private @Nullable HashJoinGroupByKeys getParallelHashJoinKeys(
             IQueryModel model,
-            RecordCursorFactory master,
+            @Nullable RecordCursorFactory master,
+            @Nullable AsyncHashJoinSpec pendingSpec,
             RecordCursorFactory slave,
             int joinType,
             @Nullable Function joinFilter,
@@ -16543,16 +16566,16 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 || !slave.recordCursorSupportsRandomAccess()) {
             return null;
         }
-        if (master instanceof AsyncHashJoinRecordCursorFactory join) {
-            final AsyncHashJoinSpec spec = join.getSpec();
-            if (spec.getStageCount() >= AsyncHashJoinSpec.MAX_STAGE_COUNT) {
+        if (pendingSpec != null) {
+            if (pendingSpec.getStageCount() >= AsyncHashJoinSpec.MAX_STAGE_COUNT) {
                 return null;
             }
             // The master's leading columns are its left input's, as compiled, and its probe record
             // reads them from the left input's frame columns.
-            final HashJoinInput leftInput = spec.getLeftInput();
-            return newParallelHashJoinKeys(master.getMetadata(), leftInput.getColumnMap(), listColumnFilterB, slave, listColumnFilterA);
+            final HashJoinInput leftInput = pendingSpec.getLeftInput();
+            return newParallelHashJoinKeys(pendingSpec.getMetadata(), leftInput.getColumnMap(), listColumnFilterB, slave, listColumnFilterA);
         }
+        assert master != null;
         if (!isParallelHashJoinInput(master)) {
             return null;
         }
@@ -16635,23 +16658,43 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     /**
-     * Hands the model's LIMIT to every parallel hash join whose rows it bounds, see
-     * {@link AsyncHashJoinRecordCursorFactory#ofLimit}: the joins that
-     * {@link #collectRowBoundedJoins} reaches from the LIMIT's base factory. Each join takes a parse
-     * of the LIMIT of its own. The LIMIT only narrows a join's first window, and never changes its
-     * rows.
+     * Collects every parallel hash join whose rows the LIMIT bounds so
+     * {@link LimitRecordCursorFactory} can evaluate the LIMIT once per execution and push the
+     * evaluated bound down without re-parsing or re-evaluating the LIMIT AST. For constant LIMITs,
+     * pre-seeds the bound on each join at compile time.
      */
-    private void handOverLimit(RecordCursorFactory factory, IQueryModel model, SqlExecutionContext executionContext) throws SqlException {
-        // The walk collects the joins first, since a parse may generate a sub-query.
+    private @Nullable ObjList<AsyncHashJoinRecordCursorFactory> handOverLimit(
+            RecordCursorFactory factory,
+            Function loFunc,
+            @Nullable Function hiFunc,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
         final ObjList<AsyncHashJoinRecordCursorFactory> joins = collectRowBoundedJoins(factory);
-        if (joins != null) {
+        if (joins != null && loFunc.isConstant() && (hiFunc == null || hiFunc.isConstant())) {
+            final long lo;
+            try {
+                loFunc.init(null, executionContext);
+                lo = loFunc.getLong(null);
+            } finally {
+                loFunc.cursorClosed();
+            }
+            long limitRows = lo;
+            if (hiFunc != null) {
+                final long hi;
+                try {
+                    hiFunc.init(null, executionContext);
+                    hi = hiFunc.getLong(null);
+                } finally {
+                    hiFunc.cursorClosed();
+                }
+                limitRows = lo < 0 || hi < 0 ? -1 : Math.max(lo, hi);
+            }
+            final long boundRows = limitRows > 0 ? limitRows : Long.MAX_VALUE;
             for (int i = 0, n = joins.size(); i < n; i++) {
-                final AsyncHashJoinRecordCursorFactory join = joins.getQuick(i);
-                join.ofLimit(getLoFunction(model, executionContext));
-                // The join owns the lower bound, and frees it with itself should this fail.
-                join.ofLimitHi(getHiFunction(model, executionContext));
+                joins.getQuick(i).setLimitRows(boundRows);
             }
         }
+        return joins;
     }
 
     private boolean hasMixedJoinKeyTypes(RecordMetadata masterMetadata, RecordMetadata slaveMetadata) {
@@ -16766,15 +16809,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
      *                        or the master's
      */
     private boolean isParallelHashJoinParquetVarSizeRead(
-            RecordCursorFactory master,
+            @Nullable RecordCursorFactory master,
+            @Nullable AsyncHashJoinSpec spec,
             RecordCursorFactory slave,
             IQueryModel slaveModel,
             RecordMetadata joinMetadata,
             boolean isSwapCandidate,
             SqlExecutionContext executionContext
     ) {
-        final AsyncHashJoinSpec spec = master instanceof AsyncHashJoinRecordCursorFactory join ? join.getSpec() : null;
-        final RecordMetadata masterMetadata = master.getMetadata();
+        final RecordMetadata masterMetadata = spec != null ? spec.getMetadata() : master.getMetadata();
         final RecordCursorFactory leftScan = spec != null ? spec.getLeftInput().getFactory() : parallelHashJoinFrameScan(master);
         if (isSwapCandidate && spec != null) {
             // processJoinContext() left the master's key columns in B, the left input's.
@@ -17730,30 +17773,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     /**
-     * Absorbs a later join of a star query into the parallel hash join that its master is, as a
-     * stage of its own, whose eligibility {@link #getParallelHashJoinKeys} checked: the join's keys
-     * read the master's left input, whose frames the operator's probe streams, and its slave is a
-     * page frame scan or a stealable filter over one, which the stage hashes. Everything that can
-     * fail while the master is still whole runs first: the key layout and the worker copies of the
-     * slave's filter and of a LEFT join's ON residual, and the residual's leading conjuncts of the
-     * slave alone, see {@link #compileParallelHashJoinBuildOnFilter}, compile before the master gives
-     * up its spec, since that cannot be undone. The master then gives up its spec and frees what its
-     * executions use, the slave gives up its filter, the spec takes the stage, and a new join takes
-     * the spec over, with the stages before, their steppers, and the order answers recorded so far.
-     * <p>
-     * A master whose first join may swap its inputs takes the stage's keys as an execution that swaps
-     * them reads them too: from the first stage's payload, whose columns are the left input's as
-     * compiled, the leading columns of the master's metadata, which the spec keeps for the stage's
-     * key sinks.
-     * <p>
-     * The method owns the master, the slave and the ON residual on entry, and frees them on failure;
-     * the join's metadata stays with the caller until the new join adopts it.
-     *
-     * @param swapKeys the keys with the probe side read from the first stage's payload, for a master
-     *                 whose first join may swap its inputs; null for one that never swaps
+     * Appends a later join of a star query directly onto the accumulated {@link AsyncHashJoinSpec},
+     * whose eligibility {@link #getParallelHashJoinKeys} checked. The method owns {@code slave} and
+     * {@code onFilter} on entry and frees them on failure; {@code spec} and {@code joinMetadata}
+     * stay with the caller until {@link AsyncHashJoinSpec#addStage} adopts the stage and metadata.
      */
-    private RecordCursorFactory stackParallelHashJoin(
-            AsyncHashJoinRecordCursorFactory master,
+    private void stackParallelHashJoin(
+            AsyncHashJoinSpec spec,
             RecordCursorFactory slave,
             IQueryModel slaveModel,
             JoinRecordMetadata joinMetadata,
@@ -17770,13 +17796,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         ObjList<Function> slaveWorkerFilters = null;
         ObjList<Function> workerOnFilters = null;
         HashJoinStageSpec.BuildOnFilter buildOnFilter = null;
-        AsyncHashJoinSpec spec = null;
         HashJoinInput buildInput = null;
         HashJoinStageSpec stage = null;
         try {
             // The keys address the frame scans' columns: the left input's, which the probe record
             // reads for every stage, and the slave's.
-            final RecordMetadata leftFrameMetadata = master.getSpec().getLeftInput().getMetadata();
+            final RecordMetadata leftFrameMetadata = spec.getLeftInput().getMetadata();
             final RecordMetadata slaveFrameMetadata = parallelHashJoinFrameScan(slave).getMetadata();
             final HashJoinKeyLayout keyLayout = new HashJoinKeyLayout(configuration, asm, keys, null, leftFrameMetadata,
                     identityColumns(leftFrameMetadata.getColumnCount()), slaveModel.getName(), slaveFrameMetadata,
@@ -17786,8 +17811,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             assert keyLayout.hasStaticSymbolTables();
             // Swapped, the keys read the first stage's payload, which lays the left input's columns
             // out as they lead the master's metadata.
-            assert (swapKeys != null) == master.getSpec().isSwapCandidate();
-            final RecordMetadata masterMetadata = master.getMetadata();
+            assert (swapKeys != null) == spec.isSwapCandidate();
+            final RecordMetadata masterMetadata = spec.getMetadata();
             final HashJoinKeyLayout swapKeySourceLayout = swapKeys != null
                     ? new HashJoinKeyLayout(configuration, asm, swapKeys, null, masterMetadata,
                     identityColumns(masterMetadata.getColumnCount()), slaveModel.getName(), slaveFrameMetadata,
@@ -17803,9 +17828,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 buildOnFilter = compileParallelHashJoinBuildOnFilter(slaveModel.getOuterJoinExpressionClause(), joinMetadata,
                         slave, workerCount, executionContext);
             }
-            // The master gives up its spec, and holds nothing once it frees what its executions use.
-            spec = master.stealSpec();
-            master.halfClose();
             // The input takes the slave and its worker filters on entry, whether it returns or throws.
             final ObjList<Function> slaveWorkerFiltersToTransfer = slaveWorkerFilters;
             slaveWorkerFilters = null;
@@ -17827,15 +17849,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             // The spec takes the stage and the join's metadata.
             spec.addStage(stage, joinMetadata);
             stage = null;
-            // The constructor leaves the spec here when it fails, and takes it once it returns.
-            return new AsyncHashJoinRecordCursorFactory(
-                    executionContext.getCairoEngine(),
-                    configuration,
-                    executionContext.getMessageBus(),
-                    spec,
-                    reduceTaskFactory,
-                    workerCount
-            );
         } catch (Throwable th) {
             Misc.freeObjList(slaveWorkerFilters, th);
             Misc.freeObjList(workerOnFilters, th);
@@ -17845,16 +17858,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             // At most one of the two holds the build input.
             Misc.free(buildInput, th);
             Misc.free(stage, th);
-            // The spec holds the master's inputs, stages and metadata once the master gave it up, and
-            // the master holds them until then.
-            if (spec != null) {
-                if (spec.getMetadata() == joinMetadata) {
-                    // The spec took the join's metadata, which the caller frees, so it lets go of it.
-                    spec.releaseMetadata();
-                }
-                Misc.free(spec, th);
-            }
-            Misc.free(master, th);
             throw th;
         }
     }
