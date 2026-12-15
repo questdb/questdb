@@ -229,6 +229,11 @@ public class TelemetryReader implements QuietCloseable {
      * the sink stopped the scan early.
      */
     public ReadStatus readUsageRows(long fromMicros, long toMicros, @NotNull UsageRowSink sink) {
+        return readUsageRows(fromMicros, toMicros, MAX_USAGE_ROWS + 1, sink);
+    }
+
+    // A negative limit selects the newest raw rows of one oversized hour.
+    ReadStatus readUsageRows(long fromMicros, long toMicros, int rawLimit, @NotNull UsageRowSink sink) {
         if (engine.isClosing()) {
             return ReadStatus.CLOSING;
         }
@@ -242,6 +247,7 @@ public class TelemetryReader implements QuietCloseable {
             executionContext.initNow();
             bindVariableService.setTimestamp(0, boundFrom);
             bindVariableService.setTimestamp(1, toMicros);
+            bindVariableService.setLong(2, rawLimit);
             if (usageFactory == null) {
                 final RecordCursorFactory factory = compile(usageSql);
                 if (!hasExpectedUsageSchema(factory.getMetadata())) {
@@ -278,8 +284,7 @@ public class TelemetryReader implements QuietCloseable {
 
     private static String buildUsageSql(CharSequence systemTableNamePrefix) {
         final String walTable = "\"" + systemTableNamePrefix + TelemetryWalTask.TABLE_NAME + "\"";
-        // Bound raw input before sorting it with WAL. The extra row tells the uploader
-        // whether the last hour fits, even when no WAL summaries exist.
+        // Bound raw input before sorting it with WAL, for both the lookahead and the single-hour reread.
         return """
                 SELECT * FROM (
                     SELECT created::long, 1000::short, case when v > 32_767 or v < 0 then 32_767::short else v::short end FROM (
@@ -295,10 +300,10 @@ public class TelemetryReader implements QuietCloseable {
                     )
                     UNION ALL
                     SELECT created::long, event, origin FROM (
-                        SELECT created, event, origin FROM %2$s WHERE created >= $1 AND created < $2 ORDER BY created ASC LIMIT %3$s
+                        SELECT created, event, origin FROM %2$s WHERE created >= $1 AND created < $2 ORDER BY created ASC LIMIT $3
                     )
                 ) ORDER BY 1 ASC
-                """.formatted(walTable, TelemetryTask.TABLE_NAME, MAX_USAGE_ROWS + 1);
+                """.formatted(walTable, TelemetryTask.TABLE_NAME);
     }
 
     private static boolean copyNullable(StringSink sink, @Nullable CharSequence value) {

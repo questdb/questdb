@@ -251,8 +251,24 @@ public class TelemetrySendJob extends SynchronizedJob implements QuietCloseable 
                 return;
             }
 
+            final long oversizedHour = uploader.getOversizedHourMicros();
+            if (oversizedHour != Long.MIN_VALUE) {
+                // The lookahead contains the oldest rows. Reread only this hour from the end,
+                // reserving space for its WAL summaries. Never trim a multi-hour backlog.
+                final int rawLimit = uploader.getRawRowBudget();
+                uploader.beginAddBody(currentInstanceRow);
+                if (!endCycleUnlessOk(reader.readUsageRows(oversizedHour, oversizedHour + Micros.HOUR_MICROS, -rawLimit, uploader.getUsageRowSink()))) {
+                    return;
+                }
+                if (!uploader.isFullBatch()) {
+                    // The source changed between reads. Do not advance on a short or oversized reread.
+                    failCycle(-1L);
+                    return;
+                }
+                LOG.debug().$("capped oversized telemetry hour [hour=").$(oversizedHour).$(", rawRows=").$(rawLimit).I$();
+            }
             if (!uploader.finishAddBody(currentInstanceRow)) {
-                LOG.debug().$("oldest telemetry hour exceeds the row or request body cap").$();
+                LOG.debug().$("oldest telemetry hour exceeds the request body cap").$();
                 failCycle(-1L);
                 return;
             }
@@ -263,7 +279,9 @@ public class TelemetrySendJob extends SynchronizedJob implements QuietCloseable 
             hasCursor = true;
             cursorMicros = uploader.getBatchEndMicros();
             lastDeliveryAtLastSync = deliveryAtCycleStart;
-            succeedCycle(uploader.hasMoreUsage() ? Micros.MINUTE_MICROS : nextNormalIntervalMicros());
+            // A capped read cannot see beyond that hour. Check for later closed hours on the next tick.
+            final boolean checkBacklog = uploader.hasMoreUsage() || (oversizedHour != Long.MIN_VALUE && cursorMicros < upperBoundMicros);
+            succeedCycle(checkBacklog ? Micros.MINUTE_MICROS : nextNormalIntervalMicros());
         } finally {
             reader.closeCursors();
             uploader.disconnect();

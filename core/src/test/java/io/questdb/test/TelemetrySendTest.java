@@ -128,18 +128,103 @@ public class TelemetrySendTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testBackfillDoesNotSkipOversizedHour() throws Exception {
+    public void testBackfillKeepsNewestRawRowsOfOversizedHours() throws Exception {
         assertMemoryLeak(() -> {
             try (Fixture f = new Fixture("__sys", "OSS", 1024 * 1024, false)) {
                 f.insertInstanceRow();
-                f.execute("INSERT INTO telemetry SELECT " + (T0 - 2 * HOUR) + "::timestamp + x,7,1 FROM long_sequence(10_001)");
-                f.execute("INSERT INTO telemetry VALUES (" + (T0 - HOUR) + ",8,1)");
+                final long h = T0 - 4 * HOUR;
+                // Finish a smaller hour before capping the next two, with and without WAL.
+                f.execute("INSERT INTO telemetry VALUES (" + h + ",6,1)");
+                f.execute("INSERT INTO telemetry SELECT " + (h + HOUR) + "::timestamp + x,7,1 FROM long_sequence(12_000)");
+                f.execute("INSERT INTO \"" + f.walTable + "\" (created,rowCount,latency) VALUES (" + (h + HOUR + 1) + ",1000,2000.0)");
+                f.execute("INSERT INTO telemetry SELECT " + (h + 2 * HOUR) + "::timestamp + x,8,2 FROM long_sequence(10_001)");
+                f.execute("INSERT INTO telemetry VALUES (" + (h + 3 * HOUR) + ",9,1)");
                 final long t = f.runFirstCycle();
-                Assert.assertEquals("/add-ent,/config,", f.uploader.paths.toString());
+                TestUtils.assertContains(f.uploader.bodies, ADD_COLUMNS + "[\"" + h + "\",6,1]" + ADD_TRAILER);
+
+                f.assertNotRunBefore(t + MINUTE);
+                f.assertCycle(t + MINUTE, "/add,");
+                final long wal = h + HOUR;
+                final StringBuilder expected = new StringBuilder(ADD_COLUMNS)
+                        .append("[\"").append(wal).append("\",1000,1],[\"").append(wal).append("\",2000,1],[\"").append(wal).append("\",3000,2]");
+                for (int x = 2_004; x <= 12_000; x++) {
+                    expected.append(",[\"").append(wal + x).append("\",7,1]");
+                }
+                TestUtils.assertEquals(expected.append(ADD_TRAILER).append('\n'), f.uploader.bodies);
+
+                f.assertCycle(t + 2 * MINUTE, "/add,");
+                expected.setLength(ADD_COLUMNS.length());
+                for (int x = 2; x <= 10_001; x++) {
+                    if (x > 2) {
+                        expected.append(',');
+                    }
+                    expected.append("[\"").append(h + 2 * HOUR + x).append("\",8,2]");
+                }
+                TestUtils.assertEquals(expected.append(ADD_TRAILER).append('\n'), f.uploader.bodies);
+                f.assertCycle(t + 3 * MINUTE, "/add,");
+                TestUtils.assertEquals(ADD_COLUMNS + "[\"" + (h + 3 * HOUR) + "\",9,1]" + ADD_TRAILER + "\n", f.uploader.bodies);
+                // A capped final hour leaves no closed interval to check one minute later.
+                f.execute("INSERT INTO telemetry SELECT " + T0 + "::timestamp + x,7,1 FROM long_sequence(10_001)");
+                f.assertNotRunBefore(t + 3 * MINUTE + HOUR);
+                f.assertCycle(t + 3 * MINUTE + HOUR, "/add,");
+                TestUtils.assertContains(f.uploader.bodies, ADD_COLUMNS + "[\"" + (T0 + 2) + "\",7,1]");
+                f.assertNotRunBefore(t + 3 * MINUTE + 2 * HOUR);
+                f.assertCycle(t + 3 * MINUTE + 2 * HOUR, "");
+            }
+        });
+    }
+
+    @Test
+    public void testBackfillRejectsEmptyOrShortReread() throws Exception {
+        assertMemoryLeak(() -> {
+            for (boolean hasWal : new boolean[]{false, true}) {
+                try (Fixture f = new Fixture("__sys", "OSS", 1024 * 1024, false)) {
+                    f.insertInstanceRow();
+                    final long h = T0 - HOUR;
+                    f.execute("INSERT INTO telemetry SELECT " + h + "::timestamp + x,7,1 FROM long_sequence(10_001)");
+                    if (hasWal) {
+                        f.execute("INSERT INTO \"" + f.walTable + "\" (created,rowCount,latency) VALUES (" + h + ",1000,2000.0)");
+                    }
+                    // Simulate raw history expiring after the lookahead, leaving either no rows or just WAL.
+                    f.uploader.beforeReread = () -> {
+                        try {
+                            f.execute("TRUNCATE TABLE telemetry");
+                        } catch (Exception e) {
+                            throw new AssertionError(e);
+                        }
+                    };
+                    final long t = f.runFirstCycle();
+                    Assert.assertEquals("/add-ent,/config,", f.uploader.paths.toString());
+                    Assert.assertEquals(TelemetryUploader.SendResult.FAILED, f.uploader.sendPreparedAdd());
+                    f.execute("INSERT INTO telemetry VALUES (" + (h + 1) + ",8,2)");
+                    f.assertNotRunBefore(t + HOUR);
+                    f.assertCycle(t + HOUR, "/config,/add,");
+                    TestUtils.assertContains(f.uploader.bodies, "[\"" + (h + 1) + "\",8,2]" + ADD_TRAILER);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testBackfillRetriesCappedHourWithTiedTimestamps() throws Exception {
+        assertMemoryLeak(() -> {
+            try (Fixture f = new Fixture("__sys", "OSS", 1024 * 1024, false)) {
+                f.insertInstanceRow();
+                final long h = T0 - HOUR;
+                f.execute("INSERT INTO telemetry SELECT " + h + "::timestamp,7,1 FROM long_sequence(9998)");
+                f.execute("INSERT INTO \"" + f.walTable + "\" (created,rowCount,latency) VALUES (" + h + ",1000,2000.0)");
+                f.uploader.failPath = "/add";
+                final long t = f.runFirstCycle();
+                Assert.assertEquals("/add-ent,/config,/add,", f.uploader.paths.toString());
+                final String body = f.uploader.bodies.toString().split("\n")[2];
+                TestUtils.assertEquals(ADD_COLUMNS + "[\"" + h + "\",1000,1],[\"" + h + "\",2000,1],[\"" + h + "\",3000,2]"
+                        + (",[\"" + h + "\",7,1]").repeat(9997) + ADD_TRAILER, body);
+                f.uploader.failPath = null;
                 f.assertNotRunBefore(t + HOUR);
-                f.assertCycle(t + HOUR, "/config,");
-                f.assertNotRunBefore(t + 3 * HOUR);
-                Assert.assertEquals(TelemetryUploader.SendResult.FAILED, f.uploader.sendPreparedAdd());
+                f.assertCycle(t + HOUR, "/config,/add,");
+                TestUtils.assertContains(f.uploader.bodies, body);
+                f.assertCycle(t + HOUR + MINUTE, "");
+                f.assertNotRunBefore(t + 2 * HOUR + MINUTE);
             }
         });
     }
@@ -1316,6 +1401,7 @@ public class TelemetrySendTest extends AbstractCairoTest {
         final StringSink bodies = new StringSink();
         final StringSink headers = new StringSink();
         final StringSink paths = new StringSink();
+        @Nullable Runnable beforeReread;
         String configReply = "{\"lastUpdated\":\"2026-01-01T00:00:00Z\"}";
         @Nullable String failPath;
         boolean isRecording = true;
@@ -1328,6 +1414,15 @@ public class TelemetrySendTest extends AbstractCairoTest {
 
         HookUploader(TelemetryConfiguration configuration) throws Exception {
             super(TelemetryEndpoint.parse("http://127.0.0.1:9"), configuration, "1.2.3", () -> false);
+        }
+
+        @Override
+        public void beginAddBody(@NotNull TelemetryReader.InstanceRow row) {
+            if (beforeReread != null && hasMoreUsage()) {
+                beforeReread.run();
+                beforeReread = null;
+            }
+            super.beginAddBody(row);
         }
 
         @Override

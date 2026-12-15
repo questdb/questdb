@@ -102,6 +102,7 @@ public class TelemetryUploader implements QuietCloseable {
     private long parsedCursorMicros = Long.MIN_VALUE;
     private long pendingHourMicros;
     private int usageRowCount;
+    private int walRowCount;
 
     public TelemetryUploader(
             @NotNull TelemetryEndpoint endpoint,
@@ -221,6 +222,7 @@ public class TelemetryUploader implements QuietCloseable {
         pendingHourMicros = Long.MIN_VALUE;
         batchEndMicros = Long.MIN_VALUE;
         usageRowCount = 0;
+        walRowCount = 0;
         hasMoreUsage = false;
         isAddBodyReady = false;
     }
@@ -246,7 +248,7 @@ public class TelemetryUploader implements QuietCloseable {
     }
 
     /**
-     * Returns false if even the oldest hour does not fit. Never publish a partial hour.
+     * Returns false if even the oldest hour does not fit. Never publish the truncated lookahead.
      */
     public boolean finishAddBody(@NotNull TelemetryReader.InstanceRow row) {
         if (!hasMoreUsage) {
@@ -268,8 +270,17 @@ public class TelemetryUploader implements QuietCloseable {
         return lastRetryAfterMillis;
     }
 
+    // A later hour that crosses the batch limit is deferred intact, not capped.
+    long getOversizedHourMicros() {
+        return batchEndMicros == Long.MIN_VALUE && usageRowCount > TelemetryReader.MAX_USAGE_ROWS ? pendingHourMicros : Long.MIN_VALUE;
+    }
+
     public long getParsedCursorMicros() {
         return parsedCursorMicros;
+    }
+
+    int getRawRowBudget() {
+        return TelemetryReader.MAX_USAGE_ROWS - walRowCount;
     }
 
     public @NotNull TelemetryReader.UsageRowSink getUsageRowSink() {
@@ -282,6 +293,10 @@ public class TelemetryUploader implements QuietCloseable {
 
     public boolean hasParsedCursor() {
         return hasParsedCursor;
+    }
+
+    boolean isFullBatch() {
+        return usageRowCount == TelemetryReader.MAX_USAGE_ROWS;
     }
 
     public SendResult sendAddEnt(@NotNull TelemetryReader.InstanceRow row, @NotNull CharSequence releaseType) {
@@ -537,6 +552,9 @@ public class TelemetryUploader implements QuietCloseable {
         if (hour != pendingHourMicros) {
             commitPendingHour();
             pendingHourMicros = hour;
+        }
+        if (code == 1000 || code == 2000 || code == 3000) {
+            walRowCount++;
         }
         if (usageRowCount > 0) {
             pendingHour.putAscii(',');
