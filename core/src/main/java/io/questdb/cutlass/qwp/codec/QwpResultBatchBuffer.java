@@ -304,7 +304,7 @@ public class QwpResultBatchBuffer implements QuietCloseable {
                     break;
                 }
                 default:
-                    // VARCHAR, STRING, BINARY, UUID, LONG256, DECIMAL128/256, GEOHASH,
+                    // VARCHAR, STRING, BINARY, UUID, LONG128, LONG256, DECIMAL128/256, GEOHASH,
                     // ARRAYS: columnar path not implemented yet -- fall back to per-row
                     // for this one column. Other columns on this frame still took the
                     // columnar path above.
@@ -968,7 +968,7 @@ public class QwpResultBatchBuffer implements QuietCloseable {
     /**
      * Returns the fixed byte width per non-null value for "generic fixed-width"
      * wire types (BYTE, SHORT, CHAR, INT, IPV4, FLOAT, LONG, DOUBLE, UUID,
-     * LONG256). Types with a per-column prefix byte (GEOHASH, DECIMAL,
+     * LONG128, LONG256). Types with a per-column prefix byte (GEOHASH, DECIMAL,
      * TIMESTAMP family) are handled in dedicated branches and never reach this
      * helper.
      */
@@ -978,7 +978,7 @@ public class QwpResultBatchBuffer implements QuietCloseable {
             case QwpConstants.TYPE_SHORT, QwpConstants.TYPE_CHAR -> 2;
             case QwpConstants.TYPE_INT, QwpConstants.TYPE_IPV4, QwpConstants.TYPE_FLOAT -> 4;
             case QwpConstants.TYPE_LONG, QwpConstants.TYPE_DOUBLE -> 8;
-            case QwpConstants.TYPE_UUID -> 16;
+            case QwpConstants.TYPE_UUID, QwpConstants.TYPE_LONG128 -> 16;
             case QwpConstants.TYPE_LONG256 -> 32;
             default -> throw CairoException.nonCritical()
                     .put("QWP egress emit: unsupported fixed-width wire type [code=")
@@ -1109,7 +1109,9 @@ public class QwpResultBatchBuffer implements QuietCloseable {
                 }
                 break;
             }
-            case QwpConstants.TYPE_UUID: {
+            // LONG128 has the layout of UUID: the low half, then the high half.
+            case QwpConstants.TYPE_UUID:
+            case QwpConstants.TYPE_LONG128: {
                 long lo = record.getLong128Lo(ci);
                 long hi = record.getLong128Hi(ci);
                 if (lo == Numbers.LONG_NULL && hi == Numbers.LONG_NULL) scratch.appendNull();
@@ -1303,7 +1305,7 @@ public class QwpResultBatchBuffer implements QuietCloseable {
             return p + 1 + dataBytes;
         }
 
-        // Generic fixed-width (BYTE/SHORT/CHAR/INT/IPV4/FLOAT/LONG/DOUBLE/UUID/LONG256).
+        // Generic fixed-width (BYTE/SHORT/CHAR/INT/IPV4/FLOAT/LONG/DOUBLE/UUID/LONG128/LONG256).
         int elemSize = wireTypeFixedSize(wire);
         long dataBytes = (long) sliceNonNull * elemSize;
         if (p + dataBytes > wireLimit) return -1;

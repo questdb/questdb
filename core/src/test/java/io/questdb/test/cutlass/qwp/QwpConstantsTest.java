@@ -55,6 +55,7 @@ public class QwpConstantsTest {
         Assert.assertEquals(0x19, TYPE_INTERVAL);
         Assert.assertEquals(0x1A, TYPE_NULL);
         Assert.assertEquals(0x1B, TYPE_STRING);
+        Assert.assertEquals(0x1C, TYPE_LONG128);
         Assert.assertEquals(0, INTERVAL_UNIT_RAW);
         Assert.assertEquals(1, INTERVAL_UNIT_MICROS);
         Assert.assertEquals(2, INTERVAL_UNIT_NANOS);
@@ -107,6 +108,7 @@ public class QwpConstantsTest {
         Assert.assertEquals("INTERVAL", QwpConstants.getTypeName(TYPE_INTERVAL));
         Assert.assertEquals("NULL", QwpConstants.getTypeName(TYPE_NULL));
         Assert.assertEquals("STRING", QwpConstants.getTypeName(TYPE_STRING));
+        Assert.assertEquals("LONG128", QwpConstants.getTypeName(TYPE_LONG128));
         Assert.assertEquals("VARCHAR", QwpConstants.getTypeName(TYPE_VARCHAR));
 
         // Type codes with high bit set are unknown — the high bit is not used

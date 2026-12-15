@@ -1468,6 +1468,85 @@ public class QwpEgressTypesExhaustiveTest extends AbstractReusedServerQwpEgressT
     }
 
     @Test
+    public void testLong128() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startEgressServer()) {
+                // 6,000 rows over three days, 30 seconds apart. The LONG128 column comes
+                // after the first 1,000 rows, which read it as NULL through its column
+                // top. After them, every seventh row is NULL, both halves LONG_NULL, and
+                // every eleventh holds LONG_NULL in its low half alone, which is a value.
+                // The first day goes to parquet, and the result spans several batches.
+                serverMain.execute("CREATE TABLE t(x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                serverMain.execute("INSERT INTO t SELECT x, (x * 30_000_000L)::TIMESTAMP FROM long_sequence(1_000)");
+                serverMain.awaitTable("t");
+                serverMain.execute("ALTER TABLE t ADD COLUMN l LONG128");
+                serverMain.execute("""
+                        INSERT INTO t SELECT x + 1_000, ((x + 1_000) * 30_000_000L)::TIMESTAMP, to_long128(
+                            CASE WHEN x % 7 = 0 OR x % 11 = 0 THEN NULL ELSE (x + 1_000) * 3 END,
+                            CASE WHEN x % 7 = 0 THEN NULL ELSE -(x + 1_000) END
+                        )
+                        FROM long_sequence(5_000)
+                        """);
+                serverMain.awaitTable("t");
+                serverMain.execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts < '1970-01-02'");
+                serverMain.awaitTable("t");
+                serverMain.assertSql("SELECT count() FROM table_partitions('t') WHERE isParquet", "count\n1\n");
+
+                final List<String> expected = new ArrayList<>();
+                for (long x = 1; x <= 6_000; x++) {
+                    final long k = x - 1_000;
+                    if (k <= 0 || k % 7 == 0) {
+                        expected.add(x + "|NULL");
+                    } else {
+                        expected.add(x + "|" + (k % 11 == 0 ? Long.MIN_VALUE : x * 3) + "/" + -x);
+                    }
+                }
+                Assert.assertEquals(expected, collectLong128Rows("SELECT x, l FROM t"));
+                // newest first, through the backward page frames
+                Assert.assertEquals(expected.reversed(), collectLong128Rows("SELECT x, l FROM t ORDER BY ts DESC"));
+                // a filter reads the rows through the record cursor
+                final List<String> even = new ArrayList<>();
+                for (int i = 1; i < expected.size(); i += 2) {
+                    even.add(expected.get(i));
+                }
+                Assert.assertEquals(even, collectLong128Rows("SELECT x, l FROM t WHERE x % 2 = 0"));
+            }
+        });
+    }
+
+    @Test
+    public void testLong128Projection() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startEgressServer()) {
+                // to_long128(lo, hi) takes the low half first; a NULL half leaves a
+                // value, and two NULL halves make a NULL
+                Assert.assertEquals(
+                        List.of("1/2|-1/-1|9223372036854775807/-9223372036854775807|0/-9223372036854775808|-9223372036854775808/0|NULL"),
+                        collectLong128Rows("""
+                                SELECT
+                                    to_long128(1, 2) a,
+                                    to_long128(-1, -1) b,
+                                    to_long128(9_223_372_036_854_775_807L, -9_223_372_036_854_775_807L) c,
+                                    to_long128(0, NULL) d,
+                                    to_long128(NULL, 0) e,
+                                    to_long128(NULL, NULL) f
+                                """)
+                );
+                // several rows, and a UNION ALL of LONG128 columns
+                Assert.assertEquals(
+                        List.of("1|1/-1", "2|NULL", "3|3/-3", "7|7/0"),
+                        collectLong128Rows("""
+                                SELECT x, to_long128(CASE WHEN x = 2 THEN NULL ELSE x END, CASE WHEN x = 2 THEN NULL ELSE -x END) l
+                                FROM long_sequence(3)
+                                UNION ALL
+                                SELECT 7, to_long128(7, 0)
+                                """)
+                );
+            }
+        });
+    }
+
+    @Test
     public void testLong256() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (TestServerMain serverMain = startEgressServer()) {
@@ -2453,6 +2532,58 @@ public class QwpEgressTypesExhaustiveTest extends AbstractReusedServerQwpEgressT
             }
         }
         return cells;
+    }
+
+    /**
+     * Runs {@code sql}, whose columns are all LONG or LONG128, and returns its
+     * rows, the columns separated by {@code |}: a LONG as its value, a LONG128
+     * as its low and high half, {@code lo/hi}, and a NULL as {@code NULL}.
+     */
+    private static List<String> collectLong128Rows(String sql) {
+        final List<String> rows = new ArrayList<>();
+        // not a StringSink, which prints Long.MIN_VALUE as null
+        final StringBuilder sink = new StringBuilder();
+        try (QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";")) {
+            client.connect();
+            client.execute(sql, new QwpColumnBatchHandler() {
+                @Override
+                public void onBatch(QwpColumnBatch batch) {
+                    final int columnCount = batch.getColumnCount();
+                    for (int c = 0; c < columnCount; c++) {
+                        final byte wireType = batch.getColumnWireType(c);
+                        Assert.assertTrue(
+                                "wire type of " + batch.getColumnName(c) + ": " + QwpConstants.getTypeName(wireType),
+                                wireType == QwpConstants.TYPE_LONG || wireType == QwpConstants.TYPE_LONG128
+                        );
+                    }
+                    for (int r = 0; r < batch.getRowCount(); r++) {
+                        sink.setLength(0);
+                        for (int c = 0; c < columnCount; c++) {
+                            if (c > 0) sink.append('|');
+                            if (batch.isNull(c, r)) {
+                                sink.append("NULL");
+                            } else if (batch.getColumnWireType(c) == QwpConstants.TYPE_LONG128) {
+                                sink.append(batch.getLong128Lo(c, r)).append('/').append(batch.getLong128Hi(c, r));
+                            } else {
+                                sink.append(batch.getLongValue(c, r));
+                            }
+                        }
+                        rows.add(sink.toString());
+                    }
+                }
+
+                @Override
+                public void onEnd(long totalRows) {
+                    Assert.assertEquals(sql, rows.size(), totalRows);
+                }
+
+                @Override
+                public void onError(byte status, String message) {
+                    Assert.fail("egress query error: " + message);
+                }
+            });
+        }
+        return rows;
     }
 
     /**

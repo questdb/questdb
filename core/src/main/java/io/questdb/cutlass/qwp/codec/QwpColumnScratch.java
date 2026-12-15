@@ -46,9 +46,9 @@ import io.questdb.std.str.Utf8Sequence;
  * Storage layout depends on the column wire type and is selected lazily:
  * <ul>
  *   <li>Fixed-width types (BYTE, SHORT, INT, LONG, FLOAT, DOUBLE, CHAR, DATE,
- *       TIMESTAMP, TIMESTAMP_NANOS, UUID, LONG256, DECIMAL64/128/256, GEOHASH,
- *       INTERVAL): packed dense values in valuesAddr, byte size determined per
- *       type.</li>
+ *       TIMESTAMP, TIMESTAMP_NANOS, UUID, LONG128, LONG256, DECIMAL64/128/256,
+ *       GEOHASH, INTERVAL): packed dense values in valuesAddr, byte size
+ *       determined per type.</li>
  *   <li>NULL: nothing; every row of the column is NULL and the column has no
  *       data on the wire.</li>
  *   <li>BOOLEAN: bit-packed into valuesAddr, 8 values per byte (LSB-first).</li>

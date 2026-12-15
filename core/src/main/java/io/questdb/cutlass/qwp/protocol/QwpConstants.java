@@ -380,6 +380,14 @@ public final class QwpConstants {
      */
     public static final byte TYPE_LONG = 0x05;
     /**
+     * Column type: LONG128, a 128-bit value as two int64 halves. Query results
+     * carry it on a connection that negotiated {@link #VERSION_3}; ingress does
+     * not accept it. Wire format: the null flag and bitmap, then the low and
+     * the high half, little-endian, of each non-null value, as UUID. A value
+     * whose two halves are both {@code Long.MIN_VALUE} is NULL.
+     */
+    public static final byte TYPE_LONG128 = 0x1C;
+    /**
      * Column type: LONG256 (32 bytes, little-endian).
      */
     public static final byte TYPE_LONG256 = 0x0D;
@@ -455,13 +463,14 @@ public final class QwpConstants {
     public static final byte VERSION_2_RETIRED = 2;
     /**
      * QWP version 3, which only the query endpoint negotiates. Its query
-     * results may carry INTERVAL and NULL columns, {@link #TYPE_INTERVAL} and
-     * {@link #TYPE_NULL}; a version 1 connection gets a query error for a
-     * result with a column of either type. A STRING column goes out as
-     * {@link #TYPE_STRING}, not as {@link #TYPE_VARCHAR}, and the column
-     * descriptors of the schema name the precision of a DECIMAL column and
-     * the dimensions of an array column, one byte after the type code. It
-     * follows version 1, see {@link #VERSION_2_RETIRED}.
+     * results may carry INTERVAL, NULL and LONG128 columns,
+     * {@link #TYPE_INTERVAL}, {@link #TYPE_NULL} and {@link #TYPE_LONG128}; a
+     * version 1 connection gets a query error for a result with a column of
+     * any of these types. A STRING column goes out as {@link #TYPE_STRING},
+     * not as {@link #TYPE_VARCHAR}, and the column descriptors of the schema
+     * name the precision of a DECIMAL column and the dimensions of an array
+     * column, one byte after the type code. It follows version 1, see
+     * {@link #VERSION_2_RETIRED}.
      */
     public static final byte VERSION_3 = 3;
 
@@ -516,6 +525,7 @@ public final class QwpConstants {
             case TYPE_TIMESTAMP_NANOS -> "TIMESTAMP_NANOS";
             case TYPE_DATE -> "DATE";
             case TYPE_UUID -> "UUID";
+            case TYPE_LONG128 -> "LONG128";
             case TYPE_LONG256 -> "LONG256";
             case TYPE_GEOHASH -> "GEOHASH";
             case TYPE_DOUBLE_ARRAY -> "DOUBLE_ARRAY";

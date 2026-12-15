@@ -46,8 +46,8 @@ import java.util.Arrays;
  * The QWP version of a query connection on the wire: what each upgrade carrier
  * negotiates, that every frame carries the negotiated version, and the column
  * types each version can carry. A connection that negotiated version 1 fails a
- * query whose result has an INTERVAL or NULL column, as it always did, and one
- * that negotiated version 3 streams such columns. No connection runs at
+ * query whose result has an INTERVAL, NULL or LONG128 column, as it always did,
+ * and one that negotiated version 3 streams such columns. No connection runs at
  * version 2, which QuestDB 9.4.0 to 9.4.2 negotiate for an earlier wire
  * format: a client that asks for it, as their clients do, gets version 1. A
  * version 3 connection also sends a STRING column as STRING, and its column
@@ -66,14 +66,61 @@ public class QwpEgressVersionWireTest extends AbstractQwpBootstrapTest {
     }
 
     @Test
-    public void testVersion1ConnectionFailsQueriesWithIntervalOrNullColumns() throws Exception {
+    public void testVersion1ConnectionFailsQueriesWithVersion3Columns() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (final TestServerMain ignored = startFragmented()) {
                 // a client that names no version
-                assertVersion1ConnectionFailsQueriesWithIntervalOrNullColumns("", "");
+                assertVersion1ConnectionFailsQueriesWithVersion3Columns("", "");
                 // a client of QuestDB 9.4.0 to 9.4.2, and a browser that asks as one
-                assertVersion1ConnectionFailsQueriesWithIntervalOrNullColumns("", "X-QWP-Max-Version: 2\r\n");
-                assertVersion1ConnectionFailsQueriesWithIntervalOrNullColumns("?qwp_max_version=2", "");
+                assertVersion1ConnectionFailsQueriesWithVersion3Columns("", "X-QWP-Max-Version: 2\r\n");
+                assertVersion1ConnectionFailsQueriesWithVersion3Columns("?qwp_max_version=2", "");
+            }
+        });
+    }
+
+    @Test
+    public void testVersion3ResultBatchCarriesLong128Columns() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (
+                    final TestServerMain ignored = startFragmented();
+                    Socket socket = new Socket("127.0.0.1", HTTP_PORT)
+            ) {
+                socket.setSoTimeout(60_000);
+                QwpWireTestFixtures.performReadHandshake(socket, "?qwp_max_version=3", "");
+                InputStream in = socket.getInputStream();
+                OutputStream out = socket.getOutputStream();
+                QwpWireTestFixtures.assertQwpMessageKind(
+                        QwpWireTestFixtures.readServerFrame(in),
+                        QwpEgressMsgKind.SERVER_INFO,
+                        QwpConstants.VERSION_3
+                );
+
+                // one NULL half leaves a value, two make a NULL
+                sendQuery(out, 1, "SELECT to_long128(1, 2) l, to_long128(-1, NULL) h, to_long128(NULL, NULL) n");
+                byte[] batch = QwpWireTestFixtures.readServerFrame(in);
+                QwpWireTestFixtures.assertQwpMessageKind(batch, QwpEgressMsgKind.RESULT_BATCH, QwpConstants.VERSION_3);
+
+                WireWriter expected = resultBatchPrelude()
+                        .tableHeader(1)
+                        .schema(
+                                new String[]{"l", "h", "n"},
+                                new byte[]{QwpConstants.TYPE_LONG128, QwpConstants.TYPE_LONG128, QwpConstants.TYPE_LONG128}
+                        )
+                        // l: null flag, the low half, the high half
+                        .u8(0).i64(1).i64(2)
+                        // h: null flag, the low half, the high half
+                        .u8(0).i64(-1).i64(Long.MIN_VALUE)
+                        // n: null flag, the bitmap of row 0, no value
+                        .u8(1).u8(0b1);
+                Assert.assertArrayEquals(
+                        expected.toByteArray(),
+                        Arrays.copyOfRange(batch, QwpConstants.HEADER_SIZE, batch.length)
+                );
+                QwpWireTestFixtures.assertQwpMessageKind(
+                        QwpWireTestFixtures.readServerFrame(in),
+                        QwpEgressMsgKind.RESULT_END,
+                        QwpConstants.VERSION_3
+                );
             }
         });
     }
@@ -253,9 +300,9 @@ public class QwpEgressVersionWireTest extends AbstractQwpBootstrapTest {
     /**
      * Upgrades the query endpoint with the given carriers, which must negotiate
      * version 1, and asserts that the connection fails the queries whose result
-     * has an INTERVAL or a NULL column, and still runs other queries.
+     * has an INTERVAL, a NULL or a LONG128 column, and still runs other queries.
      */
-    private static void assertVersion1ConnectionFailsQueriesWithIntervalOrNullColumns(
+    private static void assertVersion1ConnectionFailsQueriesWithVersion3Columns(
             String query,
             String extraHeaders
     ) throws Exception {
@@ -271,9 +318,11 @@ public class QwpEgressVersionWireTest extends AbstractQwpBootstrapTest {
             assertQueryError(QwpWireTestFixtures.readServerFrame(in), 1, "QWP egress: unsupported column type NULL");
             sendQuery(out, 2, "SELECT today() t");
             assertQueryError(QwpWireTestFixtures.readServerFrame(in), 2, "QWP egress: unsupported column type INTERVAL");
+            sendQuery(out, 3, "SELECT to_long128(1, 2) l");
+            assertQueryError(QwpWireTestFixtures.readServerFrame(in), 3, "QWP egress: unsupported column type LONG128");
 
             // the connection still runs queries
-            sendQuery(out, 3, "SELECT 1 x");
+            sendQuery(out, 4, "SELECT 1 x");
             QwpWireTestFixtures.assertQwpMessageKind(QwpWireTestFixtures.readServerFrame(in), QwpEgressMsgKind.RESULT_BATCH);
             QwpWireTestFixtures.assertQwpMessageKind(QwpWireTestFixtures.readServerFrame(in), QwpEgressMsgKind.RESULT_END);
         }

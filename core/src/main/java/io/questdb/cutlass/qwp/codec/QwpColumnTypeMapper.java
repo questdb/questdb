@@ -64,10 +64,10 @@ public final class QwpColumnTypeMapper {
 
     /**
      * Maps a QuestDB column type to the corresponding QWP wire type code of a
-     * connection that negotiated {@code version}. INTERVAL and NULL columns
-     * have a wire type from {@link QwpConstants#VERSION_3} on, and STRING has
-     * its own, {@link QwpConstants#TYPE_STRING}, where version 1 sends it as
-     * VARCHAR.
+     * connection that negotiated {@code version}. INTERVAL, NULL and LONG128
+     * columns have a wire type from {@link QwpConstants#VERSION_3} on, and
+     * STRING has its own, {@link QwpConstants#TYPE_STRING}, where version 1
+     * sends it as VARCHAR.
      *
      * @throws UnsupportedOperationException if the type is not exportable over QWP
      *                                       at that version.
@@ -112,6 +112,12 @@ public final class QwpColumnTypeMapper {
                     : QwpConstants.TYPE_STRING;
             case ColumnType.VARCHAR -> QwpConstants.TYPE_VARCHAR;
             case ColumnType.SYMBOL -> QwpConstants.TYPE_SYMBOL;
+            case ColumnType.LONG128 -> {
+                if (version < QwpConstants.VERSION_3) {
+                    throw unsupported(questdbColumnType);
+                }
+                yield QwpConstants.TYPE_LONG128;
+            }
             case ColumnType.LONG256 -> QwpConstants.TYPE_LONG256;
             case ColumnType.UUID -> QwpConstants.TYPE_UUID;
             case ColumnType.BINARY -> QwpConstants.TYPE_BINARY;
