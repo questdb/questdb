@@ -381,14 +381,15 @@ public class LateralDomainCopyTest extends AbstractCairoTest {
     @Test
     public void testDomainCopiesResultStableInputs() throws Exception {
         // the domain of l reads columns of m and q, so it reads the join of both; m yields the same rows on every
-        // evaluation, so the domain copies it, unless m joins by timestamp, which depends on the order of its rows
+        // evaluation, so the domain copies it, unless m joins by timestamp, which depends on the order of its rows, or
+        // is a GROUP BY that serves the domain a shared cursor
         assertMemoryLeak(() -> {
             createTables();
             assertQuery("SELECT m.k, q.px, l.c FROM (SELECT DISTINCT t.k, u.y FROM t JOIN u ON t.k = u.k) m CROSS JOIN q"
                     + " CROSS JOIN LATERAL (SELECT count() c FROM u WHERE u.y > m.y / 10 + q.px * 5) l ORDER BY m.k, q.px")
                     .noLeakCheck()
                     .withPlanContaining("__qdb_outer_ref__")
-                    .withPlanNotContaining("(Shared)")
+                    .withPlanContaining("(Shared)\n", "source: m\n")
                     .returns("""
                             k\tpx\tc
                             1\t10.0\t2

@@ -88,6 +88,120 @@ public class LateralCorrelationTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBodyReadsOuterTableOnce() throws Exception {
+        // Each body correlates on an equality, or on one besides filters that run after the join with the outer table,
+        // so the query reads o once and joins no distinct outer values, whatever outer columns the body returns.
+        assertMemoryLeak(() -> {
+            createOuterOfAllKinds();
+            for (String body : new String[]{
+                    "SELECT a.id, o.m w FROM a WHERE a.k = o.k",
+                    "SELECT a.id, o.s w FROM a WHERE a.k = o.k",
+                    "SELECT a.id, o.m + a.v w FROM a WHERE a.k = o.k",
+                    "SELECT a.id, o.m w FROM a JOIN b ON b.k = a.k WHERE a.k = o.k",
+                    "SELECT a.id, a.v w FROM a WHERE a.k = o.k AND a.v > o.m",
+                    // the filters of derived tables, and the filters over them
+                    "SELECT id, w FROM (SELECT a.id, a.v w FROM a WHERE a.k = o.k AND a.v > o.m)",
+                    "SELECT id, v w FROM (SELECT * FROM a WHERE a.k = o.k AND v > o.m) s WHERE v < o.m + 100",
+                    "SELECT id, w FROM (SELECT id, v + 1 w, k FROM (SELECT * FROM a ORDER BY v) WHERE v > o.m) s WHERE k = o.k AND w < o.m + 100",
+                    "SELECT id, w FROM (SELECT id, v * 2 w FROM a WHERE k = o.k AND v > o.m) WHERE w < 250",
+                    "SELECT id, w FROM (SELECT id, v * 2 x, v + 1 w FROM a WHERE k = o.k AND v > o.m) WHERE x < 250",
+                    "SELECT id, w FROM (SELECT id, v + 10 w FROM a WHERE k = o.k) WHERE w = o.m",
+                    "SELECT id, w FROM (SELECT id, v * 2 x, v + 1 w FROM a WHERE k = o.k) WHERE x > o.m",
+                    // a filter of the first input of a join
+                    "SELECT a.id, b.id w FROM a JOIN b ON b.k = a.k WHERE a.k = o.k AND a.v > o.m",
+                    "SELECT a.id, CASE WHEN b.v > o.m THEN b.id ELSE 0 END w FROM a JOIN b ON b.k = a.k WHERE a.k = o.k AND a.v > o.m",
+                    "SELECT a.id, b.id w FROM a LEFT JOIN b ON b.k = a.k AND b.v > 20 WHERE a.k = o.k AND a.v > o.m",
+                    // outer joins that the filter reduces
+                    "SELECT a.id, b.id w FROM a RIGHT JOIN b ON b.k = a.k WHERE a.k = o.k",
+                    "SELECT id, w FROM (SELECT a.id, b.id w, a.k FROM a FULL JOIN b ON b.k = a.k) WHERE k = o.k",
+            }) {
+                assertBodyPerOuterRow(body, 1);
+            }
+            // the derived table computes x from its w, and a value from a value that the derived table computes: the distinct
+            // outer values join a on the key
+            assertBodyPerOuterRow("SELECT id, x w FROM (SELECT id, v + 1 w, w * 2 x FROM a WHERE k = o.k AND v > o.m) WHERE x < 250", 2);
+            assertBodyPerOuterRow("SELECT id, w - 1 w FROM (SELECT id, v + o.m w, v FROM a WHERE k = o.k AND v > o.m) WHERE w < 250 AND v > 20", 2);
+        });
+    }
+
+    @Test
+    public void testBodySortsByOuterColumn() throws Exception {
+        // An outer column is one value for the rows of each outer row, so it orders none of them.
+        assertMemoryLeak(() -> {
+            createOuterOfAllKinds();
+            assertBodyPerOuterRow("SELECT a.id, a.v w FROM a WHERE a.k = o.k ORDER BY o.m", 1);
+            assertBodyPerOuterRow("SELECT a.id, o.m w FROM a WHERE a.k = o.k ORDER BY o.m DESC, a.id", 1);
+            assertBodyPerOuterRow("SELECT a.id, o.m w FROM a WHERE a.k = o.k ORDER BY w, a.id DESC LIMIT 1", 2);
+            assertBodyPerOuterRow("SELECT a.id, a.v w FROM a WHERE a.k = o.k ORDER BY o.s DESC, a.v DESC, a.id LIMIT 2", 1);
+            assertBodyPerOuterRow("SELECT a.id, a.v w FROM a WHERE a.v > o.m ORDER BY o.m, o.s, a.id DESC LIMIT 2", 2);
+        });
+    }
+
+    @Test
+    public void testBodyReturnsOuterArray() throws Exception {
+        // no constant holds the NULL of an array that an unmatched row of a LEFT join returns, so the body returns it
+        assertMemoryLeak(() -> {
+            createOuterOfAllKinds();
+            assertBodyPerOuterRow("SELECT a.id, o.arr w FROM a WHERE a.k = o.k", 1, 2);
+            assertBodyPerOuterRow("SELECT a.id, o.arr w FROM a JOIN b ON b.id = a.id + 50 WHERE b.k = o.k", 1, 2);
+        });
+    }
+
+    @Test
+    public void testCorrelationKeyAcrossTypes() throws Exception {
+        // {type of o.k, type of a.k, v1, v2, the value only o holds, the value only a holds}: a value that only one side
+        // holds is out of the range of the other type, or between two of its values, where the types differ that way.
+        final String[][] cases = {
+                {"INT", "INT", "1", "2", "3", "4"},
+                {"INT", "LONG", "1", "2", "3", "4_294_967_297"},
+                {"LONG", "INT", "1", "2", "4_294_967_297", "4"},
+                {"SHORT", "INT", "1", "2", "3", "65_537"},
+                {"INT", "DOUBLE", "1", "2", "3", "1.5"},
+                {"STRING", "VARCHAR", "'a'", "'b'", "'c'", "'d'"},
+                {"SYMBOL", "STRING", "'a'", "'b'", "'c'", "'d'"},
+                {"VARCHAR", "SYMBOL", "'a'", "'b'", "'c'", "'d'"},
+                {"TIMESTAMP", "TIMESTAMP_NS", "'2024-01-01'", "'2024-01-02'", "'2400-01-01'", "'2024-01-01T00:00:00.000000001Z'"},
+                {"TIMESTAMP_NS", "TIMESTAMP", "'2024-01-01'", "'2024-01-02'", "'2024-01-01T00:00:00.000000001Z'", "'2400-01-01'"},
+                {"DATE", "TIMESTAMP", "'2024-01-01'", "'2024-01-02'", "'2400-01-01'", "'2024-01-01T00:00:00.000001Z'"},
+                {"TIMESTAMP", "DATE", "'2024-01-01'", "'2024-01-02'", "'2024-01-01T00:00:00.000001Z'", "'2400-01-01'"},
+        };
+        assertMemoryLeak(() -> {
+            for (String[] c : cases) {
+                final boolean hasNull = !c[0].equals("SHORT");
+                execute("CREATE TABLE o (id INT, k " + c[0] + ")");
+                execute("CREATE TABLE a (id INT, k " + c[1] + ")");
+                execute("CREATE TABLE one (x INT)");
+                execute("INSERT INTO o VALUES (1, " + c[2] + "), (2, " + c[3] + "), (4, " + c[4] + ")" + (hasNull ? ", (3, NULL)" : ""));
+                execute("INSERT INTO a VALUES (10, " + c[2] + "), (11, " + c[2] + "), (12, " + c[3] + "), (14, " + c[5] + ")" + (hasNull ? ", (13, NULL)" : ""));
+                execute("INSERT INTO one VALUES (0)");
+                final String matches = "id\taid\n1\t10\n1\t11\n2\t12\n" + (hasNull ? "3\t13\n" : "");
+                for (String body : new String[]{
+                        "SELECT a.id aid FROM a WHERE a.k = o.k",
+                        "SELECT a.id aid, o.k FROM a WHERE a.k = o.k",
+                        "SELECT a.id aid, a.k FROM a WHERE a.k = o.k",
+                        "SELECT a.id aid FROM one JOIN a ON a.k = o.k",
+                        "SELECT DISTINCT a.id aid, a.k FROM a WHERE o.k = a.k",
+                        "SELECT aid FROM (SELECT a.id aid, a.k FROM a) WHERE k = o.k",
+                }) {
+                    assertRowsOf("SELECT o.id, l.aid FROM o JOIN LATERAL (" + body + ") l ORDER BY 1, 2", matches);
+                    assertRowsOf("SELECT o.id, l.aid FROM o LEFT JOIN LATERAL (" + body + ") l ON true ORDER BY 1, 2", matches + "4\tnull\n");
+                }
+                assertRowsOf(
+                        "SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.k = o.k ORDER BY a.id DESC LIMIT 1) l ORDER BY 1",
+                        "id\taid\n1\t11\n2\t12\n" + (hasNull ? "3\t13\n" : "")
+                );
+                assertRowsOf(
+                        "SELECT o.id, l.n FROM o JOIN LATERAL (SELECT count(*) n FROM a WHERE a.k = o.k) l ORDER BY 1",
+                        "id\tn\n1\t2\n2\t1\n" + (hasNull ? "3\t1\n" : "") + "4\t0\n"
+                );
+                execute("DROP TABLE o");
+                execute("DROP TABLE a");
+                execute("DROP TABLE one");
+            }
+        });
+    }
+
+    @Test
     public void testLeftLateralProjectedSymbolCastPreservesSymbolTypeAndMatchesOracle() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE o (id INT, k INT)");
@@ -7998,6 +8112,42 @@ public class LateralCorrelationTest extends AbstractCairoTest {
         });
     }
 
+    private void assertBodyPerOuterRow(String body, int scanCount) throws Exception {
+        assertBodyPerOuterRow(body, scanCount, scanCount);
+    }
+
+    /**
+     * Asserts that a LATERAL body over the tables of {@link #createOuterOfAllKinds()}, which returns the columns
+     * {@code id} and {@code w}, yields the rows of the body run once per outer row with the outer values substituted,
+     * and that the plan reads the outer table {@code innerScanCount} times for a JOIN LATERAL and {@code leftScanCount}
+     * times for a LEFT JOIN LATERAL.
+     */
+    private void assertBodyPerOuterRow(String body, int innerScanCount, int leftScanCount) throws Exception {
+        final String[][] outerRows = {
+                {"1", "1::INT", "10::INT", "'a'::SYMBOL", "ARRAY[1.0]"},
+                {"2", "2::INT", "20::INT", "'b'::SYMBOL", "NULL::DOUBLE[]"},
+                {"3", "3::INT", "55::INT", "NULL::SYMBOL", "ARRAY[3.0, 4.0]"},
+                {"4", "1::INT", "100::INT", "'c'::SYMBOL", "ARRAY[]::DOUBLE[]"},
+                {"5", "NULL::INT", "1::INT", "'a'::SYMBOL", "ARRAY[5.0]"},
+                {"6", "1::INT", "NULL::INT", "'b'::SYMBOL", "NULL::DOUBLE[]"},
+                {"7", "9::INT", "3::INT", "'a'::SYMBOL", "ARRAY[7.0]"},
+        };
+        final String order = body.contains("o.arr") ? " ORDER BY 1, 2" : " ORDER BY 1, 2, 3";
+        for (String join : new String[]{"JOIN", "LEFT JOIN"}) {
+            final StringBuilder reference = new StringBuilder("SELECT * FROM (");
+            for (String[] row : outerRows) {
+                reference.append(reference.length() > 15 ? " UNION ALL " : "")
+                        .append("SELECT r.oid, l.id, l.w FROM (SELECT ").append(row[0]).append(" oid FROM long_sequence(1)) r ").append(join).append(" (")
+                        .append(body.replace("o.k", row[1]).replace("o.m", row[2]).replace("o.s", row[3]).replace("o.arr", row[4]))
+                        .append(") l ON true");
+            }
+            final String sql = "SELECT o.id oid, l.id, l.w FROM o " + join + " LATERAL (" + body + ") l ON true" + order;
+            assertSqlCursors(reference.append(')').append(order).toString(), sql);
+            final String plan = getPlanSink(sql).getSink().toString();
+            Assert.assertEquals(sql + "\n" + plan, join.equals("JOIN") ? innerScanCount : leftScanCount, plan.split("scan on: o\\b", -1).length - 1);
+        }
+    }
+
     private void assertCarrierWidths(SqlCompilerImpl compiler, String sql, String rows, int fullCount, boolean hasWrapper, boolean hasOutputs, boolean isFullFat) throws Exception {
         try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
             final ObjList<ProjectPlan> carriers = new ObjList<>();
@@ -8188,6 +8338,13 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                 .returns(expected);
     }
 
+    private void assertRowsOf(String sql, String expected) throws Exception {
+        assertQuery(sql)
+                .noLeakCheck()
+                .sizeMayVary()
+                .returns(expected);
+    }
+
     private void assertSpliceCorrelationRejected(String sql) throws Exception {
         assertQuery(sql).noLeakCheck().fails(sql.indexOf("SPLICE"), "outer column reference at or before a SPLICE join is not supported in a LATERAL sub-query");
     }
@@ -8279,6 +8436,19 @@ public class LateralCorrelationTest extends AbstractCairoTest {
     private void createOuterKeyed(String rows) throws Exception {
         execute("CREATE TABLE o (id INT, k INT, x INT)");
         execute("INSERT INTO o VALUES " + rows);
+    }
+
+    private void createOuterOfAllKinds() throws Exception {
+        execute("CREATE TABLE o (id INT, k INT, m INT, s SYMBOL, arr DOUBLE[])");
+        execute("""
+                INSERT INTO o VALUES
+                (1, 1, 10, 'a', ARRAY[1.0]), (2, 2, 20, 'b', NULL), (3, 3, 55, NULL, ARRAY[3.0, 4.0]), (4, 1, 100, 'c', ARRAY[]),
+                (5, NULL, 1, 'a', ARRAY[5.0]), (6, 1, NULL, 'b', NULL), (7, 9, 3, 'a', ARRAY[7.0])
+                """);
+        execute("CREATE TABLE a (id INT, k INT, v INT)");
+        execute("INSERT INTO a VALUES (1, 1, 100), (2, 2, 200), (3, 1, 11), (4, 3, 40), (5, NULL, 6), (6, 1, NULL), (7, 1, 5), (8, 2, 20), (9, 3, 56)");
+        execute("CREATE TABLE b (id INT, k INT, v INT)");
+        execute("INSERT INTO b VALUES (51, 1, 15), (52, 2, 25), (53, 3, 35), (54, 1, 45), (55, NULL, 4), (58, 2, NULL), (60, 7, 1)");
     }
 
     private void createTemporalJoinTables() throws Exception {

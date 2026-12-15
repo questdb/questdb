@@ -48,6 +48,7 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
@@ -426,6 +427,51 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                             0\t35.0\t0.2
                             1\t15.0\t0.1
                             """);
+        });
+    }
+
+    @Test
+    public void testFalseGateLeavesOtherJoinInputUnread() throws Exception {
+        // While $1 is false the gated input is known to be empty when the join opens, so an INNER or CROSS join, or a
+        // LEFT join of the gated input, reads no row of the other input.
+        assertMemoryLeak(() -> {
+            createGateTables();
+            final String gated = "(SELECT id, k FROM a WHERE $1) x";
+            final String other = "(SELECT k, v FROM u WHERE test_latched_counter()) y";
+            for (String join : new String[]{
+                    gated + " JOIN " + other + " ON y.k = x.k",
+                    other + " JOIN " + gated + " ON y.k = x.k",
+                    gated + " JOIN " + other + " ON y.k = x.k AND y.v > x.id",
+                    gated + " CROSS JOIN " + other,
+                    other + " CROSS JOIN " + gated,
+                    gated + " LEFT JOIN " + other + " ON y.k = x.k",
+                    gated + " LEFT JOIN " + other + " ON y.k = x.k AND y.v > x.id",
+                    gated + " LEFT JOIN " + other + " ON y.k > x.k",
+                    "(SELECT x.id, x.k FROM " + gated + " JOIN d ON d.k = x.k) x JOIN " + other + " ON y.k = x.k",
+            }) {
+                final String sql = "SELECT x.id, y.v FROM " + join;
+                for (boolean isFullFat : new boolean[]{false, true}) {
+                    bindVariableService.clear();
+                    bindVariableService.setBoolean(0, false);
+                    try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                        compiler.setFullFatJoins(isFullFat);
+                        try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                            for (boolean gate : new boolean[]{false, true, false}) {
+                                bindVariableService.setBoolean(0, gate);
+                                TestLatchedCounterFunctionFactory.reset(null);
+                                int rowCount = 0;
+                                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                    while (cursor.hasNext()) {
+                                        rowCount++;
+                                    }
+                                }
+                                Assert.assertEquals(sql, gate, rowCount > 0);
+                                Assert.assertEquals(sql, gate, TestLatchedCounterFunctionFactory.getCount() > 0);
+                            }
+                        }
+                    }
+                }
+            }
         });
     }
 

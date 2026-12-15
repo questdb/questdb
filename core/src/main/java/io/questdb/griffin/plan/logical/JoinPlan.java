@@ -43,9 +43,6 @@ public final class JoinPlan extends LogicalPlan {
     private boolean isLeadingCrossJoinFixed;
 
     /**
-     * Appends an input, last in occurrence and execution order alike.
-     */
-    /**
      * Records the conjunct, stated by the ON clause of the input at {@code origin} or, for -1, by WHERE, see
      * {@link #getFilterConjuncts}, unless it reads an outer column.
      */
@@ -57,6 +54,9 @@ public final class JoinPlan extends LogicalPlan {
         }
     }
 
+    /**
+     * Appends an input, last in occurrence and execution order alike.
+     */
     public void addInput(JoinInput input) {
         checkRewritable("JoinPlan.addInput");
         inputs.add(input);

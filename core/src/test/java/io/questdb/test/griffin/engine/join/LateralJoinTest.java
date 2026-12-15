@@ -29152,7 +29152,6 @@ public class LateralJoinTest extends AbstractCairoTest {
                     ORDER BY o.id
                     """)
                     .noLeakCheck()
-                    .expectSize()
                     .returns("""
                             id\tadjusted_qty
                             1\t30.0

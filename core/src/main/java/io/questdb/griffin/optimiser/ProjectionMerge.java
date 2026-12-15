@@ -38,6 +38,7 @@ import io.questdb.griffin.plan.logical.LeafPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.OuterColumnExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanRewriter;
 import io.questdb.griffin.plan.logical.ProjectPlan;
@@ -133,6 +134,26 @@ final class ProjectionMerge implements OptimiserPass {
         return plan;
     }
 
+    /**
+     * The column that an equality compares with an outer column; null for any other conjunct.
+     */
+    private static @Nullable ColumnExpression equatedColumn(BoundExpression conjunct) {
+        if (!(conjunct instanceof FunctionExpression call) || !call.isEquality()) {
+            return null;
+        }
+        final BoundExpression left = call.argumentAt(0);
+        final BoundExpression right = call.argumentAt(1);
+        return left instanceof ColumnExpression column && right instanceof OuterColumnExpression ? column
+                : right instanceof ColumnExpression other && left instanceof OuterColumnExpression ? other : null;
+    }
+
+    private static boolean hasUnequatedOuterColumn(BoundExpression predicate) {
+        if (predicate instanceof FunctionExpression call && call.isAnd()) {
+            return hasUnequatedOuterColumn(call.argumentAt(0)) || hasUnequatedOuterColumn(call.argumentAt(1));
+        }
+        return LogicalPlans.hasOuterColumn(predicate) && equatedColumn(predicate) == null;
+    }
+
     private static boolean isCompleteColumnPermutation(ProjectPlan project, IntHashSet columnIds) {
         final OutputSchema input = project.getChild().getOutput();
         final int count = project.getExpressions().size();
@@ -149,6 +170,15 @@ final class ProjectionMerge implements OptimiserPass {
             }
         }
         return true;
+    }
+
+    private static boolean isKeyedOnComputedValue(BoundExpression predicate, ProjectPlan project) {
+        if (predicate instanceof FunctionExpression call && call.isAnd()) {
+            return isKeyedOnComputedValue(call.argumentAt(0), project) || isKeyedOnComputedValue(call.argumentAt(1), project);
+        }
+        final ColumnExpression column = equatedColumn(predicate);
+        final int index = column != null ? project.getOutput().getColumnIndexById(column.getColumnId()) : -1;
+        return index > -1 && !(project.getExpressions().getQuick(index) instanceof ColumnExpression);
     }
 
     /**
@@ -198,6 +228,13 @@ final class ProjectionMerge implements OptimiserPass {
         } finally {
             checkedProject = null;
         }
+    }
+
+    private static LogicalPlan skipSorts(LogicalPlan plan) {
+        while (plan instanceof SortPlan sort) {
+            plan = sort.getChild();
+        }
+        return plan;
     }
 
     private static LogicalPlan sortBelowProject(SortPlan sort, ProjectPlan project) {
@@ -275,16 +312,7 @@ final class ProjectionMerge implements OptimiserPass {
             return sort;
         }
         final FilterPlan filter = (FilterPlan) plan;
-        final BoundExpression predicate = context.getRewriter().remapColumns(filter.getPredicate(), inner);
-        LogicalPlan below = input;
-        while (below instanceof SortPlan sort) {
-            below = sort.getChild();
-        }
-        if (below instanceof FilterPlan merged) {
-            merged.of(merged.getChild(), context.getRewriter().combineConjunction(merged.getPredicate(), predicate, merged.getPosition()), merged.getPosition());
-            return input;
-        }
-        return filter.of(input, predicate, filter.getPosition());
+        return filterOver(input, filter, context.getRewriter().remapColumns(filter.getPredicate(), inner));
     }
 
     private LogicalPlan collapseColumnProject(LogicalPlan plan) throws SqlException {
@@ -380,6 +408,71 @@ final class ProjectionMerge implements OptimiserPass {
     }
 
     /**
+     * The plan under the predicate: the filter beneath its sorts takes the predicate, or {@code filter} does when there
+     * is none.
+     */
+    private LogicalPlan filterOver(LogicalPlan plan, FilterPlan filter, BoundExpression predicate) throws SqlException {
+        final LogicalPlan below = skipSorts(plan);
+        if (below instanceof FilterPlan merged) {
+            merged.of(merged.getChild(), context.getRewriter().combineConjunction(merged.getPredicate(), predicate, merged.getPosition()), merged.getPosition());
+            return plan;
+        }
+        return filter.of(plan, predicate, filter.getPosition());
+    }
+
+    /**
+     * The computing projection {@code inner} merges into the one over it, which selects each value {@code inner} computes
+     * at most once, unchanged, and computes its own values only from columns {@code inner} passes through. A value it
+     * does not select is one no other value of {@code inner} reads.
+     */
+    private boolean isComputingProjectMergeable(ProjectPlan project, ProjectPlan inner) {
+        if (project.hasUpdateConversions() || project.hasTimestampDeclaration()
+                || inner.hasUpdateConversions() || inner.hasTimestampDeclaration()) {
+            return false;
+        }
+        final ObjList<BoundExpression> expressions = project.getExpressions();
+        final ObjList<BoundExpression> innerExpressions = inner.getExpressions();
+        final OutputSchema innerOutput = inner.getOutput();
+        for (int i = 0, n = expressions.size(); i < n; i++) {
+            final BoundExpression expression = expressions.getQuick(i);
+            if (expression instanceof ColumnExpression column) {
+                final int index = innerOutput.getColumnIndexById(column.getColumnId());
+                if (index < 0 || !(innerExpressions.getQuick(index) instanceof ColumnExpression)
+                        && (column.isCast() || column.getDataType() != innerExpressions.getQuick(index).getDataType())) {
+                    return false;
+                }
+            } else if (!readsPassedColumns(expression, inner)) {
+                return false;
+            }
+        }
+        boolean hasDroppedValue = false;
+        for (int k = 0, m = innerExpressions.size(); k < m; k++) {
+            if (!(innerExpressions.getQuick(k) instanceof ColumnExpression)) {
+                final int columnId = innerOutput.getColumnId(k);
+                int references = 0;
+                for (int i = 0, n = expressions.size(); i < n; i++) {
+                    if (expressions.getQuick(i) instanceof ColumnExpression column && column.getColumnId() == columnId) {
+                        references++;
+                    }
+                }
+                if (references > 1) {
+                    return false;
+                }
+                hasDroppedValue |= references == 0;
+            }
+        }
+        if (hasDroppedValue) {
+            final OutputSchema input = inner.getChild().getOutput();
+            for (int i = 0, n = innerExpressions.size(); i < n; i++) {
+                if (!LogicalPlans.readsOnly(innerExpressions.getQuick(i), input)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
      * The projection and the filters and sorts between it and {@code inner} read only columns {@code inner} passes
      * through unchanged.
      */
@@ -470,43 +563,16 @@ final class ProjectionMerge implements OptimiserPass {
 
     /**
      * A computing projection over another computing projection reads the inner one's input directly
-     * when it selects each value the inner one computes exactly once, unchanged, and computes its own
+     * when it selects each value the inner one computes at most once, unchanged, and computes its own
      * values only from columns the inner one passes through.
      */
     void mergeComputingProject(ProjectPlan project, ProjectPlan inner) {
-        if (project.hasUpdateConversions() || project.hasTimestampDeclaration()
-                || inner.hasUpdateConversions() || inner.hasTimestampDeclaration()) {
+        if (!isComputingProjectMergeable(project, inner)) {
             return;
         }
         final ObjList<BoundExpression> expressions = project.getExpressions();
         final ObjList<BoundExpression> innerExpressions = inner.getExpressions();
         final OutputSchema innerOutput = inner.getOutput();
-        for (int i = 0, n = expressions.size(); i < n; i++) {
-            final BoundExpression expression = expressions.getQuick(i);
-            if (expression instanceof ColumnExpression column) {
-                final int index = innerOutput.getColumnIndexById(column.getColumnId());
-                if (index < 0 || !(innerExpressions.getQuick(index) instanceof ColumnExpression)
-                        && (column.isCast() || column.getDataType() != innerExpressions.getQuick(index).getDataType())) {
-                    return;
-                }
-            } else if (!readsPassedColumns(expression, inner)) {
-                return;
-            }
-        }
-        for (int k = 0, m = innerExpressions.size(); k < m; k++) {
-            if (!(innerExpressions.getQuick(k) instanceof ColumnExpression)) {
-                final int columnId = innerOutput.getColumnId(k);
-                int references = 0;
-                for (int i = 0, n = expressions.size(); i < n; i++) {
-                    if (expressions.getQuick(i) instanceof ColumnExpression column && column.getColumnId() == columnId) {
-                        references++;
-                    }
-                }
-                if (references != 1) {
-                    return;
-                }
-            }
-        }
         for (int i = 0, n = expressions.size(); i < n; i++) {
             final BoundExpression expression = expressions.getQuick(i);
             final int index = expression instanceof ColumnExpression column ? innerOutput.getColumnIndexById(column.getColumnId()) : -1;
@@ -517,11 +583,39 @@ final class ProjectionMerge implements OptimiserPass {
     }
 
     /**
+     * Moves the filters between the projection and the computing one, {@code inner}, beneath {@code inner} when a filter
+     * there reads an outer column that no equality satisfies: the decorrelation lifts such a filter out of the body only
+     * when {@code inner} merges into the projection. The filters then compute the values they read of {@code inner}
+     * themselves, so a filter that keys the body on such a value stays.
+     */
+    private void moveFiltersBelow(ProjectPlan project, ProjectPlan inner) throws SqlException {
+        if (!(skipSorts(inner.getChild()) instanceof FilterPlan correlated) || !hasUnequatedOuterColumn(correlated.getPredicate())
+                || !isComputingProjectMergeable(project, inner)) {
+            return;
+        }
+        BoundExpression predicate = null;
+        for (LogicalPlan plan = project.getChild(); plan != inner; plan = plan.inputAt(0)) {
+            if (!(plan instanceof FilterPlan filter) || !LogicalPlans.isOrderIndependent(filter.getPredicate())
+                    || isKeyedOnComputedValue(filter.getPredicate(), inner)) {
+                return;
+            }
+            final BoundExpression substituted = context.getRewriter().trySubstituteProjection(filter.getPredicate(), inner);
+            if (substituted == null || !LogicalPlans.isOrderIndependent(substituted)
+                    || !LogicalPlans.readsOnly(substituted, inner.getChild().getOutput())) {
+                return;
+            }
+            predicate = context.getRewriter().combineConjunction(substituted, predicate, substituted.getPosition());
+        }
+        inner.replaceInput(0, filterOver(inner.getChild(), (FilterPlan) project.getChild(), predicate));
+        project.replaceInput(0, inner);
+    }
+
+    /**
      * Merges into the projection the one that a derived table nests beneath it, which first merges the one nested beneath
      * itself. A projection merges when nothing is between the two, a computing one as {@link #mergeComputingProject}
-     * does. One of plain columns over the rows of a table read or a join also moves out from under the filters and sorts
-     * over it, whose filters join the filter beneath it. Returns whether only projections, filters and sorts are between
-     * the projection and a table read or a join.
+     * does, see also {@link #moveFiltersBelow}. One of plain columns over the rows of a table read or a join also moves
+     * out from under the filters and sorts over it, whose filters join the filter beneath it. Returns whether only
+     * projections, filters and sorts are between the projection and a table read or a join.
      */
     boolean mergeNestedProjections(ProjectPlan project) throws SqlException {
         final LogicalPlan source = filteredSource(project.getChild());
@@ -534,6 +628,9 @@ final class ProjectionMerge implements OptimiserPass {
             return isOverSourceRows;
         }
         if (!LogicalPlans.isColumnProjection(inner)) {
+            if (project.getChild() != inner) {
+                moveFiltersBelow(project, inner);
+            }
             if (project.getChild() == inner) {
                 mergeComputingProject(project, inner);
             }
