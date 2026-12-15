@@ -1549,6 +1549,13 @@ public class PlanVerifierTest extends AbstractCairoTest {
             // A LEFT step hashes no row it NULL-extends.
             assertAlgorithmContradicts(sql.replace("FULL JOIN", "LEFT JOIN") + " LIMIT 3", JoinPlan.class,
                     join -> nullExtendedStep(join).setDeferredNullKeyBatchRows(3), PlanVerifier.JOIN_NULL_KEY_DEFERRAL);
+            // Only the second of two ordered inputs defers.
+            execute("CREATE TABLE nd_c (id INT)");
+            assertAlgorithmContradicts(sql.replace("FROM nd_a a", "FROM nd_a a JOIN nd_c c ON c.id = a.id") + " LIMIT 3", JoinPlan.class,
+                    join -> {
+                        Assert.assertEquals(3, join.getOrderedInputs().size());
+                        join.getOrderedInputs().getLast().setDeferredNullKeyBatchRows(3);
+                    }, PlanVerifier.JOIN_NULL_KEY_DEFERRAL);
         });
     }
 

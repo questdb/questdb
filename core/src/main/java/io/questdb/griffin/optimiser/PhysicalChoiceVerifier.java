@@ -886,7 +886,7 @@ final class PhysicalChoiceVerifier {
             return PlanVerifier.JOIN_NULL_KEY_GATE;
         }
         if (step.isAlgorithmDecided() && step.getDeferredNullKeyBatchRows() != 0
-                && (step.getDeferredNullKeyBatchRows() < 0 || !PlanToFactoryRules.isNullKeyMatchDeferrable(join, step))) {
+                && (step.getDeferredNullKeyBatchRows() < 0 || !PlanToFactoryRules.isNullKeyMatchDeferrable(join, position))) {
             return PlanVerifier.JOIN_NULL_KEY_DEFERRAL;
         }
         // The first step reads the first input, an input of the join, see PlanToFactoryRules.inputAccess.
