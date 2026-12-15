@@ -32,6 +32,7 @@ import io.questdb.griffin.plan.logical.JoinDependency;
 import io.questdb.griffin.plan.logical.JoinEquality;
 import io.questdb.griffin.plan.logical.JoinGraph;
 import io.questdb.griffin.plan.logical.JoinInput;
+import io.questdb.griffin.plan.logical.JoinKey;
 import io.questdb.griffin.plan.logical.JoinKind;
 import io.questdb.griffin.plan.logical.JoinNullExtension;
 import io.questdb.griffin.plan.logical.JoinPlan;
@@ -40,6 +41,7 @@ import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.std.IntHashSet;
+import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.IntSortedList;
 import io.questdb.std.LongList;
@@ -69,6 +71,11 @@ final class JoinOrderSolver implements Mutable {
     private final ObjectPool<IntHashSet> childrenPool;
     private final OptimiserContext context;
     private final ObjectPool<JoinDependency> dependencyPool;
+    /**
+     * The index of the key that stands for each slave column the input being keyed filters on the equality with the
+     * slave column of that key, see {@link #addKey}.
+     */
+    private final IntIntHashMap filteredColumnKeys = new IntIntHashMap();
     private final IntList inCounts;
     private final ObjList<JoinKind> joinTypes;
     /**
@@ -139,6 +146,7 @@ final class JoinOrderSolver implements Mutable {
     @Override
     public void clear() {
         bestJoinTypes.clear();
+        filteredColumnKeys.clear();
         movedKeys.clear();
         replacedKeys.clear();
         dependencies = null;
@@ -205,6 +213,7 @@ final class JoinOrderSolver implements Mutable {
                 if (dependency != null && dependency.hasImpliedKeys()) {
                     addImpliedKeys(join, input, source, dependency);
                 } else if (dependency != null) {
+                    filteredColumnKeys.clear();
                     final ObjList<JoinEquality> keys = dependency.getKeys();
                     for (int k = 0, count = keys.size(); k < count; k++) {
                         final JoinEquality key = keys.getQuick(k);
@@ -212,9 +221,9 @@ final class JoinOrderSolver implements Mutable {
                             continue;
                         }
                         if (key.getLeftSource() == source) {
-                            addKey(input, key.getRightColumnId(), key.getLeftColumnId(), key.getRightName(), key.getLeftName(), key.getLeftPosition());
+                            addKey(join, input, key.getRightColumnId(), key.getLeftColumnId(), key.getRightName(), key.getLeftName(), key.getLeftPosition());
                         } else {
-                            addKey(input, key.getLeftColumnId(), key.getRightColumnId(), key.getLeftName(), key.getRightName(), key.getRightPosition());
+                            addKey(join, input, key.getLeftColumnId(), key.getRightColumnId(), key.getLeftName(), key.getRightName(), key.getRightPosition());
                         }
                     }
                 }
@@ -224,6 +233,30 @@ final class JoinOrderSolver implements Mutable {
         } finally {
             clear();
         }
+    }
+
+    /**
+     * Whether an earlier key of the input, the next of the ordered inputs of the join, keys the slave column on a
+     * master column that an INNER step before it keys with this master column: every master row holds one value in the
+     * two columns, or NULL in both where a later step NULL-extends them, so a slave row matches both keys or neither.
+     */
+    private static boolean isKeyImplied(JoinPlan join, JoinInput input, int masterId, int slaveId) {
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        final ObjList<JoinKey> keys = input.getKeys();
+        for (int k = 0, n = keys.size(); k < n; k++) {
+            final JoinKey key = keys.getQuick(k);
+            if (key.getSlaveColumnId() != slaveId) {
+                continue;
+            }
+            final int otherId = key.getMasterColumnId();
+            for (int i = 1, count = ordered.size(); i < count; i++) {
+                final JoinInput step = ordered.getQuick(i);
+                if (step.getJoinType() == JoinKind.INNER && (step.hasKey(masterId, otherId) || step.hasKey(otherId, masterId))) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**
@@ -257,14 +290,39 @@ final class JoinOrderSolver implements Mutable {
      * {@link JoinKind#isRepeatedKeyFiltered} and {@link OptimiserContext#addKeyFilter}. A LEFT input does so when a key
      * already keys it on the master column: binding merges such keys only for an input it joins without crossing an
      * outer or temporal step, see {@code JoinGraphBuilder}. An ASOF or LT input does so where
-     * {@link LogicalPlans#filteredKeyIndex} decides.
+     * {@link LogicalPlans#filteredKeyIndex} decides, unless full-fat joins are asked for: the full-fat join holds a
+     * slave column its map value cannot hold, such as a STRING, in its map key alone. A later key on a slave column an
+     * ASOF or LT input filters that way keys the column the filter equates it with, so that the input looks up one of
+     * the two keys and checks the master for the other, see {@link JoinKey#getLookupKeyIndex}. An ASOF or LT input
+     * drops a key that its other keys imply, see {@link #isKeyImplied}.
      */
-    private void addKey(JoinInput input, int masterId, int slaveId, CharSequence masterName, CharSequence slaveName, int position) throws SqlException {
+    private void addKey(
+            JoinPlan join,
+            JoinInput input,
+            int masterId,
+            int slaveId,
+            CharSequence masterName,
+            CharSequence slaveName,
+            int position
+    ) throws SqlException {
         final JoinKind type = input.getJoinType();
+        final int filteredColumnKey = filteredColumnKeys.get(slaveId);
+        if (filteredColumnKey > -1) {
+            final JoinKey key = input.getKeys().getQuick(filteredColumnKey);
+            slaveId = key.getSlaveColumnId();
+            slaveName = key.getSlaveName();
+        }
+        if ((type == JoinKind.ASOF || type == JoinKind.LT) && isKeyImplied(join, input, masterId, slaveId)) {
+            return;
+        }
         int keyIndex = -1;
-        if (type.isRepeatedKeyFiltered()) {
-            keyIndex = type == JoinKind.LEFT_OUTER ? input.indexOfMasterKey(masterId)
-                    : LogicalPlans.filteredKeyIndex(input.getKeys(), masterId, slaveId, input.getSourceOutput());
+        if (type == JoinKind.LEFT_OUTER) {
+            keyIndex = input.indexOfMasterKey(masterId);
+        } else if (type.isRepeatedKeyFiltered() && !context.isFullFatJoins()) {
+            keyIndex = LogicalPlans.filteredKeyIndex(input.getKeys(), masterId, slaveId, input.getSourceOutput());
+            if (keyIndex > -1) {
+                filteredColumnKeys.put(slaveId, keyIndex);
+            }
         }
         if (keyIndex > -1) {
             context.addKeyFilter(input, keyIndex, slaveId, input.getSourceOutput(), position);

@@ -33,6 +33,7 @@ import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.NullValue;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.TypeExpression;
 import io.questdb.std.IntList;
@@ -53,6 +54,7 @@ final class NullRowEvaluator implements Mutable {
     private final RetainedCapacity depthRoom = new RetainedCapacity(0);
     private final ExpressionVisitor gate = this::checkNode;
     private boolean isColumnRead;
+    private OutputSchema nullInput;
     private int usedDepths;
 
     /**
@@ -92,6 +94,19 @@ final class NullRowEvaluator implements Mutable {
      */
     boolean isNullRejecting(BoundExpression predicate) {
         return nullRowValue(predicate) == NullValue.FALSE;
+    }
+
+    /**
+     * As {@link #isNullRejecting(BoundExpression)}, on a row whose columns of {@code nullInput} alone are NULL, as the
+     * row an ASOF or LT step leaves without a match: whatever the other columns it reads hold.
+     */
+    boolean isNullRejecting(BoundExpression predicate, OutputSchema nullInput) {
+        this.nullInput = nullInput;
+        try {
+            return isNullRejecting(predicate);
+        } finally {
+            this.nullInput = null;
+        }
     }
 
     /**
@@ -167,12 +182,14 @@ final class NullRowEvaluator implements Mutable {
     }
 
     /**
-     * The {@link NullValue} of the expression on the row whose every column it reads is NULL; {@code depth} is the
-     * nesting of the expression in the predicate, which picks the list of the values of its arguments.
+     * The {@link NullValue} of the expression on the row whose every column it reads is NULL, or every column of
+     * {@link #nullInput} when it is set; {@code depth} is the nesting of the expression in the predicate, which picks
+     * the list of the values of its arguments.
      */
     private int nullValueOf(BoundExpression expression, int depth) {
         return switch (expression) {
-            case ColumnExpression column -> NullValue.ofNullColumn(column.getDataType());
+            case ColumnExpression column ->
+                    nullInput == null || nullInput.getColumnIndexById(column.getColumnId()) > -1 ? NullValue.ofNullColumn(column.getDataType()) : NullValue.UNKNOWN;
             case ConstantExpression constant -> NullValue.of(constant);
             case FunctionExpression call -> callNullValue(call, depth);
             default -> NullValue.UNKNOWN;

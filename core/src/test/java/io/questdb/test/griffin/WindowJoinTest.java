@@ -8592,9 +8592,10 @@ public class WindowJoinTest extends AbstractCairoTest {
 
     @Test
     public void testWindowJoinAfterNonEquiRightJoinAndAsOfJoinFails() throws Exception {
-        // As written, the left side of the ASOF and WINDOW joins is the RIGHT/FULL join output,
-        // which has no designated timestamp. The optimiser used to run the WINDOW JOIN before the
-        // outer join and return every joined column instead of failing.
+        // The left side of the WINDOW join is the RIGHT/FULL join output, which has no designated
+        // timestamp. The ASOF join alone is legal here: it reads ta only and runs before the outer join.
+        // The optimiser used to run the WINDOW JOIN before the outer join too and return every joined
+        // column instead of failing.
         Assume.assumeTrue(leftTableTimestampType == TestTimestampType.MICRO);
         Assume.assumeTrue(rightTableTimestampType == TestTimestampType.MICRO);
         assertMemoryLeak(() -> {
@@ -8605,7 +8606,7 @@ public class WindowJoinTest extends AbstractCairoTest {
                         + " WINDOW JOIN td2 ON td2.k = td1.k RANGE BETWEEN 1 MINUTES PRECEDING AND 1 MINUTES FOLLOWING";
                 assertQuery(sql)
                         .noLeakCheck()
-                        .fails(sql.indexOf("ASOF"), "left side of time series join has no timestamp");
+                        .fails(sql.indexOf("WINDOW"), "left side of time series join has no timestamp");
             }
         });
     }
