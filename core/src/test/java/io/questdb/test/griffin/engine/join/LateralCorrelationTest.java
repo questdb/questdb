@@ -7132,6 +7132,102 @@ public class LateralCorrelationTest extends AbstractCairoTest {
         });
     }
 
+    /**
+     * A domain that copies the joins before a LATERAL would evaluate a condition of theirs that yields another value
+     * at each evaluation again, and hold other values than the rows the LATERAL joins: the domain reads those joins
+     * through a shared cursor instead. Every row of a JOIN b has k = a.id = b.id, and c holds one row with that k.
+     */
+    @Test
+    public void testUnstablePrefixConditionReadOnceByDomain() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o1 (x INT)");
+            execute("INSERT INTO o1 VALUES (1)");
+            execute("CREATE TABLE a AS (SELECT x::INT id, x::INT k FROM long_sequence(1_000))");
+            execute("CREATE TABLE b AS (SELECT x::INT id FROM long_sequence(1_000))");
+            execute("CREATE TABLE c AS (SELECT x::INT k, x::INT v FROM long_sequence(1_000))");
+            final String[] queries = {
+                    """
+                            SELECT count() FROM (
+                                SELECT a.k, b.id bid, l2.v FROM a JOIN b ON a.id = b.id AND rnd_boolean()
+                                LEFT JOIN LATERAL (SELECT c.v FROM c WHERE c.k >= a.k AND c.k <= b.id LIMIT 1) l2 ON true
+                            ) l WHERE l.v IS NULL OR l.v != l.bid
+                            """,
+                    """
+                            SELECT count() FROM (
+                                SELECT a.k, b.id bid, l2.v FROM a LEFT JOIN b ON a.id = b.id AND rnd_boolean()
+                                LEFT JOIN LATERAL (SELECT c.v FROM c WHERE c.k >= b.id AND c.k <= b.id LIMIT 1) l2 ON true
+                            ) l WHERE l.bid IS NOT NULL AND (l.v IS NULL OR l.v != l.bid)
+                            """,
+                    """
+                            SELECT count() FROM o1 JOIN LATERAL (
+                                SELECT a.k, b.id bid, l2.v FROM a LEFT JOIN b ON a.id = b.id AND (rnd_boolean() OR o1.x > 1)
+                                LEFT JOIN LATERAL (SELECT c.v FROM c WHERE c.k >= b.id AND c.k <= b.id LIMIT 1) l2 ON true
+                            ) l WHERE l.bid IS NOT NULL AND (l.v IS NULL OR l.v != l.bid)
+                            """,
+                    """
+                            SELECT count() FROM o1 JOIN LATERAL (
+                                SELECT d.k, l2.v FROM (SELECT a.k FROM a JOIN b ON a.id = b.id AND (rnd_boolean() OR o1.x > 1)) d
+                                LEFT JOIN LATERAL (SELECT c.v FROM c WHERE c.k >= d.k AND c.k <= d.k LIMIT 1) l2 ON true
+                            ) l WHERE l.v IS NULL OR l.v != l.k
+                            """
+            };
+            for (String query : queries) {
+                assertQuery(query)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlanContaining("(Shared)")
+                        .returns("""
+                                count
+                                0
+                                """);
+            }
+        });
+    }
+
+    /**
+     * A LEFT join whose ON condition reads an outer column null-extends its own columns per outer row, and a nested
+     * LATERAL keyed on one of them still pairs each row with its outer value. For x the ON condition matches the b
+     * rows up to 300 * x, so l2 finds v = b.id for those rows and nothing for the others.
+     */
+    @Test
+    public void testNestedLateralKeyedOnColumnOfCorrelatedLeftJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o1 (x INT)");
+            execute("INSERT INTO o1 VALUES (1), (0), (2)");
+            execute("CREATE TABLE a AS (SELECT x::INT id, x::INT k FROM long_sequence(1_000))");
+            execute("CREATE TABLE b AS (SELECT x::INT id FROM long_sequence(1_000))");
+            execute("CREATE TABLE c AS (SELECT x::INT k, x::INT v FROM long_sequence(1_000))");
+            assertQuery("""
+                    SELECT o1.x, count(), count(l.v), sum(l.v), count(l.bid) FROM o1 JOIN LATERAL (
+                        SELECT a.k, b.id bid, l2.v FROM a LEFT JOIN b ON a.id = b.id AND o1.x > 0 AND b.id <= o1.x * 300
+                        LEFT JOIN LATERAL (SELECT c.v FROM c WHERE c.k >= b.id AND c.k <= b.id LIMIT 1) l2 ON true
+                    ) l GROUP BY o1.x ORDER BY 1
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\tcount\tcount1\tsum\tcount2
+                            0\t1000\t0\tnull\t0
+                            1\t1000\t300\t45150\t300
+                            2\t1000\t600\t180300\t600
+                            """);
+            assertQuery("""
+                    SELECT count() FROM o1 JOIN LATERAL (
+                        SELECT a.k, b.id bid, l2.v FROM a LEFT JOIN b ON a.id = b.id AND o1.x > 0
+                        LEFT JOIN LATERAL (SELECT c.v FROM c WHERE c.k >= b.id AND c.k <= b.id LIMIT 1) l2 ON true
+                    ) l WHERE l.v IS NULL
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            1000
+                            """);
+        });
+    }
+
     @Test
     public void testUnnestReadingOuterColumnBeforeEquatedInput() throws Exception {
         assertMemoryLeak(() -> {

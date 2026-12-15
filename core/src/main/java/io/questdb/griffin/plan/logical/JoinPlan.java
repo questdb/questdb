@@ -40,19 +40,25 @@ public final class JoinPlan extends LogicalPlan {
     private final ObjList<JoinInput> orderedInputs = new ObjList<>();
     private JoinGraph graph;
     private boolean hasExplicitTimestamp;
+    // a WHERE or ON conjunct that reads an outer column, which getFilterConjuncts() leaves out, may yield another value
+    // at each evaluation
+    private boolean hasUnstableOuterConjunct;
     private boolean isLeadingCrossJoinFixed;
     // how many of the first occurrences inputOccurrenceAt() has seen to read a plan, which addresses them directly
     private int planOccurrenceCount;
 
     /**
      * Records the conjunct, stated by the ON clause of the input at {@code origin} or, for -1, by WHERE, see
-     * {@link #getFilterConjuncts}, unless it reads an outer column.
+     * {@link #getFilterConjuncts}, unless it reads an outer column; such a conjunct only counts for
+     * {@link #hasUnstableOuterConjunct}.
      */
     public void addFilterConjunct(BoundExpression conjunct, int origin) {
         checkRewritable("JoinPlan.addFilterConjunct");
         if (!LogicalPlans.hasOuterColumn(conjunct)) {
             filterConjuncts.add(conjunct);
             filterConjunctOrigins.add(origin);
+        } else if (!LogicalPlans.isStableWithinExecution(conjunct)) {
+            hasUnstableOuterConjunct = true;
         }
     }
 
@@ -92,6 +98,7 @@ public final class JoinPlan extends LogicalPlan {
         orderedInputs.clear();
         graph = null;
         hasExplicitTimestamp = false;
+        hasUnstableOuterConjunct = false;
         isLeadingCrossJoinFixed = false;
         planOccurrenceCount = 0;
     }
@@ -142,6 +149,14 @@ public final class JoinPlan extends LogicalPlan {
         return hasExplicitTimestamp;
     }
 
+    /**
+     * True when a WHERE or ON conjunct that reads an outer column, which {@link #getFilterConjuncts} leaves out, may
+     * yield another value at each evaluation within one execution.
+     */
+    public boolean hasUnstableOuterConjunct() {
+        return hasUnstableOuterConjunct;
+    }
+
     @Override
     public LogicalPlan inputAt(int index) {
         return inputOccurrenceAt(index).getInput();
@@ -185,6 +200,7 @@ public final class JoinPlan extends LogicalPlan {
         }
         filterConjuncts.setPos(keptCount);
         filterConjunctOrigins.setPos(keptCount);
+        nested.hasUnstableOuterConjunct |= hasUnstableOuterConjunct;
         for (int i = inputs.size() - 1; i > -1; i--) {
             if (nestedInputs.indexOf(inputs.getQuick(i)) > -1) {
                 inputs.remove(i);
@@ -218,6 +234,10 @@ public final class JoinPlan extends LogicalPlan {
 
     public void setLeadingCrossJoinFixed(boolean isLeadingCrossJoinFixed) {
         this.isLeadingCrossJoinFixed = isLeadingCrossJoinFixed;
+    }
+
+    public void setUnstableOuterConjunct(boolean hasUnstableOuterConjunct) {
+        this.hasUnstableOuterConjunct = hasUnstableOuterConjunct;
     }
 
     @Override

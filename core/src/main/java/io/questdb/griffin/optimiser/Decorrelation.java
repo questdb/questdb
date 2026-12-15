@@ -418,8 +418,9 @@ final class Decorrelation implements OptimiserPass {
     }
 
     private LogicalPlan decorrelateJoin(JoinPlan join) throws SqlException {
-        for (int i = 1, n = join.getInputs().size(); i < n; i++) {
+        for (int i = 1; i < join.getInputs().size(); i++) {
             if (join.getInputs().getQuick(i).isDependent()) {
+                i = domains.nestUnstablePrefix(join, i);
                 decorrelateStep(join, i);
             }
         }

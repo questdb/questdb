@@ -11471,6 +11471,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                 for (int i = 0; i < 2; i++) {
                     assertQuery(sql)
                             .noLeakCheck()
+                            .expectSize()
                             .sizeMayVary()
                             .returns(c[1]);
                 }

@@ -477,6 +477,14 @@ public final class LogicalPlans {
     }
 
     /**
+     * Whether every evaluation of the step's key filter, ON residual and post-join filter within one execution yields the
+     * same value for the same rows, so that joining the same inputs again matches the same rows.
+     */
+    public static boolean hasStableConditions(JoinInput step) {
+        return isStable(step.getKeyFilter()) && isStable(step.getOnResidual()) && isStable(step.getPostJoinFilter());
+    }
+
+    /**
      * True when the plan is a bounded sort under projections that compute nothing order-dependent, so a LIMIT
      * over the plan bounds the sort itself.
      */
@@ -985,8 +993,8 @@ public final class LogicalPlans {
      * evaluates it: a temporal or UNNEST step depends on the order of its inputs.
      */
     public static boolean isStableJoinStep(JoinInput step, boolean isParallelGroupByEnabled, IntHashSet readColumnIds) {
-        return step.getJoinType().isRelational() && isStable(step.getKeyFilter()) && isStable(step.getOnResidual())
-                && isStable(step.getPostJoinFilter()) && isResultStable(step.getInput(), isParallelGroupByEnabled, readColumnIds);
+        return step.getJoinType().isRelational() && hasStableConditions(step)
+                && isResultStable(step.getInput(), isParallelGroupByEnabled, readColumnIds);
     }
 
     /**
@@ -1813,7 +1821,7 @@ public final class LogicalPlans {
      * joins, and a temporal or UNNEST step depends on that order.
      */
     private static int joinStability(JoinPlan join, boolean isParallelGroupByEnabled, IntHashSet readColumnIds) {
-        if (!areStable(join.getFilterConjuncts())) {
+        if (join.hasUnstableOuterConjunct() || !areStable(join.getFilterConjuncts())) {
             return 0;
         }
         final ObjList<JoinInput> inputs = join.getInputs();
