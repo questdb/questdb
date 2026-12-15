@@ -8957,6 +8957,8 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         // prove the table moved the way the arithmetic says before any root is
         // published against it.
         long anchorRowPosition = Numbers.LONG_NULL;
+        // The batch minimum the runtime held on entry, before the replay or its freezes touch it.
+        final long entryMinSeenTs = instance.getMinSeenTsSinceCheckpoint();
         // The batch minimum the chain's freezes left, which holds once the splice publishes.
         long chainMinSeenTs = Long.MAX_VALUE;
         // Whether this resume follows the correction's own keys, as decideRepairRoute
@@ -9613,8 +9615,12 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             boolean isCleanupCompleted = false;
             try {
                 // Only a published root moves the batch minimum: the splice below adopts the chain's.
+                // A keyed resume replays beside the primary runtime, so the entry value is still exact;
+                // a whole-range resume feeds the primary and also needs what its chain left.
                 chainMinSeenTs = instance.getMinSeenTsSinceCheckpoint();
-                instance.forceSetMinSeenTsSinceCheckpoint(Math.min(chainMinSeenTs, boundaryFreezingCursor.getSupersededMinSeenTs()));
+                instance.forceSetMinSeenTsSinceCheckpoint(
+                        isKeyed ? entryMinSeenTs : Math.min(chainMinSeenTs, entryMinSeenTs)
+                );
                 // Drops the boundary schedule and the runtime this turn handed the freeze
                 // cursor; its counter is already read back into capturedBoundaries. The merge
                 // keeps the counts it ended on, which the tail below still reads.
@@ -9760,7 +9766,14 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     openSegmentRepairPhases.timelinePublicationNanos += System.nanoTime() - timelineSpliceStart;
                 }
                 if (timelineSplice != null) {
-                    instance.forceSetMinSeenTsSinceCheckpoint(chainMinSeenTs);
+                    // A keyed splice re-versions each boundary for the correction's keys alone and keeps
+                    // the old root's entries for every other key. When the primary already fed a row at
+                    // or below the newest spliced boundary, that root still under-covers its timestamp
+                    // group for those keys, so keep the entry minimum so both the closing seal (which
+                    // drops the grown root) and a later anchor check still see the open group.
+                    if (!isKeyed || entryMinSeenTs > timelineSplice.getHeadRootMaxTimestamp()) {
+                        instance.forceSetMinSeenTsSinceCheckpoint(chainMinSeenTs);
+                    }
                     // When the newest rows the view held left it - an upsert moved them out of
                     // the filter, or a REPLACE_RANGE deleted them - the replay ends below a root
                     // the splice kept. The splice froze every boundary above the replay's last
@@ -21363,18 +21376,14 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         /**
          * Checks that a root covers its whole timestamp group before resuming above it.
          * The runtime minimum rejects roots at or above a row consumed since the last seal,
-         * including a tie held only in a discarded lead. The named head then needs no disk
-         * check. Other roots are rejected if durable view rows through their timestamp
+         * including a tie held only in a discarded lead. The disk check then rejects any
+         * root, including the named head, when durable view rows through its timestamp
          * exceed the recorded prefix position. A non-native boundary partition provides no
          * searchable prefix and therefore no additional evidence.
          */
         private boolean coversOwnTimestampGroup(LiveViewCheckpointTimelineEntry entry, long lvRowPosition) {
             if (instance.getMinSeenTsSinceCheckpoint() <= entry.maxTimestamp) {
                 return false;
-            }
-            if (entry.maxTimestamp == instance.getHeadCheckpointMaxTs()
-                    && entry.checkpointId == instance.getHeadCheckpointRootId()) {
-                return true;
             }
             try (TableReader lvReader = engine.getReader(instance.getLiveViewToken())) {
                 final long durableRowsBelow = countDurableRowsBelow(

@@ -3552,6 +3552,272 @@ public class LiveViewOpenSegmentKeyedReplayTest extends AbstractLiveViewTest {
         });
     }
 
+    @Test
+    public void testALateRowAfterAKeyedSpliceWhoseClosingSealFailedOverAGrownHeadReanchorsBelowIt() throws Exception {
+        // A tie at the newest root's own timestamp for untouched keys arrives inside the cadence
+        // alongside rows above that root. A late row for another key takes the keyed resume, whose
+        // splice re-versions the head for that key alone while keeping the old entries (without the
+        // ties) for every other key, and its closing seal fails. The batch minimum must stay at the
+        // head's timestamp so a later late row for an untouched key above that root re-anchors below
+        // it rather than trusting the stale head entry, and so the first seal that lands drops the
+        // grown root.
+        final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        try {
+            assertMemoryLeak(fault, () -> {
+                createSixteenAccountView();
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveSeedToCompletion(job, "lv");
+                    driveRefreshToQuiescence(job);
+                    for (int hour = 0; hour < 10; hour++) {
+                        setCurrentMicros(currentMicros + DURATION_CADENCE_ELAPSED_MICROS);
+                        commit(sixteenAccountRows(4, hour, 1), job);
+                    }
+                    final LiveViewInstance instance = viewInstance();
+                    final long headTs = ts("2026-01-04T09:48:00.000000Z");
+                    Assert.assertEquals("head root H", headTs, instance.getHeadCheckpointMaxTs());
+                    final long headIdBefore = instance.getHeadCheckpointRootId();
+
+                    // Ties at H's timestamp for two untouched keys plus hour 10 above it, all inside
+                    // the cadence so no seal lands and latestSeenTs > headTs.
+                    commit(
+                            "('2026-01-04T09:48:00.000000Z', 'acct-5', 1.0), "
+                                    + "('2026-01-04T09:48:00.000000Z', 'acct-6', 1.0), "
+                                    + sixteenAccountRows(4, 10, 2),
+                            job
+                    );
+                    Assert.assertEquals("no seal inside the cadence", headTs, instance.getHeadCheckpointMaxTs());
+                    Assert.assertEquals(headIdBefore, instance.getHeadCheckpointRootId());
+                    Assert.assertEquals(headTs, instance.getMinSeenTsSinceCheckpoint());
+                    assertViewMatchesRecompute();
+
+                    // Late acct-1 row below H: keyed open-segment resume publishes the splice, and
+                    // its closing seal hits a disk-full fault on the checkpoint data segment.
+                    final long keyedBefore = instance.getO3OpenSegmentKeyedResumeCount();
+                    final long sealFailuresBefore = instance.getCheckpointSealFailures();
+                    hooks(job).setSimulateResumeHeadSealStart(
+                            () -> fault.arm(LiveViewCheckpointDiskFullFault.OP_MMAP, LiveViewCheckpointLayout.DATA_DIR_NAME, 1)
+                    );
+                    commit(row(4, 2, 35, "acct-1"), job);
+                    hooks(job).setSimulateResumeHeadSealStart(null);
+                    fault.disarm();
+                    Assert.assertNotNull("the closing seal must reach its data segment", fault.getFailedFile());
+                    Assert.assertEquals(keyedBefore + 1, instance.getO3OpenSegmentKeyedResumeCount());
+                    Assert.assertEquals(sealFailuresBefore + 1, instance.getCheckpointSealFailures());
+                    Assert.assertEquals("the failed closing seal leaves the head on H", headTs, instance.getHeadCheckpointMaxTs());
+                    Assert.assertEquals(
+                            "a keyed splice over a grown head must keep the batch minimum on the tie",
+                            headTs,
+                            instance.getMinSeenTsSinceCheckpoint()
+                    );
+                    assertViewMatchesRecompute();
+
+                    // Late acct-5 row above H and below the frontier, whose closing seal also fails:
+                    // the resume must reject H and re-anchor below it, keeping acct-5's tie at H and
+                    // still preserving the minimum on H for acct-6.
+                    events.start();
+                    hooks(job).setSimulateResumeHeadSealStart(
+                            () -> fault.arm(LiveViewCheckpointDiskFullFault.OP_MMAP, LiveViewCheckpointLayout.DATA_DIR_NAME, 1)
+                    );
+                    commit(row(4, 10, 1, "acct-5"), job);
+                    hooks(job).setSimulateResumeHeadSealStart(null);
+                    fault.disarm();
+                    Assert.assertEquals(sealFailuresBefore + 2, instance.getCheckpointSealFailures());
+                    Assert.assertEquals(headTs, instance.getHeadCheckpointMaxTs());
+                    Assert.assertEquals(
+                            "the batch minimum stays on H while the closing seal has not landed",
+                            headTs,
+                            instance.getMinSeenTsSinceCheckpoint()
+                    );
+                    events.assertLogged(LiveViewEvent.RESUME_ANCHOR_REANCHORED, "[view=lv, anchorMaxTs=2026-01-04T09:48:00.000000Z");
+                    events.assertNotLogged(LiveViewEvent.RESUME_REPLACEMENT_ROW_COUNT_MISMATCH);
+                    assertViewMatchesRecompute();
+                    assertNoRefreshFaults("lv");
+
+                    // Late acct-6 row above H with the closing seal succeeding: the resume rejects H
+                    // again and the closing seal replaces the grown root on the timeline.
+                    commit(row(4, 10, 2, "acct-6"), job);
+                    events.assertLogged(LiveViewEvent.SEAL_REPLACED_GROWN_ROOT, "[view=lv");
+                    events.assertNotLogged(LiveViewEvent.RESUME_REPLACEMENT_ROW_COUNT_MISMATCH);
+                    Assert.assertEquals(ts("2026-01-04T10:48:00.000000Z"), instance.getHeadCheckpointMaxTs());
+                    assertLadderOmits(instance, headTs);
+                    assertViewMatchesRecompute();
+                    assertNoRefreshFaults("lv");
+                }
+
+                restartCycle();
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+                    assertRestoredFromTimeline("lv");
+                    commit(row(4, 11, 30, "acct-5") + ", " + row(4, 11, 31, "acct-6"), job);
+                    assertViewMatchesRecompute();
+                    assertNoRefreshFaults("lv");
+                }
+            });
+        } finally {
+            events.close();
+        }
+    }
+
+    @Test
+    public void testAKeyedSpliceOverAGrownHeadDropsTheGrownRootWhenItsClosingSealLands() throws Exception {
+        // Even when the keyed resume's closing seal succeeds, preserving the batch minimum across
+        // the keyed splice over a grown head lets the closing seal drop that grown root so no root
+        // below the newest ever under-covers its timestamp group.
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        try {
+            assertMemoryLeak(() -> {
+                createSixteenAccountView();
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveSeedToCompletion(job, "lv");
+                    driveRefreshToQuiescence(job);
+                    for (int hour = 0; hour < 10; hour++) {
+                        setCurrentMicros(currentMicros + DURATION_CADENCE_ELAPSED_MICROS);
+                        commit(sixteenAccountRows(4, hour, 1), job);
+                    }
+                    final LiveViewInstance instance = viewInstance();
+                    final long headTs = ts("2026-01-04T09:48:00.000000Z");
+                    Assert.assertEquals(headTs, instance.getHeadCheckpointMaxTs());
+
+                    commit(
+                            "('2026-01-04T09:48:00.000000Z', 'acct-5', 1.0), " + sixteenAccountRows(4, 10, 2),
+                            job
+                    );
+                    Assert.assertEquals(headTs, instance.getMinSeenTsSinceCheckpoint());
+
+                    events.start();
+                    final long keyedBefore = instance.getO3OpenSegmentKeyedResumeCount();
+                    commit(row(4, 2, 35, "acct-1"), job);
+                    Assert.assertEquals(keyedBefore + 1, instance.getO3OpenSegmentKeyedResumeCount());
+                    Assert.assertEquals(ts("2026-01-04T10:48:00.000000Z"), instance.getHeadCheckpointMaxTs());
+                    events.assertLogged(LiveViewEvent.SEAL_REPLACED_GROWN_ROOT, "[view=lv");
+                    assertLadderOmits(instance, headTs);
+                    assertViewMatchesRecompute();
+
+                    commit(row(4, 10, 1, "acct-5"), job);
+                    events.assertNotLogged(LiveViewEvent.RESUME_REPLACEMENT_ROW_COUNT_MISMATCH);
+                    assertViewMatchesRecompute();
+                    assertNoRefreshFaults("lv");
+                }
+
+                restartCycle();
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveRefreshToQuiescence(job);
+                    assertRestoredFromTimeline("lv");
+                    assertViewMatchesRecompute();
+                    assertNoRefreshFaults("lv");
+                }
+            });
+        } finally {
+            events.close();
+        }
+    }
+
+    @Test
+    public void testARetryAfterAFailedKeyedResumeCommitStaysKeyed() throws Exception {
+        // When a keyed open-segment resume fails at commit time while the head sits at the frontier,
+        // restoring the entry batch minimum (rather than the replay's own late-row timestamp) keeps
+        // isHeadTimestampGroupGrown false so the retry stays on the keyed route instead of replaying
+        // every key.
+        assertMemoryLeak(() -> {
+            createSixteenAccountView();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveSeedToCompletion(job, "lv");
+                driveRefreshToQuiescence(job);
+                for (int hour = 0; hour < 10; hour++) {
+                    setCurrentMicros(currentMicros + DURATION_CADENCE_ELAPSED_MICROS);
+                    commit(sixteenAccountRows(4, hour, 1), job);
+                }
+                final LiveViewInstance instance = viewInstance();
+                final long headTs = ts("2026-01-04T09:48:00.000000Z");
+                Assert.assertEquals(headTs, instance.getHeadCheckpointMaxTs());
+                Assert.assertEquals(headTs, instance.getLatestSeenTs());
+                Assert.assertEquals(Long.MAX_VALUE, instance.getMinSeenTsSinceCheckpoint());
+
+                final long wholeRangeBefore = job.getStatsForTest().getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_RESUME_FROM_ANCHOR);
+                final long keyedRouteBefore = job.getStatsForTest().getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_KEYED_RESUME_FROM_ANCHOR);
+                final long keyedBefore = job.getStatsForTest().get(OPEN_SEGMENT_KEYED_RESUME_COUNT);
+                final AtomicBoolean failedOnce = new AtomicBoolean();
+                CairoEngine.setRoleSwitchMintObserver(() -> {
+                    if (failedOnce.compareAndSet(false, true)) {
+                        throw CairoException.nonCritical().put("injected keyed resume commit fault");
+                    }
+                });
+                try {
+                    commit(row(4, 2, 35, "acct-1"), job);
+                } finally {
+                    CairoEngine.setRoleSwitchMintObserver(null);
+                }
+                Assert.assertTrue("the commit fault must fire once", failedOnce.get());
+                Assert.assertEquals("the commit fault is the one fault", 1L, instance.getRefreshFaultCount());
+                Assert.assertEquals("the retry must not fall back to a whole-range resume", wholeRangeBefore,
+                        job.getStatsForTest().getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_RESUME_FROM_ANCHOR));
+                Assert.assertEquals("the retry must complete on the keyed route", keyedRouteBefore + 1,
+                        job.getStatsForTest().getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_KEYED_RESUME_FROM_ANCHOR));
+                Assert.assertEquals("the retry must stay on the keyed route", keyedBefore + 2,
+                        job.getStatsForTest().get(OPEN_SEGMENT_KEYED_RESUME_COUNT));
+                Assert.assertEquals(keyedBefore + 2, instance.getO3OpenSegmentKeyedResumeCount());
+                assertViewMatchesRecomputeIgnoringFaults();
+
+                // Also when rows strictly above the head exist (finite entry minimum > headMaxTs):
+                // a failed keyed resume restores that entry minimum rather than the late row's
+                // timestamp, so the retry stays keyed and does not re-anchor below the head.
+                commit(sixteenAccountRows(4, 10, 2), job);
+                final long hour10MinTs = ts("2026-01-04T10:06:00.000000Z");
+                Assert.assertEquals(headTs, instance.getHeadCheckpointMaxTs());
+                Assert.assertEquals(hour10MinTs, instance.getMinSeenTsSinceCheckpoint());
+
+                final long wholeRangeBeforeSecond = job.getStatsForTest().getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_RESUME_FROM_ANCHOR);
+                final long keyedRouteBeforeSecond = job.getStatsForTest().getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_KEYED_RESUME_FROM_ANCHOR);
+                final long keyedBeforeSecond = job.getStatsForTest().get(OPEN_SEGMENT_KEYED_RESUME_COUNT);
+                final AtomicBoolean failedSecond = new AtomicBoolean();
+                CairoEngine.setRoleSwitchMintObserver(() -> {
+                    if (failedSecond.compareAndSet(false, true)) {
+                        throw CairoException.nonCritical().put("injected second keyed resume commit fault");
+                    }
+                });
+                try {
+                    commitAndRunOneTurn(row(4, 3, 35, "acct-1"), job);
+                    Assert.assertTrue("the second commit fault must fire once", failedSecond.get());
+                    Assert.assertEquals(
+                            "a failed keyed resume must restore the finite entry minimum",
+                            hour10MinTs,
+                            instance.getMinSeenTsSinceCheckpoint()
+                    );
+                    driveRefreshToQuiescence(job);
+                } finally {
+                    CairoEngine.setRoleSwitchMintObserver(null);
+                }
+                Assert.assertEquals(2L, instance.getRefreshFaultCount());
+                Assert.assertEquals("the second retry must not fall back to a whole-range resume", wholeRangeBeforeSecond,
+                        job.getStatsForTest().getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_RESUME_FROM_ANCHOR));
+                Assert.assertEquals("the second retry must complete on the keyed route", keyedRouteBeforeSecond + 1,
+                        job.getStatsForTest().getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_KEYED_RESUME_FROM_ANCHOR));
+                Assert.assertEquals("the second retry must stay on the keyed route", keyedBeforeSecond + 2,
+                        job.getStatsForTest().get(OPEN_SEGMENT_KEYED_RESUME_COUNT));
+                assertViewMatchesRecomputeIgnoringFaults();
+            }
+
+            restartCycle();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+                assertRestoredFromTimeline("lv");
+                assertViewMatchesRecomputeIgnoringFaults();
+            }
+        });
+    }
+
+    private void assertLadderOmits(LiveViewInstance instance, long boundaryTs) {
+        final LongList ladder = snapshotCheckpointLadder(instance);
+        for (int i = 0, n = ladder.size(); i < n; i += 2) {
+            Assert.assertNotEquals(
+                    "the grown boundary must not survive on the checkpoint ladder",
+                    boundaryTs,
+                    ladder.getQuick(i)
+            );
+        }
+    }
+
     /**
      * Drives two cold keyed repairs of a view whose fused payloads are as wide as a leaf
      * allows, each correcting every one of {@code keyCount} accounts, and checks the heap the
