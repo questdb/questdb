@@ -1309,9 +1309,10 @@ public class LiveViewInstance implements QuietCloseable {
      * {@link io.questdb.cairo.lv.LiveViewCheckpointSealCarryover}, which restores it only
      * alongside the dirty sets whose keys describe the same batch.
      * <p>
-     * A resume from an anchor sets it too: back down to the minimum its chain's freezes
-     * restarted until the splice publishes the chain's roots, then back up to where those
-     * freezes left it. Bypassing the monotonic clamp is intentional and unsafe in any
+     * A resume from an anchor sets it too: back to the entry minimum (or the lower of the
+     * entry and chain minimums on a whole-range replay) until the splice publishes the
+     * chain's roots, then to where those freezes left it when the newest spliced root covers
+     * its timestamp group. Bypassing the monotonic clamp is intentional and unsafe in any
      * other context, hence the explicit name.
      */
     public void forceSetMinSeenTsSinceCheckpoint(long ts) {
