@@ -808,7 +808,7 @@ public final class LogicalPlans {
                 case INNER, CROSS, LEFT_OUTER -> step.isKeyed() || isResultStable(step.getInput(), false, null);
                 case ASOF, LT -> isResultStable(step.getInput(), false, null);
                 case UNNEST -> isStableWithinExecution(step.getUnnest().getExpressions());
-                case RIGHT_OUTER, FULL_OUTER, SPLICE, OUTER_CROSS -> false;
+                case RIGHT_OUTER, FULL_OUTER, SPLICE, OUTER_CROSS, OUTER_LEFT -> false;
             };
             if (!isGrouped || !isStable(step.getKeyFilter()) || !isStable(step.getOnResidual()) || !isStable(step.getPostJoinFilter())) {
                 return false;
