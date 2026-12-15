@@ -927,10 +927,12 @@ public class WalTxnDetails implements QuietCloseable {
                             final long rowCount = commitInfo.getEndRowID() - commitInfo.getStartRowID();
                             totalRowsLoaded += rowCount;
                             int flags = commitInfo.isOutOfOrder() ? FLAG_IS_OOO : 0x0;
-                            // The records are sorted by (walId, segmentId). Mark the last row-bearing data
-                            // transaction of each segment with FLAG_IS_LAST_SEGMENT_USAGE so TableWriter closes
-                            // its cached segment FDs even when trailing non-data or 0-row events share the segment.
-                            if (rowCount > 0) {
+                            // The records are sorted by (walId, segmentId). Mark the last data transaction
+                            // of each segment that opens segment files (any row-bearing commit, or any
+                            // non-REPLACE_RANGE commit) with FLAG_IS_LAST_SEGMENT_USAGE so TableWriter
+                            // closes its cached segment FDs even when trailing non-data or 0-row
+                            // REPLACE_RANGE events share the segment.
+                            if (rowCount > 0 || commitInfo.getDedupMode() != WAL_DEDUP_MODE_REPLACE_RANGE) {
                                 if (lastDataMetaOffset >= 0 && (lastDataWalId != walId || lastDataSegmentId != segmentId)) {
                                     final int prevIdx = lastDataMetaOffset + WAL_TXN_ROW_IN_ORDER_DATA_TYPE;
                                     final long prevVal = transactionMeta.get(prevIdx);

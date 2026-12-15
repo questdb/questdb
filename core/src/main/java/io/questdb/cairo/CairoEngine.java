@@ -839,6 +839,20 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     public void applyTableRename(TableToken token, TableToken updatedTableToken) {
+        applyTableRename(token, updatedTableToken, true);
+    }
+
+    /**
+     * Applies a table rename in the registry, sequencer, and view metadata.
+     *
+     * @param invalidateLiveViews when {@code true} (the default), renaming a final base table name
+     *                            invalidates dependent live views ({@code "base table rename"}),
+     *                            including 2-hop renames that park under a temporary prefix first.
+     *                            Pass {@code false} only for temporary parking steps where the
+     *                            caller explicitly invalidates the original base table's live views
+     *                            once the swap or rename commits.
+     */
+    public void applyTableRename(TableToken token, TableToken updatedTableToken, boolean invalidateLiveViews) {
         if (updatedTableToken.isMatView() && dependentViewGraph.getViewDefinition(updatedTableToken) == null) {
             throw CairoException.nonCritical().put("materialized view has not been registered yet [name=").put(updatedTableToken.getTableName()).put(']');
         }
@@ -870,7 +884,8 @@ public class CairoEngine implements Closeable, WriterSource {
             // pending-temp-name resolution EntCheckWalTransactionsJob and registerTable drive:
             // that rename publishes a newly downloaded table under its real name for the first
             // time, so nothing was ever derived from the temp name.
-            if (TableUtils.isFinalTableName(token.getTableName(), configuration.getTempRenamePendingTablePrefix())) {
+            if (invalidateLiveViews
+                    && TableUtils.isFinalTableName(token.getTableName(), configuration.getTempRenamePendingTablePrefix())) {
                 invalidateLiveViewsForBaseTable(token, "base table rename");
             }
         }

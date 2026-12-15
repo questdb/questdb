@@ -797,6 +797,8 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                     sqlAffectedRowCount = executeDdlFenced(sqlExecutionContext, tempSequence, true);
                     break;
                 case CompiledQuery.CREATE_VIEW:
+                    // fall-through
+                case CompiledQuery.ALTER_VIEW:
                     executeCreateViewFenced(sqlExecutionContext, tempSequence);
                     break;
                 case CompiledQuery.CREATE_TABLE:
@@ -814,7 +816,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                     if (!empty) {
                         // Default-arm statements with no compiled Operation re-execute via
                         // engine.execute(sqlText). Route refused-set types (TRUNCATE, RENAME_TABLE,
-                        // ALTER_VIEW, ALTER_STORAGE_POLICY, REFRESH_MAT_VIEW) through the demote
+                        // ALTER_STORAGE_POLICY, REFRESH_MAT_VIEW) through the demote
                         // fence so the gate set and the fence set cannot drift apart -- the routing
                         // decision consults the shared ReadOnlyStatementGate predicate, not a second
                         // hand-built case list.
@@ -1568,33 +1570,14 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     }
 
     /**
-     * Demote write-fence for the pg-wire CTAS/CREATE/DROP arms. These operations execute outside the
-     * pendingWriters funnel that {@link #commit} fences, so the pre-execution gate in msgExecute is
-     * their only read-only check -- and that gate read is check-then-act: the operation can begin while
-     * the node is still PRIMARY and externalize its effect (a fresh table, a CTAS data commit, a drop)
-     * on a node that flips to REPLICA mid-execute, acknowledging success for a change no uploader will
-     * replicate. Holding the role-switch lock across the in-lock re-check AND the execute serializes the
-     * whole operation against the flip: either the flip ran first (we see REPLICA and refuse without
-     * executing) or the operation runs fully as PRIMARY and the flip's flag publish waits behind it.
-     * <p>
-     * This takes the role-switch READ lock the ILP and pg-wire commit fences take, held across the
-     * in-lock re-check AND operation.execute() because the DDL externalizes inside execute() with no
-     * separable commit chokepoint. The READ side lets concurrent commits on other tables/protocols run
-     * in parallel with this DDL; only the role flip (which takes the WRITE side) is excluded from it.
-     * <p>
-     * Both refusal checks consult the SAME ReadOnlyStatementGate predicate the pre-execution gate in
-     * msgExecute uses -- NOT a blanket isReadOnlyMode() refusal -- because the gate carries the one
-     * DDL exemption a read-only replica must keep: the admin's DROP of the HTTP parquet exporter's
-     * leftover temp table (the only DROP a replica permits; see ReadOnlyStatementGate). A blanket
-     * refusal here would refuse the exempted DROP the pre-gate just allowed through.
-     */
-    /**
-     * Executes a {@code CREATE [OR REPLACE] VIEW} statement by compiling a fresh operation on each
-     * execution and running {@link Operation#executeFenced} when compilation yields
-     * {@link CompiledQuery#CREATE_VIEW}. Re-compiling per execution preserves {@code CREATE OR
-     * REPLACE VIEW} semantics across PG extended-protocol re-executions and avoids reusing
-     * single-use {@code CreateViewOperationImpl} state, while {@link Operation#executeFenced}
-     * ensures {@link Operation#beforeExecute} runs outside the role-switch read lock.
+     * Executes a {@code CREATE [OR REPLACE] VIEW} or {@code ALTER VIEW} statement by compiling a
+     * fresh operation on each execution and running {@link Operation#executeFenced} when
+     * compilation yields {@link CompiledQuery#CREATE_VIEW}. Re-compiling per execution preserves
+     * {@code CREATE OR REPLACE VIEW} semantics across PG extended-protocol re-executions (including
+     * when a statement initially compiled as {@link CompiledQuery#ALTER_VIEW} re-compiles as
+     * {@link CompiledQuery#CREATE_VIEW} after the view is dropped) and avoids reusing single-use
+     * {@code CreateViewOperationImpl} state, while {@link Operation#executeFenced} ensures
+     * {@link Operation#beforeExecute} runs outside the role-switch read lock.
      */
     private void executeCreateViewFenced(
             SqlExecutionContext sqlExecutionContext,
@@ -1645,6 +1628,27 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         }
     }
 
+    /**
+     * Demote write-fence for the pg-wire CTAS/CREATE/DROP arms. These operations execute outside the
+     * pendingWriters funnel that {@link #commit} fences, so the pre-execution gate in msgExecute is
+     * their only read-only check -- and that gate read is check-then-act: the operation can begin while
+     * the node is still PRIMARY and externalize its effect (a fresh table, a CTAS data commit, a drop)
+     * on a node that flips to REPLICA mid-execute, acknowledging success for a change no uploader will
+     * replicate. Holding the role-switch lock across the in-lock re-check AND the execute serializes the
+     * whole operation against the flip: either the flip ran first (we see REPLICA and refuse without
+     * executing) or the operation runs fully as PRIMARY and the flip's flag publish waits behind it.
+     * <p>
+     * This takes the role-switch READ lock the ILP and pg-wire commit fences take, held across the
+     * in-lock re-check AND operation.execute() because the DDL externalizes inside execute() with no
+     * separable commit chokepoint. The READ side lets concurrent commits on other tables/protocols run
+     * in parallel with this DDL; only the role flip (which takes the WRITE side) is excluded from it.
+     * <p>
+     * Both refusal checks consult the SAME ReadOnlyStatementGate predicate the pre-execution gate in
+     * msgExecute uses -- NOT a blanket isReadOnlyMode() refusal -- because the gate carries the one
+     * DDL exemption a read-only replica must keep: the admin's DROP of the HTTP parquet exporter's
+     * leftover temp table (the only DROP a replica permits; see ReadOnlyStatementGate). A blanket
+     * refusal here would refuse the exempted DROP the pre-gate just allowed through.
+     */
     private long executeDdlFenced(
             SqlExecutionContext sqlExecutionContext,
             SCSequence tempSequence,
@@ -1671,12 +1675,12 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
 
     /**
      * Demote write-fence for the default-arm statements that carry no compiled Operation and so
-     * re-execute via engine.execute(sqlText) -- TRUNCATE, RENAME_TABLE, ALTER_VIEW,
-     * ALTER_STORAGE_POLICY, REFRESH_MAT_VIEW. Like executeDdlFenced, these externalize during execute()
+     * re-execute via engine.execute(sqlText) -- TRUNCATE, RENAME_TABLE, ALTER_STORAGE_POLICY,
+     * REFRESH_MAT_VIEW. Like executeDdlFenced, these externalize during execute()
      * with no separable commit chokepoint, so the pre-execution gate in msgExecute is check-then-act: a
      * flip landing after that gate but during the re-compile/execute would otherwise run unfenced. Some
-     * of these types have an eager EntCairoEngine acquire-gate backstop (getTableWriterAPI/rename/
-     * replaceViewDefinition), but ALTER_STORAGE_POLICY and REFRESH_MAT_VIEW do not, so the fence set must
+     * of these types have an eager EntCairoEngine acquire-gate backstop (getTableWriterAPI/rename),
+     * but ALTER_STORAGE_POLICY and REFRESH_MAT_VIEW do not, so the fence set must
      * match the ReadOnlyStatementGate refusal set rather than a hand-built subset.
      * <p>
      * The same reasoning executeDdlFenced documents applies: the role-switch read lock held across the

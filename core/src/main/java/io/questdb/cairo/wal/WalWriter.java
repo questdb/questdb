@@ -178,6 +178,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     private boolean isCommittingData;
     // A group flush fell due while a prepared commit sequenced; flushDueGroupCommit() runs it.
     private boolean isGroupFlushDue;
+    private boolean hasRemoteWritesInTxn;
     private boolean isRemoteColumnarDirty;
     private byte lastDedupMode = WAL_DEDUP_MODE_DEFAULT;
     private long lastMatViewPeriodHi = WAL_DEFAULT_LAST_PERIOD_HI;
@@ -714,6 +715,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         rollSegmentIfNeeded();
         final MemoryMA mem = getDataColumn(columnIndex);
         isRemoteColumnarDirty = true;
+        hasRemoteWritesInTxn = true;
         return mem;
     }
 
@@ -721,12 +723,14 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         rollSegmentIfNeeded();
         final MemoryMA mem = getAuxColumn(columnIndex);
         isRemoteColumnarDirty = true;
+        hasRemoteWritesInTxn = true;
         return mem;
     }
 
     public int resolveSymbolForRemote(int columnIndex, CharSequence symbol) {
         rollSegmentIfNeeded();
         isRemoteColumnarDirty = true;
+        hasRemoteWritesInTxn = true;
         return resolveSymbol(columnIndex, symbol, symbolMapReaders.getQuick(columnIndex));
     }
 
@@ -1203,6 +1207,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 txnMinTimestamp = savepointMinTimestamp;
                 txnMaxTimestamp = savepointMaxTimestamp;
                 txnOutOfOrder = savepointOutOfOrder;
+                isRemoteColumnarDirty = false;
             }
         } catch (Throwable th) {
             // The columns may be at inconsistent positions: the pool must not reuse this writer.
@@ -1318,12 +1323,16 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                     // Only raw remote columnar/symbol writes reset symbol maps here; normal row rollbacks
                     // intentionally preserve interned symbol keys in the transaction's symbol maps (see
                     // rollbackToSavepoint() and LiveViewRuntimeRestoreTest).
-                    if (isRemoteColumnarDirty) {
+                    if (isRemoteColumnarDirty || hasRemoteWritesInTxn) {
                         isRemoteColumnarDirty = false;
+                        hasRemoteWritesInTxn = false;
                         resetSymbolMaps();
                     }
                 } else if (hasDirtySymbolMaps()) {
+                    hasRemoteWritesInTxn = false;
                     resetSymbolMaps();
+                } else {
+                    hasRemoteWritesInTxn = false;
                 }
             }
         } catch (Throwable th) {
@@ -1976,6 +1985,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 setAppendPosition(currentTxnStartRowNum);
                 isRemoteColumnarDirty = false;
             }
+            hasRemoteWritesInTxn = false;
             resetSymbolMaps();
         }
 
@@ -2748,6 +2758,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
 
             segmentRowCount = 0;
             isRemoteColumnarDirty = false;
+            hasRemoteWritesInTxn = false;
             metadata.switchTo(path, segmentPathLen, isTruncateFilesOnClose());
             totalSegmentsSize += events.size();
             events.openEventFile(path, segmentPathLen, isTruncateFilesOnClose(), tableToken.isSystem());
@@ -2972,6 +2983,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         txnMaxTimestamp = -1;
         txnOutOfOrder = false;
         isRemoteColumnarDirty = false;
+        hasRemoteWritesInTxn = false;
         resetSymbolMaps();
     }
 

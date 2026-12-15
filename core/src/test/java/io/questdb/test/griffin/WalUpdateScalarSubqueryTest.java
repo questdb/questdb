@@ -1220,6 +1220,164 @@ public class WalUpdateScalarSubqueryTest extends AbstractCairoTest {
     // rejection above is that restriction extended to the other route in, so the two are now
     // consistent; the join message is kept separate because it is the more specific of the two.
     @Test
+    public void testRemoteSqlValidationEnforcesWalGuardsAndRemapsTargetOverLocalView() throws Exception {
+        Assume.assumeTrue(walEnabled);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE local_t (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO local_t VALUES ('2020-06-01T00:00:00.000000Z', 1), ('2020-06-02T00:00:00.000000Z', 2)");
+            execute("CREATE TABLE other_t (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO other_t VALUES ('2020-06-01T00:00:00.000000Z', 99)");
+            // Local views: one sharing the remote source table name 'src_t', one unrelated tableless view.
+            execute("CREATE VIEW src_t AS (SELECT ts, v FROM other_t)");
+            execute("CREATE VIEW other_v AS (SELECT 42 AS v)");
+            drainWalQueue();
+
+            final TableToken localToken = engine.verifyTableName("local_t");
+            final class TestRemoteSqlValidationContext extends io.questdb.griffin.SqlExecutionContextImpl {
+                private String targetTableName;
+
+                TestRemoteSqlValidationContext() {
+                    super(engine, 1);
+                    with(io.questdb.cairo.security.AllowAllSecurityContext.INSTANCE, null, null);
+                }
+
+                @Override
+                public int getTableStatus(io.questdb.std.str.Path path, CharSequence tableName) {
+                    return isTarget(tableName) ? engine.getTableStatus(path, localToken) : super.getTableStatus(path, tableName);
+                }
+
+                @Override
+                public TableToken getTableToken(CharSequence tableName) {
+                    return isTarget(tableName) ? localToken : super.getTableToken(tableName);
+                }
+
+                @Override
+                public TableToken getTableToken(CharSequence tableName, int lo, int hi) {
+                    return isTarget(tableName, lo, hi) ? localToken : super.getTableToken(tableName, lo, hi);
+                }
+
+                @Override
+                public TableToken getTableTokenIfExists(CharSequence tableName) {
+                    return isTarget(tableName) ? localToken : super.getTableTokenIfExists(tableName);
+                }
+
+                @Override
+                public TableToken getTableTokenIfExists(CharSequence tableName, int lo, int hi) {
+                    return isTarget(tableName, lo, hi) ? localToken : super.getTableTokenIfExists(tableName, lo, hi);
+                }
+
+                @Override
+                public boolean isRemoteSqlValidation() {
+                    return true;
+                }
+
+                @Override
+                public boolean isWalApplication() {
+                    return true;
+                }
+
+                @Override
+                public void setStatementTargetTableName(CharSequence tableName) {
+                    this.targetTableName = io.questdb.std.Chars.toString(tableName);
+                }
+
+                void resetTarget() {
+                    this.targetTableName = null;
+                }
+
+                private boolean isTarget(CharSequence tableName) {
+                    return targetTableName != null && io.questdb.std.Chars.equalsIgnoreCase(targetTableName, tableName);
+                }
+
+                private boolean isTarget(CharSequence tableName, int lo, int hi) {
+                    return targetTableName != null && io.questdb.std.Chars.equalsIgnoreCase(targetTableName, tableName, lo, hi);
+                }
+            }
+
+            try (
+                    TestRemoteSqlValidationContext ctx = new TestRemoteSqlValidationContext();
+                    io.questdb.griffin.SqlCompiler compiler = engine.getSqlCompiler()
+            ) {
+                // 1. Self-referencing UPDATE targeting 'src_t' must remap to local_t and NOT expand local VIEW 'src_t'.
+                ctx.resetTarget();
+                io.questdb.griffin.CompiledQuery cq = compiler.compile("UPDATE src_t SET v = 99 WHERE v >= (SELECT max(v) FROM src_t)", ctx);
+                try {
+                    Assert.assertEquals(io.questdb.griffin.CompiledQuery.UPDATE, cq.getType());
+                    Assert.assertNotNull(cq.getUpdateOperation());
+                } finally {
+                    cq.closeAllButSelect();
+                }
+
+                // 2. CTE referencing 'src_t' before UPDATE src_t must also remap to local_t instead of expanding local VIEW 'src_t'.
+                ctx.resetTarget();
+                cq = compiler.compile("WITH c AS (SELECT max(v) mx FROM src_t) UPDATE src_t SET v = 99 WHERE v >= (SELECT mx FROM c)", ctx);
+                try {
+                    Assert.assertEquals(io.questdb.griffin.CompiledQuery.UPDATE, cq.getType());
+                    Assert.assertNotNull(cq.getUpdateOperation());
+                } finally {
+                    cq.closeAllButSelect();
+                }
+
+                // 3. Cross-table subquery referencing another table must be rejected.
+                ctx.resetTarget();
+                SqlException ex = Assert.assertThrows(
+                        SqlException.class,
+                        () -> compiler.compile("UPDATE src_t SET v = 99 WHERE v >= (SELECT max(v) FROM other_t)", ctx)
+                );
+                TestUtils.assertContains(ex.getFlyweightMessage(), "UPDATE statements that reference another table are not supported for WAL tables [table=other_t]");
+
+                // 4. Cross-table subquery referencing local_t directly (different name from statement target src_t) must be rejected.
+                ctx.resetTarget();
+                ex = Assert.assertThrows(
+                        SqlException.class,
+                        () -> compiler.compile("UPDATE src_t SET v = 99 WHERE v >= (SELECT max(v) FROM local_t)", ctx)
+                );
+                TestUtils.assertContains(ex.getFlyweightMessage(), "UPDATE statements that reference another table are not supported for WAL tables [table=local_t]");
+
+                // 5. Subquery referencing an unrelated local tableless VIEW must be rejected.
+                ctx.resetTarget();
+                ex = Assert.assertThrows(
+                        SqlException.class,
+                        () -> compiler.compile("UPDATE src_t SET v = 99 WHERE v >= (SELECT v FROM other_v)", ctx)
+                );
+                TestUtils.assertContains(ex.getFlyweightMessage(), "UPDATE statements that reference another table are not supported for WAL tables [table=other_v]");
+
+                // 6. UPDATE ... FROM join (including self-join when local VIEW shares name 'src_t') must be rejected.
+                ctx.resetTarget();
+                ex = Assert.assertThrows(
+                        SqlException.class,
+                        () -> compiler.compile("UPDATE src_t SET v = 1 FROM other_t WHERE src_t.ts = other_t.ts", ctx)
+                );
+                TestUtils.assertContains(ex.getFlyweightMessage(), "UPDATE statements with join are not supported yet for WAL tables");
+
+                ctx.resetTarget();
+                ex = Assert.assertThrows(
+                        SqlException.class,
+                        () -> compiler.compile("UPDATE src_t SET v = 1 FROM src_t s WHERE src_t.ts = s.ts", ctx)
+                );
+                TestUtils.assertContains(ex.getFlyweightMessage(), "UPDATE statements with join are not supported yet for WAL tables");
+
+                // 7. Cursor function in remote UPDATE must be rejected.
+                ctx.resetTarget();
+                ex = Assert.assertThrows(
+                        SqlException.class,
+                        () -> compiler.compile("UPDATE src_t SET v = 99 WHERE v >= (SELECT count() FROM long_sequence(1))", ctx)
+                );
+                TestUtils.assertContains(ex.getFlyweightMessage(), CURSOR_FUNCTION_REJECTED);
+            }
+
+            // 8. Local (non-remote) WAL UPDATE over a view reading the same table must still be allowed.
+            execute("CREATE VIEW local_same_v AS (SELECT ts, v FROM local_t)");
+            execute("UPDATE local_t SET v = 99 WHERE v >= (SELECT max(v) FROM local_same_v)");
+            drainWalQueue();
+            assertNamed("local_t", """
+                    2020-06-01T00:00:00.000000Z\t1
+                    2020-06-02T00:00:00.000000Z\t99
+                    """);
+        });
+    }
+
+    @Test
     public void testUpdateFromJoinIsRejectedBeforeReachingWalApply() throws Exception {
         Assume.assumeTrue(walEnabled);
         assertMemoryLeak(() -> {

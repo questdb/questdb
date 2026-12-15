@@ -1411,6 +1411,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 distressed = true;
                 engine.handleDataSyncFailure(ex);
             }
+            // Save any staged pre-txn commit action before rollback() clears it: if the failure
+            // is WAL-tolerable, commitSeqTxn(seqTxn) below still publishes seqTxn into _txn and
+            // must run the staged action (e.g. _remote progress advance) first.
+            final PreTxnCommitAction savedPreTxnCommitAction = pendingPreTxnCommitAction;
+            final long savedPreTxnCommitSeqTxn = pendingPreTxnCommitSeqTxn;
             // rollback in case on any dirty state.
             // Do not catch rollback exceptions, let the calling code handle distressed writer
             rollback();
@@ -1419,6 +1424,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // failed UPDATE: doing so would permanently lose an acknowledged data change. Some
             // partition errors are tolerable for idempotent structural commands, but not for DML.
             if (ex.isWALTolerable() && operation.getCmdType() != CMD_UPDATE_TABLE) {
+                if (savedPreTxnCommitAction != null) {
+                    stagePreTxnCommitAction(savedPreTxnCommitSeqTxn, savedPreTxnCommitAction);
+                }
                 // Mark the transaction as applied and ignore it.
                 commitSeqTxn(seqTxn);
                 LOG.info().$("tolerated WAL command failure [table=").$(tableToken)

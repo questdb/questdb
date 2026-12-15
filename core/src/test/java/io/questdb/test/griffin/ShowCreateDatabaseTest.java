@@ -84,6 +84,42 @@ public class ShowCreateDatabaseTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testExcludesTempRenamePendingTablesFromCatalogueAndDropAll() throws Exception {
+        assertMemoryLeak(() -> {
+            final String tempName = engine.getConfiguration().getTempRenamePendingTablePrefix() + "_build_42";
+            execute("create table real_t (ts timestamp, v double) timestamp(ts) partition by day wal");
+            execute("create table \"" + tempName + "\" (ts timestamp, v double) timestamp(ts) partition by day wal");
+            drainWalQueue();
+
+            // 1. SHOW CREATE DATABASE must exclude temp-rename-pending tables.
+            final ObjList<String> statements = dumpDatabase();
+            Assert.assertEquals(1, statements.size());
+            final String dump = statements.toString();
+            Assert.assertTrue(dump.contains("CREATE TABLE 'real_t'"));
+            Assert.assertFalse("temp table must not appear in SHOW CREATE DATABASE", dump.contains(tempName));
+
+            // 2. wal_tables(), pg_class(), and table_storage() must exclude temp-rename-pending tables.
+            assertQuery("SELECT name FROM wal_tables() ORDER BY name")
+                    .noLeakCheck()
+                    .returns("name\nreal_t\n");
+            assertQuery("SELECT relname FROM pg_class() ORDER BY relname")
+                    .noLeakCheck()
+                    .returns("relname\npg_class\nreal_t\n");
+            assertQuery("SELECT tableName FROM table_storage() ORDER BY tableName")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("tableName\nreal_t\n");
+
+            // 3. DROP ALL TABLES must drop real_t while leaving temp-rename-pending tables intact.
+            execute("DROP ALL TABLES");
+            Assert.assertNull("real_t must be dropped", engine.getTableTokenIfExists("real_t"));
+            Assert.assertNotNull("temp table must not be dropped by DROP ALL TABLES", engine.getTableTokenIfExists(tempName));
+
+            execute("DROP TABLE \"" + tempName + "\"");
+        });
+    }
+
+    @Test
     public void testObjectOrderingTablesThenMatViewsThenViews() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table base (ts timestamp, s symbol, v double) timestamp(ts) partition by day wal");

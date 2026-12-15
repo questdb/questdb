@@ -1291,6 +1291,118 @@ public class WalRemoteDataTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRollbackAfterFinishRemoteColumnarWriteAndSavepointResetsSymbolMaps() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_sym_rb (x INT, sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken token = engine.verifyTableName("t_sym_rb");
+            final long baseTs = parseFloorPartialTimestamp("2026-01-01T00:00:00.000000Z");
+
+            try (WalWriter writer = engine.getWalWriter(token)) {
+                // 1. finishRemoteColumnarWrite() clears isRemoteColumnarDirty; rollback() must
+                // still reset symbol maps via hasRemoteWritesInTxn so reused WalWriter does not
+                // leak rolled-back remote symbols into the next transaction.
+                final int leakedSymId = writer.resolveSymbolForRemote(1, "leaked_after_finish");
+                writer.getColumnPrimaryMemory(0).putInt(10);
+                writer.getColumnPrimaryMemory(1).putInt(leakedSymId);
+                writer.getColumnPrimaryMemory(2).putLong128(baseTs, 0L);
+                writer.finishRemoteColumnarWrite(1, baseTs, baseTs, false);
+                writer.rollback();
+
+                // 2. rollbackToSavepoint() must clear isRemoteColumnarDirty; rolling back the
+                // transaction afterwards must still reset remote-interned symbols via hasRemoteWritesInTxn.
+                final TableWriter.Row rowSp = writer.newRow(baseTs);
+                rowSp.putInt(0, 20);
+                rowSp.putSym(1, "keep_sp");
+                rowSp.append();
+                writer.markSavepoint();
+                writer.resolveSymbolForRemote(1, "leaked_after_savepoint");
+                writer.getColumnPrimaryMemory(0).putInt(99);
+                writer.rollbackToSavepoint();
+                writer.rollback();
+
+                // 3. Reusing the same WalWriter for a clean commit must not contain any leaked symbols.
+                final TableWriter.Row cleanRow = writer.newRow(baseTs + 1_000_000L);
+                cleanRow.putInt(0, 30);
+                cleanRow.putSym(1, "clean_sym");
+                cleanRow.append();
+                writer.commit();
+            }
+
+            drainWalQueue();
+            assertQuery("SELECT x, sym, ts FROM t_sym_rb ORDER BY ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            x\tsym\tts
+                            30\tclean_sym\t2026-01-01T00:00:01.000000Z
+                            """);
+
+            try (TableReader reader = getReader(token)) {
+                final SymbolMapReader symReader = reader.getSymbolMapReader(1);
+                Assert.assertEquals(SymbolTable.VALUE_NOT_FOUND, symReader.keyOf("leaked_after_finish"));
+                Assert.assertEquals(SymbolTable.VALUE_NOT_FOUND, symReader.keyOf("leaked_after_savepoint"));
+                Assert.assertNotEquals(SymbolTable.VALUE_NOT_FOUND, symReader.keyOf("clean_sym"));
+            }
+        });
+    }
+
+    @Test
+    public void testWalTolerableApplyPreservesPreTxnCommitAction() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_tolerable (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t_tolerable VALUES (1, '2026-01-01T00:00:00.000000Z')");
+            drainWalQueue();
+            final TableToken token = engine.verifyTableName("t_tolerable");
+
+            final AtomicInteger actionRuns = new AtomicInteger(0);
+            final long[] observedTargetSeqTxn = new long[]{-1L};
+            final io.questdb.griffin.engine.ops.AlterOperation tolerableOp = new io.questdb.griffin.engine.ops.AlterOperation() {
+                @Override
+                public long apply(io.questdb.cairo.wal.MetadataService svc, boolean contextAllowsAnyStructureChanges) {
+                    throw CairoException.partitionManipulationRecoverable().put("simulated tolerable partition failure");
+                }
+
+                @Override
+                public int getCmdType() {
+                    return io.questdb.tasks.TableWriterTask.CMD_ALTER_TABLE;
+                }
+            };
+            final io.questdb.griffin.engine.ops.AlterOperation nonTolerableOp = new io.questdb.griffin.engine.ops.AlterOperation() {
+                @Override
+                public long apply(io.questdb.cairo.wal.MetadataService svc, boolean contextAllowsAnyStructureChanges) {
+                    throw CairoException.nonCritical().put("simulated fatal failure");
+                }
+
+                @Override
+                public int getCmdType() {
+                    return io.questdb.tasks.TableWriterTask.CMD_ALTER_TABLE;
+                }
+            };
+
+            try (TableWriter writer = getWriter(token)) {
+                final long nextSeqTxn = writer.getAppliedSeqTxn() + 1;
+                writer.stagePreTxnCommitAction(nextSeqTxn, (tt, committedSeqTxn, targetSeqTxn, commitMode) -> {
+                    actionRuns.incrementAndGet();
+                    observedTargetSeqTxn[0] = targetSeqTxn;
+                });
+
+                Assert.assertEquals(0L, writer.apply(tolerableOp, nextSeqTxn));
+                Assert.assertEquals("pre-txn commit action must run before commitSeqTxn on WAL-tolerable failure", 1, actionRuns.get());
+                Assert.assertEquals(nextSeqTxn, observedTargetSeqTxn[0]);
+                Assert.assertEquals(nextSeqTxn, writer.getAppliedSeqTxn());
+
+                // Non-tolerable failure must NOT run the staged pre-txn commit action.
+                final long failSeqTxn = nextSeqTxn + 1;
+                writer.stagePreTxnCommitAction(failSeqTxn, (tt, committedSeqTxn, targetSeqTxn, commitMode) -> actionRuns.incrementAndGet());
+                Assert.assertThrows(CairoException.class, () -> writer.apply(nonTolerableOp, failSeqTxn));
+                Assert.assertEquals("non-tolerable failure must clear staged action without running it", 1, actionRuns.get());
+                Assert.assertEquals(nextSeqTxn, writer.getAppliedSeqTxn());
+            }
+        });
+    }
+
+    @Test
     public void testRebaseDefinitionFilesDefaultAndCustomOverride() throws Exception {
         setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
         for (String commitMode : new String[]{"nosync", "adaptive"}) {

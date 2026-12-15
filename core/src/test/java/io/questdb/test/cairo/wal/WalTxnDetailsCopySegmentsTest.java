@@ -41,6 +41,35 @@ import org.junit.Test;
 public class WalTxnDetailsCopySegmentsTest extends AbstractCairoTest {
 
     @Test
+    public void testLastSegmentUsageSetForZeroRowNonReplaceRangeCommit() throws Exception {
+        assertMemoryLeak(() -> {
+            TableToken tableToken = createWalTable();
+            final long replaceLo = io.questdb.std.datetime.microtime.MicrosFormatUtils.parseTimestamp("2024-05-02T00:00:00.000000Z");
+            final long replaceHi = io.questdb.std.datetime.microtime.MicrosFormatUtils.parseTimestamp("2024-05-03T00:00:00.000000Z");
+            try (
+                    WalWriter wal1 = engine.getWalWriter(tableToken);
+                    WalWriter wal2 = engine.getWalWriter(tableToken)
+            ) {
+                // Two 0-row non-REPLACE_RANGE seed commits (seqTxn 1, 2) in wal1/0.
+                wal1.commitRebaseSeed();
+                // Row-bearing commit (seqTxn 3) followed by a 0-row REPLACE_RANGE commit (seqTxn 4) in wal2/0.
+                commit(wal2, "2024-05-01T10:05", "2024-05-01T10:07");
+                wal2.commitWithParams(replaceLo, replaceHi, io.questdb.cairo.wal.WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE);
+            }
+            try (TableWriter writer = getWriter(tableToken)) {
+                try (TransactionLogCursor cursor = engine.getTableSequencerAPI().getCursor(tableToken, writer.getAppliedSeqTxn())) {
+                    writer.readWalTxnDetails(cursor);
+                }
+                final WalTxnDetails walTxnDetails = writer.getWalTnxDetails();
+                Assert.assertFalse("earlier 0-row commit in wal1/0 is not last segment usage", walTxnDetails.isLastSegmentUsage(1));
+                Assert.assertTrue("last 0-row non-REPLACE_RANGE commit in wal1/0 must mark last segment usage", walTxnDetails.isLastSegmentUsage(2));
+                Assert.assertTrue("last row-bearing commit in wal2/0 must mark last segment usage despite trailing 0-row REPLACE_RANGE", walTxnDetails.isLastSegmentUsage(3));
+                Assert.assertFalse("0-row REPLACE_RANGE commit must not steal last segment usage", walTxnDetails.isLastSegmentUsage(4));
+            }
+        });
+    }
+
+    @Test
     public void testLastSegmentUsageSetWhenTrailingNonDataSharesSegment() throws Exception {
         assertMemoryLeak(() -> {
             TableToken tableToken = createWalTable();

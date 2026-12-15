@@ -483,6 +483,16 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     }
 
     /**
+     * Returns {@code true} when validating replicated remote SQL statements where
+     * {@link #isWalApplication()} is {@code true} for target-table remapping, yet authoritative
+     * WAL UPDATE restrictions (cross-table references, joins, cursor functions) must still be
+     * enforced.
+     */
+    default boolean isRemoteSqlValidation() {
+        return false;
+    }
+
+    /**
      * A table-name function or a SHOW statement in a view reads the object it names through that
      * view, not as the caller, when the view's definition names the object, see
      * {@link TableFunctionView#isDependency(TableToken)}. Any other object, such as one a caller

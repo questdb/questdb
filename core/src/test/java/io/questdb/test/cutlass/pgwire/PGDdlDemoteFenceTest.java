@@ -80,6 +80,91 @@ import java.util.concurrent.locks.Lock;
 public class PGDdlDemoteFenceTest extends AbstractCairoTest {
 
     /**
+     * Prepared {@code CREATE OR REPLACE VIEW} initially compiled as {@link CompiledQuery#ALTER_VIEW}
+     * (when the view already existed) must route through {@code executeCreateViewFenced} in
+     * {@code msgExecute()}: if the view was dropped before re-execution so compilation now yields
+     * {@link CompiledQuery#CREATE_VIEW}, {@code beforeExecute()} must run outside
+     * {@code roleSwitchReadLock} and {@link Operation.RetryBeforeExecuteException} must retry
+     * cleanly rather than failing or blocking inside {@code executeFenced()}.
+     */
+    @Test
+    public void testAlterViewMsgExecuteRecompiledToCreateViewRunsBeforeExecuteOutsideFenceAndRetries() throws Exception {
+        assertMemoryLeak(() -> {
+            final AtomicInteger beforeExecuteCount = new AtomicInteger(0);
+            final AtomicBoolean beforeExecuteSawWriteLockFree = new AtomicBoolean(true);
+            final AtomicInteger executeCount = new AtomicInteger(0);
+            final String dir = temp.newFolder().getAbsolutePath();
+            final CairoConfiguration cfg = new DefaultCairoConfiguration(dir);
+            try (CairoEngine primaryEngine = new CairoEngine(cfg, false) {
+                @Override
+                public io.questdb.griffin.SqlCompiler getSqlCompiler() {
+                    final io.questdb.griffin.engine.ops.CreateViewOperation createViewOp =
+                            (io.questdb.griffin.engine.ops.CreateViewOperation) java.lang.reflect.Proxy.newProxyInstance(
+                                    PGDdlDemoteFenceTest.class.getClassLoader(),
+                                    new Class<?>[]{io.questdb.griffin.engine.ops.CreateViewOperation.class},
+                                    (proxy, method, args) -> switch (method.getName()) {
+                                        case "beforeExecute" -> {
+                                            beforeExecuteCount.incrementAndGet();
+                                            final Lock writeLock = getRoleSwitchWriteLock();
+                                            if (writeLock.tryLock()) {
+                                                writeLock.unlock();
+                                            } else {
+                                                beforeExecuteSawWriteLockFree.set(false);
+                                            }
+                                            yield null;
+                                        }
+                                        case "execute" -> {
+                                            if (executeCount.incrementAndGet() == 1) {
+                                                throw Operation.RetryBeforeExecuteException.INSTANCE;
+                                            }
+                                            yield noopFuture();
+                                        }
+                                        case "getOperationFuture" -> noopFuture();
+                                        case "getOperationCode" -> OperationCodes.CREATE_VIEW;
+                                        case "close" -> null;
+                                        default -> throw new UnsupportedOperationException(method.getName());
+                                    }
+                            );
+                    return new io.questdb.griffin.SqlCompilerImpl(this) {
+                        @Override
+                        public CompiledQuery compile(CharSequence query, SqlExecutionContext executionContext) {
+                            final io.questdb.griffin.CompiledQueryImpl cq = new io.questdb.griffin.CompiledQueryImpl(getEngine());
+                            cq.ofCreateView(createViewOp);
+                            return cq;
+                        }
+                    };
+                }
+
+                @Override
+                public boolean isReadOnlyMode() {
+                    return false;
+                }
+            }) {
+                PGPipelineEntry entry = new PGPipelineEntry(primaryEngine);
+                setSqlText(entry, "CREATE OR REPLACE VIEW v_probe AS SELECT 1");
+                setSqlType(entry, CompiledQuery.ALTER_VIEW);
+                SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(primaryEngine);
+                entry.msgExecute(
+                        ctx,
+                        0,
+                        null,
+                        null,
+                        null,
+                        new io.questdb.griffin.CharacterStore(16, 16),
+                        null,
+                        null,
+                        new SCSequence(),
+                        null
+                );
+                Assert.assertEquals("msgExecute must succeed without error", 0, entry.getErrorMessageSink().length());
+                Assert.assertTrue("beforeExecute must run outside roleSwitchReadLock", beforeExecuteSawWriteLockFree.get());
+                Assert.assertEquals("RetryBeforeExecuteException must retry beforeExecute once", 2, beforeExecuteCount.get());
+                Assert.assertEquals("RetryBeforeExecuteException must retry execute once", 2, executeCount.get());
+            }
+        });
+    }
+
+    /**
      * CREATE/DROP arm (reportAffectedRows=false) on a read-only node: a genuine client DROP (NOT the
      * exempted export-temp-table drop) must refuse with the standard authorization error and never
      * call operation.execute(). Drives a real GenericDropOperation targeting an ordinary table name so

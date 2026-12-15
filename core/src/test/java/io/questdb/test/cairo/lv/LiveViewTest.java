@@ -3000,6 +3000,45 @@ public class LiveViewTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testApplyTableRenameToTempParkingNamePreservesDependentLiveView() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM NOW AS " +
+                    "SELECT ts, x, sum(x) OVER (PARTITION BY x ORDER BY ts " +
+                    "ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS s FROM base");
+            drainWalQueue();
+
+            final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+            Assert.assertNotNull(instance);
+            Assert.assertFalse(instance.isInvalid());
+
+            final TableToken baseToken = engine.verifyTableName("base");
+            final String parkedName = engine.getConfiguration().getTempRenamePendingTablePrefix() + "_parked_base";
+            final TableToken parkedToken = baseToken.renamed(parkedName);
+
+            // Explicit parking overload (invalidateLiveViews = false) must NOT invalidate dependent live views.
+            engine.applyTableRename(baseToken, parkedToken, false);
+            Assert.assertFalse(
+                    "parking rename with invalidateLiveViews=false must not invalidate dependent live view",
+                    instance.isInvalid()
+            );
+
+            // Publishing back from temp prefix to final name must also NOT invalidate dependent live views.
+            engine.applyTableRename(parkedToken, baseToken);
+            Assert.assertFalse(
+                    "publishing rename from temp prefix must not invalidate dependent live view",
+                    instance.isInvalid()
+            );
+
+            // Default applyTableRename(base, temp) MUST invalidate dependent live views to protect
+            // 2-hop replicated base-table renames (base -> temp_... -> other).
+            engine.applyTableRename(baseToken, parkedToken);
+            Assert.assertTrue("default final-to-temp rename must invalidate dependent live view", instance.isInvalid());
+            Assert.assertEquals("base table rename", instance.getInvalidationReason());
+        });
+    }
+
+    @Test
     public void testRejectRename() throws Exception {
         assertMutationRejected(
                 "RENAME TABLE lv TO lv2",

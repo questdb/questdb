@@ -752,6 +752,161 @@ public class TableSequencerImplTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOpenRejectsCorruptTxnMetaIndexOffsets() throws Exception {
+        assertMemoryLeak(() -> {
+            final FilesFacade ff = configuration.getFilesFacade();
+
+            // 1. Freshly created structureVersion == 0 table (including with 0-byte _txnlog.meta.d)
+            // must open and reopen cleanly.
+            TableToken v0Token = createWalTable(testName.getMethodName() + "_v0");
+            engine.clear();
+            try (Path p = new Path()) {
+                pathToSequencerFile(p, v0Token, WalUtils.TXNLOG_FILE_NAME_META_VAR);
+                long fd = ff.openRW(p.$(), configuration.getWriterFileOpenOpts());
+                Assert.assertTrue(fd >= 0);
+                try {
+                    Assert.assertTrue(ff.truncate(fd, 0));
+                } finally {
+                    ff.close(fd);
+                }
+            }
+            engine.getTableSequencerAPI().openSequencer(v0Token);
+            engine.clear();
+            engine.getTableSequencerAPI().openSequencer(v0Token);
+
+            // 1b. Freshly seeded structureVersion == 0 table with both _txnlog.meta.i and
+            // _txnlog.meta.d absent must initialize empty metadata change log files and support
+            // subsequent schema evolution cleanly.
+            TableToken v0SeededToken = createWalTable(testName.getMethodName() + "_v0_seeded");
+            engine.clear();
+            try (Path p = new Path()) {
+                pathToSequencerFile(p, v0SeededToken, WalUtils.TXNLOG_FILE_NAME_META_INX);
+                Assert.assertTrue(ff.removeQuiet(p.$()));
+                pathToSequencerFile(p, v0SeededToken, WalUtils.TXNLOG_FILE_NAME_META_VAR);
+                Assert.assertTrue(ff.removeQuiet(p.$()));
+            }
+            engine.getTableSequencerAPI().openSequencer(v0SeededToken);
+            addIntColumn(v0SeededToken, "c_after_seed");
+            engine.clear();
+            engine.getTableSequencerAPI().openSequencer(v0SeededToken);
+
+            // 1c. StructureVersion == 0 table with a corrupt offset in an existing _txnlog.meta.i
+            // must still be rejected.
+            TableToken v0CorruptToken = createWalTable(testName.getMethodName() + "_v0_corrupt");
+            engine.clear();
+            rewriteSequencerMetadataIndexOffset(v0CorruptToken, 0, -8L);
+            CairoException v0NegEx = Assert.assertThrows(
+                    CairoException.class,
+                    () -> engine.getTableSequencerAPI().openSequencer(v0CorruptToken)
+            );
+            Assert.assertTrue(v0NegEx.isCritical());
+            TestUtils.assertContains(v0NegEx.getFlyweightMessage(), "corrupt transaction metadata offset");
+
+            // 2. Negative and huge out-of-bounds offsets in _txnlog.meta.i must throw critical CairoException.
+            TableToken tableToken = createWalTable(testName.getMethodName());
+            addIntColumn(tableToken, "c1");
+            engine.clear();
+
+            rewriteSequencerMetadataIndexOffset(tableToken, 1, -1L);
+            CairoException negEx = Assert.assertThrows(
+                    CairoException.class,
+                    () -> engine.getTableSequencerAPI().openSequencer(tableToken)
+            );
+            Assert.assertTrue(negEx.isCritical());
+            TestUtils.assertContains(negEx.getFlyweightMessage(), "corrupt transaction metadata offset");
+
+            rewriteSequencerMetadataIndexOffset(tableToken, 1, 100L * 1024L * 1024L * 1024L);
+            CairoException hugeEx = Assert.assertThrows(
+                    CairoException.class,
+                    () -> engine.getTableSequencerAPI().openSequencer(tableToken)
+            );
+            Assert.assertTrue(hugeEx.isCritical());
+            TestUtils.assertContains(hugeEx.getFlyweightMessage(), "corrupt transaction metadata offset");
+
+            // 3. 0-byte _txnlog.meta.d at structureVersion == 1 must fail on BOTH Attempt 1 and Attempt 2
+            // without extending _txnlog.meta.d to a zero-filled page on disk.
+            TableToken zeroMetaVarToken = createWalTable(testName.getMethodName() + "_zero_d");
+            addIntColumn(zeroMetaVarToken, "c1");
+            engine.clear();
+            try (Path p = new Path()) {
+                pathToSequencerFile(p, zeroMetaVarToken, WalUtils.TXNLOG_FILE_NAME_META_VAR);
+                long fd = ff.openRW(p.$(), configuration.getWriterFileOpenOpts());
+                Assert.assertTrue(fd >= 0);
+                try {
+                    Assert.assertTrue(ff.truncate(fd, 0));
+                } finally {
+                    ff.close(fd);
+                }
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    CairoException ex = Assert.assertThrows(
+                            CairoException.class,
+                            () -> engine.getTableSequencerAPI().openSequencer(zeroMetaVarToken)
+                    );
+                    Assert.assertTrue(ex.isCritical());
+                    Assert.assertEquals("failed open must not extend 0-byte _txnlog.meta.d", 0L, ff.length(p.$()));
+                }
+            }
+
+            // 4. Missing _txnlog.meta.d must fail on BOTH Attempt 1 and Attempt 2 without creating it.
+            TableToken missingMetaVarToken = createWalTable(testName.getMethodName() + "_missing_d");
+            addIntColumn(missingMetaVarToken, "c1");
+            engine.clear();
+            try (Path p = new Path()) {
+                pathToSequencerFile(p, missingMetaVarToken, WalUtils.TXNLOG_FILE_NAME_META_VAR);
+                Assert.assertTrue(ff.removeQuiet(p.$()));
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    CairoException ex = Assert.assertThrows(
+                            CairoException.class,
+                            () -> engine.getTableSequencerAPI().openSequencer(missingMetaVarToken)
+                    );
+                    Assert.assertTrue(ex.isCritical());
+                    Assert.assertFalse("failed open must not recreate missing _txnlog.meta.d", ff.exists(p.$()));
+                }
+            }
+
+            // 5. 0-byte _txnlog.meta.i must fail on BOTH Attempt 1 and Attempt 2 without extending it.
+            TableToken zeroMetaInxToken = createWalTable(testName.getMethodName() + "_zero_i");
+            addIntColumn(zeroMetaInxToken, "c1");
+            engine.clear();
+            try (Path p = new Path()) {
+                pathToSequencerFile(p, zeroMetaInxToken, WalUtils.TXNLOG_FILE_NAME_META_INX);
+                long fd = ff.openRW(p.$(), configuration.getWriterFileOpenOpts());
+                Assert.assertTrue(fd >= 0);
+                try {
+                    Assert.assertTrue(ff.truncate(fd, 0));
+                } finally {
+                    ff.close(fd);
+                }
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    CairoException ex = Assert.assertThrows(
+                            CairoException.class,
+                            () -> engine.getTableSequencerAPI().openSequencer(zeroMetaInxToken)
+                    );
+                    Assert.assertTrue(ex.isCritical());
+                    Assert.assertEquals("failed open must not extend 0-byte _txnlog.meta.i", 0L, ff.length(p.$()));
+                }
+            }
+
+            // 6. Missing _txnlog.meta.i must fail on BOTH Attempt 1 and Attempt 2 without creating it.
+            TableToken missingMetaInxToken = createWalTable(testName.getMethodName() + "_missing_i");
+            addIntColumn(missingMetaInxToken, "c1");
+            engine.clear();
+            try (Path p = new Path()) {
+                pathToSequencerFile(p, missingMetaInxToken, WalUtils.TXNLOG_FILE_NAME_META_INX);
+                Assert.assertTrue(ff.removeQuiet(p.$()));
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    CairoException ex = Assert.assertThrows(
+                            CairoException.class,
+                            () -> engine.getTableSequencerAPI().openSequencer(missingMetaInxToken)
+                    );
+                    Assert.assertTrue(ex.isCritical());
+                    Assert.assertFalse("failed open must not recreate missing _txnlog.meta.i", ff.exists(p.$()));
+                }
+            }
+        });
+    }
+
+    @Test
     public void testOpenNeverRecreatesTxnLogPurgedMidOpenV1() throws Exception {
         testOpenNeverRecreatesTxnLogPurgedMidOpen();
     }

@@ -391,6 +391,35 @@ impl WalLock {
         self.entries.contains_key(&key)
     }
 
+    /// Returns `(wal_id, min_segment_id)` for every WAL currently locked by a writer
+    /// (or with a writer queued behind an active purge) for `table_dir_name`, without
+    /// inserting into `table_ids` if the table is not registered.
+    pub fn locked_writer_segments(&self, table_dir_name: &str) -> Vec<(WalId, SegmentId)> {
+        let Some(table_id) = self.table_ids.get(table_dir_name).map(|id| *id) else {
+            return Vec::new();
+        };
+        let mut result = Vec::new();
+        for entry in self.entries.iter() {
+            let WalLockKey(entry_table_id, wal_id) = *entry.key();
+            if entry_table_id != table_id {
+                continue;
+            }
+            match entry.value() {
+                WalEntry::WriterShared { min_segment_id }
+                | WalEntry::WriterAndPurge { min_segment_id } => {
+                    result.push((wal_id, *min_segment_id));
+                }
+                WalEntry::PurgeExclusive {
+                    next_writer: Some((_, min_segment_id)),
+                } => {
+                    result.push((wal_id, *min_segment_id));
+                }
+                WalEntry::PurgeExclusive { next_writer: None } => {}
+            }
+        }
+        result
+    }
+
     // Updates the min segment id for a writer lock.
     // Returns an error if the new segment ID is less than the current one.
     // Returns Ok(()) if the update was successful or if the WAL entry doesn't exist.
@@ -1263,5 +1292,63 @@ mod tests {
 
         lock_manager.unlock_write("0", wal_id(0)).unwrap();
         assert!(!lock_manager.is_locked("0", wal_id(0)));
+    }
+
+    #[test]
+    fn test_locked_writer_segments_is_read_only_and_reports_all_writer_states() {
+        let lock_manager = Arc::new(WalLock::new());
+
+        // Querying an unknown table must not insert into table_ids.
+        assert!(lock_manager.locked_writer_segments("unknown~1").is_empty());
+        assert!(!lock_manager.table_ids.contains_key("unknown~1"));
+
+        // WriterShared on t1 wal1 (min seg 3)
+        lock_manager
+            .lock_for_write("t1~1", wal_id(1), seg_id(3))
+            .unwrap();
+        // WriterAndPurge on t1 wal2 (min seg 5)
+        lock_manager
+            .lock_for_write("t1~1", wal_id(2), seg_id(5))
+            .unwrap();
+        lock_manager.lock_for_purge("t1~1", wal_id(2)).unwrap();
+        // PurgeExclusive without writer on t1 wal3 (must not be returned)
+        lock_manager.lock_for_purge("t1~1", wal_id(3)).unwrap();
+        // Other table t2 wal9 (must not leak into t1 results)
+        lock_manager
+            .lock_for_write("t2~2", wal_id(9), seg_id(0))
+            .unwrap();
+
+        // PurgeExclusive with a queued next_writer on t1 wal4 (min seg 7)
+        lock_manager.lock_for_purge("t1~1", wal_id(4)).unwrap();
+        let lm = Arc::clone(&lock_manager);
+        let queued_writer = thread::spawn(move || {
+            lm.lock_for_write("t1~1", wal_id(4), seg_id(7)).unwrap();
+        });
+        while !has_next_writer(&lock_manager, "t1~1", wal_id(4)) {
+            assert!(!queued_writer.is_finished());
+            thread::yield_now();
+        }
+
+        let mut locked = lock_manager.locked_writer_segments("t1~1");
+        locked.sort_by_key(|(w, _)| *w);
+        assert_eq!(
+            locked,
+            vec![
+                (wal_id(1), seg_id(3)),
+                (wal_id(2), seg_id(5)),
+                (wal_id(4), seg_id(7)),
+            ]
+        );
+
+        lock_manager.unlock_purge("t1~1", wal_id(4)).unwrap();
+        queued_writer.join().unwrap();
+        lock_manager.unlock_write("t1~1", wal_id(4)).unwrap();
+        lock_manager.unlock_purge("t1~1", wal_id(3)).unwrap();
+        lock_manager.unlock_purge("t1~1", wal_id(2)).unwrap();
+        lock_manager.unlock_write("t1~1", wal_id(2)).unwrap();
+        lock_manager.unlock_write("t1~1", wal_id(1)).unwrap();
+        lock_manager.unlock_write("t2~2", wal_id(9)).unwrap();
+
+        assert!(lock_manager.locked_writer_segments("t1~1").is_empty());
     }
 }

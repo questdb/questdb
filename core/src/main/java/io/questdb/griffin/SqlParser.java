@@ -329,10 +329,10 @@ public class SqlParser {
     // than apply the policy a second time. A case-distinct sibling table cannot exist, so no other table
     // matches the key.
     private final LowerCaseCharSequenceHashSet expiringTablesBeingExpanded = new LowerCaseCharSequenceHashSet();
-    // The execution context of the current parse, consulted for the PER-TABLE read-filter decision
-    // (the mat-view refresh context keeps the filter on every table except the base). Null when parse()
+    // The execution context of the current parse, consulted for per-table read-filter decisions
+    // and target-table token remapping (e.g. WAL apply / remote SQL validation). Null when parse()
     // was invoked without a context; rowExpiryReadPolicy is the decision then.
-    private SqlExecutionContext expiryFilterExecutionContext;
+    private SqlExecutionContext sqlExecutionContext;
     // CairoTable whose EXPIRE ROWS predicate was last looked up from the metadata cache (null when the
     // lookup fell back to authoritative metadata). Carries the per-instance memo of derived read-filter
     // artifacts (flip eligibility, quoted column CSV); the instance's policy-relevant state (predicate,
@@ -2096,7 +2096,7 @@ public class SqlParser {
      */
     private String buildQuotedColumnList(CharSequence tableName) {
         final StringSink sink = new StringSink();
-        final TableToken tt = cairoEngine.getTableTokenIfExists(tableName);
+        final TableToken tt = getTableTokenIfExists(tableName);
         if (tt == null) {
             return sink.toString();
         }
@@ -3137,6 +3137,12 @@ public class SqlParser {
         return createTableOperationBuilder.getColumnModel(columnName);
     }
 
+    private @Nullable TableToken getTableTokenIfExists(CharSequence tableName) {
+        return sqlExecutionContext != null && viewsBeingCompiled.size() == 0
+                ? sqlExecutionContext.getTableTokenIfExists(tableName)
+                : cairoEngine.getTableTokenIfExists(tableName);
+    }
+
     // Resolves the name of an existing object the statement acts on. An object the principal may not see
     // resolves like a missing one, so that neither a kind check nor its metadata can disclose it.
     private @Nullable TableToken getVisibleTableTokenIfExists(CharSequence tableName) {
@@ -3484,7 +3490,7 @@ public class SqlParser {
         // The context is also kept for the per-table refinement: the mat-view refresh context keeps the
         // filter on every table except the base.
         rowExpiryReadPolicy = executionContext.getExpiryReadPolicy();
-        expiryFilterExecutionContext = executionContext;
+        sqlExecutionContext = executionContext;
         // ANCHOR is a live-view-only clause. A live-view re-compile (the refresh
         // worker, the startup graph build, CREATE's own validating compile of the
         // stored SELECT) parses the view's SELECT as a plain query with this flag
@@ -7067,7 +7073,7 @@ public class SqlParser {
                 declaredQuery = variableExpr.rhs;
             }
 
-            final TableToken tt = cairoEngine.getTableTokenIfExists(unquote(tok));
+            final TableToken tt = getTableTokenIfExists(unquote(tok));
             if (isExpandableView(tt)) {
                 compileViewQuery(model, tt, lexer.lastTokenPosition());
                 tok = setModelAliasAndTimestamp(lexer, model);
@@ -8137,7 +8143,7 @@ public class SqlParser {
         joinModel.setJoinType(joinType);
         joinModel.setJoinKeywordPosition(errorPos);
 
-        final TableToken tt = cairoEngine.getTableTokenIfExists(unquote(tok));
+        final TableToken tt = getTableTokenIfExists(unquote(tok));
         if (isExpandableView(tt)) {
             compileViewQuery(joinModel, tt, lexer.lastTokenPosition());
         } else if (Chars.equals(tok, '(')) {
@@ -9212,7 +9218,7 @@ public class SqlParser {
             final CharSequence unquotedName = expiryLookupName(resolvedTableNameExpr.token);
             // Guard against the synthetic inner "SELECT * FROM t" re-expanding (infinite recursion).
             if (!expiringTablesBeingExpanded.contains(unquotedName)) {
-                final TableToken tt = cairoEngine.getTableTokenIfExists(unquotedName);
+                final TableToken tt = getTableTokenIfExists(unquotedName);
                 final String predicate;
                 if (tt != null && !tt.isView()) {
                     final ExpiryReadPolicy expiryReadPolicy = getExpiryReadPolicyFor(tt);
@@ -9220,7 +9226,7 @@ public class SqlParser {
                             && cairoEngine.getMetadataCache().mayTableHaveExpiryPolicy(tt)
                             && (predicate = lookupExpiryPredicate(tt, expiryReadPolicy)) != null) {
                         if (expiryReadPolicy == ExpiryReadPolicy.REJECT) {
-                            final CharSequence dependentName = expiryFilterExecutionContext.getExpiryMaterializingViewName();
+                            final CharSequence dependentName = sqlExecutionContext.getExpiryMaterializingViewName();
                             assert dependentName != null;
                             throw SqlException.materializationExpiryConflict(
                                     resolvedTableNameExpr.position,
@@ -9253,9 +9259,9 @@ public class SqlParser {
     // context is present (the mat-view refresh context keeps the filter on every table except the
     // base), the parse-global flag otherwise.
     private ExpiryReadPolicy getExpiryReadPolicyFor(TableToken tableToken) {
-        return expiryFilterExecutionContext == null
+        return sqlExecutionContext == null
                 ? rowExpiryReadPolicy
-                : expiryFilterExecutionContext.getExpiryReadPolicy(tableToken);
+                : sqlExecutionContext.getExpiryReadPolicy(tableToken);
     }
 
     private int parseSymbolCapacity(GenericLexer lexer) throws SqlException {
@@ -9514,6 +9520,12 @@ public class SqlParser {
         tok = sansPublicSchema(tok, lexer);
         assertNameIsQuotedOrNotAKeyword(tok, lexer.lastTokenPosition());
         CharSequence tableName = GenericLexer.immutableOf(unquote(tok));
+        if (sqlExecutionContext != null) {
+            // Declare the statement target before parsing SET/FROM/WHERE expressions so that
+            // target-table remapping (WAL apply / remote SQL validation) takes precedence over
+            // any local VIEW sharing the same name.
+            sqlExecutionContext.setStatementTargetTableName(tableName);
+        }
         ExpressionNode tableNameExpr = ExpressionNode.FACTORY.newInstance().of(ExpressionNode.LITERAL, tableName, 0, 0);
         updateQueryModel.setTableNameExpr(tableNameExpr);
         fromModel.setTableNameExpr(tableNameExpr);
@@ -9676,9 +9688,13 @@ public class SqlParser {
         // and an INSERT of the rows VALUES lists reads no query, so neither statement, nor its
         // CTEs, reads them, see parse0(). The scan for them runs only when there are variables
         // to skip, from just past WITH, the token the lexer read last.
+        final int afterWithPos = lexer.lastTokenPosition() + "with".length();
+        if (executionContext.isWalApplication() || executionContext.isRemoteSqlValidation()) {
+            setUpdateTargetTableNameAfterWith(lexer.getContent(), afterWithPos, executionContext);
+        }
         final LowerCaseCharSequenceObjHashMap<ExpressionNode> decls =
                 hasQueryVariables(lexer, executionContext)
-                        && !isIgnoringVariablesAfterWith(lexer.getContent(), lexer.lastTokenPosition() + "with".length())
+                        && !isIgnoringVariablesAfterWith(lexer.getContent(), afterWithPos)
                         ? parseQueryVariables(lexer, executionContext, sqlParserCallback)
                         : null;
         parseWithClauses(lexer, topLevelWithModel, sqlParserCallback, decls);
@@ -10473,6 +10489,56 @@ public class SqlParser {
         return tok;
     }
 
+    private void setUpdateTargetTableNameAfterWith(
+            CharSequence content,
+            int from,
+            SqlExecutionContext executionContext
+    ) {
+        final GenericLexer lookahead = borrowLookaheadLexer(content, from);
+        try {
+            CharSequence tok;
+            do {
+                if (SqlUtil.fetchNext(lookahead) == null) {
+                    return;
+                }
+                tok = SqlUtil.fetchNext(lookahead);
+                if (tok == null || !isAsKeyword(tok)) {
+                    return;
+                }
+                tok = SqlUtil.fetchNext(lookahead);
+                if (tok == null || !Chars.equals(tok, '(')) {
+                    return;
+                }
+                int depth = 1;
+                while (depth > 0) {
+                    tok = SqlUtil.fetchNext(lookahead);
+                    if (tok == null) {
+                        return;
+                    }
+                    if (Chars.equals(tok, '(')) {
+                        depth++;
+                    } else if (Chars.equals(tok, ')')) {
+                        depth--;
+                    }
+                }
+                tok = SqlUtil.fetchNext(lookahead);
+            } while (tok != null && Chars.equals(tok, ','));
+            if (tok == null || !isUpdateKeyword(tok)) {
+                return;
+            }
+            tok = SqlUtil.fetchNext(lookahead);
+            if (tok == null) {
+                return;
+            }
+            tok = sansPublicSchema(tok, lookahead);
+            executionContext.setStatementTargetTableName(unquote(tok));
+        } catch (SqlException ignored) {
+            // Let the real parse report syntax errors.
+        } finally {
+            viewLexers.release(lookahead);
+        }
+    }
+
     private CharSequence setModelAliasAndGetOptTok(GenericLexer lexer, IQueryModel joinModel) throws SqlException {
         CharSequence tok = optTok(lexer);
         if (tok != null && tableAliasStop.excludes(tok)) {
@@ -11207,7 +11273,7 @@ public class SqlParser {
         // Hygiene: parse() always re-derives these from the execution context, but reset them here too so a
         // reused parser never carries a stale row-expiry gate/timestamp between compilations.
         rowExpiryReadPolicy = ExpiryReadPolicy.FILTER;
-        expiryFilterExecutionContext = null;
+        sqlExecutionContext = null;
         expiryPolicyTable = null;
         expiryTimestampColumnName = null;
         pendingExpiryReadVersions.clear();
