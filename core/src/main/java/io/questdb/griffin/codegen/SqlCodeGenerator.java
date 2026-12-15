@@ -723,11 +723,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     RecordCursorFactory generateMasterSuffixLimit(GenerationFrame frame, LimitPlan limit, LogicalPlan limited, SqlExecutionContext executionContext)
             throws SqlException {
         final LimitPlan outerLimit = frame.masterSuffixLimit;
+        final JoinPlan outerJoin = frame.masterSuffixJoin;
         final ScanPlan outerScan = frame.masterSuffixScan;
         final MasterSuffixRows outerSuffixRows = frame.masterSuffixRows;
+        final boolean isOuterMasterBuilding = frame.isMasterSuffixMasterBuilding;
         frame.masterSuffixLimit = limit;
+        frame.masterSuffixJoin = PlanToFactoryRules.masterSuffixJoin(limit);
         frame.masterSuffixScan = PlanToFactoryRules.masterSuffixScan(limit);
         frame.masterSuffixRows = null;
+        frame.isMasterSuffixMasterBuilding = false;
         final RecordCursorFactory base;
         final MasterSuffixRows masterSuffixRows;
         try {
@@ -735,8 +739,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             masterSuffixRows = frame.masterSuffixRows;
         } finally {
             frame.masterSuffixLimit = outerLimit;
+            frame.masterSuffixJoin = outerJoin;
             frame.masterSuffixScan = outerScan;
             frame.masterSuffixRows = outerSuffixRows;
+            frame.isMasterSuffixMasterBuilding = isOuterMasterBuilding;
         }
         return new LimitRecordCursorFactory(base, instantiateLimit(limit, base, executionContext), masterSuffixRows);
     }

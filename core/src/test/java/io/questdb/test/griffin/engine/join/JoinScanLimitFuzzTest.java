@@ -25,7 +25,10 @@
 package io.questdb.test.griffin.engine.join;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -51,14 +54,16 @@ import java.util.regex.Pattern;
  * filter of the first table that stopped at the LIMIT returned too few rows wherever a join or a filter after it
  * dropped rows, see JoinScanLimitTest.
  * <p>
- * Without an ORDER BY the LIMIT may return any rows of the query, in any order, as long as it returns the
- * right number of them, because the planner picks the join order and the side each join hashes for each query
- * on its own. Half of the queries order their rows by the timestamp of the first table, which is unique, either way: there
- * the LIMIT must return the rows of the right master rows too, and may only pick among the rows one master row
- * joins.
+ * Each query runs three ways. Without an ORDER BY a LIMIT may return any rows of the query, in any order, as long
+ * as it returns the right number of them, because the planner picks the join order and the side each join hashes
+ * for each query on its own. Half of the queries order their rows by the timestamp of the first table, which is
+ * unique, either way: there the LIMIT must return the rows of the right master rows too, and may only pick among
+ * the rows one master row joins. A constant LIMIT is checked against these rules. The same query with its LIMIT
+ * bounds in bind variables compiles to one factory for every bound, so the test reads every row of that factory
+ * first, checks them against the query, and then expects exactly the rows the LIMIT keeps of them, in their order.
  * <p>
  * The tables hold NULL keys, rows that match nothing, and up to eight rows each, so the queries return fewer
- * rows than a LIMIT asks for as well as more. A quarter of the LIMITs take their bounds from bind variables.
+ * rows than a LIMIT asks for as well as more.
  * RightFullJoinPrefixFuzzTest covers the RIGHT and FULL joins.
  */
 public class JoinScanLimitFuzzTest extends AbstractCairoTest {
@@ -70,6 +75,8 @@ public class JoinScanLimitFuzzTest extends AbstractCairoTest {
     private static final Pattern LIMIT_LAST_ROWS = Pattern.compile(" LIMIT -\\d+$");
     private static final Pattern LIMIT_LAST_ROWS_RANGE = Pattern.compile(" LIMIT -\\d+, -\\d+$");
     private static final Pattern LIMIT_RANGE = Pattern.compile(" LIMIT \\d+, \\d+$");
+    // a LIMIT bound above the row count of every query: four tables of up to eight rows and an UNNEST of up to two
+    private static final long EVERY_ROW_LIMIT = 1_000_000;
     private static final int FIRST_TABLE_TIMESTAMP_COLUMN = 4;
     private static final Log LOG = LogFactory.getLog(JoinScanLimitFuzzTest.class);
     // -Dquestdb.fuzz.queries=N runs N queries per test
@@ -195,18 +202,23 @@ public class JoinScanLimitFuzzTest extends AbstractCairoTest {
         }
     }
 
-    // Sets the bounds of a LIMIT of generateLimit() as bind variables, and returns the LIMIT that reads them.
-    private static String bindLimit(String limit) throws SqlException {
+    // Returns the LIMIT that reads the bounds of a LIMIT of generateLimit() from bind variables.
+    private static String boundLimit(String limit) {
+        return limit.indexOf(',') == -1 ? " LIMIT $1" : " LIMIT $1, $2";
+    }
+
+    // Sets the bounds of a LIMIT of generateLimit() as bind variables, or, when isEveryRow is set, bounds of the same
+    // form that keep every row of the query.
+    private static void bindLimit(String limit, boolean isEveryRow) throws SqlException {
         final String bounds = limit.substring(" LIMIT ".length());
         final int comma = bounds.indexOf(',');
         bindVariableService.clear();
         if (comma == -1) {
-            bindVariableService.setLong(0, Long.parseLong(bounds));
-            return " LIMIT $1";
+            bindVariableService.setLong(0, isEveryRow ? EVERY_ROW_LIMIT : Long.parseLong(bounds));
+            return;
         }
-        bindVariableService.setLong(0, Long.parseLong(bounds.substring(0, comma)));
-        bindVariableService.setLong(1, Long.parseLong(bounds.substring(comma + 2)));
-        return " LIMIT $1, $2";
+        bindVariableService.setLong(0, isEveryRow ? 0 : Long.parseLong(bounds.substring(0, comma)));
+        bindVariableService.setLong(1, isEveryRow ? EVERY_ROW_LIMIT : Long.parseLong(bounds.substring(comma + 2)));
     }
 
     // Returns LIMIT n, LIMIT -n, LIMIT lo, hi or LIMIT -hi, -lo, with n from 1 to 6 and 0 <= lo < hi <= 6. The
@@ -329,10 +341,23 @@ public class JoinScanLimitFuzzTest extends AbstractCairoTest {
         return timestamps;
     }
 
+    private static void printRows(RecordCursorFactory factory, StringSink sink) throws SqlException {
+        sink.clear();
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            CursorPrinter.println(cursor, factory.getMetadata(), sink);
+        }
+    }
+
     private static List<String> rowList(StringSink sink) {
         final String[] lines = sink.toString().split("\n");
         // the first line is the header
         return new ArrayList<>(Arrays.asList(lines).subList(Math.min(1, lines.length), lines.length));
+    }
+
+    private static List<String> sorted(List<String> rows) {
+        final List<String> copy = new ArrayList<>(rows);
+        copy.sort(null);
+        return copy;
     }
 
     private void assertLimitsReturnRowsOfQuery() throws Exception {
@@ -352,32 +377,58 @@ public class JoinScanLimitFuzzTest extends AbstractCairoTest {
                     final boolean isJit = rnd.nextBoolean();
                     // a parallel filter stops at the LIMIT itself, so most queries use it
                     final boolean isParallel = rnd.nextInt(4) > 0;
-                    final boolean isBound = rnd.nextInt(4) == 0;
                     sqlExecutionContext.setJitMode(isJit ? SqlJitMode.JIT_MODE_ENABLED : SqlJitMode.JIT_MODE_DISABLED);
                     sqlExecutionContext.setParallelFilterEnabled(isParallel);
-                    final String message = "sql=" + sql + limit + ", jit=" + isJit + ", parallel=" + isParallel + ", bound=" + isBound;
+                    final String message = "sql=" + sql + limit + ", jit=" + isJit + ", parallel=" + isParallel;
                     try {
                         rows.clear();
                         printSql(sql, rows);
                     } catch (Throwable e) {
                         throw new AssertionError("query failed [" + message + ", error=" + e + ']', e);
                     }
+                    final List<String> queryRows = rowList(rows);
+                    // The LIMIT may pick any rows the order of the query allows, and the planner may plan the query
+                    // with the LIMIT another way than without it: the rows are those of the query, as many as the
+                    // LIMIT keeps, of the master rows the ORDER BY puts at the bounds of the LIMIT.
                     try {
                         limitRows.clear();
-                        printSql(sql + (isBound ? bindLimit(limit) : limit), limitRows);
+                        printSql(sql + limit, limitRows);
                     } catch (Throwable e) {
                         throw new AssertionError("query with LIMIT failed, although the query runs [" + message + ", error=" + e + ']', e);
                     }
-                    final List<String> queryRows = rowList(rows);
-                    final List<String> expectedRows = limitedRows(limit, queryRows);
-                    final List<String> actualRows = rowList(limitRows);
-                    final String rowsMessage = message + ", rows=" + actualRows + ", query rows=" + queryRows;
-                    Assert.assertEquals(rowsMessage, expectedRows.size(), actualRows.size());
+                    final List<String> constantRows = rowList(limitRows);
+                    final List<String> expectedConstantRows = limitedRows(limit, queryRows);
+                    final String constantMessage = message + ", rows=" + constantRows + ", query rows=" + queryRows;
+                    Assert.assertEquals(constantMessage, expectedConstantRows.size(), constantRows.size());
                     if (isOrdered) {
-                        Assert.assertEquals(rowsMessage, masterTimestamps(expectedRows), masterTimestamps(actualRows));
+                        Assert.assertEquals(constantMessage, masterTimestamps(expectedConstantRows), masterTimestamps(constantRows));
                     }
-                    for (String row : actualRows) {
-                        Assert.assertTrue(rowsMessage + ", extra row=" + row, queryRows.remove(row));
+                    final List<String> remainingRows = new ArrayList<>(queryRows);
+                    for (String row : constantRows) {
+                        Assert.assertTrue(constantMessage + ", extra row=" + row, remainingRows.remove(row));
+                    }
+                    // One factory plans the LIMIT once for all its bounds, so the rows a LIMIT of it returns are
+                    // exactly those that the LIMIT keeps of every row the factory returns, in their order.
+                    final String boundMessage = "sql=" + sql + boundLimit(limit) + ", bounds=" + limit + ", jit=" + isJit + ", parallel=" + isParallel;
+                    try (RecordCursorFactory factory = select(sql + boundLimit(limit))) {
+                        bindLimit(limit, true);
+                        printRows(factory, limitRows);
+                        final List<String> everyRow = rowList(limitRows);
+                        Assert.assertEquals(boundMessage + ", every row", sorted(queryRows), sorted(everyRow));
+                        if (isOrdered) {
+                            Assert.assertEquals(boundMessage + ", every row", masterTimestamps(queryRows), masterTimestamps(everyRow));
+                        }
+                        bindLimit(limit, false);
+                        printRows(factory, limitRows);
+                        Assert.assertEquals(
+                                boundMessage + ", every row=" + everyRow,
+                                String.join("\n", limitedRows(limit, everyRow)),
+                                String.join("\n", rowList(limitRows))
+                        );
+                    } catch (AssertionError e) {
+                        throw e;
+                    } catch (Throwable e) {
+                        throw new AssertionError("query with bound LIMIT failed, although the query runs [" + boundMessage + ", error=" + e + ']', e);
                     }
                 }
             } finally {

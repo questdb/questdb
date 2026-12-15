@@ -43,6 +43,13 @@ interface LastRowsCursor extends RecordCursor {
     boolean hasOlderRows();
 
     /**
+     * True when the cursor counted the rows UNNEST returns above the scan for each master row, see
+     * {@link AsyncFilterFanOut}, and stopped once they reached its row limit, leaving any older rows unread while
+     * {@link #hasOlderRows()} says there are none.
+     */
+    boolean isFanOutCountReached();
+
+    /**
      * True while the cursor serves an execution that reads the last rows of the scan.
      */
     boolean isOpen();

@@ -110,6 +110,11 @@ class LastRowsRecordCursor extends AbstractPageFrameRecordCursor implements Last
     }
 
     @Override
+    public boolean isFanOutCountReached() {
+        return false;
+    }
+
+    @Override
     public boolean isOpen() {
         return isOpen;
     }

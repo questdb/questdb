@@ -51,6 +51,7 @@ import org.junit.Assert;
 
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 
 /**
  * Standalone fluent query-assertion builder. It is parameterized at construction with the
@@ -101,6 +102,7 @@ public class QueryAssertion {
     private boolean overridden;
     private ObjList<CharSequence> planFragments;
     private ObjList<CharSequence> planFragmentsAbsent;
+    private ObjList<Pattern> planPatterns;
     private boolean sizeCanBeVariable;
     private boolean supportsRandomAccess = true;
 
@@ -768,6 +770,21 @@ public class QueryAssertion {
             if (fragment != null) {
                 planFragments.add(fragment);
             }
+        }
+        return this;
+    }
+
+    /**
+     * Also assert the query's execution plan (EXPLAIN output) has a match of every one of {@code patterns}, on top of
+     * the patterns of earlier calls. Honors {@link #noLeakCheck()} and {@link #fullFatJoins()}, under which the EXPLAIN
+     * compiles with full-fat joins; cannot be combined with {@link #withCompiler}.
+     */
+    public QueryAssertion withPlanMatching(Pattern... patterns) {
+        if (planPatterns == null) {
+            planPatterns = new ObjList<>(patterns.length);
+        }
+        for (Pattern pattern : patterns) {
+            planPatterns.add(pattern);
         }
         return this;
     }
@@ -1592,6 +1609,24 @@ public class QueryAssertion {
         }
     }
 
+    private void assertPlanMatches(ObjList<Pattern> patterns) throws SqlException {
+        final StringSink explainSql = new StringSink();
+        explainSql.put("EXPLAIN ").put(query);
+        final StringSink actualPlan = new StringSink();
+        try (
+                RecordCursorFactory planFactory = selectPlanFactory(explainSql);
+                RecordCursor cursor = planFactory.getCursor(context)
+        ) {
+            CursorPrinter.println(cursor, planFactory.getMetadata(), actualPlan, false, false);
+        }
+        for (int i = 0, n = patterns.size(); i < n; i++) {
+            final Pattern pattern = patterns.getQuick(i);
+            if (!pattern.matcher(actualPlan).find()) {
+                Assert.fail("plan does not match [pattern=" + pattern + "]:\n" + actualPlan);
+            }
+        }
+    }
+
     private void assertPlanNotContains(ObjList<CharSequence> fragments) throws SqlException {
         final CharSequence actualPlan = planOf(query);
         for (int i = 0, n = fragments.size(); i < n; i++) {
@@ -1923,7 +1958,7 @@ public class QueryAssertion {
         }
         runPrepareHook();
         if (isPlanAsserted() && compiler != null) {
-            throw new IllegalStateException("withPlan(...)/withPlanOf(...)/withPlanContaining(...)/withPlanNotContaining(...) cannot be combined with withCompiler()");
+            throw new IllegalStateException("withPlan(...)/withPlanOf(...)/withPlanContaining(...)/withPlanNotContaining(...)/withPlanMatching(...) cannot be combined with withCompiler()");
         }
         final boolean isFactoryCursorAsserted = fullFatJoins || compiler != null;
         if (isFactoryCursorAsserted && (ddl2 != null || sizeCanBeVariable)) {
@@ -1949,6 +1984,9 @@ public class QueryAssertion {
             }
             if (planFragmentsAbsent != null) {
                 assertPlanNotContains(planFragmentsAbsent);
+            }
+            if (planPatterns != null) {
+                assertPlanMatches(planPatterns);
             }
         };
         if (leakCheck) {
@@ -1998,7 +2036,7 @@ public class QueryAssertion {
     }
 
     private boolean isPlanAsserted() {
-        return expectedPlan != null || expectedPlanQuery != null || planFragments != null || planFragmentsAbsent != null;
+        return expectedPlan != null || expectedPlanQuery != null || planFragments != null || planFragmentsAbsent != null || planPatterns != null;
     }
 
     private CharSequence planOf(CharSequence sql) throws SqlException {
