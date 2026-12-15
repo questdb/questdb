@@ -275,6 +275,10 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
         return filteredDirection == unfiltered.getScanDirection() ? filteredDirection : SCAN_DIRECTION_OTHER;
     }
 
+    public RecordCursorFactory getUnfiltered() {
+        return unfiltered;
+    }
+
     @Override
     public boolean hasParquetConvertedColumns(SqlExecutionContext executionContext) {
         return unfiltered.hasParquetConvertedColumns(executionContext)

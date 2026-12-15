@@ -2646,10 +2646,19 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private static boolean hasUnstableVirtualProjection(RecordCursorFactory factory) {
         RecordCursorFactory cur = factory;
         while (cur != null) {
-            if (cur instanceof VirtualRecordCursorFactory v && !v.areFunctionsStableWithinExecution()) {
-                return true;
+            if (cur instanceof VirtualRecordCursorFactory v) {
+                if (!v.areFunctionsStableWithinExecution()) {
+                    return true;
+                }
+                cur = v.getBaseFactory();
+            } else if (cur instanceof AbstractSetRecordCursorFactory set) {
+                // Set cursors delegate recordAt() to cursorA only.
+                cur = set.getFactoryA();
+            } else if (cur instanceof ConditionalScanFilterRecordCursorFactory cond) {
+                cur = cond.getUnfiltered();
+            } else {
+                cur = cur.getBaseFactory();
             }
-            cur = cur.getBaseFactory();
         }
         return false;
     }
@@ -12094,7 +12103,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     final boolean isOuterJoin = physicalJoinType == IQueryModel.JOIN_LEFT_OUTER
                                             || physicalJoinType == IQueryModel.JOIN_RIGHT_OUTER
                                             || physicalJoinType == IQueryModel.JOIN_FULL_OUTER;
-                                    isMasterOnlyJoinFilter = (isOuterJoin || physicalImpliedKey)
+                                    isMasterOnlyJoinFilter = isOuterJoin
                                             && isSideOnlyExpression(slaveModel.getOuterJoinExpressionClause(), joinMetadata, masterMetadata.getColumnCount(), true);
                                     isSlaveOnlyJoinFilter = (physicalJoinType == IQueryModel.JOIN_RIGHT_OUTER
                                             || physicalJoinType == IQueryModel.JOIN_FULL_OUTER
