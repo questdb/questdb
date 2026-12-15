@@ -35,6 +35,7 @@ import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.BuildSide;
 import io.questdb.griffin.plan.logical.BuildSideRule;
 import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.DomainReadPlan;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
@@ -67,6 +68,7 @@ import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.IntHashSet;
+import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
@@ -79,18 +81,36 @@ import org.jetbrains.annotations.Nullable;
  * have pinned the steps they rely on.
  */
 final class JoinOperatorPlanning implements Mutable {
+    private final BoundExpressionRewriter.ConjunctSplit conjunctSplit = new BoundExpressionRewriter.ConjunctSplit();
     private final OptimiserContext context;
     private final BoundExpressionRewriter.ConjunctTest keepResidualConjunct;
     private final IntHashSet keyColumnIds = new IntHashSet();
     private final SymbolKeyTranslationPlanning keyTranslations = new SymbolKeyTranslationPlanning();
     private final OrderProof proof;
     private final RowCopyPlanning rowCopyPlanning;
+    private final BoundExpressionRewriter.ConjunctTest slaveConjuncts = this::isSlaveConjunct;
+    // The slave column a slave filter reads in place of each column its conjuncts may read: that of a key of the step for a
+    // master column, and the column itself for a slave one, which slaveConjunctReads adds.
+    private final IntIntHashMap slaveColumnIds = new IntIntHashMap();
     private final IntList undecidedInputIndexes = new IntList();
     private final ObjList<JoinPlan> undecidedJoins = new ObjList<>();
     private final ObjList<JoinInput> undecidedSteps = new ObjList<>();
-    private boolean isFullFatJoins;
+    private boolean hasSlaveGate;
+    private boolean isSlaveConjunctLeading;
+    private boolean isSlaveGateMoved;
     private FunctionExpression foundSymbolEquality;
     private FunctionExpression removedSymbolEquality;
+    private OutputSchema slaveFilterOutput;
+    private final ExpressionVisitor slaveConjunctReads = expression -> {
+        if (expression instanceof ColumnExpression column) {
+            final int columnId = column.getColumnId();
+            if (slaveFilterOutput.getColumnIndexById(columnId) >= 0) {
+                slaveColumnIds.put(columnId, columnId);
+            }
+            return slaveColumnIds.keyIndex(columnId) < 0 ? TreeWalk.CONTINUE : TreeWalk.STOP;
+        }
+        return expression instanceof CursorExpression ? TreeWalk.STOP : TreeWalk.CONTINUE;
+    };
     // The id of the column columnSource() stopped at, in the plan it returned.
     private int sourceColumnId;
     private WindowJoinPlan symbolEqualityJoin;
@@ -109,6 +129,8 @@ final class JoinOperatorPlanning implements Mutable {
         keyColumnIds.clear();
         foundSymbolEquality = null;
         removedSymbolEquality = null;
+        slaveFilterOutput = null;
+        slaveColumnIds.clear();
         symbolEqualityJoin = null;
         symbolEqualityStep = null;
         undecidedInputIndexes.clear();
@@ -200,13 +222,7 @@ final class JoinOperatorPlanning implements Mutable {
      * runtime constant; null when the step has no such filter.
      */
     static FilterPlan.Algorithm joinFilterAlgorithm(JoinInput step) {
-        final BoundExpression postJoinFilter = step.getPostJoinFilter();
-        final BoundExpression onResidual = PlanToFactoryRules.isOnResidualFiltered(step) ? step.getOnResidual() : null;
-        if (onResidual != null && postJoinFilter != null) {
-            return OperatorPlanning.isRuntimeConstant(BoundExpressionRewriter.conjunctionFlags(onResidual, postJoinFilter))
-                    ? FilterPlan.Algorithm.GATE : FilterPlan.Algorithm.SERIAL;
-        }
-        final BoundExpression filter = onResidual != null ? onResidual : postJoinFilter;
+        final BoundExpression filter = step.getJoinedRowFilter();
         if (filter == null) {
             return null;
         }
@@ -249,11 +265,10 @@ final class JoinOperatorPlanning implements Mutable {
     /**
      * The index of the key an ASOF, LT or HORIZON JOIN looks up instead of the key at {@code keyIndex}, whose index it
      * records as the key's {@link JoinKey#getLookupKeyIndex}, or -1 when it looks that key up: the first earlier key it
-     * looks up on the same slave column, when the join keys compare the master columns of the two keys as {@code =}
-     * does, see {@link LogicalPlans#isKeyMatchType}. A slave row equals both master columns only when they hold the
-     * same value, so the join looks up one key per slave column and answers a master row whose columns differ with no
-     * slave row, as the keys it no longer looks up would. {@code master} is the output the master columns of the keys come from; the earlier keys
-     * hold their decision.
+     * looks up on the same slave column, when the two keys match only where the equality of their master columns holds,
+     * see {@link LogicalPlans#isKeyEqualityType}. The join then looks up one key per slave column and answers a master
+     * row whose columns differ with no slave row, as the keys it no longer looks up would. {@code master} is the output
+     * the master columns of the keys come from; the earlier keys hold their decision.
      */
     static int lookupKeyIndex(ObjList<JoinKey> keys, int keyIndex, OutputSchema master) {
         final JoinKey key = keys.getQuick(keyIndex);
@@ -261,7 +276,7 @@ final class JoinOperatorPlanning implements Mutable {
         for (int i = 0; i < keyIndex; i++) {
             final JoinKey lookup = keys.getQuick(i);
             if (lookup.getLookupKeyIndex() == -1 && lookup.getSlaveColumnId() == key.getSlaveColumnId()
-                    && LogicalPlans.isKeyMatchType(master.getColumnType(master.getColumnIndexById(lookup.getMasterColumnId())), masterType)) {
+                    && LogicalPlans.isKeyEqualityType(master.getColumnType(master.getColumnIndexById(lookup.getMasterColumnId())), masterType)) {
                 return i;
             }
         }
@@ -513,13 +528,19 @@ final class JoinOperatorPlanning implements Mutable {
     }
 
     /**
-     * The filter the generator applies over the rows the join step joins, see {@link JoinInput#getJoinedRowFilter}.
+     * Whether an INNER light hash join step evaluates the conjunct of the filter over the rows it joins itself, see
+     * {@link JoinInput#getSlaveFilter}. No conjunct behind one that fails this joins it there, as the first may guard
+     * the second. A conjunct qualifies when it takes the same value for a row on every evaluation and reads no columns
+     * but {@link #slaveColumnIds}. One that reads no column at all takes one value for the whole execution: it stays in
+     * the filter after the join without holding back the conjuncts behind it, unless {@link #isSlaveGateMoved}.
      */
-    private BoundExpression joinedRowFilter(JoinInput step) throws SqlException {
-        final BoundExpression onResidual = step.getOnResidual();
-        return PlanToFactoryRules.isOnResidualFiltered(step)
-                ? context.getRewriter().combineConjunction(onResidual, step.getPostJoinFilter(), onResidual.getPosition())
-                : step.getPostJoinFilter();
+    private boolean isSlaveConjunct(BoundExpression conjunct) {
+        isSlaveConjunctLeading = isSlaveConjunctLeading && LogicalPlans.isOrderIndependent(conjunct) && conjunct.walk(slaveConjunctReads);
+        if (isSlaveConjunctLeading && LogicalPlans.columnReads(conjunct, slaveFilterOutput) == 0) {
+            hasSlaveGate = true;
+            return isSlaveGateMoved;
+        }
+        return isSlaveConjunctLeading;
     }
 
     /**
@@ -672,7 +693,7 @@ final class JoinOperatorPlanning implements Mutable {
                         validateTimeSeriesOrders(join, i, slave, step.getPosition());
                         step.setAlgorithm(JoinInput.Algorithm.SPLICE);
                     }
-                    case CROSS, INNER, LEFT_OUTER, RIGHT_OUTER, FULL_OUTER, OUTER_CROSS ->
+                    case CROSS, INNER, LEFT_OUTER, RIGHT_OUTER, FULL_OUTER, OUTER_CROSS, OUTER_LEFT ->
                             throw new IllegalStateException("relational join handled above: " + step.getJoinType());
                 }
             }
@@ -694,15 +715,15 @@ final class JoinOperatorPlanning implements Mutable {
                     }
                 }
                 case SPLICE -> validateSplice(join, i, step);
-                case CROSS, INNER, LEFT_OUTER, RIGHT_OUTER, FULL_OUTER, OUTER_CROSS, UNNEST -> {
+                case CROSS, INNER, LEFT_OUTER, RIGHT_OUTER, FULL_OUTER, OUTER_CROSS, OUTER_LEFT, UNNEST -> {
                 }
             }
             if (step.getKeys().size() > 0) {
                 keyTranslations.plan(step.getKeys(), masterOutput, slave.getOutput());
             }
             step.setMatchFilter(PlanToFactoryRules.isOnResidualFiltered(step) ? null : step.getOnResidual());
+            planJoinedRowFilter(step, masterOutput);
             step.setFilterAlgorithm(joinFilterAlgorithm(step));
-            step.setJoinedRowFilter(joinedRowFilter(step));
         }
         final OutputSchema lastOutput = ordered.getLast().getOutput();
         final OutputSchema joinOutput = join.getOutput();
@@ -777,6 +798,48 @@ final class JoinOperatorPlanning implements Mutable {
     }
 
     /**
+     * Records the filter the generator applies over the rows the join step joins, see
+     * {@link JoinInput#getJoinedRowFilter}, and the leading conjuncts an INNER light hash join step evaluates itself
+     * instead, see {@link #isSlaveConjunct}, over the slave columns of its keys, see {@link JoinInput#getSlaveFilter}.
+     */
+    private void planJoinedRowFilter(JoinInput step, OutputSchema master) throws SqlException {
+        final BoundExpression onResidual = step.getOnResidual();
+        final BoundExpression filter = PlanToFactoryRules.isOnResidualFiltered(step)
+                ? context.getRewriter().combineConjunction(onResidual, step.getPostJoinFilter(), onResidual.getPosition())
+                : step.getPostJoinFilter();
+        if (filter == null || step.getJoinType() != JoinKind.INNER || step.getAlgorithm() != JoinInput.Algorithm.LIGHT_HASH) {
+            step.setJoinedRowFilter(filter);
+            step.setSlaveFilter(null);
+            return;
+        }
+        slaveFilterOutput = step.getSourceOutput();
+        slaveColumnIds.clear();
+        final ObjList<JoinKey> keys = step.getKeys();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final JoinKey key = keys.getQuick(i);
+            final int masterType = master.getColumnType(master.getColumnIndexById(key.getMasterColumnId()));
+            if (masterType == slaveFilterOutput.getColumnType(slaveFilterOutput.getColumnIndexById(key.getSlaveColumnId()))
+                    && LogicalPlans.isKeyValueType(masterType)) {
+                slaveColumnIds.put(key.getMasterColumnId(), key.getSlaveColumnId());
+            }
+        }
+        try {
+            splitSlaveConjuncts(filter, false);
+            if (hasSlaveGate && conjunctSplit.getMatched() != null && !OperatorPlanning.isGate(conjunctSplit.getRemainder())) {
+                // The filter after the join evaluates the conjuncts that read no column for each row, too late for
+                // them to guard those the step evaluates, so they move along. A gate evaluates them before the join.
+                splitSlaveConjuncts(filter, true);
+            }
+            final BoundExpression slaveFilter = conjunctSplit.getMatched();
+            step.setJoinedRowFilter(conjunctSplit.getRemainder());
+            step.setSlaveFilter(slaveFilter != null ? context.getRewriter().copyRemappedColumns(slaveFilter, slaveColumnIds) : null);
+        } finally {
+            conjunctSplit.clear();
+            slaveFilterOutput = null;
+        }
+    }
+
+    /**
      * Records the input a light hash join step hashes, see {@link JoinInput#getBuildSide}: an INNER step over a master
      * without random access hashes the slave in the master's order, and any other INNER step waits for
      * {@link #settleMasterSides}; a FULL step over a master with random access hashes the smaller input at execution,
@@ -796,7 +859,7 @@ final class JoinOperatorPlanning implements Mutable {
             }
             case FULL_OUTER ->
                     step.setBuildSide(isMasterRandomAccess == PhysicalProperties.Capability.YES ? BuildSide.SMALLER : BuildSide.SLAVE);
-            case CROSS, LEFT_OUTER, RIGHT_OUTER, OUTER_CROSS, ASOF, LT, SPLICE, UNNEST -> {
+            case CROSS, LEFT_OUTER, RIGHT_OUTER, OUTER_CROSS, OUTER_LEFT, ASOF, LT, SPLICE, UNNEST -> {
             }
         }
     }
@@ -820,10 +883,10 @@ final class JoinOperatorPlanning implements Mutable {
             step.setAlgorithm(JoinInput.Algorithm.NESTED_LOOP);
         } else {
             final boolean isSlaveEmptied = PlanToFactoryRules.isSlaveEmptied(step);
-            if (!isFullFatJoins && (isSlaveEmptied || RowCopyPlanning.isRandomAccessible(slave))) {
+            if (!context.isFullFatJoins() && (isSlaveEmptied || RowCopyPlanning.isRandomAccessible(slave))) {
                 step.setAlgorithm(JoinInput.Algorithm.LIGHT_HASH);
                 planLightBuildSide(join, inputIndex, step);
-            } else if (!isFullFatJoins && isMasterBuildForced(join, inputIndex, step)) {
+            } else if (!context.isFullFatJoins() && isMasterBuildForced(join, inputIndex, step)) {
                 step.setAlgorithm(JoinInput.Algorithm.LIGHT_HASH);
                 step.setBuildSide(BuildSide.MASTER);
             } else {
@@ -912,10 +975,6 @@ final class JoinOperatorPlanning implements Mutable {
         step.setSymbolKey(masterColumnId, slaveColumnId, residual);
     }
 
-    void setFullFatJoins(boolean isFullFatJoins) {
-        this.isFullFatJoins = isFullFatJoins;
-    }
-
     /**
      * Lets the smaller input drive every light INNER hash join that no decision pinned since
      * {@link OperatorPlanning#planOperators} planned it, recording the input {@link #planBuildSide} decides it hashes;
@@ -959,6 +1018,13 @@ final class JoinOperatorPlanning implements Mutable {
         return computedSymbolKey(source, sourceColumnId);
     }
 
+    private void splitSlaveConjuncts(BoundExpression filter, boolean isGateMoved) throws SqlException {
+        hasSlaveGate = false;
+        isSlaveConjunctLeading = true;
+        isSlaveGateMoved = isGateMoved;
+        context.getRewriter().splitConjuncts(filter, slaveConjuncts, conjunctSplit);
+    }
+
     /**
      * The index of column {@code columnId} of the scan among the columns of the table it reads, -1 for none.
      */
@@ -987,7 +1053,7 @@ final class JoinOperatorPlanning implements Mutable {
      */
     private JoinInput.Algorithm temporalAlgorithm(JoinPlan join, int inputIndex, JoinInput step) throws SqlException {
         final LogicalPlan slave = step.getInput();
-        if (isFullFatJoins) {
+        if (context.isFullFatJoins()) {
             return RowCopyPlanning.copyFallback(slave, JoinInput.Algorithm.FULL_FAT_TEMPORAL, null, "join");
         }
         if (!RowCopyPlanning.isRandomAccess(slave)) {
@@ -1082,7 +1148,7 @@ final class JoinOperatorPlanning implements Mutable {
         if (!OperatorPlanning.isKnownYes(PhysicalProperties.supportsRandomAccess(step.getInput()))) {
             throw SqlException.$(step.getPosition(), "right side of splice join doesn't support random access");
         }
-        if (isFullFatJoins) {
+        if (context.isFullFatJoins()) {
             throw SqlException.$(step.getPosition(), "splice join doesn't support full fat mode");
         }
     }

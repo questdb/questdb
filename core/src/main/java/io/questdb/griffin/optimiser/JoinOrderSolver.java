@@ -32,6 +32,7 @@ import io.questdb.griffin.plan.logical.JoinDependency;
 import io.questdb.griffin.plan.logical.JoinEquality;
 import io.questdb.griffin.plan.logical.JoinGraph;
 import io.questdb.griffin.plan.logical.JoinInput;
+import io.questdb.griffin.plan.logical.JoinKey;
 import io.questdb.griffin.plan.logical.JoinKind;
 import io.questdb.griffin.plan.logical.JoinNullExtension;
 import io.questdb.griffin.plan.logical.JoinPlan;
@@ -40,6 +41,7 @@ import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.std.IntHashSet;
+import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.IntSortedList;
 import io.questdb.std.LongList;
@@ -69,6 +71,11 @@ final class JoinOrderSolver implements Mutable {
     private final ObjectPool<IntHashSet> childrenPool;
     private final OptimiserContext context;
     private final ObjectPool<JoinDependency> dependencyPool;
+    /**
+     * The index of the key that stands for each slave column the input being keyed filters on the equality with the
+     * slave column of that key, see {@link #addKey}.
+     */
+    private final IntIntHashMap filteredColumnKeys = new IntIntHashMap();
     private final IntList inCounts;
     private final ObjList<JoinKind> joinTypes;
     /**
@@ -139,6 +146,7 @@ final class JoinOrderSolver implements Mutable {
     @Override
     public void clear() {
         bestJoinTypes.clear();
+        filteredColumnKeys.clear();
         movedKeys.clear();
         replacedKeys.clear();
         dependencies = null;
@@ -154,11 +162,11 @@ final class JoinOrderSolver implements Mutable {
      * step. The first input stays first when the join designates its timestamp and a part of the query requires it,
      * {@code isTimestampRequired}; when the order leads with another input, the join designates no timestamp. It also
      * stays first when an input may yield other rows on another evaluation, judged by the columns the query reads,
-     * {@code readColumnIds}. Unless decorrelation rewrites the join, {@code isDecorrelated}, a key-less CROSS input of
-     * the master side of a RIGHT or FULL step joins after that step, see {@link #liftCrossInputs}: decorrelation, which
-     * runs after ordering, adds domain inputs to the join and keys its steps on correlation columns, see
-     * {@link CorrelationKeys}, while an {@link JoinKind#OUTER_CROSS} step must directly follow its outer step and hold
-     * no key.
+     * {@code readColumnIds}. Unless decorrelation rewrites the join, {@code isDecorrelated}, a key-less CROSS or LEFT
+     * input of the master side of a RIGHT or FULL step joins after that step, see {@link #liftKeylessInputs}:
+     * decorrelation, which runs after ordering, adds domain inputs to the join and keys its steps on correlation
+     * columns, see {@link CorrelationKeys}, while an {@link JoinKind#OUTER_CROSS} or {@link JoinKind#OUTER_LEFT} step
+     * must directly follow its outer step and hold no key.
      */
     void order(JoinPlan join, boolean isTimestampRequired, IntHashSet readColumnIds, boolean isDecorrelated) throws SqlException {
         of(join, join.getGraph(), isTimestampRequired, readColumnIds);
@@ -194,7 +202,7 @@ final class JoinOrderSolver implements Mutable {
             reorder();
             validateOrder();
             if (!isDecorrelated) {
-                liftCrossInputs(join, readColumnIds);
+                liftKeylessInputs(join, readColumnIds);
             }
             final ObjList<JoinInput> inputs = join.getInputs();
             for (int i = 0, n = bestOrder.size(); i < n; i++) {
@@ -205,6 +213,7 @@ final class JoinOrderSolver implements Mutable {
                 if (dependency != null && dependency.hasImpliedKeys()) {
                     addImpliedKeys(join, input, source, dependency);
                 } else if (dependency != null) {
+                    filteredColumnKeys.clear();
                     final ObjList<JoinEquality> keys = dependency.getKeys();
                     for (int k = 0, count = keys.size(); k < count; k++) {
                         final JoinEquality key = keys.getQuick(k);
@@ -212,9 +221,9 @@ final class JoinOrderSolver implements Mutable {
                             continue;
                         }
                         if (key.getLeftSource() == source) {
-                            addKey(input, key.getRightColumnId(), key.getLeftColumnId(), key.getRightName(), key.getLeftName(), key.getLeftPosition());
+                            addKey(join, input, key.getRightColumnId(), key.getLeftColumnId(), key.getRightName(), key.getLeftName(), key.getLeftPosition());
                         } else {
-                            addKey(input, key.getLeftColumnId(), key.getRightColumnId(), key.getLeftName(), key.getRightName(), key.getRightPosition());
+                            addKey(join, input, key.getLeftColumnId(), key.getRightColumnId(), key.getLeftName(), key.getRightName(), key.getRightPosition());
                         }
                     }
                 }
@@ -224,6 +233,30 @@ final class JoinOrderSolver implements Mutable {
         } finally {
             clear();
         }
+    }
+
+    /**
+     * Whether an earlier key of the input, the next of the ordered inputs of the join, keys the slave column on a
+     * master column that an INNER step before it keys with this master column: every master row holds one value in the
+     * two columns, or NULL in both where a later step NULL-extends them, so a slave row matches both keys or neither.
+     */
+    private static boolean isKeyImplied(JoinPlan join, JoinInput input, int masterId, int slaveId) {
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        final ObjList<JoinKey> keys = input.getKeys();
+        for (int k = 0, n = keys.size(); k < n; k++) {
+            final JoinKey key = keys.getQuick(k);
+            if (key.getSlaveColumnId() != slaveId) {
+                continue;
+            }
+            final int otherId = key.getMasterColumnId();
+            for (int i = 1, count = ordered.size(); i < count; i++) {
+                final JoinInput step = ordered.getQuick(i);
+                if (step.getJoinType() == JoinKind.INNER && (step.hasKey(masterId, otherId) || step.hasKey(otherId, masterId))) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**
@@ -257,14 +290,39 @@ final class JoinOrderSolver implements Mutable {
      * {@link JoinKind#isRepeatedKeyFiltered} and {@link OptimiserContext#addKeyFilter}. A LEFT input does so when a key
      * already keys it on the master column: binding merges such keys only for an input it joins without crossing an
      * outer or temporal step, see {@code JoinGraphBuilder}. An ASOF or LT input does so where
-     * {@link LogicalPlans#filteredKeyIndex} decides.
+     * {@link LogicalPlans#filteredKeyIndex} decides, unless full-fat joins are asked for: the full-fat join holds a
+     * slave column its map value cannot hold, such as a STRING, in its map key alone. A later key on a slave column an
+     * ASOF or LT input filters that way keys the column the filter equates it with, so that the input looks up one of
+     * the two keys and checks the master for the other, see {@link JoinKey#getLookupKeyIndex}. An ASOF or LT input
+     * drops a key that its other keys imply, see {@link #isKeyImplied}.
      */
-    private void addKey(JoinInput input, int masterId, int slaveId, CharSequence masterName, CharSequence slaveName, int position) throws SqlException {
+    private void addKey(
+            JoinPlan join,
+            JoinInput input,
+            int masterId,
+            int slaveId,
+            CharSequence masterName,
+            CharSequence slaveName,
+            int position
+    ) throws SqlException {
         final JoinKind type = input.getJoinType();
+        final int filteredColumnKey = filteredColumnKeys.get(slaveId);
+        if (filteredColumnKey > -1) {
+            final JoinKey key = input.getKeys().getQuick(filteredColumnKey);
+            slaveId = key.getSlaveColumnId();
+            slaveName = key.getSlaveName();
+        }
+        if ((type == JoinKind.ASOF || type == JoinKind.LT) && isKeyImplied(join, input, masterId, slaveId)) {
+            return;
+        }
         int keyIndex = -1;
-        if (type.isRepeatedKeyFiltered()) {
-            keyIndex = type == JoinKind.LEFT_OUTER ? input.indexOfMasterKey(masterId)
-                    : LogicalPlans.filteredKeyIndex(input.getKeys(), masterId, slaveId, input.getSourceOutput());
+        if (type == JoinKind.LEFT_OUTER) {
+            keyIndex = input.indexOfMasterKey(masterId);
+        } else if (type.isRepeatedKeyFiltered() && !context.isFullFatJoins()) {
+            keyIndex = LogicalPlans.filteredKeyIndex(input.getKeys(), masterId, slaveId, input.getSourceOutput());
+            if (keyIndex > -1) {
+                filteredColumnKeys.put(slaveId, keyIndex);
+            }
         }
         if (keyIndex > -1) {
             context.addKeyFilter(input, keyIndex, slaveId, input.getSourceOutput(), position);
@@ -378,14 +436,19 @@ final class JoinOrderSolver implements Mutable {
     }
 
     /**
-     * True when the CROSS step at {@code position} of the order can join after the RIGHT or FULL step at {@code outer}:
-     * its rows do not vary across evaluations, judged by the columns the query reads, {@code readColumnIds}, no lateral
-     * input depends on it, no step before the outer one waits for it, its own ON clause states no conjunct, and neither
-     * a key nor an ON condition of a step up to the outer one, nor an ON conjunct of the graph reads it.
+     * True when the key-less CROSS or LEFT step at {@code position} of the order can join after the RIGHT or FULL step
+     * at {@code outer}: its rows do not vary across evaluations, judged by the columns the query reads,
+     * {@code readColumnIds}, nor does the ON clause of a LEFT step, no lateral input depends on it, no step before the
+     * outer one waits for it, its own ON clause states no conjunct the graph places, and neither a key nor an ON
+     * condition of a step up to the outer one, nor an ON conjunct of the graph reads it.
      */
     private boolean isLiftable(JoinPlan join, int source, int position, int outer, IntHashSet readColumnIds) {
         final ObjList<JoinInput> inputs = join.getInputs();
         final JoinInput input = inputs.getQuick(source);
+        final BoundExpression onResidual = input.getOnResidual();
+        if (onResidual != null && !LogicalPlans.isOrderIndependent(onResidual)) {
+            return false;
+        }
         if (input.isDependent() || input.getInput() == null || !LogicalPlans.isResultStable(input.getInput(), context.isParallelGroupByEnabled(), readColumnIds)) {
             return false;
         }
@@ -436,6 +499,11 @@ final class JoinOrderSolver implements Mutable {
         return true;
     }
 
+    private boolean isKeyless(int source) {
+        final JoinDependency dependency = dependencies.getQuick(source);
+        return dependency == null || dependency.getKeys().size() == 0;
+    }
+
     private boolean isLiftedInputRead(BoundExpression expression) {
         return expression != null && !expression.walk(liftedInputReads);
     }
@@ -473,29 +541,35 @@ final class JoinOrderSolver implements Mutable {
     }
 
     /**
-     * Joins a key-less CROSS input that the master side of a RIGHT or FULL step holds after that step instead, as an
-     * {@link JoinKind#OUTER_CROSS} step, so the outer step joins each master row once instead of once per row of the
-     * input. Only INNER and CROSS steps may lie between the input and the outer step, and the input must not be the
-     * first, see {@link #isLiftable}. Per outer step it lifts the latest such input alone: the OUTER_CROSS step reads the
-     * outer step's record and gates the outer step's master, see {@code OuterCrossJoinRecordCursorFactory}, so it must
-     * directly follow the outer step.
+     * Joins a key-less CROSS or LEFT input that the master side of a RIGHT or FULL step holds after that step instead,
+     * as an {@link JoinKind#OUTER_CROSS} or {@link JoinKind#OUTER_LEFT} step, so the outer step joins each master row
+     * once instead of once per row the input joins to it, and a LEFT input evaluates its ON clause only for the rows
+     * the outer step keeps. Only INNER and CROSS steps may lie between the input and the outer step, and the input must
+     * not be the first, see {@link #isLiftable}. A LEFT input stays before a keyed FULL step: that step keeps every
+     * master row, so the ON clause would evaluate no less often, and more often for a master row that joins several
+     * rows. Per outer step it lifts the latest such input alone, which reads the outer step's record, and as an
+     * OUTER_CROSS step gates its master, see {@code OuterCrossJoinRecordCursorFactory}, so it must directly follow the
+     * outer step.
      */
-    private void liftCrossInputs(JoinPlan join, IntHashSet readColumnIds) {
+    private void liftKeylessInputs(JoinPlan join, IntHashSet readColumnIds) {
         for (int outer = 2, n = bestOrder.size(); outer < n; outer++) {
-            final JoinKind outerType = joinTypes.getQuick(bestOrder.getQuick(outer));
+            final int outerSource = bestOrder.getQuick(outer);
+            final JoinKind outerType = joinTypes.getQuick(outerSource);
             if (outerType != JoinKind.RIGHT_OUTER && outerType != JoinKind.FULL_OUTER) {
                 continue;
             }
+            final boolean isLeftLifted = outerType == JoinKind.RIGHT_OUTER || isKeyless(outerSource);
             for (int position = outer - 1; position > 0; position--) {
                 final int source = bestOrder.getQuick(position);
                 final JoinKind type = joinTypes.getQuick(source);
-                if (type.isBarrier()) {
-                    break;
-                }
-                if (type == JoinKind.CROSS && isLiftable(join, source, position, outer, readColumnIds)) {
+                final boolean isLeft = type == JoinKind.LEFT_OUTER && isLeftLifted && isKeyless(source);
+                if ((type == JoinKind.CROSS || isLeft) && isLiftable(join, source, position, outer, readColumnIds)) {
                     bestOrder.removeIndex(position);
                     bestOrder.insert(outer, source);
-                    joinTypes.setQuick(source, JoinKind.OUTER_CROSS);
+                    joinTypes.setQuick(source, isLeft ? JoinKind.OUTER_LEFT : JoinKind.OUTER_CROSS);
+                    break;
+                }
+                if (type.isBarrier()) {
                     break;
                 }
             }
@@ -751,8 +825,9 @@ final class JoinOrderSolver implements Mutable {
 
     /**
      * Kahn's order; returns the order's cost, or {@link Integer#MAX_VALUE} when the
-     * dependencies are cyclic. An unkeyed CROSS step, or a late input that nothing waits for, joins only when no
-     * other input is ready, and an input that no edge ties to another joins last.
+     * dependencies are cyclic. A late input joins only when no other input is ready, so that the keyed steps that need
+     * not wait for it drop rows first, an unkeyed CROSS step only when no late input is either, and an input that no
+     * edge ties to another joins last.
      */
     private int topologicalOrder() {
         stagedIndexes.clear();
@@ -774,18 +849,24 @@ final class JoinOrderSolver implements Mutable {
             }
         }
         int cost = isFirstInputFixed ? appendToOrder(0) : 0;
+        // the late inputs held back end at lateEnd, and the CROSS steps held back follow them
         int heldCount = 0;
+        int lateEnd = 0;
         while (true) {
             final int source;
             if (ready.notEmpty()) {
                 source = ready.poll();
-                if (lateInputs.contains(source) && children.getQuick(source).size() == 0
-                        || joinTypes.getQuick(source) == JoinKind.CROSS && isParentless(source)) {
+                if (lateInputs.contains(source)) {
+                    pendingSources.insert(lateEnd++, source);
+                    continue;
+                }
+                if (joinTypes.getQuick(source) == JoinKind.CROSS && isParentless(source)) {
                     pendingSources.add(source);
                     continue;
                 }
             } else if (heldCount < pendingSources.size()) {
                 source = pendingSources.getQuick(heldCount++);
+                lateEnd = Math.max(lateEnd, heldCount);
             } else {
                 break;
             }

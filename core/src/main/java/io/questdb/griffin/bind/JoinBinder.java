@@ -943,6 +943,33 @@ final class JoinBinder implements Mutable {
         assert columnEnds.getLast() == join.getOutput().getColumnCount();
     }
 
+    /**
+     * Collects the conjuncts of the INNER ON clause of the input {@code origin} that read a later input. Such a
+     * conjunct filters the joined rows as a WHERE conjunct does. Ahead of a RIGHT, FULL or SPLICE join, whose rows
+     * WHERE would filter too, it joins the ON clause of the last input it reads, which has to be an INNER or CROSS one.
+     */
+    private void collectForwardConditions(
+            ExpressionNode expression, JoinPlan join, int origin, boolean hasNonEquiNullingJoin
+    ) throws SqlException {
+        if (expression.isAnd()) {
+            collectForwardConditions(expression.lhs, join, origin, hasNonEquiNullingJoin);
+            collectForwardConditions(expression.rhs, join, origin, hasNonEquiNullingJoin);
+            return;
+        }
+        final int last = lastJoinReferenceSource(expression, join);
+        int target = -1;
+        for (int i = origin + 1, n = join.getInputs().size(); i < n; i++) {
+            if (join.getInputs().getQuick(i).getJoinType().isMasterNulling()) {
+                if (i <= last || join.getInputs().getQuick(last).getJoinType().isBarrier()) {
+                    throw forwardJoinReference(findForwardJoinReference(expression, join, origin));
+                }
+                target = last;
+                break;
+            }
+        }
+        collectJoinConditions(expression, join, target, true, hasNonEquiNullingJoin);
+    }
+
     private ExpressionNode collectJoinConditions(
             ExpressionNode expression, JoinPlan join, int origin, boolean hasBarriers, boolean hasNonEquiNullingJoin
     ) throws SqlException {
@@ -1049,8 +1076,7 @@ final class JoinBinder implements Mutable {
                 splitJoinTerms(onCriteria, JoinTerms.POST_JOIN_FILTER, join, i);
                 final ExpressionNode postJoinFilter = selectedTerms;
                 onCriteria = rejectedTerms;
-                rejectMasterNullingForwardReference(postJoinFilter, join, i);
-                collectJoinConditions(postJoinFilter, join, -1, true, hasNonEquiNullingJoin);
+                collectForwardConditions(postJoinFilter, join, i, hasNonEquiNullingJoin);
             }
             if (slave.getJoinType() == JoinKind.SPLICE) {
                 validateSpliceOn(onCriteria, join, slave);
@@ -1080,6 +1106,9 @@ final class JoinBinder implements Mutable {
                     final boolean isMasterNulling = slave.getJoinType().isMasterNulling();
                     if (slave.getJoinType() != JoinKind.LEFT_OUTER) {
                         joinGraphBuilder.addOrderingConstraint(0, i);
+                    } else if (!isForwardLeftJoin && !slave.isDependent() && occurrence.getJoinColumns().size() == 0
+                            && (onCriteria == null || !hasOwnJoinKey(onCriteria, join, i))) {
+                        joinGraphBuilder.addLateInput(i);
                     }
                     if (isForwardLeftJoin) {
                         forwardLeftJoinInputs.add(i);
@@ -1477,19 +1506,6 @@ final class JoinBinder implements Mutable {
             }
         }
         return -1;
-    }
-
-    /**
-     * Rejects the forward references of an INNER ON clause that become a post-join filter when a RIGHT, FULL or
-     * SPLICE join follows the clause's input: the filter runs over that join's output and drops the rows it
-     * preserves with the input NULL-extended.
-     */
-    private void rejectMasterNullingForwardReference(ExpressionNode filter, JoinPlan join, int origin) throws SqlException {
-        for (int i = origin + 1, n = join.getInputs().size(); i < n; i++) {
-            if (join.getInputs().getQuick(i).getJoinType().isMasterNulling()) {
-                throw forwardJoinReference(findForwardJoinReference(filter, join, origin));
-            }
-        }
     }
 
     /**

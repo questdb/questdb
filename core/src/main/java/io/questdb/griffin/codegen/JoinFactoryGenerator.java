@@ -431,13 +431,13 @@ final class JoinFactoryGenerator implements Mutable {
                     } while (slaveMetadata.getColumnIndexQuiet(internalName) >= 0);
                     m = TableColumnMetadata.passThroughOf(m, internalName);
                 }
-                // Converted keys are read from the map; SYMBOL keys with a SYMBOL partner
-                // use the master's symbol table. The null record must use the same types.
+                // Converted keys are read from the map; SYMBOL keys with a SYMBOL partner are
+                // read from the master. The null record must use the same types.
                 final int masterKeyColIdx = masterTableKeyColumns.getColumnIndexFactored(i);
                 final int keyType = keyTypes.getColumnType(i);
-                if ((ColumnType.isSymbol(m.getColumnType()) && !ColumnType.isSymbol(masterMetadata.getColumnType(masterKeyColIdx)))
-                        || (keyType == VARCHAR && m.getColumnType() != VARCHAR)
-                        || (ColumnType.isTimestampMicro(keyType) && ColumnType.isTimestampNano(m.getColumnType()))) {
+                if (ColumnType.isSymbol(m.getColumnType()) ? !ColumnType.isSymbol(masterMetadata.getColumnType(masterKeyColIdx))
+                        : keyType == VARCHAR && m.getColumnType() != VARCHAR
+                        || ColumnType.isTimestampMicro(keyType) && ColumnType.isTimestampNano(m.getColumnType())) {
                     metadata.add(slaveAlias, new TableColumnMetadata(
                             m.getColumnName(), keyType, IndexType.NONE, 0, false, m.getMetadata()));
                     slaveTypes.add(keyType);
@@ -691,7 +691,8 @@ final class JoinFactoryGenerator implements Mutable {
         }
     }
 
-    // Consumes metadata, both inputs, the optional filter and the optional NULL key checks on entry.
+    // Consumes metadata, both inputs, the optional filter, the slave filter of an INNER step or the match filter of an
+    // outer one, and the optional NULL key checks on entry.
     RecordCursorFactory createHashJoin(
             GenerationFrame frame,
             JoinRecordMetadata metadata,
@@ -728,7 +729,7 @@ final class JoinFactoryGenerator implements Mutable {
             assert step.getNullExtension() == JoinNullExtension.BY_KEYS || filter != null : "outer join NULL-extended by its ON residual has none";
             assert nullKeyGate == null || filter != null && joinType.isOuter() : "NULL key gate of a join that consults none";
 
-            assert joinType != JoinKind.OUTER_CROSS : "OUTER CROSS join has a join key";
+            assert !joinType.isMasterNullExtensionRead() : "OUTER CROSS or OUTER LEFT join has a join key";
             if (step.getAlgorithm() == JoinInput.Algorithm.LIGHT_HASH) {
                 valueTypes.clear();
                 valueTypes.add(INT); // chain tail offset
@@ -752,7 +753,8 @@ final class JoinFactoryGenerator implements Mutable {
                             masterSymbolKeyCols,
                             slaveSymbolKeyCols,
                             step.getBuildSide(),
-                            step.getBuildSideRule()
+                            step.getBuildSideRule(),
+                            filter
                     );
                 }
 
@@ -781,6 +783,7 @@ final class JoinFactoryGenerator implements Mutable {
                             nullKeyCheck,
                             slaveNullKeyCheck,
                             nullKeyMatch,
+                            PlanToFactoryRules.isMatchFilterPerMasterRow(step),
                             nullKeyGate,
                             step.getBuildSide()
                     );
@@ -856,6 +859,7 @@ final class JoinFactoryGenerator implements Mutable {
                         step.getNullExtension(),
                         nullKeyCheck,
                         nullKeyMatch,
+                        PlanToFactoryRules.isMatchFilterPerMasterRow(step),
                         nullKeyGate
                 );
             }
@@ -970,11 +974,11 @@ final class JoinFactoryGenerator implements Mutable {
                     frame.commitResources(mark);
                     return new CrossJoinRecordCursorFactory(metadata, master, slave, columnSplit);
                 }
-                case LEFT_OUTER -> {
+                case LEFT_OUTER, OUTER_LEFT -> {
                     filter = filter != null ? filter : BooleanConstant.TRUE;
                     final Record slaveNull = NullRecordFactory.getInstance(slave.getMetadata());
                     frame.commitResources(mark);
-                    return new NestedLoopLeftJoinRecordCursorFactory(metadata, master, slave, columnSplit, filter, slaveNull);
+                    return new NestedLoopLeftJoinRecordCursorFactory(metadata, master, slave, columnSplit, filter, slaveNull, joinType == JoinKind.OUTER_LEFT);
                 }
                 case RIGHT_OUTER -> {
                     filter = filter != null ? filter : BooleanConstant.TRUE;
@@ -1046,10 +1050,9 @@ final class JoinFactoryGenerator implements Mutable {
             final boolean isMarkout = step.getAlgorithm() == JoinInput.Algorithm.MARKOUT;
             final JoinRecordMetadata metadata = frame.own(createJoinMetadata(masterAlias, masterMetadata, step.getBindingAlias(),
                     slaveMetadata, isMarkout || !PlanToFactoryRules.isMasterTimestampKept(join, position) ? -1 : masterMetadata.getTimestampIndex()));
-            Function joinFilter = null;
-            if (step.getMatchFilter() != null) {
-                joinFilter = frame.own(functionInstantiator.instantiate(step.getMatchFilter(), step.getOutput(), metadata, executionContext));
-            }
+            final BoundExpression stepFilter = step.getMatchFilter() != null ? step.getMatchFilter() : step.getSlaveFilter();
+            final Function joinFilter = stepFilter == null ? null
+                    : frame.own(functionInstantiator.instantiate(stepFilter, step.getOutput(), metadata, executionContext));
             if (isMarkout) {
                 assert joinFilter == null : "markout horizon join cannot have a match filter";
                 final int markoutSequenceIndex = step.getInput().getOutput().getColumnIndexById(step.getMarkoutSequenceColumnId());

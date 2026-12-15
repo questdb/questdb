@@ -79,6 +79,7 @@ public final class JoinInput implements PlanFactSource {
     private BoundExpression onResidual;
     private int position = -1;
     private BoundExpression postJoinFilter;
+    private BoundExpression slaveFilter;
     private BoundExpression slaveNullKeyCheck;
     private SymbolKey timeFrameKey;
     private TimeFrameScan timeFrameScan;
@@ -162,6 +163,7 @@ public final class JoinInput implements PlanFactSource {
         onResidual = null;
         position = -1;
         postJoinFilter = null;
+        slaveFilter = null;
         slaveNullKeyCheck = null;
         timeFrameKey = null;
         timeFrameScan = null;
@@ -229,8 +231,8 @@ public final class JoinInput implements PlanFactSource {
     /**
      * The filter the generator applies over the rows the step joins, as {@link #getFilterAlgorithm} says, which
      * operator planning records: the conjunction of the ON residual of a step that filters the rows it joins with it
-     * rather than match rows by it, see {@link #getMatchFilter}, and the post-join filter, either of them alone, or null
-     * for a step with neither.
+     * rather than match rows by it, see {@link #getMatchFilter}, and the post-join filter, without the conjuncts the
+     * step evaluates itself, see {@link #getSlaveFilter}; null when nothing remains.
      */
     public BoundExpression getJoinedRowFilter() {
         PlanFacts.checkDecided(algorithm != null, "JoinInput.joinedRowFilter");
@@ -346,6 +348,18 @@ public final class JoinInput implements PlanFactSource {
     }
 
     /**
+     * The predicate over the slave row that an INNER light hash join step evaluates on the rows its keys match, which
+     * operator planning records: the leading conjuncts of the filter over the rows the step joins that read nothing but
+     * slave columns and master columns that a key equates with a slave column of the same values, see
+     * {@link LogicalPlans#isKeyValueType}, with those slave columns in place of the master columns. The step evaluates
+     * it once per slave row when it hashes its master. Null for a step without such conjuncts and for any other step.
+     */
+    public BoundExpression getSlaveFilter() {
+        PlanFacts.checkDecided(algorithm != null, "JoinInput.slaveFilter");
+        return slaveFilter;
+    }
+
+    /**
      * The predicate over the slave row that the slave columns of the keys all hold the values a NULL record reads for
      * them, see {@link JoinNullExtension#BY_ON_RESIDUAL}, which operator planning records for a FULL step that
      * NULL-extends its rows by its ON residual and may hash its master, see {@link PlanToFactoryRules#isSlaveNullKeyChecked};
@@ -389,6 +403,13 @@ public final class JoinInput implements PlanFactSource {
 
     public UnnestSpec getUnnest() {
         return unnest;
+    }
+
+    /**
+     * True when a key pairs the master column with the slave column.
+     */
+    public boolean hasKey(int masterColumnId, int slaveColumnId) {
+        return keyPairCounts.keyIndex(Numbers.encodeLowHighInts(masterColumnId, slaveColumnId)) < 0;
     }
 
     /**
@@ -651,6 +672,10 @@ public final class JoinInput implements PlanFactSource {
         this.postJoinFilter = postJoinFilter;
     }
 
+    public void setSlaveFilter(BoundExpression slaveFilter) {
+        this.slaveFilter = slaveFilter;
+    }
+
     public void setSlaveNullKeyCheck(BoundExpression slaveNullKeyCheck) {
         this.slaveNullKeyCheck = slaveNullKeyCheck;
     }
@@ -714,6 +739,7 @@ public final class JoinInput implements PlanFactSource {
         nullKeyGate = PlanReads.expression(nullKeyGate, visitor);
         onResidual = PlanReads.expression(onResidual, visitor);
         postJoinFilter = PlanReads.expression(postJoinFilter, visitor);
+        slaveFilter = PlanReads.expression(slaveFilter, visitor);
         slaveNullKeyCheck = PlanReads.expression(slaveNullKeyCheck, visitor);
         markoutTimestampColumnId = PlanReads.columnId(markoutTimestampColumnId, -1, visitor);
         markoutSequenceColumnId = PlanReads.columnId(markoutSequenceColumnId, -1, visitor);
