@@ -28,6 +28,7 @@ import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -41,7 +42,8 @@ import io.questdb.std.Misc;
  * Reads a table through one of two factories, which each execution picks by the guard, a predicate that reads no
  * column: the filtered one when the guard is false, and the open one, which returns every row the filtered one does,
  * when the guard is true or fails, see {@link GuardedFilterFunctionFactory}. Both factories have the same columns, and
- * the factory reports only the properties both have.
+ * the factory reports only the properties both have. It serves the page frames of the factory the guard picks when
+ * both serve page frames.
  */
 public class ConditionalFilterRecordCursorFactory extends AbstractRecordCursorFactory {
     private RecordCursorFactory filtered;
@@ -70,6 +72,15 @@ public class ConditionalFilterRecordCursorFactory extends AbstractRecordCursorFa
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         return GuardedFilterFunctionFactory.isFilterApplied(guard, executionContext)
                 ? filtered.getCursor(executionContext) : open.getCursor(executionContext);
+    }
+
+    @Override
+    public PageFrameCursor getPageFrameCursor(SqlExecutionContext executionContext, int order) throws SqlException {
+        if (!supportsPageFrameCursor()) {
+            return null;
+        }
+        return GuardedFilterFunctionFactory.isFilterApplied(guard, executionContext)
+                ? filtered.getPageFrameCursor(executionContext, order) : open.getPageFrameCursor(executionContext, order);
     }
 
     @Override
@@ -115,8 +126,18 @@ public class ConditionalFilterRecordCursorFactory extends AbstractRecordCursorFa
     }
 
     @Override
+    public boolean producesMaterializedPageFrames() {
+        return filtered.producesMaterializedPageFrames() && open.producesMaterializedPageFrames();
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return filtered.recordCursorSupportsRandomAccess() && open.recordCursorSupportsRandomAccess();
+    }
+
+    @Override
+    public boolean supportsPageFrameCursor() {
+        return filtered.supportsPageFrameCursor() && open.supportsPageFrameCursor();
     }
 
     @Override

@@ -24,6 +24,8 @@
 
 package io.questdb.griffin.optimiser;
 
+import io.questdb.cairo.CairoConfiguration;
+import io.questdb.griffin.IntervalAnalysis;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.bool.GuardedFilterFunctionFactory;
 import io.questdb.griffin.plan.logical.AggregatePlan;
@@ -51,9 +53,11 @@ import io.questdb.std.ObjList;
  * {@link GuardedFilterFunctionFactory}, into the two reads an execution picks from by the guard, see
  * {@link GuardedReadPlan}: one filters by the guarded filters as plain ones, so they serve its access path, an interval
  * or an index, and compile, and the other reads without them. The scan under a join the GROUP BY over it may fuse into,
- * see {@link HashJoinAggregationPlanning}, keeps the guarded filters, as the fused operator reads the page frames of one
- * scan. It runs after the passes that prune and merge, which so meet one scan, and before order planning, after which the
- * structure of the plan is final.
+ * see {@link HashJoinAggregationPlanning}, splits only where both reads serve whole page frames, which the fused operator
+ * reads from the read the guard picks: every conjunct is a guarded filter, and the intervals of the designated timestamp
+ * implement all of them, so neither read keeps a filter over its rows. Any other such scan keeps the guarded filters,
+ * which the fused operator runs over the page frames of the one scan. It runs after the passes that prune and merge,
+ * which so meet one scan, and before order planning, after which the structure of the plan is final.
  */
 final class GuardedReadSplit implements OptimiserPass {
     private static final ExpressionVisitor WITHOUT_SUBQUERY = node -> node instanceof CursorExpression || node instanceof OuterColumnExpression
@@ -63,13 +67,15 @@ final class GuardedReadSplit implements OptimiserPass {
     private final LogicalPlanCopier copier;
     // the joins the GROUP BY over them may fuse into; the walk meets an aggregate before the join under it
     private final ObjList<JoinPlan> fusibleJoins = new ObjList<>();
+    private final IntervalAnalysis intervals;
     private final PlanNodePools planNodes;
     private final PlanRewriter inputSplits = this::split;
 
-    GuardedReadSplit(OptimiserContext context, PlanNodePools planNodes, LogicalPlanCopier copier) {
+    GuardedReadSplit(CairoConfiguration configuration, OptimiserContext context, PlanNodePools planNodes, LogicalPlanCopier copier) {
         this.context = context;
         this.planNodes = planNodes;
         this.copier = copier;
+        this.intervals = new IntervalAnalysis(configuration);
     }
 
     @Override
@@ -82,6 +88,7 @@ final class GuardedReadSplit implements OptimiserPass {
         conjuncts.clear();
         copier.clear();
         fusibleJoins.clear();
+        intervals.clear();
     }
 
     @Override
@@ -101,18 +108,38 @@ final class GuardedReadSplit implements OptimiserPass {
         return null;
     }
 
+    /**
+     * True when the intervals of the designated timestamp of the scan implement the whole predicate, as access path
+     * planning extracts them, and may select rows: the scan then reads whole page frames. The predicate reads no
+     * sub-query, so the depth of the query level bounds no speculation, and the extraction raises the error access path
+     * planning would raise for the filtered read.
+     */
+    private boolean isIntervalRead(ScanPlan scan, BoundExpression predicate) throws SqlException {
+        final int timestampIndex = scan.getOutput().getColumnIndexById(scan.getNativeTimestampColumnId());
+        if (timestampIndex < 0) {
+            return false;
+        }
+        try {
+            intervals.analyse(predicate, scan.getNativeTimestampColumnId(), scan.getOutput().getColumnType(timestampIndex), 0, context.getRewriter());
+            return intervals.getResidual() == null && !intervals.isIntrinsicFalse();
+        } finally {
+            intervals.clear();
+        }
+    }
+
     private LogicalPlan split(LogicalPlan plan) throws SqlException {
         if (plan instanceof AggregatePlan aggregate) {
             final JoinPlan join = HashJoinAggregationPlanning.fusibleJoin(context, aggregate);
             if (join != null) {
                 fusibleJoins.add(join);
             }
-        } else if (plan instanceof JoinPlan join && !fusibleJoins.contains(join)) {
+        } else if (plan instanceof JoinPlan join) {
+            final boolean isFrameReadRequired = fusibleJoins.contains(join);
             final ObjList<JoinInput> steps = join.getOrderedInputs();
             for (int i = 0, n = steps.size(); i < n; i++) {
                 final JoinInput step = steps.getQuick(i);
                 if (step.getInput() != null) {
-                    step.setInput(splitRead(step.getInput()));
+                    step.setInput(splitRead(step.getInput(), isFrameReadRequired));
                 }
             }
         }
@@ -122,11 +149,12 @@ final class GuardedReadSplit implements OptimiserPass {
 
     /**
      * The two reads of the filtered scan the plan is, read through projections, or the plan itself when its filter holds
-     * no guarded filter or a sub-query.
+     * no guarded filter or a sub-query. {@code isFrameReadRequired}: split only into two reads of whole page frames, see
+     * {@link #isIntervalRead}.
      */
-    private LogicalPlan splitRead(LogicalPlan plan) throws SqlException {
+    private LogicalPlan splitRead(LogicalPlan plan, boolean isFrameReadRequired) throws SqlException {
         if (plan instanceof ProjectPlan project) {
-            project.replaceInput(project.getChild(), splitRead(project.getChild()));
+            project.replaceInput(project.getChild(), splitRead(project.getChild(), isFrameReadRequired));
             return project;
         }
         if (!(plan instanceof FilterPlan filter) || !(filter.getChild() instanceof ScanPlan scan) || scan.isUpdate()
@@ -151,6 +179,9 @@ final class GuardedReadSplit implements OptimiserPass {
                     openPredicate = rewriter.combineConjunction(openPredicate, conjunct, conjunct.getPosition());
                 }
                 filteredPredicate = rewriter.combineConjunction(filteredPredicate, conjunct, conjunct.getPosition());
+            }
+            if (isFrameReadRequired && (openPredicate != null || !isIntervalRead(scan, filteredPredicate))) {
+                return plan;
             }
             final LogicalPlan filtered = copier.copy(planNodes.filters.next().of(scan, filteredPredicate, filter.getPosition()), filter.getPosition());
             final LogicalPlan open = openPredicate != null ? planNodes.filters.next().of(scan, openPredicate, filter.getPosition()) : scan;

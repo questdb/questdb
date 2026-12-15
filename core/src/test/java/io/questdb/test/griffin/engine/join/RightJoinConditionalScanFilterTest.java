@@ -40,6 +40,9 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewState;
+import io.questdb.cairo.sql.PageFrame;
+import io.questdb.cairo.sql.PageFrameCursor;
+import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -621,6 +624,26 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
         });
     }
 
+    // The conditional read serves page frames only when both reads do, and then those of the read the guard picks: the
+    // interval scan when the guard is false, the whole table when it is true or fails on a value.
+    @Test
+    public void testConditionalReadServesPageFramesOfThePickedRead() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE cr (k INT, s SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO cr VALUES (2, 'a', '2024-01-05T01:00:00.000000Z'), (1, 'b', '2024-01-06T01:00:00.000000Z'),
+                    (3, 'c', '2024-01-06T02:00:00.000000Z')""");
+            assertConditionalFrames("SELECT k, s, ts FROM cr WHERE ts >= '2024-01-06'", "SELECT k, s, ts FROM cr", true, true, 2, 3);
+            assertConditionalFrames("SELECT k, s, ts FROM cr WHERE ts >= '2024-01-06'", "SELECT k, s, ts FROM cr ORDER BY k", false, false, -1, -1);
+            assertConditionalFrames("SELECT k, s, ts FROM cr ORDER BY k", "SELECT k, s, ts FROM cr", false, false, -1, -1);
+            // the covering index serves frames whose covered columns the workers decode
+            execute("CREATE TABLE cv (k INT, s SYMBOL INDEX TYPE POSTING INCLUDE (k), ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO cv SELECT k, s, ts FROM cr");
+            assertConditionalFrames("SELECT k, s FROM cv WHERE s = 'b'", "SELECT k, s FROM cv", true, false, 1, 3);
+            assertConditionalFrames("SELECT k, s FROM cv", "SELECT k, s FROM cv WHERE s = 'b'", true, false, 3, 1);
+        });
+    }
+
     // Over the NULL row, x = 0 is false and so is the AND over it, which leaves the OR its other argument: the guard
     // folds as binding folds a constant, so the AND that would fold to a constant once built never reaches the plan.
     @Test
@@ -876,7 +899,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(0, "2024-01-05");
             assertQuery(emptySql)
                     .noLeakCheck()
-                    .assertsPlanContaining("buildFilter: (ts>=$0::string unless null>=$0::string)");
+                    .assertsPlanContaining("Async Hash Join Group By", "Conditional Filter guard: null>=$0::string", "Interval forward scan on: e0");
             assertQuery(emptySql)
                     .noLeakCheck()
                     .noRandomAccess()
@@ -5306,6 +5329,17 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
         return stops;
     }
 
+    private static long frameRows(RecordCursorFactory factory) throws SqlException {
+        long rows = 0;
+        try (PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
+            PageFrame frame;
+            while ((frame = cursor.next()) != null) {
+                rows += frame.getPartitionHi() - frame.getPartitionLo();
+            }
+        }
+        return rows;
+    }
+
     private static Function newGuardedFilter(Function guard, Function filter) throws SqlException {
         final ObjList<Function> args = new ObjList<>();
         args.add(guard);
@@ -5325,6 +5359,42 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
     }
 
     // the read reports only the properties both reads have
+    private void assertConditionalFrames(String filteredSql, String openSql, boolean isPageFrameSupported, boolean isMaterialized,
+                                         long filteredRows, long openRows) throws Exception {
+        final TestBoolean guard = new TestBoolean(false);
+        try (ConditionalFilterRecordCursorFactory factory = new ConditionalFilterRecordCursorFactory(select(filteredSql), select(openSql), guard)) {
+            Assert.assertEquals(isPageFrameSupported, factory.supportsPageFrameCursor());
+            if (!isPageFrameSupported) {
+                Assert.assertNull(factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC));
+                return;
+            }
+            Assert.assertEquals(isMaterialized, factory.producesMaterializedPageFrames());
+            Assert.assertEquals(filteredRows, frameRows(factory));
+            guard.value = true;
+            Assert.assertEquals(openRows, frameRows(factory));
+            guard.value = false;
+            final ObjList<Supplier<RuntimeException>> valueFailures = valueFailures();
+            for (int i = 0, n = valueFailures.size(); i < n; i++) {
+                guard.failure = valueFailures.getQuick(i);
+                Assert.assertEquals(openRows, frameRows(factory));
+            }
+            final ObjList<Supplier<RuntimeException>> stops = executionStops();
+            for (int i = 0, n = stops.size(); i < n; i++) {
+                guard.failure = stops.getQuick(i);
+                final int cursorClosedCount = guard.cursorClosedCount;
+                try (PageFrameCursor ignored = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
+                    Assert.fail("the guard failure must stop the execution");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), EXECUTION_STOP_MESSAGES[i]);
+                }
+                Assert.assertEquals(cursorClosedCount + 1, guard.cursorClosedCount);
+            }
+            guard.failure = null;
+            Assert.assertEquals(filteredRows, frameRows(factory));
+        }
+        Assert.assertEquals(1, guard.closeCount);
+    }
+
     private void assertConditionalRead(String filteredSql, String openSql, int timestampIndex, String filteredRows) throws Exception {
         final boolean isFilteredSizeKnown;
         try (

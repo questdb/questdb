@@ -40,6 +40,7 @@ import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.GuardedReadPlan;
 import io.questdb.griffin.plan.logical.HashJoinAggregation;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinKey;
@@ -65,9 +66,10 @@ import org.jetbrains.annotations.Nullable;
 /**
  * Decides for {@link OperatorPlanning} whether the GROUP BY of an aggregate fuses into the INNER, LEFT or RIGHT hash
  * join of two tables under it, and records how on a {@link HashJoinAggregation}. Each input is a table scan, under a
- * filter and column projections; the generator reads its page frames, or steals its parallel filter and reads the
- * frames under it, also where the ordinary plan reads the rows of symbol keys from an index, unless the index selects
- * few rows, see {@link #isFrameReadPreferred}. The build input is fixed for an outer join, the input it NULL-extends,
+ * filter and column projections, or a guarded read whose reads both serve whole page frames, see {@link #frameScan};
+ * the generator reads its page frames, or steals its parallel filter and reads the frames under it, also where the
+ * ordinary plan reads the rows of symbol keys from an index, unless the index selects few rows, see
+ * {@link #isFrameReadPreferred}. The build input is fixed for an outer join, the input it NULL-extends,
  * and is the input with the smaller row bound for an INNER join, see {@link OptimiserContext#rowBound}; when an
  * interval scan can change which input holds fewer rows, the decision also records the other build, which each
  * execution may pick. A build that holds no more rows than its probe sizes its key table by its rows, and its scans
@@ -277,6 +279,22 @@ final class HashJoinAggregationPlanning implements Mutable {
                 == BoundExpression.STABLE_WITHIN_EXECUTION && expression.walk(PARALLEL_STABLE);
     }
 
+    /**
+     * True when an execution reads the page frames of the guarded read whole from the read its guard picks, which
+     * returns them as its rows: the open read scans the table, the filtered read scans it under a filter its access
+     * path implements, and both serve page frames without a LIMIT, see {@link GuardedReadSplit}.
+     */
+    private static boolean isFrameReadPair(GuardedReadPlan read) {
+        return read.getOpen() instanceof ScanPlan open && isWholeFrameScan(open)
+                && read.getFiltered() instanceof FilterPlan filter && PlanToFactoryRules.fusedScan(filter) instanceof ScanPlan filtered
+                && isWholeFrameScan(filtered) && OperatorPlanning.isPageFrameSource(read);
+    }
+
+    private static boolean isWholeFrameScan(ScanPlan scan) {
+        return scan.getAccessPath() == ScanPlan.AccessPath.PAGE_FRAMES && scan.getResidual() == null
+                && scan.getLimitLo() == null && scan.getLimitHi() == null;
+    }
+
     private boolean addFilter(BoundExpression predicate) throws SqlException {
         if (predicate == null || predicate instanceof ConstantExpression constant && constant.getLongValue() != 0) {
             return true;
@@ -322,8 +340,9 @@ final class HashJoinAggregationPlanning implements Mutable {
     }
 
     /**
-     * The table scan of the join input, under a filter, past the column projections over them, which the resolution of
-     * the expressions reads through; null for any other input.
+     * The table scan of the join input, under a filter, or the guarded read of whole page frames, see
+     * {@link #frameScan}, past the column projections over them, which the resolution of the expressions reads through;
+     * null for any other input.
      */
     private LogicalPlan frameSource(LogicalPlan input) {
         while (input instanceof ProjectPlan project) {
@@ -586,10 +605,16 @@ final class HashJoinAggregationPlanning implements Mutable {
     }
 
     /**
-     * The table scan of a frame source, read directly or under a filter; null for any other plan.
+     * The table scan of a frame source, read directly or under a filter, or the open read of a guarded read whose two
+     * reads each serve whole page frames, see {@link #isFrameReadPair}; null for any other plan.
      */
     static ScanPlan frameScan(LogicalPlan source) {
-        return source instanceof ScanPlan scan ? scan : source instanceof FilterPlan filter && filter.getChild() instanceof ScanPlan scan ? scan : null;
+        return switch (source) {
+            case ScanPlan scan -> scan;
+            case FilterPlan filter when filter.getChild() instanceof ScanPlan scan -> scan;
+            case GuardedReadPlan read when isFrameReadPair(read) -> (ScanPlan) read.getOpen();
+            default -> null;
+        };
     }
 
     /**

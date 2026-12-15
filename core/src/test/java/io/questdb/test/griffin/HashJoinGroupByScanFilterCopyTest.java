@@ -24,16 +24,20 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
+import io.questdb.test.tools.BindVariableTestSetter;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -118,6 +122,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
             (1, 'a', 10, '2024-01-01T00:00'), (2, 'b', 20, '2024-01-01T01:00'), (3, 'a', 30, '2024-01-02T00:00'),
             (4, null, 40, '2024-01-02T01:00'), (5, 'c', 50, '2024-01-03T00:00')""";
     private static final int WORKER_COUNT = 4;
+    private static final String INCONVERTIBLE_ABC = "inconvertible value: `abc` [STRING -> TIMESTAMP]";
 
     // t0.sym = $1 does not reject NULL, as NULL = NULL holds, while t0.v > 15 does and makes the join
     // INNER. A NULL value then matches the row of t0 whose sym is NULL.
@@ -224,6 +229,258 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                     s.setStr(0, "2024-01-01T00:00");
                                     s.setStr(1, "2024-01-02T00:00");
                                 })
+                        ));
+            }
+        });
+    }
+
+    // A range on bind variables that the intervals of the designated timestamp implement whole splits the build into an
+    // interval scan and a whole scan, and the fused operator reads the page frames of the scan the guard picks: the
+    // interval scan, the whole scan when the range accepts the NULL row, or when the guard fails to convert a bound,
+    // whose post-join filter then fails as the ordinary plan's does. An ON condition on the build leaves the split, and
+    // a LEFT JOIN builds its split slave.
+    @Test
+    public void testGuardedIntervalBuildReadsPickedPageFrames() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables("SYMBOL");
+            try (SqlExecutionContextImpl context = fusedContext()) {
+                final String sql = "SELECT count(*), sum(t2.w), sum(t0.v)" + RIGHT_JOIN + " WHERE t0.ts >= $1 AND t0.ts <= $2";
+                bindVariableService.clear();
+                setRange(bindVariableService, "2024-01-01T00:00", "2024-01-02T00:00");
+                assertQuery(sql)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .assertsPlan(guardedIntervalPlan("[count(*),sum(t2.w),sum(t0.v)]", null));
+                assertQuery(sql)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .assertBinds(cases(
+                                BindVarTuple.ok("interval", "count\tsum\tsum1\n4\t701\t70\n", s -> setRange(s, "2024-01-01T00:00", "2024-01-02T00:00")),
+                                BindVarTuple.ok("later interval", "count\tsum\tsum1\n3\t900\t90\n", s -> setRange(s, "2024-01-01T01:00", "2024-01-02T01:00")),
+                                BindVarTuple.ok("both NULL", "count\tsum\tsum1\n2\t1300\tnull\n", s -> setRange(s, null, null)),
+                                BindVarTuple.ok("lo NULL", "count\tsum\tsum1\n0\tnull\tnull\n", s -> setRange(s, null, "2024-01-02T00:00")),
+                                BindVarTuple.fails("unparseable lo", INCONVERTIBLE_ABC, s -> setRange(s, "abc", "2024-01-02T00:00")),
+                                BindVarTuple.ok("interval again", "count\tsum\tsum1\n4\t701\t70\n", s -> setRange(s, "2024-01-01T00:00", "2024-01-02T00:00"))
+                        ));
+                assertRangeMatchesOrdinaryPlan(sql, context);
+
+                // t0.v > 15 drops the rows of t0 with k = 1 from the join, so the rows of t2 with k = 1 come out NULL-extended.
+                final String onSql = "SELECT count(*) FROM t0 RIGHT JOIN t2 ON t2.k = t0.k AND t0.v > 15 WHERE t0.ts >= $1 AND t0.ts <= $2";
+                bindVariableService.clear();
+                setRange(bindVariableService, "2024-01-01T00:00", "2024-01-02T00:00");
+                assertQuery(onSql)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .assertsPlan(guardedIntervalPlan("[count(*)]", "15<v"));
+                assertQuery(onSql)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .assertBinds(cases(
+                                BindVarTuple.ok("interval", "count\n2\n", s -> setRange(s, "2024-01-01T00:00", "2024-01-02T00:00")),
+                                BindVarTuple.ok("later interval", "count\n3\n", s -> setRange(s, "2024-01-01T01:00", "2024-01-02T01:00")),
+                                BindVarTuple.ok("both NULL", "count\n4\n", s -> setRange(s, null, null)),
+                                BindVarTuple.ok("hi NULL", "count\n0\n", s -> setRange(s, "2024-01-01T00:00", null)),
+                                BindVarTuple.fails("unparseable hi", INCONVERTIBLE_ABC, s -> setRange(s, "2024-01-01T00:00", "abc"))
+                        ));
+                assertRangeMatchesOrdinaryPlan(onSql, context);
+
+                final String leftSql = "SELECT count(*) FROM t2 LEFT JOIN t0 ON t0.k = t2.k WHERE t0.ts >= $1 AND t0.ts <= $2";
+                bindVariableService.clear();
+                setRange(bindVariableService, "2024-01-01T00:00", "2024-01-02T00:00");
+                assertQuery(leftSql)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .assertsPlanContaining("Async Hash Join Group By", "Conditional Filter", "Interval forward scan on: t0");
+                assertQuery(leftSql)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .assertBinds(cases(
+                                BindVarTuple.ok("interval", "count\n4\n", s -> setRange(s, "2024-01-01T00:00", "2024-01-02T00:00")),
+                                BindVarTuple.ok("both NULL", "count\n2\n", s -> setRange(s, null, null)),
+                                BindVarTuple.ok("later interval", "count\n3\n", s -> setRange(s, "2024-01-01T01:00", "2024-01-02T01:00"))
+                        ));
+                assertRangeMatchesOrdinaryPlan(leftSql, context);
+            }
+        });
+    }
+
+    // A range the intervals leave a residual of, and a range over a table without a designated timestamp, keep the build
+    // on the page frames of one scan, which runs the guarded filter on each row.
+    @Test
+    public void testGuardedFilterBeyondIntervalsKeepsOneScan() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables("SYMBOL");
+            try (SqlExecutionContextImpl context = fusedContext()) {
+                final String residualSql = "SELECT count(*)" + RIGHT_JOIN + " WHERE t0.ts >= $1 AND t0.v <= $2";
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "2024-01-01T00:00");
+                bindVariableService.setInt(1, 30);
+                assertQuery(residualSql)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .assertsPlan(OUTER_COUNT_PLAN.formatted(
+                                "(t0.ts>=$0::string and $1::int>=t0.v)",
+                                "((ts>=$0::string unless (null>=$0::string and $1::int>=null)) and ($1::int>=v unless (null>=$0::string and $1::int>=null)))"
+                        ));
+                assertQuery(residualSql)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .assertBinds(cases(
+                                BindVarTuple.ok("from first row", "count\n4\n", s -> {
+                                    s.setStr(0, "2024-01-01T00:00");
+                                    s.setInt(1, 30);
+                                }),
+                                BindVarTuple.ok("from second row", "count\n2\n", s -> {
+                                    s.setStr(0, "2024-01-01T01:00");
+                                    s.setInt(1, 30);
+                                }),
+                                BindVarTuple.ok("both NULL", "count\n2\n", s -> {
+                                    s.setStr(0, null);
+                                    s.setInt(1, Numbers.INT_NULL);
+                                }),
+                                BindVarTuple.fails("unparseable lo", INCONVERTIBLE_ABC, s -> {
+                                    s.setStr(0, "abc");
+                                    s.setInt(1, 30);
+                                })
+                        ));
+                assertMatchesOrdinaryPlan(residualSql, context,
+                        s -> {
+                            s.setStr(0, "2024-01-01T00:00");
+                            s.setInt(1, 30);
+                        },
+                        s -> {
+                            s.setStr(0, null);
+                            s.setInt(1, Numbers.INT_NULL);
+                        },
+                        s -> {
+                            s.setStr(0, "2024-01-01T01:00");
+                            s.setInt(1, Numbers.INT_NULL);
+                        },
+                        s -> {
+                            s.setStr(0, "abc");
+                            s.setInt(1, 30);
+                        },
+                        s -> {
+                            s.setStr(0, "2024-01-01T00:00");
+                            s.setInt(1, 30);
+                        }
+                );
+
+                // The filter of the sub-query over t0 would stay over the rows of the whole scan.
+                final String subquerySql = "SELECT count(*) FROM (SELECT * FROM t0 WHERE v > 15) t0 RIGHT JOIN t2 ON t2.k = t0.k"
+                        + " WHERE t0.ts >= $1 AND t0.ts <= $2";
+                bindVariableService.clear();
+                setRange(bindVariableService, "2024-01-01T00:00", "2024-01-02T00:00");
+                assertQuery(subquerySql)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .assertsPlanContaining("Async Hash Join Group By", " unless ", "Frame forward scan on: t0");
+                assertQuery(subquerySql)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .assertsPlanNotContaining("Conditional Filter", "Interval forward scan");
+                assertQuery(subquerySql)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .assertBinds(cases(
+                                BindVarTuple.ok("interval", "count\n2\n", s -> setRange(s, "2024-01-01T00:00", "2024-01-02T00:00")),
+                                BindVarTuple.ok("both NULL", "count\n4\n", s -> setRange(s, null, null)),
+                                BindVarTuple.ok("later interval", "count\n3\n", s -> setRange(s, "2024-01-01T01:00", "2024-01-02T01:00")),
+                                BindVarTuple.ok("lo NULL", "count\n0\n", s -> setRange(s, null, "2024-01-02T00:00"))
+                        ));
+                assertRangeMatchesOrdinaryPlan(subquerySql, context);
+
+                execute("CREATE TABLE t3 (k INT, v INT, ts TIMESTAMP)");
+                execute("INSERT INTO t3 SELECT k, v, ts FROM t0");
+                final String plainSql = "SELECT count(*) FROM t3 RIGHT JOIN t2 ON t2.k = t3.k WHERE t3.ts >= $1 AND t3.ts <= $2";
+                bindVariableService.clear();
+                setRange(bindVariableService, "2024-01-01T00:00", "2024-01-02T00:00");
+                assertQuery(plainSql)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .assertsPlan(OUTER_COUNT_PLAN.replace("t0", "t3").formatted(
+                                "(t3.ts>=$0::string and $1::string>=t3.ts)",
+                                "((ts>=$0::string unless (null>=$0::string and $1::string>=null)) and ($1::string>=ts unless (null>=$0::string and $1::string>=null)))"
+                        ));
+                assertQuery(plainSql)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .assertBinds(cases(
+                                BindVarTuple.ok("interval", "count\n4\n", s -> setRange(s, "2024-01-01T00:00", "2024-01-02T00:00")),
+                                BindVarTuple.ok("both NULL", "count\n2\n", s -> setRange(s, null, null)),
+                                BindVarTuple.ok("later interval", "count\n3\n", s -> setRange(s, "2024-01-01T01:00", "2024-01-02T01:00"))
+                        ));
+                assertRangeMatchesOrdinaryPlan(plainSql, context);
+            }
+        });
+    }
+
+    // t0 holds more rows than t4, so the RIGHT JOIN cannot build it, and its reads split as for any join the GROUP BY
+    // does not fuse into: by intervals, under a residual and under the filter of a sub-query.
+    @Test
+    public void testUnfusedRightJoinSplitsGuardedReads() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables("SYMBOL");
+            execute("CREATE TABLE t4 (k INT, w INT)");
+            execute("INSERT INTO t4 VALUES (1, 100), (3, 300)");
+            try (SqlExecutionContextImpl context = fusedContext()) {
+                final String rangeSql = "SELECT count(*) FROM t0 RIGHT JOIN t4 ON t4.k = t0.k WHERE t0.ts >= $1 AND t0.ts <= $2";
+                bindVariableService.clear();
+                setRange(bindVariableService, "2024-01-01T00:00", "2024-01-02T00:00");
+                assertUnfusedConditionalRead(context, rangeSql, "Interval forward scan on: t0");
+                assertQuery(rangeSql)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .assertBinds(cases(
+                                BindVarTuple.ok("interval", "count\n2\n", s -> setRange(s, "2024-01-01T00:00", "2024-01-02T00:00")),
+                                BindVarTuple.ok("both NULL", "count\n0\n", s -> setRange(s, null, null)),
+                                BindVarTuple.ok("later interval", "count\n1\n", s -> setRange(s, "2024-01-01T01:00", "2024-01-02T01:00"))
+                        ));
+
+                final String residualSql = "SELECT count(*) FROM t0 RIGHT JOIN t4 ON t4.k = t0.k WHERE t0.v = $1";
+                bindVariableService.clear();
+                bindVariableService.setInt(0, 10);
+                assertUnfusedConditionalRead(context, residualSql, "filter: v=$0::int");
+                assertQuery(residualSql)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .assertBinds(cases(
+                                BindVarTuple.ok("10", "count\n1\n", s -> s.setInt(0, 10)),
+                                BindVarTuple.ok("NULL", "count\n0\n", s -> s.setInt(0, Numbers.INT_NULL)),
+                                BindVarTuple.ok("30", "count\n1\n", s -> s.setInt(0, 30)),
+                                BindVarTuple.ok("20", "count\n0\n", s -> s.setInt(0, 20))
+                        ));
+
+                final String subquerySql = "SELECT count(*) FROM (SELECT * FROM t0 WHERE v > 15) t0 RIGHT JOIN t4 ON t4.k = t0.k"
+                        + " WHERE t0.ts >= $1 AND t0.ts <= $2";
+                bindVariableService.clear();
+                setRange(bindVariableService, "2024-01-01T00:00", "2024-01-02T00:00");
+                assertUnfusedConditionalRead(context, subquerySql, "Interval forward scan on: t0");
+                assertQuery(subquerySql)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .assertBinds(cases(
+                                BindVarTuple.ok("interval", "count\n1\n", s -> setRange(s, "2024-01-01T00:00", "2024-01-02T00:00")),
+                                BindVarTuple.ok("both NULL", "count\n1\n", s -> setRange(s, null, null)),
+                                BindVarTuple.ok("lo NULL", "count\n0\n", s -> setRange(s, null, "2024-01-02T00:00"))
                         ));
             }
         });
@@ -828,6 +1085,43 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
         }
     }
 
+    // One compiled fused factory and one compiled ordinary factory return the same rows, or fail on the same value, for
+    // each set of bind values in turn, which flips the guard between the executions.
+    private static void assertMatchesOrdinaryPlan(String sql, SqlExecutionContextImpl context, BindVariableTestSetter... binds) throws Exception {
+        bindVariableService.clear();
+        binds[0].assignBindVariables(bindVariableService);
+        try (RecordCursorFactory fused = select(sql, context)) {
+            Assert.assertTrue(plan(fused, context).contains("Hash Join Group By"));
+            final RecordCursorFactory ordinary;
+            context.setParallelHashJoinGroupByEnabled(false);
+            try {
+                ordinary = select(sql, context);
+            } finally {
+                context.setParallelHashJoinGroupByEnabled(true);
+            }
+            try (ordinary) {
+                Assert.assertFalse(plan(ordinary, context).contains("Hash Join Group By"));
+                for (BindVariableTestSetter bind : binds) {
+                    bindVariableService.clear();
+                    bind.assignBindVariables(bindVariableService);
+                    Assert.assertEquals(sql, outcome(ordinary, context), outcome(fused, context));
+                }
+            }
+        }
+    }
+
+    private static void assertRangeMatchesOrdinaryPlan(String sql, SqlExecutionContextImpl context) throws Exception {
+        assertMatchesOrdinaryPlan(sql, context,
+                s -> setRange(s, "2024-01-01T00:00", "2024-01-02T00:00"),
+                s -> setRange(s, null, null),
+                s -> setRange(s, "2024-01-01T01:00", "2024-01-03T00:00"),
+                s -> setRange(s, null, "2024-01-02T00:00"),
+                s -> setRange(s, "abc", "2024-01-02T00:00"),
+                s -> setRange(s, "2024-01-01T00:00", "abc"),
+                s -> setRange(s, "2024-01-01T00:00", "2024-01-02T00:00")
+        );
+    }
+
     private static ObjList<BindVarTuple> cases(BindVarTuple... cases) {
         final ObjList<BindVarTuple> list = new ObjList<>(cases.length);
         for (BindVarTuple c : cases) {
@@ -847,6 +1141,49 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
             }
         }
         return count;
+    }
+
+    // The plan of a query whose WHERE clause is a range on bind variables that the intervals of t0.ts implement: the
+    // build reads the page frames of the interval scan or of the whole table, as the guard picks.
+    private static String guardedIntervalPlan(String values, String buildOnFilter) {
+        return """
+                Async Hash Join Group By workers: 4
+                  logicalJoinType: right outer
+                  physicalJoinType: left outer
+                  inputSwapped: true
+                  condition: t2.k=t0.k
+                  buildStrategy: shared
+                  buildPayload: copied when the probe is large enough
+                  aggregation: scalar
+                  values: %s
+                  postJoinFilter: (t0.ts>=$0::string and $1::string>=t0.ts)
+                %s    Probe
+                        PageFrame
+                            Row forward scan
+                            Frame forward scan on: t2
+                    Build
+                        Conditional Filter guard: (null>=$0::string and $1::string>=null)
+                            PageFrame
+                                Row forward scan
+                                Interval forward scan on: t0
+                                  intervals: [("2024-01-01T00:00:00.000000Z","2024-01-02T00:00:00.000000Z")]
+                            PageFrame
+                                Row forward scan
+                                Frame forward scan on: t0
+                """.formatted(values, buildOnFilter == null ? "" : "  buildOnFilter: " + buildOnFilter + "\n");
+    }
+
+    private static String outcome(RecordCursorFactory factory, SqlExecutionContextImpl context) throws Exception {
+        try {
+            return HashJoinGroupByQualificationTest.result(factory, context);
+        } catch (ImplicitCastException e) {
+            return e.getFlyweightMessage().toString();
+        }
+    }
+
+    private static void setRange(BindVariableService bindVariableService, String lo, String hi) throws SqlException {
+        bindVariableService.setStr(0, lo);
+        bindVariableService.setStr(1, hi);
     }
 
     private static void createT2() throws Exception {
@@ -901,5 +1238,16 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                 .withPlanContaining(planFragment)
                 .withPlanNotContaining("Hash Join Group By")
                 .returns("count\n" + count + "\n");
+    }
+
+    private void assertUnfusedConditionalRead(SqlExecutionContextImpl context, String sql, String filteredRead) throws Exception {
+        assertQuery(sql)
+                .withContext(context)
+                .noLeakCheck()
+                .assertsPlanContaining("Hash Right Outer Join", "Conditional Filter", filteredRead, "Frame forward scan on: t0");
+        assertQuery(sql)
+                .withContext(context)
+                .noLeakCheck()
+                .assertsPlanNotContaining("Hash Join Group By", " unless ");
     }
 }
