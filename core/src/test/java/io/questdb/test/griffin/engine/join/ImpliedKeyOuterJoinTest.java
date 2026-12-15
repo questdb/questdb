@@ -3995,6 +3995,49 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUnmatchedSlaveRowsReadNullKeyChainAlone() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE nkc_a AS (SELECT (-x)::INT k, 10::INT v FROM long_sequence(3_000))");
+            // The same rows: the rows whose key is not NULL share one key in nkc_one and have a key each in nkc_many.
+            execute("CREATE TABLE nkc_one AS (SELECT CASE WHEN x = 1_001 THEN NULL::INT ELSE 1 END k, 100::INT v FROM long_sequence(1_001))");
+            execute("CREATE TABLE nkc_many AS (SELECT CASE WHEN x = 1_001 THEN NULL::INT ELSE x::INT END k, 100::INT v FROM long_sequence(1_001))");
+            final String[] slaves = {"nkc_one", "nkc_many"};
+            final StringSink sink = new StringSink();
+            final SqlExecutionCircuitBreaker prev = sqlExecutionContext.getCircuitBreaker();
+            for (String[] joinSpec : new String[][]{{"RIGHT", "Right"}, {"FULL", "Full"}}) {
+                for (boolean isFullFat : new boolean[]{false, true}) {
+                    final long[] checks = new long[slaves.length];
+                    for (int i = 0; i < slaves.length; i++) {
+                        final String sql = "SELECT a.v av, b.k bk, b.v bv FROM nkc_a a " + joinSpec[0] + " JOIN " + slaves[i]
+                                + " b ON a.v >= b.v WHERE a.k = b.k";
+                        try (RecordCursorFactory factory = compile(sql, isFullFat)) {
+                            assertPlanContains(factory, "Hash " + joinSpec[1] + " Outer Join");
+                            Assert.assertEquals(!isFullFat, planSink.getSink().toString().contains("Outer Join Light"));
+                            assertPlanContains(factory, "impliedKey: true");
+                            final CountingSqlExecutionCircuitBreaker counting = new CountingSqlExecutionCircuitBreaker(prev);
+                            ((SqlExecutionContextImpl) sqlExecutionContext).with(counting);
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                for (int run = 0; run < 2; run++) {
+                                    sink.clear();
+                                    CursorPrinter.println(cursor, factory.getMetadata(), sink);
+                                    TestUtils.assertEquals("av\tbk\tbv\nnull\tnull\t100\n", sink);
+                                    cursor.toTop();
+                                }
+                            } finally {
+                                ((SqlExecutionContextImpl) sqlExecutionContext).with(prev);
+                            }
+                            checks[i] = counting.getCheckCount();
+                        }
+                    }
+                    // The join NULL-extends only slave rows whose keys are all NULL, so the keys of the other rows
+                    // leave its work unchanged.
+                    Assert.assertEquals(joinSpec[0] + " fullFat=" + isFullFat, checks[0], checks[1]);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testLimitOverUnmatchedParquetSlaveRows() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE p3e_m (k INT, v INT)");

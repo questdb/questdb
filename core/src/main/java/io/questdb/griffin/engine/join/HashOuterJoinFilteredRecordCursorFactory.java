@@ -294,6 +294,7 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
         @Override
         public void toTop() {
             super.toTop();
+            nullKeys.toTop();
             filter.toTop();
             if (nullKeyCheck != null) {
                 nullKeyCheck.toTop();
@@ -460,13 +461,13 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
             if (mapCursor == null) {
                 mapCursor = joinKeyMap.getCursor();
             }
-            while (mapCursor.hasNext()) {
+            while (true) {
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-                MapValue value = mapCursor.getRecord().getValue();
-                if (nullKeys.isUnmatchedChainSkipped(value.getLong(0))) {
-                    continue;
+                final long chainHead = nullKeys.nextUnmatchedChain(mapCursor);
+                if (chainHead == HashOuterJoinNullKeys.NO_CHAIN) {
+                    return false;
                 }
-                slaveChain.of(value.getLong(0));
+                slaveChain.of(chainHead);
                 while (slaveChain.hasNext()) {
                     circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                     if (nullKeys.isSlaveRowUnmatched(record, slaveRecord, matchIdsMap)) {
@@ -475,8 +476,6 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
                     }
                 }
             }
-
-            return false;
         }
 
         @Override
@@ -694,13 +693,13 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
             if (mapCursor == null) {
                 mapCursor = joinKeyMap.getCursor();
             }
-            while (mapCursor.hasNext()) {
+            while (true) {
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-                MapValue value = mapCursor.getRecord().getValue();
-                if (nullKeys.isUnmatchedChainSkipped(value.getLong(0))) {
-                    continue;
+                final long chainHead = nullKeys.nextUnmatchedChain(mapCursor);
+                if (chainHead == HashOuterJoinNullKeys.NO_CHAIN) {
+                    return false;
                 }
-                slaveChain.of(value.getLong(0));
+                slaveChain.of(chainHead);
                 while (slaveChain.hasNext()) {
                     circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                     if (nullKeys.isSlaveRowUnmatched(record, slaveRecord, matchIdsMap)) {
@@ -709,8 +708,6 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
                     }
                 }
             }
-
-            return false;
         }
 
         @Override
