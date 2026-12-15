@@ -35,6 +35,7 @@ import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
+import io.questdb.griffin.plan.logical.GuardedReadPlan;
 import io.questdb.griffin.plan.logical.HashJoinAggregation;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinSlave;
@@ -634,7 +635,7 @@ final class PhysicalChoiceVerifier {
             case SourceReadPlan read -> sourceRead(read, isPlanned);
             case WindowJoinPlan windowJoin -> windowJoinSteps(windowJoin, isPlanned);
             case WindowPlan window -> window(window, isPlanned);
-            case FunctionSourcePlan _, ProjectPlan _ -> null;
+            case FunctionSourcePlan _, GuardedReadPlan _, ProjectPlan _ -> null;
         };
         if (violation != null) {
             return violation;
@@ -1099,8 +1100,8 @@ final class PhysicalChoiceVerifier {
             case HorizonJoinPlan _, WindowJoinPlan _ -> areInputTimestampsDesignated(plan);
             case WindowPlan window -> isWindowTimestampDesignated(window);
             case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FilterPlan _, FunctionSourcePlan _,
-                 LatestByPlan _, LimitPlan _, ProjectPlan _, ScanPlan _, SetOperationPlan _, SortPlan _,
-                 SourceReadPlan _ -> true;
+                 GuardedReadPlan _, LatestByPlan _, LimitPlan _, ProjectPlan _, ScanPlan _, SetOperationPlan _,
+                 SortPlan _, SourceReadPlan _ -> true;
         };
         return isBound ? null : PlanVerifier.TIMESTAMP_READ;
     }

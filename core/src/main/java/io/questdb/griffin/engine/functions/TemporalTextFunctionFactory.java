@@ -39,6 +39,9 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TemporalReading;
 import io.questdb.griffin.model.ComparedInstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
@@ -129,6 +132,18 @@ public final class TemporalTextFunctionFactory implements FunctionFactory {
             return comparedType;
         }
         return factory.isDate ? ColumnType.DATE : ColumnType.TIMESTAMP_NANO;
+    }
+
+    /**
+     * NULL text reads as NULL, and text that spells no instant fails, where the conversion is built for constant text,
+     * unless the conversion is a policy variant, which reads it as NULL.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        if (argValues.getQuick(0) == NullValue.NULL) {
+            return NullValue.NULL;
+        }
+        return isLenient || args.getQuick(0) instanceof ConstantExpression ? NullValue.UNKNOWN : NullValue.MAY_FAIL;
     }
 
     @Override

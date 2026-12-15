@@ -221,22 +221,28 @@ public class NullArgumentValueTest extends AbstractCairoTest {
                 }
             }
             Assert.assertEquals("", failures.toString());
-            // glob() takes no NULL pattern and in() no UUID list of constants alone; the NULL-extended row audit
-            // builds both over a NULL column
-            Assert.assertEquals("[glob(Ss)[1,1], glob(Ss)[2,1], in(Zv)[1,1,1], in(Zv)[1,1,2], in(Zv)[1,1], in(Zv)[1,2,1]]",
+            // base64() takes no NULL length, dateadd() no constant NULL stride and no unit the texts spell, glob() no NULL pattern and in() no
+            // UUID list of constants alone, and json_extract() reads its target type from a constant that is not NULL;
+            // the NULL-extended row audit builds glob() and in() over a NULL column, and
+            // RightJoinWhereScanFilterTest#testSeveralColumns dateadd()
+            Assert.assertEquals("[base64(Ui)[1,1], dateadd(AIN)[0,1,1], dateadd(AIN)[0,1,2], dateadd(AIN)[0,2,1], dateadd(AIN)[2,1,1], "
+                            + "dateadd(AIN)[2,1,2], dateadd(AIN)[2,2,1], glob(Ss)[1,1], glob(Ss)[2,1], in(Zv)[1,1,1], in(Zv)[1,1,2], in(Zv)[1,1], in(Zv)[1,2,1], "
+                            + "json_extract(ØØi)[1,1,1], json_extract(ØØi)[1,2,1], json_extract(ØØi)[2,1,1]]",
                     unbuilt(declaredSignatures, builtSignatures));
             Assert.assertTrue(booleanOverloads.size() > 200);
             Assert.assertTrue(String.valueOf(checked), checked > 300);
             Assert.assertEquals(
-                    "[!=, !~, %, *, +, -, /, <, <<, <<=, <=, <>, =, >, >=, >>, >>=, and, between, cast, glob, hour, ilike, in, "
-                            + "is_end_of_month, is_leap_year, like, not, or, starts_with, within, ~]",
+                    "[!=, !~, %, *, +, -, /, <, <<, <<=, <=, <>, =, >, >=, >>, >>=, __double_key_eq, __timestamp_key_eq, and, base64, between, cast, "
+                            + "dateadd, glob, hour, ilike, in, is_end_of_month, is_leap_year, json_extract, like, md5, not, or, "
+                            + "regexp_replace, sha1, sha256, starts_with, to_char, within, ~]",
                     declaring.toString()
             );
             // the overloads of the families that declare no value over NULL arguments:
             // - a BYTE or SHORT has no NULL, and the character zero a CHAR holds in place of NULL reads as unknown, see
-            //   NullValue.of(): =(AA), =(BB), =(EE), <(AA), in(Av), cast(At), cast(Bt), cast(Et)
-            // - a sub-query, whose value the optimiser does not probe, see NullRowEvaluator#isNullRejecting: the
-            //   overloads over C
+            //   NullValue.of(), except to a comparison of two CHARs: =(BB), =(EE), in(Av), cast(At), cast(Bt), cast(Et)
+            // - a sub-query, which no constant holds: the overloads over C. Those of < and > declare the value over a
+            //   NULL left argument, which RightJoinWhereScanFilterTest checks; the others declare none, as the NULL
+            //   of the sub-query equals a NULL argument
             // - an array, whose elements decide the value: the in() over a VARCHAR[] bind variable, and <>all(), which
             //   is true over an empty array and false over another when the first argument is NULL
             // - =(D[]D[]), which declares a value that no constant reaches, as no constant holds an array; the
@@ -245,7 +251,7 @@ public class NullArgumentValueTest extends AbstractCairoTest {
             // - no predicate: the table function glob(s) and the bitwise complement ~()
             familyOverloads.removeAll(declaringOverloads);
             Assert.assertEquals(
-                    "[<(AA), <(DC), <(IC), <(LC), <(NC), <(SC), <>all(Kw), <>all(Sw), <>all(Øw), =(AA), =(BB), =(DC), "
+                    "[<(DC), <(IC), <(LC), <(NC), <(SC), <>all(Kw), <>all(Sw), <>all(Øw), =(BB), =(DC), "
                             + "=(D[]D[]), =(EE), =(GS), =(IC), =(LC), =(NC), =(SC), =(oC), >(DC), >(IC), >(LC), >(NC), "
                             + ">(SC), between(NCC), between(NCN), between(NNC), cast(At), cast(Bt), cast(Et), glob(s), "
                             + "in(Av), in(KC), in(KØ[]), in(SØ[]), in(ØØ[]), ~(I), ~(L), ~(X)]",
@@ -486,20 +492,21 @@ public class NullArgumentValueTest extends AbstractCairoTest {
             Assert.assertTrue(String.valueOf(rejected), rejected > 1000);
             // the overloads whose function rejects a NULL-extended row that the declaration keeps:
             // - a NULL-extended BYTE, SHORT or CHAR column reads as zero, which NullValue does not tell apart from
-            //   another value that is not NULL: the CHAR comparisons, =(BB), =(EE), cast(Bt), cast(Et), in(Av), and
-            //   the CHAR column side of =(AK), =(AS), =(AL), =(KA), =(SA), =(LA)
+            //   another value that is not NULL: =(BB), =(EE), cast(Bt), cast(Et), in(Av), and the CHAR
+            //   column side of =(AK), =(AS), =(AL), =(KA), =(SA), =(LA)
             // - text that is not NULL parses to the NULL of GEOHASH, LONG256 or UUID, such as the empty text and the
             //   text of the NULL LONG256, which NullValue reads as unknown: =(GS), =(HS), =(ZS), their swaps, and the
             //   negations of =(GS) and =(HS)
+            // - empty text read as a CHAR is the character zero, as which NullValue does not read it: !=(AA), <>(AA)
             // - text that does not parse as a number compares unequal to a NULL INT, while NullValue reads its value
             //   as unknown: =(Is), =(sI)
             // - or() over the NULL literal folds to the NULL constant, which reads as false only in a filter
             // - cancel_query() is administrative
             Assert.assertEquals(
-                    "[!=(AA), !=(AK), !=(AS), !=(BB), !=(EE), !=(GS), !=(HS), !=(KA), !=(SA), !=(SG), !=(SH), <(AA), "
-                            + "<=(AA), <>(AA), <>(AK), <>(AS), <>(BB), <>(EE), <>(GS), <>(HS), <>(KA), <>(SA), <>(SG), "
-                            + "<>(SH), =(AA), =(AK), =(AL), =(AS), =(BB), =(EE), =(GS), =(HS), =(Is), =(KA), =(LA), "
-                            + "=(SA), =(SG), =(SH), =(SZ), =(ZS), =(sI), >(AA), >=(AA), cancel_query(L), cast(Bt), "
+                    "[!=(AA), !=(AK), !=(AS), !=(BB), !=(EE), !=(GS), !=(HS), !=(KA), !=(SA), !=(SG), !=(SH), "
+                            + "<>(AA), <>(AK), <>(AS), <>(BB), <>(EE), <>(GS), <>(HS), <>(KA), <>(SA), <>(SG), "
+                            + "<>(SH), =(AK), =(AL), =(AS), =(BB), =(EE), =(GS), =(HS), =(Is), =(KA), =(LA), "
+                            + "=(SA), =(SG), =(SH), =(SZ), =(ZS), =(sI), cancel_query(L), cast(Bt), "
                             + "cast(Et), in(Av), or(TT)]",
                     kept.toString()
             );

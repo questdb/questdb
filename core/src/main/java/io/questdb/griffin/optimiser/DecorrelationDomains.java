@@ -503,7 +503,7 @@ final class DecorrelationDomains implements Mutable {
             final int outerId = domainOuterIds.getQuick(i);
             final int columnId = mapping.mappedColumn(outerId, lo, hi);
             final int domainId = mapping.mappedColumn(outerId, hi, mapping.mark());
-            step.addKey(columnId, domainId, ctx.joinedName(joined, columnId), domainOutput.getColumnName(domainOutput.getColumnIndexById(domainId)), step.getPosition());
+            step.addKey(columnId, domainId, context.joinedName(joined, columnId), domainOutput.getColumnName(domainOutput.getColumnIndexById(domainId)), step.getPosition());
             mapping.removeAt(mapping.mappedIndex(domainId, hi, mapping.mark()));
         }
         domainOuterIds.setPos(keyBase);

@@ -59,6 +59,7 @@ import io.questdb.griffin.engine.functions.decimal.Decimal32Function;
 import io.questdb.griffin.engine.functions.decimal.Decimal64Function;
 import io.questdb.griffin.engine.functions.decimal.Decimal8Function;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimals;
@@ -99,6 +100,19 @@ public class CoalesceFunctionFactory implements FunctionFactory {
             }
             default -> null;
         };
+    }
+
+    /**
+     * NULL when every argument is, whatever type the call returns.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        for (int i = 0, n = argValues.size(); i < n; i++) {
+            if (argValues.getQuick(i) != NullValue.NULL) {
+                return NullValue.UNKNOWN;
+            }
+        }
+        return NullValue.NULL;
     }
 
     @Override

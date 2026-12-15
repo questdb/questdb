@@ -31,6 +31,7 @@ import io.questdb.griffin.plan.logical.DomainReadPlan;
 import io.questdb.griffin.plan.logical.ForwardingPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.GroupingPlan;
+import io.questdb.griffin.plan.logical.GuardedReadPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinSlave;
 import io.questdb.griffin.plan.logical.JoinInput;
@@ -246,6 +247,13 @@ final class SymbolTablePropagation {
                     if (!found) {
                         output.setSymbolTableStatic(i, false);
                     }
+                }
+            }
+            case GuardedReadPlan read -> {
+                final OutputSchema filtered = read.getFiltered().getOutput();
+                final OutputSchema open = read.getOpen().getOutput();
+                for (int i = 0, n = open.getColumnCount(); i < n; i++) {
+                    read.getOutput().setSymbolTableStatic(i, filtered.isSymbolTableStatic(i) && open.isSymbolTableStatic(i));
                 }
             }
             case SetOperationPlan op -> {

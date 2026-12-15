@@ -43,6 +43,7 @@ import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
+import io.questdb.griffin.plan.logical.GuardedReadPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinSlave;
 import io.questdb.griffin.plan.logical.JoinInput;
@@ -415,7 +416,7 @@ final class JoinOperatorPlanning implements Mutable {
 
     /**
      * The plan whose factory reads or computes column {@code columnId} of {@code plan}: down the factories that pass the
-     * column on from their input, filters, sorts, LIMITs, LATEST BYs, single-input joins, selections and the master
+     * column on from their input, filters, guarded reads, sorts, LIMITs, LATEST BYs, single-input joins, selections and the master
      * columns of window joins, to the scan that reads it from its table or the plan that computes it. Leaves the id of
      * the column in that plan in {@link #sourceColumnId}.
      */
@@ -423,6 +424,7 @@ final class JoinOperatorPlanning implements Mutable {
         while (true) {
             switch (plan) {
                 case FilterPlan filter -> plan = filter.getChild();
+                case GuardedReadPlan read -> plan = read.getOpen();
                 case SortPlan sort -> plan = sort.getChild();
                 case LimitPlan limit -> plan = limit.getChild();
                 case LatestByPlan latest -> plan = latest.getChild();

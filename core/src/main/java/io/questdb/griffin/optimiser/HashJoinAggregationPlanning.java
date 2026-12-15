@@ -221,6 +221,20 @@ final class HashJoinAggregationPlanning implements Mutable {
     }
 
     /**
+     * True when the join is an INNER, LEFT or RIGHT join of two inputs by keys.
+     */
+    private static boolean isFusibleJoin(JoinPlan join) {
+        if (join.getOrderedInputs().size() != 2) {
+            return false;
+        }
+        final JoinInput second = join.getOrderedInputs().getQuick(1);
+        final JoinKind kind = second.getJoinType();
+        return (kind == JoinKind.INNER || kind == JoinKind.LEFT_OUTER || kind == JoinKind.RIGHT_OUTER)
+                && second.isKeyed() && second.getNullExtension() != JoinNullExtension.BY_ON_RESIDUAL
+                && !join.getOrderedInputs().getQuick(0).isDependent() && !second.isDependent();
+    }
+
+    /**
      * True when the workers can evaluate the expression in parallel within one execution: it supports parallelism, is
      * stable within the execution and reads neither a sub-query nor an outer column.
      */
@@ -567,6 +581,24 @@ final class HashJoinAggregationPlanning implements Mutable {
     }
 
     /**
+     * The hash join of two filtered or whole table scans the GROUP BY of the aggregate may fuse into, see {@link #plan},
+     * as far as the plan decides it before physical planning; null for none.
+     */
+    static @Nullable JoinPlan fusibleJoin(OptimiserContext context, AggregatePlan aggregate) {
+        if (aggregate.hasGroupingSets() || aggregate.getAggregates().size() == 0
+                || !(LogicalPlans.skipProjectsAndFilters(aggregate.getChild()) instanceof JoinPlan join) || !isFusibleJoin(join)) {
+            return null;
+        }
+        final ScanPlan master = frameScan(LogicalPlans.skipProjects(join.getOrderedInputs().getQuick(0).getInput()));
+        final ScanPlan slave = frameScan(LogicalPlans.skipProjects(join.getOrderedInputs().getQuick(1).getInput()));
+        if (master == null || slave == null) {
+            return null;
+        }
+        return join.getOrderedInputs().getQuick(1).getJoinType() != JoinKind.RIGHT_OUTER
+                || BuildSide.smaller(context.tableRowBound(master), context.tableRowBound(slave), BuildSide.MASTER) == BuildSide.MASTER ? join : null;
+    }
+
+    /**
      * True when the source scans a table by the symbol keys its filter implies, from an index.
      */
     static boolean isIndexRead(LogicalPlan source) {
@@ -602,16 +634,13 @@ final class HashJoinAggregationPlanning implements Mutable {
             }
             input = input.inputAt(0);
         }
-        if (!(input instanceof JoinPlan join) || join.getOrderedInputs().size() != 2) {
+        if (!(input instanceof JoinPlan join) || !isFusibleJoin(join)) {
             return null;
         }
         final JoinInput first = join.getOrderedInputs().getQuick(0);
         final JoinInput second = join.getOrderedInputs().getQuick(1);
         final JoinKind kind = second.getJoinType();
-        if (kind != JoinKind.INNER && kind != JoinKind.LEFT_OUTER && kind != JoinKind.RIGHT_OUTER
-                || !second.isKeyed() || second.getNullExtension() == JoinNullExtension.BY_ON_RESIDUAL
-                || first.isDependent() || second.isDependent()
-                || PlanToFactoryRules.isSlaveEmptied(second) || PlanToFactoryRules.isMasterEmptied(second)) {
+        if (PlanToFactoryRules.isSlaveEmptied(second) || PlanToFactoryRules.isMasterEmptied(second)) {
             return null;
         }
         final LogicalPlan master = frameSource(first.getInput());

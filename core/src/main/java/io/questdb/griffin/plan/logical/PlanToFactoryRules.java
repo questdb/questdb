@@ -408,8 +408,8 @@ public final class PlanToFactoryRules {
             case LimitPlan limit -> limit.getApplication() == LimitPlan.Application.OPERATOR
                     && (LogicalPlans.mayBeNegativeLimit(limit.getLo()) || limit.getHi() != null && LogicalPlans.mayBeNegativeLimit(limit.getHi()))
                     ? InputAccess.REREAD : InputAccess.ONCE;
-            case AggregatePlan _, DomainReadPlan _, FilterPlan _, FunctionSourcePlan _, ProjectPlan _, SampleByPlan _,
-                 ScanPlan _, SourceReadPlan _, WindowJoinPlan _ -> InputAccess.ONCE;
+            case AggregatePlan _, DomainReadPlan _, FilterPlan _, FunctionSourcePlan _, GuardedReadPlan _, ProjectPlan _,
+                 SampleByPlan _, ScanPlan _, SourceReadPlan _, WindowJoinPlan _ -> InputAccess.ONCE;
         };
     }
 
@@ -451,9 +451,9 @@ public final class PlanToFactoryRules {
                     && project.getChild().getOutputCopy() != null;
             case AggregatePlan aggregate ->
                     horizonRead(aggregate) != null && aggregate.getChild().getOutputCopy() != null;
-            case DistinctPlan _, DomainReadPlan _, FillPlan _, FilterPlan _, FunctionSourcePlan _, HorizonJoinPlan _,
-                 JoinPlan _, LatestByPlan _, SampleByPlan _, ScanPlan _, SetOperationPlan _, SortPlan _,
-                 SourceReadPlan _, WindowJoinPlan _, WindowPlan _ -> false;
+            case DistinctPlan _, DomainReadPlan _, FillPlan _, FilterPlan _, FunctionSourcePlan _, GuardedReadPlan _,
+                 HorizonJoinPlan _, JoinPlan _, LatestByPlan _, SampleByPlan _, ScanPlan _, SetOperationPlan _,
+                 SortPlan _, SourceReadPlan _, WindowJoinPlan _, WindowPlan _ -> false;
         };
     }
 
@@ -472,7 +472,7 @@ public final class PlanToFactoryRules {
             case FillPlan fill -> fill.isPhysicalFactReadable() && isRowCopied(fill.getSortAlgorithm());
             case WindowPlan window -> window.getAlgorithm() == WindowPlan.Algorithm.CACHED;
             case JoinPlan join -> index > 0 && isSlaveRowCopied(join.getOrderedInputs().getQuick(index));
-            case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FilterPlan _, FunctionSourcePlan _,
+            case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FilterPlan _, FunctionSourcePlan _, GuardedReadPlan _,
                  HorizonJoinPlan _, LatestByPlan _, LimitPlan _, ProjectPlan _, SampleByPlan _, ScanPlan _,
                  SourceReadPlan _, WindowJoinPlan _ -> false;
         };
@@ -1036,8 +1036,8 @@ public final class PlanToFactoryRules {
                     && LogicalPlans.skipProjects(limit.getChild()) instanceof SortPlan sort
                     && sort.getAlgorithm() != null && sort.getAlgorithm().isInputOrder()
                     ? sort.getChild() : limit.inputAt(index);
-            case DistinctPlan _, DomainReadPlan _, FilterPlan _, FunctionSourcePlan _, HorizonJoinPlan _, ProjectPlan _,
-                 SampleByPlan _, ScanPlan _, SetOperationPlan _, SortPlan _, SourceReadPlan _, WindowJoinPlan _,
+            case DistinctPlan _, DomainReadPlan _, FilterPlan _, FunctionSourcePlan _, GuardedReadPlan _,
+                 HorizonJoinPlan _, ProjectPlan _, SampleByPlan _, ScanPlan _, SetOperationPlan _, SortPlan _, SourceReadPlan _, WindowJoinPlan _,
                  WindowPlan _ -> plan.inputAt(index);
         };
     }
@@ -1062,8 +1062,8 @@ public final class PlanToFactoryRules {
             case JoinPlan join -> index == 0 || isSlaveRereadOnRewind(join.getOrderedInputs().getQuick(index));
             case SetOperationPlan operation -> index == 0 || operation.getOperation().isUnion();
             case AggregatePlan aggregate -> !isRowComputedOnce(aggregate);
-            case DistinctPlan _, DomainReadPlan _, FillPlan _, FilterPlan _, FunctionSourcePlan _, HorizonJoinPlan _,
-                 LatestByPlan _, LimitPlan _, ProjectPlan _, SampleByPlan _, ScanPlan _, SortPlan _, SourceReadPlan _,
+            case DistinctPlan _, DomainReadPlan _, FillPlan _, FilterPlan _, FunctionSourcePlan _, GuardedReadPlan _,
+                 HorizonJoinPlan _, LatestByPlan _, LimitPlan _, ProjectPlan _, SampleByPlan _, ScanPlan _, SortPlan _, SourceReadPlan _,
                  WindowJoinPlan _, WindowPlan _ -> true;
         };
     }

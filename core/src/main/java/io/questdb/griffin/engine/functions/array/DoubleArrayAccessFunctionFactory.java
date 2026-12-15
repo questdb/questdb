@@ -46,6 +46,7 @@ import io.questdb.griffin.engine.functions.constants.DoubleConstant;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
 import io.questdb.std.Misc;
@@ -119,6 +120,22 @@ public class DoubleArrayAccessFunctionFactory implements FunctionFactory {
             return ColumnType.UNDEFINED;
         }
         return resultNDims == 0 ? ColumnType.DOUBLE : ColumnType.encodeArrayType(ColumnType.DOUBLE, resultNDims);
+    }
+
+    /**
+     * NULL when the array is and every index and range is constant, which binding validates.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        if (argValues.getQuick(0) != NullValue.NULL) {
+            return NullValue.UNKNOWN;
+        }
+        for (int i = 1, n = args.size(); i < n; i++) {
+            if (!(args.getQuick(i) instanceof ConstantExpression)) {
+                return NullValue.UNKNOWN;
+            }
+        }
+        return NullValue.NULL;
     }
 
     @Override

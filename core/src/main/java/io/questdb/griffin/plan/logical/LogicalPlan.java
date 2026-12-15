@@ -31,7 +31,7 @@ import io.questdb.griffin.SqlException;
  * Clearing a node releases its own references, never its inputs or expressions.
  */
 public abstract sealed class LogicalPlan implements PlanFactSource
-        permits HorizonJoinPlan, JoinPlan, LeafPlan, SetOperationPlan, UnaryPlan, WindowJoinPlan {
+        permits GuardedReadPlan, HorizonJoinPlan, JoinPlan, LeafPlan, SetOperationPlan, UnaryPlan, WindowJoinPlan {
     public static final int UNSET_DERIVED_PROPERTIES = -1;
     public static final int UNSET_TIMESTAMP_INDEX = Integer.MIN_VALUE;
     private static final PlanVisitor FREEZE_PHYSICAL = plan -> {

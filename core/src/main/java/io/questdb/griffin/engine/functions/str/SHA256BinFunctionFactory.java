@@ -53,6 +53,11 @@ public class SHA256BinFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isNullPropagating() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(int position,
                                 ObjList<Function> args,
                                 IntList argPositions,

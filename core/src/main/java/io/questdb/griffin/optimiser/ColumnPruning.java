@@ -38,6 +38,7 @@ import io.questdb.griffin.plan.logical.ForwardingPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.GroupingPlan;
+import io.questdb.griffin.plan.logical.GuardedReadPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinPlan;
@@ -377,7 +378,7 @@ final class ColumnPruning implements OptimiserPass {
                 }
                 return;
             }
-            case DomainReadPlan _ -> {
+            case DomainReadPlan _, GuardedReadPlan _ -> {
                 return;
             }
             case SourceReadPlan read -> {

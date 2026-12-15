@@ -29,17 +29,21 @@ import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.BindVariableTestSetter;
+import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * A WHERE conjunct on a table that runs before a RIGHT or FULL join filters after that join, where it
@@ -61,6 +65,7 @@ import java.util.regex.Matcher;
  * IS NOT DISTINCT FROM and QuestDB's != as IS DISTINCT FROM.
  */
 public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
+    private static final Pattern OUTER_JOIN = Pattern.compile("(Left|Right|Full) (?:Outer )?Join|Outer Cross Join");
     private static final String X_FULL_JOINS = "FROM t0 CROSS JOIN t1 FULL JOIN t2 ON t2.k = t1.k";
     private static final String X_JOINS = "FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t1.k";
     private static final String Y_JOINS = "FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k";
@@ -183,7 +188,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     BindVarTuple.ok("2024-01-06", "count\n6\n", s -> s.setStr(0, "2024-01-06")),
                     BindVarTuple.ok("NULL", "count\n0\n", s -> s.setStr(0, null))
             );
-            assertBindCounts("SELECT count(*) " + Y_JOINS + " WHERE t0.ts BETWEEN $1 AND $2", true,
+            // BETWEEN rejects NULL whatever the bounds, but STRING binds may not parse
+            assertConditionalBindCounts("SELECT count(*) " + Y_JOINS + " WHERE t0.ts BETWEEN $1 AND $2",
                     BindVarTuple.ok("day", "count\n9\n", s -> {
                         s.setStr(0, "2024-01-05");
                         s.setStr(1, "2024-01-05T23:59:00.000000Z");
@@ -358,7 +364,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 9);
             assertQuery("SELECT a.id, a.ch, b.id FROM a RIGHT JOIN b ON a.id = b.id WHERE a.ch < $1 ORDER BY a.id")
                     .noLeakCheck()
-                    .withPlanContaining("Hash Right Outer Join Light", "Conditional Filter")
+                    .withPlanContaining("Hash Right Outer Join Light")
+                    .withPlanNotContaining("Conditional Filter")
                     .returns(twoRows);
         });
     }
@@ -486,6 +493,38 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCursorComparison() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (k INT, i INT, l LONG, d DOUBLE, st STRING, v VARCHAR, sy SYMBOL, t TIMESTAMP)");
+            execute("""
+                    INSERT INTO a VALUES
+                    (1, 1, 1, 1.0, 'a', 'a', 'a', '2024-01-01'),
+                    (2, 2, 2, 2.0, 'b', 'b', 'b', '2024-01-02'),
+                    (3, 3, 3, 3.0, 'c', 'c', 'c', '2024-01-03'),
+                    (4, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+                    """);
+            execute("CREATE TABLE b (k INT)");
+            execute("INSERT INTO b VALUES (1), (2), (3), (4), (9)");
+            // the sub-query returns the value of the second row, NULL, or no row, which compares as NULL
+            for (String column : new String[]{"i", "l", "d", "st", "v", "sy", "t"}) {
+                for (String operator : new String[]{"=", "!=", "<", "<=", ">", ">="}) {
+                    for (String filter : new String[]{"k = 2", "k = 4", "k = 5"}) {
+                        final String value = "(SELECT " + column + " FROM a WHERE " + filter + ")";
+                        for (String join : new String[]{"RIGHT", "FULL"}) {
+                            final String joins = " FROM a " + join + " JOIN b ON b.k = a.k";
+                            assertSqlCursors(
+                                    "SELECT ak, bk FROM (SELECT a.k ak, b.k bk, a." + column + joins + " LIMIT 1_000_000_000) WHERE "
+                                            + column + ' ' + operator + ' ' + value + " ORDER BY ak, bk",
+                                    "SELECT a.k ak, b.k bk" + joins + " WHERE a." + column + ' ' + operator + ' ' + value + " ORDER BY ak, bk"
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testDataShapes() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
@@ -548,14 +587,16 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
     public void testErrors() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            // 'abc' is no INT, so c = 'abc' is false on every row, the NULL row included, and the scan
-            // of t0 becomes empty
+            // 'abc' is no INT, so c = 'abc' is false on every row, the NULL row included, and the joins are
+            // empty
             assertQuery("SELECT count(*) " + Y_JOINS + " WHERE t0.c = 'abc'")
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
-                    .withPlanContaining("Hash Join Light", "Empty table")
-                    .withPlanNotContaining("Filter filter: false")
+                    .withPlan("""
+                            Count
+                                Empty table
+                            """)
                     .returns("count\n0\n");
             // the regex does not compile, so no copy is made and the error is the one that the
             // post-join filter reports, at the pattern
@@ -638,6 +679,86 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             } finally {
                 sqlExecutionContext.setJitMode(callerJitMode);
                 sqlExecutionContext.setParallelFilterEnabled(configuration.isSqlParallelFilterEnabled());
+            }
+        });
+    }
+
+    @Test
+    public void testExpressionShapes() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (id INT, x INT, y INT, flag BOOLEAN, b BYTE, sh SHORT, s STRING, ts TIMESTAMP)");
+            execute("INSERT INTO a VALUES (1, 10, 20, true, 1::BYTE, 1::SHORT, 'abc', '2024-01-01')");
+            execute("CREATE TABLE b (id INT, k INT)");
+            execute("INSERT INTO b VALUES (1, 10), (2, 20)");
+            final String matched = "id\tk\n1\t10\n";
+            final String unmatched = "id\tk\nnull\t20\n";
+            final String both = "id\tk\n1\t10\nnull\t20\n";
+            final String none = "id\tk\n";
+            // {predicate, rows, the join after the reduction}
+            final String[][] cases = {
+                    {"a.x IN (1, 2 + 8, 3 + 4)", matched, ""},
+                    {"a.x IN (1, 2 + 8, NULL)", both, "Right"},
+                    {"a.x NOT IN (1, 2)", both, "Right"},
+                    {"a.x > (1 + 8)", matched, ""},
+                    {"a.x + 1 = abs(11)", matched, ""},
+                    {"(a.x + 1) > length('abc')", matched, ""},
+                    {"dateadd('s', 1, a.ts) < now()", matched, ""},
+                    {"a.x = CASE WHEN 1 = 2 THEN 5 ELSE 10 END", matched, ""},
+                    {"CASE WHEN a.x = 10 THEN 1 ELSE 0 END = 0", unmatched, "Right"},
+                    {"CASE WHEN a.x = 10 THEN 1 ELSE 0 END = 1", matched, ""},
+                    {"CASE WHEN a.x >= (SELECT k FROM b LIMIT 1) THEN 1 ELSE 0 END > 0", matched, "Right"},
+                    {"(a.x >= (SELECT k FROM b LIMIT 1)) OR a.x = 10", matched, "Right"},
+                    {"coalesce(a.x, 1_000) BETWEEN (1 + 0) AND (2_000 + 0)", both, "Right"},
+                    {"coalesce(a.x, 0) BETWEEN 1 AND 2_000", matched, ""},
+                    {"md5(a.s) IS NOT NULL AND sha256(a.s) IS NOT NULL", matched, ""},
+                    {"a.flag = false AND a.b = 0 AND a.sh = 0", unmatched, "Right"},
+                    {"a.flag = true", matched, ""},
+                    {"a.x > 0 AND a.y = 21", none, ""},
+            };
+            for (String[] testCase : cases) {
+                final String sql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE " + testCase[0] + " ORDER BY k";
+                Assert.assertEquals(sql, testCase[2], outerJoinsOf(sql));
+                assertQuery(sql).noLeakCheck().inferRandomAccess().sizeMayVary().returns(testCase[1]);
+            }
+            final String prefix = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.id WHERE ";
+            assertExceptionNoLeakCheck(prefix + "a.flag = ('a' ~ '[')", 75, "Unclosed character class");
+            assertExceptionNoLeakCheck(prefix + "a.s ~ '['", 65, "Unclosed character class");
+            assertExceptionNoLeakCheck(prefix + "a.x + 1", 62, "boolean expression expected");
+        });
+    }
+
+    @Test
+    public void testFallibleBindVariables() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final String error = "inconvertible value: `bad` [STRING -> INT]";
+            // t1 5 matches no row of t0, so c and k are NULL in its row
+            for (String join : new String[]{"RIGHT", "FULL"}) {
+                final String sql = "SELECT t0.c, t0.k, t1.k k1 FROM t0 " + join + " JOIN t1 ON t1.k = t0.k WHERE t0.c = $1 AND t0.k = $2 ORDER BY t0.k";
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "1");
+                bindVariableService.setStr(1, "0");
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .assertBinds(cases(
+                                bindStrings("1", "0", "c\tk\tk1\n1\t0\t0\n"),
+                                BindVarTuple.fails("bad, 0", error, s -> {
+                                    s.setStr(0, "bad");
+                                    s.setStr(1, "0");
+                                }),
+                                bindStrings("2", "1", "c\tk\tk1\n2\t1\t1\n"),
+                                BindVarTuple.fails("1, bad", error, s -> {
+                                    s.setStr(0, "1");
+                                    s.setStr(1, "bad");
+                                }),
+                                BindVarTuple.fails("bad, bad", error, s -> {
+                                    s.setStr(0, "bad");
+                                    s.setStr(1, "bad");
+                                }),
+                                bindStrings(null, null, "c\tk\tk1\nnull\tnull\t5\n"),
+                                bindStrings("1", null, "c\tk\tk1\n"),
+                                bindStrings("1", "0", "c\tk\tk1\n1\t0\t0\n")
+                        ));
             }
         });
     }
@@ -927,6 +1048,54 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNullExtendedRowsDroppedBeforeLaterOuterJoinForBindVariable() throws Exception {
+        assertMemoryLeak(() -> {
+            // the first join NULL-extends the 500 rows of m whose id is below those of l, and r holds 500 rows with a
+            // NULL id, which match all of them as NULL = NULL
+            execute("CREATE TABLE l (id INT, k INT)");
+            execute("INSERT INTO l SELECT (1_000 + x)::INT, (x % 5)::INT FROM long_sequence(20)");
+            execute("CREATE TABLE m (id INT)");
+            execute("INSERT INTO m SELECT x::INT FROM long_sequence(500)");
+            execute("INSERT INTO m VALUES (2_000)");
+            execute("CREATE TABLE r (id INT)");
+            execute("INSERT INTO r SELECT NULL::INT FROM long_sequence(500)");
+            execute("INSERT INTO r VALUES (1), (1_001)");
+            // k = 1 holds on l 1001, 1006, 1011 and 1016, of which r holds 1001, and k = 2 on four rows r does not hold;
+            // k = NULL holds on the 500 * 500 rows joined on NULL = NULL and on r 1, which the last join NULL-extends
+            final String[] joins = {"RIGHT", "FULL"};
+            final int[][] expected = {{1, 0, 250_001}, {4, 4, 250_001}};
+            final int[] values = {1, 2, Numbers.INT_NULL};
+            for (int j = 0; j < joins.length; j++) {
+                final String sql = "SELECT l.id FROM l " + joins[j] + " JOIN m ON l.id < m.id " + joins[j] + " JOIN r ON l.id = r.id WHERE l.k = $1";
+                bindVariableService.clear();
+                bindVariableService.setInt(0, 1);
+                try (
+                        RecordCursorFactory factory = select(sql);
+                        SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1)
+                ) {
+                    for (int pass = 0; pass < 2; pass++) {
+                        for (int v = 0; v < values.length; v++) {
+                            bindVariableService.setInt(0, values[v]);
+                            final CountingSqlExecutionCircuitBreaker breaker = new CountingSqlExecutionCircuitBreaker(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+                            context.with(sqlExecutionContext.getSecurityContext(), bindVariableService, null, -1, breaker);
+                            int rows = 0;
+                            try (RecordCursor cursor = factory.getCursor(context)) {
+                                while (cursor.hasNext()) {
+                                    rows++;
+                                }
+                            }
+                            final String message = sql + ", $1 = " + values[v];
+                            Assert.assertEquals(message, expected[j][v], rows);
+                            // 20 * 501 pairs of the first join and the rows of each input, not the 250_000 pairs of NULLs
+                            Assert.assertTrue(message + ": " + breaker.getCheckCount(), values[v] == Numbers.INT_NULL || breaker.getCheckCount() < 30_000);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testNullingJoinBeforeLastFilteredForBindVariable() throws Exception {
         // t0.c > $1 is false on the NULL row of t0 for every value of $1, so it filters after the RIGHT join
         // of t1 as well. For 0: (r1, 0) with t3 row 1 and (r2, 1) with t3 row 2. For 1: (r2, 1) only. For
@@ -968,10 +1137,10 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             createNullKeyTable();
             final String joins = "FROM t0 RIGHT JOIN t1 ON t1.k = t0.k RIGHT JOIN t3 ON t3.k = t0.c";
             final String afterFirstJoin = """
+                        Hash Join Light
+                          condition: t3.k=t0.c
                             Hash Join Light
-                              condition: t3.k=t0.c
-                                Hash Join Light
-                                  condition: t1.k=t0.k
+                              condition: t1.k=t0.k
                     """;
             assertQuery("SELECT count(*) FROM (SELECT t0.c, t3.k k3 " + joins + ") WHERE c > 0")
                     .noLeakCheck()
@@ -1003,8 +1172,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables();
             createNullKeyTable();
-            // the copies of t0.c > 0 and t2.k > 0 filter the scans of t0 and t2, and one copy filters after
-            // the RIGHT join of t1, which NULL-extends both tables: r1 and r2, each with t2 rows 1, 2 and 9
+            // t0.c > 0 and t2.k > 0 filter the scans of t0 and t2 alone, as every outer join is reduced: r1 and
+            // r2, each with t2 rows 1, 2 and 9
             assertQuery("SELECT count(*) FROM t0 CROSS JOIN t2 RIGHT JOIN t1 ON t1.k = t0.k RIGHT JOIN t3 ON t3.k = t0.c"
                     + " WHERE t0.c > 0 AND t2.k > 0")
                     .noLeakCheck()
@@ -1014,8 +1183,9 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                             """
                                         Hash Join Light
                                           condition: t3.k=t0.c
-                                            Hash Join Light
-                                              condition: t1.k=t0.k
+                                            Cross Join
+                                                Hash Join Light
+                                                  condition: t1.k=t0.k
                                     """,
                             "filter: 0<c\n",
                             "filter: 0<k\n"
@@ -1109,14 +1279,16 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
-                    .withPlanContaining("""
-                                Filter filter: t2.k<5
-                                    Hash Join Light
-                                      condition: t2.k=t1.k
+                    .withPlanContaining(
+                            """
                                         Hash Join Light
-                                          condition: t1.k=t0.k
-                            """)
-                    .withPlanNotContaining("Filter filter: 0<t0.c")
+                                          condition: t2.k=t1.k
+                                            Hash Join Light
+                                              condition: t1.k=t0.k
+                                    """,
+                            "filter: k<5\n"
+                    )
+                    .withPlanNotContaining("Filter filter: 0<t0.c", "Filter filter: t2.k<5")
                     .returns("count\n2\n");
             // neither a CROSS join between the RIGHT joins nor the last join, keyed on the CROSS join, matches
             // on t0: (r1, 0), (r2, 1) and the NULL row of t1 row 5 with each t2 row, of which t3 rows 1 and 2
@@ -1325,16 +1497,17 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                             """)
                     .withPlanNotContaining("Filter filter: 0<t0.c")
                     .returns("count\n2\n");
-            // a non-equi RIGHT join of t1 runs as a nested loop: after the copy, t1 row 1 matches r1 and t1 row
-            // 5 matches r1, r2 and r4, and t3 rows 1 and 2 match all four rows
+            // a non-equi RIGHT join of t1 runs as an INNER join does: t1 row 1 matches r1 and t1 row 5 matches
+            // r1, r2 and r4, and t3 rows 1 and 2 match all four rows
             assertQuery("SELECT count(*) FROM t0 RIGHT JOIN t1 ON t1.k > t0.k RIGHT JOIN t3 ON t3.k = t0.c WHERE t0.c > 0")
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("""
-                                        Filter filter: 0<t0.c
-                                            Nested Loop Right Join
-                                              filter: t0.k<t1.k
+                                    Filter filter: t0.k<t1.k
+                                        Cross Join
+                                            Async JIT Filter workers: 1
+                                              filter: 0<c
                             """)
                     .returns("count\n4\n");
             // the condition of the last join beside its key reads t0, which the RIGHT join of t1 NULL-extends:
@@ -1353,15 +1526,14 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                             """)
                     .withPlanNotContaining("Filter filter: 0<t0.c")
                     .returns("count\n2\n");
-            // a non-equi last join runs as a nested loop after the RIGHT join of t1: t3 row 2 matches (r1, 0)
+            // a non-equi last join runs as an INNER join does too: t3 row 2 matches (r1, 0)
             assertQuery("SELECT count(*) FROM t0 RIGHT JOIN t1 ON t1.k = t0.k RIGHT JOIN t3 ON t3.k > t0.c WHERE t0.c > 0")
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("""
-                                Filter filter: 0<t0.c
-                                    Nested Loop Right Join
-                                      filter: t0.c<t3.k
+                                Filter filter: t0.c<t3.k
+                                    Cross Join
                                         Hash Join Light
                                           condition: t1.k=t0.k
                             """)
@@ -1373,7 +1545,9 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("""
-                                    Cross Join
+                                Cross Join
+                                    Hash Join Light
+                                      condition: t3.k=t0.c
                                         Hash Join Light
                                           condition: t1.k=t0.k
                             """)
@@ -1490,6 +1664,64 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOuterJoinsReduced() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            createNullKeyTable();
+            // {joins, predicate, the outer joins the plan keeps, from the top}
+            final String[][] cases = {
+                    {"t0 RIGHT JOIN t1 ON t1.k = t0.k", "t0.c = 1", ""},
+                    {"t0 RIGHT JOIN t1 ON t1.k = t0.k", "t1.k = 1", "Right"},
+                    {"t0 LEFT JOIN t1 ON t1.k = t0.k", "t1.k = 1", ""},
+                    {"t0 LEFT JOIN t1 ON t1.k = t0.k", "t0.c = 1", "Left"},
+                    {"t0 FULL JOIN t1 ON t1.k = t0.k", "t0.c = 1", "Left"},
+                    {"t0 FULL JOIN t1 ON t1.k = t0.k", "t1.k = 1", "Right"},
+                    {"t0 FULL JOIN t1 ON t1.k = t0.k", "t0.c = 1 AND t1.k = 0", ""},
+                    // a conjunct over both sides
+                    {"t0 FULL JOIN t1 ON t1.k = t0.k", "t0.c + t1.k = 3", ""},
+                    {"t0 FULL JOIN t1 ON t1.k = t0.k", "t0.c > t1.k", ""},
+                    {"t0 FULL JOIN t1 ON t1.k = t0.k", "coalesce(t0.c, t1.k) = 1", "Full"},
+                    {"t0 FULL JOIN t1 ON t1.k = t0.k", "t0.c = t1.k", "Full"},
+                    // a residual of the ON clause, over both sides or over one
+                    {"t0 RIGHT JOIN t1 ON t1.k = t0.k AND t1.k < t0.c", "t0.c = 1", ""},
+                    {"t0 RIGHT JOIN t1 ON t1.k = t0.k AND t0.s = 'a'", "t0.c = 1", ""},
+                    {"t0 FULL JOIN t1 ON t1.k = t0.k AND t1.k < t0.c", "t0.c = 1", "Left"},
+                    {"t0 FULL JOIN t1 ON t1.k = t0.k AND t1.k < t0.c", "t1.k = 0", "Right"},
+                    // no key, and no condition
+                    {"t0 RIGHT JOIN t1 ON t1.k > t0.k", "t0.c = 1", ""},
+                    {"t0 FULL JOIN t1 ON t1.k > t0.k", "t0.c = 1 AND t1.k = 5", ""},
+                    {"t0 LEFT JOIN t1 ON t1.k > t0.k", "t1.k = 5", ""},
+                    {"t0 LEFT JOIN t1 ON true", "t0.c = 1", "Cross"},
+                    {"t0 LEFT JOIN t1 ON true", "t1.k = 1", ""},
+                    {"t0 RIGHT JOIN t1 ON true", "t0.c = 1", ""},
+                    {"t0 FULL JOIN t1 ON true", "t0.c = 1 AND t1.k = 1", ""},
+                    // several joins
+                    {"t0 RIGHT JOIN t1 ON t1.k = t0.k RIGHT JOIN t2 ON t2.k = t1.k", "t0.c = 1", ""},
+                    {"t0 RIGHT JOIN t1 ON t1.k = t0.k RIGHT JOIN t2 ON t2.k = t1.k", "t1.k = 1", "Right"},
+                    {"t0 LEFT JOIN t1 ON t1.k = t0.k LEFT JOIN t2 ON t2.k = t1.k", "t2.k = 1", "Left"},
+                    {"t0 FULL JOIN t1 ON t1.k = t0.k FULL JOIN t3 ON t3.k = t0.c", "t0.c = 1", "Left,Left"},
+                    // NULL equals NULL, so the key of a later join keeps the rows the first NULL-extends
+                    {"t0 RIGHT JOIN t1 ON t1.k = t0.k JOIN t3 ON t3.k = t0.c", "t1.k > 0", "Right"},
+            };
+            for (String[] testCase : cases) {
+                final String columns = testCase[0].contains("t2 ") ? "t0.c, t0.k, t1.k k1, t2.k k2"
+                        : testCase[0].contains("t3 ") ? "t0.c, t0.k, t1.k k1, t3.k k2" : "t0.c, t0.k, t1.k k1, 0 k2";
+                final String fenced = "(SELECT " + columns + " FROM " + testCase[0] + " LIMIT 1_000_000_000) WHERE "
+                        + testCase[1].replace("t0.", "").replace("t1.k", "k1").replace("t2.k", "k2");
+                final String sql = "SELECT " + columns + " FROM " + testCase[0] + " WHERE " + testCase[1] + " ORDER BY 1, 2, 3, 4";
+                Assert.assertEquals(sql, testCase[2], outerJoinsOf(sql));
+                assertSqlCursors("SELECT * FROM " + fenced + " ORDER BY 1, 2, 3, 4", sql);
+                // the filter over a sub-query and over a CTE
+                final String filter = " WHERE " + testCase[1].replace("t0.", "").replace("t1.k", "k1").replace("t2.k", "k2") + " ORDER BY 1, 2, 3, 4";
+                final String subQuery = "SELECT * FROM (SELECT " + columns + " FROM " + testCase[0] + ')' + filter;
+                Assert.assertEquals(subQuery, testCase[2], outerJoinsOf(subQuery));
+                assertSqlCursors(sql, subQuery);
+                assertSqlCursors(sql, "WITH j AS (SELECT " + columns + " FROM " + testCase[0] + ") SELECT * FROM j" + filter);
+            }
+        });
+    }
+
+    @Test
     public void testPageFrames() throws Exception {
         // more t0 rows than one page frame; a conjunct false on NULL drops every NULL row, so the
         // RIGHT join returns the rows of the INNER join
@@ -1515,6 +1747,103 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             execute("ALTER TABLE t0 CONVERT PARTITION TO PARQUET LIST '2024-01-05'");
             assertIntervalScanCount("SELECT count(*) " + X_JOINS + " WHERE t0.ts IN '2024-01-05'", 6);
             assertIntervalScanCount("SELECT count(*) " + X_FULL_JOINS + " WHERE t0.ts IN '2024-01-05'", 9);
+        });
+    }
+
+    @Test
+    public void testReducedJoinOnTimestampsOfTwoPrecisions() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (c INT, ts TIMESTAMP)");
+            execute("INSERT INTO a VALUES (1, '2024-01-01T00:00:00.000001Z'), (2, '2024-01-02T00:00:00.000000Z'), (1, NULL)");
+            execute("CREATE TABLE b (v INT, ts TIMESTAMP_NS)");
+            execute("""
+                    INSERT INTO b VALUES
+                    (10, '2024-01-01T00:00:00.000001000Z'),
+                    (11, '2024-01-01T00:00:00.000001001Z'),
+                    (20, '2024-01-02T00:00:00.000000000Z'),
+                    (30, NULL)
+                    """);
+            for (String join : new String[]{"RIGHT", "FULL", "INNER"}) {
+                final String sql = "SELECT a.c, b.v FROM a " + join + " JOIN b ON a.ts = b.ts WHERE a.c = 1 AND b.v > 0 ORDER BY b.v";
+                Assert.assertEquals(sql, "", outerJoinsOf(sql));
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("""
+                                c\tv
+                                1\t10
+                                1\t30
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testReducedJoinProvidesNoTimestamp() throws Exception {
+        // which query has a designated timestamp follows from the text, not from what a conjunct lets the plan do
+        assertMemoryLeak(() -> {
+            createTables();
+            final String joins = " FROM t0 RIGHT JOIN t1 ON t1.k = t0.k WHERE t0.c = 1";
+            Assert.assertEquals("", outerJoinsOf("SELECT t0.ts" + joins));
+            try (RecordCursorFactory factory = select("SELECT t0.ts, t1.k" + joins)) {
+                Assert.assertEquals(-1, factory.getMetadata().getTimestampIndex());
+            }
+            assertQuery("SELECT t0.ts, count()" + joins + " SAMPLE BY 1d ALIGN TO FIRST OBSERVATION")
+                    .noLeakCheck()
+                    .failsWith("TIMESTAMP column is required but not provided");
+            assertQuery("SELECT t0.ts, t1.k" + joins)
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .returns("""
+                            ts\tk
+                            2024-01-05T01:00:00.000000Z\t0
+                            """);
+        });
+    }
+
+    @Test
+    public void testReducedJoinUnderFunctionsOfVariableSize() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (id INT, s STRING, j VARCHAR, arr DOUBLE[])");
+            execute("""
+                    INSERT INTO a VALUES
+                    (1, 'abc', '{"n": 5, "t": "x"}', ARRAY[3.0, 1.0]),
+                    (2, NULL, NULL, NULL)
+                    """);
+            execute("CREATE TABLE b (id INT)");
+            execute("INSERT INTO b VALUES (1), (2), (3)");
+            for (String predicate : new String[]{
+                    "regexp_replace(a.s, 'b', 'x') = 'axc'",
+                    "json_extract(a.j, '$.t') = 'x'",
+                    "json_extract(a.j, '$.n')::INT = 5",
+                    "array_sort(a.arr)[1] = 1.0",
+                    "md5(a.s) = '900150983cd24fb0d6963f7d28e17f72'"
+            }) {
+                final String sql = "SELECT a.id, b.id id1 FROM a RIGHT JOIN b ON b.id = a.id WHERE " + predicate;
+                Assert.assertEquals(sql, "", outerJoinsOf(sql));
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("""
+                                id\tid1
+                                1\t1
+                                """);
+            }
+            // a bind variable may be NULL, so the join stays and only the comparison over it takes a copy of the filter
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            bindVariableService.setStr(1, "axc");
+            assertQuery("SELECT a.id, b.id id1 FROM a RIGHT JOIN b ON b.id = a.id WHERE a.id = $1 AND regexp_replace(a.s, 'b', 'x') = $2")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .withPlanContaining("Hash Right Outer Join", "Conditional Filter guard: null=$0::int", "filter: id=$0::int")
+                    .returns("""
+                            id\tid1
+                            1\t1
+                            """);
         });
     }
 
@@ -1681,9 +2010,9 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             createTables();
             final String sql = "SELECT count(*) FROM (SELECT t0.c, t0.ts " + X_JOINS + ") WHERE c != 1 AND ts IN '2024-01-05'";
             assertCount(sql, 4);
-            final String belowJoin = planBelowCrossJoin(sql);
-            Assert.assertTrue(belowJoin, belowJoin.contains("filter: c!=1\n"));
-            Assert.assertTrue(belowJoin, belowJoin.contains("Interval forward scan on: t0"));
+            final String belowJoins = plansBelowJoins(sql);
+            Assert.assertTrue(belowJoins, belowJoins.contains("filter: c!=1\n"));
+            Assert.assertTrue(belowJoins, belowJoins.contains("Interval forward scan on: t0"));
         });
     }
 
@@ -1710,10 +2039,10 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
         // conjunct stays above the join only
         assertMemoryLeak(() -> {
             createTables();
-            final String belowJoin = planBelowCrossJoin("SELECT count(*) FROM (SELECT t0.c, t0.k, t0.ts " + Y_JOINS
+            final String belowJoins = plansBelowJoins("SELECT count(*) FROM (SELECT t0.c, t0.k, t0.ts " + Y_JOINS
                     + ") WHERE c = 1 AND k < rnd_int(0, 2, 0)");
-            Assert.assertTrue(belowJoin, belowJoin.contains("filter: c=1\n"));
-            Assert.assertFalse(belowJoin, belowJoin.contains("rnd_int"));
+            Assert.assertTrue(belowJoins, belowJoins.contains("filter: c=1\n"));
+            Assert.assertFalse(belowJoins, belowJoins.contains("rnd_int"));
         });
     }
 
@@ -1908,9 +2237,40 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
         // conjunct stays above the join only
         assertMemoryLeak(() -> {
             createTables();
-            final String belowJoin = planBelowCrossJoin("SELECT count(*) " + Y_JOINS + " WHERE t0.c = 1 AND t0.k < rnd_int(0, 2, 0)");
-            Assert.assertTrue(belowJoin, belowJoin.contains("filter: c=1\n"));
-            Assert.assertFalse(belowJoin, belowJoin.contains("rnd_int"));
+            final String belowJoins = plansBelowJoins("SELECT count(*) " + Y_JOINS + " WHERE t0.c = 1 AND t0.k < rnd_int(0, 2, 0)");
+            Assert.assertTrue(belowJoins, belowJoins.contains("filter: c=1\n"));
+            Assert.assertFalse(belowJoins, belowJoins.contains("rnd_int"));
+        });
+    }
+
+    @Test
+    public void testUnstableConjunctRunsBeforeFallibleOnes() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE l (id INT, s STRING, v INT)");
+            execute("INSERT INTO l VALUES (1, '200', 1), (2, 'bad', 1), (3, NULL, 1), (4, '300', 0)");
+            execute("CREATE TABLE r (id INT)");
+            execute("INSERT INTO r VALUES (1), (2), (3), (4), (9)");
+            final String expected = """
+                    id\ts
+                    1\t200
+                    """;
+            final String[] joins = {"l RIGHT JOIN r ON l.id = r.id", "r LEFT JOIN l ON l.id = r.id", "l FULL JOIN r ON l.id = r.id"};
+            // each is true for l 1 and for l 4 alone, and a row of 'bad' fails s > 100
+            final String[] unstableFilters = {"(l.id IN (1, 4) OR rnd_int(1, 2, 0) = 99)", "(l.id IN (1, 4) OR systimestamp() < 0)", "(l.id IN (1, 4) OR r.id = rnd_int(100, 200, 0))"};
+            for (String join : joins) {
+                for (String unstable : unstableFilters) {
+                    final String[] queries = {
+                            "SELECT id, s FROM (SELECT l.id, l.s, l.v FROM " + join + " WHERE " + unstable + ") WHERE s > 100 AND v = 1",
+                            "SELECT l.id, l.s FROM " + join + " WHERE " + unstable + " AND l.s > 100 AND l.v = 1",
+                    };
+                    for (String sql : queries) {
+                        assertQuery(sql).noLeakCheck().noRandomAccess().returns(expected);
+                        // v = 1 fails on no value, so it still filters the scan
+                        assertQuery(sql).noLeakCheck().assertsPlanContaining("v=1");
+                        assertQuery(sql).noLeakCheck().assertsPlanNotContaining("l.v=1");
+                    }
+                }
+            }
         });
     }
 
@@ -2012,8 +2372,7 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                 typeCase("x = 'a'", true, false),
                 typeCase("x != 'a'", false, true),
                 typeCase("x < 'z'", true, false),
-                // CHAR '\0' throws ImplicitCastException when widened to numeric (e.g. INT bind): runtime-guarded
-                new TypeCase("x > $1", true, false, ScanFilterMode.CONDITIONAL, s -> s.setChar(0, '0'))
+                typeCase("x > $1", true, false, s -> s.setChar(0, '0'))
         );
         for (String timestampType : new String[]{"TIMESTAMP", "TIMESTAMP_NS"}) {
             final boolean isNano = "TIMESTAMP_NS".equals(timestampType);
@@ -2125,23 +2484,23 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                 .returns("count\n" + expectedCount + "\n");
     }
 
-    // The scan of a table before the RIGHT/FULL join carries a filter when the plan below the CROSS
-    // join, which holds the scans of t0 and t1, filters or narrows to intervals
+    // The scan of a table before the RIGHT/FULL join carries a filter when a plan below the joins filters or
+    // narrows to intervals
     private static void assertScanFiltered(String sql, boolean isScanFiltered) throws SqlException {
         assertScanFiltered(sql, isScanFiltered ? ScanFilterMode.UNCONDITIONAL : ScanFilterMode.NONE);
     }
 
     private static void assertScanFiltered(String sql, ScanFilterMode mode) throws SqlException {
-        final String belowJoin = planBelowCrossJoin(sql);
-        final boolean hasConditional = belowJoin.contains("Conditional Filter");
-        final boolean hasFilterOrInterval = belowJoin.contains("ilter") || belowJoin.contains("Interval");
+        final String belowJoins = plansBelowJoins(sql);
+        final boolean hasConditional = isConditional(belowJoins);
+        final boolean hasFilterOrInterval = belowJoins.contains("ilter") || belowJoins.contains("Interval");
         switch (mode) {
-            case NONE -> Assert.assertFalse(sql + '\n' + belowJoin, hasFilterOrInterval);
+            case NONE -> Assert.assertFalse(sql + '\n' + belowJoins, hasFilterOrInterval);
             case UNCONDITIONAL -> {
-                Assert.assertTrue(sql + '\n' + belowJoin, hasFilterOrInterval);
-                Assert.assertFalse(sql + '\n' + belowJoin, hasConditional);
+                Assert.assertTrue(sql + '\n' + belowJoins, hasFilterOrInterval);
+                Assert.assertFalse(sql + '\n' + belowJoins, hasConditional);
             }
-            case CONDITIONAL -> Assert.assertTrue(sql + '\n' + belowJoin, hasConditional);
+            case CONDITIONAL -> Assert.assertTrue(sql + '\n' + belowJoins, hasConditional);
         }
     }
 
@@ -2201,9 +2560,9 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
             case NONE -> Assert.assertFalse(sql + '\n' + belowJoin, belowJoin.contains("ilter"));
             case UNCONDITIONAL -> {
                 Assert.assertTrue(sql + '\n' + belowJoin, belowJoin.contains("ilter"));
-                Assert.assertFalse(sql + '\n' + belowJoin, belowJoin.contains("Conditional Filter"));
+                Assert.assertFalse(sql + '\n' + belowJoin, isConditional(belowJoin));
             }
-            case CONDITIONAL -> Assert.assertTrue(sql + '\n' + belowJoin, belowJoin.contains("Conditional Filter"));
+            case CONDITIONAL -> Assert.assertTrue(sql + '\n' + belowJoin, isConditional(belowJoin));
         }
     }
 
@@ -2249,6 +2608,13 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                 throw new AssertionError(description + ": " + e.getMessage(), e);
             }
         }
+    }
+
+    private static BindVarTuple bindStrings(String first, String second, String expected) {
+        return BindVarTuple.ok(first + ", " + second, expected, s -> {
+            s.setStr(0, first);
+            s.setStr(1, second);
+        });
     }
 
     private static ObjList<BindVarTuple> cases(BindVarTuple... cases) {
@@ -2308,6 +2674,14 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
         createJoinedTables();
     }
 
+    private static int indent(String line) {
+        int indent = 0;
+        while (indent < line.length() && line.charAt(indent) == ' ') {
+            indent++;
+        }
+        return indent;
+    }
+
     private static void insertT0Rows() throws SqlException {
         execute("""
                 INSERT INTO t0 VALUES
@@ -2318,17 +2692,25 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                 """);
     }
 
-    // The plan from the CROSS join down, which holds the scans of t0 and t1
-    private static String planBelowCrossJoin(String sql) throws SqlException {
-        sink.clear();
-        printSql("EXPLAIN " + sql);
-        final String plan = sink.toString();
-        final int crossJoin = plan.indexOf("Cross Join");
-        Assert.assertTrue(plan, crossJoin > 0);
-        return plan.substring(crossJoin);
+    // A filter over the scan of a table picks between two plans of the scan; one over a sub-query picks whether it
+    // filters
+    private static boolean isConditional(String belowJoins) {
+        return belowJoins.contains("Conditional Filter") || belowJoins.contains(" unless ");
     }
 
-    // The plan from the RIGHT or FULL join (which codegen may downgrade to INNER or LEFT) down,
+    // The kinds of the outer joins of the plan, from the top
+    private static String outerJoinsOf(String sql) throws SqlException {
+        sink.clear();
+        printSql("EXPLAIN " + sql);
+        final StringBuilder joins = new StringBuilder();
+        final Matcher matcher = OUTER_JOIN.matcher(sink);
+        while (matcher.find()) {
+            joins.append(joins.isEmpty() ? "" : ",").append(matcher.group(1) != null ? matcher.group(1) : "Cross");
+        }
+        return joins.toString();
+    }
+
+    // The plan from the RIGHT or FULL join (which the optimiser may reduce to INNER or LEFT) down,
     // which holds the scans of the tables of s and of r.
     private static String planBelowOuterJoin(String sql) throws SqlException {
         sink.clear();
@@ -2337,6 +2719,34 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
         final int outerJoin = plan.indexOf("condition: r.k=s.k");
         Assert.assertTrue(plan, outerJoin > 0);
         return plan.substring(outerJoin);
+    }
+
+    // The operators of the plan that read one table each, which are the inputs of its joins: the joins, what is
+    // above them and the filter that empties t0 when t1 has no rows are left out
+    private static String plansBelowJoins(String sql) throws SqlException {
+        sink.clear();
+        printSql("EXPLAIN " + sql);
+        final String[] lines = sink.toString().split("\n");
+        final StringBuilder plans = new StringBuilder();
+        int joinIndent = -1;
+        boolean hasJoin = false;
+        for (int i = 0; i < lines.length; i++) {
+            final int indent = indent(lines[i]);
+            if (lines[i].contains("Join")) {
+                hasJoin = true;
+                joinIndent = indent;
+                continue;
+            }
+            boolean isAboveJoin = false;
+            for (int j = i + 1; j < lines.length && indent(lines[j]) > indent && !isAboveJoin; j++) {
+                isAboveJoin = lines[j].contains("Join");
+            }
+            if (!isAboveJoin && indent != joinIndent + 2 && !lines[i].contains("Filter filter: exists(")) {
+                plans.append(lines[i].trim()).append('\n');
+            }
+        }
+        Assert.assertTrue(sink.toString(), hasJoin);
+        return plans.toString();
     }
 
     private static TypeCase typeCase(String predicate, boolean isValueKept, boolean isNullKept) {

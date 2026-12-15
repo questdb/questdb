@@ -37,6 +37,7 @@ import io.questdb.griffin.plan.logical.DomainReadPlan;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.ForwardingPlan;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
+import io.questdb.griffin.plan.logical.GuardedReadPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinKey;
@@ -664,6 +665,7 @@ final class DecorrelationContext implements Mutable {
             case WindowJoinPlan windowJoin -> windowJoin.deriveOutput(tmpSchema);
             case HorizonJoinPlan horizon -> horizon.deriveOutput(tmpSchema);
             case WindowPlan window -> window.deriveOutput(tmpSchema);
+            case GuardedReadPlan read -> read.deriveOutput();
             case AggregatePlan _, DomainReadPlan _, FunctionSourcePlan _, JoinPlan _, ProjectPlan _,
                  SampleByPlan _, ScanPlan _, SetOperationPlan _, SourceReadPlan _ -> {
             }

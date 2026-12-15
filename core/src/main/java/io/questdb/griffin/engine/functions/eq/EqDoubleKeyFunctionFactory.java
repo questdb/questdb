@@ -25,14 +25,18 @@
 package io.questdb.griffin.engine.functions.eq;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 
 /**
  * Compares two FLOAT or two DOUBLE values the way a join key compares them: by their bits. The planner
@@ -41,6 +45,15 @@ import io.questdb.std.ObjList;
  */
 public class EqDoubleKeyFunctionFactory implements FunctionFactory {
     public static final String NAME = "__double_key_eq";
+
+    /**
+     * False when one argument alone is NULL; two NULLs may hold the bits of different NaNs.
+     */
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        final int value = NullValue.equality(args, argValues, ColumnType.UNDEFINED);
+        return value == NullValue.TRUE ? NullValue.UNKNOWN : value;
+    }
 
     @Override
     public String getSignature() {

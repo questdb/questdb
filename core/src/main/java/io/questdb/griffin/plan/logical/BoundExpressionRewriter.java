@@ -33,6 +33,8 @@ import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
+import io.questdb.griffin.engine.functions.bool.EagerAndFunctionFactory;
+import io.questdb.griffin.engine.functions.bool.GuardedFilterFunctionFactory;
 import io.questdb.std.BitSet;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
@@ -70,6 +72,18 @@ public final class BoundExpressionRewriter implements Mutable {
     };
     private final FunctionFactoryCache functionFactoryCache;
     private final ObjectPool<FunctionExpression> functions;
+    // Reads every column as the NULL of its type.
+    private final ExpressionMap nullRow = new ExpressionMap() {
+        @Override
+        BoundExpression mapCall(FunctionExpression call, ObjList<BoundExpression> arguments) {
+            return substituted(call, arguments);
+        }
+
+        @Override
+        BoundExpression mapLeaf(BoundExpression leaf) {
+            return leaf instanceof ColumnExpression column ? constants.next().ofNullOfType(column.getDataType(), column.getPosition()) : copyLeaf(leaf);
+        }
+    };
     private final ObjectPool<OuterColumnExpression> outerColumns;
     private final ObjectPool<BindVariableExpression> parameters;
     private final ExpressionMap projectedOffsetUnwrap = new ExpressionMap() {
@@ -354,6 +368,30 @@ public final class BoundExpressionRewriter implements Mutable {
     }
 
     /**
+     * The conjunction that evaluates {@code right} also where {@code left} is false, see {@link EagerAndFunctionFactory};
+     * {@code right} when {@code left} is null.
+     */
+    public BoundExpression newEagerConjunction(BoundExpression left, BoundExpression right) {
+        return left == null ? right : describeBooleanCall(EagerAndFunctionFactory.DESCRIPTOR, left, right);
+    }
+
+    /**
+     * The filter that applies in the executions {@code guard}, which reads no column, is false in, see
+     * {@link GuardedFilterFunctionFactory}.
+     */
+    public FunctionExpression newGuardedFilter(BoundExpression guard, BoundExpression filter) {
+        return describeBooleanCall(GuardedFilterFunctionFactory.DESCRIPTOR, guard, filter);
+    }
+
+    /**
+     * A copy of the expression over the row whose every column is NULL, as the row a join NULL-extends: each column read as the
+     * value a NULL record holds for its type, see {@link ConstantExpression#ofNullOfType}.
+     */
+    public BoundExpression overNullRow(BoundExpression expression) {
+        return map(expression, nullRow, true);
+    }
+
+    /**
      * Moves an expression through a projection of plain columns. Descriptions are
      * copied; an unadopted preparation follows the replacement and only its private
      * leaves change IDs. Call only when replacing the old expression occurrence.
@@ -592,6 +630,21 @@ public final class BoundExpressionRewriter implements Mutable {
         }
         tmpArguments.add(call.argumentAt(valueIndex));
         tmpPositions.add(call.getArgumentPosition(valueIndex));
+    }
+
+    private FunctionExpression describeBooleanCall(FunctionFactoryDescriptor overload, BoundExpression left, BoundExpression right) {
+        tmpArguments.clear();
+        tmpPositions.clear();
+        try {
+            tmpArguments.add(left);
+            tmpArguments.add(right);
+            tmpPositions.add(left.getPosition());
+            tmpPositions.add(right.getPosition());
+            return describeCall(overload, ColumnType.BOOLEAN, conjunctionFlags(left, right), right.getPosition());
+        } finally {
+            tmpArguments.clear();
+            tmpPositions.clear();
+        }
     }
 
     /**
