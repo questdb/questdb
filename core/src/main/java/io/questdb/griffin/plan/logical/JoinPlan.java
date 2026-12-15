@@ -41,6 +41,8 @@ public final class JoinPlan extends LogicalPlan {
     private JoinGraph graph;
     private boolean hasExplicitTimestamp;
     private boolean isLeadingCrossJoinFixed;
+    // how many of the first occurrences inputOccurrenceAt() has seen to read a plan, which addresses them directly
+    private int planOccurrenceCount;
 
     /**
      * Appends an input, last in occurrence and execution order alike.
@@ -79,6 +81,7 @@ public final class JoinPlan extends LogicalPlan {
         graph = null;
         hasExplicitTimestamp = false;
         isLeadingCrossJoinFixed = false;
+        planOccurrenceCount = 0;
     }
 
     /**
@@ -175,6 +178,7 @@ public final class JoinPlan extends LogicalPlan {
             }
         }
         inputs.insert(occurrence, 1, step);
+        planOccurrenceCount = 0;
         orderedInputs.setQuick(start, step);
         orderedInputs.remove(start + 1, end);
     }
@@ -246,10 +250,22 @@ public final class JoinPlan extends LogicalPlan {
         }
     }
 
+    /**
+     * The occurrence whose plan is input {@code index} of this plan: an UNNEST occurrence reads no plan, so it is none
+     * of the inputs.
+     */
     private JoinInput inputOccurrenceAt(int index) {
-        for (int i = 0, n = inputs.size(); i < n && index >= 0; i++) {
+        final int n = inputs.size();
+        while (planOccurrenceCount <= index && planOccurrenceCount < n && inputs.getQuick(planOccurrenceCount).getInput() != null) {
+            planOccurrenceCount++;
+        }
+        if (index > -1 && index < planOccurrenceCount) {
+            return inputs.getQuick(index);
+        }
+        int remaining = index - planOccurrenceCount;
+        for (int i = planOccurrenceCount; i < n && remaining > -1; i++) {
             final JoinInput occurrence = inputs.getQuick(i);
-            if (occurrence.getInput() != null && index-- == 0) {
+            if (occurrence.getInput() != null && remaining-- == 0) {
                 return occurrence;
             }
         }

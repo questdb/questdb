@@ -70,6 +70,7 @@ public final class ScanPlan extends LeafPlan {
     private AccessPath accessPath;
     private UnnestSpec countedUnnest;
     private int depth;
+    private BoundExpression frameResidual;
     private boolean hasDelta;
     private int hints;
     private int indexColumnId = -1;
@@ -147,6 +148,7 @@ public final class ScanPlan extends LeafPlan {
     public void clearAccessPath() {
         accessPath = null;
         depth = 0;
+        frameResidual = null;
         hasDelta = false;
         excludedKeys.clear();
         indexKeys.clear();
@@ -246,6 +248,15 @@ public final class ScanPlan extends LeafPlan {
     public ObjList<BoundExpression> getExcludedKeys() {
         checkAccessPath("ScanPlan.excludedKeys");
         return excludedKeys;
+    }
+
+    /**
+     * The filter the scan applies if it reads page frames in place of the rows its symbol keys select from the index,
+     * see {@link #readFrames}; null for a scan that reads no symbol keys from an index.
+     */
+    public BoundExpression getFrameResidual() {
+        checkAccessPath("ScanPlan.frameResidual");
+        return frameResidual;
     }
 
     /**
@@ -752,6 +763,23 @@ public final class ScanPlan extends LeafPlan {
     }
 
     /**
+     * Makes a scan that reads the rows of symbol keys from the index read every page frame of its intervals, filtered
+     * by {@link #getFrameResidual}, as it does without the index.
+     */
+    public void readFrames() {
+        accessPath = AccessPath.PAGE_FRAMES;
+        residual = frameResidual;
+        frameResidual = null;
+        excludedKeys.clear();
+        indexKeys.clear();
+        indexColumnId = -1;
+        indexDirection = SortDirection.ASCENDING;
+        indexOrder = IndexOrder.NONE;
+        indexRead = IndexRead.NONE;
+        isTimestampDropped = false;
+    }
+
+    /**
      * Asks the scan's frames to report the table's row count at each cursor open, for an operator that makes a choice
      * from it again at each execution, see {@link BuildSideRule}, and returns the probe they report to.
      */
@@ -782,6 +810,14 @@ public final class ScanPlan extends LeafPlan {
     public void setExcludedKeys(ObjList<BoundExpression> keys) {
         excludedKeys.clear();
         excludedKeys.addAll(keys);
+    }
+
+    /**
+     * Records the filter of a scan that reads the rows of symbol keys from the index, were it to read page frames
+     * instead, see {@link #readFrames}.
+     */
+    public void setFrameResidual(BoundExpression frameResidual) {
+        this.frameResidual = frameResidual;
     }
 
     public void setHasDelta(boolean hasDelta) {
@@ -951,6 +987,7 @@ public final class ScanPlan extends LeafPlan {
         limitHi = PlanReads.expression(limitHi, visitor);
         indexColumnId = PlanReads.columnId(indexColumnId, -1, visitor);
         residual = PlanReads.expression(residual, visitor);
+        frameResidual = PlanReads.expression(frameResidual, visitor);
         PlanReads.expressions(indexKeys, visitor);
         PlanReads.expressions(excludedKeys, visitor);
         keySubquery = (CursorExpression) PlanReads.expression(keySubquery, visitor);

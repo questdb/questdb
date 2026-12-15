@@ -395,7 +395,7 @@ public final class JoinGraphBuilder implements Mutable {
         final ObjList<JoinEquality> keys = dependency.getKeys();
         for (int i = 0, n = keys.size(); i < n; i++) {
             final JoinEquality key = keys.getQuick(i);
-            if (key.getReplacedKey() != null && key.getLeftColumnId() == masterColumnId) {
+            if (key.isImplied() && key.getLeftColumnId() == masterColumnId) {
                 return true;
             }
         }
@@ -406,7 +406,7 @@ public final class JoinGraphBuilder implements Mutable {
         final ObjList<JoinEquality> keys = dependency.getKeys();
         for (int i = 0, n = keys.size(); i < n; i++) {
             final JoinEquality key = keys.getQuick(i);
-            if (key.getReplacedKey() == null && isKeyable(join, key)) {
+            if (!key.isImplied() && isKeyable(join, key)) {
                 return true;
             }
         }
@@ -558,9 +558,12 @@ public final class JoinGraphBuilder implements Mutable {
     /**
      * Stages the equality that {@code stepKey} and {@code masterKey}, two keys of the INNER or CROSS input
      * {@code slave} on one of its columns, imply between the LEFT, RIGHT or FULL input {@code stepKey} reads and the
-     * earlier input {@code masterKey} reads, see {@link JoinEquality#getReplacedKey}: no input between the outer input
-     * and {@code slave} NULL-extends its master, and join keys on the two columns match exactly the values {@code =}
-     * between them pairs, see {@link LogicalPlans#isKeyMatchType}.
+     * earlier input {@code masterKey} reads, see {@link JoinEquality#isImplied}: no input between the outer input and
+     * {@code slave} NULL-extends its master, and {@code slave} joins on both keys, see {@link #isKeyable}, so that two
+     * columns it pairs with one value match as join keys too, see {@link LogicalPlans#isKeyEqualityType}. The equality
+     * replaces {@code masterKey} when its keys match exactly the values {@code =} pairs, see
+     * {@link LogicalPlans#isKeyMatchType}. {@code slave} keeps both keys otherwise: the outer input also emits the rows
+     * whose key columns read as NULL without matching the NULL key, an infinite DOUBLE, for one.
      */
     private void stageImpliedKey(JoinEquality stepKey, JoinEquality masterKey, int slave) {
         final int step = stepKey.getOtherSource(slave);
@@ -573,8 +576,10 @@ public final class JoinGraphBuilder implements Mutable {
                 return;
             }
         }
-        if (LogicalPlans.isKeyMatchType(sourceColumnType(master, masterKey.getColumnId(master)), sourceColumnType(step, stepKey.getColumnId(step)))) {
-            impliedKeys.add(equalityPool.next().ofImplied(stepKey, masterKey, slave));
+        final int masterType = sourceColumnType(master, masterKey.getColumnId(master));
+        final int stepType = sourceColumnType(step, stepKey.getColumnId(step));
+        if (isKeyable(join, masterKey) && isKeyable(join, stepKey) && LogicalPlans.isKeyEqualityType(masterType, stepType)) {
+            impliedKeys.add(equalityPool.next().ofImplied(stepKey, masterKey, slave, LogicalPlans.isKeyMatchType(masterType, stepType)));
         }
     }
 

@@ -2473,7 +2473,7 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
     @Test
     public void testRandomFunctionDefaultsToNonDeterministicAndUnstable() throws Exception {
         functions.add(new RndIntervalFunctionFactory());
-        functions.add(new FunctionFactory() {
+        final FunctionFactory randomOnlyFactory = new FunctionFactory() {
             @Override
             public String getSignature() {
                 return "random_only()";
@@ -2499,7 +2499,14 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
                     }
                 };
             }
-        });
+
+            @Override
+            public boolean isRandom() {
+                return true;
+            }
+        };
+        functions.add(randomOnlyFactory);
+        assertTrue(randomOnlyFactory.isNonDeterministic());
 
         final GenericRecordMetadata metadata = new GenericRecordMetadata();
         final FunctionParser parser = createFunctionParser();
@@ -2532,24 +2539,12 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
             assertFalse(explicitDetRandom.isStableWithinExecution());
         }
 
-        final boolean isAllowed = sqlExecutionContext.allowNonDeterministicFunctions();
-        sqlExecutionContext.setAllowNonDeterministicFunction(false);
-        try {
-            assertParseFails(
-                    "rnd_interval()",
-                    sqlExecutionContext,
-                    0,
-                    "non-deterministic function cannot be used in materialized view: rnd_interval"
-            );
-            assertParseFails(
-                    "random_only()",
-                    sqlExecutionContext,
-                    0,
-                    "non-deterministic function cannot be used in materialized view: random_only"
-            );
-        } finally {
-            sqlExecutionContext.setAllowNonDeterministicFunction(isAllowed);
-        }
+        execute("CREATE TABLE base (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        assertExceptionNoLeakCheck(
+                "CREATE MATERIALIZED VIEW mv AS (SELECT ts, count() c FROM base WHERE ts IN rnd_interval() SAMPLE BY 1h) PARTITION BY DAY",
+                75,
+                "non-deterministic function cannot be used in materialized view: rnd_interval"
+        );
     }
 
     @Test

@@ -819,7 +819,7 @@ final class JoinOperatorPlanning implements Mutable {
             final JoinKey key = keys.getQuick(i);
             final int masterType = master.getColumnType(master.getColumnIndexById(key.getMasterColumnId()));
             if (masterType == slaveFilterOutput.getColumnType(slaveFilterOutput.getColumnIndexById(key.getSlaveColumnId()))
-                    && LogicalPlans.isKeyValueType(masterType)) {
+                    && LogicalPlans.isKeyMatchType(masterType, masterType)) {
                 slaveColumnIds.put(key.getMasterColumnId(), key.getSlaveColumnId());
             }
         }
@@ -842,8 +842,9 @@ final class JoinOperatorPlanning implements Mutable {
     /**
      * Records the input a light hash join step hashes, see {@link JoinInput#getBuildSide}: an INNER step over a master
      * without random access hashes the slave in the master's order, and any other INNER step waits for
-     * {@link #settleMasterSides}; a FULL step over a master with random access hashes the smaller input at execution,
-     * and any other FULL step the slave.
+     * {@link #settleMasterSides}; a FULL or RIGHT step whose factory can hash its master, see
+     * {@link PlanToFactoryRules#isOuterMasterHashable}, hashes the smaller input at execution when its master has random
+     * access, and the slave otherwise.
      */
     private void planLightBuildSide(JoinPlan join, int inputIndex, JoinInput step) {
         final PhysicalProperties.Capability isMasterRandomAccess = PhysicalProperties.masterSupportsRandomAccess(join, inputIndex);
@@ -857,9 +858,12 @@ final class JoinOperatorPlanning implements Mutable {
                     undecidedInputIndexes.add(inputIndex);
                 }
             }
-            case FULL_OUTER ->
+            case FULL_OUTER, RIGHT_OUTER -> {
+                if (PlanToFactoryRules.isOuterMasterHashable(step)) {
                     step.setBuildSide(isMasterRandomAccess == PhysicalProperties.Capability.YES ? BuildSide.SMALLER : BuildSide.SLAVE);
-            case CROSS, LEFT_OUTER, RIGHT_OUTER, OUTER_CROSS, OUTER_LEFT, ASOF, LT, SPLICE, UNNEST -> {
+                }
+            }
+            case CROSS, LEFT_OUTER, OUTER_CROSS, OUTER_LEFT, ASOF, LT, SPLICE, UNNEST -> {
             }
         }
     }

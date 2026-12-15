@@ -162,8 +162,9 @@ final class PhysicalChoiceVerifier {
 
     /**
      * Whether the join step records the input it hashes as operator planning settles it, see
-     * {@link JoinInput#getBuildSide}: none for a step that is not a light hash join or for a LEFT or RIGHT one, and the
-     * smaller input at execution for a FULL one whose master supports random access, else the slave. An INNER step
+     * {@link JoinInput#getBuildSide}: none for a step that is not a light hash join; for an outer one the smaller input
+     * at execution when its factory can hash its master, see {@link PlanToFactoryRules#isOuterMasterHashable}, and that
+     * master supports random access, the slave when only the former holds, and none otherwise. An INNER step
      * whose master side is undecided records none, and one whose master a consumer fixed records
      * {@link BuildSide#FIXED_MASTER}. A step the smaller input drives hashes the slave when its master lacks
      * random access, and records an input to hash only where its master is one input, both inputs have a row bound, see
@@ -184,7 +185,7 @@ final class PhysicalChoiceVerifier {
         }
         final boolean isMasterRandomAccess = position > 0
                 && PhysicalProperties.masterSupportsRandomAccess(join, position) == PhysicalProperties.Capability.YES;
-        if (step.getJoinType() == JoinKind.FULL_OUTER) {
+        if (PlanToFactoryRules.isOuterMasterHashable(step)) {
             return side == (isMasterRandomAccess ? BuildSide.SMALLER : BuildSide.SLAVE);
         }
         if (step.getJoinType() != JoinKind.INNER || side == null) {

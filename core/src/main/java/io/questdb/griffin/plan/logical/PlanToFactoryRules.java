@@ -583,13 +583,24 @@ public final class PlanToFactoryRules {
     }
 
     /**
+     * Whether the light hash factory of the outer join step can hash its master and stream its slave: that of a FULL
+     * step, and that of a RIGHT one NULL-extended by its ON residual, see {@link JoinNullExtension#BY_ON_RESIDUAL},
+     * which then tells as it reads a slave row whose keys are all NULL whether it NULL-extends the row, so that a LIMIT
+     * over the join stops there.
+     */
+    public static boolean isOuterMasterHashable(JoinInput step) {
+        return step.getJoinType() == JoinKind.FULL_OUTER
+                || step.getJoinType() == JoinKind.RIGHT_OUTER && step.getNullExtension() == JoinNullExtension.BY_ON_RESIDUAL;
+    }
+
+    /**
      * Whether the join step checks that the slave columns of its keys hold the values of a NULL record, see
-     * {@link JoinInput#getSlaveNullKeyCheck}: a FULL join NULL-extended by its ON residual that hashes the smaller input
-     * at execution, see {@link BuildSide#SMALLER}, whose factory evaluates the check on each slave row it probes the
-     * hashed master with and no master row matches.
+     * {@link JoinInput#getSlaveNullKeyCheck}: a RIGHT or FULL join NULL-extended by its ON residual that hashes the
+     * smaller input at execution, see {@link BuildSide#SMALLER}, whose factory evaluates the check on each slave row it
+     * probes the hashed master with and no master row matches.
      */
     public static boolean isSlaveNullKeyChecked(JoinInput step) {
-        return step.getNullExtension() == JoinNullExtension.BY_ON_RESIDUAL && step.getJoinType() == JoinKind.FULL_OUTER
+        return step.getNullExtension() == JoinNullExtension.BY_ON_RESIDUAL && step.getJoinType().isMasterNulling()
                 && step.getAlgorithm() == JoinInput.Algorithm.LIGHT_HASH && step.getBuildSide() == BuildSide.SMALLER;
     }
 

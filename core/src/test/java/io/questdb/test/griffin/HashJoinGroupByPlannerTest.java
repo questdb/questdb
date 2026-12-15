@@ -127,24 +127,18 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                         String sql = SELECT + JOINS[j] + " where r.reading_ts >= '2020-01-01'"
                                 + " and r.reading_ts < '2021-01-01' and r.energy_kwh > 10"
                                 + " and p.country in ('ES','IT') order by country, yr, mo limit 3";
-                        // The RIGHT join's filters and interval on r reduce the rows that the
-                        // ordinary plan hashes, so the RIGHT join keeps the ordinary plan.
-                        final boolean isFused = j < 2;
-                        assertDifferential(sql, context, isFused);
-                        assertDifferential(sql.replace(SELECT, SCALAR_SELECT).replace(" order by country, yr, mo", " order by energy"), context, isFused);
-                        if (!isFused) {
-                            continue;
-                        }
+                        // The filter on p makes the LEFT and RIGHT joins INNER.
+                        assertDifferential(sql, context, true);
+                        assertDifferential(sql.replace(SELECT, SCALAR_SELECT).replace(" order by country, yr, mo", " order by energy"), context, true);
                         try (RecordCursorFactory factory = engine.select(sql, context)) {
                             String plan = plan(factory, context);
                             Assert.assertTrue(plan, plan.contains("Interval forward scan on: r"));
                             Assert.assertTrue(plan, plan.contains("buildStrategy: shared"));
-                            Assert.assertTrue(plan, plan.contains("physicalJoinType: " + (j == 0 ? "inner" : "left outer")));
+                            Assert.assertTrue(plan, plan.contains("logicalJoinType: inner"));
+                            Assert.assertTrue(plan, plan.contains("physicalJoinType: inner"));
                             Assert.assertTrue(plan, plan.contains("inputSwapped: false"));
                             Assert.assertTrue(plan, plan.contains("probeFilter:"));
-                            if (j > 0) {
-                                Assert.assertTrue(plan, plan.contains("postJoinFilter:"));
-                            }
+                            Assert.assertFalse(plan, plan.contains("postJoinFilter:"));
                         }
                     }
                 }
@@ -665,26 +659,24 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
     @Test
     public void testInnerJoinOrientationDecidesEligibility() throws Exception {
         assertMemoryLeak(() -> {
-            // A predicate on the indexed r.s turns the scan of r into an index scan, which
-            // exposes no page frames. The build keeps row ids that probes read back through the
-            // build's frames, so r qualifies as neither input.
+            // A predicate on the indexed r.s makes the ordinary plan read r from the index, which
+            // exposes no page frames. 'a' holds half the rows of r, so the fused plan reads its page
+            // frames instead, whichever input r is.
             execute("CREATE TABLE r (id INT, d DOUBLE, s SYMBOL INDEX, t TIMESTAMP) TIMESTAMP(t) PARTITION BY DAY");
             execute("CREATE TABLE p (id INT, d DOUBLE, s SYMBOL, t TIMESTAMP) TIMESTAMP(t) PARTITION BY DAY");
             execute("INSERT INTO r VALUES (1, 1, 'a', '2020-01-01'), (2, 2, 'b', '2020-01-02')");
             execute("INSERT INTO p VALUES (1, 4, 'a', '2020-01-01'), (2, 8, 'b', '2020-01-02'), (1, 16, 'a', '2020-01-03')");
             String select = "SELECT sum(r.d) rd, sum(p.d) pd, count(*) n";
             try (SqlExecutionContextImpl context = enabledContext()) {
-                // r is the smaller table, so INNER builds it in either order, and the index scan
-                // keeps the ordinary plan.
-                assertDifferential(select + " FROM r JOIN p ON r.id = p.id WHERE r.s = 'a'", context, false);
-                assertDifferential(select + " FROM p JOIN r ON r.id = p.id WHERE r.s = 'a'", context, false);
-                // LEFT preserves r, so r is the probe and the query keeps the ordinary plan.
-                assertDifferential(select + " FROM r LEFT JOIN p ON r.id = p.id WHERE r.s = 'a'", context, false);
+                // r is the smaller table, so INNER builds it in either order.
+                assertDifferential(select + " FROM r JOIN p ON r.id = p.id WHERE r.s = 'a'", context, true);
+                assertDifferential(select + " FROM p JOIN r ON r.id = p.id WHERE r.s = 'a'", context, true);
+                // LEFT preserves r, so r is the probe.
+                assertDifferential(select + " FROM r LEFT JOIN p ON r.id = p.id WHERE r.s = 'a'", context, true);
                 execute("INSERT INTO r VALUES (1, 32, 'a', '2020-01-04'), (3, 64, 'c', '2020-01-05')");
-                // r is the larger table now, so INNER probes it in either order, and the order
-                // that used to build r keeps the ordinary plan as well.
-                assertDifferential(select + " FROM r JOIN p ON r.id = p.id WHERE r.s = 'a'", context, false);
-                assertDifferential(select + " FROM p JOIN r ON r.id = p.id WHERE r.s = 'a'", context, false);
+                // r is the larger table now, so INNER probes it in either order.
+                assertDifferential(select + " FROM r JOIN p ON r.id = p.id WHERE r.s = 'a'", context, true);
+                assertDifferential(select + " FROM p JOIN r ON r.id = p.id WHERE r.s = 'a'", context, true);
                 // RIGHT builds r once p holds as many rows.
                 execute("INSERT INTO p VALUES (3, 128, 'c', '2020-01-06')");
                 assertDifferential(select + " FROM r RIGHT JOIN p ON r.id = p.id", context, true);
@@ -1373,7 +1365,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                             "SELECT ca.k, count() FROM ca JOIN cb ON ca.k = cb.k ORDER BY ca.k",
                             "SELECT count() FROM ca LEFT JOIN cb ON ca.k = cb.k",
                             // A post-join filter reads the build's columns of every pair.
-                            "SELECT count() FROM ca LEFT JOIN cb ON ca.k = cb.k WHERE cb.w > 100",
+                            "SELECT count() FROM ca LEFT JOIN cb ON ca.k = cb.k WHERE cb.w > 100 OR cb.w IS NULL",
                             "SELECT count() FROM cb RIGHT JOIN ca ON ca.k = cb.k",
                             "SELECT count() FROM ca LEFT JOIN cb ON ca.k = cb.k AND cb.w > 100"
                     }) {
@@ -1390,6 +1382,11 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                             }
                         }
                     }
+                    // A filter that rejects NULL makes the join INNER and filters the build, so the count
+                    // reads nothing of a pair.
+                    final String inner = "SELECT count() FROM ca LEFT JOIN cb ON ca.k = cb.k WHERE cb.w > 100";
+                    assertDifferential(inner, context, true);
+                    assertQuery(inner).withContext(context).noLeakCheck().assertsPlanContaining("logicalJoinType: inner", "countStrategy: per key");
                     // The optimiser folds a repeated count into one aggregate, which two output
                     // columns then read, and an expression over the count reads that aggregate too.
                     assertQuery("SELECT count() n, count() m, count() + 1 o FROM ca JOIN cb ON ca.k = cb.k")
@@ -1942,8 +1939,6 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                     // Equalities of two columns of b, and of a column of b and a constant.
                     select + right + " WHERE b.v = b.w" + groupBy,
                     select + right + " WHERE b.k = 'x'" + groupBy,
-                    // The optimizer derives b.k = 'x' from the join key and filters b's scan with it.
-                    select + right + " WHERE a.k = 'x'" + groupBy,
                     // A filter of the sub-query that b is, and an outer query's filter that the
                     // optimizer moves into b's scan.
                     select + "a RIGHT JOIN (SELECT * FROM b WHERE v > 1) b ON a.k = b.k" + groupBy,
@@ -1959,7 +1954,10 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
             // condition on a alone and the filters after the join.
             final String[] fusedQueries = {
                     select + right + groupBy,
+                    // A filter on a that rejects NULL makes the join INNER, also with the filter on b
+                    // that the optimizer derives from the join key.
                     select + right + " WHERE a.v > 1" + groupBy,
+                    select + right + " WHERE a.k = 'x'" + groupBy,
                     select + right + " WHERE a.v IS NULL" + groupBy,
                     select + right + " AND a.v > 1" + groupBy,
                     select + right + " AND a.k = 'x'" + groupBy,
@@ -1988,7 +1986,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                         .withContext(context)
                         .noLeakCheck()
                         .expectSize()
-                        .withPlanContaining("Async Hash Join Group By", "logicalJoinType: right outer", "physicalJoinType: inner", "buildJitFilter: 1<v")
+                        .withPlanContaining("Async Hash Join Group By", "logicalJoinType: inner", "physicalJoinType: inner", "buildJitFilter: 1<v")
                         .withPlanNotContaining("postJoinFilter:")
                         .returns("""
                                 bk\tc\ts
@@ -2980,15 +2978,17 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
             // A runtime constant keeps the fused plan too, since one factory serves every execution
             // and every bind value. The analysis runs before init(): now() reads 0 there, so
             // now() > '1970-01-02' is false, and $1, bound to 2, has no linked value yet. A rule that
-            // evaluated runtime constants would pick the ordinary plan or fail. a.v > 0 keeps a
-            // conjunct that reads a column in the filter after an outer join, so that filter is not
-            // a runtime constant alone, which the ordinary plan turns into a gate over the join. An
-            // INNER join pushes a.v > 0 into a's scan, so these rows skip the INNER spelling. Each
-            // row's filter is that of the LEFT spelling: the RIGHT spelling keeps the ordinary plan
-            // for the conjunct on b.
+            // evaluated runtime constants would pick the ordinary plan or fail. a.v > 0 OR a.v IS NULL
+            // keeps a conjunct that reads a column in the filter after an outer join, so that filter is
+            // not a runtime constant alone, which the ordinary plan turns into a gate over the join.
+            // a.v > 0 rejects NULL and makes the join INNER, which filters a's scan by it, so the runtime
+            // constant is a gate. Each row holds the filters of the RIGHT and of the LEFT spelling: the
+            // RIGHT spelling of an outer join keeps the ordinary plan for the conjunct on b.
             final String[][] runtimeConstantWheres = {
-                    {"a.v > 0 AND now() > '1970-01-02' AND " + cast, castFilter},
-                    {"a.v > 0 AND $1 = 1 AND b.c1 > 0", "0<c1"}
+                    {"(a.v > 0 OR a.v IS NULL) AND now() > '1970-01-02' AND " + cast, null, castFilter},
+                    {"(a.v > 0 OR a.v IS NULL) AND $1 = 1 AND b.c1 > 0", null, "0<c1"},
+                    {"a.v > 0 AND now() > '1970-01-02' AND " + cast, castFilter, castFilter},
+                    {"a.v > 0 AND $1 = 1 AND b.c1 > 0", "0<c1", "0<c1"}
             };
             final String[] froms = {
                     " FROM a RIGHT JOIN b ON a.k = b.k",
@@ -3024,14 +3024,17 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                     // The outer query's WHERE clause gates the join as well.
                     {"SELECT count(*), count(v) FROM (SELECT b.k, a.v" + froms[1] + " WHERE a.v > 0 AND " + cast + ") WHERE $1 = 1", castFilter},
                     {"SELECT count(*), count(v) FROM (SELECT b.k, b.c0, a.v" + froms[0] + " WHERE a.v > 0)"
-                            + " WHERE $1 = 1 AND 0.62::DECIMAL(2, 2) >= c0::DECIMAL(4, 2)", null},
-                    // A filter that also reads a column is not a runtime constant, so the fused plan
-                    // runs it over the joined rows: a.v > 0 reads the NULL-extended input, which an
-                    // outer join keeps above the join. The last query gates both inputs on $1 = 1 and
-                    // filters the joined rows on v > 0.
-                    {select + froms[0] + " WHERE a.v > 0 AND $1 = 1 AND " + cast, null},
+                            + " WHERE $1 = 1 AND 0.62::DECIMAL(2, 2) >= c0::DECIMAL(4, 2)", castFilter},
+                    // a.v > 0 makes the join INNER.
+                    {select + froms[0] + " WHERE a.v > 0 AND $1 = 1 AND " + cast, castFilter},
                     {select + froms[1] + " WHERE a.v > 0 AND $1 = 1 AND " + cast, castFilter},
-                    {"SELECT count(*), count(v) FROM (SELECT b.k, a.v" + froms[1] + " WHERE " + cast + " AND $1 = 1) WHERE v > 0", castFilter}
+                    {"SELECT count(*), count(v) FROM (SELECT b.k, a.v" + froms[1] + " WHERE " + cast + " AND $1 = 1) WHERE v > 0", castFilter},
+                    // A filter that also reads a column is not a runtime constant, so the fused plan
+                    // runs it over the joined rows: one that accepts NULL stays above the join. The last
+                    // query gates both inputs on $1 = 1 and filters the joined rows.
+                    {select + froms[0] + " WHERE (a.v > 0 OR a.v IS NULL) AND $1 = 1 AND " + cast, null},
+                    {select + froms[1] + " WHERE (a.v > 0 OR a.v IS NULL) AND $1 = 1 AND " + cast, castFilter},
+                    {"SELECT count(*), count(v) FROM (SELECT b.k, a.v" + froms[1] + " WHERE " + cast + " AND $1 = 1) WHERE v > 0 OR v IS NULL", castFilter}
             };
             try (SqlExecutionContextImpl context = enabledContext()) {
                 context.with(AllowAllSecurityContext.INSTANCE, bindVariableService, null, -1, null);
@@ -3049,7 +3052,7 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                     for (String[] where : runtimeConstantWheres) {
                         // The RIGHT and LEFT spellings.
                         for (int i = 0; i < 2; i++) {
-                            assertOutcome("SELECT count(*), count(a.v)" + froms[i] + " WHERE " + where[0], i == 0 ? null : where[1], context);
+                            assertOutcome("SELECT count(*), count(a.v)" + froms[i] + " WHERE " + where[0], where[i + 1], context);
                         }
                     }
                     for (String[] query : gatedQueries) {
@@ -3408,23 +3411,33 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
             final String right = " FROM a RIGHT JOIN b ON a.k = b.k";
             final String left = " FROM b LEFT JOIN a ON a.k = b.k";
             // The optimizer filters b, the preserved input, in its own scan for both spellings, with
-            // interval extraction, and keeps the conjuncts on a above the join. Both plans of both
-            // spellings then evaluate each conjunct on the same rows in the same order: a.v > 100 does
-            // not spare a row of b the cast, and the interval does. Each row holds a query, with %s
-            // for the FROM clause, and the LEFT spelling's fused probe filter, or null for the
-            // ordinary plan. The filter on b reduces the rows that the RIGHT spelling's ordinary
-            // plan hashes, so the RIGHT spelling keeps the ordinary plan for every query.
+            // interval extraction, and keeps the conjuncts on a above the join where they accept NULL.
+            // Both plans of both spellings then evaluate each conjunct on the same rows in the same
+            // order: the conjunct on a does not spare a row of b the cast, and the interval does. Each
+            // row holds a query, with %s for the FROM clause, and the LEFT spelling's fused probe
+            // filter, or null for the ordinary plan. The filter on b reduces the rows that the RIGHT
+            // spelling's ordinary plan hashes, so the RIGHT spelling keeps the ordinary plan for every
+            // query.
             final String[][] queries = {
-                    {"SELECT count(*), count(a.v)%s WHERE a.v > 100 AND " + cast, castFilter},
-                    {"SELECT count(*), count(a.v)%s WHERE " + cast + " AND a.v > 100", castFilter},
-                    {"SELECT count(*), count(a.v)%s WHERE (0.366490 >= 29_062::SHORT OR a.v > 100) AND " + cast, castFilter},
+                    {"SELECT count(*), count(a.v)%s WHERE (a.v > 100 OR a.v IS NULL) AND " + cast, castFilter},
+                    {"SELECT count(*), count(a.v)%s WHERE " + cast + " AND (a.v > 100 OR a.v IS NULL)", castFilter},
                     {"SELECT count(*), count(a.v)%s WHERE " + cast + " AND " + interval, castFilter},
-                    {"SELECT count(*), count(a.v)%s WHERE a.v > 0 AND " + cast + " AND " + interval, castFilter},
+                    {"SELECT count(*), count(a.v)%s WHERE (a.v > 0 OR a.v IS NULL) AND " + cast + " AND " + interval, castFilter},
                     // The runtime constant is alone in the sub-query's WHERE clause, above the join,
                     // and the optimizer moves the outer cast into b's scan, so the ordinary plan gates
                     // the join on it and the fused plan gates both of its inputs.
                     {"SELECT count(*), count(v) FROM (SELECT b.k, b.c0, a.v%s WHERE now() < '1970-01-02')"
                             + " WHERE 0.62::DECIMAL(2, 2) >= c0::DECIMAL(4, 2)", castFilter}
+            };
+            // A conjunct on a that rejects NULL makes the join INNER, so both spellings take the plans of
+            // the INNER join of the same inputs. An INNER join need not read b once no row of a passes,
+            // and then the cast throws or not as the plan has it: a.v > 100 leaves no row of a.
+            final String[] innerWheres = {
+                    " WHERE a.v > 100 AND " + cast,
+                    " WHERE " + cast + " AND a.v > 100",
+                    " WHERE (0.366490 >= 29_062::SHORT OR a.v > 100) AND " + cast,
+                    " WHERE a.v > 0 AND " + cast,
+                    " WHERE a.v > 0 AND " + cast + " AND " + interval
             };
             try (SqlExecutionContextImpl context = enabledContext()) {
                 context.initNow();
@@ -3445,6 +3458,13 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                             context.setParallelHashJoinGroupByEnabled(true);
                         }
                     }
+                    for (String where : innerWheres) {
+                        final String select = "SELECT count(*), count(a.v)";
+                        assertSamePlans(select + " FROM a JOIN b ON a.k = b.k" + where, select + right + where, context);
+                        assertSamePlans(select + " FROM b JOIN a ON a.k = b.k" + where, select + left + where, context);
+                    }
+                    assertOutcome("SELECT count(*), count(a.v)" + right + innerWheres[4], castFilter, context);
+                    assertOutcome("SELECT count(*), count(a.v)" + left + innerWheres[4], castFilter, context);
                 }
                 // The fused plan of the LEFT spelling scans b's interval with the cast as its probe
                 // filter, as the ordinary plan of either spelling does.
@@ -3788,6 +3808,29 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
             }
         } finally {
             bindVariableService.setInt(0, 2);
+        }
+    }
+
+    /**
+     * Checks that a query takes the fused and the ordinary plan of its INNER spelling, and returns its rows or its
+     * error under each.
+     */
+    private static void assertSamePlans(String innerSql, String sql, SqlExecutionContextImpl context) throws Exception {
+        try {
+            for (boolean isFused : new boolean[]{true, false}) {
+                context.setParallelHashJoinGroupByEnabled(isFused);
+                try (
+                        RecordCursorFactory inner = engine.select(innerSql, context);
+                        RecordCursorFactory factory = engine.select(sql, context)
+                ) {
+                    final String plan = plan(factory, context);
+                    Assert.assertEquals(sql, plan(inner, context), plan);
+                    Assert.assertEquals(sql + "\n" + plan, isFused, plan.contains("Hash Join Group By"));
+                    Assert.assertEquals(sql + "\n" + plan, outcome(inner, context), outcome(factory, context));
+                }
+            }
+        } finally {
+            context.setParallelHashJoinGroupByEnabled(true);
         }
     }
 

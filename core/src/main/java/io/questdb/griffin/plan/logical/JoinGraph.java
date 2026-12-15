@@ -36,7 +36,7 @@ import org.jetbrains.annotations.TestOnly;
 /**
  * What binding knows about a join of more than two inputs and leaves for the optimiser to order: per input, the inputs
  * it waits for and the equalities that key it ({@link JoinDependency}, null for none), among them those a later INNER
- * input implies for an outer input, see {@link JoinEquality#getReplacedKey}; the ordering constraints and
+ * input implies for an outer input, see {@link JoinEquality#isImplied}; the ordering constraints and
  * lateral dependencies the join semantics impose, as parent and child input pairs; the inputs held until nothing
  * else is ready; whether the first input leads the order; and the bound filter conjuncts the order places, each with the inputs whose ON clause
  * states it, -1 for WHERE, and the constant conjuncts, each with the inner input whose ON clause states it, see
@@ -45,9 +45,8 @@ import org.jetbrains.annotations.TestOnly;
 public final class JoinGraph implements Mutable {
     public static final ObjectFactory<JoinGraph> FACTORY = JoinGraph::new;
     /**
-     * The most values each int list of a cleared graph keeps room for. A join of tens of inputs states its edges in
-     * far fewer, while the ordering constraints of a chain of hundreds of outer joins grow with the square of its
-     * inputs. The cap is fixed rather than following recent use, as {@link OutputSchema#MAX_RETAINED_CAPACITY} is: a
+     * The most values each int list of a cleared graph keeps room for. A join of hundreds of inputs states its edges in
+     * far fewer. The cap is fixed rather than following recent use, as {@link OutputSchema#MAX_RETAINED_CAPACITY} is: a
      * pooled graph can sit unused for any number of statements.
      */
     public static final int MAX_RETAINED_CAPACITY = 4096;

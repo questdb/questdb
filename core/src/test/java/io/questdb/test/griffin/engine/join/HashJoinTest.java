@@ -2730,14 +2730,18 @@ public class HashJoinTest extends AbstractCairoTest {
             execute("INSERT INTO c VALUES (1, 0), (2, 0), (NULL, 0)");
 
             final String rightSql = "SELECT a.k, a.x, b.x FROM a RIGHT JOIN b ON a.x < b.x JOIN c ON a.k = c.k AND b.k = c.k";
-            assertCircuitBreakerTripsOnSecondRow(rightSql, false, "Hash Right Outer Join Light\n");
             assertCircuitBreakerTripsOnSecondRow(rightSql, true, "Hash Right Outer Join\n");
 
-            // Non-random-access UNION ALL master keeps FULL JOIN hashing the 202-row slave b.
-            final String fullSql = "SELECT a.k, a.x, b.x FROM (SELECT * FROM a_one UNION ALL SELECT * FROM a_one) a "
-                    + "FULL JOIN b ON a.x < b.x JOIN c ON a.k = c.k AND b.k = c.k";
-            assertCircuitBreakerTripsOnSecondRow(fullSql, false, "Hash Full Outer Join Light\n");
-            assertCircuitBreakerTripsOnSecondRow(fullSql, true, "Hash Full Outer Join\n");
+            // a light join hashes the smaller input: the 202-row slave b, unless the master a_many is smaller, whose rows
+            // each NULL-key row of b then walks; a UNION ALL master, which no row id reads, keeps it hashing b
+            execute("CREATE TABLE a_many AS (SELECT CASE WHEN x = 1 THEN 1 ELSE 5 END k, 1 x FROM long_sequence(100))");
+            for (String joinType : new String[]{"Right", "Full"}) {
+                final String sql = " a " + joinType + " JOIN b ON a.x < b.x JOIN c ON a.k = c.k AND b.k = c.k";
+                final String unionSql = "SELECT a.k, a.x, b.x FROM (SELECT * FROM a_one UNION ALL SELECT * FROM a_one)" + sql;
+                assertCircuitBreakerTripsOnSecondRow(unionSql, false, "Hash " + joinType + " Outer Join Light\n");
+                assertCircuitBreakerTripsOnSecondRow(unionSql, true, "Hash " + joinType + " Outer Join\n");
+                assertCircuitBreakerTripsOnSecondRow("SELECT a.k, a.x, b.x FROM a_many" + sql, false, "Hash " + joinType + " Outer Join Light\n");
+            }
         });
     }
 
