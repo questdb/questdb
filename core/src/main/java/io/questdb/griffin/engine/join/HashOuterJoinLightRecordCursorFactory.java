@@ -53,7 +53,7 @@ import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.griffin.engine.join.HashOuterJoinFilteredLightRecordCursorFactory.outerJoinTypeToString;
 
-public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFactory {
+public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFactory implements RightOuterJoinRecordSource {
 
     private final BuildSide buildSide;
     private final int columnSplit;
@@ -174,6 +174,11 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
             Misc.free(cursor);
             throw e;
         }
+    }
+
+    @Override
+    public RightOuterJoinRecord getRightOuterJoinRecord() {
+        return cursor != null ? (RightOuterJoinRecord) cursor.getRecord() : null;
     }
 
     @Override

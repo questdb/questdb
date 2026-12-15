@@ -97,6 +97,7 @@ import io.questdb.griffin.engine.join.NestedLoopLeftJoinRecordCursorFactory;
 import io.questdb.griffin.engine.join.NestedLoopRightJoinRecordCursorFactory;
 import io.questdb.griffin.engine.join.NullRecordFactory;
 import io.questdb.griffin.engine.join.OuterCrossJoinRecordCursorFactory;
+import io.questdb.griffin.engine.join.RightOuterJoinRecordSource;
 import io.questdb.griffin.engine.join.SpliceJoinLightRecordCursorFactory;
 import io.questdb.griffin.engine.join.SymbolJoinKeyMapping;
 import io.questdb.griffin.engine.join.SymbolShortCircuit;
@@ -119,6 +120,7 @@ import io.questdb.griffin.plan.logical.JoinKind;
 import io.questdb.griffin.plan.logical.JoinNullExtension;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.NullKeyMatch;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
@@ -974,7 +976,8 @@ final class JoinFactoryGenerator implements Mutable {
     /**
      * Consumes metadata, both inputs and the optional outer ON filter on entry, including failure. An OUTER CROSS join
      * publishes whether its slave has rows through {@code slaveRows}, the filter of the gate over the master side of
-     * the RIGHT or FULL join under it.
+     * the RIGHT or FULL join under it. An OUTER LEFT join reads the rows that RIGHT or FULL join, {@code outerJoin},
+     * NULL-extends on its master side.
      */
     RecordCursorFactory createNestedLoopJoin(
             GenerationFrame frame,
@@ -983,7 +986,8 @@ final class JoinFactoryGenerator implements Mutable {
             RecordCursorFactory slave,
             JoinKind joinType,
             @Nullable Function filter,
-            @Nullable OuterCrossJoinRecordCursorFactory.SlaveRows slaveRows
+            @Nullable OuterCrossJoinRecordCursorFactory.SlaveRows slaveRows,
+            @Nullable RightOuterJoinRecordSource outerJoin
     ) {
         final int mark = frame.markResources();
         if (slave != master) {
@@ -1004,10 +1008,12 @@ final class JoinFactoryGenerator implements Mutable {
                     return new CrossJoinRecordCursorFactory(metadata, master, slave, columnSplit);
                 }
                 case LEFT_OUTER, OUTER_LEFT -> {
+                    // the generation loop passes the RIGHT or FULL join to an OUTER LEFT join alone
+                    assert (joinType == JoinKind.OUTER_LEFT) == (outerJoin != null) : joinType;
                     filter = filter != null ? filter : BooleanConstant.TRUE;
                     final Record slaveNull = NullRecordFactory.getInstance(slave.getMetadata());
                     frame.commitResources(mark);
-                    return new NestedLoopLeftJoinRecordCursorFactory(metadata, master, slave, columnSplit, filter, slaveNull, joinType == JoinKind.OUTER_LEFT);
+                    return new NestedLoopLeftJoinRecordCursorFactory(metadata, master, slave, columnSplit, filter, slaveNull, outerJoin);
                 }
                 case RIGHT_OUTER -> {
                     filter = filter != null ? filter : BooleanConstant.TRUE;
@@ -1038,10 +1044,11 @@ final class JoinFactoryGenerator implements Mutable {
     }
 
     /**
-     * Joins the step at {@code position} of the join's ordered inputs to its master. The master holds what
-     * the generator placed from {@code placementLo} to {@code slavePlacementLo}, see
-     * {@link GenerationFrame#placementMark}, and the slave what it placed from {@code slavePlacementLo} on. Consumes both
-     * input factories on entry, including failure. {@code slaveRows} is the gate filter of an OUTER CROSS step, see
+     * Joins the step at {@code position} of the join's ordered inputs to its master, without the filter of the joined
+     * rows the step holds. The master holds what the generator placed from {@code placementLo} to
+     * {@code slavePlacementLo}, see {@link GenerationFrame#placementMark}, and the slave what it placed from
+     * {@code slavePlacementLo} on. Consumes both input factories on entry, including failure. {@code slaveRows} is the
+     * gate filter of an OUTER CROSS step and {@code outerJoin} the RIGHT or FULL join an OUTER LEFT step reads, see
      * {@link #createNestedLoopJoin}.
      */
     RecordCursorFactory generate(
@@ -1055,6 +1062,7 @@ final class JoinFactoryGenerator implements Mutable {
             int placementLo,
             int slavePlacementLo,
             @Nullable OuterCrossJoinRecordCursorFactory.SlaveRows slaveRows,
+            @Nullable RightOuterJoinRecordSource outerJoin,
             SqlExecutionContext executionContext
     ) throws SqlException {
         final JoinInput step = join.getOrderedInputs().getQuick(position);
@@ -1089,7 +1097,7 @@ final class JoinFactoryGenerator implements Mutable {
                 joined = createMarkoutHorizonJoin(metadata, master, slave, markoutTimestampIndex, markoutSequenceIndex);
             } else if (keyCount == 0) {
                 frame.commitResources(mark);
-                joined = createNestedLoopJoin(frame, metadata, master, slave, joinType, joinFilter, slaveRows);
+                joined = createNestedLoopJoin(frame, metadata, master, slave, joinType, joinFilter, slaveRows, outerJoin);
             } else {
                 final JoinKeyLayout joinKeys = frame.joinKeys;
                 resolveKeys(masterOutput, step.getInput().getOutput(), step.getKeys(), joinKeys);
@@ -1121,8 +1129,7 @@ final class JoinFactoryGenerator implements Mutable {
             frame.releaseResources(mark, th);
             throw th;
         }
-        final BoundExpression filter = step.getJoinedRowFilter();
-        return filter == null ? joined : filterGenerator.generatePostJoin(frame, step, filter, joined, placementLo, executionContext);
+        return joined;
     }
 
     /**
@@ -1161,6 +1168,10 @@ final class JoinFactoryGenerator implements Mutable {
             throw th;
         }
         OuterCrossJoinRecordCursorFactory.SlaveRows slaveRows = null;
+        // the factory of the latest RIGHT or FULL step, whose record an OUTER LEFT step reads, see
+        // LogicalPlans.masterNullingPosition()
+        RightOuterJoinRecordSource outerJoin = null;
+        int outerJoinPosition = -1;
         for (int i = 1, n = ordered.size(); i < n; i++) {
             final JoinInput step = ordered.getQuick(i);
             if (step.getJoinType() == JoinKind.UNNEST) {
@@ -1215,9 +1226,19 @@ final class JoinFactoryGenerator implements Mutable {
                 case SPLICE ->
                         generateSplice(frame, step, PlanToFactoryRules.isSelfJoin(join, i), masterOutput, masterAlias, master, slave,
                                 placementLo, executionContext);
-                default ->
-                        generate(frame, join, i, masterOutput, masterAlias, master, slave, placementLo, slavePlacementLo, stepSlaveRows,
-                                executionContext);
+                default -> {
+                    final JoinKind joinType = step.getJoinType();
+                    assert joinType != JoinKind.OUTER_LEFT || outerJoinPosition == LogicalPlans.masterNullingPosition(ordered, i)
+                            : "OUTER LEFT step reads another RIGHT or FULL step";
+                    final RecordCursorFactory joined = generate(frame, join, i, masterOutput, masterAlias, master, slave, placementLo,
+                            slavePlacementLo, stepSlaveRows, joinType == JoinKind.OUTER_LEFT ? outerJoin : null, executionContext);
+                    if (joinType == JoinKind.RIGHT_OUTER || joinType == JoinKind.FULL_OUTER) {
+                        outerJoin = (RightOuterJoinRecordSource) joined;
+                        outerJoinPosition = i;
+                    }
+                    final BoundExpression filter = step.getJoinedRowFilter();
+                    yield filter == null ? joined : filterGenerator.generatePostJoin(frame, step, filter, joined, placementLo, executionContext);
+                }
             };
             masterOutput = step.getOutput();
             masterAlias = null;

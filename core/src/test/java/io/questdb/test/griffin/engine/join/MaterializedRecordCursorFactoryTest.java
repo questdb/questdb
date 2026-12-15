@@ -1552,7 +1552,7 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
                 };
                 try (RecordCursorFactory factory = i == 0
                         ? new NestedLoopLeftJoinRecordCursorFactory(metadata, master, slave, 1, filter,
-                        NullRecordFactory.getInstance(slave.getMetadata()), false)
+                        NullRecordFactory.getInstance(slave.getMetadata()), null)
                         : new NestedLoopFullJoinRecordCursorFactory(configuration, metadata, master, slave, 1, filter,
                         NullRecordFactory.getInstance(master.getMetadata()), NullRecordFactory.getInstance(slave.getMetadata()))) {
                     assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().returns("""

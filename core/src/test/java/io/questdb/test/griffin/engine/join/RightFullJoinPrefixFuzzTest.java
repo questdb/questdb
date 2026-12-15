@@ -96,6 +96,11 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
     private static final Pattern FULL_JOIN_SLAVE_ONLY_REJECTED = Pattern.compile(
             "FULL JOIN t(\\d) ON [^J]*\\d JOIN t(\\d) ON c\\d = c\\2 AND c\\1 = c\\2 [^W]*WHERE c\\1 > 0$"
     );
+    // the positions of the gate of a folded predicate next to a LEFT join that checks an outer join, see
+    // hasFoldedPredicateGateNextToOuterJoinCheck()
+    private static final int GATE_ABOVE = 1;
+    private static final int GATE_BELOW = 2;
+    private static final int GATE_BETWEEN = 4;
     // queries that the generator coverage test draws from a fixed seed
     private static final int IMPLIED_KEY_CORPUS_SIZE = 1_000;
     private static final int IMPLIED_KEY_QUERY_COUNT = 300;
@@ -380,8 +385,9 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
     public void testQueriesPlanFoldedPredicateGateNextToKeylessLeftJoin() throws Exception {
         // The query text cannot tell whether the planner runs a LEFT join without join keys after a RIGHT or FULL
         // join written after it, nor where the gate of the folded predicate sits, so this test reads the plans. A
-        // false gate above the LEFT join keeps both joins closed, and one below it empties the left side of the
-        // outer join, whose record the LEFT join reads to find the rows that the outer join NULL-extends. A hundredth
+        // false gate above the LEFT join keeps both joins closed, one between them keeps the outer join closed while
+        // the LEFT join opens, and one below the outer join empties its left side: the LEFT join reads the outer
+        // join's record to find the rows that the outer join NULL-extends. A hundredth
         // of the queries suffices for a gate above, and half of that for one below, which the generator does not aim
         // for: one or more of the 300 queries of a fuzz run, each of which runs twice, with values of $1 that close
         // the gate half the time.
@@ -390,14 +396,18 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
             bindVariableService.clear();
             bindVariableService.setInt(0, 0);
             bindVariableService.setInt(1, 0);
-            final int innerJoinGateCount = countFoldedPredicateGatesNextToKeylessLeftJoin(false, true);
-            final int whereGateCount = countFoldedPredicateGatesNextToKeylessLeftJoin(true, true);
-            final int gateBelowCount = countFoldedPredicateGatesNextToKeylessLeftJoin(false, false);
+            // the LEFT join runs after the keyed INNER joins that follow the outer join, so the gate of their ON
+            // clause sits above it or between it and the outer join
+            final int innerJoinGateCount = countFoldedPredicateGatesNextToKeylessLeftJoin(false, GATE_ABOVE | GATE_BETWEEN);
+            final int whereGateCount = countFoldedPredicateGatesNextToKeylessLeftJoin(true, GATE_ABOVE);
+            final int gateBelowCount = countFoldedPredicateGatesNextToKeylessLeftJoin(false, GATE_BELOW);
+            final int gateBetweenCount = countFoldedPredicateGatesNextToKeylessLeftJoin(false, GATE_BETWEEN);
             final String counts = "innerJoinGate=" + innerJoinGateCount + ", whereGate=" + whereGateCount
-                    + ", gateBelow=" + gateBelowCount + " of " + FOLDED_PREDICATE_CORPUS_SIZE;
+                    + ", gateBelow=" + gateBelowCount + ", gateBetween=" + gateBetweenCount + " of " + FOLDED_PREDICATE_CORPUS_SIZE;
             Assert.assertTrue(counts, innerJoinGateCount * 100 >= FOLDED_PREDICATE_CORPUS_SIZE);
             Assert.assertTrue(counts, whereGateCount * 100 >= FOLDED_PREDICATE_CORPUS_SIZE);
             Assert.assertTrue(counts, gateBelowCount * 200 >= FOLDED_PREDICATE_CORPUS_SIZE);
+            Assert.assertTrue(counts, gateBetweenCount * 200 >= FOLDED_PREDICATE_CORPUS_SIZE);
         });
     }
 
@@ -861,8 +871,9 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
     }
 
     // True when the plan runs a nested loop LEFT join that checks the RIGHT or FULL join below it, with the gate of the
-    // folded predicate above the LEFT join, or else below it.
-    private static boolean hasFoldedPredicateGateNextToOuterJoinCheck(PlanSink plan, boolean isGateAbove) {
+    // folded predicate at one of the positions of the mask: above the LEFT join, GATE_ABOVE, below it, GATE_BELOW,
+    // or below it and above the outer join it checks, GATE_BETWEEN.
+    private static boolean hasFoldedPredicateGateNextToOuterJoinCheck(PlanSink plan, int gatePositions) {
         final int lineCount = plan.getLineCount();
         final String[] lines = new String[lineCount];
         for (int i = 0; i < lineCount; i++) {
@@ -872,16 +883,42 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
         final String gate = "Filter filter: 0<$0::int";
         final String check = "outerJoinCheck: true";
         for (int i = 0; i < lineCount; i++) {
-            final boolean isCheck = lines[i].trim().equals(check);
-            if (!isCheck && !lines[i].trim().equals(gate) || isCheck == isGateAbove) {
+            final String line = lines[i].trim();
+            if ((gatePositions & GATE_ABOVE) != 0 && line.equals(gate) && hasPlanLine(lines, i, check)) {
+                return true;
+            }
+            if (!line.equals(check)) {
                 continue;
             }
             // the check is an attribute of its join, which ends where the gate would if it stood in its place
-            final int end = isCheck ? planNodeEnd(lines, i - 2) : planNodeEnd(lines, i);
+            final int end = planNodeEnd(lines, i - 2);
             for (int k = i + 1; k < end; k++) {
-                if (lines[k].trim().equals(isGateAbove ? check : gate)) {
+                if (!lines[k].trim().equals(gate)) {
+                    continue;
+                }
+                if ((gatePositions & GATE_BELOW) != 0) {
                     return true;
                 }
+                if ((gatePositions & GATE_BETWEEN) != 0) {
+                    final int gateEnd = planNodeEnd(lines, k);
+                    for (int m = k + 1; m < gateEnd; m++) {
+                        final String node = lines[m].trim();
+                        if (node.startsWith("Hash Right Outer Join") || node.startsWith("Hash Full Outer Join")
+                                || node.equals("Nested Loop Right Join") || node.equals("Nested Loop Full Join")) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    // True when the node at the plan line holds the line below it
+    private static boolean hasPlanLine(String[] lines, int node, String line) {
+        for (int k = node + 1, end = planNodeEnd(lines, node); k < end; k++) {
+            if (lines[k].trim().equals(line)) {
+                return true;
             }
         }
         return false;
@@ -1143,7 +1180,7 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
     // The queries of a fixed seed whose plan puts the gate of the folded predicate above, or else below, a LEFT join
     // without join keys that checks an outer join, see hasFoldedPredicateGateNextToOuterJoinCheck(), with the folded
     // predicate in the WHERE of the WHERE-heavy queries, or else in the ON clause of an INNER join.
-    private int countFoldedPredicateGatesNextToKeylessLeftJoin(boolean isWhereHeavy, boolean isGateAbove) throws SqlException {
+    private int countFoldedPredicateGatesNextToKeylessLeftJoin(boolean isWhereHeavy, int gatePositions) throws SqlException {
         final Rnd rnd = new Rnd(42, 4242);
         int count = 0;
         for (int i = 0; i < FOLDED_PREDICATE_CORPUS_SIZE; i++) {
@@ -1155,7 +1192,7 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
                 continue;
             }
             try {
-                if (hasFoldedPredicateGateNextToOuterJoinCheck(getPlanSink(flat), isGateAbove)) {
+                if (hasFoldedPredicateGateNextToOuterJoinCheck(getPlanSink(flat), gatePositions)) {
                     count++;
                 }
             } catch (SqlException e) {

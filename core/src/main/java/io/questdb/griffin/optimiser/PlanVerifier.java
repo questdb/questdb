@@ -146,7 +146,7 @@ public final class PlanVerifier {
     public static final String JOIN_ON_KEPT = "join step that does not commute lost an ON condition fact in decorrelation";
     public static final String JOIN_ORDER = "ordered join inputs are not a permutation of the inputs";
     public static final String JOIN_OUTER_CROSS = "OUTER CROSS step does not directly follow a RIGHT or FULL step, or has a key or an ON residual";
-    public static final String JOIN_OUTER_LEFT = "OUTER LEFT step does not directly follow a RIGHT or FULL step, or has a key";
+    public static final String JOIN_OUTER_LEFT = "OUTER LEFT step does not follow a RIGHT or FULL step past INNER steps only, or has a key";
     public static final String JOIN_OUTPUT = "join output does not list every input column exactly once";
     public static final String JOIN_SCOPE = "join step scope differs from its ordered prefix";
     public static final String JOIN_SLAVE_VALUE_TYPE = "full-fat temporal join stores a slave column its map value cannot hold";
@@ -1039,15 +1039,16 @@ public final class PlanVerifier {
     }
 
     /**
-     * An OUTER CROSS or OUTER LEFT step directly follows a RIGHT or FULL step and has no key, and the former no ON
-     * residual either; a step that its ON residual NULL-extends is a LEFT, RIGHT or FULL join with an ON residual,
-     * built as a hash join.
+     * An OUTER CROSS step directly follows a RIGHT or FULL step, and an OUTER LEFT step follows one past INNER steps
+     * only, see {@link LogicalPlans#masterNullingPosition}; neither has a key, and the former no ON residual either. A
+     * step that its ON residual NULL-extends is a LEFT, RIGHT or FULL join with an ON residual, built as a hash join.
      */
     private void joinStepKind(ObjList<JoinInput> steps, int position) {
         final JoinInput step = steps.getQuick(position);
         final JoinKind type = step.getJoinType();
         if (type.isMasterNullExtensionRead()) {
-            final JoinKind outerType = position > 0 ? steps.getQuick(position - 1).getJoinType() : null;
+            final int outer = LogicalPlans.masterNullingPosition(steps, position);
+            final JoinKind outerType = outer > 0 ? steps.getQuick(outer).getJoinType() : null;
             final boolean isCross = type == JoinKind.OUTER_CROSS;
             if (outerType != JoinKind.RIGHT_OUTER && outerType != JoinKind.FULL_OUTER || step.isKeyed()
                     || isCross && step.getOnResidual() != null) {

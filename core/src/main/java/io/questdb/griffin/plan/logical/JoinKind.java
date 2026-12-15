@@ -44,9 +44,9 @@ public enum JoinKind {
      */
     OUTER_CROSS,
     /**
-     * A key-less LEFT input of the master side of the RIGHT or FULL step it follows, which join ordering moved past
-     * that step: each row the step NULL-extends on its master side joins once, with this input's columns NULL and
-     * without its ON clause evaluating, and every other row joins as in a LEFT step.
+     * A key-less LEFT input of the master side of the RIGHT or FULL step it follows, directly or after INNER steps only,
+     * which join ordering moved past that step: each row the step NULL-extends on its master side joins once, with
+     * this input's columns NULL and without its ON clause evaluating, and every other row joins as in a LEFT step.
      */
     OUTER_LEFT;
 
@@ -72,8 +72,8 @@ public enum JoinKind {
     }
 
     /**
-     * True when the step reads off the RIGHT or FULL step it directly follows which rows that step NULL-extended on its
-     * master side.
+     * True when the step reads off the RIGHT or FULL step it follows which rows that step NULL-extended on its master
+     * side, see {@link LogicalPlans#masterNullingPosition}.
      */
     public boolean isMasterNullExtensionRead() {
         return this == OUTER_CROSS || this == OUTER_LEFT;

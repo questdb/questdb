@@ -1837,6 +1837,15 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 Assert.assertEquals(JoinKind.RIGHT_OUTER, outer.getJoinType());
                 outer.setJoinType(JoinKind.LEFT_OUTER);
             }, PlanVerifier.JOIN_OUTER_LEFT);
+            // the step follows the RIGHT join past an INNER step, which may not be any other kind
+            execute("CREATE TABLE ol_c (k INT)");
+            assertAlgorithmContradicts(query + " JOIN ol_c c ON c.k = b.x", JoinPlan.class, join -> {
+                final ObjList<JoinInput> ordered = join.getOrderedInputs();
+                Assert.assertEquals(JoinKind.RIGHT_OUTER, ordered.getQuick(1).getJoinType());
+                Assert.assertEquals(JoinKind.INNER, ordered.getQuick(2).getJoinType());
+                Assert.assertEquals(JoinKind.OUTER_LEFT, ordered.getQuick(3).getJoinType());
+                ordered.getQuick(2).setJoinType(JoinKind.LEFT_OUTER);
+            }, PlanVerifier.JOIN_OUTER_LEFT);
         });
     }
 
