@@ -319,7 +319,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         @Override
         public void toTop() {
             super.toTop();
-            nullKeys.restartDeferredRows();
+            nullKeys.toTop();
             filter.toTop();
             if (nullKeyCheck != null) {
                 nullKeyCheck.toTop();
@@ -584,12 +584,12 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                         }
                     }
                 }
-                if (!mapCursor.hasNext()) {
+                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                final long chainHead = nullKeys.nextUnmatchedChain(mapCursor);
+                if (chainHead == HashOuterJoinNullKeys.NO_CHAIN) {
                     return false;
                 }
-                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-                final int chainHead = mapCursor.getRecord().getValue().getInt(0);
-                unmatchedChainCursor = nullKeys.isUnmatchedChainSkipped(chainHead) ? null : slaveChain.getCursor(chainHead);
+                unmatchedChainCursor = slaveChain.getCursor((int) chainHead);
             }
         }
 

@@ -29,6 +29,7 @@ import io.questdb.cairo.RecordIdSink;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapKey;
+import io.questdb.cairo.map.MapRecordCursor;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
@@ -78,7 +79,7 @@ import org.jetbrains.annotations.Nullable;
  * the probed rows finds that none matches them, so that the LIMIT stops the join before it matches the rest.
  */
 final class HashOuterJoinNullKeys {
-    private static final long NO_CHAIN = -1;
+    static final long NO_CHAIN = -1;
     private static final long UNMATCHED_ROWS_CAPACITY = 64;
     private final SlaveChains chains;
     // the most rows of the NULL key chain one pass over the probed rows matches, see loadDeferredRows(); 0 for none
@@ -115,6 +116,7 @@ final class HashOuterJoinNullKeys {
     private boolean isPassingSlaveRowSought;
     private boolean isPerHashedRow;
     private boolean isPerProbedRow;
+    private boolean isUnmatchedNullKeyChainRead;
     // the size of the map of matched rows when unmatchedRowIds last held every other row of the chain, or -1
     private long matchedRows;
     private long nullKeyChainHead;
@@ -168,6 +170,7 @@ final class HashOuterJoinNullKeys {
     void findNullKeyChain(Record masterNullRecord) {
         hasNullKeyChain = false;
         hasNullKeyRowsToMatch = false;
+        isUnmatchedNullKeyChainRead = false;
         matchedRows = -1;
         if (nullExtension == JoinNullExtension.BY_ON_RESIDUAL) {
             final MapKey key = joinKeyMap.withKey();
@@ -340,18 +343,20 @@ final class HashOuterJoinNullKeys {
     }
 
     /**
-     * Starts the rows of the NULL key chain the join defers matching again from the first, as the join reads its rows
-     * again from the start.
+     * Starts the rows of the NULL key chain the join defers matching, and the chains whose unmatched rows it
+     * NULL-extends, see {@link #nextUnmatchedChain}, again from the first, as the join reads its rows again from the
+     * start.
      */
-    void restartDeferredRows() {
+    void toTop() {
         isDeferredChainStarted = false;
+        isUnmatchedNullKeyChainRead = false;
         deferredRowCount = 0;
         deferredRowIndex = 0;
     }
 
     /**
-     * Whether the join NULL-extends {@code slaveRecord}, a row of a chain it does not skip, see
-     * {@link #isUnmatchedChainSkipped}, when it emits the slave rows no master row matched: when the ON residual reads
+     * Whether the join NULL-extends {@code slaveRecord}, a row of a chain it reads, see
+     * {@link #nextUnmatchedChain}, when it emits the slave rows no master row matched: when the ON residual reads
      * only the probed input, no probed row passed it, see {@link #matchNullKeyRows}; when it reads only the hashed
      * input, the master has no row or the row fails it on {@code joined}, which pairs the NULL master record with the
      * slave record; otherwise {@code matchIdsMap} does not record the row as matched, see {@link #recordMatch}.
@@ -369,11 +374,21 @@ final class HashOuterJoinNullKeys {
     }
 
     /**
-     * Whether the join skips the chain of slave rows at {@code chainHead} when it NULL-extends the slave rows no
-     * master row matched: it NULL-extends only slave rows whose keys are all NULL, see {@link #findNullKeyChain}.
+     * The head of the next chain of slave rows whose rows no master row matched the join NULL-extends, see
+     * {@link #isSlaveRowUnmatched}, or {@link #NO_CHAIN} past the last. A join that NULL-extends by its ON residual,
+     * see {@link JoinNullExtension#BY_ON_RESIDUAL}, NULL-extends only slave rows whose keys are all NULL, so it reads
+     * the NULL key chain alone, see {@link #findNullKeyChain}, and leaves {@code keys} unread; any other reads the
+     * chain of each key {@code keys}, a cursor of the join key map, yields.
      */
-    boolean isUnmatchedChainSkipped(long chainHead) {
-        return nullExtension == JoinNullExtension.BY_ON_RESIDUAL && (!hasNullKeyChain || chainHead != nullKeyChainHead);
+    long nextUnmatchedChain(MapRecordCursor keys) {
+        if (nullExtension != JoinNullExtension.BY_ON_RESIDUAL) {
+            return keys.hasNext() ? chains.chainHead(keys.getRecord().getValue()) : NO_CHAIN;
+        }
+        if (!hasNullKeyChain || isUnmatchedNullKeyChainRead) {
+            return NO_CHAIN;
+        }
+        isUnmatchedNullKeyChainRead = true;
+        return nullKeyChainHead;
     }
 
     /**
@@ -460,7 +475,7 @@ final class HashOuterJoinNullKeys {
      */
     void of(SqlExecutionContext executionContext) throws SqlException {
         circuitBreaker = executionContext.getCircuitBreaker();
-        restartDeferredRows();
+        toTop();
         hasMasterRow = false;
         isGateSought = false;
         isMatchRecorded = false;
