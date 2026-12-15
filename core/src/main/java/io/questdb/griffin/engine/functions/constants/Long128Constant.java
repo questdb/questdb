@@ -58,6 +58,6 @@ public class Long128Constant extends Long128Function implements ConstantFunction
 
     @Override
     public void toPlan(PlanSink sink) {
-        sink.val(hi).val(lo);
+        sink.valUuid(lo, hi);
     }
 }

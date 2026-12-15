@@ -25,7 +25,12 @@
 package io.questdb.test.griffin.engine.functions.array;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.griffin.engine.functions.array.ArrayCreateFunctionFactory;
+import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.std.DoubleList;
+import io.questdb.std.IntList;
 import io.questdb.test.AbstractCairoTest;
+import org.junit.Assert;
 import org.junit.Test;
 
 public class ArrayCreateFunctionFactoryTest extends AbstractCairoTest {
@@ -124,5 +129,16 @@ public class ArrayCreateFunctionFactoryTest extends AbstractCairoTest {
             bindVariableService.define(0, ColumnType.getDecimalType(10, 2), 0);
             assertExceptionNoLeakCheck("SELECT ARRAY[$1, 1.0]", 13, "unsupported array element type [type=DECIMAL(10,2)]");
         });
+    }
+
+    @Test
+    public void testReadBoundValueOfNoLiteral() {
+        final IntList shape = new IntList();
+        final DoubleList elements = new DoubleList();
+        shape.add(1);
+        elements.add(1.0);
+        Assert.assertFalse(ArrayCreateFunctionFactory.readBoundValue(new ConstantExpression().ofDouble(1.0, 0), shape, elements));
+        Assert.assertEquals(0, shape.size());
+        Assert.assertEquals(0, elements.size());
     }
 }

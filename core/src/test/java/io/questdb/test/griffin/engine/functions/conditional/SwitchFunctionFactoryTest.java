@@ -27,6 +27,7 @@ package io.questdb.test.griffin.engine.functions.conditional;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.arr.DirectArray;
 import io.questdb.cairo.sql.Function;
@@ -1943,7 +1944,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
     public void testEqualityKeyDuplicateBranch() throws Exception {
         // a key that '=' finds equal to an earlier key could never match
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t (u UUID, l LONG256, g GEOHASH(3c), a DOUBLE[], b BINARY)");
+            execute("CREATE TABLE t (u UUID, l LONG256, g GEOHASH(3c), a DOUBLE[], a2 DOUBLE[][], b BINARY)");
             // the operand, two keys, and where in the second key the error points: a cast at its
             // '::', an array at its '['
             final String[][] operandKeysAndOffset = {
@@ -1961,6 +1962,24 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                 final String sql = "SELECT CASE " + row[0] + " WHEN " + row[1] + " THEN 1 WHEN " + row[2] + " THEN 2 END FROM t";
                 assertQuery(sql).noLeakCheck().fails(sql.lastIndexOf(" WHEN ") + 6 + Integer.parseInt(row[3]), "duplicate branch");
             }
+            // The switch reports the first key equal to an earlier one. The binder reads the keys up
+            // to one whose value it does not know, so it does not report a later key first.
+            final String[][] caseAndFirstDuplicate = {
+                    {"CASE a WHEN ARRAY[1.0] THEN 1 WHEN '{1.0}'::double[] THEN 2 WHEN ARRAY[1.0] THEN 3 END", "::double[]"},
+                    {"CASE a2 WHEN ARRAY[[1.0]] THEN 1 WHEN ARRAY['{1.0}'::double[]] THEN 2 WHEN ARRAY[[1.0]] THEN 3 END", "['{1.0}'"},
+                    {
+                            "CASE b WHEN NULL THEN 1 WHEN from_base64('AQI=') THEN 2 WHEN from_base64('AQI=') THEN 3 WHEN NULL THEN 4 END",
+                            "from_base64('AQI=') THEN 3"
+                    }
+            };
+            for (String[] row : caseAndFirstDuplicate) {
+                final String sql = "SELECT " + row[0] + " FROM t";
+                assertQuery(sql).noLeakCheck().fails(sql.indexOf(row[1]), "duplicate branch");
+            }
+            // nor does it read an array of sub-arrays of different lengths, which the switch fails to build
+            assertQuery("SELECT CASE a2 WHEN ARRAY[[1.0], [2.0, 3.0]] THEN 1 WHEN ARRAY[[1.0], [2.0]] THEN 2 END FROM t")
+                    .noLeakCheck()
+                    .failsWith("array shapes don't match");
         });
     }
 
@@ -1970,8 +1989,9 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
         // switch does: it reports the errors that building the switch reports, and only those. The
         // function parser builds the switch without the binder, and shows what building it reports.
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t (u UUID, l LONG256, g GEOHASH(3c), d DECIMAL(10,2), ts TIMESTAMP)");
-            // the operand, two keys, the error, and where in the second key it points: a cast at its '::'
+            execute("CREATE TABLE t (u UUID, l LONG256, g GEOHASH(3c), d DECIMAL(10,2), ts TIMESTAMP, l128 LONG128, a DOUBLE[], a2 DOUBLE[][], b BINARY)");
+            // the operand, the keys before the last separated by ' | ', the last key, where in it the
+            // error points: a cast at its '::', an array at its '[', and the error
             final String[][] operandKeysAndError = {
                     {"u", "'11111111-1111-1111-1111-111111111111'", "'11111111-1111-1111-1111-111111111111'::varchar", "38", "duplicate branch"},
                     {"u", "'11111111-1111-1111-1111-111111111111'", "1", "0", "type mismatch [expected=UUID, actual=INT]"},
@@ -1980,7 +2000,31 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                     {"g", "#spx", "'sp'", "0", "string is too short to cast to chosen GEOHASH precision [len=2, precision=15]"},
                     {"d", "1.5m", "1.50m", "0", "duplicate branch"},
                     {"d", "NULL", "NULL::decimal(10,2)", "4", "duplicate branch"},
-                    {"interval(ts, ts)", "interval(1::timestamp, 2::timestamp)", "interval(1::timestamp, 2::timestamp)", "0", "duplicate branch"}
+                    {"interval(ts, ts)", "interval(1::timestamp, 2::timestamp)", "interval(1::timestamp, 2::timestamp)", "0", "duplicate branch"},
+                    {"l128", "to_long128(1, 0)", "to_long128(1, 0)", "0", "duplicate branch"},
+                    {"l128", "NULL", "to_long128(NULL, NULL)", "0", "duplicate branch"},
+                    {"a", "ARRAY[-1.5, 2]", "ARRAY[-1.5, 2.0]", "5", "duplicate branch"},
+                    {"a", "ARRAY[true, false]", "ARRAY[1.0, 0.0]", "5", "duplicate branch"},
+                    {"a", "ARRAY['1.5', '2'::char, '3'::varchar]", "ARRAY[1.5, 2.0, 3.0]", "5", "duplicate branch"},
+                    {"a", "ARRAY[1::byte, 2::short, 3, 4::long, 5.0::float, 6::date, 7::timestamp]", "ARRAY[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]", "5", "duplicate branch"},
+                    {
+                            "a",
+                            "ARRAY[NULL, NULL::int, NULL::long, NULL::float, NULL::date, NULL::timestamp]",
+                            "ARRAY[NULL::double, NULL::double, NULL::double, NULL::double, NULL::double, NULL::double]",
+                            "5",
+                            "duplicate branch"
+                    },
+                    // = finds DOUBLE NULL, which is NaN, equal to infinity, and values within 1e-10 equal
+                    {"a", "ARRAY['Infinity'::double, '-Infinity'::double]", "ARRAY[NULL::double, NULL::double]", "5", "duplicate branch"},
+                    {"a", "ARRAY[0.1 + 0.2]", "ARRAY[0.3]", "5", "duplicate branch"},
+                    {"a", "ARRAY[]", "ARRAY[]", "5", "duplicate branch"},
+                    {"a", "NULL", "NULL", "0", "duplicate branch"},
+                    // the switch leaves out a key of other dimensions, unless a bind variable sets the operand's
+                    {"a", "ARRAY[[1.0]] | ARRAY[1.0]", "ARRAY[1.0]", "5", "duplicate branch"},
+                    {"a + $1", "ARRAY[[1.0]]", "ARRAY[[1.0]]", "5", "duplicate branch"},
+                    {"a2", "ARRAY[[1.0], [2.0]]", "ARRAY[ARRAY[1.0], ARRAY[2.0]]", "5", "duplicate branch"},
+                    // a BINARY that is not NULL equals no NULL key
+                    {"b", "NULL | from_base64('AQI=')", "NULL", "0", "duplicate branch"}
             };
             final GenericRecordMetadata metadata = new GenericRecordMetadata();
             metadata.add(new TableColumnMetadata("u", ColumnType.UUID));
@@ -1988,13 +2032,42 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
             metadata.add(new TableColumnMetadata("g", ColumnType.getGeoHashTypeWithBits(15)));
             metadata.add(new TableColumnMetadata("d", ColumnType.getDecimalType(10, 2)));
             metadata.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+            metadata.add(new TableColumnMetadata("l128", ColumnType.LONG128));
+            metadata.add(new TableColumnMetadata("a", ColumnType.encodeArrayType(ColumnType.DOUBLE, 1)));
+            metadata.add(new TableColumnMetadata("a2", ColumnType.encodeArrayType(ColumnType.DOUBLE, 2)));
+            metadata.add(new TableColumnMetadata("b", ColumnType.BINARY));
+            // keys that = finds unequal, of which the binder reports none
+            final String[][] operandAndKeys = {
+                    {"l128", "to_long128(1, 0)", "to_long128(0, 1)"},
+                    {"a", "ARRAY[0.3]", "ARRAY[0.3000001]"},
+                    {"a", "ARRAY[1.0]", "ARRAY[1.0, 1.0]"},
+                    {"a", "NULL", "ARRAY[]"},
+                    {"a", "ARRAY[[1.0]]", "ARRAY[[1.0]]"},
+                    {"a + $1", "ARRAY[1.0]", "ARRAY[[1.0]]"},
+                    {"a2", "ARRAY[[1.0, 2.0]]", "ARRAY[[1.0], [2.0]]"}
+            };
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 for (String[] row : operandKeysAndError) {
-                    final String caseExpr = "CASE " + row[0] + " WHEN " + row[1] + " THEN true WHEN " + row[2] + " THEN false END";
+                    final String caseExpr = "CASE " + row[0] + " WHEN " + row[1].replace(" | ", " THEN true WHEN ")
+                            + " THEN true WHEN " + row[2] + " THEN false END";
                     final String sql = "SELECT * FROM t WHERE " + caseExpr + " AND 1 = 2";
                     assertQuery(sql).noLeakCheck().fails(sql.lastIndexOf(" WHEN ") + 6 + Integer.parseInt(row[3]), row[4]);
                     assertSwitchFails(compiler, caseExpr, metadata, caseExpr.lastIndexOf(" WHEN ") + 6 + Integer.parseInt(row[3]), row[4]);
                 }
+                for (String[] row : operandAndKeys) {
+                    final String caseExpr = "CASE " + row[0] + " WHEN " + row[1] + " THEN true WHEN " + row[2] + " THEN false END";
+                    assertQuery("SELECT ts FROM t WHERE " + caseExpr + " AND 1 = 2").noLeakCheck().returns("ts\n");
+                    parseFunction(compiler, caseExpr, metadata).close();
+                }
+            }
+            // an element that does not convert fails the key as it fails the array
+            final String inconvertible = "CASE a WHEN ARRAY[1.0] THEN true WHEN ARRAY['abc'] THEN false END";
+            assertQuery("SELECT * FROM t WHERE " + inconvertible + " AND 1 = 2").noLeakCheck().failsWith("inconvertible value: `abc` [STRING -> DOUBLE]");
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                parseFunction(compiler, inconvertible, metadata).close();
+                Assert.fail();
+            } catch (ImplicitCastException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value: `abc` [STRING -> DOUBLE]");
             }
             // A NULL operand picks the branch of the first key that converts to NULL, and the switch
             // converts no key after it. The branches read x, so the binder does not fold the switch.
@@ -4549,4 +4622,5 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                 .expectSize()
                 .returns(expected.toString());
     }
+
 }

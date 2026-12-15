@@ -60,6 +60,6 @@ public class UuidConstant extends UuidFunction implements ConstantFunction {
     }
 
     public void toPlan(PlanSink sink) {
-        sink.valUuid(hi, lo);
+        sink.valUuid(lo, hi);
     }
 }

@@ -119,6 +119,7 @@ import io.questdb.griffin.engine.functions.constants.GeoLongConstant;
 import io.questdb.griffin.engine.functions.constants.GeoShortConstant;
 import io.questdb.griffin.engine.functions.constants.IPv4Constant;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
+import io.questdb.griffin.engine.functions.constants.Long128Constant;
 import io.questdb.griffin.engine.functions.constants.Long256Constant;
 import io.questdb.griffin.engine.functions.constants.LongConstant;
 import io.questdb.griffin.engine.functions.constants.NullConstant;
@@ -2784,6 +2785,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             case ColumnType.LONG256 -> function instanceof Long256Constant
                     ? function
                     : new Long256Constant(function.getLong256A(null));
+            case ColumnType.LONG128 -> new Long128Constant(function.getLong128Lo(null), function.getLong128Hi(null));
             case ColumnType.GEOBYTE -> function instanceof GeoByteConstant
                     ? function
                     : new GeoByteConstant(function.getGeoByte(null), type);

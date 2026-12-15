@@ -45,7 +45,9 @@ import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.constants.ArrayConstant;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.std.DoubleList;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -57,6 +59,27 @@ import static io.questdb.cairo.ColumnType.commonWideningType;
 import static io.questdb.cairo.ColumnType.decodeArrayElementType;
 
 public class ArrayCreateFunctionFactory implements FunctionFactory {
+
+    /**
+     * Reads the value of an ARRAY[] literal from its bound form, as the array its function builds holds it: the length
+     * of each dimension into {@code shape} and the elements, in row-major order, into {@code elements}, each as
+     * {@link Function#getDouble} reads it, see {@link ConstantExpression#getDouble}, which fails as it does on text that
+     * is no number. The ARRAY[] literal reads as the empty array of one dimension. Returns false when the bound form
+     * does not tell the value: an element is neither a constant nor such a literal, or two sub-arrays have different
+     * lengths, which the function rejects.
+     */
+    public static boolean readBoundValue(BoundExpression expression, IntList shape, DoubleList elements) {
+        shape.clear();
+        elements.clear();
+        if (!(expression instanceof FunctionExpression call) || !isCreateCall(call)) {
+            return false;
+        }
+        if (call.getArgumentCount() == 0) {
+            shape.add(0);
+            return true;
+        }
+        return readBoundElements(call, 0, shape, elements);
+    }
 
     @Override
     public @Nullable BoundExpression bindCall(
@@ -225,10 +248,7 @@ public class ArrayCreateFunctionFactory implements FunctionFactory {
     }
 
     private static int functionArrayFlatLen(BoundExpression expr) {
-        if (expr instanceof FunctionExpression call
-                && !call.isConstant()
-                && call.getOverload() != null
-                && call.getOverload().getFactory() instanceof ArrayCreateFunctionFactory) {
+        if (expr instanceof FunctionExpression call && !call.isConstant() && isCreateCall(call)) {
             final int n = call.getArgumentCount();
             if (n == 0) {
                 return -1;
@@ -248,6 +268,35 @@ public class ArrayCreateFunctionFactory implements FunctionFactory {
             return n * childLen;
         }
         return -1;
+    }
+
+    private static boolean isCreateCall(FunctionExpression call) {
+        return call.getOverload().getFactory() instanceof ArrayCreateFunctionFactory;
+    }
+
+    // The binder rejects a literal that mixes sub-arrays and other elements, sub-arrays of different dimensions, or an
+    // element of a type ConstantExpression.getDouble() does not read, see validateElemType(); one whose sub-arrays are
+    // all empty has no element type.
+    private static boolean readBoundElements(FunctionExpression call, int dim, IntList shape, DoubleList elements) {
+        final int n = call.getArgumentCount();
+        if (dim == shape.size()) {
+            shape.add(n);
+        } else if (shape.getQuick(dim) != n) {
+            return false;
+        }
+        for (int i = 0; i < n; i++) {
+            final BoundExpression element = call.argumentAt(i);
+            if (element instanceof FunctionExpression subArray && isCreateCall(subArray)) {
+                if (!readBoundElements(subArray, dim + 1, shape, elements)) {
+                    return false;
+                }
+            } else if (element instanceof ConstantExpression constant) {
+                elements.add(constant.getDouble());
+            } else {
+                return false;
+            }
+        }
+        return true;
     }
 
     private int validateBoundArgsAndResolveType(
