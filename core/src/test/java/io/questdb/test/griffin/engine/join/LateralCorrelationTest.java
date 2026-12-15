@@ -7145,6 +7145,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
             execute("CREATE TABLE a AS (SELECT x::INT id, x::INT k FROM long_sequence(1_000))");
             execute("CREATE TABLE b AS (SELECT x::INT id FROM long_sequence(1_000))");
             execute("CREATE TABLE c AS (SELECT x::INT k, x::INT v FROM long_sequence(1_000))");
+            execute("CREATE TABLE e AS (SELECT x::INT id FROM long_sequence(1_000))");
             final String[] queries = {
                     """
                             SELECT count() FROM (
@@ -7168,6 +7169,13 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                             SELECT count() FROM o1 JOIN LATERAL (
                                 SELECT d.k, l2.v FROM (SELECT a.k FROM a JOIN b ON a.id = b.id AND (rnd_boolean() OR o1.x > 1)) d
                                 LEFT JOIN LATERAL (SELECT c.v FROM c WHERE c.k >= d.k AND c.k <= d.k LIMIT 1) l2 ON true
+                            ) l WHERE l.v IS NULL OR l.v != l.k
+                            """,
+                    """
+                            SELECT count() FROM o1 JOIN LATERAL (
+                                SELECT d.k, l2.v FROM (SELECT a.k FROM a JOIN b ON a.id = b.id WHERE rnd_boolean() OR o1.x > 1) d
+                                JOIN e ON e.id = d.k
+                                LEFT JOIN LATERAL (SELECT c.v FROM c WHERE c.k >= d.k AND c.k <= e.id LIMIT 1) l2 ON true
                             ) l WHERE l.v IS NULL OR l.v != l.k
                             """
             };

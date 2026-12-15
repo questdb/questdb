@@ -1821,7 +1821,7 @@ public final class LogicalPlans {
      * joins, and a temporal or UNNEST step depends on that order.
      */
     private static int joinStability(JoinPlan join, boolean isParallelGroupByEnabled, IntHashSet readColumnIds) {
-        if (join.hasUnstableOuterConjunct() || !areStable(join.getFilterConjuncts())) {
+        if (!areStable(join.getFilterConjuncts())) {
             return 0;
         }
         final ObjList<JoinInput> inputs = join.getInputs();
