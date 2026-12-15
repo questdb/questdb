@@ -215,13 +215,13 @@ public class EarlyExitGroupByDetectionTest extends AbstractCairoTest {
         final RowSetDigest empty = new RowSetDigest();
 
         final QueryRunner.Outcome succeedingEmptyInner = QueryRunner.Outcome.ok(
-                1, false, false, true, true, false, new boolean[0]
+                1, false, false, false, false, true, true, false, new boolean[0]
         );
         final QueryRunner.Outcome succeedingKeyedEmptyInner = QueryRunner.Outcome.ok(
-                0, false, false, true, true, false, new boolean[0]
+                0, false, false, false, false, true, true, false, new boolean[0]
         );
         final QueryRunner.Outcome succeedingNormalFused = QueryRunner.Outcome.ok(
-                1, false, false, true, false, false, new boolean[0]
+                1, false, false, false, false, true, false, false, new boolean[0]
         );
         final ImplicitCastException castError = ImplicitCastException.inconvertibleValue(
                 "101", ColumnType.LONG, ColumnType.DECIMAL

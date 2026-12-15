@@ -31,10 +31,10 @@ import io.questdb.client.network.NetworkFacadeImpl;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.mp.SOCountDownLatch;
 import io.questdb.network.Net;
-import io.questdb.std.Os;
 import io.questdb.test.QueryAssertion;
 import io.questdb.test.cairo.TableModel;
 import io.questdb.test.cutlass.line.AbstractLinePartitionReadOnlyTest;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
@@ -50,7 +50,7 @@ public class LineUdpPartitionReadOnlyTest extends AbstractLinePartitionReadOnlyT
             String tableName,
             Runnable test,
             SOCountDownLatch sendComplete,
-            int expectedNewEvents,
+            boolean isWritableGrowthExpected,
             String finallyExpected,
             boolean... partitionIsReadOnly
     ) throws Exception {
@@ -101,34 +101,39 @@ public class LineUdpPartitionReadOnlyTest extends AbstractLinePartitionReadOnlyT
                         .noLeakCheck()
                         .returnsOnce(TABLE_START_CONTENT);
 
-                // run the test
-                test.run();
-                sendComplete.await();
+                // UDP gives no delivery receipt and the receiver commits when it gets to it: the checks
+                // wait for that commit
+                final LogCapture capture = new LogCapture();
+                capture.start();
+                try {
+                    test.run();
+                    sendComplete.await();
 
-                // check expected results
-                if (expectedNewEvents > 0) {
-                    long start = System.currentTimeMillis();
-                    while (System.currentTimeMillis() - start < 2000L) {
+                    if (isWritableGrowthExpected) {
+                        TestUtils.assertEventually(() -> {
+                            try (TableReader reader = engine.getReader(tableToken)) {
+                                Assert.assertEquals(partitionIsReadOnly.length, reader.getPartitionCount());
+                                for (int i = 0; i < partitionIsReadOnly.length; i++) {
+                                    if (!partitionIsReadOnly[i]) {
+                                        Assert.assertTrue(partitionSizes[i] < reader.getTxFile().getPartitionSize(i));
+                                    }
+                                }
+                            }
+                        });
+
                         try (TableReader reader = engine.getReader(tableToken)) {
-                            if (1111 + expectedNewEvents <= reader.size()) {
-                                break;
+                            for (int i = 0; i < partitionIsReadOnly.length; i++) {
+                                if (partitionIsReadOnly[i]) {
+                                    Assert.assertEquals(partitionSizes[i], reader.getTxFile().getPartitionSize(i));
+                                }
                             }
                         }
-                        Os.sleep(1L);
+                    } else {
+                        // a commit into read-only partitions leaves the table as it was and logs this line
+                        capture.waitFor("o3 ignoring write on read-only partition [table=" + tableName + ',');
                     }
-
-                    try (TableReader reader = engine.getReader(tableToken)) {
-                        int partitionCount = reader.getPartitionCount();
-                        Assert.assertTrue(partitionCount <= partitionIsReadOnly.length);
-                        for (int i = 0; i < partitionCount; i++) {
-                            long newPartitionSize = reader.getTxFile().getPartitionSize(i);
-                            if (!reader.getTxFile().isPartitionReadOnly(i)) {
-                                Assert.assertTrue(partitionSizes[i] < newPartitionSize);
-                            } else {
-                                Assert.assertEquals(partitionSizes[i], newPartitionSize);
-                            }
-                        }
-                    }
+                } finally {
+                    capture.stop();
                 }
 
                 // check read only state, no changes
@@ -183,7 +188,7 @@ public class LineUdpPartitionReadOnlyTest extends AbstractLinePartitionReadOnlyT
                     }
                 },
                 sendComplete,
-                0,
+                false,
                 TABLE_START_CONTENT,  // <-- read only, remains intact
                 false, false, false, true
         );
@@ -214,7 +219,7 @@ public class LineUdpPartitionReadOnlyTest extends AbstractLinePartitionReadOnlyT
                     }
                 },
                 sendComplete,
-                5000,
+                true,
                 null,
                 false, false, false, true, false
         );
@@ -245,7 +250,7 @@ public class LineUdpPartitionReadOnlyTest extends AbstractLinePartitionReadOnlyT
                     }
                 },
                 sendComplete,
-                1666,
+                true,
                 null,
                 true, false, true, true
         );
@@ -276,7 +281,7 @@ public class LineUdpPartitionReadOnlyTest extends AbstractLinePartitionReadOnlyT
                     }
                 },
                 sendComplete,
-                0,
+                false,
                 TABLE_START_CONTENT,
                 true, true, true, true
         );

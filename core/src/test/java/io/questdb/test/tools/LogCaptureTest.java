@@ -72,7 +72,7 @@ public class LogCaptureTest extends AbstractCairoTest {
         final String marker = "log-capture-marker-" + System.nanoTime();
         LOG.info().$(forbidden).$();
         LOG.info().$(marker).$();
-        capture.drain(LogCapture.STOP_DRAIN_TIMEOUT_MS);
+        capture.drain();
 
         capture.assertLogged(forbidden);
         capture.assertNotLoggedAfter(marker, forbidden);
@@ -82,7 +82,7 @@ public class LogCaptureTest extends AbstractCairoTest {
     public void testAssertNotLoggedAfterPassesWithoutTheMarker() {
         final String forbidden = "log-capture-forbidden-" + System.nanoTime();
         LOG.info().$(forbidden).$();
-        capture.drain(LogCapture.STOP_DRAIN_TIMEOUT_MS);
+        capture.drain();
 
         capture.assertLogged(forbidden);
         capture.assertNotLoggedAfter("log-capture-marker-never-logged-" + System.nanoTime(), forbidden);
@@ -94,7 +94,7 @@ public class LogCaptureTest extends AbstractCairoTest {
         final String forbidden = "log-capture-forbidden-" + System.nanoTime();
         LOG.info().$(marker).$();
         LOG.info().$(forbidden).$();
-        capture.drain(LogCapture.STOP_DRAIN_TIMEOUT_MS);
+        capture.drain();
 
         final AssertionError error = Assert.assertThrows(AssertionError.class, () -> capture.assertNotLoggedAfter(marker, forbidden));
         // The whole line: the log timestamp, which no test can predict, then the level, the logger
@@ -114,7 +114,7 @@ public class LogCaptureTest extends AbstractCairoTest {
         LOG.info().$(forbidden).$(" year=57971-02-27T18:40").$();
         LOG.info().$(marker).$();
         LOG.info().$(forbidden).$(" year=2026-01-01T00:04").$();
-        capture.drain(LogCapture.STOP_DRAIN_TIMEOUT_MS);
+        capture.drain();
 
         capture.assertLoggedRE(forbidden + " year=\\d{5}-");
         capture.assertNotLoggedREAfter(marker, forbidden + " year=\\d{5}-");
@@ -124,7 +124,7 @@ public class LogCaptureTest extends AbstractCairoTest {
     public void testAssertNotLoggedREAfterPassesWithoutTheMarker() {
         final String forbidden = "log-capture-forbidden-" + System.nanoTime();
         LOG.info().$(forbidden).$(" year=57971-02-27T18:40").$();
-        capture.drain(LogCapture.STOP_DRAIN_TIMEOUT_MS);
+        capture.drain();
 
         capture.assertLoggedRE(forbidden + " year=\\d{5}-");
         capture.assertNotLoggedREAfter("log-capture-marker-never-logged-" + System.nanoTime(), forbidden + " year=\\d{5}-");
@@ -137,7 +137,7 @@ public class LogCaptureTest extends AbstractCairoTest {
         LOG.info().$(marker).$();
         LOG.info().$(forbidden).$(" year=2026-01-01T00:04").$();
         LOG.info().$(forbidden).$(" year=57971-02-27T18:40").$();
-        capture.drain(LogCapture.STOP_DRAIN_TIMEOUT_MS);
+        capture.drain();
 
         final String regex = forbidden + " year=\\d{5}-";
         final AssertionError error = Assert.assertThrows(AssertionError.class, () -> capture.assertNotLoggedREAfter(marker, regex));
