@@ -2370,9 +2370,32 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         Assert.assertTrue("the rule must wrap every test of the class", WalApplySuspensionRule.isInstalledOn(engine));
     }
 
-    // runAnchoredRemovalFuzz's check that no live view code logged a CRITICAL line during a run. It
-    // reads the events recorded from the run's mark on: the recorder spans the whole test, and the
-    // events of setUp and of earlier runs sit ahead of the mark.
+    // runFuzz's check that every restart of a run over a view that held rows restored the view from
+    // its checkpoint timeline. The rows cannot tell: a restart whose restore fails falls back to an
+    // older root or rebuilds the view from the base, prints what the recompute prints either way,
+    // and charges no refresh fault. The named events come first, since their text holds the error
+    // of the codec that failed. A failed seal, or a root a repair could not resume from, logs a
+    // CRITICAL line, and the count catches a restart that rebuilt without trying to restore. Reads
+    // the events recorded from the run's mark on, as assertNoLiveViewCriticalLineSince does.
+    static void assertEveryRestartRestoredSince(LiveViewEventRecorder events, int runMark, int restoringRestarts) {
+        final LiveViewEventRecorder runEvents = events.since(runMark);
+        runEvents.assertNotLogged(
+                LiveViewEvent.TIMELINE_RESTORE_FAILED,
+                LiveViewEvent.TIMELINE_RESTORE_RETRYING,
+                LiveViewEvent.CORRUPT_ROOTS_RESTORE_FALLBACK
+        );
+        assertNoLiveViewCriticalLineSince(events, runMark);
+        Assert.assertEquals(
+                "restarts over a non-empty view that restored its timeline",
+                restoringRestarts,
+                runEvents.count(LiveViewEvent.TIMELINE_RESTORED)
+        );
+    }
+
+    // The check of runAnchoredRemovalFuzz, and of runFuzz through assertEveryRestartRestoredSince,
+    // that no live view code logged a CRITICAL line during a run. It reads the events recorded from
+    // the run's mark on: the recorder spans the whole test, and the events of setUp and of earlier
+    // runs sit ahead of the mark.
     static void assertNoLiveViewCriticalLineSince(LiveViewEventRecorder events, int runMark) {
         events.since(runMark).assertNotLoggedAtLevel(LogLevel.CRITICAL);
     }
@@ -7042,6 +7065,15 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         }
     }
 
+    // Whether the table of the run's view holds rows, which a checkpoint root then covers. An
+    // un-flushed lead does not count: no root covers it, and a restart loses it.
+    private boolean hasViewRows() {
+        final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+        try (TableReader reader = engine.getReader(instance.getLiveViewToken())) {
+            return reader.size() > 0;
+        }
+    }
+
     private void insertCommit(
             StringSink sink,
             int[] order,
@@ -9179,13 +9211,14 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         }
     }
 
-    // One run of a statistical-family variant. Every run restarts at least once, since restoring
-    // the state codecs is what these runs are for: on top of the random restarts runFuzz draws
-    // after a commit, it forces one after a commit drawn short of the last, so in-order and late
-    // rows still meet the restored state. A quarter ingest in order, so a restored state meets
-    // only forward rows; the rest ingest out of order, half of them with a bounded lateness,
-    // which keeps a commit's late rows near the frontier so a repair resumes from a sealed root
-    // of the checkpoint ring rather than rebuilding the frame's reach.
+    // One run of a statistical-family variant. Restoring the state codecs is what these runs are
+    // for, so every run restarts at least once over a view that holds rows, unless its view stays
+    // empty, and every such restart must restore the checkpoint timeline. On top of the random
+    // restarts runFuzz draws after a commit, it forces one after a commit drawn short of the last,
+    // so in-order and late rows still meet the restored state. A quarter ingest in order, so a
+    // restored state meets only forward rows; the rest ingest out of order, half of them with a
+    // bounded lateness, which keeps a commit's late rows near the frontier so a repair resumes
+    // from a sealed root of the checkpoint ring rather than rebuilding the frame's reach.
     private void runStatFuzz(Rnd rnd, int variant) throws Exception {
         final boolean o3 = rnd.nextInt(4) > 0;
         final int maxLateness = o3 && rnd.nextBoolean() ? 1 + rnd.nextInt(20) : 0;
@@ -9232,9 +9265,11 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         runFuzz(rnd, variant, rowCount, o3, restart, seed, inMemory, inMemReadBack, leadReadBack, 0, false);
     }
 
-    // isRestartForced restarts the view at least once after a post-CREATE commit that leaves it
-    // ACTIVE, on top of the restarts drawn at random; see runStatFuzz. The view is compared with
-    // its recompute under the oracle oracleOf names for the variant.
+    // isRestartForced restarts an ACTIVE view after a post-CREATE commit, on top of the restarts
+    // drawn at random, and again after each commit that follows until a restart finds rows in the
+    // view's table: an empty view has no checkpoint root to restore. Every restart that found rows
+    // must have restored the view's timeline; see runStatFuzz. The view is compared with its
+    // recompute under the oracle oracleOf names for the variant.
     private void runFuzz(
             Rnd rnd,
             int variant,
@@ -9366,8 +9401,11 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                 .$(", sql=").$(viewSql).$();
 
         final StringSink sink = new StringSink();
+        final int runMark = events.mark();
         LiveViewRefreshJob job = null;
         int restarts = 0;
+        // The restarts of a run with isRestartForced that found rows in the view's table.
+        int restoringRestarts = 0;
         try {
             // Pre-CREATE history: earliest segment [0, preCount), inserted in
             // random commit order for O3.
@@ -9415,7 +9453,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
 
                     // Simulate a restart (ACTIVE state only), a resident lead included.
                     final boolean isRandomRestart = restart && rnd.nextInt(3) == 0;
-                    if ((isRandomRestart || (restarts == 0 && c >= forcedRestartCommit)) && isViewActive()) {
+                    if ((isRandomRestart || (restoringRestarts == 0 && c >= forcedRestartCommit)) && isViewActive()) {
                         final LiveViewInstance inst = engine.getLiveViewRegistry().getViewInstance("lv");
                         // In a test that installs CheckpointFaults, a shutdown can cancel a lead drain ahead of
                         // the restart.
@@ -9423,6 +9461,9 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                         final boolean isShutDownMidDrain = ff == checkpointFaults
                                 && shutdownRnd.nextInt(2) == 0
                                 && shutDownMidDrain(shutdownRnd, job, inst, symCount, tsv[rowCount - 1]);
+                        if (isRestartForced && hasViewRows()) {
+                            restoringRestarts++;
+                        }
                         job = Misc.free(job);
                         job = restartViews();
                         restarts++;
@@ -9442,19 +9483,33 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                     }
                 }
             }
-            if (isRestartForced && restarts == 0 && isViewActive()) {
-                // No post-CREATE commit left the view ACTIVE, or there was none: the seed took
-                // every row. Restart over what the seed left.
+            if (isRestartForced && restoringRestarts == 0 && isViewActive()) {
+                // No restart found rows in the view's table: the seed took every row, or the view
+                // was empty or held its first rows as an un-flushed lead at each. Flush what the
+                // view holds and restart over it.
+                driveRefreshToQuiescence(job);
+                if (hasViewRows()) {
+                    restoringRestarts++;
+                }
                 job = Misc.free(job);
                 job = restartViews();
                 restarts++;
             }
-            LOG.info().$("LV fuzz restarts: variant=").$(variant).$(", restarts=").$(restarts).$();
+            LOG.info().$("LV fuzz restarts: variant=").$(variant).$(", restarts=").$(restarts)
+                    .$(", restoringRestarts=").$(restoringRestarts).$();
             if (isRestartForced) {
                 Assert.assertTrue("a run that forces a restart must have restarted", restarts > 0);
             }
 
             driveRefreshToQuiescence(job);
+            if (isRestartForced) {
+                // A run whose restarts all met an empty view restores nothing, and the check of its
+                // restores below passes with none to expect. Only a view that stayed empty may.
+                Assert.assertTrue(
+                        "a view that ends with rows must have restarted over rows",
+                        restoringRestarts > 0 || !hasViewRows()
+                );
+            }
 
             if (inMemReadBack) {
                 // Top up with one clean forward row above the global max ts so the
@@ -9545,6 +9600,9 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                 );
             }
             assertNoRefreshFaults("lv");
+            if (isRestartForced) {
+                assertEveryRestartRestoredSince(events, runMark, restoringRestarts);
+            }
             assertRepairRootsAmongTheTwoNewest(engine.getLiveViewRegistry().getViewInstance("lv"));
 
             if (inMemReadBack) {
