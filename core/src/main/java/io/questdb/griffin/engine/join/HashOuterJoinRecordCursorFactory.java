@@ -373,6 +373,11 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
         }
 
         @Override
+        public boolean isKnownEmpty() {
+            return masterCursor.isKnownEmpty();
+        }
+
+        @Override
         protected boolean isSlaveNullExtended() {
             return true;
         }
@@ -380,9 +385,8 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
         @Override
         protected void of(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionContext sqlExecutionContext) throws SqlException {
             ofWithoutAdopt(masterCursor, slaveCursor, sqlExecutionContext);
-            // without a master row a LEFT join has no row and leaves its slave unread
-            isKnownEmpty = masterCursor.isKnownEmpty();
-            isMapBuilt = isKnownEmpty;
+            // No row of a master known to hold none probes the hash table, so the slave goes unread.
+            isMapBuilt = masterCursor.isKnownEmpty();
             record.of(masterRecord, slaveRecord);
             if (symbolTranslatingRecord != null) {
                 symbolTranslatingRecord.of(slaveCursor.getRecord());

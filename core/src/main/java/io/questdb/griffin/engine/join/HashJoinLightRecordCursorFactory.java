@@ -33,6 +33,7 @@ import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapFactory;
 import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapValue;
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -58,11 +59,17 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
     private final RecordSink masterSink;
     private final int @Nullable [] masterSymbolKeyColumnIndices;
     private final RecordSink slaveKeySink;
+    private final JoinSymbolTableSource slaveFilterSymbolTableSource;
     private final int @Nullable [] slaveSymbolKeyColumnIndices;
     private HashJoinRecordCursor cursor;
     private boolean isMasterHashed;
+    private @Nullable Function slaveFilter;
     private @Nullable SymbolTranslatingRecord symbolTranslatingRecord;
 
+    /**
+     * {@code slaveFilter} reads columns of the slave alone. A cursor that hashes its master evaluates it once for each
+     * slave row whose key the master holds, and one that hashes its slave once per pair of rows it joins.
+     */
     public HashJoinLightRecordCursorFactory(
             CairoConfiguration configuration,
             RecordMetadata metadata,
@@ -77,7 +84,8 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
             int @Nullable [] masterSymbolKeyColumnIndices,
             int @Nullable [] slaveSymbolKeyColumnIndices,
             BuildSide buildSide,
-            @Nullable BuildSideRule buildSideRule
+            @Nullable BuildSideRule buildSideRule,
+            @Nullable Function slaveFilter
     ) {
         super(metadata, joinCondition, masterFactory, slaveFactory);
         assert buildSide != BuildSide.SMALLER && buildSideRule == null || masterFactory.recordCursorSupportsRandomAccess()
@@ -86,6 +94,8 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
         assert buildSideRule == null || slaveFactory.recordCursorSupportsRandomAccess() : "hashed slave lacks random access";
         this.buildSide = buildSide;
         this.buildSideRule = buildSideRule;
+        this.slaveFilter = slaveFilter;
+        this.slaveFilterSymbolTableSource = new JoinSymbolTableSource(columnSplit);
         this.masterSymbolKeyColumnIndices = masterSymbolKeyColumnIndices;
         this.slaveSymbolKeyColumnIndices = slaveSymbolKeyColumnIndices;
         try {
@@ -163,6 +173,9 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
         if (symbolTranslatingRecord != null) {
             sink.attr("symbolKeyJoin").val(true);
         }
+        if (slaveFilter != null) {
+            sink.attr("filter").val(slaveFilter);
+        }
         if (buildSide == BuildSide.MASTER) {
             sink.child(slaveFactory);
             sink.child("Hash", masterFactory);
@@ -203,9 +216,12 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
         this.cursor = null;
         final SymbolTranslatingRecord symbolTranslatingRecord = this.symbolTranslatingRecord;
         this.symbolTranslatingRecord = null;
+        final Function slaveFilter = this.slaveFilter;
+        this.slaveFilter = null;
         Throwable failure = closeJoinOwnersBestEffort();
         failure = Misc.freeBestEffort(failure, cursor);
         failure = Misc.freeBestEffort(failure, symbolTranslatingRecord);
+        failure = Misc.freeBestEffort(failure, slaveFilter);
         CairoException.rethrowCleanupFailure(failure);
     }
 
@@ -261,6 +277,10 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
             if (isMapEmpty) {
                 return;
             }
+            if (slaveFilter != null) {
+                calculateSizeFiltered(circuitBreaker, counter, slaveFilter);
+                return;
+            }
             while (slaveChainCursor != null && slaveChainCursor.hasNext()) {
                 slaveChainCursor.next();
                 counter.inc();
@@ -282,10 +302,16 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
         public void close() {
             if (isOpen) {
                 isOpen = false;
-                Misc.free(joinKeyMap);
-                Misc.free(slaveChain);
-                Misc.free(symbolTranslatingRecord);
-                super.close();
+                Throwable failure = Misc.freeBestEffort(null, joinKeyMap);
+                failure = Misc.freeBestEffort(failure, slaveChain);
+                failure = Misc.freeBestEffort(failure, symbolTranslatingRecord);
+                try {
+                    super.close();
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailure(failure, th);
+                }
+                failure = Function.cursorClosedBestEffort(failure, slaveFilter);
+                CairoException.rethrowCleanupFailure(failure);
             }
         }
 
@@ -311,6 +337,9 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
             if (isMapEmpty) {
                 return false;
             }
+            if (slaveFilter != null) {
+                return hasNextFiltered(slaveFilter);
+            }
             if (slaveChainCursor != null && slaveChainCursor.hasNext()) {
                 slaveCursor.recordAt(slaveRecord, slaveChainCursor.next());
                 return true;
@@ -334,6 +363,11 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
         }
 
         @Override
+        public boolean isKnownEmpty() {
+            return masterCursor.isKnownEmpty() || slaveCursor.isKnownEmpty();
+        }
+
+        @Override
         public SymbolTable newSymbolTable(int columnIndex) {
             if (columnIndex < columnSplit) {
                 RecordCursor cursor = swapped ? slaveCursor : masterCursor;
@@ -351,7 +385,7 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
 
         @Override
         public long remainingMasterRowCount() {
-            if (swapped) {
+            if (swapped || slaveFilter != null) {
                 return -1;
             }
             final long masterRowsLeft = masterCursor.remainingMasterRowCount();
@@ -370,6 +404,12 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
         public void skipRows(Counter rowCount, long maxRowsAfterSkip) {
             buildMapOfSlaveRecords();
             if (isMapEmpty) {
+                return;
+            }
+            if (slaveFilter != null) {
+                while (rowCount.get() > 0 && hasNextFiltered(slaveFilter)) {
+                    rowCount.dec();
+                }
                 return;
             }
             if (slaveChainCursor != null) {
@@ -403,6 +443,9 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
                 joinKeyMap.clear();
                 slaveChain.clear();
             }
+            if (slaveFilter != null) {
+                slaveFilter.toTop();
+            }
         }
 
         private void buildMapOfSlaveRecords() {
@@ -414,7 +457,74 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
             }
         }
 
-        private void of(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionContext executionContext, boolean swapped) {
+        private void calculateSizeFiltered(SqlExecutionCircuitBreaker circuitBreaker, Counter counter, Function slaveFilter) {
+            countChain(circuitBreaker, counter, slaveFilter);
+            while (masterCursor.hasNext()) {
+                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                final MapValue value = findValue();
+                if (value != null) {
+                    if (swapped) {
+                        if (slaveFilter.getBool(record)) {
+                            counter.add(value.getInt(1));
+                        }
+                    } else {
+                        slaveChainCursor = slaveChain.getCursor(value.getInt(0));
+                        countChain(circuitBreaker, counter, slaveFilter);
+                    }
+                }
+            }
+        }
+
+        private void countChain(SqlExecutionCircuitBreaker circuitBreaker, Counter counter, Function slaveFilter) {
+            while (slaveChainCursor != null && slaveChainCursor.hasNext()) {
+                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                if (isNextChainRowPassing(slaveFilter)) {
+                    counter.inc();
+                }
+            }
+        }
+
+        private MapValue findValue() {
+            final MapKey key = joinKeyMap.withKey();
+            key.put(masterRecord, masterCursorSink);
+            return key.findValue();
+        }
+
+        private boolean hasNextFiltered(Function slaveFilter) {
+            while (true) {
+                while (slaveChainCursor != null && slaveChainCursor.hasNext()) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                    if (isNextChainRowPassing(slaveFilter)) {
+                        return true;
+                    }
+                }
+                slaveChainCursor = null;
+                if (!masterCursor.hasNext()) {
+                    return false;
+                }
+                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                final MapValue value = findValue();
+                if (value != null && (!swapped || slaveFilter.getBool(record))) {
+                    slaveChainCursor = slaveChain.getCursor(value.getInt(0));
+                }
+            }
+        }
+
+        /**
+         * Moves to the next row of the chain. A swapped cursor evaluated the filter on the slave row that found the
+         * chain before it started on it.
+         */
+        private boolean isNextChainRowPassing(Function slaveFilter) {
+            slaveCursor.recordAt(slaveRecord, slaveChainCursor.next());
+            return swapped || slaveFilter.getBool(record);
+        }
+
+        private void of(
+                RecordCursor masterCursor,
+                RecordCursor slaveCursor,
+                SqlExecutionContext executionContext,
+                boolean swapped
+        ) throws SqlException {
             if (!isOpen) {
                 isOpen = true;
                 joinKeyMap.setMemoryTracker(executionContext.getMemoryTracker());
@@ -447,11 +557,14 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
                 }
             }
             slaveChainCursor = null;
-            // a child without rows empties the join, which then reads neither child
-            isKnownEmpty = masterCursor.isKnownEmpty() || slaveCursor.isKnownEmpty();
-            isMapBuilt = isKnownEmpty;
-            isMapEmpty = isKnownEmpty;
-            // Adopt the cursors last so an initSources() breach above leaves them unset for the getCursor() catch.
+            // An input known to hold no rows empties the join, which then reads neither input.
+            isMapEmpty = masterCursor.isKnownEmpty() || slaveCursor.isKnownEmpty();
+            isMapBuilt = isMapEmpty;
+            if (slaveFilter != null) {
+                slaveFilterSymbolTableSource.of(swapped ? slaveCursor : masterCursor, swapped ? masterCursor : slaveCursor);
+                slaveFilter.init(slaveFilterSymbolTableSource, executionContext);
+            }
+            // Adopt the cursors last so a throw above leaves them unset for the getCursor() catch.
             this.masterCursor = masterCursor;
             this.slaveCursor = slaveCursor;
         }

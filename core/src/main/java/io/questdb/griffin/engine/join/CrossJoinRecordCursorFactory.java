@@ -111,6 +111,7 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
         private SqlExecutionCircuitBreaker circuitBreaker;
         private boolean isMasterHasNextPending;
         private boolean isMasterSizeCalculated;
+        private boolean isSlaveEmpty;
         private boolean isSlavePartialSizeCalculated;
         private boolean isSlaveReset;
         private boolean isSlaveSizeCalculated;
@@ -129,7 +130,7 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
 
         @Override
         public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, RecordCursor.Counter counter) {
-            if (!isMasterHasNextPending && !masterHasNext) {
+            if (isKnownEmpty() || !isMasterHasNextPending && !masterHasNext) {
                 return;
             }
 
@@ -181,7 +182,7 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
         public boolean hasNext() {
             while (true) {
                 if (isMasterHasNextPending) {
-                    masterHasNext = masterCursor.hasNext();
+                    masterHasNext = !isSlaveEmpty && masterCursor.hasNext();
                     isMasterHasNextPending = false;
                     slaveRowsRead = 0;
                 }
@@ -199,6 +200,11 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
                 slaveCursor.toTop();
                 isMasterHasNextPending = true;
             }
+        }
+
+        @Override
+        public boolean isKnownEmpty() {
+            return isSlaveEmpty || masterCursor.isKnownEmpty();
         }
 
         @Override
@@ -272,7 +278,7 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
 
         @Override
         public void skipRows(Counter rowCount, long maxRowsAfterSkip) {
-            if (rowCount.get() == 0) {
+            if (rowCount.get() == 0 || isKnownEmpty()) {
                 return;
             }
 
@@ -335,8 +341,7 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
         public void toTop() {
             masterCursor.toTop();
             slaveCursor.toTop();
-            isMasterHasNextPending = !isKnownEmpty;
-            masterHasNext = false;
+            isMasterHasNextPending = true;
 
             isSlavePartialSizeCalculated = false;
             isSlaveReset = false;
@@ -367,10 +372,8 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
             this.masterCursor = masterCursor;
             this.slaveCursor = slaveCursor;
             record.of(masterCursor.getRecord(), slaveCursor.getRecord());
-            // a child without rows empties the join, which then reads neither child
-            isKnownEmpty = masterCursor.isKnownEmpty() || slaveCursor.isKnownEmpty();
-            isMasterHasNextPending = !isKnownEmpty;
-            masterHasNext = false;
+            isMasterHasNextPending = true;
+            isSlaveEmpty = slaveCursor.isKnownEmpty();
             this.circuitBreaker = circuitBreaker;
 
             isSlavePartialSizeCalculated = false;

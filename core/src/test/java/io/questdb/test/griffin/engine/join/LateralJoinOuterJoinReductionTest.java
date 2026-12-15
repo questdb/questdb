@@ -365,18 +365,18 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
         });
     }
 
-    // The rewriter does not reduce a RIGHT join before a LATERAL join, which pairs each row with the
-    // rows of its body rather than by an ON clause (preserving the decorrelated Cross Join, while
-    // codegen executes the NULL-rejected RIGHT join as a physical Hash Join).
+    // A RIGHT join before a nested LATERAL join, whose body reads it, reduces to Hash Join Light, and the
+    // layer then reads the outer row only through its join key.
     @Test
-    public void testKeepsRightJoinBeforeNestedLateralJoin() throws Exception {
+    public void testReducesRightJoinBeforeNestedLateralJoin() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
             assertQuery("SELECT o.id, l.tid, l.rid, l.mv FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid, z.mv FROM "
                     + BODY + " JOIN LATERAL (SELECT max(v) mv FROM xs WHERE xs.k = r.k) z WHERE t.id > 0) l ORDER BY 1, 2, 3")
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("Cross Join")
+                    .withPlanContaining("Hash Left Outer Join Light", "Hash Join Light")
+                    .withPlanNotContaining("Cross Join", "Right")
                     .returns("""
                             id\ttid\trid\tmv
                             1\t10\t100\t100
@@ -405,10 +405,9 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
         });
     }
 
-    // A FROM sub-query or a joined sub-query that reads the outer row keeps every join of the layer in
-    // LateralJoinRewriter (preserving the decorrelated Cross Join), although x.v > 0 on the table xs
-    // and t.id > 0 drop the rows that the RIGHT join NULL-extends, and so does a LEFT join whose ON
-    // clause reads it.
+    // A FROM sub-query or a joined sub-query that reads the outer row joins the distinct outer values before
+    // the RIGHT join, the decorrelated Cross Join; a LEFT join whose ON clause reads it does not, and the
+    // RIGHT join reduces to Hash Join Light.
     @Test
     public void testKeepsRightJoinNextToCorrelatedSubQueryOrLeftJoin() throws Exception {
         assertMemoryLeak(() -> {
@@ -427,7 +426,8 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     + BODY + " LEFT JOIN xs x ON x.k = r.k AND x.k = o.k WHERE t.id > 0) l ORDER BY 1, 2, 3")
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("Cross Join")
+                    .withPlanContaining("Hash Left Outer Join Light", "Hash Join Light")
+                    .withPlanNotContaining("Cross Join", "Right")
                     .returns("""
                             id\ttid\trid\tv
                             1\t10\t100\t100
