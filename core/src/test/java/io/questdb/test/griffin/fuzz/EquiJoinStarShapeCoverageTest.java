@@ -92,7 +92,7 @@ public class EquiJoinStarShapeCoverageTest extends AbstractCairoTest {
     private static final int MAX_COLUMN_TOP_STAR_ROWS = 151 * 151;
     // Rows that a star query over three fuzz tables of their largest size may return. The fan-out
     // budget keeps the estimate of a query to about 3_600 rows, of which the test's seed draws up to
-    // about 5_100; a star without the budget reaches tens of thousands with two joins and hundreds of
+    // about 4_300; a star without the budget reaches tens of thousands with two joins and hundreds of
     // thousands with three: three joins on the SYMBOL key alone multiply 150 rows by 17 three times.
     private static final int MAX_STAR_ROWS = 10_000;
     private static final Pattern ON_WINDOW_ORDER = Pattern.compile(" OVER \\((?:PARTITION BY \\S+ )?ORDER BY ");

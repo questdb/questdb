@@ -77,7 +77,9 @@ import java.util.regex.Pattern;
  * nested in the previous stage's. The joins' duplicates multiply, so a later join that would take
  * the estimated output past {@link #FAN_OUT_BUDGET} rows per left row takes a selective key (a
  * composite or the timestamps) or a dimension narrowed to the first hours of its table, whose few
- * rows still repeat keys.
+ * rows still repeat keys. A join of a table with itself also matches each row with itself on a
+ * composite key, and several of them multiply too, so a later join that these matches take past the
+ * budget keys on the designated timestamps, once it has drawn the key it replaces.
  * <p>
  * A table may add some of its key columns after its first rows, which then hold column tops of them,
  * NULL in up to three quarters of the table's rows (see {@link FuzzStorage}). NULL keys match each
@@ -317,8 +319,13 @@ public final class EquiJoinClause {
         final FuzzTable firstRight = isStar && rnd.nextInt(8) == 0 ? left : right;
         final Input r = isSwapProne ? tableInput(rnd, firstRight) : pickInput(rnd, firstRight, true, ctx);
         final int firstKeyPick = rnd.nextInt(KEY_PICKS);
-        joins.add(new Join(RIGHT_ALIAS, isFirstLeftJoin, r, firstKeyPick, -1));
+        joins.add(new Join(RIGHT_ALIAS, isFirstLeftJoin, r, firstKeyPick, -1, false));
         double fanOut = Math.max(1, keyFanOut(firstKeyPick) * r.rowShare);
+        // The estimate that also counts the match of a row with itself, see selfJoinFanOut(). It draws
+        // nothing and decides no draw, so a seed makes the same draws whatever it says.
+        final ObjList<FuzzTable> joinedTables = new ObjList<>();
+        joinedTables.add(firstRight);
+        double selfJoinFanOut = Math.max(1, selfJoinFanOut(firstKeyPick, firstRight == left) * r.rowShare);
         final int laterJoins = isStar ? pickLaterJoinCount(rnd) : 0;
         for (int j = 1; j <= laterJoins; j++) {
             final boolean isLeftJoin = rnd.nextBoolean();
@@ -335,8 +342,13 @@ public final class EquiJoinClause {
                 }
             }
             final Input input = isNarrowed ? narrowedInput(rnd, table) : pickInput(rnd, table, true, ctx);
-            joins.add(new Join("r" + (j + 1), isLeftJoin, input, keyPick, keySource));
+            final boolean isSelfJoin = table == (keySource < 0 ? left : joinedTables.getQuick(keySource));
+            final double joinFanOut = Math.max(1, selfJoinFanOut(keyPick, isSelfJoin) * input.rowShare);
+            final boolean isPastBudget = selfJoinFanOut * joinFanOut > FAN_OUT_BUDGET;
+            joins.add(new Join("r" + (j + 1), isLeftJoin, input, keyPick, keySource, isPastBudget));
+            joinedTables.add(table);
             fanOut *= Math.max(1, keyFanOut(keyPick) * input.rowShare);
+            selfJoinFanOut *= isPastBudget ? 1 : joinFanOut;
         }
         // True when the left input may run a filter, which a bare LIMIT would be pushed into.
         boolean isLeftFiltered = l.isFiltered;
@@ -394,7 +406,8 @@ public final class EquiJoinClause {
                     isSnowflake ? joins.getQuick(join.keySource).input : l,
                     join.alias,
                     join.input,
-                    j > 0
+                    j > 0,
+                    join.isPastBudget
             );
             if (rnd.nextInt(3) == 0) {
                 // A residual over the left input, over both inputs or over the join's input and an
@@ -608,10 +621,11 @@ public final class EquiJoinClause {
     /**
      * The key of a join: the source input's key columns against the join's input's, as the key pick
      * says (see {@link #KEY_PICKS}). A later join whose key reads a column that its input's table
-     * adds late, whose first rows hold NULL column tops of it, keys on the designated timestamps
-     * instead, once the key it replaces has made its draws, so that every later draw stays the same.
+     * adds late, whose first rows hold NULL column tops of it, or one past the fan-out budget, keys on
+     * the designated timestamps instead, once the key it replaces has made its draws, so that every
+     * later draw stays the same.
      */
-    private static void appendKey(StringSink sql, Rnd rnd, int keyPick, String sourceAlias, Input source, String alias, Input input, boolean isLaterJoin) {
+    private static void appendKey(StringSink sql, Rnd rnd, int keyPick, String sourceAlias, Input source, String alias, Input input, boolean isLaterJoin, boolean isPastBudget) {
         final int keyStart = sql.length();
         boolean isOverColumnTops;
         if (keyPick >= 46 && keyPick < 51) {
@@ -642,7 +656,7 @@ public final class EquiJoinClause {
             sql.put(" AND ");
             isOverColumnTops |= appendKeyEquality(sql, rnd, sourceAlias, source.name(SYMBOL_KEY), alias, input, SYMBOL_KEY);
         }
-        if (isLaterJoin && isOverColumnTops) {
+        if (isLaterJoin && (isOverColumnTops || isPastBudget)) {
             // The timestamps of a fuzz table are unique, so the join matches one row at most per row
             // of the joins before it, whatever the key's source holds.
             sql.clear(keyStart);
@@ -825,6 +839,16 @@ public final class EquiJoinClause {
             return 17;
         }
         return 1;
+    }
+
+    /**
+     * The estimate of {@link #keyFanOut(int)} for a join that may read the table its key's source
+     * reads: each row then matches itself on a composite key, besides the one row that keyFanOut()
+     * counts. The matches of such joins multiply, and a row whose key holds NULLs or common values
+     * has more of them in every join.
+     */
+    private static double selfJoinFanOut(int keyPick, boolean isSelfJoin) {
+        return keyFanOut(keyPick) + (isSelfJoin && keyPick >= 38 && keyPick < 56 ? 1 : 0);
     }
 
     // The end of the query that a LIMIT form wraps: the start of the query's LIMIT, or the query's
@@ -1071,12 +1095,16 @@ public final class EquiJoinClause {
         final String alias;
         final Input input;
         final boolean isLeftJoin;
+        // True for a later join that would take the estimate past FAN_OUT_BUDGET once the matches of
+        // rows with themselves count, which keys on the designated timestamps, see appendKey().
+        final boolean isPastBudget;
         final int keyPick;
         final int keySource;
 
-        Join(String alias, boolean isLeftJoin, Input input, int keyPick, int keySource) {
+        Join(String alias, boolean isLeftJoin, Input input, int keyPick, int keySource, boolean isPastBudget) {
             this.alias = alias;
             this.isLeftJoin = isLeftJoin;
+            this.isPastBudget = isPastBudget;
             this.input = input;
             this.keyPick = keyPick;
             this.keySource = keySource;

@@ -1407,7 +1407,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
                         {FuzzConfig.EQUI_JOIN_FOCUS_PROP, "true"},
                         {FuzzConfig.EQUI_JOIN_SWAP_PROP, "true"},
                         {FuzzConfig.HASH_JOIN_PROP, "false"},
-                        {"questdb.fuzz.s0", "16838"},
+                        {"questdb.fuzz.s0", "15"},
                         {"questdb.fuzz.s1", "240795"},
                         {FuzzConfig.PARALLEL_JOIN_FRAMES_PROP, "2"},
                         {FuzzConfig.PARALLEL_JOIN_PROBE_FRAMES_PROP, "0"},
