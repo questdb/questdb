@@ -33,6 +33,7 @@ import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
+import io.questdb.cairo.CreateTableResult;
 import io.questdb.cairo.DefaultLifecycleManager;
 import io.questdb.cairo.EntityColumnFilter;
 import io.questdb.cairo.EntryUnavailableException;
@@ -1692,6 +1693,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         return rowCount;
     }
 
+    // the name of the new table is taken, or a table that the DDL listener of the create writes to is busy
+    private static SqlException createTableUnavailableError(CreateTableOperation createTableOp, EntryUnavailableException e) {
+        if (CairoEngine.REASON_TABLE_EXISTS.equals(e.getReason())) {
+            return SqlException.$(createTableOp.getTableNamePosition(), "table already exists");
+        }
+        return SqlException.$(createTableOp.getTableNamePosition(), e.getFlyweightMessage());
+    }
+
     private static int estimateIndexValueBlockSizeFromReader(CairoConfiguration configuration, SqlExecutionContext executionContext, TableToken matViewToken, int columnIndex) {
         final int indexValueBlockSize;
         try (TableReader reader = executionContext.getReader(matViewToken)) {
@@ -1856,6 +1865,55 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
     private static CharSequence nullToEmpty(@Nullable CharSequence value) {
         return value != null ? value : "";
+    }
+
+    // The name of the new live view is taken: only a live view satisfies IF NOT EXISTS.
+    private static void onCreateLiveViewNameTaken(CreateLiveViewOperation op, TableToken existingToken) throws SqlException {
+        if (!existingToken.isLiveView()) {
+            throw SqlException.$(op.getViewNamePosition(), "table or view with the requested name already exists");
+        }
+        if (!op.isIgnoreIfExists()) {
+            throw SqlException.$(op.getViewNamePosition(), "live view already exists");
+        }
+    }
+
+    // The name of the new materialized view is taken: only a materialized view satisfies IF NOT EXISTS.
+    private static void onCreateMatViewNameTaken(CreateMatViewOperation createMatViewOp, @Nullable TableToken existingToken) throws SqlException {
+        if (existingToken != null && !existingToken.isMatView()) {
+            throw SqlException.$(createMatViewOp.getTableNamePosition(), "table or view with the requested name already exists");
+        }
+        if (!createMatViewOp.ignoreIfExists()) {
+            throw SqlException.$(createMatViewOp.getTableNamePosition(), "materialized view already exists");
+        }
+        createMatViewOp.updateOperationFutureTableToken(existingToken);
+    }
+
+    // The name of the new table is taken: only a table satisfies IF NOT EXISTS.
+    private static void onCreateTableNameTaken(CreateTableOperation createTableOp, @Nullable TableToken existingToken) throws SqlException {
+        if (existingToken != null && (existingToken.isView() || existingToken.isMatView() || existingToken.isLiveView())) {
+            // Mirrors executeCreateLiveView: a cross-kind collision is always an error, even
+            // under IF NOT EXISTS. Letting a live view satisfy IF NOT EXISTS would silently
+            // no-op the CREATE and leave the user believing a plain table exists when the
+            // name is actually a live view.
+            throw SqlException.$(createTableOp.getTableNamePosition(), existingToken.isLiveView()
+                    ? "live view with the requested name already exists"
+                    : "view or materialized view with the requested name already exists");
+        }
+        if (!createTableOp.ignoreIfExists()) {
+            throw SqlException.$(createTableOp.getTableNamePosition(), "table already exists");
+        }
+        createTableOp.updateOperationFutureTableToken(existingToken);
+    }
+
+    // The name of the new view is taken: only a view satisfies IF NOT EXISTS.
+    private static void onCreateViewNameTaken(CreateViewOperation createViewOp, @Nullable TableToken existingToken) throws SqlException {
+        if (existingToken != null && !existingToken.isView()) {
+            throw SqlException.$(createViewOp.getTableNamePosition(), "table or materialized view with the requested name already exists");
+        }
+        if (!createViewOp.ignoreIfExists()) {
+            throw SqlException.$(createViewOp.getTableNamePosition(), "view already exists");
+        }
+        createViewOp.updateOperationFutureTableToken(existingToken);
     }
 
     /**
@@ -7017,12 +7075,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             // createLiveView still covers a live view created concurrently after this check.
             final TableToken existingToken = executionContext.getTableTokenIfExists(op.getViewName());
             if (existingToken != null) {
-                if (!existingToken.isLiveView()) {
-                    throw SqlException.$(op.getViewNamePosition(), "table or view with the requested name already exists");
-                }
-                if (!op.isIgnoreIfExists()) {
-                    throw SqlException.$(op.getViewNamePosition(), "live view already exists");
-                }
+                onCreateLiveViewNameTaken(op, existingToken);
                 QueryProgress.logEnd(sqlId, op.getSqlText(), executionContext, beginNanos);
                 return false;
             }
@@ -7043,9 +7096,13 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         "live views are not allowed as base tables in V1 [name=").put(op.getBaseTableName()).put(']');
             }
 
-            engine.createLiveView(op, baseTableToken, executionContext);
+            final CreateTableResult result = engine.createLiveView(op, baseTableToken, executionContext);
+            if (!result.isCreated()) {
+                // the name was taken after the check above
+                onCreateLiveViewNameTaken(op, result.tableToken());
+            }
             QueryProgress.logEnd(sqlId, op.getSqlText(), executionContext, beginNanos);
-            return true;
+            return result.isCreated();
         } catch (Throwable th) {
             QueryProgress.logError(th, sqlId, op.getSqlText(), executionContext, beginNanos);
             throw th;
@@ -7067,15 +7124,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         try {
             final int status = executionContext.getTableStatus(path, createMatViewOp.getTableName());
             if (status == TableUtils.TABLE_EXISTS) {
-                final TableToken tt = executionContext.getTableTokenIfExists(createMatViewOp.getTableName());
-                if (tt != null && !tt.isMatView()) {
-                    throw SqlException.$(createMatViewOp.getTableNamePosition(), "table or view with the requested name already exists");
-                }
-                if (createMatViewOp.ignoreIfExists()) {
-                    createMatViewOp.updateOperationFutureTableToken(tt);
-                } else {
-                    throw SqlException.$(createMatViewOp.getTableNamePosition(), "materialized view already exists");
-                }
+                onCreateMatViewNameTaken(createMatViewOp, executionContext.getTableTokenIfExists(createMatViewOp.getTableName()));
                 QueryProgress.logEnd(sqlId, createMatViewOp.getSqlText(), executionContext, beginNanos);
                 return false;
             } else {
@@ -7094,8 +7143,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     }
                 }
 
-                MatViewDefinition matViewDefinition = null;
-                TableToken matViewToken = null;
+                CreateTableResult result = null;
 
                 final CreateTableOperation createTableOp = createMatViewOp.getCreateTableOperation();
                 if (createTableOp.getSelectText() != null) {
@@ -7130,7 +7178,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                 continue;
                             }
 
-                            matViewDefinition = engine.createMatView(
+                            result = engine.createMatView(
                                     executionContext.getSecurityContext(),
                                     mem,
                                     blockFileWriter,
@@ -7140,7 +7188,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                     !createMatViewOp.isWalEnabled(),
                                     volumeAlias != null
                             );
-                            matViewToken = matViewDefinition.getMatViewToken();
                             break;
                         } catch (TableReferenceOutOfDateException e) {
                             if (e instanceof ExpiryPolicyVersionChangedException) {
@@ -7172,8 +7219,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             Misc.free(newFactory);
                         }
                     }
-                    assert matViewDefinition != null && matViewToken != null;
-                    createMatViewOp.updateOperationFutureTableToken(matViewToken);
+                    assert result != null;
+                    if (!result.isCreated()) {
+                        // the name was taken after the check above
+                        onCreateMatViewNameTaken(createMatViewOp, result.tableToken());
+                        QueryProgress.logEnd(sqlId, createMatViewOp.getSqlText(), executionContext, beginNanos);
+                        return false;
+                    }
+                    createMatViewOp.updateOperationFutureTableToken(result.tableToken());
                 } else {
                     throw SqlException.$(createTableOp.getTableNamePosition(), "materialized view requires a SELECT statement");
                 }
@@ -7205,26 +7258,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         try {
             // Fast path for CREATE TABLE IF NOT EXISTS in scenario when the table already exists
             final int status = executionContext.getTableStatus(path, createTableOp.getTableName());
+            final boolean isCreated;
             if (status == TableUtils.TABLE_EXISTS) {
-                final TableToken tt = executionContext.getTableTokenIfExists(createTableOp.getTableName());
-                if (tt != null && (tt.isView() || tt.isMatView() || tt.isLiveView())) {
-                    // Mirrors executeCreateLiveView: a cross-kind collision is always an error, even
-                    // under IF NOT EXISTS. Letting a live view satisfy IF NOT EXISTS would silently
-                    // no-op the CREATE and leave the user believing a plain table exists when the
-                    // name is actually a live view.
-                    throw SqlException.$(createTableOp.getTableNamePosition(), tt.isLiveView()
-                            ? "live view with the requested name already exists"
-                            : "view or materialized view with the requested name already exists");
-                }
-                if (createTableOp.ignoreIfExists()) {
-                    createTableOp.updateOperationFutureTableToken(tt);
-                } else {
-                    throw SqlException.$(createTableOp.getTableNamePosition(), "table already exists");
-                }
-                if (needRegister) {
-                    QueryProgress.logEnd(sqlId, createTableOp.getSqlText(), executionContext, beginNanos);
-                }
-                return false;
+                onCreateTableNameTaken(createTableOp, executionContext.getTableTokenIfExists(createTableOp.getTableName()));
+                isCreated = false;
             } else {
                 // create table (...) ... in volume volumeAlias;
                 CharSequence volumeAlias = createTableOp.getVolumeAlias();
@@ -7242,7 +7279,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     }
                 }
 
-                final TableToken tableToken;
                 if (createTableOp.getSelectText() != null) {
                     this.insertCount = -1;
                     final int position = createTableOp.getTableNamePosition();
@@ -7284,45 +7320,59 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         final SuspensionScope.CarrierScope suspensionScope = keepLock ? SuspensionScope.scope() : null;
                         final SuspensionScope.Mode previousMode = keepLock ? SuspensionScope.enterBlocking(suspensionScope) : null;
                         try {
-                            // todo: test create table if exists with select
-                            tableToken = engine.createTable(
-                                    executionContext.getSecurityContext(),
-                                    mem,
-                                    path,
-                                    createTableOp.ignoreIfExists(),
-                                    createTableOp,
-                                    keepLock,
-                                    volumeAlias != null,
-                                    createTableOp.getTableKind()
-                            );
-
+                            final CreateTableResult result;
                             try {
-                                copyTableDataAndUnlock(
-                                        executionContext,
-                                        tableToken,
-                                        createTableOp.isWalEnabled(),
-                                        cursor,
-                                        metadata,
-                                        createTableOp.getBatchSize(),
-                                        createTableOp.getBatchO3MaxLag(),
-                                        createTableOp.getCopyDataProgressReporter()
+                                result = engine.createTable(
+                                        executionContext.getSecurityContext(),
+                                        mem,
+                                        path,
+                                        createTableOp.ignoreIfExists(),
+                                        createTableOp,
+                                        keepLock,
+                                        volumeAlias != null,
+                                        createTableOp.getTableKind()
                                 );
-                            } catch (Throwable e) {
-                                if (e instanceof CairoException ce) {
-                                    ce.position(position);
-                                    LogRecord record = LOG.error()
-                                            .$("could not create table as select [message=").$safe(ce.getFlyweightMessage());
-                                    if (!ce.isCancellation()) {
-                                        record.$(", errno=").$(ce.getErrno());
+                            } catch (EntryUnavailableException e) {
+                                throw createTableUnavailableError(createTableOp, e);
+                            }
+
+                            final TableToken tableToken = result.tableToken();
+                            isCreated = result.isCreated();
+                            if (isCreated) {
+                                try {
+                                    copyTableDataAndUnlock(
+                                            executionContext,
+                                            tableToken,
+                                            createTableOp.isWalEnabled(),
+                                            cursor,
+                                            metadata,
+                                            createTableOp.getBatchSize(),
+                                            createTableOp.getBatchO3MaxLag(),
+                                            createTableOp.getCopyDataProgressReporter()
+                                    );
+                                } catch (Throwable e) {
+                                    if (e instanceof CairoException ce) {
+                                        ce.position(position);
+                                        LogRecord record = LOG.error()
+                                                .$("could not create table as select [message=").$safe(ce.getFlyweightMessage());
+                                        if (!ce.isCancellation()) {
+                                            record.$(", errno=").$(ce.getErrno());
+                                        }
+                                        record.I$();
+                                    } else {
+                                        LOG.error().$("could not create table as select [message=").$safe(e instanceof FlyweightMessageContainer
+                                                ? ((FlyweightMessageContainer) e).getFlyweightMessage() : e.getMessage()).I$();
                                     }
-                                    record.I$();
-                                } else {
-                                    LOG.error().$("could not create table as select [message=").$safe(e instanceof FlyweightMessageContainer
-                                            ? ((FlyweightMessageContainer) e).getFlyweightMessage() : e.getMessage()).I$();
+                                    engine.dropTableOrViewOrMatView(path, tableToken);
+                                    engine.unlockTableName(tableToken);
+                                    throw e;
                                 }
-                                engine.dropTableOrViewOrMatView(path, tableToken);
-                                engine.unlockTableName(tableToken);
-                                throw e;
+                                createTableOp.updateOperationFutureTableToken(tableToken);
+                                createTableOp.updateOperationFutureAffectedRowsCount(insertCount);
+                            } else {
+                                // another session made the table after the check above: IF NOT EXISTS leaves it as it
+                                // is, and the create holds no lock of it
+                                onCreateTableNameTaken(createTableOp, tableToken);
                             }
                         } finally {
                             if (keepLock) {
@@ -7330,10 +7380,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             }
                         }
                     }
-                    createTableOp.updateOperationFutureTableToken(tableToken);
-                    createTableOp.updateOperationFutureAffectedRowsCount(insertCount);
                 } else {
                     try {
+                        final CreateTableResult result;
                         if (createTableOp.getLikeTableName() != null) {
                             // LIKE copies the schema of the table, so a table the principal may not see
                             // fails exactly like a missing one
@@ -7346,7 +7395,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
                             try (TableMetadata likeTableMetadata = executionContext.getCairoEngine().getTableMetadata(likeTableToken)) {
                                 createTableOp.updateFromLikeTableMetadata(likeTableMetadata);
-                                tableToken = engine.createTable(
+                                result = engine.createTable(
                                         executionContext.getSecurityContext(),
                                         mem,
                                         path,
@@ -7358,7 +7407,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                 );
                             }
                         } else {
-                            tableToken = engine.createTable(
+                            result = engine.createTable(
                                     executionContext.getSecurityContext(),
                                     mem,
                                     path,
@@ -7369,9 +7418,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                     TABLE_KIND_REGULAR_TABLE
                             );
                         }
-                        createTableOp.updateOperationFutureTableToken(tableToken);
+                        isCreated = result.isCreated();
+                        if (isCreated) {
+                            createTableOp.updateOperationFutureTableToken(result.tableToken());
+                        } else {
+                            onCreateTableNameTaken(createTableOp, result.tableToken());
+                        }
                     } catch (EntryUnavailableException e) {
-                        throw SqlException.$(createTableOp.getTableNamePosition(), "table already exists");
+                        throw createTableUnavailableError(createTableOp, e);
                     } catch (CairoException e) {
                         if (e.isAuthorizationError() || e.isCancellation()) {
                             // No point printing stack trace for authorization or cancellation errors
@@ -7390,7 +7444,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             if (needRegister) {
                 QueryProgress.logEnd(sqlId, createTableOp.getSqlText(), executionContext, beginNanos);
             }
-            return true;
+            return isCreated;
         } catch (Throwable e) {
             if (e instanceof CairoException) {
                 ((CairoException) e).position(createTableOp.getTableNamePosition());
@@ -7416,20 +7470,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         try {
             final int status = executionContext.getTableStatus(path, createViewOp.getTableName());
             if (status == TableUtils.TABLE_EXISTS) {
-                final TableToken tt = executionContext.getTableTokenIfExists(createViewOp.getTableName());
-                if (tt != null && !tt.isView()) {
-                    throw SqlException.$(createViewOp.getTableNamePosition(), "table or materialized view with the requested name already exists");
-                }
-                if (createViewOp.ignoreIfExists()) {
-                    createViewOp.updateOperationFutureTableToken(tt);
-                } else {
-                    throw SqlException.$(createViewOp.getTableNamePosition(), "view already exists");
-                }
+                onCreateViewNameTaken(createViewOp, executionContext.getTableTokenIfExists(createViewOp.getTableName()));
                 QueryProgress.logEnd(sqlId, createViewOp.getSqlText(), executionContext, beginNanos);
                 return false;
             } else {
-                final ViewDefinition viewDefinition;
-                final TableToken viewToken;
+                final CreateTableResult result;
 
                 final CreateTableOperation createTableOp = createViewOp.getCreateTableOperation();
                 if (createTableOp.getSelectText() != null) {
@@ -7486,7 +7531,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         final RecordMetadata metadata = viewMetadataFactory.getMetadata();
                         createViewOp.validateAndUpdateMetadataFromSelect(metadata, viewMetadataFactory.getScanDirection());
 
-                        viewDefinition = engine.createView(
+                        result = engine.createView(
                                 executionContext.getSecurityContext(),
                                 mem,
                                 blockFileWriter,
@@ -7495,13 +7540,12 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                 createViewOp,
                                 metadata
                         );
-                        viewToken = viewDefinition.getViewToken();
-                        if (expiryPolicyVersion != engine.getMetadataCache().getExpiryPolicyVersion()) {
+                        if (result.isCreated() && expiryPolicyVersion != engine.getMetadataCache().getExpiryPolicyVersion()) {
                             refreshViewDefinitionAfterExpiryPolicyChange(
                                     createTableOp.getSelectText(),
                                     createTableOp.getSelectTextPosition(),
                                     executionContext,
-                                    viewToken
+                                    result.tableToken()
                             );
                         }
                     } finally {
@@ -7509,6 +7553,13 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         Misc.free(metadataFactory);
                     }
 
+                    if (!result.isCreated()) {
+                        // the name was taken after the check above
+                        onCreateViewNameTaken(createViewOp, result.tableToken());
+                        QueryProgress.logEnd(sqlId, createViewOp.getSqlText(), executionContext, beginNanos);
+                        return false;
+                    }
+                    final TableToken viewToken = result.tableToken();
                     createViewOp.updateOperationFutureTableToken(viewToken);
                     engine.getViewStateStore().enqueueCompile(viewToken);
                     TelemetryTask.store(engine.getTelemetry(), TelemetryOrigin.NO_MATTERS, TelemetryEvent.VIEW_CREATE);
