@@ -149,14 +149,15 @@ public final class SqlOptimiser implements Mutable {
         passes.add(new JoinOrdering(context, columnReads, filters, new JoinOrderSolver(context, planNodes, columnIds, tmpIndexes, tmpValues, tmpSlaveKeys, tmpKeys,
                 tmpOrder, tmpPending, temporaries.readyInputs, temporaries.joinChildren, temporaries.joinChildrenPool, temporaries.joinTypes,
                 temporaries.joinDependencies, temporaries.longs), tmpConjuncts));
-        passes.add(new Decorrelation(context, planNodes, copier, characterStore, tmpConjuncts, tmpIndexes, tmpValues,
-                tmpKeys, tmpSlaveKeys, tmpOrder, tmpPending, tmpPairs, tmpPlans, tmpSchema, tmpSteps, substitution, tmpColumnMap, takenNames, planReadIds));
         final AggregateInputOrder aggregateInputOrder = new AggregateInputOrder();
-        final ProjectionMerge projectionMerge = new ProjectionMerge(context, tmpProjectionIds);
-        passes.add(new SumNormalisation(context, characterStore, takenNames, tmpKeys, columnIds, substitution, tmpSlaveKeys, tmpIndexes, tmpValues));
-        passes.add(new AggregateRewrite(context, projectionMerge, tmpProjection, tmpColumn, tmpKeys));
         filterPushdown = new FilterPushdown(context, aggregateInputOrder, tmpExpressions, filters, tmpColumnMap,
                 tmpSlaveKeys, tmpValues, tmpPairs, tmpConjuncts);
+        final ProjectionMerge projectionMerge = new ProjectionMerge(context, tmpProjectionIds);
+        passes.add(new LateralBodySimplification(filterPushdown, projectionMerge));
+        passes.add(new Decorrelation(context, planNodes, copier, characterStore, tmpConjuncts, tmpIndexes, tmpValues,
+                tmpKeys, tmpSlaveKeys, tmpOrder, tmpPending, tmpPairs, tmpPlans, tmpSchema, tmpSteps, substitution, tmpColumnMap, takenNames, planReadIds));
+        passes.add(new SumNormalisation(context, characterStore, takenNames, tmpKeys, columnIds, substitution, tmpSlaveKeys, tmpIndexes, tmpValues));
+        passes.add(new AggregateRewrite(context, projectionMerge, tmpProjection, tmpColumn, tmpKeys));
         passes.add(filterPushdown);
         // Inlining copies a source after placement moved its filters into it.
         passes.add(new SourceReadInlining(context, planNodes, copier, columnReads, filterPushdown));

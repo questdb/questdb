@@ -31,8 +31,10 @@ import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FillPlan;
+import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.JoinPlan;
+import io.questdb.griffin.plan.logical.LeafPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
@@ -52,8 +54,9 @@ import org.jetbrains.annotations.Nullable;
 /**
  * Merges column projections into their consumers and moves sorts across the projections that keep
  * their keys. On request of {@link AggregateRewrite}, also moves a LIMIT below a projection over
- * an aggregate, and on request of {@link ColumnPruning}, lets an aggregate read past the column
- * projections pruning finds beneath it.
+ * an aggregate, on request of {@link ColumnPruning}, lets an aggregate read past the column
+ * projections pruning finds beneath it, and on request of {@link LateralBodySimplification}, merges
+ * the projections of the derived tables in a LATERAL body.
  */
 final class ProjectionMerge implements OptimiserPass {
     private final OptimiserContext context;
@@ -118,6 +121,16 @@ final class ProjectionMerge implements OptimiserPass {
         if (sort.getOutput().getTimestampIndex() >= 0) {
             project.getOutput().setTimestampIndex(LogicalPlans.projectedColumnIndex(project, sort.getOutput().getTimestampColumnId()));
         }
+    }
+
+    /**
+     * The plan under the filters and sorts over it.
+     */
+    private static LogicalPlan filteredSource(LogicalPlan plan) {
+        while (plan instanceof FilterPlan || plan instanceof SortPlan) {
+            plan = plan.inputAt(0);
+        }
+        return plan;
     }
 
     private static boolean isCompleteColumnPermutation(ProjectPlan project, IntHashSet columnIds) {
@@ -244,6 +257,36 @@ final class ProjectionMerge implements OptimiserPass {
         absorbColumnProject(aggregate, inner, null);
     }
 
+    /**
+     * The filters and sorts of {@code plan} read the input of the column projection beneath them directly, and the
+     * filters become part of the filter beneath the projection, if there is one; returns what replaces {@code plan}.
+     */
+    private LogicalPlan absorbColumnProject(LogicalPlan plan, ProjectPlan inner) throws SqlException {
+        if (plan == inner) {
+            return inner.getChild();
+        }
+        final LogicalPlan input = absorbColumnProject(plan.inputAt(0), inner);
+        if (plan instanceof SortPlan sort) {
+            final IntList ids = sort.getColumnIds();
+            for (int i = 0, n = ids.size(); i < n; i++) {
+                ids.setQuick(i, ((ColumnExpression) inner.getExpressions().getQuick(inner.getOutput().getColumnIndexById(ids.getQuick(i)))).getColumnId());
+            }
+            sort.replaceInput(0, input);
+            return sort;
+        }
+        final FilterPlan filter = (FilterPlan) plan;
+        final BoundExpression predicate = context.getRewriter().remapColumns(filter.getPredicate(), inner);
+        LogicalPlan below = input;
+        while (below instanceof SortPlan sort) {
+            below = sort.getChild();
+        }
+        if (below instanceof FilterPlan merged) {
+            merged.of(merged.getChild(), context.getRewriter().combineConjunction(merged.getPredicate(), predicate, merged.getPosition()), merged.getPosition());
+            return input;
+        }
+        return filter.of(input, predicate, filter.getPosition());
+    }
+
     private LogicalPlan collapseColumnProject(LogicalPlan plan) throws SqlException {
         if (plan instanceof AggregatePlan aggregate) {
             absorbColumnProject(aggregate);
@@ -334,6 +377,34 @@ final class ProjectionMerge implements OptimiserPass {
                 LogicalPlans.deriveLimits(project.getChild());
             }
         }
+    }
+
+    /**
+     * The projection and the filters and sorts between it and {@code inner} read only columns {@code inner} passes
+     * through unchanged.
+     */
+    private boolean isReadingPassedColumns(ProjectPlan project, ProjectPlan inner) {
+        final ObjList<BoundExpression> expressions = project.getExpressions();
+        for (int i = 0, n = expressions.size(); i < n; i++) {
+            if (!readsPassedColumns(expressions.getQuick(i), inner)) {
+                return false;
+            }
+        }
+        for (LogicalPlan plan = project.getChild(); plan != inner; plan = plan.inputAt(0)) {
+            if (plan instanceof FilterPlan filter) {
+                if (!readsPassedColumns(filter.getPredicate(), inner)) {
+                    return false;
+                }
+            } else {
+                final IntList ids = ((SortPlan) plan).getColumnIds();
+                for (int i = 0, n = ids.size(); i < n; i++) {
+                    if (((ColumnExpression) inner.getExpressions().getQuick(inner.getOutput().getColumnIndexById(ids.getQuick(i)))).isCast()) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
     }
 
     private LogicalPlan sortOverProject(ProjectPlan project, SortPlan sort) throws SqlException {
@@ -445,5 +516,34 @@ final class ProjectionMerge implements OptimiserPass {
         project.replaceInput(0, inner.getChild());
     }
 
-
+    /**
+     * Merges into the projection the one that a derived table nests beneath it, which first merges the one nested beneath
+     * itself. A projection merges when nothing is between the two, a computing one as {@link #mergeComputingProject}
+     * does. One of plain columns over the rows of a table read or a join also moves out from under the filters and sorts
+     * over it, whose filters join the filter beneath it. Returns whether only projections, filters and sorts are between
+     * the projection and a table read or a join.
+     */
+    boolean mergeNestedProjections(ProjectPlan project) throws SqlException {
+        final LogicalPlan source = filteredSource(project.getChild());
+        if (!(source instanceof ProjectPlan inner)) {
+            return source instanceof LeafPlan || source instanceof JoinPlan;
+        }
+        final boolean isOverSourceRows = mergeNestedProjections(inner);
+        if (project.hasUpdateConversions() || project.hasTimestampDeclaration() || inner.hasTimestampDeclaration()
+                || !isOverSourceRows && project.getChild() != inner) {
+            return isOverSourceRows;
+        }
+        if (!LogicalPlans.isColumnProjection(inner)) {
+            if (project.getChild() == inner) {
+                mergeComputingProject(project, inner);
+            }
+        } else if (isReadingPassedColumns(project, inner)) {
+            final ObjList<BoundExpression> expressions = project.getExpressions();
+            for (int i = 0, n = expressions.size(); i < n; i++) {
+                expressions.setQuick(i, context.getRewriter().remapColumns(expressions.getQuick(i), inner));
+            }
+            project.replaceInput(0, absorbColumnProject(project.getChild(), inner));
+        }
+        return isOverSourceRows;
+    }
 }

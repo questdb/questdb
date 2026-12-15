@@ -132,7 +132,10 @@ final class Decorrelation implements OptimiserPass {
     private final ObjList<BoundExpression> liftedSelections = new ObjList<>();
     private final IntList markedSelectionIds;
     private final PlanVisitor masterOuterReads = this::findMasterOuterColumn;
+    private final ConjunctTest movableConjuncts = this::isMovableConjunct;
     private final CorrelatedChainRewriter rewriter;
+    private final IntList unequatedOuterIds = new IntList();
+    private final ConjunctTest unmovableConjuncts = conjunct -> !isMovableConjunct(conjunct);
     private LogicalPlan branchTop;
     private boolean hasLiftedConjunct;
     private int liftBase;
@@ -197,6 +200,7 @@ final class Decorrelation implements OptimiserPass {
         chainOuterIds.clear();
         liftedSelections.clear();
         mapping.clear();
+        unequatedOuterIds.clear();
         branchTop = null;
         pendingJoin = null;
         readBody = null;
@@ -239,19 +243,6 @@ final class Decorrelation implements OptimiserPass {
         }
     }
 
-    /**
-     * Conjuncts recorded as transitive facts never count a correlated one, and decorrelation has rewritten them.
-     */
-    private static void dropOuterConjuncts(JoinPlan join) {
-        final ObjList<BoundExpression> conjuncts = join.getFilterConjuncts();
-        for (int i = conjuncts.size() - 1; i > -1; i--) {
-            if (LogicalPlans.hasOuterColumn(conjuncts.getQuick(i))) {
-                conjuncts.remove(i);
-                join.getFilterConjunctOrigins().removeIndex(i);
-            }
-        }
-    }
-
     private static boolean hasNullableOuterTypes(BoundExpression expression) {
         return expression.walk(NON_NULLABLE_OUTER_COLUMNS);
     }
@@ -268,10 +259,6 @@ final class Decorrelation implements OptimiserPass {
      */
     private static boolean isLiftable(BoundExpression expression) {
         return expression.walk(UNLIFTABLE_NODES) && !LogicalPlans.isUnstableWithinExecution(expression);
-    }
-
-    private static boolean isLiftableChainNode(LogicalPlan node) {
-        return node instanceof ProjectPlan || node instanceof FilterPlan || node instanceof SortPlan;
     }
 
     private void addUnmappedOuterId(int outerId, int lo, int hi) {
@@ -378,6 +365,9 @@ final class Decorrelation implements OptimiserPass {
             hasFilter |= node instanceof FilterPlan;
             chain.add(node);
             node = node.inputAt(0);
+        }
+        if (isBodyTop && node instanceof JoinPlan join && isLiftableChain(chainBase)) {
+            moveMasterConjuncts(join, base);
         }
         final boolean isBranch = top == branchTop;
         final int chainOuterBase = chainOuterIds.size();
@@ -527,7 +517,6 @@ final class Decorrelation implements OptimiserPass {
                     }
                 }
                 join.addMissingInputColumns();
-                dropOuterConjuncts(join);
                 return join;
             }
             case SetOperationPlan operation -> {
@@ -670,7 +659,7 @@ final class Decorrelation implements OptimiserPass {
                 case WindowJoinPlan windowJoin -> {
                     final WindowJoinStep step = windowJoin.getSteps().getQuick(s - 1);
                     final OutputSchema scope = step.getScope();
-                    final BoundExpression equality = context.bindCall("=", position, ctx.column(scope, slaveId, position), ctx.column(scope, masterId, position), scope);
+                    final BoundExpression equality = context.bindEquality(slaveId, masterId, scope, position);
                     step.setFilter(step.getFilter() == null ? equality : context.getRewriter().combineConjunction(step.getFilter(), equality, position));
                 }
                 case HorizonJoinPlan horizon -> {
@@ -825,8 +814,22 @@ final class Decorrelation implements OptimiserPass {
     }
 
     /**
-     * True when the projection column computes a value over outer columns no equality satisfies that the step
-     * can compute above the join instead: the value reads no other column of the projection, no read that
+     * True when the step can evaluate the conjuncts and the computed columns of the block above the join: projections,
+     * filters and sorts alone are over the block's source.
+     */
+    private boolean isLiftableChain(int chainBase) {
+        for (int i = chainBase, n = chain.size(); i < n; i++) {
+            final LogicalPlan node = chain.getQuick(i);
+            if (!(node instanceof ProjectPlan || node instanceof FilterPlan || node instanceof SortPlan)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * True when the projection column reads outer columns no equality satisfies and the step can compute it
+     * above the join instead: the value reads no other column of the projection, no read that
      * {@link #collectBodyColumnReads} added to {@link #tmpColumnIds} from {@code readBase} on names the column, and
      * each join key that reads it joins its step's ON condition.
      */
@@ -834,9 +837,17 @@ final class Decorrelation implements OptimiserPass {
         final OutputSchema output = project.getOutput();
         final BoundExpression expression = project.getExpressions().getQuick(index);
         final int columnId = output.getColumnId(index);
-        return output.isVisible(index) && !(expression instanceof OuterColumnExpression) && ctx.readsUnmappedOuter(expression, base)
-                && isLiftable(expression) && hasNullableOuterTypes(expression) && !ctx.readsAnyColumn(expression, output)
+        return output.isVisible(index) && ctx.readsUnmappedOuter(expression, base) && isLiftable(expression)
+                && (hasNullableOuterTypes(expression) || !isNonNullOverExtendedRow(project, expression)) && !ctx.readsAnyColumn(expression, output)
                 && tmpColumnIds.indexOf(columnId, readBase, tmpColumnIds.size()) < 0 && isKeyReadMovable(columnId, output, base);
+    }
+
+    /**
+     * True when the step can evaluate the conjunct above the join and an equality over the first input of the body's join
+     * satisfies not every outer column it reads, see {@link #moveMasterConjuncts}.
+     */
+    private boolean isMovableConjunct(BoundExpression conjunct) {
+        return ctx.readsAnyOuter(conjunct, unequatedOuterIds) && isLiftable(conjunct);
     }
 
     /**
@@ -966,6 +977,35 @@ final class Decorrelation implements OptimiserPass {
         collectChainOuterIds(source, chainBase, chainOuterBase, deferredBase);
     }
 
+    /**
+     * Moves the conjuncts over the first input of the body's join that read an outer column no equality over that input
+     * satisfies to the filter of the next step, from where {@link #liftOuterTerms} lifts them, unless a step
+     * null-extends the input. They would otherwise join the distinct values of that column to the input.
+     */
+    private void moveMasterConjuncts(JoinPlan join, int base) throws SqlException {
+        final ObjList<JoinInput> ordered = LogicalPlans.orderedSteps(join);
+        if (ordered.size() < 2 || !(ordered.getQuick(0).getInput() instanceof FilterPlan filter) || LogicalPlans.lastMasterNullingStep(join) > -1) {
+            return;
+        }
+        keys.clearDroppedEqualities();
+        keys.collectEqualities(filter.getPredicate(), filter.getChild().getOutput(), null, base, false);
+        if (keys.droppedEqualityCount() > 0) {
+            unequatedOuterIds.addAll(ctx.masterOuterIds());
+            for (int i = 0, n = keys.droppedEqualityCount(); i < n; i++) {
+                unequatedOuterIds.remove(keys.droppedEqualityOuterId(i));
+            }
+            final BoundExpression remaining = context.getRewriter().retainConjuncts(filter.getPredicate(), unmovableConjuncts);
+            if (remaining != filter.getPredicate()) {
+                final BoundExpression moved = context.getRewriter().retainConjuncts(filter.getPredicate(), movableConjuncts);
+                final JoinInput next = ordered.getQuick(1);
+                next.setPostJoinFilter(context.getRewriter().combineConjunction(moved, next.getPostJoinFilter(), moved.getPosition()));
+                filter.of(filter.getChild(), remaining, filter.getPosition());
+            }
+            unequatedOuterIds.clear();
+        }
+        keys.clearDroppedEqualities();
+    }
+
     private CharSequence liftedName(OutputSchema output, CharSequence name) {
         CharSequence lifted = name;
         while (output.hasColumnName(lifted)) {
@@ -1014,29 +1054,29 @@ final class Decorrelation implements OptimiserPass {
      * the block allows it, otherwise by a domain joined to the block source. A set-operation branch allows it only
      * when it restores its values over no rows, see {@link ScalarCompensation#isScalarChain}, from a domain that
      * covers every outer column the operation reads; so does the domain of any other branch that its WHERE
-     * equalities key on each of those columns, see {@link DecorrelationDomains#coverOperation}.
+     * equalities key on each of those columns, see {@link DecorrelationDomains#coverOperation}. The domain of any other block
+     * joins on the columns that satisfy the other outer columns of the block, see {@link DecorrelationDomains#keyMapped}.
      */
     private LogicalPlan satisfyOuterColumns(LogicalPlan source, int chainBase, int chainOuterBase, boolean isLiftableBlock, boolean isBranch, int base,
                                             int deferredBase) throws SqlException {
         FilterPlan filter = null;
-        boolean isLiftable = isLiftableBlock;
+        final boolean isLiftable = isLiftableBlock && isLiftableChain(chainBase);
         for (int i = chainBase, n = chain.size(); i < n; i++) {
             final LogicalPlan node = chain.getQuick(i);
             if (node instanceof FilterPlan f && filter == null) {
                 filter = f;
             }
-            isLiftable &= isLiftableChainNode(node);
         }
         keys.clearDroppedEqualities();
         final int equatedBase = mapping.mark();
         if (!isBranch || compensation.isScalarChain(chainBase)) {
             final JoinPlan sourceJoin = source instanceof JoinPlan join ? join : null;
             if (filter != null) {
-                keys.collectEqualities(filter.getPredicate(), filter.getChild().getOutput(), sourceJoin, base);
+                keys.collectEqualities(filter.getPredicate(), filter.getChild().getOutput(), sourceJoin, base, false);
             }
             if (sourceJoin != null) {
                 for (int i = 1, n = sourceJoin.getInputs().size(); i < n; i++) {
-                    keys.collectEqualities(sourceJoin.getInputs().getQuick(i).getPostJoinFilter(), sourceJoin.getOutput(), sourceJoin, base);
+                    keys.collectEqualities(sourceJoin.getInputs().getQuick(i).getPostJoinFilter(), sourceJoin.getOutput(), sourceJoin, base, false);
                 }
             }
             if (isLiftable || keys.isEveryOuterColumnEquated(chainOuterIds, chainOuterBase, base)) {
@@ -1075,15 +1115,20 @@ final class Decorrelation implements OptimiserPass {
         }
         final int start = keys.droppedEqualityCount();
         if (filter != null && !(source instanceof JoinPlan)) {
-            keys.collectEqualities(filter.getPredicate(), source.getOutput(), null, base);
+            keys.collectEqualities(filter.getPredicate(), source.getOutput(), null, base, true);
         }
         if (isBranch && !(source instanceof JoinPlan) && keys.isEveryOuterColumnEquated(domains.outerIds(), 0, base)) {
             domains.coverOperation();
         }
+        final boolean isCrossedFirst = source instanceof JoinPlan join && (keys.deferredMark() > deferredBase || LogicalPlans.hasBarrierInput(join));
+        final OutputSchema joined = isCrossedFirst ? LogicalPlans.orderedSteps((JoinPlan) source).getQuick(0).getInput().getOutput() : source.getOutput();
+        final int mappedEnd = isBranch ? base : mapping.mark();
+        final int keyBase = domains.coverMapped(joined, base, mappedEnd);
         final LogicalPlan domain = domains.buildDomain(source.getPosition());
         if (!(source instanceof JoinPlan join)) {
             final JoinPlan crossed = domains.crossDomain(source, domain, source.getPosition());
             final JoinInput domainStep = crossed.getInputs().getQuick(1);
+            domains.keyMapped(domainStep, joined, keyBase, base, mappedEnd);
             final OutputSchema domainOutput = domain.getOutput();
             for (int i = start, n = keys.droppedEqualityCount(); i < n; i++) {
                 final int columnId = keys.droppedEqualityColumnId(i);
@@ -1093,12 +1138,14 @@ final class Decorrelation implements OptimiserPass {
             }
             return crossed;
         }
-        if (keys.deferredMark() > deferredBase || LogicalPlans.hasBarrierInput(join)) {
-            domains.crossInto(join, join.getOrderedInputs().getQuick(0), domain, source.getPosition());
+        if (isCrossedFirst) {
+            final JoinPlan crossed = domains.crossInto(join, join.getOrderedInputs().getQuick(0), domain, source.getPosition());
+            domains.keyMapped(crossed.getInputs().getQuick(1), joined, keyBase, base, mappedEnd);
         } else {
             final int inputCount = join.getInputs().size();
             final JoinInput first = join.getOrderedInputs().getQuick(0);
             final JoinInput step = domains.insertDomainStep(join, domain, join.getOrderedInputs().size(), source.getPosition());
+            domains.keyMapped(step, joined, keyBase, base, mappedEnd);
             for (int i = 0; i < inputCount; i++) {
                 final JoinInput input = join.getInputs().getQuick(i);
                 if (input != first) {

@@ -342,6 +342,21 @@ final class DecorrelationDomains implements Mutable {
     }
 
     /**
+     * Makes the next domain also cover each outer column the mapping between {@code lo} and {@code hi} maps to a
+     * column of {@code joined}, which {@link #keyMapped} keys the domain on. Returns the number of the outer columns
+     * the domain covers for their values.
+     */
+    int coverMapped(OutputSchema joined, int lo, int hi) {
+        final int keyBase = domainOuterIds.size();
+        for (int i = lo; i < hi; i++) {
+            if (joined.getColumnIndexById(mapping.columnIdAt(i)) > -1) {
+                coverOuter(mapping.outerIdAt(i));
+            }
+        }
+        return keyBase;
+    }
+
+    /**
      * Makes the next domain cover each outer column of the mapping above {@code base}, in mapping order.
      */
     void coverMapping(int base) {
@@ -466,6 +481,24 @@ final class DecorrelationDomains implements Mutable {
                     domainOutput.getColumnName(domainOutput.getColumnIndexById(domainId)), position);
         }
         return join;
+    }
+
+    /**
+     * Keys the domain step on the columns of {@code joined} that the mapping between {@code lo} and {@code hi} holds
+     * for the outer columns {@link #coverMapped} added from {@code keyBase} on: a row pairs with the outer rows that
+     * share its values, not with every row of the domain. Those columns keep satisfying their outer columns, and the
+     * domain covers the others.
+     */
+    void keyMapped(JoinInput step, OutputSchema joined, int keyBase, int lo, int hi) {
+        final OutputSchema domainOutput = step.getInput().getOutput();
+        for (int i = domainOuterIds.size() - 1; i >= keyBase; i--) {
+            final int outerId = domainOuterIds.getQuick(i);
+            final int columnId = mapping.mappedColumn(outerId, lo, hi);
+            final int domainId = mapping.mappedColumn(outerId, hi, mapping.mark());
+            step.addKey(columnId, domainId, ctx.joinedName(joined, columnId), domainOutput.getColumnName(domainOutput.getColumnIndexById(domainId)), step.getPosition());
+            mapping.removeAt(mapping.mappedIndex(domainId, hi, mapping.mark()));
+        }
+        domainOuterIds.setPos(keyBase);
     }
 
     /**

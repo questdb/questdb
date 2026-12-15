@@ -108,6 +108,7 @@ final class DecorrelationContext implements Mutable {
             && readIds.contains(outer.getColumnId()) ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private int readMappingBase;
     private OutputSchema readOutput;
+    private final IntList rereadOuterIds = new IntList();
     private final ExpressionVisitor outputColumnReads = expression -> expression instanceof ColumnExpression column
             && readOutput.getColumnIndexById(column.getColumnId()) > -1 ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private final PlanVisitor outerRefNames = this::findOuterRefName;
@@ -167,6 +168,7 @@ final class DecorrelationContext implements Mutable {
         readIds = null;
         readMappingBase = 0;
         readOutput = null;
+        rereadOuterIds.clear();
     }
 
     private static int parseOuterRefSequence(CharSequence name) {
@@ -210,8 +212,13 @@ final class DecorrelationContext implements Mutable {
         planReadIds.collectOuterIds(plan, tmpColumnIds);
         for (int i = base, n = tmpColumnIds.size(); i < n; i++) {
             final int outerId = tmpColumnIds.getQuick(i);
-            if (masterInput(outerId) > -1 && outerIdSink.indexOf(outerId, outerIdBase, outerIdSink.size()) < 0) {
+            if (masterInput(outerId) < 0) {
+                continue;
+            }
+            if (outerIdSink.indexOf(outerId, outerIdBase, outerIdSink.size()) < 0) {
                 outerIdSink.add(outerId);
+            } else if (outerIdSink == masterOuterIds) {
+                rereadOuterIds.add(outerId);
             }
         }
         tmpColumnIds.setPos(base);
@@ -299,6 +306,7 @@ final class DecorrelationContext implements Mutable {
         masterUniqueNames.clear();
         masterUniqueNameCount = -1;
         outerAliases.clear();
+        rereadOuterIds.clear();
     }
 
     /**
@@ -433,6 +441,14 @@ final class DecorrelationContext implements Mutable {
 
     boolean isMasterOuter(int outerId) {
         return masterOuterIds.contains(outerId);
+    }
+
+    /**
+     * True when a single expression of the step's body, as {@link #collectMasterOuterIds(LogicalPlan)} found it, reads
+     * the outer column of the master.
+     */
+    boolean isReadOnce(int outerId) {
+        return !rereadOuterIds.contains(outerId);
     }
 
     /**

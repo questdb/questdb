@@ -542,8 +542,7 @@ final class JoinBinder implements Mutable {
                 final BoundExpression conjunct = JoinKeyRules.bindColumnEquality(ctx, join.getOutput(), equality.getLeftColumnId(),
                         equality.getLeftPosition(), equality.getRightColumnId(), equality.getRightPosition(), equality.getLeftPosition(), executionContext);
                 final IntList owners = equality.getOwners();
-                join.getFilterConjuncts().add(conjunct);
-                join.getFilterConjunctOrigins().add(JoinKeyRules.statedOrigin(owners));
+                join.addFilterConjunct(conjunct, JoinKeyRules.statedOrigin(owners));
                 assert LogicalPlans.constantTruth(conjunct) < 0;
                 graph.addResidual(conjunct, owners);
             }
@@ -597,8 +596,7 @@ final class JoinBinder implements Mutable {
             throw BindContext.nonBooleanConjunct(predicate.getDataType(), predicate.getPosition(),
                     isAndArgument && (hasKeyConjuncts || countJoinFilterConjuncts(conjunction, filterInput, join, lastInput) > 1));
         }
-        join.getFilterConjuncts().add(predicate);
-        join.getFilterConjunctOrigins().add(originalOnSource);
+        join.addFilterConjunct(predicate, originalOnSource);
         return predicate;
     }
 
@@ -742,8 +740,7 @@ final class JoinBinder implements Mutable {
         for (int i = onKeyBase, n = onKeyEqualities.size(); i < n; i++) {
             if (onKeyEqualityInputs.getQuick(i) == input) {
                 final BoundExpression equality = onKeyEqualities.getQuick(i);
-                join.getFilterConjuncts().add(equality);
-                join.getFilterConjunctOrigins().add(input);
+                join.addFilterConjunct(equality, input);
                 residual = ctx.expressionRewriter.combineConjunction(residual, equality, equality.getPosition());
             }
         }
@@ -930,8 +927,7 @@ final class JoinBinder implements Mutable {
                 continue;
             }
             final BoundExpression conjunct = conjuncts.bindConjunct(i, join.getOutput(), sourceAlias(source), executionContext);
-            join.getFilterConjuncts().add(conjunct);
-            join.getFilterConjunctOrigins().add(-1);
+            join.addFilterConjunct(conjunct, -1);
             if (LogicalPlans.constantTruth(conjunct) < 0) {
                 graph.addResidual(conjunct, -1);
             } else {
