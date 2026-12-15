@@ -302,11 +302,21 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         .returns("k\t" + (sql.contains("b.id") ? "id" : "ch") + "\tk1\n");
             }
 
-            // A filter that reads both tables keeps the LEFT JOIN and the keys its ON clause states.
-            assertQuery("SELECT a.k, b.id, c.k FROM a LEFT JOIN b ON a.x = b.x INNER JOIN c ON a.k = c.k AND b.k = c.k WHERE b.id < length(a.s)")
+            // A filter that reads both tables and passes the NULL row of b keeps the LEFT JOIN and the keys its ON
+            // clause states.
+            assertQuery("SELECT a.k, b.id, c.k FROM a LEFT JOIN b ON a.x = b.x INNER JOIN c ON a.k = c.k AND b.k = c.k WHERE coalesce(b.id, 0) < length(a.s)")
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withPlanContaining("condition: c.k=a.k and c.k=b.k", "condition: b.x=a.x")
+                    .withPlanContaining("Hash Left Outer Join Light", "condition: c.k=a.k and c.k=b.k", "condition: b.x=a.x")
+                    .returns("k\tid\tk1\n");
+            // b.id < length(a.s) is false on the NULL row of b, whatever a holds, so the LEFT JOIN runs as the INNER
+            // join of its INNER JOIN spelling.
+            final String innerJoinSpelling = "SELECT a.k, b.id, c.k FROM a JOIN b ON a.x = b.x INNER JOIN c ON a.k = c.k AND b.k = c.k WHERE b.id < length(a.s)";
+            assertQuery(innerJoinSpelling.replace("a JOIN b", "a LEFT JOIN b"))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanOf(innerJoinSpelling)
+                    .withPlanNotContaining("Outer Join")
                     .returns("k\tid\tk1\n");
         });
     }

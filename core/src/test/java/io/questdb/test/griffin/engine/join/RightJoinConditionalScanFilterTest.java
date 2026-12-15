@@ -1268,6 +1268,8 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             execute("CREATE TABLE ik3 (k INT)");
             execute("INSERT INTO ik3 SELECT CASE WHEN x <= 9 THEN x::int ELSE NULL::int END FROM long_sequence(10)");
 
+            // ik0.c = $1, ik0.s = $1 and ik0.ts >= $2 hold on the NULL row of ik0 when they bind NULL, so the outer
+            // joins stay outer and key on the equalities that the INNER join implies
             final String[] queries = {
                     """
                     SELECT ik0.c, ik0.k, ik1.k, ik2.k, ik3.k
@@ -1293,7 +1295,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                     RIGHT JOIN ik1 ON ik1.v > ik0.v
                     INNER JOIN ik2 ON ik2.k = ik0.k AND ik1.k = ik0.k
                     RIGHT JOIN ik3 ON ik3.k = ik0.k
-                    WHERE ik0.s ILIKE $1 AND ik0.ts >= $2
+                    WHERE ik0.s = $1 AND ik0.ts >= $2
                     ORDER BY ik0.k, ik1.k, ik2.k, ik3.k
                     """,
                     """
@@ -1302,7 +1304,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                     FULL JOIN ik1 ON ik1.v > ik0.v
                     INNER JOIN ik2 ON ik2.k = ik0.k AND ik1.k = ik0.k
                     FULL JOIN ik3 ON ik3.k = ik0.k
-                    WHERE ik0.s ILIKE $1 AND ik0.ts >= $2
+                    WHERE ik0.s = $1 AND ik0.ts >= $2
                     ORDER BY ik0.k, ik1.k, ik2.k, ik3.k
                     """,
             };
@@ -1337,7 +1339,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                         INNER JOIN ik2 ON ik2.k = ik0.k AND ik1.k = ik0.k
                         RIGHT JOIN ik3 ON ik3.k = ik0.k
                         LIMIT 1_000_000_000
-                    ) WHERE s ILIKE $1 AND ts >= $2
+                    ) WHERE s = $1 AND ts >= $2
                     ORDER BY k, k1, k2, k3
                     """,
                     """
@@ -1348,16 +1350,34 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                         INNER JOIN ik2 ON ik2.k = ik0.k AND ik1.k = ik0.k
                         FULL JOIN ik3 ON ik3.k = ik0.k
                         LIMIT 1_000_000_000
-                    ) WHERE s ILIKE $1 AND ts >= $2
+                    ) WHERE s = $1 AND ts >= $2
                     ORDER BY k, k1, k2, k3
                     """,
             };
+
+            // ILIKE is false on the NULL row of ik0 whatever $1 binds, so WHERE drops every row that the RIGHT JOINs
+            // NULL-extend, and they run as the INNER joins of the INNER JOIN spelling
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "row_%");
+            bindVariableService.setTimestamp(1, 1_704_412_800_000_000L);
+            final String innerJoinSpelling = """
+                    SELECT ik0.c, ik0.k, ik1.k, ik2.k, ik3.k
+                    FROM ik0
+                    JOIN ik1 ON ik1.v > ik0.v
+                    INNER JOIN ik2 ON ik2.k = ik0.k AND ik1.k = ik0.k
+                    JOIN ik3 ON ik3.k = ik0.k
+                    WHERE ik0.s ILIKE $1 AND ik0.ts >= $2
+                    ORDER BY ik0.k, ik1.k, ik2.k, ik3.k
+                    """;
+            assertQuery(innerJoinSpelling.replace("\nJOIN ik", "\nRIGHT JOIN ik"))
+                    .noLeakCheck()
+                    .assertsPlanOf(innerJoinSpelling);
 
             for (int q = 0; q < queries.length; q++) {
                 final boolean isTwoBind = q >= 2;
                 bindVariableService.clear();
                 if (isTwoBind) {
-                    bindVariableService.setStr(0, "row_%");
+                    bindVariableService.setStr(0, "row_2");
                     bindVariableService.setTimestamp(1, 1_704_412_800_000_000L);
                 } else {
                     bindVariableService.setInt(0, 1);
@@ -1370,7 +1390,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                     for (int pass = 0; pass < 2; pass++) {
                         bindVariableService.clear();
                         if (isTwoBind) {
-                            bindVariableService.setStr(0, pass == 0 ? "row_%" : null);
+                            bindVariableService.setStr(0, pass == 0 ? "row_2" : null);
                             bindVariableService.setTimestamp(1, pass == 0 ? 1_704_412_800_000_000L : Numbers.LONG_NULL);
                         } else {
                             bindVariableService.setInt(0, pass == 0 ? 1 : Numbers.INT_NULL);
@@ -1395,7 +1415,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 if (isTwoBind) {
                     assertMatchesReferenceForBinds(queries[q], refQueries[q],
                             s -> {
-                                s.setStr(0, "row_%");
+                                s.setStr(0, "row_2");
                                 s.setTimestamp(1, 1_704_412_800_000_000L);
                             },
                             s -> {
