@@ -194,9 +194,9 @@ public class TableWriterTest extends AbstractCairoTest {
     public void testActivityStampCountsLiveRowsParkedInWalLag() throws Exception {
         // The WAL apply parks a transaction's rows in LAG when a later transaction lands below them, and commits them
         // with that later transaction. Live-partition rows parked that way are activity of the commit that makes them
-        // visible, also when that commit's own rows only backfill an older partition. Merge-append is off, the
-        // production default, as a merge-append table parks no LAG. Each apply block takes one transaction: a block
-        // holding both would stamp the live write through the block's own rows, without the LAG.
+        // visible, also when that commit's own rows only backfill an older partition. The test turns merge-append off,
+        // which the server enables by default, as a merge-append table parks no LAG. Each apply block takes one
+        // transaction: a block holding both would stamp the live write through the block's own rows, without the LAG.
         setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
         setProperty(PropertyKey.DEBUG_WAL_APPLY_MAX_TXN_BLOCK_SIZE, 1);
         assertMemoryLeak(() -> {
@@ -498,8 +498,18 @@ public class TableWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testActivityStampRestartsOnRowAtLiveFloor() throws Exception {
+        assertRowAtLiveFloorRestartsActivityStamp(false);
+    }
+
+    @Test
     public void testActivityStampRestartsOnWalAttachIntoLiveRange() throws Exception {
         assertAttachIntoLiveRangeRestartsActivityStamp(true);
+    }
+
+    @Test
+    public void testActivityStampRestartsOnWalRowAtLiveFloor() throws Exception {
+        assertRowAtLiveFloorRestartsActivityStamp(true);
     }
 
     @Test
@@ -4812,6 +4822,67 @@ public class TableWriterTest extends AbstractCairoTest {
         try (TableReader reader = engine.getReader("t")) {
             Assert.assertTrue("the partition must stay parquet", reader.getTxFile().isPartitionParquet(0));
         }
+    }
+
+    // The live floor is the start of the partition holding the TTL reference timestamp. A commit whose newest row lies
+    // exactly on it writes the live range, so it restarts the stamp, though the newest partition stays where it was: a
+    // late row at the start of the newest day, and the first live-day row while a future-dated day is the newest.
+    private void assertRowAtLiveFloorRestartsActivityStamp(boolean isWal) throws Exception {
+        assertMemoryLeak(() -> {
+            final long liveDay = MicrosTimestampDriver.floor("2024-01-02");
+            final long firstCommitMicros = liveDay + 12 * Micros.HOUR_MICROS;
+            setCurrentMicros(firstCommitMicros);
+            try {
+                final String walClause = isWal ? " WAL" : " BYPASS WAL";
+                execute("CREATE TABLE t_late (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY" + walClause);
+                execute("CREATE TABLE t_future (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY" + walClause);
+                execute("""
+                        INSERT INTO t_late VALUES
+                            (1, '2024-01-01T01:00:00.000000Z'),
+                            (2, '2024-01-02T05:00:00.000000Z')
+                        """);
+                execute("""
+                        INSERT INTO t_future VALUES
+                            (1, '2024-01-01T01:00:00.000000Z'),
+                            (2, '2024-01-05T00:00:00.000000Z')
+                        """);
+                drainWalQueue();
+                final TableToken lateToken = engine.verifyTableName("t_late");
+                final TableToken futureToken = engine.verifyTableName("t_future");
+                assertActivityStamp(lateToken, firstCommitMicros);
+                assertActivityStamp(futureToken, firstCommitMicros);
+
+                final long floorCommitMicros = liveDay + 13 * Micros.HOUR_MICROS;
+                setCurrentMicros(floorCommitMicros);
+                execute("INSERT INTO t_late VALUES (3, '2024-01-02T00:00:00.000000Z')");
+                execute("INSERT INTO t_future VALUES (3, '2024-01-02T00:00:00.000000Z')");
+                drainWalQueue();
+                assertActivityStamp(lateToken, floorCommitMicros);
+                assertActivityStamp(futureToken, floorCommitMicros);
+                assertQuery("t_late")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                x\tts
+                                1\t2024-01-01T01:00:00.000000Z
+                                3\t2024-01-02T00:00:00.000000Z
+                                2\t2024-01-02T05:00:00.000000Z
+                                """);
+                assertQuery("t_future")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                x\tts
+                                1\t2024-01-01T01:00:00.000000Z
+                                3\t2024-01-02T00:00:00.000000Z
+                                2\t2024-01-05T00:00:00.000000Z
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
     }
 
     private void create(FilesFacade ff, int partitionBy, int N) {
