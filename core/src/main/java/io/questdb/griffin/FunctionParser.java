@@ -787,11 +787,6 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                 && ((SymbolFunction) cast.getArg()).isSymbolTableStatic();
     }
 
-    private static boolean isUntypedEmptyArrayLiteral(Function arg) {
-        // ArrayConstant.emptyUntyped() is the only producer of an ArrayConstant without an element type
-        return arg instanceof ArrayConstant && ColumnType.decodeArrayElementType(arg.getType()) == ColumnType.UNDEFINED;
-    }
-
     private static long parseDate(CharSequence str, int position) throws SqlException {
         try {
             return MillisTimestampDriver.floor(str);
@@ -1391,7 +1386,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                         if (sigArgTypeTag == argElemTypeTag) {
                             match = mergeWithExactMatch(match);
                             continue;
-                        } else if (isUntypedEmptyArrayLiteral(arg) && sigArgTypeTag == ColumnType.DOUBLE) {
+                        } else if (ArrayConstant.isUntypedEmpty(arg) && sigArgTypeTag == ColumnType.DOUBLE) {
                             // the ARRAY[] literal takes the DOUBLE[] type once this candidate wins
                             match = mergeWithExactMatch(match);
                             continue;
@@ -1594,7 +1589,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                 final short sigArgTypeTag = FunctionFactoryDescriptor.toTypeTag(sigArgType);
                 final short argTypeTag = ColumnType.tagOf(arg.getType());
 
-                if (isUntypedEmptyArrayLiteral(arg) && FunctionFactoryDescriptor.isArray(sigArgType)) {
+                if (ArrayConstant.isUntypedEmpty(arg) && FunctionFactoryDescriptor.isArray(sigArgType)) {
                     // type the ARRAY[] literal the same way ARRAY[]::DOUBLE[] does
                     arg.assignType(
                             ColumnType.encodeArrayType(sigArgTypeTag, ColumnType.decodeArrayDimensionality(arg.getType())),
