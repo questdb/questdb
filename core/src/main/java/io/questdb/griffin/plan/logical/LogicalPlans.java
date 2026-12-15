@@ -693,6 +693,17 @@ public final class LogicalPlans {
     }
 
     /**
+     * Whether an equality between columns of the two types that the keys of a later INNER step imply can key an earlier
+     * step: two types whose join keys pair the values {@code =} pairs, see {@link #isKeyMatchType}, or FLOAT, DOUBLE, or
+     * a TIMESTAMP and a TIMESTAMP_NS, whose keys pair the values that the keys of the later step do.
+     */
+    public static boolean isImpliedKeyType(int typeA, int typeB) {
+        return isKeyMatchType(typeA, typeB)
+                || typeA == typeB && (typeA == ColumnType.FLOAT || typeA == ColumnType.DOUBLE)
+                || ColumnType.isTimestamp(typeA) && ColumnType.isTimestamp(typeB);
+    }
+
+    /**
      * Whether a join can key a master column of one type on a slave column of the other.
      */
     public static boolean isJoinKeyTypeCompatible(int masterType, int slaveType) {
@@ -745,8 +756,8 @@ public final class LogicalPlans {
     /**
      * Whether join keys on a column of {@code typeA} and a column of {@code typeB} match exactly the values that
      * {@code =} between the two columns pairs, NULL with NULL: two text columns, SYMBOL, STRING or VARCHAR, by their
-     * text, and two columns of one fixed-size type whose key is its value. FLOAT and DOUBLE fail it, as
-     * {@code 0.0 = -0.0} holds while their keys differ.
+     * text, and two columns of one fixed-size type whose key is its value, for a DECIMAL of one precision and scale.
+     * FLOAT and DOUBLE fail it, as {@code 0.0 = -0.0} holds while their keys differ.
      */
     public static boolean isKeyMatchType(int typeA, int typeB) {
         if (ColumnType.isSymbolOrStringOrVarchar(typeA)) {
@@ -755,8 +766,9 @@ public final class LogicalPlans {
         return typeA == typeB && switch (ColumnType.tagOf(typeA)) {
             case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT,
                  ColumnType.IPv4, ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.GEOBYTE,
-                 ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG, ColumnType.UUID, ColumnType.LONG128 ->
-                    true;
+                 ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG, ColumnType.UUID, ColumnType.LONG128,
+                 ColumnType.LONG256, ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32,
+                 ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> true;
             default -> false;
         };
     }
@@ -802,15 +814,17 @@ public final class LogicalPlans {
     }
 
     /**
-     * True when every step of the join emits at least one row for each row of its master, in its master's order: left
-     * outer, ASOF and LT joins without a post-join filter.
+     * True when every step of the join emits at least one row for each row of its master, in its master's order: ASOF,
+     * LT and left outer joins without a post-join filter, except a left outer join that drops the master rows its
+     * implied keys rule out, see {@link JoinNullExtension#BY_ON_RESIDUAL}.
      */
     public static boolean isMasterRowPreserved(JoinPlan join) {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         for (int i = 1, n = ordered.size(); i < n; i++) {
             final JoinInput step = ordered.getQuick(i);
             final JoinKind joinType = step.getJoinType();
-            if (joinType != JoinKind.LEFT_OUTER && joinType != JoinKind.ASOF && joinType != JoinKind.LT || step.getPostJoinFilter() != null) {
+            if (joinType != JoinKind.LEFT_OUTER && joinType != JoinKind.ASOF && joinType != JoinKind.LT
+                    || step.getNullExtension() == JoinNullExtension.BY_ON_RESIDUAL || step.getPostJoinFilter() != null) {
                 return false;
             }
         }

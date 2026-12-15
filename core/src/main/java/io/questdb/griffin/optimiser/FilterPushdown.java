@@ -44,6 +44,7 @@ import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinKey;
 import io.questdb.griffin.plan.logical.JoinKind;
+import io.questdb.griffin.plan.logical.JoinNullExtension;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
@@ -99,6 +100,7 @@ final class FilterPushdown implements OptimiserPass {
     private final IntList transitiveFactOrigins;
     private final ObjList<BoundExpression> transitiveFacts;
     private final ConjunctTest unhoistedJoinConjuncts = conjunct -> !hoistEarlierJoinConjunct(conjunct);
+    private final ConjunctTest unkeyedStepConjuncts = conjunct -> !keyStepOnConjunct(conjunct);
     private final ConjunctTest unpushedSetConjuncts = conjunct -> !pushSetConjunct(conjunct);
     private ProjectPlan conjunctScope;
     private final ConjunctTest computedProjectionConjuncts = conjunct -> isComputedProjectionPushable(conjunct, conjunctScope);
@@ -107,6 +109,8 @@ final class FilterPushdown implements OptimiserPass {
     private int hoistPosition;
     private boolean isLatestKeyScope;
     private int joinConjunctIndex;
+    private JoinPlan keyedJoin;
+    private int keyedPosition;
     private LogicalPlan latestKeyLimit;
     private SortPlan latestKeySort;
     private SetOperationPlan pushedSetOperation;
@@ -232,6 +236,7 @@ final class FilterPushdown implements OptimiserPass {
         conjunctSplit.clear();
         hoistJoin = null;
         isLatestKeyScope = false;
+        keyedJoin = null;
         latestKeyLimit = null;
         latestKeySort = null;
         pushedSetOperation = null;
@@ -489,6 +494,14 @@ final class FilterPushdown implements OptimiserPass {
                     ? TreeWalk.STOP : TreeWalk.SKIP_CHILDREN;
         }
         return TreeWalk.CONTINUE;
+    }
+
+    /**
+     * The position in the join's order of the input the column comes from, or -1 when it comes from no input.
+     */
+    private static int orderedPosition(JoinPlan join, int columnId) {
+        final int source = LogicalPlans.findJoinColumnSource(join, columnId);
+        return source < 0 ? -1 : join.getOrderedInputs().indexOf(join.getInputs().getQuick(source));
     }
 
     private static int projectedLeaves(BoundExpression expression, ProjectPlan project) {
@@ -888,6 +901,99 @@ final class FilterPushdown implements OptimiserPass {
     }
 
     /**
+     * Keys an INNER, CROSS, LEFT, RIGHT or FULL step of the join on the equality of the two columns, which every row
+     * the step at {@code position} emits holds, when the step joins the input of one column and an input before it holds
+     * the other: the step need not emit rows that fail the equality. A LEFT, RIGHT or FULL step still NULL-extends the
+     * rows its whole ON clause leaves without a match, see {@link JoinNullExtension#BY_ON_RESIDUAL}, so it takes such a
+     * key only when its ON clause states none. No step between the two NULL-extends its master: it would turn the rows
+     * the keyed step drops into rows that hold the equality. Returns whether the step took the key.
+     */
+    private boolean keyStep(JoinPlan join, int columnIdA, int columnIdB, int position, int sqlPosition) {
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        final int positionA = orderedPosition(join, columnIdA);
+        final int positionB = orderedPosition(join, columnIdB);
+        final int keyedPosition = Math.max(positionA, positionB);
+        if (positionA == positionB || positionA < 0 || positionB < 0 || keyedPosition > position) {
+            return false;
+        }
+        final JoinInput step = ordered.getQuick(keyedPosition);
+        final int masterId = positionA < positionB ? columnIdA : columnIdB;
+        final int slaveId = positionA < positionB ? columnIdB : columnIdA;
+        final boolean isOuter = step.getJoinType().isOuter();
+        if (!isOuter && step.getJoinType().isBarrier()
+                || isOuter && step.isKeyed() && step.getNullExtension() != JoinNullExtension.BY_ON_RESIDUAL
+                || step.hasKeyOn(masterId) || step.hasKeyOn(slaveId)
+                || !LogicalPlans.canPushJoinFilterPast(ordered, keyedPosition, position, false)) {
+            return false;
+        }
+        final OutputSchema output = join.getOutput();
+        step.addKey(masterId, slaveId, context.joinedName(output, masterId), context.joinedName(output, slaveId), sqlPosition);
+        if (isOuter) {
+            context.nullExtendByOnResidual(step);
+        }
+        return true;
+    }
+
+    /**
+     * Keys a step on the conjunct, which the step at {@link #keyedPosition} of {@link #keyedJoin} filters with, when it
+     * equates two columns whose join keys match exactly the values {@code =} pairs, see
+     * {@link LogicalPlans#isKeyMatchType} and {@link #keyStep}; the step then takes the conjunct's place. Returns
+     * whether one did.
+     */
+    private boolean keyStepOnConjunct(BoundExpression conjunct) {
+        return conjunct instanceof FunctionExpression call && call.isEquality() && call.getArgumentCount() == 2
+                && call.argumentAt(0) instanceof ColumnExpression left && left.isDirectReference()
+                && call.argumentAt(1) instanceof ColumnExpression right && right.isDirectReference()
+                && LogicalPlans.isKeyMatchType(left.getDataType(), right.getDataType())
+                && keyStep(keyedJoin, left.getColumnId(), right.getColumnId(), keyedPosition, conjunct.getPosition());
+    }
+
+    /**
+     * Keys the steps before the INNER step at {@code position} on the equalities that two of its keys on one column of
+     * its input imply between the columns of their masters, see {@link #keyStep} and
+     * {@link LogicalPlans#isImpliedKeyType}. Binding finds those that hold whatever the outer joins reduce to, see
+     * {@code JoinGraphBuilder}. The step keys on the later master column alone when the keys of the earlier step match
+     * exactly the values {@code =} pairs, see {@link LogicalPlans#isKeyMatchType}, and keeps both keys otherwise.
+     */
+    private void keyStepsOnKeys(JoinPlan join, int position) {
+        final JoinInput step = join.getOrderedInputs().getQuick(position);
+        final ObjList<JoinKey> keys = step.getKeys();
+        final OutputSchema output = join.getOutput();
+        for (int i = keys.size() - 1; i > 0; i--) {
+            final JoinKey key = keys.getQuick(i);
+            final int masterId = key.getMasterColumnId();
+            final int type = output.getColumnType(output.getColumnIndexById(masterId));
+            for (int k = 0; k < i; k++) {
+                final JoinKey other = keys.getQuick(k);
+                if (other.getSlaveColumnId() != key.getSlaveColumnId()) {
+                    continue;
+                }
+                final int otherId = other.getMasterColumnId();
+                final int otherType = output.getColumnType(output.getColumnIndexById(otherId));
+                if (LogicalPlans.isImpliedKeyType(type, otherType) && keyStep(join, masterId, otherId, position - 1, key.getPosition())
+                        && LogicalPlans.isKeyMatchType(type, otherType)) {
+                    step.removeKey(orderedPosition(join, masterId) < orderedPosition(join, otherId) ? i : k);
+                }
+                break;
+            }
+        }
+    }
+
+    /**
+     * Keys the steps of the join on the conjuncts of the predicate, which the step at {@code position} filters with, that
+     * can, see {@link #keyStepOnConjunct}, and returns the conjuncts that stay.
+     */
+    private BoundExpression keySteps(JoinPlan join, BoundExpression predicate, int position) throws SqlException {
+        keyedJoin = join;
+        keyedPosition = position;
+        try {
+            return context.getRewriter().retainConjuncts(predicate, unkeyedStepConjuncts);
+        } finally {
+            keyedJoin = null;
+        }
+    }
+
+    /**
      * Returns the first conjunct that selects values of the single SYMBOL partition key with
      * literals. Filtering the key before LATEST BY keeps the latest row of every selected key. The
      * rule applies only on the root's column-projection chain over a plain table scan, and only when
@@ -1235,8 +1341,9 @@ final class FilterPushdown implements OptimiserPass {
 
     /**
      * Reduces the outer steps whose NULL-extended rows the filter drops, see {@link #reduceOuterJoins}, moves the
-     * conjuncts that read one input of the join into that input, see {@link #pushSingleSourceJoinFilter}, and derives
-     * the filters their transitive facts imply for the other inputs.
+     * conjuncts that read one input of the join into that input, see {@link #pushSingleSourceJoinFilter}, keys the steps
+     * on the equalities of the rest, see {@link #keyStepOnConjunct}, and derives the filters the transitive facts of the
+     * filter imply for the other inputs.
      */
     private LogicalPlan pushDownFilterIntoJoin(LogicalPlan result, UnaryPlan parent, FilterPlan filter, JoinPlan join) throws SqlException {
         final int firstOuter = firstOuterStep(join.getOrderedInputs());
@@ -1244,7 +1351,8 @@ final class FilterPushdown implements OptimiserPass {
             reduceStepOuterJoins(join, firstOuter);
             pushStepFilters(join);
         }
-        final BoundExpression residual = pushSingleSourceJoinFilter(join, filter.getPredicate(), join.getOrderedInputs().size() - 1);
+        final int lastInput = join.getOrderedInputs().size() - 1;
+        final BoundExpression residual = keySteps(join, pushSingleSourceJoinFilter(join, filter.getPredicate(), lastInput), lastInput);
         deriveTransitiveFiltersFromPushedPredicate(join, filter.getPredicate(), LogicalPlans.lastMasterNullingStep(join) >= 0);
         return spliceResidual(result, parent, filter, join, residual);
     }
@@ -1432,7 +1540,8 @@ final class FilterPushdown implements OptimiserPass {
     /**
      * Pushes the filters of the steps of the join into its inputs: key filters, the conjuncts of the filter after each
      * step and those of the ON clause of each INNER or CROSS step, hoisting what stays to the earliest step that can
-     * evaluate it.
+     * evaluate it, then keys the steps on the equalities left among them and on those their keys imply, see
+     * {@link #keyStep}.
      */
     private void pushStepFilters(JoinPlan join) throws SqlException {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
@@ -1450,6 +1559,14 @@ final class FilterPushdown implements OptimiserPass {
             if (!step.getJoinType().isBarrier()) {
                 step.setOnResidual(hoistEarlierJoinConjuncts(join, pushSingleSourceJoinFilter(join, step.getOnResidual(), i), i));
                 step.setPostJoinFilter(hoistEarlierJoinConjuncts(join, step.getPostJoinFilter(), i));
+            }
+        }
+        for (int i = 1, n = ordered.size(); i < n; i++) {
+            final JoinInput step = ordered.getQuick(i);
+            step.setPostJoinFilter(keySteps(join, step.getPostJoinFilter(), i));
+            if (!step.getJoinType().isBarrier()) {
+                step.setOnResidual(keySteps(join, step.getOnResidual(), i));
+                keyStepsOnKeys(join, i);
             }
         }
     }

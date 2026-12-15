@@ -275,12 +275,14 @@ public class ExplainPlanTest extends AbstractCairoTest {
                           functions: [a.name,a.age,b.address,a.ts,dateadd('m',-1,b.ts),dateadd('m',1,b.ts)]
                             Filter filter: a.ts>=dateadd('m',-1,b2.ts)
                                 Cross Join
-                                    Filter filter: a.age=b.age
-                                        Nested Loop Left Join
-                                          filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts)
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: table_1
+                                    Hash Left Outer Join Light
+                                      condition: b.age=a.age
+                                      impliedKey: true
+                                      filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts)
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: table_1
+                                        Hash
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: table_2

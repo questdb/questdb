@@ -229,8 +229,8 @@ final class CorrelationKeys implements Mutable {
             return false;
         }
         final OutputSchema output = join.getOutput();
-        input.addKey(master.getColumnId(), slave.getColumnId(), ctx.joinedName(output, master.getColumnId()),
-                ctx.joinedName(output, slave.getColumnId()), condition.getPosition());
+        input.addKey(master.getColumnId(), slave.getColumnId(), context.joinedName(output, master.getColumnId()),
+                context.joinedName(output, slave.getColumnId()), condition.getPosition());
         return true;
     }
 

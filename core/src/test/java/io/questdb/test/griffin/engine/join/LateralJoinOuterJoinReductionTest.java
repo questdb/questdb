@@ -376,7 +376,8 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     + BODY + " JOIN LATERAL (SELECT max(v) mv FROM xs WHERE xs.k = r.k) z WHERE t.id > 0) l ORDER BY 1, 2, 3")
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("Cross Join")
+                    .withPlanContaining("condition: __qdb_outer_ref__1_k=k")
+                    .withPlanNotContaining("Cross Join")
                     .returns("""
                             id\ttid\trid\tmv
                             1\t10\t100\t100
@@ -421,13 +422,15 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
             assertQuery(lateral("trades t RIGHT JOIN (SELECT * FROM refunds WHERE k <= o.k) r ON t.x = r.k AND r.k = o.k WHERE t.id > 0"))
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("Cross Join")
+                    .withPlanContaining("condition: __qdb_outer_ref__0_k=k")
+                    .withPlanNotContaining("Cross Join")
                     .returns(BOTH_TRADES);
             assertQuery("SELECT o.id, l.tid, l.rid, l.v FROM orders o JOIN LATERAL (SELECT t.id tid, r.id rid, x.v FROM "
                     + BODY + " LEFT JOIN xs x ON x.k = r.k AND x.k = o.k WHERE t.id > 0) l ORDER BY 1, 2, 3")
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("Cross Join")
+                    .withPlanContaining("condition: __qdb_outer_ref__0_k=k")
+                    .withPlanNotContaining("Cross Join")
                     .returns("""
                             id\ttid\trid\tv
                             1\t10\t100\t100

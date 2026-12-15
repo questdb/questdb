@@ -224,6 +224,14 @@ public class LongChain implements Closeable, Mutable, Reopenable {
         }
 
         /**
+         * The index of the value {@link #next} returns, see {@link #valueAt}, or -1 past the last one. A chain returns
+         * its values from the last put to the first, so the index only decreases.
+         */
+        public long nextIndex() {
+            return nextOffset == CHAIN_END ? -1 : CompressedOffsets.uncompressAligned4(nextOffset) / CHAIN_VALUE_SIZE;
+        }
+
+        /**
          * The values the cursor has not returned, counted without moving the cursor.
          */
         public long remaining() {

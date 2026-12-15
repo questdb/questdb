@@ -43,6 +43,7 @@ import io.questdb.griffin.plan.logical.HashJoinAggregation;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinKey;
 import io.questdb.griffin.plan.logical.JoinKind;
+import io.questdb.griffin.plan.logical.JoinNullExtension;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
@@ -545,7 +546,8 @@ final class HashJoinAggregationPlanning implements Mutable {
         final JoinInput second = join.getOrderedInputs().getQuick(1);
         final JoinKind kind = second.getJoinType();
         if (kind != JoinKind.INNER && kind != JoinKind.LEFT_OUTER && kind != JoinKind.RIGHT_OUTER
-                || !second.isKeyed() || first.isDependent() || second.isDependent()
+                || !second.isKeyed() || second.getNullExtension() == JoinNullExtension.BY_ON_RESIDUAL
+                || first.isDependent() || second.isDependent()
                 || PlanToFactoryRules.isSlaveEmptied(second) || PlanToFactoryRules.isMasterEmptied(second)) {
             return null;
         }

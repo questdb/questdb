@@ -137,7 +137,7 @@ public final class SqlOptimiser implements Mutable {
         this.tmpSchema = temporaries.scope;
         final IntIntHashMap substitution = temporaries.idMap;
         final UniqueColumnNames takenNames = temporaries.uniqueNames;
-        context = new OptimiserContext(rewriter, callBinder, functionSources, planNodes, planTables);
+        context = new OptimiserContext(rewriter, callBinder, functionSources, planNodes, planTables, characterStore);
         final ObjectPool<ConstantExpression> constants = planNodes.constants;
         final ObjectPool<FilterPlan> filters = planNodes.filters;
         final ObjectPool<LimitPlan> limits = planNodes.limits;

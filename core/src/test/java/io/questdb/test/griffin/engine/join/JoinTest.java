@@ -16745,17 +16745,9 @@ public class JoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testMultiTableEqualityReorderedFilterStaysPostJoin() throws Exception {
-        // Covers the hasNonEquiNullingJoin arm of the two-table equality deferral;
-        // testMultiTableEqualityMasterFilterStaysPostJoin covers the FilterPushdown.hasMasterNullingJoin arm.
-        // The WHERE equality (c.c1 = d.d1) is across two INNER-joined tables whose NULL-extension
-        // comes from a lower-model-index non-equi RIGHT/FULL OUTER. That join carries no join keys,
-        // so JoinBinder rewrites it to a CROSS variant JoinOrderSolver appends last -- after
-        // c and d join -- and NULL-extends them. JoinBinder.bindJoinConditions therefore defers the
-        // equality (hasNonEquiNullingJoin) to the exec-order-aware FilterPushdown.pushJoinFilters,
-        // keeping c.c1 = d.d1 post-join. Folding it into the c/d inner
-        // join applies it before the reordered outer join, emptying that subtree (7 != 8) so the join
-        // pairs the slave row with NULL c/d and leaks (null,50,null,null) -- 1 row for 0.
+    public void testMultiTableEqualityAfterKeylessNullingJoin() throws Exception {
+        // c.c1 = d.d1 keys the INNER JOIN to d, which joins after the RIGHT or FULL join. Applied below that join, it
+        // would empty the join's master, and the b row would return with NULL in a, c and d: 1 row for 0.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE a (x INT, k INT)");
             execute("INSERT INTO a VALUES (100, 1)");
@@ -16770,7 +16762,7 @@ public class JoinTest extends AbstractCairoTest {
                 assertQuery("SELECT a.x, b.y, c.c1, d.d1 FROM a " + joinType + " JOIN b ON a.x > b.y JOIN c ON c.k = a.k JOIN d ON d.k = a.k WHERE c.c1 = d.d1")
                         .noLeakCheck()
                         .noRandomAccess()
-                        .withPlanContaining("Filter filter: c.c1=d.d1")
+                        .withPlanContaining("condition: d.k=a.k and d.d1=c.c1")
                         .returns("x\ty\tc1\td1\n");
             }
         });

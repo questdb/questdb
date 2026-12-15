@@ -405,6 +405,7 @@ public final class PlanNodePools implements Mutable {
                     && eq.getRightPosition() == -1
                     && eq.getLeftSource() == -1
                     && eq.getRightSource() == -1
+                    && !eq.isImplied()
                     && eq.getReplacedKey() == null, "JoinEquality");
         }
         for (int j = 0, m = Math.min(joinGraphPoolPeak, joinGraphs.getCapacity()); j < m; j++) {
