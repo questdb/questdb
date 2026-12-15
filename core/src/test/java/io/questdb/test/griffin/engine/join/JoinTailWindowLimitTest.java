@@ -70,6 +70,7 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 /**
  * A negative LIMIT over joins, UNNEST and the filters after them reads the table the joins start from backward, from
@@ -78,8 +79,15 @@ import java.util.function.Supplier;
  * cancellation paths, and the number of page frames a read stops after.
  */
 public class JoinTailWindowLimitTest extends AbstractCairoTest {
-    // the plan of a scan that returns its last rows first: "Last Rows" and the parallel filters show the limit
-    private static final String LAST_ROWS_READ = "limit: ";
+    // the plan of a scan that returns its last rows first: "Last Rows", or a parallel filter, that shows the limit
+    // and reads its page frames in the order opposite to the scan's, here a backward scan of a table in timestamp order
+    private static final Pattern LAST_ROWS_READ = lastRowsRead("Row backward scan");
+    // the same over a covering index, whose plan shows no direction
+    private static final Pattern LAST_ROWS_READ_COVERING = lastRowsRead("CoveringIndex on: .*");
+    // the same over a scan in descending timestamp order, which reads its last rows forward
+    private static final Pattern LAST_ROWS_READ_DESC = lastRowsRead("Row forward scan");
+    // a LIMIT any scan or filter stops at
+    private static final String SCAN_LIMIT = "limit: ";
 
     @Test
     public void testAsOfAndLtJoinTailWindowAllForms() throws Exception {
@@ -90,7 +98,7 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
-                    .withPlanNotContaining(LAST_ROWS_READ)
+                    .withPlanNotContaining(SCAN_LIMIT)
                     .returns("""
                             id\tv
                             9\t0
@@ -100,7 +108,7 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
-                    .withPlanNotContaining(LAST_ROWS_READ)
+                    .withPlanNotContaining(SCAN_LIMIT)
                     .returns("""
                             id\tv
                             9\t0
@@ -196,7 +204,7 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                     .expectSize()
                     .sizeMayVary()
                     .withPlanContaining("AsOf Join Dense")
-                    .withPlanContaining(LAST_ROWS_READ)
+                    .withPlanMatching(LAST_ROWS_READ)
                     .returns("""
                             id\tv
                             7\t100
@@ -208,7 +216,7 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                     .expectSize()
                     .sizeMayVary()
                     .withPlanContaining("AsOf Join Memoized")
-                    .withPlanContaining(LAST_ROWS_READ)
+                    .withPlanMatching(LAST_ROWS_READ)
                     .returns("""
                             id\tv
                             7\t100
@@ -711,13 +719,13 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
             // The filter of t reduces the RIGHT join to an INNER one and the FULL join to a LEFT one, which read the last
             // rows of t. A SPLICE join must read both tables whole.
             assertQuery("SELECT t.id, w.k FROM t RIGHT JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -2")
-                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanContaining(LAST_ROWS_READ)
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanMatching(LAST_ROWS_READ)
                     .returns("id\tk\n7\t10\n8\t12\n");
             assertQuery("SELECT t.id, w.k FROM t FULL JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -2")
-                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanContaining(LAST_ROWS_READ)
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanMatching(LAST_ROWS_READ)
                     .returns("id\tk\n9\tnull\n10\tnull\n");
             assertQuery("SELECT t.id, q.v FROM t SPLICE JOIN q WHERE q.v > 0 LIMIT -2")
-                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining(LAST_ROWS_READ)
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining(SCAN_LIMIT)
                     .returns("id\tv\n7\t6\n8\t6\n");
 
             // SharedPrimary self-join CTE must not use tail-windowing.
@@ -725,49 +733,49 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
             final List<String> sharedAll = queryRows(sharedCte);
             assertQuery(sharedCte + " LIMIT -2")
                     .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
-                    .withPlanNotContaining(LAST_ROWS_READ)
+                    .withPlanNotContaining(SCAN_LIMIT)
                     .returns("k\tcnt\n" + String.join("\n", sharedAll.subList(sharedAll.size() - 2, sharedAll.size())) + "\n");
 
             // Non-deterministic post-join WHERE, join ON filters, and slave subqueries are excluded.
             assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 AND rnd_int(0, 1, 0) >= 0 LIMIT -2")
-                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining(LAST_ROWS_READ)
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining(SCAN_LIMIT)
                     .returns("id\tk\n7\t10\n8\t12\n");
             assertQuery("SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k AND rnd_int(0, 1, 0) >= 0 WHERE w.k IS NOT NULL LIMIT -2")
-                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining(LAST_ROWS_READ)
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining(SCAN_LIMIT)
                     .returns("id\tk\n7\t10\n8\t12\n");
             assertQuery("SELECT t.id, w.k FROM t LEFT JOIN w ON t.k < w.k AND rnd_int(0, 1, 0) >= 0 WHERE w.k IS NOT NULL LIMIT -2")
-                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining(LAST_ROWS_READ)
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining(SCAN_LIMIT)
                     .returns("id\tk\n7\t13\n8\t13\n");
             assertQuery("SELECT t.id, s.k, s.r * 0 z FROM t CROSS JOIN (SELECT k, rnd_int(0, 1, 0) r FROM w) s WHERE s.k < t.k AND s.k = 11 LIMIT -2")
                     .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
                     .withPlanContaining("Cross Join")
-                    .withPlanNotContaining(LAST_ROWS_READ)
+                    .withPlanNotContaining(SCAN_LIMIT)
                     .returns("id\tk\tz\n9\t11\t0\n10\t11\t0\n");
 
             // Non-deterministic VirtualRecord BELOW a join/filter is excluded,
             // whereas a non-deterministic projection ABOVE all joins/filters is allowed.
             assertQuery("SELECT sub.id, w.k FROM (SELECT id, k, rnd_int(0, 1, 0) r FROM t) sub JOIN w ON sub.k = w.k WHERE sub.r >= 0 LIMIT -2")
-                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining(LAST_ROWS_READ)
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining(SCAN_LIMIT)
                     .returns("id\tk\n7\t10\n8\t12\n");
             assertQuery("SELECT t.id, rnd_int(0, 1, 0) * 0 + 1 r FROM t JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -2")
-                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanContaining(LAST_ROWS_READ)
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanMatching(LAST_ROWS_READ)
                     .returns("id\tr\n7\t1\n8\t1\n");
 
             // rnd_interval() is random and non-deterministic and must be excluded by every tail-window stability gate.
             assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 AND interval_start(rnd_interval()) >= 0::TIMESTAMP LIMIT -2")
-                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining(LAST_ROWS_READ)
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining(SCAN_LIMIT)
                     .returns("id\tk\n7\t10\n8\t12\n");
             assertQuery("SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k AND interval_start(rnd_interval()) >= 0::TIMESTAMP WHERE w.k IS NOT NULL LIMIT -2")
-                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining(LAST_ROWS_READ)
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining(SCAN_LIMIT)
                     .returns("id\tk\n7\t10\n8\t12\n");
             assertQuery("SELECT t.id, w.k FROM t LEFT JOIN w ON t.k < w.k AND interval_start(rnd_interval()) >= 0::TIMESTAMP WHERE w.k IS NOT NULL LIMIT -2")
-                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining(LAST_ROWS_READ)
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining(SCAN_LIMIT)
                     .returns("id\tk\n7\t13\n8\t13\n");
             assertQuery("SELECT t.id, u.v FROM t, UNNEST(CASE WHEN interval_start(rnd_interval()) >= 0::TIMESTAMP THEN ARRAY[t.id::DOUBLE] ELSE ARRAY[]::DOUBLE[] END) u(v) LIMIT -2")
-                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining(LAST_ROWS_READ)
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining(SCAN_LIMIT)
                     .returns("id\tv\n9\t9.0\n10\t10.0\n");
             assertQuery("SELECT sub.id, w.k FROM (SELECT id, k, interval_start(rnd_interval()) r FROM t) sub JOIN w ON sub.k = w.k WHERE sub.r >= 0::TIMESTAMP LIMIT -2")
-                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining(LAST_ROWS_READ)
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining(SCAN_LIMIT)
                     .returns("id\tk\n7\t10\n8\t12\n");
 
             // A scan of one covering index key, or of a symbol pattern, reads its last rows; a covering index that merges
@@ -775,17 +783,18 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
             execute("CREATE TABLE tc (id INT, k INT, x INT, sym SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO tc SELECT id, k, x, sym, ts FROM t");
             assertQuery("SELECT tc.id, w.k FROM tc JOIN w ON tc.k = w.k WHERE tc.sym LIKE 'p%' AND tc.x > 1 LIMIT -2")
-                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanContaining(LAST_ROWS_READ)
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanMatching(LAST_ROWS_READ)
                     .returns("id\tk\n4\t10\n7\t10\n");
 
             execute("CREATE TABLE tcov (id INT, k INT, x INT, sym SYMBOL INDEX INCLUDE(id, k, x), ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO tcov SELECT id, k, x, sym, ts FROM t");
             assertTailWindowQuery(
                     "SELECT tcov.id, w.k FROM tcov JOIN w ON tcov.k = w.k WHERE tcov.sym = 'p' AND tcov.x > 1 LIMIT -1",
-                    "id\tk\n7\t10\n"
+                    "id\tk\n7\t10\n",
+                    LAST_ROWS_READ_COVERING
             );
             assertQuery("SELECT tcov.id, w.k FROM tcov JOIN w ON tcov.k = w.k WHERE tcov.sym IN ('p', 'q') AND tcov.x > 1 LIMIT -2")
-                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining(LAST_ROWS_READ)
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining(SCAN_LIMIT)
                     .returns("id\tk\n6\t11\n7\t10\n");
 
             // read_parquet() does not support reverse page frames and is excluded cleanly.
@@ -801,13 +810,13 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                 PartitionEncoder.encode(partitionDescriptor, path);
             }
             assertQuery("SELECT p.id, w.k FROM read_parquet('tail_window_src.parquet') p JOIN w ON p.k = w.k WHERE p.x > 1 LIMIT -2")
-                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining(LAST_ROWS_READ)
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining(SCAN_LIMIT)
                     .returns("id\tk\n7\t10\n8\t12\n");
 
             // Beyond cairo.sql.max.negative.limit falls back to full scan without throwing.
             final int limit = configuration.getSqlMaxNegativeLimit() + 1;
             assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -" + limit)
-                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining(LAST_ROWS_READ)
+                    .noLeakCheck().noRandomAccess().expectSize().sizeMayVary().withPlanNotContaining(SCAN_LIMIT)
                     .returns("id\tk\n4\t10\n6\t11\n7\t10\n8\t12\n");
         });
     }
@@ -879,17 +888,17 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
             for (String where : new String[]{"", " WHERE t.x > 1"}) {
                 assertQuery(sql + where + " LIMIT -2")
                         .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
-                        .withPlanContaining("filter: 11<length(w.sym)+w.k", LAST_ROWS_READ)
+                        .withPlanContaining("filter: 11<length(w.sym)+w.k").withPlanMatching(LAST_ROWS_READ)
                         .returns("id\tk\n6\t11\n8\t12\n");
                 assertTailWindowQuery(sql + where + " LIMIT -1", "id\tk\n8\t12\n");
                 assertTailWindowQuery(sql + where + " LIMIT -2, -1", "id\tk\n6\t11\n");
                 assertTailWindowQuery(sql + where + " LIMIT -5", where.isEmpty() ? "id\tk\n5\t11\n6\t11\n8\t12\n" : "id\tk\n6\t11\n8\t12\n");
                 assertQuery(sql + where + " LIMIT 1, 2")
                         .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
-                        .withPlanNotContaining(LAST_ROWS_READ)
+                        .withPlanNotContaining(SCAN_LIMIT)
                         .returns(where.isEmpty() ? "id\tk\n6\t11\n" : "id\tk\n8\t12\n");
             }
-            assertTailWindowQuery(sql + " ORDER BY t.ts DESC LIMIT -2", "id\tk\n6\t11\n5\t11\n");
+            assertTailWindowQuery(sql + " ORDER BY t.ts DESC LIMIT -2", "id\tk\n6\t11\n5\t11\n", LAST_ROWS_READ_DESC);
         });
     }
 
@@ -934,7 +943,7 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                     // Open plan reports no tail-window because HashJoinLight swapped sides.
                     assertQuery(baseSql + lim)
                             .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
-                            .withPlanNotContaining(LAST_ROWS_READ)
+                            .withPlanNotContaining(SCAN_LIMIT)
                             .returns(formatExpected(expectedSink, "id\ttag", allRows, start, end));
                 }
             }
@@ -1010,7 +1019,7 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                 assertQuery(sql + limit[0])
                         .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
                         .withPlanContaining("outerJoinCheck: true")
-                        .withPlanNotContaining(LAST_ROWS_READ)
+                        .withPlanNotContaining(SCAN_LIMIT)
                         .returns("id\tv\tk\n" + limit[1]);
             }
             assertTailWindowQuery(sql + " WHERE t.x > 1 LIMIT -2", "id\tv\tk\n7\tnull\t10\n8\tnull\t12\n");
@@ -1041,10 +1050,11 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                 bindVariableService.clear();
                 bindVariableService.setInt(0, 1);
                 try (RecordCursorFactory factory = select(query[0])) {
-                    planSink.of(factory, sqlExecutionContext);
                     // the hash join may hash a t under a runtime constant filter, whichever rows the LIMIT keeps
                     final boolean isLastRowsRead = !query[0].endsWith(gatedT + " t JOIN w ON w.k = t.k LIMIT -2");
-                    Assert.assertEquals(query[0], isLastRowsRead, planSink.getSink().toString().contains(LAST_ROWS_READ));
+                    final String plan = planText(factory);
+                    Assert.assertEquals(plan, isLastRowsRead, LAST_ROWS_READ.matcher(plan).find());
+                    Assert.assertEquals(plan, isLastRowsRead, plan.contains(SCAN_LIMIT));
                     for (int gate : new int[]{1, 0, 0, 1}) {
                         bindVariableService.setInt(0, gate);
                         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -1185,6 +1195,43 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMasterScanBuiltMoreThanOnce() throws Exception {
+        // The generator builds a plan the query reads twice once per read: each build of a LIMIT over a join reads the
+        // last rows of its own master scan, and a build of the master scan for the slave side reads every row of it.
+        assertMemoryLeak(() -> {
+            createBaseTables();
+            for (boolean isParallel : new boolean[]{true, false}) {
+                sqlExecutionContext.setParallelFilterEnabled(isParallel);
+                try {
+                    // the slave side of c joins the oldest rows of t, which the last rows of the master side do not hold
+                    final String selfJoin = "WITH c AS (SELECT * FROM t WHERE x > 1) SELECT c1.id, c2.id id2 FROM c c1 JOIN c c2 ON c2.id = c1.id - 6";
+                    assertTailWindowQuery(selfJoin + " LIMIT -2", "id\tid2\n9\t3\n10\t4\n");
+                    assertTailWindowQuery(selfJoin + " LIMIT -3, -1", "id\tid2\n8\t2\n9\t3\n");
+                    assertTailWindowQuery(selfJoin + " LIMIT -5", "id\tid2\n7\t1\n8\t2\n9\t3\n10\t4\n");
+
+                    final String limited = "WITH c AS (SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -2) ";
+                    assertQuery(limited + "SELECT * FROM c UNION ALL SELECT * FROM c")
+                            .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
+                            .returns("id\tk\n7\t10\n8\t12\n7\t10\n8\t12\n");
+                    assertQuery(limited + "SELECT c1.id, c2.id id2 FROM c c1 JOIN c c2 ON c1.k = c2.k ORDER BY c1.id")
+                            .noLeakCheck().expectSize().sizeMayVary()
+                            .returns("id\tid2\n7\t7\n8\t8\n");
+                    assertQuery(limited + "SELECT * FROM c WHERE id > 7 UNION ALL SELECT * FROM c WHERE id < 8")
+                            .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
+                            .returns("id\tk\n8\t12\n7\t10\n");
+
+                    // the INNER join on w.k drops the rows the LEFT join NULL-extends, and reads w again to know them
+                    assertQuery("SELECT t.id, w.k, u.k k1 FROM t LEFT JOIN w ON t.k = w.k AND w.sym <> 'x' JOIN u ON w.k = u.k LIMIT -2")
+                            .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
+                            .returns("id\tk\tk1\n7\t10\t10\n8\t12\t12\n");
+                } finally {
+                    sqlExecutionContext.setParallelFilterEnabled(true);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testMultiJoinChainsAndOrderByDesc() throws Exception {
         assertMemoryLeak(() -> {
             createBaseTables();
@@ -1201,15 +1248,18 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
             // ORDER BY ts DESC LIMIT -N (both filtered and unfiltered).
             assertTailWindowQuery(
                     "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 ORDER BY t.ts DESC LIMIT -2",
-                    "id\tk\n6\t11\n4\t10\n"
+                    "id\tk\n6\t11\n4\t10\n",
+                    LAST_ROWS_READ_DESC
             );
             assertTailWindowQuery(
                     "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k ORDER BY t.ts DESC LIMIT -2",
-                    "id\tk\n5\t11\n4\t10\n"
+                    "id\tk\n5\t11\n4\t10\n",
+                    LAST_ROWS_READ_DESC
             );
             assertTailWindowQuery(
                     "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 1 ORDER BY t.ts DESC LIMIT -3, -1",
-                    "id\tk\n7\t10\n6\t11\n"
+                    "id\tk\n7\t10\n6\t11\n",
+                    LAST_ROWS_READ_DESC
             );
         });
     }
@@ -1599,7 +1649,7 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
             createBaseTables();
             assertQuery("SELECT t.id, w.k FROM t CROSS JOIN w LIMIT -2")
                     .noLeakCheck().noRandomAccess().expectSize()
-                    .withPlanNotContaining(LAST_ROWS_READ)
+                    .withPlanNotContaining(SCAN_LIMIT)
                     .returns("id\tk\n10\t12\n10\t13\n");
             assertTailWindowQuery(
                     "SELECT t.id, w.k FROM t CROSS JOIN w WHERE t.k = w.k LIMIT -2",
@@ -1619,43 +1669,43 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                     .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
                     .withPlanContaining("Hash Join")
                     .withPlanNotContaining("Hash Join Light")
-                    .withPlanContaining(LAST_ROWS_READ)
+                    .withPlanMatching(LAST_ROWS_READ)
                     .returns("id\tk\n7\t10\n8\t12\n");
             assertQuery("SELECT t.id, s.k FROM t LEFT JOIN " + nonRaSlave + " s ON t.k = s.k WHERE coalesce(s.k, 12) = 12 LIMIT -3")
                     .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
                     .withPlanContaining("Hash Left Outer Join")
                     .withPlanNotContaining("Hash Left Outer Join Light")
-                    .withPlanContaining(LAST_ROWS_READ)
+                    .withPlanMatching(LAST_ROWS_READ)
                     .returns("id\tk\n8\t12\n9\tnull\n10\tnull\n");
             assertQuery("SELECT t.id, s.k FROM t LEFT JOIN " + nonRaSlave + " s ON t.k = s.k AND s.k > 10 WHERE coalesce(s.k, 12) = 12 LIMIT -4")
                     .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
                     .withPlanContaining("Hash Left Outer Join")
                     .withPlanNotContaining("Hash Left Outer Join Light")
-                    .withPlanContaining(LAST_ROWS_READ)
+                    .withPlanMatching(LAST_ROWS_READ)
                     .returns("id\tk\n7\tnull\n8\t12\n9\tnull\n10\tnull\n");
             // A non-deterministic ON filter makes the joins read t whole; the filter of t reduces the RIGHT and the FULL
             // join to an INNER and a LEFT one.
             assertQuery("SELECT t.id, s.k FROM t LEFT JOIN " + nonRaSlave + " s ON t.k = s.k AND rnd_int(0, 1, 0) >= 0 WHERE s.k IS NOT NULL LIMIT -2")
                     .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
-                    .withPlanNotContaining(LAST_ROWS_READ)
+                    .withPlanNotContaining(SCAN_LIMIT)
                     .returns("id\tk\n7\t10\n8\t12\n");
             assertQuery("SELECT t.id, s.k FROM t RIGHT JOIN " + nonRaSlave + " s ON t.k = s.k WHERE t.x > 1 LIMIT -2")
                     .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
-                    .withPlanContaining(LAST_ROWS_READ)
+                    .withPlanMatching(LAST_ROWS_READ)
                     .returns("id\tk\n7\t10\n8\t12\n");
             assertQuery("SELECT t.id, s.k FROM t FULL JOIN " + nonRaSlave + " s ON t.k = s.k AND s.k > 10 WHERE t.x > 1 LIMIT -2")
                     .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
-                    .withPlanContaining(LAST_ROWS_READ)
+                    .withPlanMatching(LAST_ROWS_READ)
                     .returns("id\tk\n9\tnull\n10\tnull\n");
 
             // HashJoinLight with slaveFilter (deterministic enabled, non-deterministic excluded).
             assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.id < w.k LIMIT -2")
                     .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
-                    .withPlanContaining(LAST_ROWS_READ)
+                    .withPlanMatching(LAST_ROWS_READ)
                     .returns("id\tk\n7\t10\n8\t12\n");
             assertQuery("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.id < w.k AND rnd_int(0, 1, 0) >= 0 LIMIT -2")
                     .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
-                    .withPlanNotContaining(LAST_ROWS_READ)
+                    .withPlanNotContaining(SCAN_LIMIT)
                     .returns("id\tk\n7\t10\n8\t12\n");
 
             // FilteredAsOfJoin (keyed and no-key) with non-deterministic slave filter is excluded.
@@ -1663,18 +1713,18 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
             execute("INSERT INTO qs VALUES ('p', 5, '2024-01-05T03:00:00.000000Z'), ('q', 6, '2024-01-06T00:00:00.000000Z')");
             assertQuery("SELECT t.id, qs.v FROM t ASOF JOIN qs ON (sym) WHERE qs.v > 0 AND rnd_int(0, 1, 0) >= 0 LIMIT -2")
                     .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
-                    .withPlanNotContaining(LAST_ROWS_READ)
+                    .withPlanNotContaining(SCAN_LIMIT)
                     .returns("id\tv\n6\t6\n7\t5\n");
             assertQuery("SELECT t.id, q.v FROM t ASOF JOIN q WHERE q.v > 0 AND rnd_int(0, 1, 0) >= 0 LIMIT -2")
                     .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
-                    .withPlanNotContaining(LAST_ROWS_READ)
+                    .withPlanNotContaining(SCAN_LIMIT)
                     .returns("id\tv\n7\t6\n8\t6\n");
 
             // The join reads a WINDOW JOIN, even one that never matches, and an input it hashes whole.
             final String extraNullSub = "(SELECT t.id, t.k, sum(q.v) sv FROM t WINDOW JOIN q ON 1 = 0 RANGE BETWEEN 1 second PRECEDING AND 1 second FOLLOWING)";
             assertQuery("SELECT m.id, w.k FROM " + extraNullSub + " m JOIN w ON m.k = w.k LIMIT -2")
                     .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
-                    .withPlanNotContaining(LAST_ROWS_READ)
+                    .withPlanNotContaining(SCAN_LIMIT)
                     .returns("id\tk\n7\t10\n8\t12\n");
             execute("CREATE TABLE bigw (k INT, tag INT)");
             execute("INSERT INTO bigw SELECT (x % 15)::INT, x::INT FROM long_sequence(50)");
@@ -1682,13 +1732,13 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
             final List<String> swapExtraAll = queryRows(swapExtraNull);
             assertQuery(swapExtraNull + " LIMIT -3")
                     .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
-                    .withPlanNotContaining(LAST_ROWS_READ)
+                    .withPlanNotContaining(SCAN_LIMIT)
                     .returns("id\ttag\n" + String.join("\n", swapExtraAll.subList(swapExtraAll.size() - 3, swapExtraAll.size())) + "\n");
             final String swapSelected = "SELECT m.id, bigw.tag FROM (SELECT id, k FROM t) m JOIN bigw ON m.k = bigw.k";
             final List<String> swapSelAll = queryRows(swapSelected);
             assertQuery(swapSelected + " LIMIT -3")
                     .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
-                    .withPlanNotContaining(LAST_ROWS_READ)
+                    .withPlanNotContaining(SCAN_LIMIT)
                     .returns("id\ttag\n" + String.join("\n", swapSelAll.subList(swapSelAll.size() - 3, swapSelAll.size())) + "\n");
 
             // DeferredSingleSymbolFilterPageFrameRecordCursorFactory (indexed SYMBOL = $1) is excluded.
@@ -1698,7 +1748,7 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
             bindVariableService.setStr(0, "p");
             assertQuery("SELECT tsym.id, w.k FROM tsym JOIN w ON tsym.k = w.k WHERE tsym.sym = $1 AND tsym.x > 1 LIMIT -2")
                     .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
-                    .withPlanNotContaining(LAST_ROWS_READ)
+                    .withPlanNotContaining(SCAN_LIMIT)
                     .returns("id\tk\n4\t10\n7\t10\n");
 
             // RuntimeConstGate and SelectedRecordCursorFactory below AsyncFiltered preserve reverse frames.
@@ -1713,11 +1763,11 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
             // The joins buffer the groups of a stream GROUP BY, so rewinding them does not compute the groups again.
             assertQuery("SELECT t.id, g.cnt FROM t CROSS JOIN (SELECT ts, count() cnt FROM w GROUP BY ts) g WHERE g.cnt > 0 LIMIT -2")
                     .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
-                    .withPlanContaining(LAST_ROWS_READ)
+                    .withPlanMatching(LAST_ROWS_READ)
                     .returns("id\tcnt\n10\t1\n10\t1\n");
             assertQuery("SELECT t.id, g.cnt FROM t LEFT JOIN (SELECT ts, count() cnt FROM w GROUP BY ts) g ON t.ts >= g.ts WHERE g.cnt > 0 LIMIT -2")
                     .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
-                    .withPlanContaining(LAST_ROWS_READ)
+                    .withPlanMatching(LAST_ROWS_READ)
                     .returns("id\tcnt\n10\t1\n10\t1\n");
         });
     }
@@ -1736,7 +1786,7 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                 assertQuery("SELECT id, sym, k FROM (" + innerSql + ") ORDER BY k DESC, id ASC")
                         .noLeakCheck()
                         .expectSize()
-                        .withPlanContaining(LAST_ROWS_READ)
+                        .withPlanMatching(LAST_ROWS_READ)
                         .returns("""
                                 id\tsym\tk
                                 8\tr\t12
@@ -1878,9 +1928,9 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
         bindVariableService.setLong(0, lo);
         bindVariableService.setLong(1, hi);
         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-            planSink.of(factory, sqlExecutionContext);
-            final String plan = planSink.getSink().toString();
-            Assert.assertEquals("plan for LIMIT " + lo + ", " + hi + ":\n" + plan, expectTailWindow, plan.contains(LAST_ROWS_READ));
+            final String plan = planText(factory);
+            Assert.assertEquals("plan for LIMIT " + lo + ", " + hi + ":\n" + plan, expectTailWindow, LAST_ROWS_READ.matcher(plan).find());
+            Assert.assertEquals("plan for LIMIT " + lo + ", " + hi + ":\n" + plan, expectTailWindow, plan.contains(SCAN_LIMIT));
             assertCursorTwoPass(expected, cursor, factory.getMetadata());
         }
     }
@@ -1894,9 +1944,9 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
         bindVariableService.clear();
         bindVariableService.setLong(0, val);
         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-            planSink.of(factory, sqlExecutionContext);
-            final String plan = planSink.getSink().toString();
-            Assert.assertEquals("plan for LIMIT " + val + ":\n" + plan, expectTailWindow, plan.contains(LAST_ROWS_READ));
+            final String plan = planText(factory);
+            Assert.assertEquals("plan for LIMIT " + val + ":\n" + plan, expectTailWindow, LAST_ROWS_READ.matcher(plan).find());
+            Assert.assertEquals("plan for LIMIT " + val + ":\n" + plan, expectTailWindow, plan.contains(SCAN_LIMIT));
             assertCursorTwoPass(expected, cursor, factory.getMetadata());
         }
     }
@@ -1941,13 +1991,22 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
     }
 
     private void assertTailWindowQuery(String sql, CharSequence expected) throws Exception {
+        assertTailWindowQuery(sql, expected, LAST_ROWS_READ);
+    }
+
+    private void assertTailWindowQuery(String sql, CharSequence expected, Pattern lastRowsRead) throws Exception {
         assertQuery(sql)
                 .noLeakCheck()
                 .noRandomAccess()
                 .expectSize()
                 .sizeMayVary()
-                .withPlanContaining(LAST_ROWS_READ)
+                .withPlanMatching(lastRowsRead)
                 .returns(expected);
+    }
+
+    // a "Last Rows" or parallel filter line, its limit right under it, and the line of its scan further down its subtree
+    private static Pattern lastRowsRead(String scan) {
+        return Pattern.compile("(?m)^( *)(Last Rows|Async (JIT )?Filter workers: \\d+)\\n\\1  (fan-out )?limit: \\d+\\n(\\1  .*\\n)*?\\1 +" + scan + "$");
     }
 
     private static void assertCursorRowCount(RecordCursorFactory factory, SqlExecutionContext ctx, int expected) throws SqlException {

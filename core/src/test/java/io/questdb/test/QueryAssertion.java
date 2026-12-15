@@ -51,6 +51,7 @@ import org.junit.Assert;
 
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 
 /**
  * Standalone fluent query-assertion builder. It is parameterized at construction with the
@@ -100,6 +101,7 @@ public class QueryAssertion {
     private boolean overridden;
     private ObjList<CharSequence> planFragments;
     private ObjList<CharSequence> planFragmentsAbsent;
+    private ObjList<Pattern> planPatterns;
     private boolean sizeCanBeVariable;
     private boolean supportsRandomAccess = true;
 
@@ -737,6 +739,21 @@ public class QueryAssertion {
             if (fragment != null) {
                 planFragments.add(fragment);
             }
+        }
+        return this;
+    }
+
+    /**
+     * Also assert the query's execution plan (EXPLAIN output) has a match of every one of {@code patterns}, on top of
+     * the patterns of earlier calls. Honors {@link #noLeakCheck()} and {@link #fullFatJoins()}, under which the EXPLAIN
+     * compiles with full-fat joins; cannot be combined with {@link #withCompiler}.
+     */
+    public QueryAssertion withPlanMatching(Pattern... patterns) {
+        if (planPatterns == null) {
+            planPatterns = new ObjList<>(patterns.length);
+        }
+        for (Pattern pattern : patterns) {
+            planPatterns.add(pattern);
         }
         return this;
     }
@@ -1569,6 +1586,24 @@ public class QueryAssertion {
         }
     }
 
+    private void assertPlanMatches(ObjList<Pattern> patterns) throws SqlException {
+        final StringSink explainSql = new StringSink();
+        explainSql.put("EXPLAIN ").put(query);
+        final StringSink actualPlan = new StringSink();
+        try (
+                RecordCursorFactory planFactory = selectPlanFactory(explainSql);
+                RecordCursor cursor = planFactory.getCursor(context)
+        ) {
+            CursorPrinter.println(cursor, planFactory.getMetadata(), actualPlan, false, false);
+        }
+        for (int i = 0, n = patterns.size(); i < n; i++) {
+            final Pattern pattern = patterns.getQuick(i);
+            if (!pattern.matcher(actualPlan).find()) {
+                Assert.fail("plan does not match [pattern=" + pattern + "]:\n" + actualPlan);
+            }
+        }
+    }
+
     private void assertPlanNotContains(ObjList<CharSequence> fragments) throws SqlException {
         final StringSink explainSql = new StringSink();
         explainSql.put("EXPLAIN ").put(query);
@@ -1900,14 +1935,14 @@ public class QueryAssertion {
                 throw new IllegalStateException("mutateWith(...) is not supported in external-factory mode");
             }
             if (compiler != null || ddl != null || ddlMore != null || fullFatJoins
-                    || expectedPlan != null || planFragments != null || planFragmentsAbsent != null) {
+                    || expectedPlan != null || planFragments != null || planFragmentsAbsent != null || planPatterns != null) {
                 throw new IllegalStateException("external-factory mode supports only withContext()/withBaseFactoryClass()/columnType()/timestamp()/inferTimestamp()/noRandomAccess()/inferRandomAccess()/expectSize()/sizeMayVary()");
             }
             assertExternalFactory(expected);
             return;
         }
         runPrepareHook();
-        final boolean isPlanAsserted = expectedPlan != null || planFragments != null || planFragmentsAbsent != null;
+        final boolean isPlanAsserted = expectedPlan != null || planFragments != null || planFragmentsAbsent != null || planPatterns != null;
         if (isPlanAsserted && compiler != null) {
             throw new IllegalStateException("withPlan(...)/withPlanContaining(...)/withPlanNotContaining(...) cannot be combined with withCompiler()");
         }
@@ -1932,6 +1967,9 @@ public class QueryAssertion {
             }
             if (planFragmentsAbsent != null) {
                 assertPlanNotContains(planFragmentsAbsent);
+            }
+            if (planPatterns != null) {
+                assertPlanMatches(planPatterns);
             }
         };
         if (leakCheck) {
@@ -1982,7 +2020,7 @@ public class QueryAssertion {
 
     private void requireBindsCompatible() {
         if (ddl2 != null || fullFatJoins || compiler != null
-                || expectedPlan != null || planFragments != null || planFragmentsAbsent != null) {
+                || expectedPlan != null || planFragments != null || planFragmentsAbsent != null || planPatterns != null) {
             throw new IllegalStateException(
                     "assertBinds(...) supports only ddl()/timestamp*()/expectSize()/noRandomAccess()/sizeMayVary()/noLeakCheck()/withContext()/withEngine()");
         }
@@ -1990,14 +2028,14 @@ public class QueryAssertion {
 
     private void requireFailsCompatible() {
         if (expectSize || expectedTimestamp != null || isTimestampInferred || isRandomAccessInferred || isRandomAccessProbeSkipped || ddl2 != null || !supportsRandomAccess
-                || sizeCanBeVariable || expectedPlan != null || planFragments != null || planFragmentsAbsent != null) {
+                || sizeCanBeVariable || expectedPlan != null || planFragments != null || planFragmentsAbsent != null || planPatterns != null) {
             throw new IllegalStateException("fails(...)/failsWith(...) supports only ddl()/fullFatJoins()/withCompiler()/noLeakCheck()/withContext()/withEngine()");
         }
     }
 
     private void requireMutateStepwiseCompatible() {
         if (ddl2 != null || fullFatJoins || compiler != null || isTimestampInferred
-                || expectedPlan != null || planFragments != null || planFragmentsAbsent != null) {
+                || expectedPlan != null || planFragments != null || planFragmentsAbsent != null || planPatterns != null) {
             throw new IllegalStateException(
                     "mutateStepwise(...) supports only ddl()/expectSize()/noRandomAccess()/sizeMayVary()/noLeakCheck()/withContext()/withEngine()");
         }
@@ -2005,19 +2043,19 @@ public class QueryAssertion {
 
     private void requirePlanOnlyCompatible() {
         if (expectSize || expectedTimestamp != null || isTimestampInferred || isRandomAccessInferred || isRandomAccessProbeSkipped || ddl2 != null || fullFatJoins
-                || !supportsRandomAccess || sizeCanBeVariable || expectedPlan != null || planFragments != null || planFragmentsAbsent != null) {
+                || !supportsRandomAccess || sizeCanBeVariable || expectedPlan != null || planFragments != null || planFragmentsAbsent != null || planPatterns != null) {
             throw new IllegalStateException("assertsPlan(...)/assertsPlanContaining(...)/assertsPlanNotContaining(...) supports only ddl()/noLeakCheck()/withCompiler()/withContext()/withEngine()");
         }
     }
 
     private void requireRecordPathCompatible() {
-        if (!leakCheck || fullFatJoins || compiler != null || expectedPlan != null || planFragments != null || planFragmentsAbsent != null || sizeCanBeVariable || !supportsRandomAccess || isRandomAccessInferred || isRandomAccessProbeSkipped || overridden) {
+        if (!leakCheck || fullFatJoins || compiler != null || expectedPlan != null || planFragments != null || planFragmentsAbsent != null || planPatterns != null || sizeCanBeVariable || !supportsRandomAccess || isRandomAccessInferred || isRandomAccessProbeSkipped || overridden) {
             throw new IllegalStateException("returnsRecords(...) supports only ddl()/timestamp()/mutateWith()/expectSize()");
         }
     }
 
     private void requireSingleShotCompatible() {
-        if (expectSize || expectedTimestamp != null || isTimestampInferred || isRandomAccessInferred || isRandomAccessProbeSkipped || ddl2 != null || fullFatJoins || compiler != null || expectedPlan != null || planFragments != null || planFragmentsAbsent != null || !supportsRandomAccess || sizeCanBeVariable) {
+        if (expectSize || expectedTimestamp != null || isTimestampInferred || isRandomAccessInferred || isRandomAccessProbeSkipped || ddl2 != null || fullFatJoins || compiler != null || expectedPlan != null || planFragments != null || planFragmentsAbsent != null || planPatterns != null || !supportsRandomAccess || sizeCanBeVariable) {
             throw new IllegalStateException("returnsOnce(...) supports only ddl()/noLeakCheck()/withContext()/withEngine()");
         }
     }
