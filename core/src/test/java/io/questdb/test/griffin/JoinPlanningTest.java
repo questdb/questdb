@@ -559,19 +559,19 @@ public class JoinPlanningTest extends AbstractCairoTest {
                                     Hash Right Outer Join Light
                                       condition: d.k=a.x
                                         Filter filter: b.k*10<c.y
-                                            Hash Join Light
-                                              condition: b.k=a.k
-                                                Cross Join
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: lp_ocr_a
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: lp_ocr_c
-                                                Hash
+                                            Cross Join
+                                                Hash Join Light
+                                                  condition: b.k=a.k
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: lp_ocr_b
+                                                    Hash
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: lp_ocr_a
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: lp_ocr_c
                                         Hash
                                             PageFrame
                                                 Row forward scan
@@ -1047,21 +1047,11 @@ public class JoinPlanningTest extends AbstractCairoTest {
                     .noLeakCheck().noRandomAccess().expectSize().withPlan("""
                             GroupBy vectorized: false
                               values: [count(*),sum(a.id),sum(c.id),sum(d.id)]
-                                Hash Right Outer Join Light
-                                  condition: d.id=c.id
-                                    Hash Join Light
-                                      condition: c.id=b.id
-                                        Cross Join
-                            """ + scanA.indent(16) + """
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: lp_outer_b
-                                        Hash
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: lp_outer_c
-                                    Hash
-                            """ + scanD.indent(12))
+                                Outer Cross Join
+                                    Hash Right Outer Join Light
+                                      condition: d.id=c.id
+                                        Filter filter: exists(a)
+                            """ + keyed.indent(16) + "            Hash\n" + scanD.indent(16) + scanA.indent(8))
                     .returns("count\tsum\tsum1\tsum2\n1000\t500500\t1000\t1000\n");
         });
     }

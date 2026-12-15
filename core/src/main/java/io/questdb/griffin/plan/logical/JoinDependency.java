@@ -47,6 +47,20 @@ public final class JoinDependency implements Mutable {
         slave = -1;
     }
 
+    /**
+     * The key that equates the two columns, null for none.
+     */
+    public JoinEquality findKey(int columnIdA, int columnIdB) {
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final JoinEquality key = keys.getQuick(i);
+            if (key.getLeftColumnId() == columnIdA && key.getRightColumnId() == columnIdB
+                    || key.getLeftColumnId() == columnIdB && key.getRightColumnId() == columnIdA) {
+                return key;
+            }
+        }
+        return null;
+    }
+
     public ObjList<JoinEquality> getKeys() {
         return keys;
     }

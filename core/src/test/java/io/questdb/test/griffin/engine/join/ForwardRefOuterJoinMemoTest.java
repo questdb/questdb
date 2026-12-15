@@ -28,6 +28,7 @@ import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Misc;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -111,11 +112,15 @@ public class ForwardRefOuterJoinMemoTest extends AbstractCairoTest {
                             2\t2\t2\t2
                             """);
 
-            // 4. sourceIndex > originIndex (forward-referencing INNER ON filter) crossing a later boundary r2.
+            // 4. an INNER ON filter that reads l2, which joins behind the later RIGHT JOIN r2, fails, and the filter in the
+            //    ON clause of l2 keeps the rows that r2 NULL-extends.
             final String forwardSourceQuery = "SELECT a.k ak, r1.k r1k, m.k mk, r2.k r2k, l2.k l2k "
                     + "FROM a RIGHT JOIN r1 ON r1.x > a.x JOIN m ON m.k = r1.k AND l2.x > 0 "
                     + "RIGHT JOIN r2 ON r2.x > m.x JOIN l2 ON l2.k = r2.k ORDER BY 1, 2, 3, 4, 5";
             assertQuery(forwardSourceQuery)
+                    .noLeakCheck()
+                    .fails(forwardSourceQuery.indexOf("l2.x"), "join condition references a table joined later [column=l2.x]");
+            assertQuery(forwardSourceQuery.replace(" AND l2.x > 0", "").replace("l2.k = r2.k", "l2.k = r2.k AND l2.x > 0"))
                     .noLeakCheck()
                     .returns("""
                             ak\tr1k\tmk\tr2k\tl2k
@@ -152,18 +157,23 @@ public class ForwardRefOuterJoinMemoTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testMidLoopDependencyEdgeStillChecksPriorForwardRef() throws Exception {
+    public void testForwardReferencingLeftJoinWithWhereEqualities() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE a (k1 INT, k2 INT, x INT)");
             execute("CREATE TABLE p (k1 INT, y INT)");
             execute("CREATE TABLE b (k1 INT, k2 INT, u INT)");
             execute("CREATE TABLE c (k INT)");
+            execute("INSERT INTO a VALUES (1, 5, 10), (2, 6, 20)");
+            execute("INSERT INTO p VALUES (7, 0), (8, 5)");
+            execute("INSERT INTO b VALUES (7, 5, 1), (8, 6, 1)");
+            execute("INSERT INTO c VALUES (1), (2)");
 
-            // `p` (idx 1) is a forward-referencing LEFT JOIN (`p.y < c.k`), NOT a RIGHT/FULL join and
-            // NOT referenced in `b`'s ON clause (`a.x > b.u`).
-            // First WHERE equality (`p.k1 = b.k1`) links `p -> b` via linkDependencies(parent, 1, 2).
-            // Second WHERE equality (`a.k2 = b.k2`) now sees `p.getDependencies().contains(2) == true`
-            // and MUST check `isForwardReferencingOuterJoin(parent, 1)`, catching `p`'s forward ref.
+            // LEFT JOIN p reads c, which reads a only, so c joins before p. p 7 is the only row with y < c.k, so
+            // p.k1 = b.k1 keeps b 7 and a.k2 = b.k2 keeps a 1.
+            final String expected = """
+                    k1\tk2
+                    1\t5
+                    """;
             assertQuery("""
                     SELECT a.k1, b.k2
                     FROM a
@@ -173,7 +183,19 @@ public class ForwardRefOuterJoinMemoTest extends AbstractCairoTest {
                     WHERE p.k1 = b.k1 AND a.k2 = b.k2
                     """)
                     .noLeakCheck()
-                    .failsWith("Invalid column: c.k");
+                    .noRandomAccess()
+                    .returns(expected);
+            assertQuery("""
+                    SELECT a.k1, b.k2
+                    FROM a
+                    JOIN c ON a.k1 = c.k
+                    LEFT JOIN p ON p.y < c.k
+                    LEFT JOIN b ON a.x > b.u
+                    WHERE p.k1 = b.k1 AND a.k2 = b.k2
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns(expected);
         });
     }
 
@@ -189,9 +211,8 @@ public class ForwardRefOuterJoinMemoTest extends AbstractCairoTest {
             execute("CREATE TABLE c (k INT)");
             execute("INSERT INTO c VALUES (1), (2)");
 
-            // Two UNION ALL branches in the same optimise() call (no SqlOptimiser.clear() between branches):
-            // Branch 1 caches p=1 (d) -> FALSE and promotes b.
-            // Branch 2 has p=1 (d) forward-referencing c (d.y = c.k), which MUST NOT read Branch 1's cached FALSE.
+            // Two UNION ALL branches join the same tables. The RIGHT JOIN d of the second one reads c, which joins
+            // after it, and fails whatever the first one found for its join d.
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                 try {
                     Misc.free(compiler.compile("""
@@ -207,12 +228,13 @@ public class ForwardRefOuterJoinMemoTest extends AbstractCairoTest {
                             LEFT JOIN b ON a.x > b.u
                             JOIN c ON a.w = c.k AND b.k = c.k
                             """, sqlExecutionContext).getRecordCursorFactory());
-                    Assert.fail("expected Invalid column: c.k");
+                    Assert.fail("expected a forward reference error");
                 } catch (SqlException e) {
-                    Assert.assertTrue(e.getMessage(), e.getMessage().contains("Invalid column: c.k"));
+                    Assert.assertEquals(169, e.getPosition());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "join condition references a table joined later [column=c.k]");
                 }
 
-                // Follow-up compile on the SAME pooled SqlCompilerImpl must recover cleanly and promote implied key.
+                // the same compiler then compiles the first branch and adds the key that WHERE implies
                 assertQuery("""
                         SELECT a.x ax, d.y dy, b.x bx
                         FROM a

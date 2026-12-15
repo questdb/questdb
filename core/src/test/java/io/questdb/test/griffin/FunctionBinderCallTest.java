@@ -27,6 +27,8 @@ package io.questdb.test.griffin;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
@@ -595,6 +597,48 @@ public class FunctionBinderCallTest extends AbstractCairoTest {
                             3\t4\t6.0\t2\t1
                             4\t4\t10.0\t2\t1
                             """);
+        });
+    }
+
+    @Test
+    public void testPercentileAggregatesFlagPercentileArgument() throws Exception {
+        // percentile_*() and quantile_*() evaluate their percentile for each result, so one that only one thread can read
+        // keeps them on one thread, and they read rows, so no argument makes them constant. approx_percentile() reads its
+        // percentile once per execution, so only its own state decides whether it runs in parallel.
+        assertMemoryLeak(() -> {
+            final OutputSchema input = new OutputSchema()
+                    .add(20, "d", ColumnType.DOUBLE, true)
+                    .add(21, "l", ColumnType.LONG, true);
+            final GenericRecordMetadata metadata = new GenericRecordMetadata()
+                    .add(new TableColumnMetadata("d", ColumnType.DOUBLE))
+                    .add(new TableColumnMetadata("l", ColumnType.LONG));
+            bindVariableService.clear();
+            bindVariableService.setDouble("p", 0.5);
+            bindVariableService.setStr("s", "0.5");
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                 FunctionBindingHarness binder = new FunctionBindingHarness(engine, new FunctionParser(configuration, engine.getFunctionFactoryCache()))) {
+                for (String name : new String[]{"percentile_cont", "percentile_disc", "quantile_cont", "quantile_disc", "approx_percentile"}) {
+                    final boolean isApprox = name.startsWith("approx");
+                    for (String value : new String[]{"d", "l", "5.0", "5::LONG", ":p"}) {
+                        for (String percentile : new String[]{"0.5", ":p", ":s::SYMBOL::DOUBLE"}) {
+                            for (boolean isArray : new boolean[]{false, true}) {
+                                final String text = name + '(' + value + ", " + (isArray ? "ARRAY[" + percentile + ", 0.9]" : percentile) + ')';
+                                final FunctionExpression expression = binder.bindAggregate(compiler.parseExpression(text), input, null, sqlExecutionContext);
+                                final int flags = expression.getFunctionFlags() & FLAGS;
+                                final boolean isSerial = isApprox ? isArray || !value.equals("l") && !value.equals("5::LONG") : percentile.startsWith(":s");
+                                Assert.assertEquals(text, isSerial, (flags & BoundExpression.NO_PARALLELISM) != 0);
+                                if (!isApprox) {
+                                    Assert.assertEquals(text, 0, flags & CONSTNESS);
+                                }
+                                try (Function function = binder.instantiateAggregate(expression, input, metadata, sqlExecutionContext)) {
+                                    Assert.assertEquals(text, flags, FunctionFlags.of(function) & FLAGS);
+                                }
+                                binder.clear();
+                            }
+                        }
+                    }
+                }
+            }
         });
     }
 
