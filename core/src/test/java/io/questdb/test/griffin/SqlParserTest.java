@@ -18526,7 +18526,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
     public void testSelectGroupByAndWindow() throws Exception {
         assertSyntaxError(
                 "select sum(x), count() over() from tab",
-                0,
+                15,
                 "Window function is not allowed",
                 modelOf("tab").col("x", ColumnType.INT)
         );

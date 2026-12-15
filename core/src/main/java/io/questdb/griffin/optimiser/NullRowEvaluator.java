@@ -27,7 +27,6 @@ package io.questdb.griffin.optimiser;
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
-import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.OrderingFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.AndFunctionFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -149,8 +148,12 @@ final class NullRowEvaluator implements Mutable {
         if (!LogicalPlans.readsColumn(predicate)) {
             return NullValue.UNKNOWN;
         }
-        return value == NullValue.UNKNOWN && predicate.walk(FIXED_OVER_NULL_ROW)
-                ? context.evaluatePredicate(context.getRewriter().overNullRow(predicate)) : value;
+        if (value != NullValue.UNKNOWN || !predicate.walk(FIXED_OVER_NULL_ROW)) {
+            return value;
+        }
+        final BoundExpression folded = overNullRow(predicate);
+        return folded == null ? NullValue.MAY_FAIL
+                : folded instanceof ConstantExpression constant ? NullValue.of(constant) : context.evaluatePredicate(folded);
     }
 
     /**
@@ -190,12 +193,14 @@ final class NullRowEvaluator implements Mutable {
 
     /**
      * The predicate over the row whose every column it reads is NULL, see
-     * {@link BoundExpressionRewriter#overNullRow(BoundExpression)}, with each boolean call whose value there holds in
-     * every execution in place of that value, and each AND and OR over a constant in place of what the constant
-     * leaves, as binding folds them, see {@link AndFunctionFactory#bindCall}. So the function built for each call
-     * declares the constness it has, as a function built over a constant argument folds it.
+     * {@link BoundExpressionRewriter#overNullRow(BoundExpression)}, folded as binding folds constants: each call over
+     * constants in place of its value, see {@link OptimiserContext#foldConstantCall}, each boolean call whose value
+     * there holds in every execution in place of that value, and each AND and OR over a constant in place of what the
+     * constant leaves, see {@link AndFunctionFactory#bindCall}. So the function built for each call declares the flags
+     * it has. Null when a call over constants fails, as it then does in every execution.
      */
-    BoundExpression overNullRow(BoundExpression predicate) throws SqlException {
+    @Nullable
+    BoundExpression overNullRow(BoundExpression predicate) {
         return fold(predicate, 0);
     }
 
@@ -284,11 +289,10 @@ final class NullRowEvaluator implements Mutable {
     }
 
     /**
-     * The expression over the NULL row, folded, see {@link #overNullRow(BoundExpression)}; sets {@link #foldedValue} to
-     * its {@link NullValue}. A call whose arguments may fail stays, as it may fail; a constant call whose factory
-     * declares no value over them folds to the value it evaluates to.
+     * The expression over the NULL row, folded, see {@link #overNullRow(BoundExpression)}, or null when a call over
+     * constants in it fails; sets {@link #foldedValue} to the {@link NullValue} of the folded expression.
      */
-    private BoundExpression fold(BoundExpression expression, int depth) throws SqlException {
+    private @Nullable BoundExpression fold(BoundExpression expression, int depth) {
         final BoundExpressionRewriter rewriter = context.getRewriter();
         if (!(expression instanceof FunctionExpression call)) {
             foldedValue = nullValueOf(expression, depth);
@@ -304,7 +308,11 @@ final class NullRowEvaluator implements Mutable {
             boolean isFallible = false;
             for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
                 final BoundExpression argument = call.argumentAt(i);
-                arguments.add(fold(argument, depth + 1));
+                final BoundExpression folded = fold(argument, depth + 1);
+                if (folded == null) {
+                    return null;
+                }
+                arguments.add(folded);
                 final int value = NullValue.ofArgument(argument, foldedValue, parameterType(overload, i, argument));
                 isFallible |= value == NullValue.MAY_FAIL;
                 values.add(value);
@@ -321,21 +329,17 @@ final class NullRowEvaluator implements Mutable {
                 }
             }
             final int value = isFallible ? NullValue.MAY_FAIL : callValue(call, values);
-            final boolean isBoolean = ColumnType.isBoolean(call.getDataType());
-            if (isBoolean && (value == NullValue.TRUE || value == NullValue.FALSE)) {
+            if (ColumnType.isBoolean(call.getDataType()) && (value == NullValue.TRUE || value == NullValue.FALSE)) {
                 foldedValue = value;
                 return rewriter.newBooleanConstant(value == NullValue.TRUE, call.getPosition());
             }
-            final FunctionExpression folded = rewriter.overNullRow(call, arguments);
-            if (isBoolean && value == NullValue.UNKNOWN
-                    && (folded.getFunctionFlags() & (BoundExpression.CONSTANT | BoundExpression.NON_DETERMINISTIC)) == BoundExpression.CONSTANT) {
-                final int evaluated = context.evaluatePredicate(folded);
-                if (evaluated == NullValue.TRUE || evaluated == NullValue.FALSE) {
-                    foldedValue = evaluated;
-                    return rewriter.newBooleanConstant(evaluated == NullValue.TRUE, call.getPosition());
-                }
+            final FunctionExpression rebuilt = rewriter.overNullRow(call, arguments);
+            if ((rebuilt.getFunctionFlags() & (BoundExpression.CONSTANT | BoundExpression.NON_DETERMINISTIC)) != BoundExpression.CONSTANT) {
+                foldedValue = value;
+                return rebuilt;
             }
-            foldedValue = value;
+            final BoundExpression folded = context.foldConstantCall(rebuilt);
+            foldedValue = folded instanceof ConstantExpression constant ? NullValue.of(constant) : value;
             return folded;
         } finally {
             arguments.clear();

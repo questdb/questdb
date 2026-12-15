@@ -25,13 +25,6 @@
 package io.questdb.test.griffin.engine.join;
 
 import io.questdb.PropertyKey;
-import java.util.function.Supplier;
-import io.questdb.std.Misc;
-import io.questdb.std.IntList;
-import io.questdb.griffin.engine.table.ConditionalFilterRecordCursorFactory;
-import io.questdb.griffin.engine.functions.bool.GuardedFilterFunctionFactory;
-import io.questdb.griffin.engine.functions.BooleanFunction;
-import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
@@ -40,12 +33,16 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewState;
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.bool.GuardedFilterFunctionFactory;
+import io.questdb.griffin.engine.table.ConditionalFilterRecordCursorFactory;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
 import io.questdb.griffin.engine.table.parquet.ParquetCompression;
 import io.questdb.griffin.engine.table.parquet.ParquetVersion;
@@ -54,7 +51,9 @@ import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.jit.JitUtil;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.Files;
+import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
@@ -66,6 +65,8 @@ import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.function.Supplier;
 
 /**
  * Conjuncts over an input of a RIGHT or FULL join whose value on the NULL row turns on a bind variable or a runtime
@@ -1548,16 +1549,29 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                     """,
             };
 
-            // ILIKE is false over a NULL value whatever the pattern, so the WHERE clause of the queries with two bind
-            // variables drops every row that NULL-extends ik0: their joins reduce, and they plan as these spellings. The
-            // FULL joins become LEFT joins, as the rows that NULL-extend ik1 and ik3 stay: ik1.k = ik0.k holds when
-            // both are NULL.
-            final String[] reducedQueries = {
-                    null,
-                    null,
-                    queries[2].replace("RIGHT JOIN", "INNER JOIN"),
-                    queries[3].replace("FULL JOIN", "LEFT JOIN"),
-            };
+            // ILIKE is false on the NULL row of ik0 whatever $1 binds, so WHERE drops every row that the RIGHT JOINs
+            // NULL-extend, and they run as the INNER joins of the INNER JOIN spelling
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "row_%");
+            bindVariableService.setTimestamp(1, 1_704_412_800_000_000L);
+            final String innerJoinSpelling = """
+                    SELECT ik0.c, ik0.k, ik1.k, ik2.k, ik3.k
+                    FROM ik0
+                    JOIN ik1 ON ik1.v > ik0.v
+                    INNER JOIN ik2 ON ik2.k = ik0.k AND ik1.k = ik0.k
+                    JOIN ik3 ON ik3.k = ik0.k
+                    WHERE ik0.s ILIKE $1 AND ik0.ts >= $2
+                    ORDER BY ik0.k, ik1.k, ik2.k, ik3.k
+                    """;
+            assertQuery(innerJoinSpelling.replace("\nJOIN ik", "\nRIGHT JOIN ik"))
+                    .noLeakCheck()
+                    .assertsPlanOf(innerJoinSpelling);
+            // the FULL JOINs run as LEFT joins: WHERE drops the rows that NULL-extend ik0, while those that NULL-extend
+            // ik1 and ik3 stay, as ik1.k = ik0.k holds when both are NULL
+            assertQuery(innerJoinSpelling.replace("\nJOIN ik", "\nFULL JOIN ik"))
+                    .noLeakCheck()
+                    .assertsPlanOf(innerJoinSpelling.replace("\nJOIN ik", "\nLEFT JOIN ik"));
+
             for (int q = 0; q < queries.length; q++) {
                 final boolean isTwoBind = q >= 2;
                 bindVariableService.clear();
@@ -1567,13 +1581,9 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 } else {
                     bindVariableService.setInt(0, 1);
                 }
-                if (reducedQueries[q] == null) {
-                    assertQuery(queries[q])
-                            .noLeakCheck()
-                            .assertsPlanContaining("impliedKey: true", " unless ");
-                } else {
-                    Assert.assertEquals(explainPlan(reducedQueries[q]), explainPlan(queries[q]));
-                }
+                assertQuery(queries[q])
+                        .noLeakCheck()
+                        .assertsPlanContaining("impliedKey: true", " unless ");
 
                 try (RecordCursorFactory factory = select(queries[q])) {
                     for (int pass = 0; pass < 2; pass++) {

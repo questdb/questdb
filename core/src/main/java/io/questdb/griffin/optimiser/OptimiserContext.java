@@ -168,6 +168,14 @@ final class OptimiserContext implements Mutable {
     }
 
     /**
+     * The constant call as binding folds it, see {@link CallBinder#foldConstantCall}; null when it fails.
+     */
+    @Nullable
+    BoundExpression foldConstantCall(FunctionExpression call) {
+        return callBinder.foldConstantCall(call, executionContext);
+    }
+
+    /**
      * The {@link NullValue} of the predicate, which reads no column, see {@link CallBinder#evaluatePredicate}.
      */
     int evaluatePredicate(BoundExpression predicate) {

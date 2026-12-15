@@ -623,6 +623,28 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     }
 
     @Override
+    public @Nullable BoundExpression foldConstantCall(FunctionExpression call, SqlExecutionContext executionContext) {
+        final FunctionFactoryDescriptor overload = call.getOverload();
+        final int position = call.getPosition();
+        try (Function folded = ctx.functionInstantiator.evaluateConstantCall(
+                overload, position, overload.getName(), call.getArguments(), call.getArgumentPositions(), ctx.emptySchema, executionContext
+        )) {
+            if (folded instanceof ConstantFunction && canMaterializeConstant(folded)) {
+                return constant(folded, position);
+            }
+            final int flags = FunctionFlags.of(folded);
+            return flags == call.getFunctionFlags() ? call : ctx.planNodes.functions.next().ofWithFlags(call, flags);
+        } catch (SqlException | ImplicitCastException e) {
+            return null;
+        } catch (CairoException e) {
+            if (e.isCritical() || isPassthroughFactoryError(e)) {
+                throw e;
+            }
+            return null;
+        }
+    }
+
+    @Override
     public ObjList<BoundExpression> getCallArguments() {
         return callArguments;
     }

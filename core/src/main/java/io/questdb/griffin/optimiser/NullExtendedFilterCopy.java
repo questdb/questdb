@@ -340,6 +340,10 @@ final class NullExtendedFilterCopy implements OptimiserPass {
                 continue;
             }
             final BoundExpression overNullRow = nullRowEvaluator.overNullRow(conjunct);
+            if (overNullRow == null) {
+                // the guard would fail in every execution
+                return null;
+            }
             if (classify(conjunct) == FAILS_PER_EXECUTION) {
                 fallible = rewriter.newEagerConjunction(fallible, overNullRow);
             } else {
