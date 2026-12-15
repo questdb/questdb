@@ -168,7 +168,7 @@ final class FilterPushdown implements OptimiserPass {
     /**
      * Collects into {@link #readPosition} the ordered position of the only join input an expression reads, or
      * {@link #MIXED_POSITIONS}, and into {@link #lastNullingPosition} the last ordered position whose own step may
-     * NULL-extend a column the expression reads, see {@link #reduceOuterJoins}.
+     * NULL-extend a column the expression reads, see {@link #reduceSteps}.
      */
     private final ExpressionVisitor joinPositionReads = expression -> {
         if (expression instanceof ColumnExpression column) {
@@ -477,11 +477,14 @@ final class FilterPushdown implements OptimiserPass {
     }
 
     /**
-     * The ordered position of the first LEFT, RIGHT or FULL step, or -1.
+     * The ordered position of the first step of the join that a filter after it may reduce, see {@link #reduceSteps}: a
+     * LEFT, RIGHT or FULL step, or an ASOF or LT step with a repeated key, see {@link #repeatedKeyIndex}; or -1.
      */
-    private static int firstOuterStep(ObjList<JoinInput> ordered) {
+    private static int firstReducibleStep(JoinPlan join) {
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
         for (int i = 1, n = ordered.size(); i < n; i++) {
-            if (ordered.getQuick(i).getJoinType().isOuter()) {
+            final JoinInput step = ordered.getQuick(i);
+            if (step.getJoinType().isOuter() || repeatedKeyIndex(join, step) > -1) {
                 return i;
             }
         }
@@ -539,6 +542,22 @@ final class FilterPushdown implements OptimiserPass {
             return STATIC_LEAVES;
         }
         return expression instanceof CursorExpression && !LogicalPlans.isOrderIndependent(expression) ? OTHER_LEAVES : RUNTIME_LEAVES;
+    }
+
+    /**
+     * The index of the last key of the ASOF or LT step that an earlier key on the same slave column repeats, so that a
+     * master row matches only when the master columns of the two keys hold the same value, see
+     * {@link JoinOperatorPlanning#lookupKeyIndex}; or -1.
+     */
+    private static int repeatedKeyIndex(JoinPlan join, JoinInput step) {
+        if (step.getJoinType() != JoinKind.ASOF && step.getJoinType() != JoinKind.LT) {
+            return -1;
+        }
+        int index = step.getKeys().size() - 1;
+        while (index > 0 && JoinOperatorPlanning.lookupKeyIndex(step.getKeys(), index, join.getOutput()) < 0) {
+            index--;
+        }
+        return index > 0 ? index : -1;
     }
 
     private static int sourceColumnId(LogicalPlan plan, int columnId, LogicalPlan target) {
@@ -790,6 +809,30 @@ final class FilterPushdown implements OptimiserPass {
     }
 
     /**
+     * Keys the ASOF or LT step at ordered position {@code index}, whose unmatched master rows a filter after it drops,
+     * on each slave column once: the rows of the step before it filter on the equality of the master columns of the
+     * keys it drops, see {@link #repeatedKeyIndex}, so it finds the rows that remain by fewer keys.
+     */
+    private void filterRepeatedKeys(JoinPlan join, int index) throws SqlException {
+        final JoinInput step = join.getOrderedInputs().getQuick(index);
+        final JoinInput master = join.getOrderedInputs().getQuick(index - 1);
+        final ObjList<JoinKey> keys = step.getKeys();
+        for (int k = keys.size() - 1; k > 0; k--) {
+            final int lookupKeyIndex = JoinOperatorPlanning.lookupKeyIndex(keys, k, join.getOutput());
+            if (lookupKeyIndex < 0) {
+                continue;
+            }
+            final JoinKey key = keys.getQuick(k);
+            final int lookupId = keys.getQuick(lookupKeyIndex).getMasterColumnId();
+            if (lookupId != key.getMasterColumnId()) {
+                final BoundExpression equality = context.bindEquality(lookupId, key.getMasterColumnId(), join.getOutput(), key.getPosition());
+                master.setPostJoinFilter(context.getRewriter().combineConjunction(equality, master.getPostJoinFilter(), key.getPosition()));
+            }
+            step.removeKey(k);
+        }
+    }
+
+    /**
      * The first ordered position of the join steps whose inputs a derived filter, which rejects NULL, can filter: each
      * such step's filter moves past every later step, see {@link LogicalPlans#canPushJoinFilterPast}. A single walk
      * back from the last step finds it, so that a derivation reads each step a bounded number of times however wide
@@ -916,7 +959,10 @@ final class FilterPushdown implements OptimiserPass {
      * the other: the step need not emit rows that fail the equality. A LEFT, RIGHT or FULL step still NULL-extends the
      * rows its whole ON clause leaves without a match, see {@link JoinNullExtension#BY_ON_RESIDUAL}, so it takes such a
      * key only when its ON clause states none. No step between the two NULL-extends its master: it would turn the rows
-     * the keyed step drops into rows that hold the equality. Returns whether the step took the key.
+     * the keyed step drops into rows that hold the equality. Returns whether every row the step now emits holds the
+     * equality: not for an outer step whose keys match other values than {@code =} pairs, see
+     * {@link LogicalPlans#isKeyMatchType}, which also emits the rows whose key columns read as NULL without matching the
+     * NULL key, an infinite DOUBLE, for one.
      */
     private boolean keyStep(JoinPlan join, int columnIdA, int columnIdB, int position, int sqlPosition) {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
@@ -938,32 +984,34 @@ final class FilterPushdown implements OptimiserPass {
         }
         final OutputSchema output = join.getOutput();
         step.addKey(masterId, slaveId, context.joinedName(output, masterId), context.joinedName(output, slaveId), sqlPosition);
-        if (isOuter) {
-            context.nullExtendByOnResidual(step);
+        if (!isOuter) {
+            return true;
         }
-        return true;
+        context.nullExtendByOnResidual(step);
+        return LogicalPlans.isKeyMatchType(output.getColumnType(output.getColumnIndexById(masterId)),
+                output.getColumnType(output.getColumnIndexById(slaveId)));
     }
 
     /**
      * Keys a step on the conjunct, which the step at {@link #keyedPosition} of {@link #keyedJoin} filters with, when it
-     * equates two columns whose join keys match exactly the values {@code =} pairs, see
-     * {@link LogicalPlans#isKeyMatchType} and {@link #keyStep}; the step then takes the conjunct's place. Returns
-     * whether one did.
+     * compares two columns as their join keys do, see {@link LogicalPlans#keyEqualityName} and {@link #keyStep}. Returns
+     * whether the key takes the conjunct's place.
      */
     private boolean keyStepOnConjunct(BoundExpression conjunct) {
-        return conjunct instanceof FunctionExpression call && call.isEquality() && call.getArgumentCount() == 2
+        return conjunct instanceof FunctionExpression call && call.getArgumentCount() == 2
                 && call.argumentAt(0) instanceof ColumnExpression left && left.isDirectReference()
                 && call.argumentAt(1) instanceof ColumnExpression right && right.isDirectReference()
-                && LogicalPlans.isKeyMatchType(left.getDataType(), right.getDataType())
+                && LogicalPlans.isKeyEqualityType(left.getDataType(), right.getDataType())
+                && call.getName().equals(LogicalPlans.keyEqualityName(left.getDataType(), right.getDataType()))
                 && keyStep(keyedJoin, left.getColumnId(), right.getColumnId(), keyedPosition, conjunct.getPosition());
     }
 
     /**
      * Keys the steps before the INNER step at {@code position} on the equalities that two of its keys on one column of
      * its input imply between the columns of their masters, see {@link #keyStep} and
-     * {@link LogicalPlans#isImpliedKeyType}. Binding finds those that hold whatever the outer joins reduce to, see
-     * {@code JoinGraphBuilder}. The step keys on the later master column alone when the keys of the earlier step match
-     * exactly the values {@code =} pairs, see {@link LogicalPlans#isKeyMatchType}, and keeps both keys otherwise.
+     * {@link LogicalPlans#isKeyEqualityType}. Binding finds those that hold whatever the outer joins reduce to, see
+     * {@code JoinGraphBuilder}. The step keys on the later master column alone when every row of the earlier step holds
+     * the equality, and keeps both keys otherwise.
      */
     private void keyStepsOnKeys(JoinPlan join, int position) {
         final JoinInput step = join.getOrderedInputs().getQuick(position);
@@ -980,8 +1028,7 @@ final class FilterPushdown implements OptimiserPass {
                 }
                 final int otherId = other.getMasterColumnId();
                 final int otherType = output.getColumnType(output.getColumnIndexById(otherId));
-                if (LogicalPlans.isImpliedKeyType(type, otherType) && keyStep(join, masterId, otherId, position - 1, key.getPosition())
-                        && LogicalPlans.isKeyMatchType(type, otherType)) {
+                if (LogicalPlans.isKeyEqualityType(type, otherType) && keyStep(join, masterId, otherId, position - 1, key.getPosition())) {
                     step.removeKey(orderedPosition(join, masterId) < orderedPosition(join, otherId) ? i : k);
                 }
                 break;
@@ -1350,15 +1397,15 @@ final class FilterPushdown implements OptimiserPass {
     }
 
     /**
-     * Reduces the outer steps whose NULL-extended rows the filter drops, see {@link #reduceOuterJoins}, moves the
-     * conjuncts that read one input of the join into that input, see {@link #pushSingleSourceJoinFilter}, keys the steps
+     * Reduces the steps whose NULL-extended rows the filter drops, see {@link #reduceSteps}, moves the conjuncts that
+     * read one input of the join into that input, see {@link #pushSingleSourceJoinFilter}, keys the steps
      * on the equalities of the rest, see {@link #keyStepOnConjunct}, and derives the filters the transitive facts of the
      * filter imply for the other inputs.
      */
     private LogicalPlan pushDownFilterIntoJoin(LogicalPlan result, UnaryPlan parent, FilterPlan filter, JoinPlan join) throws SqlException {
-        final int firstOuter = firstOuterStep(join.getOrderedInputs());
-        if (firstOuter > -1 && reduceOuterJoins(join, filter.getPredicate(), join.getOrderedInputs().size() - 1, firstOuter)) {
-            reduceStepOuterJoins(join, firstOuter);
+        final int firstReducible = firstReducibleStep(join);
+        if (firstReducible > -1 && reduceSteps(join, filter.getPredicate(), join.getOrderedInputs().size() - 1, firstReducible)) {
+            reduceFilteredSteps(join, firstReducible);
             pushStepFilters(join);
         }
         final int lastInput = join.getOrderedInputs().size() - 1;
@@ -1435,9 +1482,9 @@ final class FilterPushdown implements OptimiserPass {
         if (!(plan instanceof JoinPlan join)) {
             return plan;
         }
-        final int firstOuter = firstOuterStep(join.getOrderedInputs());
-        if (firstOuter > -1) {
-            reduceStepOuterJoins(join, firstOuter);
+        final int firstReducible = firstReducibleStep(join);
+        if (firstReducible > -1) {
+            reduceFilteredSteps(join, firstReducible);
         }
         pushStepFilters(join);
         deriveTransitiveFilters(join, null);
@@ -1582,23 +1629,48 @@ final class FilterPushdown implements OptimiserPass {
     }
 
     /**
-     * Reduces each outer step of the join, the first of which {@code firstOuter} is, up to ordered position
-     * {@code lastInput} that NULL-extends only rows the predicate, which filters the rows of the step at that position,
-     * drops: a conjunct that rejects NULL, see
-     * {@link NullRowEvaluator#isNullRejecting}, drops the rows that the step NULL-extends on its master side when it
-     * reads only inputs joined before the step, and the rows that a LEFT or FULL step NULL-extends on its own side when
-     * it reads only the step's input, see {@link JoinInput#dropMasterNullExtension} and
-     * {@link JoinInput#dropSlaveNullExtension}. The steps in between pass such a row on with those columns NULL, or
-     * drop it and, when they are RIGHT or FULL, NULL-extend the rows it matched, whose columns are NULL too; a SPLICE
-     * step pairs the rows of its input with the master rows that remain, so no step before it reduces. An OUTER CROSS
-     * step joins as a CROSS step once the outer step before it NULL-extends no master row. A step reduced to INNER or
-     * CROSS filters the rows it joins with its ON residual. Returns whether a step changed.
+     * Filters the master of each ASOF or LT step up to ordered position {@code lastInput}, instead of repeating a key,
+     * see {@link #filterRepeatedKeys}, when the predicate, which filters the rows of the step at that position, drops
+     * every row that holds NULL in the columns of the step, whatever its other columns hold, see
+     * {@link NullRowEvaluator#isNullRejecting(BoundExpression, OutputSchema)}: so it drops each master row without a
+     * match, and any row that a later step NULL-extends in its place. A SPLICE step pairs the rows of its input with the
+     * master rows that remain, so no step before it reduces. Returns whether a step changed.
      */
-    private boolean reduceOuterJoins(JoinPlan join, BoundExpression predicate, int lastInput, int firstOuter) throws SqlException {
-        if (predicate instanceof FunctionExpression call && call.isAnd()) {
-            final boolean isReduced = reduceOuterJoins(join, call.argumentAt(0), lastInput, firstOuter);
-            return reduceOuterJoins(join, call.argumentAt(1), lastInput, firstOuter) || isReduced;
+    private boolean reduceRepeatedKeys(JoinPlan join, BoundExpression predicate, int lastInput, int firstReducible) throws SqlException {
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        boolean isReduced = false;
+        for (int i = lastInput; i >= firstReducible; i--) {
+            final JoinInput step = ordered.getQuick(i);
+            if (step.getJoinType() == JoinKind.SPLICE) {
+                break;
+            }
+            if (repeatedKeyIndex(join, step) > -1 && nullRowEvaluator.isNullRejecting(predicate, step.getSourceOutput())) {
+                filterRepeatedKeys(join, i);
+                isReduced = true;
+            }
         }
+        return isReduced;
+    }
+
+    /**
+     * Reduces each step of the join that a filter can reduce, the first of which {@code firstReducible} is, up to
+     * ordered position {@code lastInput} that NULL-extends only rows the predicate, which filters the rows of the step
+     * at that position, drops: a conjunct that rejects NULL, see {@link NullRowEvaluator#isNullRejecting(BoundExpression)},
+     * drops the rows that the step NULL-extends on its master side when it reads only inputs joined before the step, and
+     * the rows that a LEFT or FULL step NULL-extends on its own side when it reads only the step's input, see
+     * {@link JoinInput#dropMasterNullExtension} and {@link JoinInput#dropSlaveNullExtension}. The steps in between pass
+     * such a row on with those columns NULL, or drop it and, when they are RIGHT or FULL, NULL-extend the rows it
+     * matched, whose columns are NULL too; a SPLICE step pairs the rows of its input with the master rows that remain,
+     * so no step before it reduces. An OUTER CROSS step joins as a CROSS step once the outer step before it NULL-extends
+     * no master row. A step reduced to INNER or CROSS filters the rows it joins with its ON residual. The ASOF and LT
+     * steps reduce as {@link #reduceRepeatedKeys} says. Returns whether a step changed.
+     */
+    private boolean reduceSteps(JoinPlan join, BoundExpression predicate, int lastInput, int firstReducible) throws SqlException {
+        if (predicate instanceof FunctionExpression call && call.isAnd()) {
+            final boolean isReduced = reduceSteps(join, call.argumentAt(0), lastInput, firstReducible);
+            return reduceSteps(join, call.argumentAt(1), lastInput, firstReducible) || isReduced;
+        }
+        boolean isReduced = reduceRepeatedKeys(join, predicate, lastInput, firstReducible);
         walkedJoin = join;
         readPosition = NO_POSITION;
         lastNullingPosition = NO_POSITION;
@@ -1609,8 +1681,7 @@ final class FilterPushdown implements OptimiserPass {
         }
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         boolean isNullRejecting = false;
-        boolean isReduced = false;
-        for (int i = lastInput, first = Math.max(firstOuter, lastNullingPosition); i >= first; i--) {
+        for (int i = lastInput, first = Math.max(firstReducible, lastNullingPosition); i >= first; i--) {
             final JoinInput step = ordered.getQuick(i);
             final JoinKind type = step.getJoinType();
             if (type == JoinKind.SPLICE) {
@@ -1647,19 +1718,19 @@ final class FilterPushdown implements OptimiserPass {
     }
 
     /**
-     * Reduces the outer steps that the filters of the steps of the join after them drop the NULL-extended rows of, see
-     * {@link #reduceOuterJoins}: from the last step, so that the ON clause of a step reduced to INNER filters too.
+     * Reduces the steps that the filters of the steps of the join after them drop the NULL-extended rows of, see
+     * {@link #reduceSteps}: from the last step, so that the ON clause of a step reduced to INNER filters too.
      */
-    private void reduceStepOuterJoins(JoinPlan join, int firstOuter) throws SqlException {
+    private void reduceFilteredSteps(JoinPlan join, int firstReducible) throws SqlException {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
-        for (int i = ordered.size() - 1; i >= firstOuter; i--) {
+        for (int i = ordered.size() - 1; i >= firstReducible; i--) {
             final JoinInput step = ordered.getQuick(i);
             final BoundExpression onResidual = step.getOnResidual();
             if (step.getPostJoinFilter() != null) {
-                reduceOuterJoins(join, step.getPostJoinFilter(), i, firstOuter);
+                reduceSteps(join, step.getPostJoinFilter(), i, firstReducible);
             }
             if (onResidual != null && !step.getJoinType().isBarrier()) {
-                reduceOuterJoins(join, onResidual, i, firstOuter);
+                reduceSteps(join, onResidual, i, firstReducible);
             }
         }
     }

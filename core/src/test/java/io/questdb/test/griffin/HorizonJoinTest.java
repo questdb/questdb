@@ -65,6 +65,8 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.Arrays;
+
 public class HorizonJoinTest extends AbstractCairoTest {
     private static final Log LOG = LogFactory.getLog(HorizonJoinTest.class);
     // the keys of createSharedKeyTypeTables() whose two left-hand columns share q.k
@@ -3507,7 +3509,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
     public void testHorizonJoinOnKeysSharingSlaveColumnChecksMasterKey() throws Exception {
         // t.s1 = p.s AND t.s2 = p.s keeps both key pairs, see testHorizonJoinOnKeysSharingColumn(). A
         // right row writes one value at both key positions, so only a left row whose s1 and s2 are
-        // equal, NULL included, can match. As ASOF JOIN does (sharedKeyCheck), the aggregating HORIZON
+        // equal, NULL included, can match. As ASOF JOIN does (keyCheck), the aggregating HORIZON
         // JOINs must check that before they look the key up. Without the check, the lookup of a left
         // row whose values differ scans the right-hand table back to its first row, at every ASOF
         // position until one scan passes cairo.sql.horizon.join.bwd.scan.absolute.threshold. With the
@@ -3517,19 +3519,19 @@ public class HorizonJoinTest extends AbstractCairoTest {
         // next to a VARCHAR key, whose pairs compare strings.
         assertMemoryLeak(() -> {
             createKeysSharingSlaveColumnTables();
-            final String[] onClauses = {
-                    "t.s1 = p.s AND t.s2 = p.s",
-                    "t.k1 = p.k AND t.k2 = p.k",
-                    "t.s1 = p.s AND t.v2 = p.s"
+            final String[][] onClauses = {
+                    {"t.s1 = p.s AND t.s2 = p.s", "keyCheck: s1=s2"},
+                    {"t.k1 = p.k AND t.k2 = p.k", "keyCheck: k1=k2"},
+                    {"t.s1 = p.s AND t.v2 = p.s", "keyCheck: s1=v2"}
             };
             for (boolean isParallel : new boolean[]{false, true}) {
                 sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
                 final String plan = isParallel ? "Async Horizon Join workers: 1 offsets: 1" : "Horizon Join offsets: 1";
-                for (String onClause : onClauses) {
-                    assertQuery("SELECT t.id, max(p.id) pid FROM trades t HORIZON JOIN prices p ON (" + onClause + ") LIST (0s) AS h ORDER BY t.id")
+                for (String[] onClause : onClauses) {
+                    assertQuery("SELECT t.id, max(p.id) pid FROM trades t HORIZON JOIN prices p ON (" + onClause[0] + ") LIST (0s) AS h ORDER BY t.id")
                             .noLeakCheck()
                             .expectSize()
-                            .withPlanContaining(plan, "sharedKeyCheck: true")
+                            .withPlanContaining(plan, onClause[1])
                             .returns("""
                                     id\tpid
                                     1\t30
@@ -3539,11 +3541,11 @@ public class HorizonJoinTest extends AbstractCairoTest {
                                     5\tnull
                                     6\t40
                                     """);
-                    assertQuery("SELECT count(*) c, count(p.id) n, sum(p.id) s FROM trades t HORIZON JOIN prices p ON (" + onClause + ") LIST (0s) AS h")
+                    assertQuery("SELECT count(*) c, count(p.id) n, sum(p.id) s FROM trades t HORIZON JOIN prices p ON (" + onClause[0] + ") LIST (0s) AS h")
                             .noLeakCheck()
                             .noRandomAccess()
                             .expectSize()
-                            .withPlanContaining(plan, "sharedKeyCheck: true")
+                            .withPlanContaining(plan, onClause[1])
                             .returns("""
                                     c\tn\ts
                                     6\t3\t90
@@ -3554,7 +3556,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .expectSize()
                         .withPlanContaining(plan)
-                        .withPlanNotContaining("sharedKeyCheck")
+                        .withPlanNotContaining("keyCheck")
                         .returns("""
                                 id\tpid
                                 1\t30
@@ -3577,20 +3579,20 @@ public class HorizonJoinTest extends AbstractCairoTest {
         // check and matches every row whose key occurs in prices.
         assertMemoryLeak(() -> {
             createKeysSharingSlaveColumnTables();
-            final String[] joins = {
-                    "HORIZON JOIN prices p ON (t.s1 = p.s AND t.s2 = p.s) HORIZON JOIN prices q ON (t.s1 = q.s)",
-                    "HORIZON JOIN prices q ON (t.s1 = q.s) HORIZON JOIN prices p ON (t.s1 = p.s AND t.s2 = p.s)",
-                    "HORIZON JOIN prices p ON (t.k1 = p.k AND t.k2 = p.k) HORIZON JOIN prices q ON (t.k1 = q.k)",
-                    "HORIZON JOIN prices q ON (t.k1 = q.k) HORIZON JOIN prices p ON (t.k1 = p.k AND t.k2 = p.k)"
+            final String[][] joins = {
+                    {"HORIZON JOIN prices p ON (t.s1 = p.s AND t.s2 = p.s) HORIZON JOIN prices q ON (t.s1 = q.s)", "keyCheck: s1=s2"},
+                    {"HORIZON JOIN prices q ON (t.s1 = q.s) HORIZON JOIN prices p ON (t.s1 = p.s AND t.s2 = p.s)", "keyCheck: s1=s2"},
+                    {"HORIZON JOIN prices p ON (t.k1 = p.k AND t.k2 = p.k) HORIZON JOIN prices q ON (t.k1 = q.k)", "keyCheck: k1=k2"},
+                    {"HORIZON JOIN prices q ON (t.k1 = q.k) HORIZON JOIN prices p ON (t.k1 = p.k AND t.k2 = p.k)", "keyCheck: k1=k2"}
             };
             for (boolean isParallel : new boolean[]{false, true}) {
                 sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
                 final String plan = isParallel ? "Async Multi Horizon Join workers: 1 offsets: 1" : "Multi Horizon Join offsets: 1";
-                for (String join : joins) {
-                    assertQuery("SELECT t.id, max(p.id) pid, max(q.id) qid FROM trades t " + join + " LIST (0s) AS h ORDER BY t.id")
+                for (String[] join : joins) {
+                    assertQuery("SELECT t.id, max(p.id) pid, max(q.id) qid FROM trades t " + join[0] + " LIST (0s) AS h ORDER BY t.id")
                             .noLeakCheck()
                             .expectSize()
-                            .withPlanContaining(plan, "sharedKeyCheck: true")
+                            .withPlanContaining(plan, join[1])
                             .returns("""
                                     id\tpid\tqid
                                     1\t30\t30
@@ -3600,11 +3602,11 @@ public class HorizonJoinTest extends AbstractCairoTest {
                                     5\tnull\tnull
                                     6\t40\t40
                                     """);
-                    assertQuery("SELECT count(*) c, count(p.id) pn, sum(p.id) ps, count(q.id) qn, sum(q.id) qs FROM trades t " + join + " LIST (0s) AS h")
+                    assertQuery("SELECT count(*) c, count(p.id) pn, sum(p.id) ps, count(q.id) qn, sum(q.id) qs FROM trades t " + join[0] + " LIST (0s) AS h")
                             .noLeakCheck()
                             .noRandomAccess()
                             .expectSize()
-                            .withPlanContaining(plan, "sharedKeyCheck: true")
+                            .withPlanContaining(plan, join[1])
                             .returns("""
                                     c\tpn\tps\tqn\tqs
                                     6\t3\t90\t5\t160
@@ -3615,11 +3617,10 @@ public class HorizonJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testHorizonJoinOnKeysSharingSlaveColumnCheckBudget() throws Exception {
-        // The check copies the left-hand key values that share a right-hand column into native memory,
-        // which the hash join value budget bounds, as it bounds the key sink targets of an ASOF JOIN.
-        // A STRING key of 20 characters needs 44 bytes, past the 8-byte budget. A join whose keys share
-        // no right-hand column has no check and runs within the budget.
+    public void testHorizonJoinOnKeysSharingSlaveColumnCheckNeedsNoMemory() throws Exception {
+        // The check compares the left-hand columns that share a right-hand column on the row itself. It
+        // copies no key value, so it runs within a hash join value budget of 8 bytes, which the 44 bytes
+        // of a STRING key of 20 characters exceed.
         setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 8);
         setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_MAX_PAGES, 1);
         assertMemoryLeak(() -> {
@@ -3635,20 +3636,17 @@ public class HorizonJoinTest extends AbstractCairoTest {
             );
             for (boolean isParallel : new boolean[]{false, true}) {
                 sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
-                assertExceptionNoLeakCheck(
-                        "SELECT count() c, count(p.id) n FROM trades t HORIZON JOIN prices p ON (t.k1 = p.k AND t.k2 = p.k) LIST (0s) AS h",
-                        0,
-                        "limit of 8 memory exceeded in HORIZON join (raise cairo.sql.hash.join.value.page.size or cairo.sql.hash.join.value.max.pages)"
-                );
-                assertQuery("SELECT count() c, count(p.id) n FROM trades t HORIZON JOIN prices p ON (t.k1 = p.k) LIST (0s) AS h")
-                        .noLeakCheck()
-                        .noRandomAccess()
-                        .expectSize()
-                        .withPlanNotContaining("sharedKeyCheck")
-                        .returns("""
-                                c\tn
-                                10\t0
-                                """);
+                for (String[] on : new String[][]{{"t.k1 = p.k AND t.k2 = p.k", "keyCheck: k1=k2"}, {"t.k1 = p.k", "Horizon Join"}}) {
+                    assertQuery("SELECT count() c, count(p.id) n FROM trades t HORIZON JOIN prices p ON (" + on[0] + ") LIST (0s) AS h")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .withPlanContaining(on[1])
+                            .returns("""
+                                    c\tn
+                                    10\t0
+                                    """);
+                }
             }
         });
     }
@@ -3681,7 +3679,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
             for (int i = 0, n = keyTypes.size(); i < n; i++) {
                 final String[] types = keyTypes.getQuick(i);
                 createSharedKeyTypeTables(types);
-                assertSharedKeyHorizonJoinsMatchAsOfJoin(SHARED_KEY_ON, true, "key types: " + String.join(", ", types));
+                assertSharedKeyHorizonJoinsMatchAsOfJoin(SHARED_KEY_ON, sharedKeyCheck(types), true, "key types: " + String.join(", ", types));
             }
         });
     }
@@ -3709,7 +3707,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     setProperty(PropertyKey.CAIRO_SQL_HORIZON_JOIN_BWD_SCAN_ABSOLUTE_THRESHOLD, threshold[0]);
                     setProperty(PropertyKey.CAIRO_SQL_HORIZON_JOIN_BWD_SCAN_MIN_GAP, threshold[1]);
                     setProperty(PropertyKey.CAIRO_SQL_HORIZON_JOIN_BWD_SCAN_SWITCH_FACTOR, threshold[2]);
-                    assertSharedKeyHorizonJoinsMatchAsOfJoin(SHARED_KEY_ON, true, "key types: " + String.join(", ", types)
+                    assertSharedKeyHorizonJoinsMatchAsOfJoin(SHARED_KEY_ON, sharedKeyCheck(types), true, "key types: " + String.join(", ", types)
                             + ", thresholds: " + threshold[0] + ", " + threshold[1] + ", " + threshold[2]);
                 }
             }
@@ -3721,24 +3719,24 @@ public class HorizonJoinTest extends AbstractCairoTest {
         // Three key pairs: all three left-hand keys share q.k, two share q.k and k3 compares q.j alone,
         // or k1 compares q.k alone and two share q.j. The check compares each left-hand key with the
         // earliest left-hand key of its right-hand column, so it compares every group of keys at once.
-        // In the last ON clause k1 compares both q.k and q.j: one key pair of k1 remains, the keys of k1
-        // and k2 share q.j, and an equality of q.k and q.j filters the right-hand rows.
+        // In the last ON clause k1 compares both q.k and q.j: the keys of k2 and k1 share q.j, so the join
+        // checks k2 = k1 and looks up q.k and q.j.
         assertMemoryLeak(() -> {
             final String[][] keyTypes = {
                     {"INT", "INT", "INT"},
                     {"SYMBOL", "SYMBOL", "SYMBOL"},
                     {"SYMBOL", "VARCHAR", "SYMBOL"}
             };
-            final String[] onClauses = {
-                    "t.k1 = q.k AND t.k2 = q.k AND t.k3 = q.k",
-                    "t.k1 = q.k AND t.k2 = q.k AND t.k3 = q.j",
-                    "t.k1 = q.k AND t.k2 = q.j AND t.k3 = q.j",
-                    "t.k1 = q.k AND t.k2 = q.j AND t.k1 = q.j"
+            final String[][] onClauses = {
+                    {"t.k1 = q.k AND t.k2 = q.k AND t.k3 = q.k", "keyCheck: (k1=k2 and k1=k3)"},
+                    {"t.k1 = q.k AND t.k2 = q.k AND t.k3 = q.j", "keyCheck: k1=k2"},
+                    {"t.k1 = q.k AND t.k2 = q.j AND t.k3 = q.j", "keyCheck: k2=k3"},
+                    {"t.k1 = q.k AND t.k2 = q.j AND t.k1 = q.j", "keyCheck: k2=k1"}
             };
             for (String[] types : keyTypes) {
                 createSharedKeyTypeTables(types);
-                for (String on : onClauses) {
-                    assertSharedKeyHorizonJoinsMatchAsOfJoin(on, false, "key types: " + String.join(", ", types) + ", ON " + on);
+                for (String[] on : onClauses) {
+                    assertSharedKeyHorizonJoinsMatchAsOfJoin(on[0], types[0].equals(types[1]) ? on[1] : "keyCheck: ", false, "key types: " + String.join(", ", types) + ", ON " + on[0]);
                 }
             }
         });
@@ -3749,8 +3747,9 @@ public class HorizonJoinTest extends AbstractCairoTest {
         // A right-hand SYMBOL column that two left-hand SYMBOL columns share compares symbol ids, as a
         // single SYMBOL key does: SymbolTranslatingRecord translates each left-hand column into the
         // symbol table of that right-hand column, and a left-hand symbol that the right-hand column
-        // lacks skips the lookup. A right-hand SYMBOL column that a SYMBOL and a VARCHAR column share
-        // needs one encoding at both positions, so these keys compare strings. A left-hand SYMBOL
+        // lacks skips the lookup. The lookup reads one key of a right-hand SYMBOL column that a SYMBOL and
+        // a VARCHAR column share, the first one, and checks the other against it on the left-hand row: it
+        // compares symbol ids when the first one is the SYMBOL column, and strings otherwise. A left-hand SYMBOL
         // column that two right-hand columns share keeps one key pair, and the implied right-hand
         // equality filters the right-hand rows, see testHorizonJoinOnMasterSymbolSharedBySlaveColumns().
         assertMemoryLeak(() -> {
@@ -3760,7 +3759,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
             assertSymbolIdKeys("t.s1 = p.s AND t.s2 = p.s", true);
             assertSymbolIdKeys("t.s1 = p.s", true);
             assertSymbolIdKeys("t.s1 = p.s AND t.s2 = p.a", true);
-            assertSymbolIdKeys("t.s1 = p.s AND t.v = p.s", false);
+            assertSymbolIdKeys("t.s1 = p.s AND t.v = p.s", true);
             assertSymbolIdKeys("t.v = p.s AND t.s1 = p.s", false);
             assertSymbolIdKeys("t.s1 = p.s AND t.s1 = p.a", true);
             assertQuery("SELECT count() FROM trades t HORIZON JOIN prices p ON (t.s1 = p.s AND t.s1 = p.a) LIST (0s) AS h")
@@ -3768,7 +3767,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .withPlanContaining("slave filter: s=a")
-                    .withPlanNotContaining("sharedKeyCheck")
+                    .withPlanNotContaining("keyCheck")
                     .returns("""
                             count
                             0
@@ -4120,14 +4119,11 @@ public class HorizonJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testHorizonJoinOnMasterKeySharedByDifferentlyEncodedSlaveColumnsKeepsBothKeys() throws Exception {
-        // t.ST in upper case keeps mergeContexts, which compares column names case-sensitively, from
-        // turning p.v = t.st AND p.st = t.ST into one key and a right-hand filter, so both key pairs share
-        // t.st. The left key copier writes t.st once, so both pairs compare VARCHAR values, and the right
-        // key copier must write p.st, which no pair compares with a VARCHAR column, as VARCHAR too. In
-        // the same way both pairs on t.tm compare nanoseconds. Trade 2 matches one pair of price row 2
-        // only. A query with two right-hand tables builds the key copiers of each of them. Rows checked
-        // with DuckDB.
+    public void testHorizonJoinOnMasterKeySharedByDifferentlyEncodedSlaveColumnsInAnyCase() throws Exception {
+        // Column names compare case-insensitively, so p.v = t.st AND p.st = t.ST shares t.st as it does in one
+        // case: the join looks up one key pair, and the equality of p.v and p.st, or of p.tn and p.tm, which
+        // compares nanoseconds, filters the right-hand rows. Trade 2 matches one pair of price row 2 only. A
+        // query with two right-hand tables builds the key copiers of each of them. Rows checked with DuckDB.
         assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("CREATE TABLE trades (id INT, st STRING, tm TIMESTAMP, ts #TIMESTAMP) TIMESTAMP(ts)", leftTableTimestampType.getTypeName());
             executeWithRewriteTimestamp("CREATE TABLE prices (st STRING, v VARCHAR, tm TIMESTAMP, tn TIMESTAMP_NS, price DOUBLE, ts #TIMESTAMP) TIMESTAMP(ts)", rightTableTimestampType.getTypeName());
@@ -4144,13 +4140,16 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         (3, NULL, NULL, '1970-01-01T00:00:00.000030Z')
                     """);
 
-            for (String onClause : new String[]{"p.v = t.st AND p.st = t.ST", "p.tn = t.tm AND p.tm = t.TM"}) {
+            for (String[] onClause : new String[][]{
+                    {"p.v = t.st AND p.st = t.ST", "slave filter: st=v"},
+                    {"p.tn = t.tm AND p.tm = t.TM", "slave filter: __timestamp_key_eq(tn,tm)"}
+            }) {
                 for (String offsets : new String[]{"RANGE FROM 0s TO 0s STEP 1s", "LIST (0)"}) {
-                    assertQuery("SELECT t.id, avg(p.price) FROM trades AS t HORIZON JOIN prices AS p ON (" + onClause + ") " +
+                    assertQuery("SELECT t.id, avg(p.price) FROM trades AS t HORIZON JOIN prices AS p ON (" + onClause[0] + ") " +
                             offsets + " AS h ORDER BY t.id")
                             .noLeakCheck()
                             .expectSize()
-                            .withPlanNotContaining("slave filter")
+                            .withPlanContaining(onClause[1])
                             .returns("""
                                     id\tavg
                                     1\t1.0
@@ -4169,8 +4168,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("Multi Horizon Join")
-                    .withPlanNotContaining("slave filter")
+                    .withPlanContaining("Multi Horizon Join", "slave filter: st=v", "slave filter: __timestamp_key_eq(tn,tm)")
                     .returns("""
                             id\tavg\tavg1
                             1\t1.0\t1.0
@@ -4361,7 +4359,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                                         .withContext(poolCtx)
                                         .noRandomAccess()
                                         .expectSize()
-                                        .withPlanContaining("sharedKeyCheck: true")
+                                        .withPlanContaining("keyCheck: symkeyname=other_sym")
                                         .returns(expected);
                             }
 
@@ -4454,33 +4452,33 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     7\tnull
                     """;
             // 1. Mixed SYMBOL/VARCHAR shared slave column plus unshared static SYMBOL pair.
-            for (String on : new String[]{
-                    "t.s1 = p.a AND t.v = p.a AND t.s2 = p.s",
-                    "t.v = p.a AND t.s1 = p.a AND t.s2 = p.s",
-                    "t.s2 = p.a AND t.v = p.a AND t.s1 = p.s"
+            for (String[] on : new String[][]{
+                    {"t.s1 = p.a AND t.v = p.a AND t.s2 = p.s", "keyCheck: s1=v"},
+                    {"t.v = p.a AND t.s1 = p.a AND t.s2 = p.s", "keyCheck: s1=v"},
+                    {"t.s2 = p.a AND t.v = p.a AND t.s1 = p.s", "keyCheck: s2=v"}
             }) {
-                assertSymbolIdKeyRows(on, sharedAExpected, "sharedKeyCheck: true");
+                assertSymbolIdKeyRows(on[0], sharedAExpected, on[1]);
                 sqlExecutionContext.setParallelHorizonJoinEnabled(true);
-                assertSymbolIdKeys(on, true);
+                assertSymbolIdKeys(on[0], true);
             }
             for (String on : new String[]{
                     "t.s1 = p.s AND t.v = p.s AND t.s2 = p.a",
                     "t.v = p.s AND t.s1 = p.s AND t.s2 = p.a"
             }) {
-                assertSymbolIdKeyRows(on, sharedSExpected, "sharedKeyCheck: true");
+                assertSymbolIdKeyRows(on, sharedSExpected, "keyCheck: s1=v");
                 sqlExecutionContext.setParallelHorizonJoinEnabled(true);
                 assertSymbolIdKeys(on, true);
             }
 
             // 2. Combined multi-partner master (t.s1 -> p.s, t.S1 -> p.a) and shared slave (t.S1, t.s2 -> p.a):
-            // exercises HorizonJoinSharedKeyCheck with synthetic master column indices.
+            // exercises the key check with synthetic master column indices.
             for (int copierType : new int[]{RecordSinkFactory.SINK_TYPE_SINGLE_METHOD, RecordSinkFactory.SINK_TYPE_LOOPING}) {
                 setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, copierType);
                 for (String on : new String[]{
                         "t.s1 = p.s AND t.S1 = p.a AND t.s2 = p.a",
                         "t.s2 = p.a AND t.S1 = p.a AND t.s1 = p.s"
                 }) {
-                    assertSymbolIdKeyRows(on, sharedAExpected, "sharedKeyCheck: true");
+                    assertSymbolIdKeyRows(on, sharedAExpected, "slave filter: ", "keyCheck: s");
                     sqlExecutionContext.setParallelHorizonJoinEnabled(true);
                     assertSymbolIdKeys(on, true);
                 }
@@ -4523,7 +4521,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     assertQuery("SELECT t.id, avg(p.price) FROM trades3 t HORIZON JOIN prices3 p ON (" + on + ") RANGE FROM 0s TO 0s STEP 1s AS h ORDER BY t.id")
                             .noLeakCheck()
                             .expectSize()
-                            .withPlanContaining("sharedKeyCheck: true")
+                            .withPlanContaining("keyCheck: ")
                             .returns(transitiveExpected);
                     assertQuery("SELECT t.id, avg(p.price) FROM trades3 t HORIZON JOIN prices3 p ON (" + on + ") HORIZON JOIN prices3 r ON (t.s3 = r.b) LIST (0s) AS h ORDER BY t.id")
                             .noLeakCheck()
@@ -4568,7 +4566,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
             // 5. All-disqualified HORIZON keys (single and multi-slave), mixed STRING/SYMBOL, INT,
             // mixed TIMESTAMP/TIMESTAMP_NS, and key type mismatches in prepareHorizonJoinKeys().
             sqlExecutionContext.setParallelHorizonJoinEnabled(true);
-            assertSymbolIdKeys("t.s1 = p.a AND t.v = p.a", false);
+            assertSymbolIdKeys("t.v = p.a AND t.s1 = p.a", false);
             assertSymbolIdKeyRows("t.st = p.a AND t.s1 = p.s", sharedSExpected);
             assertSymbolIdKeys("t.st = p.a AND t.s1 = p.s", true);
             assertQuery("SELECT t.id, avg(p.price) FROM trades t HORIZON JOIN prices p ON (t.st = p.pst AND t.id = p.id) RANGE FROM 0s TO 0s STEP 1s AS h ORDER BY t.id")
@@ -4632,12 +4630,11 @@ public class HorizonJoinTest extends AbstractCairoTest {
     @Test
     public void testHorizonJoinOnMasterSymbolSharedBySlaveColumnsInAnyOrder() throws Exception {
         // The third key pair of t.s1 = p.s AND t.s2 = p.a AND t.s1 = p.a shares p.a with the second pair
-        // and t.s1 with the first. A HORIZON JOIN keeps both key pairs of an implied left-hand equality, so
-        // mergeContexts() merges the third pair with the first one: in every order of the conjuncts one key
-        // pair of t.s1 remains, and an equality of p.s and p.a filters the right-hand rows. The remaining keys
-        // compare symbol ids: either they share p.a, whose symbol table SymbolTranslatingRecord translates
-        // both t.s1 and t.s2 into, or they share no column. With the STRING column t.st in place of t.s2,
-        // the same rows come back. Rows checked with DuckDB.
+        // and t.s1 with the first. A pair whose right-hand column an earlier pair compares checks the two
+        // left-hand columns, and any other pair whose left-hand column an earlier pair compares filters the
+        // right-hand rows on p.s = p.a, after which a pair on either column checks the left-hand columns too.
+        // The remaining keys compare symbol ids. With the STRING column t.st in place of t.s2, the
+        // same rows come back. Rows checked with DuckDB.
         assertMemoryLeak(() -> {
             createSymbolIdKeyTables();
             final String expected = """
@@ -4652,20 +4649,20 @@ public class HorizonJoinTest extends AbstractCairoTest {
                     """;
             for (String column : new String[]{"t.s2", "t.st"}) {
                 final String sharedSlave = column + " = p.a";
-                final String[] onClauses = {
-                        "t.s1 = p.s AND " + sharedSlave + " AND t.s1 = p.a",
-                        "t.s1 = p.s AND t.s1 = p.a AND " + sharedSlave,
-                        sharedSlave + " AND t.s1 = p.s AND t.s1 = p.a",
-                        sharedSlave + " AND t.s1 = p.a AND t.s1 = p.s",
-                        "t.s1 = p.a AND t.s1 = p.s AND " + sharedSlave,
-                        "t.s1 = p.a AND " + sharedSlave + " AND t.s1 = p.s",
-                        "p.s = t.s1 AND p.a = " + column + " AND p.a = t.s1"
+                final String[][] onClauses = {
+                        {"t.s1 = p.s AND " + sharedSlave + " AND t.s1 = p.a", "keyCheck: "},
+                        {"t.s1 = p.s AND t.s1 = p.a AND " + sharedSlave, "slave filter: s=a", "keyCheck: "},
+                        {sharedSlave + " AND t.s1 = p.s AND t.s1 = p.a", "keyCheck: "},
+                        {sharedSlave + " AND t.s1 = p.a AND t.s1 = p.s", "slave filter: a=s", "keyCheck: "},
+                        {"t.s1 = p.a AND t.s1 = p.s AND " + sharedSlave, "slave filter: a=s", "keyCheck: "},
+                        {"t.s1 = p.a AND " + sharedSlave + " AND t.s1 = p.s", "slave filter: a=s", "keyCheck: "},
+                        {"p.s = t.s1 AND p.a = " + column + " AND p.a = t.s1", "keyCheck: "}
                 };
-                for (String onClause : onClauses) {
-                    assertSymbolIdKeyRows(onClause, expected, "slave filter");
+                for (String[] onClause : onClauses) {
+                    assertSymbolIdKeyRows(onClause[0], expected, Arrays.copyOfRange(onClause, 1, onClause.length));
                     if ("t.s2".equals(column)) {
                         sqlExecutionContext.setParallelHorizonJoinEnabled(true);
-                        assertSymbolIdKeys(onClause, true);
+                        assertSymbolIdKeys(onClause[0], true);
                     }
                 }
             }
@@ -4674,9 +4671,8 @@ public class HorizonJoinTest extends AbstractCairoTest {
 
     @Test
     public void testHorizonJoinOnMasterSymbolSharedBySlaveColumnsKeyTypeMismatch() throws Exception {
-        // t.s1 = p.s AND t.st = p.i AND t.s1 = p.i leaves the keys p.i = t.s1 and p.i = t.st, see
-        // testHorizonJoinOnMasterSymbolSharedBySlaveColumnsInAnyOrder(), and the INT column p.i cannot be a
-        // key of the SYMBOL column t.s1. The error points at p.i in the third conjunct.
+        // The INT column p.i can key neither the STRING column t.st nor the SYMBOL column t.s1. The error points
+        // at p.i in the second conjunct, the first one that compares it.
         assertMemoryLeak(() -> {
             createSymbolIdKeyTables();
             for (boolean isParallel : new boolean[]{false, true}) {
@@ -4684,11 +4680,11 @@ public class HorizonJoinTest extends AbstractCairoTest {
                 assertQuery("SELECT t.id, avg(p.price) FROM trades t HORIZON JOIN prices p ON (t.s1 = p.s AND t.st = p.i AND t.s1 = p.i) " +
                         "RANGE FROM 0s TO 0s STEP 1s AS h ORDER BY t.id")
                         .noLeakCheck()
-                        .fails(103, "join column type mismatch");
+                        .fails(88, "join column type mismatch");
                 assertQuery("SELECT t.id, avg(p.price) FROM trades t HORIZON JOIN prices r ON (t.s1 = r.s) " +
                         "HORIZON JOIN prices p ON (t.s1 = p.s AND t.st = p.i AND t.s1 = p.i) RANGE FROM 0s TO 0s STEP 1s AS h ORDER BY t.id")
                         .noLeakCheck()
-                        .fails(141, "join column type mismatch");
+                        .fails(126, "join column type mismatch");
             }
         });
     }
@@ -6548,19 +6544,117 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         .expectSize()
                         .withPlanContaining(multiHorizonJoin, "slave filter: b='A'", "slave filter: a=b")
                         .returns("id\tavg\tavg1\n1\t3.0\t3.0\n2\t2.0\t0.5\n");
-                // the peel stops at a projection that exposes one base column under two names, which cannot
-                // read time frames; count(p.y) keeps y in the projection
-                final String twoNames = "SELECT t.id, avg(p.price), count(p.y) FROM trades AS t HORIZON JOIN (SELECT a AS x, a AS y, price, ts FROM prices WHERE b = 'A') AS p " +
-                        "ON (t.s = p.x) RANGE FROM 0s TO 0s STEP 1s AS h ORDER BY t.id";
-                assertQuery(twoNames)
+                // one base column under two names, see testHorizonJoinRightSubQueryDuplicatedColumns()
+                assertQuery("SELECT t.id, avg(p.price), count(p.y) FROM trades AS t HORIZON JOIN (SELECT a AS x, a AS y, price, ts FROM prices WHERE b = 'A') AS p " +
+                        "ON (t.s = p.x) RANGE FROM 0s TO 0s STEP 1s AS h ORDER BY t.id")
                         .noLeakCheck()
-                        .fails(twoNames.indexOf("HORIZON"), "right-hand side of HORIZON JOIN can only be a table with an optional filter");
+                        .expectSize()
+                        .withPlanContaining(horizonJoin, "slave filter: b='A'")
+                        .returns("id\tavg\tcount\n1\t3.0\t1\n2\t2.0\t1\n");
                 // a column that the projection drops stays unreadable by name
                 final String sql = "SELECT t.id, avg(p.price) FROM trades AS t HORIZON JOIN (SELECT a AS x, price, ts FROM prices WHERE venue = 'X') AS p " +
                         "ON (t.s = p.x AND p.venue = 'X') RANGE FROM 0s TO 0s STEP 1s AS h ORDER BY t.id";
                 assertQuery(sql)
                         .noLeakCheck()
                         .fails(sql.indexOf("p.venue"), "Invalid column: p.venue");
+            }
+        });
+    }
+
+    @Test
+    public void testHorizonJoinRightSubQueryDuplicatedColumns() throws Exception {
+        // A right-hand sub-query that exposes one column under several names: the key column, a value column, a
+        // SYMBOL the query reads as text, and the designated timestamp; and a left-hand one that exposes its key
+        // column twice. The join reads the prices table itself, where the names are one column that two keys of
+        // different encodings share. The reference is the same query over a table that holds the rows of the
+        // sub-query.
+        assertMemoryLeak(() -> {
+            executeWithRewriteTimestamp("CREATE TABLE trades (id INT, s SYMBOL, v VARCHAR, ts #TIMESTAMP) TIMESTAMP(ts)", leftTableTimestampType.getTypeName());
+            executeWithRewriteTimestamp("CREATE TABLE prices (a SYMBOL, b SYMBOL, price DOUBLE, ts #TIMESTAMP) TIMESTAMP(ts)", rightTableTimestampType.getTypeName());
+            execute("""
+                    INSERT INTO prices VALUES
+                        ('A', 'B', 1.0, '1970-01-01T00:00:00.000001Z'),
+                        ('B', 'A', 2.0, '1970-01-01T00:00:00.000002Z'),
+                        ('A', 'A', 3.0, '1970-01-01T00:00:00.000003Z'),
+                        (NULL, 'B', NULL, '1970-01-01T00:00:00.000004Z'),
+                        ('B', 'B', 0.5, '1970-01-01T00:00:00.000025Z')
+                    """);
+            execute("""
+                    INSERT INTO trades VALUES
+                        (1, 'A', 'A', '1970-01-01T00:00:00.000010Z'),
+                        (2, 'B', 'B', '1970-01-01T00:00:00.000020Z'),
+                        (3, NULL, NULL, '1970-01-01T00:00:00.000030Z'),
+                        (4, 'C', 'C', '1970-01-01T00:00:00.000040Z'),
+                        (5, 'B', 'A', '1970-01-01T00:00:00.000050Z')
+                    """);
+            final String[] projections = {
+                    "a AS x, a AS y, b, price, price AS px, ts",
+                    "a AS x, b, a AS y, price AS px, price, ts, ts AS ts2",
+                    "price, a AS y, a AS x, b, price AS px, ts AS ts2, ts"
+            };
+            final String[] keys = {
+                    "t.s = p.x",
+                    "t.s = p.y",
+                    "t.s = p.x AND t.s = p.y",
+                    "t.s = p.x AND t.v = p.y",
+                    "t.v = p.x AND t.s = p.y",
+                    "t.s = p.x AND t.s = p.b",
+                    "t.s = p.x AND t.s = p.b AND t.v = p.y",
+                    "t.s = p.x AND t.s2 = p.y",
+                    "t.s = p.x AND t.s2 = p.b",
+                    "t.s2 = p.y AND t.v = p.x"
+            };
+            final String[] selects = {
+                    "SELECT t.id, avg(p.price) a1, sum(p.px) a2, first(p.x) f1, first(p.y) f2, count() c",
+                    "SELECT avg(p.price) a1, sum(p.px) a2, first(p.y) f2, count(p.x) c",
+                    "SELECT t.id, p.x, p.y, p.px, p.price, p.ts"
+            };
+            for (String projection : projections) {
+                execute("DROP TABLE IF EXISTS ref");
+                execute("CREATE TABLE ref AS (SELECT " + projection + " FROM prices) TIMESTAMP(ts)");
+                for (String key : keys) {
+                    for (String select : selects) {
+                        for (String filter : new String[]{"", " WHERE price > 0.75"}) {
+                            final String on = " p ON (" + key + ") LIST (0) AS h" + (select.contains("t.id") ? " ORDER BY t.id" : "");
+                            final String reference = select + " FROM (SELECT id, s, v, s AS s2, ts FROM trades) t HORIZON JOIN (ref" + filter + ")" + on;
+                            final String query = select + " FROM (SELECT id, s, v, s AS s2, ts FROM trades) t HORIZON JOIN (SELECT " + projection + " FROM prices" + filter + ")" + on;
+                            for (boolean isParallel : new boolean[]{false, true}) {
+                                sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
+                                assertSqlCursors(reference, query);
+                            }
+                        }
+                    }
+                }
+            }
+            for (boolean isParallel : new boolean[]{false, true}) {
+                sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
+                assertQuery("SELECT t.id, p.x, p.y, p.px, p.price FROM trades t HORIZON JOIN (SELECT a AS x, a AS y, price, price AS px, ts FROM prices) p "
+                        + "ON (t.s = p.x AND t.s = p.y) LIST (0) AS h ORDER BY t.id")
+                        .noLeakCheck()
+                        .expectSize()
+                        .withPlanContaining("Horizon Join Projection")
+                        .withPlanNotContaining("slave filter", "keyCheck")
+                        .returns("""
+                                id\tx\ty\tpx\tprice
+                                1\tA\tA\t3.0\t3.0
+                                2\tB\tB\t2.0\t2.0
+                                3\t\t\tnull\tnull
+                                4\t\t\tnull\tnull
+                                5\tB\tB\t0.5\t0.5
+                                """);
+                assertQuery("SELECT t.id, p.x, p.y FROM trades t HORIZON JOIN (SELECT a AS x, a AS y, ts FROM prices) p "
+                        + "ON (t.s = p.x AND t.v = p.y) LIST (0) AS h ORDER BY t.id")
+                        .noLeakCheck()
+                        .expectSize()
+                        .withPlanContaining("Horizon Join Projection", "keyCheck: s=v")
+                        .returns("""
+                                id\tx\ty
+                                1\tA\tA
+                                2\tB\tB
+                                3\t\t
+                                4\t\t
+                                5\t\t
+                                """);
             }
         });
     }
@@ -13021,6 +13115,20 @@ public class HorizonJoinTest extends AbstractCairoTest {
 
     // A value of the key type from a few values, NULL in about a quarter of the rows. TIMESTAMP and
     // TIMESTAMP_NS draw the same instants, and DOUBLE draws 0.0 and -0.0, which a key map tells apart.
+    /**
+     * The plan text of the check of t.k1 and t.k2, whose types are the first two, when both key one column.
+     */
+    private static String sharedKeyCheck(String[] types) {
+        if (types[0].startsWith("TIMESTAMP")) {
+            return "keyCheck: __timestamp_key_eq(k1,k2)";
+        }
+        if (types[0].equals("DOUBLE")) {
+            return "keyCheck: __double_key_eq(k1,k2)";
+        }
+        // the equality of two text types prints in the order its function reads them
+        return types[0].equals(types[1]) ? "keyCheck: k1=k2" : "keyCheck: ";
+    }
+
     private static String sharedKeyValue(String type) {
         final String value = switch (type) {
             case "SYMBOL" -> "rnd_str('A', 'B', '\u00e9')";
@@ -13297,7 +13405,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
     // Runs the HORIZON JOIN factories over t and q of createSharedKeyTypeTables() ON (on), serially and
     // in parallel, against one full-fat ASOF JOIN per offset. Without isEveryFactory, only the
     // aggregating factories without GROUP BY keys and the row-preserving ones run.
-    private void assertSharedKeyHorizonJoinsMatchAsOfJoin(String on, boolean isEveryFactory, String message) throws Exception {
+    private void assertSharedKeyHorizonJoinsMatchAsOfJoin(String on, String keyCheck, boolean isEveryFactory, String message) throws Exception {
         final String reference = sharedKeyAsOfJoinReference("q", on, false);
         printSql("SELECT id, qid FROM (" + reference + ") ORDER BY id, o", true);
         final String rowsExpected = sink.toString();
@@ -13337,14 +13445,14 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
-                        .withPlanContaining("sharedKeyCheck: true")
+                        .withPlanContaining(keyCheck)
                         .returns(rowsExpected);
                 assertHorizonJoinFactory(notKeyed, notKeyedClass);
                 assertQuery(notKeyed)
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
-                        .withPlanContaining("sharedKeyCheck: true")
+                        .withPlanContaining(keyCheck)
                         .returns(notKeyedExpected);
                 if (!isEveryFactory) {
                     continue;
@@ -13354,26 +13462,26 @@ public class HorizonJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
-                        .withPlanContaining("sharedKeyCheck: true")
+                        .withPlanContaining(keyCheck)
                         .returns(multiRowsExpected);
                 assertHorizonJoinFactory(keyed, isParallel ? AsyncHorizonJoinRecordCursorFactory.class : HorizonJoinRecordCursorFactory.class);
                 assertQuery(keyed)
                         .noLeakCheck()
                         .expectSize()
-                        .withPlanContaining("sharedKeyCheck: true")
+                        .withPlanContaining(keyCheck)
                         .returns(keyedExpected);
                 assertHorizonJoinFactory(filtered, notKeyedClass);
                 assertQuery(filtered)
                         .noLeakCheck()
                         .noRandomAccess()
                         .expectSize()
-                        .withPlanContaining("slave filter", "sharedKeyCheck: true")
+                        .withPlanContaining("slave filter", keyCheck)
                         .returns(filteredExpected);
                 assertHorizonJoinFactory(multi, isParallel ? AsyncMultiHorizonJoinRecordCursorFactory.class : MultiHorizonJoinRecordCursorFactory.class);
                 assertQuery(multi)
                         .noLeakCheck()
                         .expectSize()
-                        .withPlanContaining("sharedKeyCheck: true")
+                        .withPlanContaining(keyCheck)
                         .returns(multiExpected);
             } catch (AssertionError e) {
                 throw new AssertionError(message + (isParallel ? ", parallel" : ", serial") + ": " + e.getMessage(), e);

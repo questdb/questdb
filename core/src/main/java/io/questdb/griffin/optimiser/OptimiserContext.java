@@ -72,6 +72,7 @@ final class OptimiserContext implements Mutable {
     private int copiedPlanNodes;
     private SqlExecutionContext executionContext;
     private boolean hasSharedSources;
+    private boolean isFullFatJoins;
     private boolean isParallelGroupByEnabled;
     private boolean isTimestampRequired;
 
@@ -201,6 +202,14 @@ final class OptimiserContext implements Mutable {
      */
     boolean hasSharedSources() {
         return hasSharedSources;
+    }
+
+    /**
+     * Whether every join of the compiler keeps copies of its slave rows instead of reading them back by row id. The
+     * switch belongs to the compiler, so {@link #clear()} keeps it.
+     */
+    boolean isFullFatJoins() {
+        return isFullFatJoins;
     }
 
     /**
@@ -358,6 +367,10 @@ final class OptimiserContext implements Mutable {
      */
     long rowFloor(LogicalPlan plan, @Nullable ScanPlan scan) {
         return scan != null ? Math.min(getTableAccessInfo(scan).getRowCount(), PhysicalProperties.rowBoundLimit(plan)) : 0;
+    }
+
+    void setFullFatJoins(boolean isFullFatJoins) {
+        this.isFullFatJoins = isFullFatJoins;
     }
 
     ColumnExpression column(int columnId, int type, int position) {

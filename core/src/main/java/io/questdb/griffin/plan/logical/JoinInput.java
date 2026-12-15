@@ -352,7 +352,7 @@ public final class JoinInput implements PlanFactSource {
      * The predicate over the slave row that an INNER light hash join step evaluates on the rows its keys match, which
      * operator planning records: the leading conjuncts of the filter over the rows the step joins that read nothing but
      * slave columns and master columns that a key equates with a slave column of the same values, see
-     * {@link LogicalPlans#isKeyValueType}, with those slave columns in place of the master columns. The step evaluates
+     * {@link LogicalPlans#isKeyMatchType}, with those slave columns in place of the master columns. The step evaluates
      * it once per slave row when it hashes its master. Null for a step without such conjuncts and for any other step.
      */
     public BoundExpression getSlaveFilter() {
@@ -404,6 +404,13 @@ public final class JoinInput implements PlanFactSource {
 
     public UnnestSpec getUnnest() {
         return unnest;
+    }
+
+    /**
+     * True when a key pairs the master column with the slave column.
+     */
+    public boolean hasKey(int masterColumnId, int slaveColumnId) {
+        return keyPairCounts.keyIndex(Numbers.encodeLowHighInts(masterColumnId, slaveColumnId)) < 0;
     }
 
     /**

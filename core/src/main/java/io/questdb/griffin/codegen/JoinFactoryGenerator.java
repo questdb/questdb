@@ -431,13 +431,13 @@ final class JoinFactoryGenerator implements Mutable {
                     } while (slaveMetadata.getColumnIndexQuiet(internalName) >= 0);
                     m = TableColumnMetadata.passThroughOf(m, internalName);
                 }
-                // Converted keys are read from the map; SYMBOL keys with a SYMBOL partner
-                // use the master's symbol table. The null record must use the same types.
+                // Converted keys are read from the map; SYMBOL keys with a SYMBOL partner are
+                // read from the master. The null record must use the same types.
                 final int masterKeyColIdx = masterTableKeyColumns.getColumnIndexFactored(i);
                 final int keyType = keyTypes.getColumnType(i);
-                if ((ColumnType.isSymbol(m.getColumnType()) && !ColumnType.isSymbol(masterMetadata.getColumnType(masterKeyColIdx)))
-                        || (keyType == VARCHAR && m.getColumnType() != VARCHAR)
-                        || (ColumnType.isTimestampMicro(keyType) && ColumnType.isTimestampNano(m.getColumnType()))) {
+                if (ColumnType.isSymbol(m.getColumnType()) ? !ColumnType.isSymbol(masterMetadata.getColumnType(masterKeyColIdx))
+                        : keyType == VARCHAR && m.getColumnType() != VARCHAR
+                        || ColumnType.isTimestampMicro(keyType) && ColumnType.isTimestampNano(m.getColumnType())) {
                     metadata.add(slaveAlias, new TableColumnMetadata(
                             m.getColumnName(), keyType, IndexType.NONE, 0, false, m.getMetadata()));
                     slaveTypes.add(keyType);

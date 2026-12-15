@@ -271,7 +271,7 @@ public final class SqlOptimiser implements Mutable {
      * Makes every join keep copies of its slave rows instead of reading them back by row id.
      */
     public void setFullFatJoins(boolean isFullFatJoins) {
-        operatorPlanning.setFullFatJoins(isFullFatJoins);
+        context.setFullFatJoins(isFullFatJoins);
     }
 
     /**

@@ -133,7 +133,7 @@ public class AsOfJoinFastOomTest extends AbstractOomSweepTest {
             try (RecordCursorFactory factory = select(query)) {
                 TestUtils.assertFactoryInTree(factory, AsOfJoinFastRecordCursorFactory.class, query);
             }
-            assertQuery(query).noLeakCheck().assertsPlanContaining("symbolKeyJoin: true", "sharedKeyCheck: true");
+            assertQuery(query).noLeakCheck().assertsPlanContaining("symbolKeyJoin: true", "keyCheck: s1=v1");
             assertCursorOpenOomSweep(query);
         });
     }

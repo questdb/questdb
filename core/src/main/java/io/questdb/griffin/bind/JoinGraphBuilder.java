@@ -560,8 +560,8 @@ public final class JoinGraphBuilder implements Mutable {
      * {@code slave} on one of its columns, imply between the LEFT, RIGHT or FULL input {@code stepKey} reads and the
      * earlier input {@code masterKey} reads, see {@link JoinEquality#isImplied}: no input between the outer input and
      * {@code slave} NULL-extends its master, and {@code slave} joins on both keys, see {@link #isKeyable}, so that two
-     * columns it pairs with one value match as join keys too, see {@link LogicalPlans#isImpliedKeyType}. The equality replaces
-     * {@code masterKey} when its keys match exactly the values {@code =} pairs, see
+     * columns it pairs with one value match as join keys too, see {@link LogicalPlans#isKeyEqualityType}. The equality
+     * replaces {@code masterKey} when its keys match exactly the values {@code =} pairs, see
      * {@link LogicalPlans#isKeyMatchType}. {@code slave} keeps both keys otherwise: the outer input also emits the rows
      * whose key columns read as NULL without matching the NULL key, an infinite DOUBLE, for one.
      */
@@ -578,7 +578,7 @@ public final class JoinGraphBuilder implements Mutable {
         }
         final int masterType = sourceColumnType(master, masterKey.getColumnId(master));
         final int stepType = sourceColumnType(step, stepKey.getColumnId(step));
-        if (isKeyable(join, masterKey) && isKeyable(join, stepKey) && LogicalPlans.isImpliedKeyType(masterType, stepType)) {
+        if (isKeyable(join, masterKey) && isKeyable(join, stepKey) && LogicalPlans.isKeyEqualityType(masterType, stepType)) {
             impliedKeys.add(equalityPool.next().ofImplied(stepKey, masterKey, slave, LogicalPlans.isKeyMatchType(masterType, stepType)));
         }
     }
