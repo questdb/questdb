@@ -96,7 +96,6 @@ final class JoinOperatorPlanning implements Mutable {
     private final ObjList<JoinPlan> undecidedJoins = new ObjList<>();
     private final ObjList<JoinInput> undecidedSteps = new ObjList<>();
     private boolean hasSlaveGate;
-    private boolean isFullFatJoins;
     private boolean isSlaveConjunctLeading;
     private boolean isSlaveGateMoved;
     private FunctionExpression foundSymbolEquality;
@@ -266,11 +265,10 @@ final class JoinOperatorPlanning implements Mutable {
     /**
      * The index of the key an ASOF, LT or HORIZON JOIN looks up instead of the key at {@code keyIndex}, whose index it
      * records as the key's {@link JoinKey#getLookupKeyIndex}, or -1 when it looks that key up: the first earlier key it
-     * looks up on the same slave column, when the join keys compare the master columns of the two keys as {@code =}
-     * does, see {@link LogicalPlans#isKeyMatchType}. A slave row equals both master columns only when they hold the
-     * same value, so the join looks up one key per slave column and answers a master row whose columns differ with no
-     * slave row, as the keys it no longer looks up would. {@code master} is the output the master columns of the keys come from; the earlier keys
-     * hold their decision.
+     * looks up on the same slave column, when the two keys match only where the equality of their master columns holds,
+     * see {@link LogicalPlans#isKeyEqualityType}. The join then looks up one key per slave column and answers a master
+     * row whose columns differ with no slave row, as the keys it no longer looks up would. {@code master} is the output
+     * the master columns of the keys come from; the earlier keys hold their decision.
      */
     static int lookupKeyIndex(ObjList<JoinKey> keys, int keyIndex, OutputSchema master) {
         final JoinKey key = keys.getQuick(keyIndex);
@@ -278,7 +276,7 @@ final class JoinOperatorPlanning implements Mutable {
         for (int i = 0; i < keyIndex; i++) {
             final JoinKey lookup = keys.getQuick(i);
             if (lookup.getLookupKeyIndex() == -1 && lookup.getSlaveColumnId() == key.getSlaveColumnId()
-                    && LogicalPlans.isKeyMatchType(master.getColumnType(master.getColumnIndexById(lookup.getMasterColumnId())), masterType)) {
+                    && LogicalPlans.isKeyEqualityType(master.getColumnType(master.getColumnIndexById(lookup.getMasterColumnId())), masterType)) {
                 return i;
             }
         }
@@ -885,10 +883,10 @@ final class JoinOperatorPlanning implements Mutable {
             step.setAlgorithm(JoinInput.Algorithm.NESTED_LOOP);
         } else {
             final boolean isSlaveEmptied = PlanToFactoryRules.isSlaveEmptied(step);
-            if (!isFullFatJoins && (isSlaveEmptied || RowCopyPlanning.isRandomAccessible(slave))) {
+            if (!context.isFullFatJoins() && (isSlaveEmptied || RowCopyPlanning.isRandomAccessible(slave))) {
                 step.setAlgorithm(JoinInput.Algorithm.LIGHT_HASH);
                 planLightBuildSide(join, inputIndex, step);
-            } else if (!isFullFatJoins && isMasterBuildForced(join, inputIndex, step)) {
+            } else if (!context.isFullFatJoins() && isMasterBuildForced(join, inputIndex, step)) {
                 step.setAlgorithm(JoinInput.Algorithm.LIGHT_HASH);
                 step.setBuildSide(BuildSide.MASTER);
             } else {
@@ -977,10 +975,6 @@ final class JoinOperatorPlanning implements Mutable {
         step.setSymbolKey(masterColumnId, slaveColumnId, residual);
     }
 
-    void setFullFatJoins(boolean isFullFatJoins) {
-        this.isFullFatJoins = isFullFatJoins;
-    }
-
     /**
      * Lets the smaller input drive every light INNER hash join that no decision pinned since
      * {@link OperatorPlanning#planOperators} planned it, recording the input {@link #planBuildSide} decides it hashes;
@@ -1059,7 +1053,7 @@ final class JoinOperatorPlanning implements Mutable {
      */
     private JoinInput.Algorithm temporalAlgorithm(JoinPlan join, int inputIndex, JoinInput step) throws SqlException {
         final LogicalPlan slave = step.getInput();
-        if (isFullFatJoins) {
+        if (context.isFullFatJoins()) {
             return RowCopyPlanning.copyFallback(slave, JoinInput.Algorithm.FULL_FAT_TEMPORAL, null, "join");
         }
         if (!RowCopyPlanning.isRandomAccess(slave)) {
@@ -1154,7 +1148,7 @@ final class JoinOperatorPlanning implements Mutable {
         if (!OperatorPlanning.isKnownYes(PhysicalProperties.supportsRandomAccess(step.getInput()))) {
             throw SqlException.$(step.getPosition(), "right side of splice join doesn't support random access");
         }
-        if (isFullFatJoins) {
+        if (context.isFullFatJoins()) {
             throw SqlException.$(step.getPosition(), "splice join doesn't support full fat mode");
         }
     }
