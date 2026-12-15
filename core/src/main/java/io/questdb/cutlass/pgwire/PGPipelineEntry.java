@@ -796,6 +796,9 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                 case CompiledQuery.CREATE_TABLE_AS_SELECT:
                     sqlAffectedRowCount = executeDdlFenced(sqlExecutionContext, tempSequence, true);
                     break;
+                case CompiledQuery.CREATE_VIEW:
+                    executeCreateViewFenced(sqlExecutionContext, tempSequence);
+                    break;
                 case CompiledQuery.CREATE_TABLE:
                     // fall-through
                 case CompiledQuery.CREATE_MAT_VIEW:
@@ -811,8 +814,8 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                     if (!empty) {
                         // Default-arm statements with no compiled Operation re-execute via
                         // engine.execute(sqlText). Route refused-set types (TRUNCATE, RENAME_TABLE,
-                        // CREATE_VIEW, ALTER_VIEW, ALTER_STORAGE_POLICY, REFRESH_MAT_VIEW) through the
-                        // demote fence so the gate set and the fence set cannot drift apart -- the routing
+                        // ALTER_VIEW, ALTER_STORAGE_POLICY, REFRESH_MAT_VIEW) through the demote
+                        // fence so the gate set and the fence set cannot drift apart -- the routing
                         // decision consults the shared ReadOnlyStatementGate predicate, not a second
                         // hand-built case list.
                         if (ReadOnlyStatementGate.isRefusedOnReadOnly(this.sqlType, operation, engine)) {
@@ -1585,6 +1588,63 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
      * leftover temp table (the only DROP a replica permits; see ReadOnlyStatementGate). A blanket
      * refusal here would refuse the exempted DROP the pre-gate just allowed through.
      */
+    /**
+     * Executes a {@code CREATE [OR REPLACE] VIEW} statement by compiling a fresh operation on each
+     * execution and running {@link Operation#executeFenced} when compilation yields
+     * {@link CompiledQuery#CREATE_VIEW}. Re-compiling per execution preserves {@code CREATE OR
+     * REPLACE VIEW} semantics across PG extended-protocol re-executions and avoids reusing
+     * single-use {@code CreateViewOperationImpl} state, while {@link Operation#executeFenced}
+     * ensures {@link Operation#beforeExecute} runs outside the role-switch read lock.
+     */
+    private void executeCreateViewFenced(
+            SqlExecutionContext sqlExecutionContext,
+            SCSequence tempSequence
+    ) throws SqlException {
+        if (engine.isReadOnlyMode()
+                && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, null, engine)) {
+            throw CairoException.readOnlyAccess();
+        }
+        engine.getMetrics().pgWireMetrics().markStart();
+        try {
+            int retryCount = 0;
+            while (true) {
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    final CompiledQuery cq = compiler.compile(sqlText, sqlExecutionContext);
+                    final short compiledType = cq.getType();
+                    if (compiledType == CompiledQuery.CREATE_VIEW) {
+                        try (
+                                Operation op = cq.getOperation();
+                                OperationFuture future = Operation.executeFenced(op, compiledType, engine, sqlExecutionContext, tempSequence)
+                        ) {
+                            future.await();
+                        }
+                    } else if (!cq.executedAtParseTime()) {
+                        final Lock lock = engine.getRoleSwitchReadLock();
+                        lock.lock();
+                        try {
+                            if (engine.isReadOnlyMode()
+                                    && ReadOnlyStatementGate.isRefusedOnReadOnly(compiledType, cq.getOperation(), engine)) {
+                                throw CairoException.readOnlyAccess();
+                            }
+                            try (OperationFuture future = cq.execute(tempSequence)) {
+                                future.await();
+                            }
+                        } finally {
+                            lock.unlock();
+                        }
+                    }
+                    return;
+                } catch (TableReferenceOutOfDateException e) {
+                    if (++retryCount >= CairoEngine.MAX_EXECUTE_RETRIES) {
+                        throw e;
+                    }
+                }
+            }
+        } finally {
+            engine.getMetrics().pgWireMetrics().markComplete();
+        }
+    }
+
     private long executeDdlFenced(
             SqlExecutionContext sqlExecutionContext,
             SCSequence tempSequence,
@@ -1611,7 +1671,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
 
     /**
      * Demote write-fence for the default-arm statements that carry no compiled Operation and so
-     * re-execute via engine.execute(sqlText) -- TRUNCATE, RENAME_TABLE, CREATE_VIEW, ALTER_VIEW,
+     * re-execute via engine.execute(sqlText) -- TRUNCATE, RENAME_TABLE, ALTER_VIEW,
      * ALTER_STORAGE_POLICY, REFRESH_MAT_VIEW. Like executeDdlFenced, these externalize during execute()
      * with no separable commit chokepoint, so the pre-execution gate in msgExecute is check-then-act: a
      * flip landing after that gate but during the re-compile/execute would otherwise run unfenced. Some
@@ -3417,6 +3477,13 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                 // fall-through
             case CompiledQuery.CREATE_TABLE:
                 operation = cq.getOperation();
+                sqlTag = TAG_OK;
+                break;
+            case CompiledQuery.CREATE_VIEW:
+                // Do not cache CreateViewOperation across executions: CREATE OR REPLACE VIEW
+                // re-evaluates existence per execution and CreateViewOperationImpl holds single-use
+                // state. Re-compile freshly in msgExecute -> executeCreateViewFenced.
+                Misc.free(cq.getOperation());
                 sqlTag = TAG_OK;
                 break;
             case CompiledQuery.EXPLAIN:

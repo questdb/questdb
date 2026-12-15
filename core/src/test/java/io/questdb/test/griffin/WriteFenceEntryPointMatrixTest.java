@@ -477,7 +477,9 @@ public class WriteFenceEntryPointMatrixTest extends AbstractCairoTest {
         // the only catch-all across all three channels. FENCED -- engine-fenced, not gate-fenced; pinned
         // in testDropSubRoutesShareTheEngineFence (incl. the multi-table DROP ALL loop).
         put(pg, "DROP", FENCED);
-        // CREATE VIEW routes to the default arm -> executeFenced by the gate predicate. FENCED.
+        // CREATE VIEW compiles freshly per execution in executeCreateViewFenced and runs
+        // Operation.executeFenced (beforeExecute outside roleSwitchReadLock; CREATE OR REPLACE VIEW
+        // re-evaluates cleanly across prepared re-executions). FENCED.
         put(pg, "CREATE_VIEW", FENCED);
         // CREATE LIVE VIEW compiles to a CreateLiveViewOperation reached through executeDdlFenced and
         // mints a replicated catalog write (registers the table token + writes the _lv definition),

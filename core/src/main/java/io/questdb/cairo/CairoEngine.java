@@ -274,7 +274,7 @@ public class CairoEngine implements Closeable, WriterSource {
     // Hard cap on TableReferenceOutOfDateException recompile retries in execute(). A
     // healthy table converges in 1-2 retries; an unbounded loop here turns a permanent
     // metadata/token mismatch into a silent infinite hang (see PR #7031 CI timeout).
-    private static final int MAX_EXECUTE_RETRIES = 1000;
+    public static final int MAX_EXECUTE_RETRIES = 1000;
     private static final int MAX_SLEEP_MILLIS = 250;
     // Bounds the partition compaction requests waiting on PartitionCompactionScanJob; a requester finding it full
     // retries on its own schedule.
