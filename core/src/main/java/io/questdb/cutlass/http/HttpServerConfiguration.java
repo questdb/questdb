@@ -30,7 +30,7 @@ import io.questdb.network.IODispatcherConfiguration;
 import io.questdb.std.ObjHashSet;
 
 public interface HttpServerConfiguration extends IODispatcherConfiguration, WorkerPoolConfiguration {
-    long DEFAULT_RECV_TIME_SLICE_MICROS = 1_000;
+    long DEFAULT_RECV_TIME_SLICE_MICROS = 10_000;
 
     /**
      * The host names this server serves when it runs without authentication;
