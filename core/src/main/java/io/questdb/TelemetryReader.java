@@ -221,10 +221,10 @@ public class TelemetryReader implements QuietCloseable {
     }
 
     /**
-     * Streams the usage rows with {@code fromMicros <= created < toMicros} into {@code sink}, in
-     * UNION ALL order. Pass {@code Long.MIN_VALUE} or {@code Long.MIN_VALUE + 1} for {@code fromMicros}
-     * when no lower bound is known. Returns OK when at least one row reached the sink, even if
-     * the sink stopped the scan early.
+     * Streams the usage rows with {@code fromMicros <= created < toMicros} into {@code sink}
+     * in ascending source time. Pass {@code Long.MIN_VALUE} or {@code Long.MIN_VALUE + 1} for
+     * {@code fromMicros} when no lower bound is known. Returns OK when at least one row
+     * reached the sink, even if the sink stopped the scan early.
      */
     public ReadStatus readUsageRows(long fromMicros, long toMicros, @NotNull UsageRowSink sink) {
         if (engine.isClosing()) {
@@ -276,22 +276,25 @@ public class TelemetryReader implements QuietCloseable {
 
     private static String buildUsageSql(CharSequence systemTableNamePrefix) {
         final String walTable = "\"" + systemTableNamePrefix + TelemetryWalTask.TABLE_NAME + "\"";
+        // The collector takes lastUpdated from the last row, even when only WAL has data in the latest hour.
         return """
-                SELECT created::long, 1000::short, case when v > 32_767 or v < 0 then 32_767::short else v::short end FROM (
-                    SELECT created, ceil(sum(rowCount) / 1000.0) AS v FROM %1$s WHERE created >= $1 AND created < $2 AND rowCount > 0 SAMPLE BY 1h ALIGN TO CALENDAR
-                )
-                UNION ALL
-                SELECT created::long, 2000::short, case when v > 32_767 or v < 0 then 32_767::short else v::short end FROM (
-                    SELECT created, count() AS v FROM %1$s WHERE created >= $1 AND created < $2 AND rowCount > 0 SAMPLE BY 1h ALIGN TO CALENDAR
-                )
-                UNION ALL
-                SELECT created::long, 3000::short, case when v > 32_767 or v < 0 then 32_767::short else v::short end FROM (
-                    SELECT created, max(latency) / 1000.0 AS v FROM %1$s WHERE created >= $1 AND created < $2 AND rowCount > 0 SAMPLE BY 1h ALIGN TO CALENDAR
-                )
-                UNION ALL
-                SELECT created::long, event, origin FROM (
-                    SELECT created, event, origin FROM %2$s WHERE created >= $1 AND created < $2 LIMIT -10_000
-                )
+                SELECT * FROM (
+                    SELECT created::long, 1000::short, case when v > 32_767 or v < 0 then 32_767::short else v::short end FROM (
+                        SELECT created, ceil(sum(rowCount) / 1000.0) AS v FROM %1$s WHERE created >= $1 AND created < $2 AND rowCount > 0 SAMPLE BY 1h ALIGN TO CALENDAR
+                    )
+                    UNION ALL
+                    SELECT created::long, 2000::short, case when v > 32_767 or v < 0 then 32_767::short else v::short end FROM (
+                        SELECT created, count() AS v FROM %1$s WHERE created >= $1 AND created < $2 AND rowCount > 0 SAMPLE BY 1h ALIGN TO CALENDAR
+                    )
+                    UNION ALL
+                    SELECT created::long, 3000::short, case when v > 32_767 or v < 0 then 32_767::short else v::short end FROM (
+                        SELECT created, max(latency) / 1000.0 AS v FROM %1$s WHERE created >= $1 AND created < $2 AND rowCount > 0 SAMPLE BY 1h ALIGN TO CALENDAR
+                    )
+                    UNION ALL
+                    SELECT created::long, event, origin FROM (
+                        SELECT created, event, origin FROM %2$s WHERE created >= $1 AND created < $2 LIMIT -10_000
+                    )
+                ) ORDER BY 1 ASC
                 """.formatted(walTable, TelemetryTask.TABLE_NAME);
     }
 
@@ -504,7 +507,7 @@ public class TelemetryReader implements QuietCloseable {
     @FunctionalInterface
     public interface UsageRowSink {
         /**
-         * Receives each usage row in UNION ALL order.
+         * Receives each usage row in ascending source time.
          *
          * @return true to continue, false to stop the scan
          */

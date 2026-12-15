@@ -841,8 +841,8 @@ public class TelemetrySendTest extends AbstractCairoTest {
                     }
                     // rows that never count: rowCount 0 and -1
                     f.execute("INSERT INTO \"" + f.walTable + "\" (created, rowCount, latency) VALUES (" + (h0 + 20 * HOUR) + "::timestamp, 0, 1.0), (" + (h0 + 20 * HOUR + 1) + "::timestamp, -1, 1.0)");
-                    for (int code = 1000; code <= 3000; code += 1000) {
-                        for (int i = 0; i < hours.length; i++) {
+                    for (int i = 0; i < hours.length; i++) {
+                        for (int code = 1000; code <= 3000; code += 1000) {
                             wal.put(h0 + i * HOUR).put(',').put(code).put(',').put((int) hours[i][2 + code / 1000]).put('\n');
                         }
                     }
@@ -1003,6 +1003,31 @@ public class TelemetrySendTest extends AbstractCairoTest {
                     Assert.assertTrue(next <= t + 65 * MINUTE);
                     t = next;
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testUsageEndsWithWalOnlyHour() throws Exception {
+        assertMemoryLeak(() -> {
+            try (Fixture f = new Fixture("__sys", "OSS", 1024 * 1024, false)) {
+                f.insertInstanceRow();
+                final long first = T0 - 2 * HOUR;
+                final long last = T0 - HOUR;
+                final long raw = first + 43 * MINUTE;
+                f.execute("INSERT INTO telemetry VALUES (" + raw + ",100,1)");
+                f.execute("INSERT INTO \"" + f.walTable + "\" (created,rowCount,latency) VALUES (" + (first + 1) + ",1000,2000.0),(" + (last + 1) + ",3000,4000.0)");
+
+                // The collector takes lastUpdated from the last row, not the maximum timestamp.
+                f.runFirstCycle();
+                TestUtils.assertContains(
+                        f.uploader.bodies,
+                        ADD_COLUMNS
+                                + "[\"" + first + "\",1000,1],[\"" + first + "\",2000,1],[\"" + first + "\",3000,2],"
+                                + "[\"" + raw + "\",100,1],"
+                                + "[\"" + last + "\",1000,3],[\"" + last + "\",2000,1],[\"" + last + "\",3000,4]"
+                                + ADD_TRAILER
+                );
             }
         });
     }
