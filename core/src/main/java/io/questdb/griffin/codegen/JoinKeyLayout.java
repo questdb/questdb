@@ -205,14 +205,14 @@ final class JoinKeyLayout implements Mutable {
     }
 
     /**
-     * The short circuit of the master rows whose value of a mapped key, see {@link JoinKey.Mapping#isSlaveSymbolKey},
-     * no slave row holds: the mapping of the one such key, the chain of the mappings of several, in key order, or none.
+     * The short circuit of the master rows whose value of a short-circuit key, see {@link #isShortCircuitKey}, no slave
+     * row holds: the mapping of the one such key, the chain of the mappings of several, in key order, or none.
      */
     private SymbolShortCircuit createShortCircuit(CairoConfiguration configuration) {
         int mappedCount = 0;
         int mappedIndex = -1;
         for (int k = 0, n = mappings.size(); k < n; k++) {
-            if (mappings.getQuick(k).isSlaveSymbolKey()) {
+            if (isShortCircuitKey(k)) {
                 mappedCount++;
                 mappedIndex = k;
             }
@@ -222,11 +222,20 @@ final class JoinKeyLayout implements Mutable {
         }
         final SymbolJoinKeyMapping[] chain = new SymbolJoinKeyMapping[mappedCount];
         for (int k = 0, n = mappings.size(), i = 0; k < n; k++) {
-            if (mappings.getQuick(k).isSlaveSymbolKey()) {
+            if (isShortCircuitKey(k)) {
                 chain[i++] = createMapping(configuration, k);
             }
         }
         return new ChainedSymbolShortCircuit(chain);
+    }
+
+    /**
+     * Whether a mapping of its own finds the master values of the key at {@code index} that no slave row holds: a key
+     * that maps, see {@link JoinKey.Mapping#isSlaveSymbolKey}, unless the key sink translates its symbol keys, which
+     * finds them as it writes the key, see {@link #convertSymbolKeysToInt}.
+     */
+    private boolean isShortCircuitKey(int index) {
+        return mappings.getQuick(index).isSlaveSymbolKey() && !isSymbolKeyTranslated.get(index);
     }
 
     /**
@@ -432,9 +441,8 @@ final class JoinKeyLayout implements Mutable {
      * slave columns, see {@link JoinKey.Mapping#isSlaveSymbolKey}, and returns the short circuit of the master rows
      * whose mapped value no slave row holds. The single key that maps, see {@link #isSingleSymbolKey}, writes the
      * slave's symbol key on both sides, translated by the mapping, which is the short circuit and
-     * {@link #symbolKeyMapping}; other keys write as {@link #prepareSinks} lays them out, and the short circuit is
-     * none where SYMBOL key pairs compare as INT symbol keys, see {@link #convertSymbolKeysToInt}, else the chain of
-     * the mappings of every key that maps, see {@link #createShortCircuit}.
+     * {@link #symbolKeyMapping}; other keys write as {@link #prepareSinks} lays them out, and the short circuit chains
+     * the mappings of every key {@link #isShortCircuitKey} names.
      */
     SymbolShortCircuit prepareKeySinks(CairoConfiguration configuration, BytecodeAssembler asm, RecordMetadata masterMetadata, RecordMetadata slaveMetadata) {
         if (isSingleSymbolKey()) {
@@ -443,7 +451,7 @@ final class JoinKeyLayout implements Mutable {
             return mapping;
         }
         prepareSinks(configuration, asm, masterMetadata, slaveMetadata);
-        return masterSymbolKeys != null ? NoopSymbolShortCircuit.INSTANCE : createShortCircuit(configuration);
+        return createShortCircuit(configuration);
     }
 
     /**
