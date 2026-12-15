@@ -361,6 +361,8 @@ public class ExplainPlanTest extends AbstractCairoTest {
     @Test
     public void test2686LeftJoinPushesWherePredicateToLeftJoinCondition() throws Exception {
         test2686Prepare();
+        // a.age * b.age = 10 drops each row the LEFT join NULL-extends, as its b.age is NULL, so the join runs
+        // as an INNER join, which evaluates its ON clause together with the WHERE clause
         assertQuery("""
                 select a.name, a.age, b.address, a.ts
                 from table_1 as a\s
@@ -368,7 +370,25 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 where a.age * b.age = 10""")
                 .assertsPlan("""
                         SelectedRecord
-                            Filter filter: a.age*b.age=10
+                            Filter filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts and a.age*b.age=10)
+                                Cross Join
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: table_1
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: table_2
+                        """);
+        // a NULL-extended row may pass a.age * coalesce(b.age, 1) = 10, so the LEFT join stays, and the WHERE
+        // clause filters its output instead of joining its ON clause
+        assertQuery("""
+                select a.name, a.age, b.address, a.ts
+                from table_1 as a\s
+                left join table_2 as b on a.ts >=  dateadd('m', -1, b.ts)  and a.ts <= dateadd('m', 1, b.ts) \
+                where a.age * coalesce(b.age, 1) = 10""")
+                .assertsPlan("""
+                        SelectedRecord
+                            Filter filter: a.age*coalesce(b.age,1)=10
                                 Nested Loop Left Join
                                   filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts)
                                     PageFrame
@@ -858,7 +878,8 @@ public class ExplainPlanTest extends AbstractCairoTest {
             execute("create table tl (c int, k symbol index, ts timestamp) timestamp(ts) partition by day");
             execute("create table tr (k symbol)");
 
-            // Serial Conditional Filter over indexed DeferredSingleSymbolFilterPageFrame base
+            // the guard reads the conjunct over the NULL-extended row: when it holds, the open branch keeps every
+            // row of t0, otherwise the filtered branch runs the conjunct in the index scan
             bindVariableService.clear();
             bindVariableService.setInt(0, 1);
             assertQuery(
@@ -873,7 +894,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                       condition: t2.k=t0.k
                                         Hash Join Light
                                           condition: t1.k=t0.k
-                                            Conditional Filter filter: c=$0::int guard: c=$0::int
+                                            Conditional Filter guard: null=$0::int
+                                                PageFrame
+                                                    Index forward scan on: s deferred: true
+                                                      symbolFilter: s='a'
+                                                      filter: c=$0::int
+                                                    Frame forward scan on: t0
                                                 DeferredSingleSymbolFilterPageFrame
                                                     Index forward scan on: s deferred: true
                                                       filter: s='a'
@@ -888,7 +914,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                                 Frame forward scan on: t2
                             """);
 
-            // Two-branch Conditional Filter switching between indexed DeferredSingleSymbolFilterPageFrame and full PageFrame
+            // the filtered branch reads the index of s, and the open branch scans t0 in full
             bindVariableService.clear();
             bindVariableService.setStr(0, "a");
             assertQuery("select t0.k, t2.k from t0 right join t2 on t2.k = t0.k where t0.s = $1")
@@ -898,7 +924,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 Filter filter: t0.s=$0::string
                                     Hash Right Outer Join Light
                                       condition: t2.k=t0.k
-                                        Conditional Filter guard: s=$0::string
+                                        Conditional Filter guard: null::symbol=$0::string
                                             DeferredSingleSymbolFilterPageFrame
                                                 Index forward scan on: s deferred: true
                                                   filter: s=$0::string
@@ -912,7 +938,8 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                                 Frame forward scan on: t2
                             """);
 
-            // Serial Conditional Filter over indexed LatestByAllIndexed base
+            // LATEST ON picks its rows before the conjunct, so the conjunct runs over the rows of LatestByAllIndexed,
+            // and keeps each of them when the guard holds
             bindVariableService.clear();
             bindVariableService.setInt(0, 1);
             assertQuery(
@@ -926,7 +953,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                     Hash Right Outer Join Light
                                       condition: tr.k=tl.k
                                       symbolKeyJoin: true
-                                        Conditional Filter filter: c=$0::int guard: c=$0::int
+                                        Filter filter: (c=$0::int unless null=$0::int)
                                             LatestByAllIndexed
                                                 Async index backward scan on: k workers: 2
                                                 Frame backward scan on: tl
@@ -936,7 +963,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                                 Frame forward scan on: tr
                             """);
 
-            // Serial Conditional Filter over JIT-compiled subquery base
+            // the filtered branch runs the conjunct in the JIT-compiled filter of the sub-query
             bindVariableService.clear();
             bindVariableService.setInt(0, 0);
             assertQuery(
@@ -949,8 +976,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 Filter filter: sub.k=$0::int
                                     Hash Right Outer Join Light
                                       condition: t2.k=sub.k
-                                        Conditional Filter filter: k=$0::int guard: k=$0::int
-                                            SelectedRecord
+                                        SelectedRecord
+                                            Conditional Filter guard: null=$0::int
+                                                Async JIT Filter workers: 1
+                                                  filter: (0<c and k=$0::int)
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t0
                                                 Async JIT Filter workers: 1
                                                   filter: 0<c
                                                     PageFrame
@@ -2873,20 +2905,29 @@ public class ExplainPlanTest extends AbstractCairoTest {
         });
     }
 
-    @Test // FIXME:  abs(a2+1) = abs(b2) should be applied as left join filter  !
+    @Test
     public void testFullJoinWithEqualityAndExpressionsAhdWhere1() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table taba (a1 int, a2 long)");
             execute("create table tabb (b1 int, b2 long)");
-            String[] joinTypes = {"LEFT", "RIGHT", "FULL"};
-            String[] joinFactoryTypes = {"Hash Left Outer Join Light", "Hash Right Outer Join Light", "Hash Full Outer Join Light"};
-
-            for (int i = 0; i < joinTypes.length; i++) {
-                String joinType = joinTypes[i];
-                String factoryType = joinFactoryTypes[i];
+            // a1 + 10 < b1 - 10 drops each row the outer join NULL-extends, whichever side holds NULL, so every
+            // outer join runs as the INNER join does, which reads the keys a1 and a2 as b1 and b2
+            for (String joinType : new String[]{"LEFT", "RIGHT", "FULL", "INNER"}) {
                 assertQuery("select * from taba " + joinType + " join tabb on a1=b1  and a2=b2 and abs(a2+1) = abs(b2) " + "where a1+10 < b1 - 10")
                         .noLeakCheck()
-                        .assertsPlan("SelectedRecord\n" + "    Filter filter: taba.a1+10<tabb.b1-10\n" + "        " + factoryType + "\n" + "          condition: b1=a1 and b2=a2\n" + "          filter: abs(taba.a2+1)=abs(tabb.b2)\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: taba\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tabb\n");
+                        .assertsPlan("""
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: b1=a1 and b2=a2
+                                      filter: (abs(tabb.b2+1)=abs(tabb.b2) and tabb.b1+10<tabb.b1-10)
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: taba
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tabb
+                                """);
             }
         });
     }
@@ -4338,22 +4379,22 @@ public class ExplainPlanTest extends AbstractCairoTest {
             execute("create table b ( i int, s2 string)");
 
             // b.i < a.i reads the master key a.i, which the join equates with b.i, so the join evaluates it on
-            // b.i; a.s1 = b.s2 reads a master column that is no key and stays after the join
+            // b.i; a.s1 = b.s2 equates a column of each input, so the join keys on it, as it does when the WHERE
+            // clause filters the join itself
             assertQuery("select s1, s2 from (select a.s1, b.s2, b.i, a.i  from a join b on i) where i < i1 and s1 = s2")
                     .noLeakCheck()
                     .assertsPlan("""
                             SelectedRecord
-                                Filter filter: a.s1=b.s2
-                                    Hash Join Light
-                                      condition: b.i=a.i
-                                      filter: b.i<b.i
+                                Hash Join Light
+                                  condition: b.i=a.i and b.s2=a.s1
+                                  filter: b.i<b.i
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: a
+                                    Hash
                                         PageFrame
                                             Row forward scan
-                                            Frame forward scan on: a
-                                        Hash
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: b
+                                            Frame forward scan on: b
                             """);
         });
     }
@@ -6348,19 +6389,19 @@ public class ExplainPlanTest extends AbstractCairoTest {
         });
     }
 
-    @Test // FIXME: join and where clause filters should be separated
+    @Test
     public void testLeftJoinWithEquality4() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table taba (a1 int, a2 long)");
             execute("create table tabb (b1 int, b2 long)");
 
+            // a1 > b2 drops each row the LEFT join NULL-extends, as its b2 is NULL, so the join runs as JOIN does
             assertQuery("select * from taba left join tabb on a1=b1  or a2=b2 where a1 > b2")
                     .noLeakCheck()
                     .assertsPlan("""
                             SelectedRecord
-                                Filter filter: tabb.b2<taba.a1
-                                    Nested Loop Left Join
-                                      filter: (taba.a1=tabb.b1 or taba.a2=tabb.b2)
+                                Filter filter: ((taba.a1=tabb.b1 or taba.a2=tabb.b2) and tabb.b2<taba.a1)
+                                    Cross Join
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: taba

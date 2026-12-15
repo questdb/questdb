@@ -357,18 +357,20 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                         .withPlanContaining("Hash Right Outer Join")
                         .returns(c[1]);
             }
+            // the INNER join keys the body by r.k = o.k, so the lateral join keys the outer rows by r.k
             assertQuery(lateral(BODY + " WHERE s > 0"))
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("Cross Join", "Hash Join")
-                    .withPlanNotContaining("Hash Right Outer Join")
+                    .withPlanContaining("condition: l.__qdb_outer_ref__0_k=o.k", "Hash Join Light", "filter: 0<s")
+                    .withPlanNotContaining("Cross Join", "Hash Right Outer Join")
                     .returns(TRADE_10);
         });
     }
 
     // A body that reads the designated timestamp of its rows. A window function, in the body, in a joined
-    // sub-query or in a branch of UNION ALL, and LATEST ON in a joined sub-query keep the decorrelated
-    // Cross Join and return the rows of the body. The output of a RIGHT join designates no timestamp,
+    // sub-query or in a branch of UNION ALL, and LATEST ON in a joined sub-query return the rows of the
+    // body. The reduced join keys the body by r.k = o.k, so the window function partitions its rows by
+    // that key, LATEST ON reads refunds once, and no branch cross joins the outer keys. The output of a RIGHT join designates no timestamp,
     // reduced or not, so twap(), an ASOF join after the RIGHT join and SAMPLE BY ... ALIGN TO FIRST
     // OBSERVATION, which the optimiser does not rewrite into GROUP BY, fail as the body does on its own,
     // where the INNER join to xs samples the timestamp of trades. sparkline() reads the order of the rows
@@ -381,7 +383,8 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                     + BODY + " WHERE t.id > 0) l ORDER BY 1, 2, 3")
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("Cross Join")
+                    .withPlanContaining("row_number() over (partition by [__qdb_outer_ref__0_k])", "condition: l.__qdb_outer_ref__0_k=o.k")
+                    .withPlanNotContaining("Cross Join")
                     .returns("""
                             id\ttid\trid\trn
                             1\t10\t100\t1
@@ -390,17 +393,20 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
             assertQuery(lateral("trades t RIGHT JOIN (SELECT id, k, row_number() OVER () rn FROM refunds) r ON t.x = r.k AND r.k = o.k WHERE t.id > 0"))
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("Cross Join")
+                    .withPlanContaining("condition: l.__qdb_outer_ref__0_k=o.k", "condition: r.k=t.x")
+                    .withPlanNotContaining("Cross Join")
                     .returns(BOTH_TRADES);
             assertQuery(lateral("trades t RIGHT JOIN (SELECT * FROM refunds LATEST ON ts PARTITION BY k) r ON t.x = r.k AND r.k = o.k WHERE t.id > 0"))
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("Cross Join")
+                    .withPlanContaining("LatestByAllFiltered", "condition: l.__qdb_outer_ref__0_k=o.k")
+                    .withPlanNotContaining("Cross Join")
                     .returns(BOTH_TRADES);
             assertQuery(lateral(BODY + " WHERE t.id > 0 UNION ALL SELECT k, (row_number() OVER ())::INT FROM xs WHERE k = o.k"))
                     .noLeakCheck()
                     .expectSize()
-                    .withPlanContaining("Cross Join")
+                    .withPlanContaining("Union All", "row_number() over (partition by [__qdb_outer_ref__0_1.__qdb_outer_ref__0_k])")
+                    .withPlanNotContaining("Cross Join")
                     .returns("""
                             id\ttid\trid
                             1\t1\t1
@@ -780,7 +786,8 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
 
     // Each RIGHT join reduces on its own. WHERE r.id > 0 drops the rows that the RIGHT join to xs
     // NULL-extends, as r is NULL in them, but not those that the RIGHT join to refunds NULL-extends, so
-    // the first keeps its rows and the second joins INNER.
+    // the first keeps its rows and the second joins INNER. xs reads no outer column, so the INNER join
+    // reads xs once, keyed by x.k alone, as no row of xs has to be kept for each outer row.
     @Test
     public void testReducesTheLastOfTwoRightJoinsWhenTheFirstKeepsItsRows() throws Exception {
         assertMemoryLeak(() -> {
@@ -800,8 +807,8 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                                             Frame forward scan on: orders
                                         Hash
                                             SelectedRecord
-                                                Hash Join
-                                                  condition: x.k=r.k and __qdb_outer_ref__0_k=__qdb_outer_ref__0_k
+                                                Hash Join Light
+                                                  condition: x.k=r.k
                                                     Hash Right Outer Join
                                                       condition: r.k=t.x
                                                       filter: r.k=r."__qdb_outer_ref__0.__qdb_outer_ref__0_k"
@@ -822,18 +829,9 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
                                                                         Row forward scan
                                                                         Frame forward scan on: orders
                                                     Hash
-                                                        Cross Join
-                                                            PageFrame
-                                                                Row forward scan
-                                                                Frame forward scan on: xs
-                                                            SelectedRecord
-                                                                (Shared)
-                                                                    GroupBy vectorized: true workers: 1
-                                                                      keys: [k]
-                                                                      values: [count(*)]
-                                                                        PageFrame
-                                                                            Row forward scan
-                                                                            Frame forward scan on: orders
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: xs
                             """)
                     .returns("""
                             id\ttid\trid\tv

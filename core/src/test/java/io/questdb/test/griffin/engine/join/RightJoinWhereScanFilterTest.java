@@ -1691,7 +1691,8 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     {"t0 RIGHT JOIN t1 ON t1.k > t0.k", "t0.c = 1", ""},
                     {"t0 FULL JOIN t1 ON t1.k > t0.k", "t0.c = 1 AND t1.k = 5", ""},
                     {"t0 LEFT JOIN t1 ON t1.k > t0.k", "t1.k = 5", ""},
-                    {"t0 LEFT JOIN t1 ON true", "t0.c = 1", "Cross"},
+                    // the conjunct reads t0 alone, and the join keeps each row of t0 when t1 is empty
+                    {"t0 LEFT JOIN t1 ON true", "t0.c = 1", "Left"},
                     {"t0 LEFT JOIN t1 ON true", "t1.k = 1", ""},
                     {"t0 RIGHT JOIN t1 ON true", "t0.c = 1", ""},
                     {"t0 FULL JOIN t1 ON true", "t0.c = 1 AND t1.k = 1", ""},

@@ -257,21 +257,24 @@ public class JoinScanLimitTest extends AbstractCairoTest {
 
     @Test
     public void testLeftJoinsWithWhereOnJoinedTable() throws Exception {
-        // A conjunct on w that a NULL fails makes the join an INNER join; any other filters after the join, which
-        // NULL-extends the rows of t that match nothing. OR makes the ON clause non-equi, so the LEFT join runs as
-        // a nested loop, and w.k + 1_000 matches no row.
+        // A conjunct on w that a NULL fails makes the join an INNER join, coalesce(w.k, 0) > 0 too; any other
+        // filters after the join, which NULL-extends the rows of t that match nothing: coalesce(w.k, t.k - 100) > 0
+        // may pass such a row, as no t.k exceeds 100 it passes none. OR makes the ON clause non-equi, so the LEFT
+        // join runs as a nested loop, and w.k + 1_000 matches no row.
         assertMemoryLeak(() -> {
             createTables();
             final String crossJoin = "SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k OR t.k = w.k + 1_000 WHERE t.x > 1 AND w.k > 0";
-            final String nestedLoop = "SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k OR t.k = w.k + 1_000 WHERE t.x > 1 AND coalesce(w.k, 0) > 0";
-            final String hashJoin = "SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k WHERE t.x > 1 AND coalesce(w.k, 0) > 0";
+            final String coalesceCrossJoin = "SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k OR t.k = w.k + 1_000 WHERE t.x > 1 AND coalesce(w.k, 0) > 0";
+            final String nestedLoop = "SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k OR t.k = w.k + 1_000 WHERE t.x > 1 AND coalesce(w.k, t.k - 100) > 0";
+            final String hashJoin = "SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k WHERE t.x > 1 AND coalesce(w.k, t.k - 100) > 0";
             final String notNull = "SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k WHERE t.x > 1 AND w.k IS NOT NULL";
             final String impliedKey = "SELECT t.id, w.k FROM t LEFT JOIN w ON w.k > 0 WHERE t.x > 1 AND t.k = w.k";
-            for (String sql : new String[]{LEFT_WHERE_W, crossJoin, nestedLoop, hashJoin, notNull, impliedKey}) {
+            for (String sql : new String[]{LEFT_WHERE_W, crossJoin, coalesceCrossJoin, nestedLoop, hashJoin, notNull, impliedKey}) {
                 assertWhereLimits(sql, HEADER, ROWS);
                 assertNoScanLimit(sql + " LIMIT 2", "filter: 1<x");
             }
             assertLastRowsRead(crossJoin + " LIMIT -2", 2, "Cross Join");
+            assertLastRowsRead(coalesceCrossJoin + " LIMIT -2", 2, "Cross Join");
             assertLastRowsRead(nestedLoop + " LIMIT -2", 2, "Nested Loop Left Join");
             assertLastRowsRead(hashJoin + " LIMIT -2", 2, "Hash Left Outer Join Light");
             assertLastRowsRead(impliedKey + " LIMIT -2", 2, "Left");

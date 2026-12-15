@@ -5752,6 +5752,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
     public void testCrossJoinWithClause() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE customers (customerId INT, name STRING, age BYTE)");
+            // the first 10 rows of the CROSS join read at most 10 rows of either input
             assertQuery("with cust as (customers where name ~ 'X') select * from cust c cross join cust c1 where c1.age = 30  limit 10")
                     .noLeakCheck()
                     .assertsPlan("""
@@ -5759,6 +5760,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                 SelectedRecord
                                     Cross Join
                                         Async Filter workers: 1
+                                          limit: 10
                                           filter: name ~ X
                                             PageFrame
                                                 Row forward scan
