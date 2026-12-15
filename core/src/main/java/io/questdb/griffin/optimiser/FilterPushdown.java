@@ -176,8 +176,8 @@ final class FilterPushdown implements OptimiserPass {
             final JoinInput step = walkedJoin.getInputs().getQuick(source);
             final int position = walkedJoin.getOrderedInputs().indexOf(step);
             readPosition = readPosition == NO_POSITION || readPosition == position ? position : MIXED_POSITIONS;
-            // The outer step before an OUTER CROSS step NULL-extends its columns as those of its own master.
-            lastNullingPosition = Math.max(lastNullingPosition, step.getJoinType() == JoinKind.OUTER_CROSS ? position - 2 : position);
+            // The outer step before an OUTER CROSS or OUTER LEFT step NULL-extends its columns as those of its own master.
+            lastNullingPosition = Math.max(lastNullingPosition, step.getJoinType().isMasterNullExtensionRead() ? position - 2 : position);
         }
         return TreeWalk.CONTINUE;
     };
@@ -763,6 +763,16 @@ final class FilterPushdown implements OptimiserPass {
             if (source >= 0 && isTransitiveFactSafe(join, source, isMasterNulled, predicate, -1)) {
                 deriveTransitiveFilters(join, predicate);
             }
+        }
+    }
+
+    /**
+     * Filters the rows a step joins with its ON residual once the step NULL-extends neither input.
+     */
+    private void filterReducedStep(JoinInput step) throws SqlException {
+        if (!step.getJoinType().isOuter() && step.getOnResidual() != null) {
+            step.setPostJoinFilter(context.getRewriter().combineConjunction(step.getOnResidual(), step.getPostJoinFilter(), step.getPosition()));
+            step.setOnResidual(null);
         }
     }
 
@@ -1503,14 +1513,18 @@ final class FilterPushdown implements OptimiserPass {
                 step.dropSlaveNullExtension();
             } else {
                 step.dropMasterNullExtension();
-                if (i + 1 < ordered.size() && ordered.getQuick(i + 1).getJoinType() == JoinKind.OUTER_CROSS) {
-                    ordered.getQuick(i + 1).setJoinType(JoinKind.CROSS);
+                final JoinInput next = i + 1 < ordered.size() ? ordered.getQuick(i + 1) : null;
+                if (next != null && next.getJoinType() == JoinKind.OUTER_CROSS) {
+                    next.setJoinType(JoinKind.CROSS);
+                } else if (next != null && next.getJoinType() == JoinKind.OUTER_LEFT) {
+                    next.setJoinType(JoinKind.LEFT_OUTER);
+                    if (i + 1 == readPosition) {
+                        next.dropSlaveNullExtension();
+                        filterReducedStep(next);
+                    }
                 }
             }
-            if (!step.getJoinType().isOuter() && step.getOnResidual() != null) {
-                step.setPostJoinFilter(context.getRewriter().combineConjunction(step.getOnResidual(), step.getPostJoinFilter(), step.getPosition()));
-                step.setOnResidual(null);
-            }
+            filterReducedStep(step);
         }
         return isReduced;
     }
