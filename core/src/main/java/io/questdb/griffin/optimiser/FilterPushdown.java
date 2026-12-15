@@ -273,17 +273,16 @@ final class FilterPushdown implements OptimiserPass {
     }
 
     /**
-     * Reduces the outer steps of the join whose NULL-extended rows {@code filter}, the predicate of a filter over the
-     * join, or a later step of the join drops, see {@link #reduceOuterJoins(JoinPlan, BoundExpression, int, int)}, and
-     * moves no filter.
+     * Reduces the steps of the join whose NULL-extended rows {@code filter}, the predicate of a filter over the join, or
+     * a later step of the join drops, see {@link #reduceSteps}, and moves no filter.
      */
     void reduceOuterJoins(JoinPlan join, @Nullable BoundExpression filter) throws SqlException {
-        final int firstOuter = firstOuterStep(join.getOrderedInputs());
-        if (firstOuter > -1) {
+        final int firstReducible = firstReducibleStep(join);
+        if (firstReducible > -1) {
             if (filter != null) {
-                reduceOuterJoins(join, filter, join.getOrderedInputs().size() - 1, firstOuter);
+                reduceSteps(join, filter, join.getOrderedInputs().size() - 1, firstReducible);
             }
-            reduceStepOuterJoins(join, firstOuter);
+            reduceFilteredSteps(join, firstReducible);
         }
     }
 

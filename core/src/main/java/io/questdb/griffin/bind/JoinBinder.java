@@ -420,6 +420,16 @@ final class JoinBinder implements Mutable {
     }
 
     /**
+     * Appends the conjuncts of the expression that {@link #isOuterKey} does not accept to the conjunction {@code prefix}.
+     */
+    private ExpressionNode appendNonOuterKeys(ExpressionNode prefix, ExpressionNode expression, JoinPlan join, JoinInput slave) {
+        if (expression.isAnd()) {
+            return appendNonOuterKeys(appendNonOuterKeys(prefix, expression.lhs, join, slave), expression.rhs, join, slave);
+        }
+        return isOuterKey(expression, join, slave) ? prefix : appendJoinConjuncts(prefix, expression);
+    }
+
+    /**
      * Binds the inputs of the later comma group from {@code lo} to {@code hi}, which has a RIGHT, FULL or SPLICE
      * join, then nests the group as one CROSS input of the join, since a comma binds looser than JOIN, unless an ON
      * clause of the group reads a column of an input before the group: the group's inputs then join the join
@@ -715,7 +725,8 @@ final class JoinBinder implements Mutable {
     /**
      * Binds the ON residual of the barrier input {@code input}, {@code slave}: the conjuncts of its ON clause that no
      * key implements, then the equalities of its keys that {@link JoinKeyRules#demoteUnkeyableJoinKeys} turned into conjuncts of the
-     * residual, which {@link #onKeyEqualities} holds from {@code onKeyBase} on.
+     * residual, which {@link #onKeyEqualities} holds from {@code onKeyBase} on. An ASOF or LT step has no residual: the
+     * conjuncts that {@link #isOuterKey} accepts filter its input instead.
      */
     private void bindJoinOnResidual(ExpressionNode onFilter, JoinPlan join, JoinInput slave, QueryModel source,
                                     int input, int onKeyBase, SqlExecutionContext executionContext) throws SqlException {
@@ -729,9 +740,13 @@ final class JoinBinder implements Mutable {
                 if (hasPrecedingMasterNullingJoin(join, slave)) {
                     throw SqlException.$(slave.getPosition(), "left side of time series join has no timestamp");
                 }
-                onFilter = appendJoinConjuncts(null, onFilter);
-                throw SqlException.$(onFilter.position, "unsupported ").put(joinType == JoinKind.ASOF ? "ASOF" : "LT")
-                        .put(" join expression [expr='").put(onFilter).put("']");
+                final ExpressionNode unsupported = appendNonOuterKeys(null, onFilter, join, slave);
+                if (unsupported != null) {
+                    throw SqlException.$(unsupported.position, "unsupported ").put(joinType == JoinKind.ASOF ? "ASOF" : "LT")
+                            .put(" join expression [expr='").put(unsupported).put("']");
+                }
+                final BoundExpression outerKeys = bindJoinConjunct(onFilter, onFilter, hasKeyConjuncts, join, source, input, input, executionContext);
+                slave.setInput(ctx.planNodes.filters.next().of(slave.getInput(), outerKeys, outerKeys.getPosition()));
             } else {
                 validateOuterJoinColumns(onFilter, join.getOutput());
                 residual = bindJoinConjunct(onFilter, onFilter, hasKeyConjuncts, join, source, -1, input, executionContext);
@@ -1377,6 +1392,22 @@ final class JoinBinder implements Mutable {
 
     private boolean isOuterColumn(ExpressionNode literal, int index) {
         return index == -1 && ctx.functionBinder.isOuterScopeColumn(literal);
+    }
+
+    /**
+     * Whether the expression equates a column of the slave with a column that the enclosing query of a LATERAL join
+     * resolves. The latter holds one value for every row of the join, so the equality picks the rows of the slave that
+     * an ASOF or LT step searches, as a key on that value would.
+     */
+    private boolean isOuterKey(ExpressionNode expression, JoinPlan join, JoinInput slave) {
+        if (!isLiteralEquality(expression)) {
+            return false;
+        }
+        final OutputSchema output = join.getOutput();
+        final int left = FunctionBinder.findColumn(expression.lhs, output, null);
+        final int right = FunctionBinder.findColumn(expression.rhs, output, null);
+        final int index = isOuterColumn(expression.rhs, right) ? left : isOuterColumn(expression.lhs, left) ? right : -1;
+        return index > -1 && slave.getSourceOutput().getColumnIndexById(output.getColumnId(index)) > -1;
     }
 
     private boolean isPostJoinFilterReference(ExpressionNode expression, JoinPlan join, int origin) {

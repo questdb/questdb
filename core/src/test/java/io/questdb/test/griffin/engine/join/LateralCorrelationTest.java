@@ -8112,6 +8112,81 @@ public class LateralCorrelationTest extends AbstractCairoTest {
         });
     }
 
+    /**
+     * An ASOF or LT join in a body searches the rows of its right side that an outer column picks, as if the body
+     * joined a sub-query that filters them by the value.
+     */
+    @Test
+    public void testTemporalJoinKeyedByOuterColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT, m INT)");
+            execute("CREATE TABLE q (ts TIMESTAMP, a INT, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE p (ts TIMESTAMP, c INT, w INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO o VALUES (1, 1, 100), (2, 2, 200), (3, 1, 0), (4, NULL, 0)");
+            execute("""
+                    INSERT INTO q VALUES
+                    ('2024-01-01T01:00:00.000000Z', 1, 5),
+                    ('2024-01-01T02:00:00.000000Z', 2, 15),
+                    ('2024-01-01T05:00:00.000000Z', 1, 35),
+                    ('2024-01-01T06:00:00.000000Z', NULL, 45)
+                    """);
+            execute("""
+                    INSERT INTO p VALUES
+                    ('2024-01-01T00:00:00.000000Z', 1, 100),
+                    ('2024-01-01T02:00:00.000000Z', 2, 200),
+                    ('2024-01-01T04:30:00.000000Z', 1, 300),
+                    ('2024-01-01T05:30:00.000000Z', NULL, 400)
+                    """);
+            assertQuery("SELECT o.id, l.v, l.w FROM o JOIN LATERAL (SELECT q.v, p.w FROM q ASOF JOIN p ON p.c = o.k) l ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .withPlanContaining("AsOf Join Fast")
+                    .expectSize()
+                    .returns("""
+                            id\tv\tw
+                            1\t5\t100
+                            1\t15\t100
+                            1\t35\t300
+                            1\t45\t300
+                            2\t5\tnull
+                            2\t15\t200
+                            2\t35\t200
+                            2\t45\t200
+                            3\t5\t100
+                            3\t15\t100
+                            3\t35\t300
+                            3\t45\t300
+                            4\t5\tnull
+                            4\t15\tnull
+                            4\t35\tnull
+                            4\t45\t400
+                            """);
+            final String[][] outers = {{"1", "1", "100"}, {"2", "2", "200"}, {"3", "1", "0"}, {"4", "NULL", "0"}};
+            // the join, its ON clause, and the filter over p that stands for the conjuncts on outer columns
+            final String[][] cases = {
+                    {"LT", "o.k = p.c", "c = {k}", ""},
+                    {"ASOF", "p.c = q.a AND p.c = o.k", "c = {k}", " ON p.c = q.a"},
+                    {"LT", "p.w = o.m AND p.c = o.k", "w = {m} AND c = {k}", ""},
+                    {"ASOF", "p.c = o.k TOLERANCE 1h", "c = {k}", " TOLERANCE 1h"},
+            };
+            for (String[] c : cases) {
+                final StringBuilder reference = new StringBuilder();
+                for (String[] outer : outers) {
+                    reference.append(reference.isEmpty() ? "" : " UNION ALL ").append("SELECT ").append(outer[0]).append(" id, v, w FROM (SELECT q.v, p.w FROM q ")
+                            .append(c[0]).append(" JOIN (SELECT * FROM p WHERE ").append(c[2].replace("{k}", outer[1] + "::INT").replace("{m}", outer[2]))
+                            .append(") p").append(c[3]).append(')');
+                }
+                assertSqlCursors(
+                        "(" + reference + ") ORDER BY 1, 2",
+                        "SELECT o.id, l.v, l.w FROM o JOIN LATERAL (SELECT q.v, p.w FROM q " + c[0] + " JOIN p ON " + c[1] + ") l ORDER BY 1, 2"
+                );
+            }
+            // no other condition on an outer column picks the rows of p as a key does
+            final String body = "SELECT o.id FROM o JOIN LATERAL (SELECT q.v, p.w FROM q ASOF JOIN p ON ";
+            assertException(body + "p.c = o.k AND p.w > o.m) l", body.length() + 18, "unsupported ASOF join expression [expr='p.w > o.m']");
+            assertException(body + "q.a = o.k) l", body.length() + 4, "unsupported ASOF join expression [expr='q.a = o.k']");
+        });
+    }
+
     private void assertBodyPerOuterRow(String body, int scanCount) throws Exception {
         assertBodyPerOuterRow(body, scanCount, scanCount);
     }
