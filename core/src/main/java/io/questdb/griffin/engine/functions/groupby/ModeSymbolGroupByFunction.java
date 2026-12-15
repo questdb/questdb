@@ -28,6 +28,7 @@ package io.questdb.griffin.engine.functions.groupby;
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.SymbolMapReaderImpl;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.NullIncludingSymbolTable;
@@ -43,6 +44,7 @@ import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.groupby.GroupByAllocator;
 import io.questdb.griffin.engine.groupby.GroupByLongLongHashMap;
+import io.questdb.std.Misc;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -53,10 +55,17 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
     private final GroupByLongLongHashMap mapA;
     private final GroupByLongLongHashMap mapB;
     private final NullIncludingSymbolTable.Slot staticSymbolTable = new NullIncludingSymbolTable.Slot();
+    // The argument that minted the keys the maps count: this function's own, or the primary's for a
+    // shared instance, see initSharedFrom().
+    private SymbolFunction keyArg;
+    // A shared instance's view of the primary argument's keys, so that it does not rebind the values
+    // the primary returns; null for any other instance.
+    private SymbolTable symbolTable;
     private int valueIndex;
 
     public ModeSymbolGroupByFunction(@NotNull CairoConfiguration configuration, @NotNull SymbolFunction arg) {
         this.arg = arg;
+        this.keyArg = arg;
         int initialCapacity = 4;
         double loadFactor = configuration.getSqlFastMapLoadFactor();
         mapA = new GroupByLongLongHashMap(initialCapacity, loadFactor, LONG_NULL, LONG_NULL);
@@ -73,6 +82,7 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
     public void close() {
         UnaryFunction.super.close();
         staticSymbolTable.clear();
+        symbolTable = Misc.freeIfCloseable(symbolTable);
     }
 
     @Override
@@ -139,17 +149,17 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
     @Override
     public @Nullable StaticSymbolTable getStaticSymbolTable() {
         // Empty windows, empty aggregates and SAMPLE BY FILL(NULL) synthesize NULL even when the source has none.
-        return staticSymbolTable.getOrWrap(arg.getStaticSymbolTable());
+        return staticSymbolTable.getOrWrap(keyArg.getStaticSymbolTable());
     }
 
     @Override
     public CharSequence getSymbol(Record rec) {
-        return arg.valueOf(getInt(rec));
+        return valueOf(getInt(rec));
     }
 
     @Override
     public CharSequence getSymbolB(Record rec) {
-        return arg.valueBOf(getInt(rec));
+        return valueBOf(getInt(rec));
     }
 
     @Override
@@ -160,6 +170,22 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
     @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         arg.init(symbolTableSource, executionContext);
+        // A shared instance opens after its primary, so the primary's argument holds the keys of this execution.
+        if (keyArg != arg && (!keyArg.isSymbolTableStatic() || !SymbolMapReaderImpl.isViewOfSameReader(symbolTable, keyArg.getStaticSymbolTable()))) {
+            symbolTable = Misc.freeIfCloseable(symbolTable);
+            symbolTable = keyArg.newSymbolTable();
+        }
+    }
+
+    /**
+     * The maps count the keys the primary's argument minted, which the shared instance's own argument resolves only
+     * while both read one static symbol table: a cast to SYMBOL mints keys in each instance. The shared instance
+     * therefore resolves them through the primary's argument.
+     */
+    @Override
+    public void initSharedFrom(GroupByFunction primary) {
+        GroupByFunction.super.initSharedFrom(primary);
+        keyArg = ((ModeSymbolGroupByFunction) primary).arg;
     }
 
     @Override
@@ -180,7 +206,7 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
 
     @Override
     public boolean isSymbolTableStatic() {
-        return arg.isSymbolTableStatic();
+        return keyArg.isSymbolTableStatic();
     }
 
     @Override
@@ -212,8 +238,8 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
         // Delegate, the way valueOf() below does - the values are the argument's, not this
         // function's. Returning "this" handed the caller something it can free, and freeing it
         // closed the argument this function is still reading through.
-        final SymbolTable table = arg.newSymbolTable();
-        return arg.isSymbolTableStatic() ? NullIncludingSymbolTable.wrapOwned(table, false) : table;
+        final SymbolTable table = keyArg.newSymbolTable();
+        return keyArg.isSymbolTableStatic() ? NullIncludingSymbolTable.wrapOwned(table, false) : table;
     }
 
     @Override
@@ -257,11 +283,11 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
 
     @Override
     public CharSequence valueBOf(int key) {
-        return arg.valueBOf(key);
+        return symbolTable != null ? symbolTable.valueBOf(key) : keyArg.valueBOf(key);
     }
 
     @Override
     public CharSequence valueOf(int key) {
-        return arg.valueOf(key);
+        return symbolTable != null ? symbolTable.valueOf(key) : keyArg.valueOf(key);
     }
 }

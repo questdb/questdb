@@ -25,15 +25,14 @@
 package io.questdb.test.jit;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.sql.Function;
-import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.cairo.sql.SymbolTable;
-import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.SqlCompilerImpl;
@@ -68,7 +67,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
 import static io.questdb.jit.CompiledFilterIRSerializer.*;
 
 public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
@@ -3656,12 +3654,9 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         // Each stream is planted by hand, as in the tests above: what these pin is what the
         // BACKENDS harmonise, which the emitter's current output does not enumerate.
         assertMemoryLeak(() -> {
-            try (
-                    MemoryCARW ir = Vm.getCARWInstance(2_048, 1, MemoryTag.NATIVE_JIT);
-                    PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, ORDER_ASC)
-            ) {
+            try (MemoryCARW ir = Vm.getCARWInstance(2_048, 1, MemoryTag.NATIVE_JIT)) {
                 serializer.clear();
-                serializer.of(ir, sqlExecutionContext, metadata, null, cursor, bindVarFunctions);
+                serializer.of(ir, sqlExecutionContext, metadata, null, bindVarFunctions);
 
                 // A 16-byte operand - data_type_t::i128, what a UUID or LONG128 column reads as -
                 // beside an eight-byte one. The walk counts only a NARROW INT beside an i64, and
@@ -3836,18 +3831,11 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
 
     @Test
     public void testSymbolConstantWithoutSymbolTableDeclines() throws Exception {
-        // a page frame cursor can serve no symbol table for a column, and the filter then has no key to compare
-        final SymbolTableSource noSymbolTables = new SymbolTableSource() {
-            @Override
-            public SymbolTable getSymbolTable(int columnIndex) {
-                return null;
-            }
-
-            @Override
-            public SymbolTable newSymbolTable(int columnIndex) {
-                return null;
-            }
-        };
+        // a factory can serve no static symbol table for a column, and the filter then has no key to compare
+        final GenericRecordMetadata noSymbolTables = new GenericRecordMetadata();
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            noSymbolTables.add(TableColumnMetadata.passThroughOf(metadata.getColumnMetadata(i), metadata.getColumnName(i), metadata.getColumnType(i), false));
+        }
         final String filter = "asymbol = '" + KNOWN_SYMBOL_1 + "'";
         try {
             serialize(noSymbolTables, filter);
@@ -3861,9 +3849,7 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
 
     @Test
     public void testSymbolConstantWithSymbolTableOfEveryColumn() throws Exception {
-        // A LATEST BY filter runs on the cursor of a table reader, which serves the symbol table of every SYMBOL
-        // column, and its compile passes no symbol table source.
-        serialize(null, "asymbol = '" + KNOWN_SYMBOL_1 + "' or anothersymbol = '" + KNOWN_SYMBOL_2 + "'");
+        serialize("asymbol = '" + KNOWN_SYMBOL_1 + "' or anothersymbol = '" + KNOWN_SYMBOL_2 + "'");
         assertIR("(i32 :0)(i32 anothersymbol)(=)(i32 :1)(i32 asymbol)(=)(||)(ret)");
 
         Assert.assertEquals(2, bindVarFunctions.size());
@@ -4149,12 +4135,9 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         // jitIRMem in a finally, so a filter this very check REJECTED leaves its offending IR in
         // the buffer for the next query to serialize over.
         assertMemoryLeak(() -> {
-            try (
-                    MemoryCARW ir = Vm.getCARWInstance(2_048, 1, MemoryTag.NATIVE_JIT);
-                    PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, ORDER_ASC)
-            ) {
+            try (MemoryCARW ir = Vm.getCARWInstance(2_048, 1, MemoryTag.NATIVE_JIT)) {
                 serializer.clear();
-                serializer.of(ir, sqlExecutionContext, metadata, null, cursor, bindVarFunctions);
+                serializer.of(ir, sqlExecutionContext, metadata, null, bindVarFunctions);
 
                 // Round one, the var-size arm. The LONGER filter carries a STRING header under an
                 // ordering operator - what `astring > 'a'` would serialize to - so the check
@@ -4501,12 +4484,9 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         // is planted by hand, as testVarSizeHeaderCheckStopsAtAppendOffsetOverReusedMemory plants
         // one for the sibling walk.
         assertMemoryLeak(() -> {
-            try (
-                    MemoryCARW ir = Vm.getCARWInstance(2_048, 1, MemoryTag.NATIVE_JIT);
-                    PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, ORDER_ASC)
-            ) {
+            try (MemoryCARW ir = Vm.getCARWInstance(2_048, 1, MemoryTag.NATIVE_JIT)) {
                 serializer.clear();
-                serializer.of(ir, sqlExecutionContext, metadata, null, cursor, bindVarFunctions);
+                serializer.of(ir, sqlExecutionContext, metadata, null, bindVarFunctions);
 
                 // The LONGER filter: a harmonised pairing, then an unharmonised one, then its RET.
                 // Only the second pairing sits past the shorter filter's append offset, so it is
@@ -4832,12 +4812,9 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         serializer.clear();
         bindVarFunctions.clear();
 
-        try (
-                SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
-                PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, ORDER_ASC)
-        ) {
+        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
             final FilterPlan filter = JitFilterBinding.bind(compiler, sqlExecutionContext, "x", seq);
-            return serializer.of(irMemory, sqlExecutionContext, metadata, filter.getChild().getOutput(), cursor, bindVarFunctions)
+            return serializer.of(irMemory, sqlExecutionContext, metadata, filter.getChild().getOutput(), bindVarFunctions)
                     .serialize(filter.getPredicate(), isScalar, isDebug, hasNullChecks);
         }
     }
@@ -4846,13 +4823,13 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         serialize(seq, false, false, true);
     }
 
-    private void serialize(SymbolTableSource symbolTableSource, CharSequence seq) throws SqlException {
+    private void serialize(RecordMetadata metadata, CharSequence seq) throws SqlException {
         irMemory.truncate();
         serializer.clear();
         bindVarFunctions.clear();
         try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
             final FilterPlan filter = JitFilterBinding.bind(compiler, sqlExecutionContext, "x", seq);
-            serializer.of(irMemory, sqlExecutionContext, metadata, filter.getChild().getOutput(), symbolTableSource, bindVarFunctions)
+            serializer.of(irMemory, sqlExecutionContext, metadata, filter.getChild().getOutput(), bindVarFunctions)
                     .serialize(filter.getPredicate(), false, false, true);
         }
     }
@@ -4862,17 +4839,14 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         irMemory.truncate();
         serializer.clear();
         bindVarFunctions.clear();
-        try (
-                SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
-                PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, ORDER_ASC)
-        ) {
+        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
             final FilterPlan filter = JitFilterBinding.bind(compiler, sqlExecutionContext, "x", sql);
             final OutputSchema input = filter.getChild().getOutput();
             final FunctionExpression call = (FunctionExpression) filter.getPredicate();
             final ObjList<BoundExpression> args = new ObjList<>(call.getArguments());
             args.setQuick(index, argument.apply(input));
             final FunctionExpression predicate = new FunctionExpression().of(call, args, call.getFunctionFlags());
-            serializer.of(irMemory, sqlExecutionContext, metadata, input, cursor, bindVarFunctions)
+            serializer.of(irMemory, sqlExecutionContext, metadata, input, bindVarFunctions)
                     .serialize(predicate, false, false, true);
         }
     }

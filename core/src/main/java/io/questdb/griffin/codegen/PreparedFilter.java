@@ -108,10 +108,6 @@ final class PreparedFilter implements Closeable {
         return columns;
     }
 
-    CompiledCountOnlyFilter getCompiledCountOnlyFilter() {
-        return compiledCountOnlyFilter;
-    }
-
     CompiledFilter getCompiledFilter() {
         return compiledFilter;
     }

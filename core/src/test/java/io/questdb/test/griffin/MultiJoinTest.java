@@ -134,8 +134,9 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: a
-                                                    Hash Right Outer Join Light
-                                                      condition: c.x=b.x
+                                                    Materialize
+                                                        Hash Right Outer Join Light
+                                                          condition: c.x=b.x
                             """)
                     .returns("""
                             ax	bx	cx	dx	qx
@@ -173,6 +174,199 @@ public class MultiJoinTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM ta CROSS JOIN tb SPLICE JOIN tc ON tc.k = ta.k")
                     .noLeakCheck()
                     .fails(31, "left side of splice join doesn't support random access");
+        });
+    }
+
+    @Test
+    public void testCommaGroupNestedJoinCachesOnlyStableSlave() throws Exception {
+        assertMemoryLeak(() -> {
+            createCommaGroupTables();
+            // the cross join rewinds the nested join for each row of a, and caches it when it yields the same rows
+            // on every rewind, whether the GROUP BY under it runs in parallel or not
+            final boolean wasParallel = sqlExecutionContext.isParallelGroupByEnabled();
+            try {
+                for (boolean isParallel : new boolean[]{true, false}) {
+                    sqlExecutionContext.setParallelGroupByEnabled(isParallel);
+                    assertQuery("SELECT * FROM a, (SELECT x, count() n FROM b GROUP BY x) b FULL JOIN c ON c.x = b.x ORDER BY 1, 4")
+                            .noLeakCheck()
+                            .withPlanContaining("Materialize\n")
+                            .returns("""
+                                    x\tx1\tn\tx2
+                                    1\t3\t1\tnull
+                                    1\t1\t1\t1
+                                    1\tnull\tnull\t2
+                                    1\tnull\tnull\t4
+                                    2\t3\t1\tnull
+                                    2\t1\t1\t1
+                                    2\tnull\tnull\t2
+                                    2\tnull\tnull\t4
+                                    """);
+                }
+            } finally {
+                sqlExecutionContext.setParallelGroupByEnabled(wasParallel);
+            }
+            // an INNER or LEFT nested join may lead, so the join reads it once and rewinds a instead
+            assertQuery("SELECT * FROM a, b JOIN c ON c.x = b.x")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("Materialize")
+                    .withPlanContaining("""
+                                Cross Join
+                                    Hash Join Light
+                            """)
+                    .returns("""
+                            x\tx1\tx2
+                            1\t1\t1
+                            2\t1\t1
+                            """);
+            assertQuery("SELECT * FROM a, b LEFT JOIN c ON c.x = b.x")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanNotContaining("Materialize")
+                    .withPlanContaining("""
+                                Cross Join
+                                    Hash Left Outer Join Light
+                            """)
+                    .returns("""
+                            x\tx1\tx2
+                            1\t1\t1
+                            2\t1\t1
+                            1\t3\tnull
+                            2\t3\tnull
+                            """);
+            // behind a first input that must stay first, the cross join rewinds the INNER nested join, and caches it
+            assertQuery("SELECT * FROM (SELECT x FROM a WHERE rnd_int(0, 1, 0) >= 0) a, b JOIN c ON c.x = b.x ORDER BY 1")
+                    .noLeakCheck()
+                    .withPlanContaining("""
+                                        Materialize
+                                            Hash Join Light
+                            """)
+                    .returns("""
+                            x\tx1\tx2
+                            1\t1\t1
+                            2\t1\t1
+                            """);
+            // a LEFT join stays in the nested join when a FULL join follows it
+            assertQuery("SELECT * FROM a, b LEFT JOIN c ON c.x = b.x FULL JOIN d ON d.x = b.x ORDER BY 1, 2, 4")
+                    .noLeakCheck()
+                    .withPlanContaining("""
+                                        Materialize
+                                            Hash Full Outer Join Light
+                                              condition: d.x=b.x
+                                                Hash Left Outer Join Light
+                            """)
+                    .returns("""
+                            x\tx1\tx2\tx3
+                            1\tnull\tnull\t2
+                            1\tnull\tnull\t5
+                            1\t1\t1\tnull
+                            1\t3\tnull\tnull
+                            2\tnull\tnull\t2
+                            2\tnull\tnull\t5
+                            2\t1\t1\tnull
+                            2\t3\tnull\tnull
+                            """);
+            // the gate of the RIGHT join's master and the outer cross join that publishes it both sit in the cache,
+            // which builds them once from inputs that yield the same rows on every evaluation
+            final String gated = """
+                    px\tx\tx1\tx2
+                    1\t1\t1\t1
+                    1\t1\t2\t1
+                    1\tnull\tnull\t2
+                    1\tnull\tnull\t4
+                    2\t1\t1\t1
+                    2\t1\t2\t1
+                    2\tnull\tnull\t2
+                    2\tnull\tnull\t4
+                    """;
+            assertQuery("SELECT * FROM p, b CROSS JOIN a RIGHT JOIN c ON c.x = b.x ORDER BY 1, 4, 3")
+                    .noLeakCheck()
+                    .withPlanContaining("Materialize\n", "Outer Cross Join\n")
+                    .returns(gated);
+            assertQuery("SELECT * FROM p, b CROSS JOIN (SELECT x FROM a WHERE rnd_int(0, 1, 0) >= 0) a RIGHT JOIN c ON c.x = b.x ORDER BY 1, 4, 3")
+                    .noLeakCheck()
+                    .withPlanNotContaining("Materialize")
+                    .returns(gated);
+            // a non-deterministic ON condition or input may yield other rows on another rewind
+            final String full = """
+                    x\tx1\tx2
+                    1\t3\tnull
+                    1\t1\t1
+                    1\tnull\t2
+                    1\tnull\t4
+                    2\t3\tnull
+                    2\t1\t1
+                    2\tnull\t2
+                    2\tnull\t4
+                    """;
+            assertQuery("SELECT * FROM a, b FULL JOIN c ON c.x = b.x AND rnd_int(0, 1, 0) >= 0 ORDER BY 1, 3, 2")
+                    .noLeakCheck()
+                    .withPlanNotContaining("Materialize")
+                    .returns(full);
+            assertQuery("SELECT * FROM a, (SELECT x FROM b WHERE rnd_int(0, 1, 0) >= 0) b FULL JOIN c ON c.x = b.x ORDER BY 1, 3, 2")
+                    .noLeakCheck()
+                    .withPlanNotContaining("Materialize")
+                    .returns(full);
+            // the nested join builds the domain of its LATERAL join from a itself, so it yields the same rows on every
+            // rewind; c holds two values above 1 and one above 2
+            assertQuery("SELECT p.px, s.x, s.n, d.x FROM p, (SELECT a.x, l.n FROM a CROSS JOIN LATERAL"
+                    + " (SELECT count() n FROM c WHERE c.x > a.x) l) s FULL JOIN d ON d.x = s.x ORDER BY 1, 4, 2")
+                    .noLeakCheck()
+                    .withPlanContaining("Materialize\n")
+                    .returns("""
+                            px\tx\tn\tx1
+                            1\t1\t2\tnull
+                            1\t2\t1\t2
+                            1\tnull\tnull\t5
+                            2\t1\t2\tnull
+                            2\t2\t1\t2
+                            2\tnull\tnull\t5
+                            """);
+            // the nested join reads the domain of the outer p, which only the cursor of p itself can yield, since the
+            // filter over p may pass other rows on another evaluation
+            assertQuery("SELECT p.px, l.* FROM (SELECT px FROM p WHERE rnd_int(0, 1, 0) >= 0) p CROSS JOIN LATERAL"
+                    + " (SELECT a.x ax, b.x bx, c.x cx FROM a, (SELECT x FROM b WHERE x >= p.px) b RIGHT JOIN c ON c.x = b.x) l"
+                    + " ORDER BY 1, 2, 4")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("""
+                                                Cross Join
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: a
+                                                    Hash Right Outer Join
+                            """, "source: p\n")
+                    .returns("""
+                            px\tax\tbx\tcx
+                            1\t1\t1\t1
+                            1\t1\tnull\t2
+                            1\t1\tnull\t4
+                            1\t2\t1\t1
+                            1\t2\tnull\t2
+                            1\t2\tnull\t4
+                            2\t1\tnull\t1
+                            2\t1\tnull\t2
+                            2\t1\tnull\t4
+                            2\t2\tnull\t1
+                            2\t2\tnull\t2
+                            2\t2\tnull\t4
+                            """);
+            // the LATERAL join and its domain share the cursor of m, which no cache may replay
+            assertQuery("SELECT p.px, s.x, s.k, s.n, d.x FROM p, (SELECT m.x, m.k, l.n FROM (SELECT x, count() k FROM a GROUP BY x) m"
+                    + " CROSS JOIN LATERAL (SELECT count() n FROM c WHERE c.x > m.x AND m.k > 0) l) s FULL JOIN d ON d.x = s.x"
+                    + " ORDER BY 1, 5, 2")
+                    .noLeakCheck()
+                    .withPlanContaining("(Shared)\n")
+                    .withPlanNotContaining("Materialize")
+                    .returns("""
+                            px\tx\tk\tn\tx1
+                            1\t1\t1\t2\tnull
+                            1\t2\t1\t1\t2
+                            1\tnull\tnull\tnull\t5
+                            2\t1\t1\t2\tnull
+                            2\t2\t1\t1\t2
+                            2\tnull\tnull\tnull\t5
+                            """);
         });
     }
 
@@ -547,9 +741,10 @@ public class MultiJoinTest extends AbstractCairoTest {
             assertQuery("SELECT bts, count() FROM p CROSS JOIN b JOIN c ON b.id = c.id SAMPLE BY 1s")
                     .noLeakCheck()
                     .fails(0, "TIMESTAMP column is required but not provided");
+            // the join yields the same rows on every evaluation, in the order of b, so its buckets stream, unsized
             assertQuery("SELECT bts, count() FROM b JOIN c ON b.id = c.id CROSS JOIN p SAMPLE BY 1s")
                     .noLeakCheck()
-                    .expectSize()
+                    .noRandomAccess()
                     .timestamp("bts")
                     .returns("""
                             bts\tcount
@@ -993,15 +1188,16 @@ public class MultiJoinTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: b
-                                    Hash Right Outer Join Light
-                                      condition: d.k=c.k
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: c
-                                        Hash
+                                    Materialize
+                                        Hash Right Outer Join Light
+                                          condition: d.k=c.k
                                             PageFrame
                                                 Row forward scan
-                                                Frame forward scan on: d
+                                                Frame forward scan on: c
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: d
                             """)
                     .returns("""
                             ak	bk	ck	dk
@@ -1052,15 +1248,16 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: b
-                                        Hash Full Outer Join Light
-                                          condition: d.k=c.k
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: c
-                                            Hash
+                                        Materialize
+                                            Hash Full Outer Join Light
+                                              condition: d.k=c.k
                                                 PageFrame
                                                     Row forward scan
-                                                    Frame forward scan on: d
+                                                    Frame forward scan on: c
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: d
                             """,
                     """
                             ak	bk	ck	dk
@@ -1151,15 +1348,16 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: b
-                                            Hash Full Outer Join Light
-                                              condition: d.k=c.k
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: c
-                                                Hash
+                                            Materialize
+                                                Hash Full Outer Join Light
+                                                  condition: d.k=c.k
                                                     PageFrame
                                                         Row forward scan
-                                                        Frame forward scan on: d
+                                                        Frame forward scan on: c
+                                                    Hash
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: d
                             """,
                     """
                             ak	bk	ck	dk
@@ -1984,15 +2182,16 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: d
-                                        Hash Right Outer Join Light
-                                          condition: b2.k=d2.k
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: d
-                                            Hash
+                                        Materialize
+                                            Hash Right Outer Join Light
+                                              condition: b2.k=d2.k
                                                 PageFrame
                                                     Row forward scan
-                                                    Frame forward scan on: b
+                                                    Frame forward scan on: d
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: b
                             """)
                     .returns(expected);
             assertQuery("SELECT ak, bk, ck, dk, d2k, b2k FROM (SELECT a.k ak, b.k bk FROM a JOIN b ON a.k = b.k) "

@@ -45,6 +45,29 @@ import org.junit.Test;
 public class LateralJoinTest extends AbstractCairoTest {
 
     @Test
+    public void testBodyConjunctsKeepTheirOrderAfterDecorrelation() throws Exception {
+        // s.v > m.y keeps the cast from reading 'abc', the text of s row 10, which m rows 1 and 3 join by k:
+        // the later conjunct reads m.k, which the key equality maps to s.k, but must not run before the
+        // earlier one, which reads m.y and joins after the body. Only m row 2 and s row 11 pass both.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (id INT, k INT, y DOUBLE)");
+            execute("CREATE TABLE s (id INT, k INT, v DOUBLE, txt VARCHAR)");
+            execute("INSERT INTO m VALUES (1, 1, 10.0), (2, 2, 3.0), (3, 1, NULL)");
+            execute("INSERT INTO s VALUES (10, 1, 1.0, 'abc'), (11, 2, 5.0, '3.50')");
+            assertQuery("SELECT m.id mid, x.id sid FROM m JOIN LATERAL (SELECT s.id FROM s WHERE s.k = m.k AND s.v > m.y AND s.txt::DECIMAL(10,2) + m.k > 0) x")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("mid\tsid\n2\t11\n");
+            assertQuery("SELECT m.id mid, x.id sid FROM m LEFT JOIN LATERAL (SELECT s.id FROM s WHERE s.k = m.k AND s.v > m.y AND s.txt::DECIMAL(10,2) + m.k > 0) x ORDER BY mid")
+                    .noLeakCheck()
+                    .returns("mid\tsid\n1\tnull\n2\t11\n3\tnull\n");
+            assertQuery("SELECT m.id mid, x.id sid FROM m JOIN LATERAL (SELECT s.id FROM s WHERE s.k = m.k AND s.txt::DECIMAL(10,2) + m.k > 0 AND s.v > m.y) x")
+                    .noLeakCheck()
+                    .failsWith("inconvertible value: `abc` [VARCHAR -> DECIMAL(10,2)]");
+        });
+    }
+
+    @Test
     public void testConstantTextComparesAsLiteralWrittenInPlace() throws Exception {
         // A constant text column of a LEFT LATERAL subquery that decorrelation substitutes into the ON condition reads,
         // compared with a DATE, TIMESTAMP or TIMESTAMP_NS, as the same text written there as a literal, text finer than
@@ -8826,11 +8849,12 @@ public class LateralJoinTest extends AbstractCairoTest {
                             2\t3
                             """);
             // a count of the joined rows serves no shared cursor, so no read counts it and it fuses into the hash
-            // join, whose rows the domain reads from a copy; two rows of b match a, and two values of d exceed 10
+            // join; a count of a join of tables yields the same row on every evaluation, so the domain builds it
+            // again instead of reading a copy; two rows of b match a, and two values of d exceed 10
             assertQuery("SELECT s.n, l.c FROM (SELECT count() n FROM a JOIN b ON a.i = b.i) s"
                     + " CROSS JOIN LATERAL (SELECT count() c FROM b WHERE b.d > s.n * 5) l")
                     .noRandomAccess()
-                    .withPlanContaining("Materialize")
+                    .withPlanNotContaining("Materialize")
                     .withPlanContaining("Async Hash Join Group By")
                     .returns("""
                             n\tc
@@ -14332,6 +14356,66 @@ public class LateralJoinTest extends AbstractCairoTest {
                             1\t10.0\t100.0
                             1\t20.0\t100.0
                             2\t30.0\t200.0
+                            """);
+        });
+    }
+
+    // T106f: the sub-query branch of an outer join reads the outer column, and the WHERE equality of the
+    // body equates it to another column of the branch. Per outer row, a b row stays when both its x and its
+    // k equal the outer column, NULL equal to NULL: b row 21 for o.x = 1 and b row 24 for the NULL o.x.
+    // Row 23 has the x of the NULL o.x and the k of o.x = 1, so neither outer row keeps it. Through c, the
+    // WHERE equality names a column of another input, which keys the branch.
+    @Test
+    public void testT106fOuterJoinSubqueryBranchCorrelatedTwice() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, x INT)");
+            execute("CREATE TABLE a (id INT, x INT)");
+            execute("CREATE TABLE b (id INT, k INT, x INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, NULL), (3, 3)");
+            execute("INSERT INTO a VALUES (10, 1)");
+            execute("INSERT INTO b VALUES (20, 5, 1), (21, 1, 1), (22, 7, NULL), (23, 1, NULL), (24, NULL, NULL)");
+            execute("CREATE TABLE c (id INT, k INT)");
+            execute("INSERT INTO c VALUES (30, 1), (31, 5)");
+            final String[][] cases = {
+                    {"RIGHT", "id, k, x", "s.k = o.x", "1\t10\t21\n2\tnull\t24\n"},
+                    {"RIGHT", "id, k", "s.k = o.x", "1\t10\t21\n2\tnull\t24\n"},
+                    {"RIGHT", "id, k, x", "s.k = o.x AND s.id > 21", "2\tnull\t24\n"},
+                    {"RIGHT", "id, k, x", "s.x = o.x", "1\tnull\t20\n1\t10\t21\n2\tnull\t22\n2\tnull\t24\n2\t10\t23\n"},
+                    {"FULL", "id, k, x", "s.k = o.x", "1\t10\t21\n2\tnull\t24\n"},
+                    {"LEFT", "id, k, x", "s.k = o.x", "1\t10\t21\n"},
+            };
+            for (String[] c : cases) {
+                assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid FROM a " + c[0]
+                        + " JOIN (SELECT " + c[1] + " FROM b WHERE x = o.x) s ON a.x = s.k WHERE " + c[2] + ") l ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("id\taid\tsid\n" + c[3]);
+            }
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o LEFT JOIN LATERAL (SELECT a.id aid, s.id sid FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s"
+                    + " ON a.x = s.k WHERE s.k = o.x) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .returns("""
+                            id\taid\tsid
+                            1\t10\t21
+                            2\tnull\t24
+                            3\tnull\tnull
+                            """);
+            assertQuery("SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, s.id sid FROM a RIGHT JOIN c ON a.x = c.k"
+                    + " JOIN (SELECT id, k, x FROM b WHERE x = o.x) s ON s.k = c.k WHERE c.k = o.x) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tsid
+                            1\t10\t21
+                            """);
+            assertQuery("SELECT o.id, l.n FROM o JOIN LATERAL (SELECT count(*) n FROM a RIGHT JOIN (SELECT id, k, x FROM b WHERE x = o.x) s"
+                    + " ON a.x = s.k WHERE s.k = o.x) l ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tn
+                            1\t1
+                            2\t1
+                            3\t0
                             """);
         });
     }

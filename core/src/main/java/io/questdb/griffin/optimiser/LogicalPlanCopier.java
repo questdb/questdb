@@ -274,6 +274,7 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
             clone.addKey(key.getMasterColumnId(), key.getSlaveColumnId(), key.getMasterName(), key.getSlaveName(), key.getPosition());
         }
         clone.setHints(input.getHints());
+        clone.setDecorrelated(input.isDecorrelated());
         clone.setSubquery(input.isSubquery());
         clone.setKeyFilter(input.getKeyFilter());
         clone.setNullExtension(input.getNullExtension());

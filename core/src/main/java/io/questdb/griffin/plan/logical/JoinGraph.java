@@ -275,6 +275,33 @@ public final class JoinGraph implements Mutable {
         return residuals;
     }
 
+    /**
+     * Whether a path of ordering constraints orders {@code child} after {@code parent}. {@code pending} and
+     * {@code visited} are temporaries of the call.
+     */
+    public boolean isConstrainedBefore(int parent, int child, IntList pending, IntList visited) {
+        visited.setAll(dependencies.size(), 0);
+        pending.clear();
+        pending.add(parent);
+        while (pending.size() > 0) {
+            final int source = pending.getLast();
+            pending.setPos(pending.size() - 1);
+            for (int i = 0, n = orderingConstraints.size(); i < n; i += 2) {
+                if (orderingConstraints.getQuick(i) == source) {
+                    final int next = orderingConstraints.getQuick(i + 1);
+                    if (next == child) {
+                        return true;
+                    }
+                    if (visited.getQuick(next) == 0) {
+                        visited.setQuick(next, 1);
+                        pending.add(next);
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     private static void addUnnestEdges(ObjList<JoinInput> inputs, BoundExpression expression, int step, IntList edges) {
         if (expression instanceof ColumnExpression column) {
             for (int i = 0; i < step; i++) {

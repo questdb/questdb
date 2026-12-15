@@ -256,7 +256,10 @@ public class MatViewSubQuerySupportTest extends AbstractCairoTest {
             if (timestampType.equals("TIMESTAMP_NS")) {
                 expected = expected.replace(".000000Z", ".000000000Z");
             }
-            assertQuery(query).noLeakCheck().timestamp("ts").expectSize().returns(expected);
+            // unless the hash join fuses the GROUP BY, which takes parallel GROUP BY and filters, the SAMPLE BY streams
+            // the buckets of the join, which yields the same rows on every evaluation in the order of b
+            final boolean isFused = parallelGroupBy && parallelFilter;
+            assertQuery(query).noLeakCheck().timestamp("ts").supportsRandomAccess(isFused).expectSize(isFused).returns(expected);
             engine.releaseAllReaders();
             execute("CREATE MATERIALIZED VIEW mv WITH BASE t AS (" + query + ") PARTITION BY DAY");
             drainWalAndMatViewQueues();
@@ -270,7 +273,7 @@ public class MatViewSubQuerySupportTest extends AbstractCairoTest {
             execute("INSERT INTO t VALUES (1, 5, '2024-01-01T00:20:00Z')");
             drainWalAndMatViewQueues();
             expected = expected.replace("\t1\t60", "\t1\t105");
-            assertQuery(query).noLeakCheck().timestamp("ts").expectSize().returns(expected);
+            assertQuery(query).noLeakCheck().timestamp("ts").supportsRandomAccess(isFused).expectSize(isFused).returns(expected);
             assertQuery("SELECT * FROM mv").noLeakCheck().timestamp("ts").expectSize().returns(expected);
 
             engine.releaseAllReaders();

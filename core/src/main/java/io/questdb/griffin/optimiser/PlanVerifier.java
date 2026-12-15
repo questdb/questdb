@@ -138,6 +138,7 @@ public final class PlanVerifier {
     public static final String JOIN_MATCH_FILTER = "join step match filter is not the ON residual of a step that NULL-extends an input";
     public static final String JOIN_NULL_EXTENSION = "join step NULL-extended by its ON residual is not a LEFT, RIGHT or FULL hash join with an ON residual";
     public static final String JOIN_NULL_KEY_CHECK = "join step NULL key check contradicts whether it NULL-extends master rows by its ON residual";
+    public static final String JOIN_NULL_KEY_GATE = "join step NULL key gate is not the gate over the input of the first later INNER step keyed on its key columns before a step that NULL-extends its master";
     public static final String JOIN_ON_KEPT = "join step that does not commute lost an ON condition fact in decorrelation";
     public static final String JOIN_ORDER = "ordered join inputs are not a permutation of the inputs";
     public static final String JOIN_OUTER_CROSS = "OUTER CROSS step does not directly follow a RIGHT or FULL step, or has a key or an ON residual";
@@ -1005,6 +1006,10 @@ public final class PlanVerifier {
         if (step.getAlgorithm() != null) {
             site = "slave NULL key check";
             predicate(source, step.getSlaveNullKeyCheck());
+            if (step.getNullKeyGateStep() != null) {
+                site = "NULL key gate";
+                predicate(step.getNullKeyGateStep().getInput().getOutput(), step.getNullKeyGate());
+            }
         }
         if (step.getMarkoutSequenceColumnId() >= 0) {
             site = "markout sequence";

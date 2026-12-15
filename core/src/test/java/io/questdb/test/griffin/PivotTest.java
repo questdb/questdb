@@ -7161,26 +7161,24 @@ public class PivotTest extends AbstractSqlParserTest {
             assertQuery(query)
                     .noLeakCheck()
                     .timestamp("timestamp")
-                    .expectSize()
+                    .noRandomAccess()
                     .withPlan("""
-                            Encode sort light
+                            Stream Group By
                               keys: [timestamp]
-                                GroupBy vectorized: false
-                                  keys: [timestamp]
-                                  values: [first_not_null(case([(symbol='ADA-USD' and side='buy'),sum(price),NaN])),first_not_null(case([(symbol='ADA-USD' and side='sell'),sum(price),NaN])),first_not_null(case([(symbol='ADA-USDT' and side='buy'),sum(price),NaN])),first_not_null(case([(symbol='ADA-USDT' and side='sell'),sum(price),NaN])),first_not_null(case([(symbol='BTC-USD' and side='buy'),sum(price),NaN])),first_not_null(case([(symbol='BTC-USD' and side='sell'),sum(price),NaN]))]
-                                    Stream Group By
-                                      segmentKey: timestamp
+                              values: [first_not_null(case([(symbol='ADA-USD' and side='buy'),sum(price),NaN])),first_not_null(case([(symbol='ADA-USD' and side='sell'),sum(price),NaN])),first_not_null(case([(symbol='ADA-USDT' and side='buy'),sum(price),NaN])),first_not_null(case([(symbol='ADA-USDT' and side='sell'),sum(price),NaN])),first_not_null(case([(symbol='BTC-USD' and side='buy'),sum(price),NaN])),first_not_null(case([(symbol='BTC-USD' and side='sell'),sum(price),NaN]))]
+                                Stream Group By
+                                  segmentKey: timestamp
+                                  keys: [timestamp,symbol,side]
+                                  values: [sum(price)]
+                                    Async JIT Stream Group By workers: 1
+                                      segmentKey: timestamp_floor_utc('100T',timestamp)
                                       keys: [timestamp,symbol,side]
-                                      values: [sum(price)]
-                                        Async JIT Stream Group By workers: 1
-                                          segmentKey: timestamp_floor_utc('100T',timestamp)
-                                          keys: [timestamp,symbol,side]
-                                          keyFunctions: [timestamp_floor_utc('100T',timestamp)]
-                                          values: [avg(price)]
-                                          filter: (symbol in [ADA-USD,ADA-USDT,BTC-USD] and side in [buy,sell])
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: trades
+                                      keyFunctions: [timestamp_floor_utc('100T',timestamp)]
+                                      values: [avg(price)]
+                                      filter: (symbol in [ADA-USD,ADA-USDT,BTC-USD] and side in [buy,sell])
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: trades
                             """)
                     .returns("""
                             timestamp	ADA-USD_buy	ADA-USD_sell	ADA-USDT_buy	ADA-USDT_sell	BTC-USD_buy	BTC-USD_sell
@@ -7678,9 +7676,9 @@ public class PivotTest extends AbstractSqlParserTest {
                 );""")
                 .ddl(ddlTrades)
                 .mutateWith(dmlTrades)
-                .expectSize()
+                .noRandomAccess()
                 .withPlan("""
-                        GroupBy vectorized: false
+                        Stream Group By
                           keys: [timestamp]
                           values: [first_not_null(case([(symbol='BTC-USD' and side='buy'),sum(price),NaN])),first_not_null(case([(symbol='BTC-USD' and side='sell'),sum(price),NaN]))]
                             Stream Group By
@@ -7735,9 +7733,10 @@ public class PivotTest extends AbstractSqlParserTest {
                 ) ) SELECT * from p where `BTC-USD_buy` > 25780 or `BTC-USD_sell` > 25780;""")
                 .ddl(ddlTrades)
                 .mutateWith(dmlTrades)
+                .noRandomAccess()
                 .withPlan("""
                         Filter filter: (25780<BTC-USD_buy or 25780<BTC-USD_sell)
-                            GroupBy vectorized: false
+                            Stream Group By
                               keys: [timestamp]
                               values: [first_not_null(case([(symbol='BTC-USD' and side='buy'),sum(price),NaN])),first_not_null(case([(symbol='BTC-USD' and side='sell'),sum(price),NaN]))]
                                 Stream Group By
@@ -7780,9 +7779,9 @@ public class PivotTest extends AbstractSqlParserTest {
                 SELECT * FROM P;""")
                 .ddl(ddlTrades)
                 .mutateWith(dmlTrades)
-                .expectSize()
+                .noRandomAccess()
                 .withPlan("""
-                        GroupBy vectorized: false
+                        Stream Group By
                           keys: [timestamp]
                           values: [first_not_null(case([(symbol='BTC-USD' and side='buy'),sum(price),NaN])),first_not_null(case([(symbol='BTC-USD' and side='sell'),sum(price),NaN]))]
                             Stream Group By

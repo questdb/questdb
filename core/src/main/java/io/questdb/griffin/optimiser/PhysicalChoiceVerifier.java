@@ -790,6 +790,28 @@ final class PhysicalChoiceVerifier {
     /**
      * Checks the join step at ordered position {@code position}, -1 for a step of a join without an order.
      */
+    /**
+     * Whether the step records the NULL key gate {@link PlanToFactoryRules#nullKeyGateStep} finds, see
+     * {@link JoinInput#getNullKeyGate}, over a gate step whose input is a filtered scan, see
+     * {@link io.questdb.griffin.plan.logical.LogicalPlans#isScanShaped}, under the parallel GROUP BY setting operator
+     * planning ran under, which the
+     * verifier does not know: a gate step found with parallel GROUP BY enabled, the stricter setting, is found with it
+     * disabled too. A gate filters the input of its step as a filter does, and only a parallel filter may run the JIT.
+     */
+    private static boolean isNullKeyGatePlanned(JoinPlan join, int position, JoinInput step) {
+        final JoinInput gateStep = step.getNullKeyGateStep();
+        if (gateStep == null) {
+            return step.getNullKeyGate() == null && step.getNullKeyGateAlgorithm() == null && !step.isNullKeyGateJitEligible()
+                    && PlanToFactoryRules.nullKeyGateStep(join, position, true) == null;
+        }
+        final FilterPlan.Algorithm algorithm = step.getNullKeyGateAlgorithm();
+        return step.getNullKeyGate() != null && algorithm != null
+                && (gateStep == PlanToFactoryRules.nullKeyGateStep(join, position, false)
+                || gateStep == PlanToFactoryRules.nullKeyGateStep(join, position, true))
+                && (algorithm == FilterPlan.Algorithm.PARALLEL || algorithm == FilterPlan.Algorithm.SERIAL || algorithm.isFolded())
+                && (!step.isNullKeyGateJitEligible() || algorithm == FilterPlan.Algorithm.PARALLEL);
+    }
+
     static String joinStep(JoinPlan join, int position, JoinInput step, boolean isPlanned) {
         if (isPlanned && position > 0 && !step.isAlgorithmDecided()) {
             return PlanVerifier.CHOICE_UNPLANNED;
@@ -829,6 +851,9 @@ final class PhysicalChoiceVerifier {
                 || (step.getSlaveNullKeyCheck() != null) != PlanToFactoryRules.isSlaveNullKeyChecked(step)) {
             return PlanVerifier.JOIN_NULL_KEY_CHECK;
         }
+        if (!isNullKeyGatePlanned(join, position, step)) {
+            return PlanVerifier.JOIN_NULL_KEY_GATE;
+        }
         if (step.getMatchFilter() != (PlanToFactoryRules.isOnResidualFiltered(step) ? null : step.getOnResidual())) {
             return PlanVerifier.JOIN_MATCH_FILTER;
         }
@@ -840,7 +865,7 @@ final class PhysicalChoiceVerifier {
         }
         final RowCopy slaveCopy = step.getInput() != null ? step.getInput().getOutputCopy() : null;
         if (slaveCopy != null && (PlanToFactoryRules.isSlaveEmptied(step)
-                || slaveCopy == RowCopy.JOIN_CACHE && !PlanToFactoryRules.isSlaveMaterializable(join, step))) {
+                || slaveCopy == RowCopy.JOIN_CACHE && !PlanToFactoryRules.isSlaveMaterializable(step))) {
             return PlanVerifier.OUTPUT_COPY;
         }
         final JoinInput.TimeFrameScan scan = step.getTimeFrameScan();

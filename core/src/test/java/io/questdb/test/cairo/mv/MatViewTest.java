@@ -12647,9 +12647,10 @@ public class MatViewTest extends AbstractCairoTest {
                     2024-01-02T00:00:00.000000Z\ta\t2024-01-01T00:00:00.000000Z\t5.0\t40.0
                     2024-01-02T00:00:00.000000Z\ta\t2024-02-01T00:00:00.000000Z\t16.0\t40.0
                     """;
+            // the join of orders with a SAMPLE BY of fills yields the same rows on every evaluation, so the outer
+            // SAMPLE BY streams its buckets and the sort above them learns no size up front
             assertQuery(viewSql + " ORDER BY ts, sym, fill_month")
                     .timestamp("ts")
-                    .expectSize()
                     .noLeakCheck()
                     .returns(replaceExpectedTimestamp(expected));
             assertQuery("orders_1d ORDER BY ts, sym, fill_month")

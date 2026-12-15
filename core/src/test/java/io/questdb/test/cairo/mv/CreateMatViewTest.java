@@ -33,6 +33,7 @@ import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.file.AppendableBlock;
 import io.questdb.cairo.file.BlockFileReader;
+import io.questdb.cairo.file.BlockFileUtils;
 import io.questdb.cairo.file.BlockFileWriter;
 import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.mv.MatViewRefreshJob;
@@ -3342,6 +3343,57 @@ public class CreateMatViewTest extends AbstractCairoTest {
                     assertEquals(matViewState.getLastRefreshBaseTxn(), actualState.getLastRefreshBaseTxn());
                     assertEquals(matViewState.getLastRefreshFinishTimestampUs(), actualState.getLastRefreshTimestampUs());
                     TestUtils.assertEquals(invalidationReason, actualState.getInvalidationReason());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testMatViewDefinitionWithoutPassthroughFlag() throws Exception {
+        // Versions before passthrough views end the extra block at the period delay unit. The byte after it belongs to
+        // the next block's length, and 257 makes that byte read as true.
+        assertMemoryLeak(() -> {
+            try (Path path = new Path()) {
+                createTable(TABLE1);
+
+                execute("CREATE MATERIALIZED VIEW test AS (SELECT ts, avg(v) AS avg FROM " + TABLE1 + " SAMPLE BY 30s) PARTITION BY DAY");
+
+                final TableToken matViewToken = engine.getTableTokenIfExists("test");
+                final MatViewDefinition matViewDefinition = engine.getDependentViewGraph().getViewDefinition(matViewToken);
+                assertNotNull(matViewDefinition);
+                assertFalse(matViewDefinition.isPassthrough());
+
+                try (BlockFileWriter writer = new BlockFileWriter(configuration.getFilesFacade(), configuration.getCommitMode())) {
+                    writer.of(path.of(configuration.getDbRoot()).concat(matViewToken).concat(MatViewDefinition.MAT_VIEW_DEFINITION_FILE_NAME).$());
+                    AppendableBlock block = writer.append();
+                    MatViewDefinition.append(matViewDefinition, block);
+                    block.commit(MatViewDefinition.MAT_VIEW_DEFINITION_FORMAT_MSG_TYPE);
+                    block = writer.append();
+                    block.putInt(matViewDefinition.getRefreshLimitHoursOrMonths());
+                    block.putInt(matViewDefinition.getTimerInterval());
+                    block.putChar(matViewDefinition.getTimerUnit());
+                    block.putLong(matViewDefinition.getTimerStartUs());
+                    block.putStr(matViewDefinition.getTimerTimeZone());
+                    block.putInt(matViewDefinition.getPeriodLength());
+                    block.putChar(matViewDefinition.getPeriodLengthUnit());
+                    block.putInt(matViewDefinition.getPeriodDelay());
+                    block.putChar(matViewDefinition.getPeriodDelayUnit());
+                    block.commit(MatViewDefinition.MAT_VIEW_DEFINITION_FORMAT_EXTRA_MSG_TYPE);
+                    block = writer.append();
+                    for (int i = 0, n = 257 - BlockFileUtils.BLOCK_HEADER_SIZE; i < n; i++) {
+                        block.putByte((byte) 0);
+                    }
+                    block.commit(MatViewDefinition.MAT_VIEW_DEFINITION_FORMAT_MSG_TYPE + 42);
+                    writer.commit();
+                }
+
+                try (BlockFileReader reader = new BlockFileReader(configuration)) {
+                    path.of(configuration.getDbRoot());
+                    final MatViewDefinition actualDefinition = new MatViewDefinition();
+                    MatViewDefinition.readFrom(engine, actualDefinition, reader, path, path.size(), matViewToken);
+                    assertFalse(actualDefinition.isPassthrough());
+                    assertEquals(matViewDefinition.getMatViewSql(), actualDefinition.getMatViewSql());
+                    assertEquals(matViewDefinition.getPeriodDelayUnit(), actualDefinition.getPeriodDelayUnit());
                 }
             }
         });

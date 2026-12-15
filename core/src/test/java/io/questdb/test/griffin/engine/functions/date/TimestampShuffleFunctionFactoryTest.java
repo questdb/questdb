@@ -68,6 +68,7 @@ public class TimestampShuffleFunctionFactoryTest extends AbstractFunctionFactory
                     )
                     """)
                     .noLeakCheck()
+                    .noRandomAccess()
                     .expectSize()
                     .returns("""
                             in_range\tts_type
@@ -85,6 +86,19 @@ public class TimestampShuffleFunctionFactoryTest extends AbstractFunctionFactory
     }
 
     @Test
+    public void testEqualBounds() throws Exception {
+        call(1_000_000L, 1_000_000L).andInit(sqlExecutionContext).andAssertTimestamp(1_000_000L);
+        assertQuery("SELECT timestamp_shuffle('2024-01-01'::timestamp, '2024-01-01'::timestamp) ts FROM long_sequence(2)")
+                .noRandomAccess()
+                .expectSize()
+                .returns("""
+                        ts
+                        2024-01-01T00:00:00.000000Z
+                        2024-01-01T00:00:00.000000Z
+                        """);
+    }
+
+    @Test
     public void testStartBeforeEnd() throws SqlException {
         call(0L, 1000000L).andInit(sqlExecutionContext).andAssertTimestamp(643856L);
     }
@@ -93,11 +107,13 @@ public class TimestampShuffleFunctionFactoryTest extends AbstractFunctionFactory
     public void testVanilla() throws Exception {
         assertQuery("select timestamp_shuffle(0, 1000000) from long_sequence(1)")
                 .noLeakCheck()
+                .noRandomAccess()
                 .expectSize()
                 .returns("timestamp_shuffle\n" +
                         "1970-01-01T00:00:00.643856Z\n");
         assertQuery("select timestamp_shuffle(1::timestamp, 1000000::timestamp_ns) from long_sequence(1)")
                 .noLeakCheck()
+                .noRandomAccess()
                 .expectSize()
                 .returns("timestamp_shuffle\n" +
                         "1970-01-01T00:00:00.000967856Z\n");

@@ -134,6 +134,7 @@ final class Decorrelation implements OptimiserPass {
     private final PlanVisitor masterOuterReads = this::findMasterOuterColumn;
     private final CorrelatedChainRewriter rewriter;
     private LogicalPlan branchTop;
+    private boolean hasLiftedConjunct;
     private int liftBase;
     private final ConjunctTest bodyConjuncts = this::keepsBodyConjunct;
     private JoinPlan pendingJoin;
@@ -756,6 +757,14 @@ final class Decorrelation implements OptimiserPass {
     }
 
     /**
+     * True when the conjunct reads an outer column of the master and is no equality that the mapping drops, see
+     * {@link CorrelationKeys#isDroppedEquality}.
+     */
+    private boolean hasOuterRead(BoundExpression conjunct) {
+        return ctx.readsAnyOuter(conjunct, ctx.masterOuterIds()) && !keys.isDroppedEquality(conjunct);
+    }
+
+    /**
      * True when a step after {@code step} reads a column of its body through its join keys, key filter or ON
      * condition, or as an outer column of its own body: such a read precedes the projection over the join, so the
      * body restores its own values over no rows.
@@ -841,10 +850,13 @@ final class Decorrelation implements OptimiserPass {
 
     /**
      * Keeps a conjunct in the body unless it reads outer columns no equality satisfies, which it records in
-     * {@link #liftedConjuncts} instead.
+     * {@link #liftedConjuncts} instead. A conjunct written after a lifted one that reads an outer column, other than an
+     * equality the mapping drops, is lifted too: the step then evaluates it after the conjuncts written before it, as
+     * its predicate does, where the body would evaluate it before them.
      */
     private boolean keepsBodyConjunct(BoundExpression conjunct) {
-        if (ctx.readsUnmappedOuter(conjunct, liftBase) && isLiftable(conjunct)) {
+        if ((ctx.readsUnmappedOuter(conjunct, liftBase) || hasLiftedConjunct && hasOuterRead(conjunct)) && isLiftable(conjunct)) {
+            hasLiftedConjunct = true;
             liftedConjuncts.add(conjunct);
             return false;
         }
@@ -916,6 +928,7 @@ final class Decorrelation implements OptimiserPass {
     private void liftOuterTerms(FilterPlan filter, LogicalPlan source, int chainBase, int chainOuterBase, int deferredBase, int base) throws SqlException {
         liftBase = base;
         if (filter != null) {
+            hasLiftedConjunct = false;
             final BoundExpression remaining = context.getRewriter().retainConjuncts(filter.getPredicate(), bodyConjuncts);
             filter.of(filter.getChild(), remaining != null ? remaining : planNodes.constants.next().ofBoolean(true, filter.getPosition()), filter.getPosition());
         }
@@ -924,6 +937,7 @@ final class Decorrelation implements OptimiserPass {
             for (int i = 1, n = join.getInputs().size(); i < n; i++) {
                 final JoinInput input = join.getInputs().getQuick(i);
                 if (LogicalPlans.orderedSteps(join).indexOf(input) >= lastMasterNulling) {
+                    hasLiftedConjunct = false;
                     input.setPostJoinFilter(context.getRewriter().retainConjuncts(input.getPostJoinFilter(), bodyConjuncts));
                 }
             }

@@ -56,6 +56,7 @@ import io.questdb.griffin.TemporalReading;
 import io.questdb.griffin.TypeConstant;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastNullTypeFunctionFactory;
+import io.questdb.griffin.engine.functions.constants.ArrayConstant;
 import io.questdb.griffin.engine.functions.constants.ConstantFunction;
 import io.questdb.griffin.engine.functions.groupby.HashJoinGroupByAggregates;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
@@ -69,6 +70,7 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.ConstantValue;
 import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FunctionExpression;
@@ -113,6 +115,9 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     private final ObjList<BoundExpression> callArguments = new ObjList<>();
     private final IntList callPositions;
     private final MonotonicTimestampFunctionFactory.ConstantArguments constantArguments = new MonotonicTimestampFunctionFactory.ConstantArguments();
+    // stops at a node that reads a column, a bind variable or a sub-query, see readConstantValue()
+    private final ExpressionVisitor constantNodeTest = expression ->
+            expression.isConstant() && ReferencedColumns.referencedColumnId(expression) < 0 ? TreeWalk.CONTINUE : TreeWalk.STOP;
     private final ObjList<BoundExpression> conversionArguments = new ObjList<>(2);
     private final IntList conversionPositions = new IntList(2);
     private final BindContext ctx;
@@ -684,6 +689,25 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     }
 
     @Override
+    public boolean readConstantValue(BoundExpression expression, ConstantValue sink) throws SqlException {
+        if (!expression.walk(constantNodeTest)) {
+            return false;
+        }
+        try (Function function = ctx.functionInstantiator.instantiate(expression, frame.input, frame.executionContext)) {
+            if (ColumnType.isArray(function.getType())) {
+                return sink.ofArray(function.getArray(null), ArrayConstant.isUntypedEmpty(function));
+            }
+            return ColumnType.tagOf(function.getType()) == ColumnType.BINARY && sink.ofBinary(function.getBin(null));
+        } catch (CairoException e) {
+            if (isPassthroughFactoryError(e)) {
+                throw e;
+            }
+            // the error that building the function reports, which the binder reports as is, not as the factory's
+            throw SqlException.$(e.getPosition(), e.getFlyweightMessage());
+        }
+    }
+
+    @Override
     public FunctionExpression rebindWindow(FunctionExpression call, WindowSpec spec, OutputSchema input, SqlExecutionContext executionContext) throws SqlException {
         final FunctionFactory factory = call.getOverload().getFactory();
         final boolean hasArguments = call.getArgumentCount() > 0;
@@ -825,14 +849,15 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
 
     /**
      * The flags of a window call: those its factory declares, the flags of its window, and stability within an
-     * execution while every argument has it. The call takes no other flag from its arguments, as the window function
-     * built reports none: the function stores its value for each row of its window, so every read of the call returns
-     * that value whatever an argument is, a random or non-deterministic one included, and the window factory alone reads
-     * the arguments. Each argument records its own requirements where it binds, and a planner choice that must not
-     * merge or repeat a volatile call reads the argument tree, see {@link io.questdb.griffin.plan.logical.LogicalPlans#isVolatile}.
+     * execution while every argument has it and the flags of its window do not declare the call non-deterministic. The
+     * call takes no other flag from its arguments, as the window function built reports none: the function stores its
+     * value for each row of its window, so every read of the call returns that value whatever an argument is, a random
+     * or non-deterministic one included, and the window factory alone reads the arguments. Each argument records its
+     * own requirements where it binds, and a planner choice that must not merge or repeat a volatile call reads the
+     * argument tree, see {@link io.questdb.griffin.plan.logical.LogicalPlans#isVolatile}.
      */
     private static int computeWindowFlags(FunctionFactory factory, int winFlags, WindowContext windowContext, ObjList<BoundExpression> arguments) {
-        boolean isStable = factory.isStableWithinExecution();
+        boolean isStable = factory.isStableWithinExecution() && (winFlags & BoundExpression.NON_DETERMINISTIC) == 0;
         for (int i = 0, n = arguments.size(); i < n; i++) {
             isStable &= (arguments.getQuick(i).getFunctionFlags() & BoundExpression.STABLE_WITHIN_EXECUTION) != 0;
         }

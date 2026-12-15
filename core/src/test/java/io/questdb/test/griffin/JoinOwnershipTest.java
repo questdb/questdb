@@ -80,6 +80,7 @@ public class JoinOwnershipTest {
         childMetadata.add(new TableColumnMetadata("id", ColumnType.INT));
         final TrackingFactory master = new TrackingFactory(childMetadata);
         final TrackingFactory slave = new TrackingFactory(childMetadata);
+        final TrackingFactory nullKeyGate = new TrackingFactory(childMetadata);
         final TrackingFilter filter = new TrackingFilter(isThrowingClose ? closeFailure : null);
         final ArrayColumnTypes keyTypes = new ArrayColumnTypes();
         keyTypes.add(ColumnType.INT);
@@ -89,16 +90,17 @@ public class JoinOwnershipTest {
             // The configuration throws before either constructor uses its record sinks.
             if (factoryKind == 1) {
                 new HashOuterJoinFilteredLightRecordCursorFactory(configuration, metadata, master, slave,
-                        keyTypes, valueTypes, null, null, 1, filter, null, JoinKind.LEFT_OUTER, null, null, JoinNullExtension.BY_KEYS, null, null, null, null);
+                        keyTypes, valueTypes, null, null, 1, filter, null, JoinKind.LEFT_OUTER, null, null, JoinNullExtension.BY_ON_RESIDUAL, null, null, null, nullKeyGate, null);
             } else {
                 new HashOuterJoinFilteredRecordCursorFactory(configuration, metadata, master, slave,
-                        keyTypes, valueTypes, null, null, null, 1, filter, null, JoinKind.LEFT_OUTER, null, null, JoinNullExtension.BY_KEYS, null, null);
+                        keyTypes, valueTypes, null, null, null, 1, filter, null, JoinKind.LEFT_OUTER, null, null, JoinNullExtension.BY_ON_RESIDUAL, null, null, nullKeyGate);
             }
         });
         Assert.assertSame(failure, actual);
         Assert.assertEquals(1, metadata.closeCount);
         Assert.assertEquals(1, master.closeCount);
         Assert.assertEquals(1, slave.closeCount);
+        Assert.assertEquals(1, nullKeyGate.closeCount);
         Assert.assertEquals(1, filter.closeCount);
         Assert.assertEquals(isThrowingClose ? 1 : 0, failure.getSuppressed().length);
         if (isThrowingClose) {

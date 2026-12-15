@@ -137,8 +137,10 @@ final class DecorrelationDomains implements Mutable {
     /**
      * A copy of the master prefix that reads through a source read, see {@link SourceReadPlan}, each input that is a
      * decorrelated step or holds one, as an input with a nested LATERAL join does: a copy of such an input would copy
-     * the domains and copies in it, which doubles the plan at each nesting level. A source read needs its source
-     * ordered before the step that holds the read; an input that is not copies. A source read keeps no timestamp
+     * the domains and copies in it, which doubles the plan at each nesting level. An input whose evaluations may yield
+     * other rows, see {@link LogicalPlans#isResultStable}, such as one that aggregates a random value, reads too: a
+     * copy would evaluate it again, and the domain would hold values the master's rows do not. A source read needs its
+     * source ordered before the step that holds the read; an input that is not copies. A source read keeps no timestamp
      * order, so when a step of the prefix matches rows by designated timestamp, the first input and the input of each
      * such step copy, see {@link #hasTemporalStep}; the other inputs, decorrelated steps among them, still read.
      */
@@ -152,7 +154,8 @@ final class DecorrelationDomains implements Mutable {
             final JoinInput input = inputs.getQuick(i);
             if (input.getInput() != null && ordered.indexOf(input) < stepOrder
                     && input != first && !input.getJoinType().isTemporal()
-                    && (isDecorrelated(input) || !input.getInput().walkTopDown(nestedLaterals))) {
+                    && (isDecorrelated(input) || !input.getInput().walkTopDown(nestedLaterals)
+                    || !LogicalPlans.isResultStable(input.getInput(), context.isParallelGroupByEnabled(), null))) {
                 readInputs.add(input);
             }
         }
@@ -284,6 +287,7 @@ final class DecorrelationDomains implements Mutable {
     }
 
     void addDecorrelatedStep(JoinInput step) {
+        step.setDecorrelated(true);
         decorrelatedSteps.add(step);
     }
 

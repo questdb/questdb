@@ -43,6 +43,11 @@ public final class CursorExpression extends BoundExpression {
         subquery = null;
     }
 
+    @Override
+    public OutputSchema getCursorOutput() {
+        return subquery.getRoot().getOutput();
+    }
+
     public LogicalPlan getPlan() {
         return subquery.getRoot();
     }

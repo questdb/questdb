@@ -27,7 +27,6 @@ package io.questdb.test.griffin;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.Function;
-import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -70,8 +69,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.function.LongPredicate;
-
-import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ANY;
 
 /**
  * Basic tests that compare compiled filter output with the Java implementation.
@@ -10096,10 +10093,6 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
      * here. When the guard turns a predicate away, pin the shape over a column the table does not
      * carry as its timestamp or index, or assert the rows with
      * {@link #assertJitScalarAndVectorMatchJava}, which runs production's own compile.
-     * <p>
-     * The cursor order is production's: the serializer reads the page frame cursor only through
-     * {@code getSymbolTable()} for symbol-constant lookups, so the order cannot reach the hint at
-     * all, but matching {@code FilterFactoryGenerator} keeps the replica one thing shorter.
      */
     private void assertExecHint(CharSequence tableName, CharSequence whereExpr, int expectedHint) throws SqlException {
         final ObjList<Function> bindVarFunctions = new ObjList<>();
@@ -10112,13 +10105,11 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
             final ExpressionNode filter = compiler.testParseExpression(whereExpr, queryModel);
             assertNoExtractableIntrinsic(filter, factory.getMetadata(), whereExpr);
             Assert.assertTrue("page frames for: " + tableName, factory.supportsPageFrameCursor());
-            try (PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, ORDER_ANY)) {
-                final FilterPlan bound = JitFilterBinding.bind(compiler, sqlExecutionContext, tableName, whereExpr);
-                final int options = new CompiledFilterIRSerializer()
-                        .of(irMemory, sqlExecutionContext, factory.getMetadata(), bound.getChild().getOutput(), cursor, bindVarFunctions)
-                        .serialize(bound.getPredicate(), false, false, true);
-                Assert.assertEquals("exec hint for: " + whereExpr, expectedHint, (options >> 4) & 0b11);
-            }
+            final FilterPlan bound = JitFilterBinding.bind(compiler, sqlExecutionContext, tableName, whereExpr);
+            final int options = new CompiledFilterIRSerializer()
+                    .of(irMemory, sqlExecutionContext, factory.getMetadata(), bound.getChild().getOutput(), bindVarFunctions)
+                    .serialize(bound.getPredicate(), false, false, true);
+            Assert.assertEquals("exec hint for: " + whereExpr, expectedHint, (options >> 4) & 0b11);
         } finally {
             Misc.freeObjList(bindVarFunctions);
             irMemory.close();

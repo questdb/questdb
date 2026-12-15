@@ -243,11 +243,6 @@ final class CorrelationKeys implements Mutable {
         return false;
     }
 
-    private boolean isDroppedEquality(BoundExpression predicate) {
-        return predicate instanceof FunctionExpression call && call.isEquality()
-                && (isDroppedEquality(call.argumentAt(0), call.argumentAt(1)) || isDroppedEquality(call.argumentAt(1), call.argumentAt(0)));
-    }
-
     private boolean isDroppedEquality(BoundExpression inner, BoundExpression outer) {
         if (inner instanceof ColumnExpression column && outer instanceof OuterColumnExpression reference) {
             final int index = pairIndex(droppedEqualities, reference.getColumnId());
@@ -435,6 +430,15 @@ final class CorrelationKeys implements Mutable {
             }
         }
         return first;
+    }
+
+    /**
+     * True when the predicate is an equality of a body column with an outer column that the mapping satisfies with it
+     * and drops, see {@link #dropEqualities}.
+     */
+    boolean isDroppedEquality(BoundExpression predicate) {
+        return predicate instanceof FunctionExpression call && call.isEquality()
+                && (isDroppedEquality(call.argumentAt(0), call.argumentAt(1)) || isDroppedEquality(call.argumentAt(1), call.argumentAt(0)));
     }
 
     /**

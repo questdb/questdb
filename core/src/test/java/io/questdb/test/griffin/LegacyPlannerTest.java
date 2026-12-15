@@ -207,6 +207,7 @@ public class LegacyPlannerTest extends AbstractCairoTest {
             griffin.engine.functions.date.SystimestampFunctionFactory$Func.isNonDeterministic: return true;
             griffin.engine.functions.date.TimestampSequenceFunctionFactory$TimestampSequenceFunction.isNonDeterministic: return true;
             griffin.engine.functions.date.TimestampSequenceFunctionFactory$TimestampSequenceVariableFunction.isNonDeterministic: return true;
+            griffin.engine.functions.date.TimestampShuffleFunctionFactory$TimestampShuffleFunction.isNonDeterministic: return true;
             griffin.engine.functions.geo.GeoDistanceMetersFunctionFactory$ConstPoint1GeoDistanceFunction.isNonDeterministic: return lat2Func.isNonDeterministic() || lon2Func.isNonDeterministic();
             griffin.engine.functions.geo.GeoDistanceMetersFunctionFactory$ConstPoint1GeoDistanceFunction.isStableWithinExecution: return lat2Func.isStableWithinExecution() && lon2Func.isStableWithinExecution();
             griffin.engine.functions.geo.GeoDistanceMetersFunctionFactory$GeoDistanceFunction.isNonDeterministic: return lat1Func.isNonDeterministic() || lon1Func.isNonDeterministic() || lat2Func.isNonDeterministic() || lon2Func.isNonDeterministic();
@@ -274,6 +275,7 @@ public class LegacyPlannerTest extends AbstractCairoTest {
             griffin.engine.functions.rnd.RndVarcharFunctionFactory$RndFixedVarcharFunction.isNonDeterministic: return true;
             griffin.engine.functions.rnd.RndVarcharListFunctionFactory$RndVarcharListFunction.isNonDeterministic: return true;
             griffin.engine.functions.table.WaitWalFunction.isNonDeterministic: return true;
+            griffin.engine.functions.window.CadenceFunctionFactory$CadenceFunction.isNonDeterministic: return seedMode == SEED_MODE_RANDOM;
             griffin.model.CompiledTickExpression.isNonDeterministic: return true;
             griffin.model.TimestampMonotonicInverter.isNonDeterministic: return true;
             """;

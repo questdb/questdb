@@ -133,6 +133,28 @@ public class LtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCompareTimestampWithCursorCall() throws Exception {
+        // a cursor call rather than a sub-query: its columns are known once the call is instantiated
+        assertMemoryLeak(() -> {
+            execute("create table x as (select timestamp_sequence('2024-01-01', 86_400_000_000L) ts from long_sequence(3))");
+            final String series = "generate_series('2024-01-02'::timestamp, '2024-01-02'::timestamp, '1d')";
+            assertQuery("select ts from x where ts < " + series)
+                    .noLeakCheck()
+                    .returns("ts\n2024-01-01T00:00:00.000000Z\n");
+            assertQuery("select ts from x where ts > " + series)
+                    .noLeakCheck()
+                    .returns("ts\n2024-01-03T00:00:00.000000Z\n");
+            assertQuery("select ts from x where ts = " + series)
+                    .noLeakCheck()
+                    .returns("ts\n2024-01-02T00:00:00.000000Z\n");
+            assertQuery("select ts from x where ts < long_sequence(1)")
+                    .fails(28, "cannot compare TIMESTAMP and LONG");
+            assertQuery("select ts from x where ts < table_columns('x')")
+                    .fails(28, "select must provide exactly one column");
+        });
+    }
+
+    @Test
     public void testCompareTimestampWithString() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table x as (" +

@@ -9752,8 +9752,8 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                             GenericRecord
                             """)
                     .returns("TABLE_CAT\tTABLE_SCHEM\tTABLE_NAME\tTABLE_TYPE\tREMARKS\tTYPE_CAT\tTYPE_SCHEM\tTYPE_NAME\tSELF_REFERENCING_COL_NAME\tREF_GENERATION\n");
-            // A NULL-extended CHAR reads as zero. The planner cannot prove that relkind = 'r'
-            // rejects that value, so RIGHT and FULL keep the CHAR filter above the join.
+            // The name filter drops the rows RIGHT and FULL NULL-extend, and relkind = 'r' cannot fail
+            // on one, so pg_class filters its rows by both below the joins too.
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
                     .noLeakCheck()
                     .withPlan("""
@@ -9776,7 +9776,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                                         Hash Right Outer Join Light
                                                           condition: d.objoid=c.oid
                                                           filter: d.objsubid=0
-                                                            Filter filter: relname ~ quickstart-events2
+                                                            Filter filter: (relname ~ quickstart-events2 and relkind=r)
                                                                 pg_class
                                                             Hash
                                                                 Empty table
@@ -9808,7 +9808,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                                         Hash Full Outer Join Light
                                                           condition: d.objoid=c.oid
                                                           filter: d.objsubid=0
-                                                            Filter filter: relname ~ quickstart-events2
+                                                            Filter filter: (relname ~ quickstart-events2 and relkind=r)
                                                                 pg_class
                                                             Hash
                                                                 Empty table

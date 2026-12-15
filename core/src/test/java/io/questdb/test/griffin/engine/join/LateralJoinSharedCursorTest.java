@@ -44,6 +44,25 @@ import java.util.Collection;
 
 @RunWith(Parameterized.class)
 public class LateralJoinSharedCursorTest extends AbstractCairoTest {
+    private static final String CAST_SYMBOL_AGGREGATES = """
+            SELECT o.grp, l.qty, l.f, l.fnn, l.la, l.lnn, l.m, l.fs, l.ms
+            FROM (
+                SELECT grp,
+                       first(label::SYMBOL) AS f,
+                       first_not_null(label::SYMBOL) AS fnn,
+                       last(label::SYMBOL) AS la,
+                       last_not_null(label::SYMBOL) AS lnn,
+                       mode(label::SYMBOL) AS m,
+                       first(sym) AS fs,
+                       mode(sym) AS ms
+                FROM orders
+                GROUP BY grp
+            ) o
+            LEFT JOIN LATERAL (
+                SELECT fl.qty, o.f, o.fnn, o.la, o.lnn, o.m, o.fs, o.ms FROM fills fl WHERE fl.order_id = o.grp
+            ) l
+            ORDER BY o.grp, l.qty
+            """;
     private static final String DISCARDED_BY_EMPTIED_MASTER = """
             SELECT o.id, l.v FROM o JOIN LATERAL (
                 SELECT c.id v FROM (SELECT a.id, a.x FROM a WHERE a.x = o.x AND a.id > o.id) aa RIGHT JOIN c ON c.id = aa.id AND false
@@ -2334,6 +2353,199 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSharedDomainUnstablePrefixInput() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (id INT)");
+            execute("CREATE TABLE orders (grp INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE rates (min_ts TIMESTAMP, rate DOUBLE)");
+            execute("INSERT INTO a VALUES (1), (2), (3)");
+            execute("""
+                    INSERT INTO orders VALUES
+                    (1, '2024-01-01T00:00:00.000000Z'),
+                    (2, '2024-01-01T01:00:00.000000Z')
+                    """);
+            execute("INSERT INTO rates VALUES ('2023-01-01T00:00:00.000000Z', 0.1), ('2023-06-01T00:00:00.000000Z', 0.025)");
+            final String expected = """
+                    id\trate
+                    1\t0.025
+                    1\t0.1
+                    2\t0.025
+                    2\t0.1
+                    3\t0.1
+                    """;
+            assertQuery("""
+                    SELECT a.id, sub.rate
+                    FROM a
+                    LEFT JOIN (
+                        SELECT grp, max(rnd_double()) AS mx
+                        FROM orders
+                        GROUP BY grp
+                    ) o ON o.grp = 1 AND o.mx >= 0
+                    LEFT JOIN LATERAL (
+                        SELECT rate FROM rates WHERE rate < o.mx + 1 AND rate > a.id * 0.01
+                    ) sub
+                    ORDER BY a.id, sub.rate
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("(Shared)")
+                    .returns(expected);
+            assertQuery("""
+                    SELECT a.id, sub.rate
+                    FROM a
+                    LEFT JOIN (
+                        SELECT max(timestamp_shuffle('2024-01-01T00:00:00.000000Z'::TIMESTAMP, '2024-01-02T00:00:00.000000Z'::TIMESTAMP)) AS mx
+                        FROM orders
+                    ) o ON o.mx > dateadd('d', a.id, '2020-01-01T00:00:00.000000Z'::TIMESTAMP)
+                    LEFT JOIN LATERAL (
+                        SELECT rate FROM rates WHERE min_ts <= o.mx AND rate > a.id * 0.01
+                    ) sub
+                    ORDER BY a.id, sub.rate
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("(Shared)")
+                    .returns(expected);
+        });
+    }
+
+    @Test
+    public void testSharedGroupByCastSymbolAggregates() throws Exception {
+        assertMemoryLeak(() -> {
+            createCastSymbolTables();
+            assertQuery(CAST_SYMBOL_AGGREGATES)
+                    .noLeakCheck()
+                    .withPlanContaining("(Shared)")
+                    .returns("""
+                            grp\tqty\tf\tfnn\tla\tlnn\tm\tfs\tms
+                            1\t50\tAAPL\tAAPL\tGOOG\tGOOG\tMSFT\tAAPL\tMSFT
+                            1\t200\tAAPL\tAAPL\tGOOG\tGOOG\tMSFT\tAAPL\tMSFT
+                            2\t100\t\tIBM\t\tAMD\tAMD\t\tAMD
+                            3\tnull\t\t\t\t\t\t\t
+                            """);
+            assertQuery("""
+                    SELECT o.grp, l.qty, l.f, l.m
+                    FROM (
+                        SELECT grp, first(s) AS f, mode(s) AS m
+                        FROM (SELECT grp, label::SYMBOL AS s FROM orders)
+                        GROUP BY grp
+                    ) o
+                    LEFT JOIN LATERAL (
+                        SELECT fl.qty, o.f, o.m FROM fills fl WHERE fl.order_id = o.grp
+                    ) l
+                    ORDER BY o.grp, l.qty
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("(Shared)")
+                    .returns("""
+                            grp\tqty\tf\tm
+                            1\t50\tAAPL\tMSFT
+                            1\t200\tAAPL\tMSFT
+                            2\t100\t\tAMD
+                            3\tnull\t\t
+                            """);
+            assertQuery("""
+                    SELECT o.fnn, o.lnn, l.qty, l.f, l.m
+                    FROM (
+                        SELECT first_not_null(label::SYMBOL) AS fnn, last_not_null(label::SYMBOL) AS lnn,
+                               first(label::SYMBOL) AS f, mode(label::SYMBOL) AS m
+                        FROM orders
+                        WHERE grp = 2
+                    ) o
+                    LEFT JOIN LATERAL (
+                        SELECT fl.qty, concat(o.fnn, '_', o.lnn) AS f, o.m FROM fills fl WHERE fl.qty >= 100 AND o.f IS NULL
+                    ) l
+                    ORDER BY l.qty
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("(Shared)")
+                    .returns("""
+                            fnn\tlnn\tqty\tf\tm
+                            IBM\tAMD\t100\tIBM_AMD\tAMD
+                            IBM\tAMD\t200\tIBM_AMD\tAMD
+                            """);
+            assertQuery("""
+                    SELECT o.grp, l.qty, l.same, l.nm, l.nf
+                    FROM (
+                        SELECT grp, first(label::SYMBOL) AS f, last_not_null(label::SYMBOL) AS lnn, mode(label::SYMBOL) AS m,
+                               first(sym) AS fs
+                        FROM orders
+                        GROUP BY grp
+                    ) o
+                    LEFT JOIN LATERAL (
+                        SELECT fl.qty, o.lnn = o.m AS same, nullif(o.f, o.m) AS nm, nullif(o.f, o.fs) AS nf
+                        FROM fills fl
+                        WHERE fl.order_id = o.grp
+                    ) l
+                    ORDER BY o.grp, l.qty
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            grp\tqty\tsame\tnm\tnf
+                            1\t50\tfalse\tAAPL\t
+                            1\t200\tfalse\tAAPL\t
+                            2\t100\ttrue\t\t
+                            3\tnull\tfalse\t\t
+                            """);
+        });
+    }
+
+    @Test
+    public void testSharedGroupByCastSymbolAggregatesReexecuted() throws Exception {
+        assertMemoryLeak(() -> {
+            createCastSymbolTables();
+            final ObjList<MutationStep> steps = new ObjList<>();
+            steps.add(MutationStep.of(
+                    """
+                            INSERT INTO orders VALUES
+                            (2, 'TSLA', 'TSLA', '2024-01-01T00:00:12.000000Z'),
+                            (2, 'TSLA', 'TSLA', '2024-01-01T00:00:13.000000Z'),
+                            (2, 'TSLA', 'TSLA', '2024-01-01T00:00:14.000000Z'),
+                            (3, 'NVDA', 'NVDA', '2024-01-01T00:00:15.000000Z')
+                            """,
+                    """
+                            grp\tqty\tf\tfnn\tla\tlnn\tm\tfs\tms
+                            1\t50\tAAPL\tAAPL\tGOOG\tGOOG\tMSFT\tAAPL\tMSFT
+                            1\t200\tAAPL\tAAPL\tGOOG\tGOOG\tMSFT\tAAPL\tMSFT
+                            2\t100\t\tIBM\tTSLA\tTSLA\tTSLA\t\tTSLA
+                            3\tnull\t\t\t\t\t\t\t
+                            """
+            ));
+            steps.add(MutationStep.of(
+                    "INSERT INTO fills VALUES (3, 70, '2024-01-01T00:00:04.000000Z')",
+                    """
+                            grp\tqty\tf\tfnn\tla\tlnn\tm\tfs\tms
+                            1\t50\tAAPL\tAAPL\tGOOG\tGOOG\tMSFT\tAAPL\tMSFT
+                            1\t200\tAAPL\tAAPL\tGOOG\tGOOG\tMSFT\tAAPL\tMSFT
+                            2\t100\t\tIBM\tTSLA\tTSLA\tTSLA\t\tTSLA
+                            3\t70\t\tNVDA\tNVDA\tNVDA\tNVDA\t\tNVDA
+                            """
+            ));
+            steps.add(MutationStep.of(
+                    "TRUNCATE TABLE orders",
+                    "grp\tqty\tf\tfnn\tla\tlnn\tm\tfs\tms\n"
+            ));
+            steps.add(MutationStep.of(
+                    """
+                            INSERT INTO orders VALUES
+                            (1, 'ORCL', 'ORCL', '2024-01-02T00:00:01.000000Z'),
+                            (1, NULL, NULL, '2024-01-02T00:00:02.000000Z'),
+                            (3, 'SAP', 'SAP', '2024-01-02T00:00:03.000000Z'),
+                            (3, 'SAP', 'SAP', '2024-01-02T00:00:04.000000Z'),
+                            (3, 'ADBE', 'ADBE', '2024-01-02T00:00:05.000000Z')
+                            """,
+                    """
+                            grp\tqty\tf\tfnn\tla\tlnn\tm\tfs\tms
+                            1\t50\tORCL\tORCL\t\tORCL\tORCL\tORCL\tORCL
+                            1\t200\tORCL\tORCL\t\tORCL\tORCL\tORCL\tORCL
+                            3\t70\tSAP\tSAP\tADBE\tADBE\tSAP\tSAP\tSAP
+                            """
+            ));
+            assertQuery(CAST_SYMBOL_AGGREGATES)
+                    .noLeakCheck()
+                    .mutateStepwise(steps);
+        });
+    }
+
+    @Test
     public void testSharedGroupByUnderPrunedComputedColumn() throws Exception {
         // Column pruning drops n1 after source read inlining, so the read reaches the serial GROUP BY of m under column
         // projections only, which then serves it a shared cursor instead of a copy of its rows
@@ -2696,6 +2908,31 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                             300\t0.2
                             """);
         });
+    }
+
+    private static void createCastSymbolTables() throws SqlException {
+        execute("CREATE TABLE orders (grp INT, sym SYMBOL, label STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE fills (order_id INT, qty INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO orders VALUES
+                (1, 'AAPL', 'AAPL', '2024-01-01T00:00:01.000000Z'),
+                (1, 'MSFT', 'MSFT', '2024-01-01T00:00:02.000000Z'),
+                (1, 'MSFT', 'MSFT', '2024-01-01T00:00:03.000000Z'),
+                (1, NULL, NULL, '2024-01-01T00:00:04.000000Z'),
+                (1, 'GOOG', 'GOOG', '2024-01-01T00:00:05.000000Z'),
+                (2, NULL, NULL, '2024-01-01T00:00:06.000000Z'),
+                (2, 'IBM', 'IBM', '2024-01-01T00:00:07.000000Z'),
+                (2, 'AMD', 'AMD', '2024-01-01T00:00:08.000000Z'),
+                (2, 'AMD', 'AMD', '2024-01-01T00:00:09.000000Z'),
+                (2, NULL, NULL, '2024-01-01T00:00:10.000000Z'),
+                (3, NULL, NULL, '2024-01-01T00:00:11.000000Z')
+                """);
+        execute("""
+                INSERT INTO fills VALUES
+                (1, 50, '2024-01-01T00:00:01.000000Z'),
+                (2, 100, '2024-01-01T00:00:02.000000Z'),
+                (1, 200, '2024-01-01T00:00:03.000000Z')
+                """);
     }
 
     private static void createDiscardTables() throws SqlException {

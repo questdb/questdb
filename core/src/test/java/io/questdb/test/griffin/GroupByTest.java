@@ -1765,9 +1765,11 @@ public class GroupByTest extends AbstractCairoTest {
             final String aggregate = "SELECT ts, sum(CASE WHEN s IN " + functionKeySet + " THEN v ELSE 0 END) a";
             for (boolean isParallel : new boolean[]{true, false}) {
                 sqlExecutionContext.setParallelGroupByEnabled(isParallel);
+                // the sub-queries read joins of tables, which yield the same rows on every evaluation, so the
+                // aggregate is stable and the SAMPLE BY streams its buckets
                 assertQuery(aggregate + " FROM tsym SAMPLE BY 1h")
                         .noLeakCheck()
-                        .expectSize()
+                        .noRandomAccess()
                         .timestamp("ts")
                         .returns("""
                                 ts\ta
@@ -4003,9 +4005,10 @@ public class GroupByTest extends AbstractCairoTest {
                     "group by i " +
                     "order by i ";
 
-            // cross-check with re-write using aggregate functions
+            // cross-check with re-write using aggregate functions; the join sorted by i yields the same rows on every
+            // evaluation, so the GROUP BY streams them in the order of i
             assertQuery(query1)
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns("""
                             ts\ti\tavg\tsum\tfirst_value
@@ -4035,29 +4038,27 @@ public class GroupByTest extends AbstractCairoTest {
             assertQuery(query1)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Encode sort light
-                              keys: [i]
-                                SelectedRecord
-                                    GroupBy vectorized: false
-                                      keys: [i]
-                                      values: [max(ts),avg(j),sum(j::double),first(j::double)]
-                                        Encode sort
-                                          keys: [i, ts]
-                                            SelectedRecord
-                                                Filter filter: data.ts>=cnt.max-80000
-                                                    Hash Join Light
-                                                      condition: data.i=cnt.i
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: tab
-                                                        Hash
-                                                            Async Group By workers: 1
-                                                              keys: [i]
-                                                              values: [max(ts)]
-                                                              filter: null
-                                                                PageFrame
-                                                                    Row forward scan
-                                                                    Frame forward scan on: tab
+                            SelectedRecord
+                                Stream Group By
+                                  keys: [i]
+                                  values: [max(ts),avg(j),sum(j::double),first(j::double)]
+                                    Encode sort
+                                      keys: [i, ts]
+                                        SelectedRecord
+                                            Filter filter: data.ts>=cnt.max-80000
+                                                Hash Join Light
+                                                  condition: data.i=cnt.i
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: tab
+                                                    Hash
+                                                        Async Group By workers: 1
+                                                          keys: [i]
+                                                          values: [max(ts)]
+                                                          filter: null
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: tab
                             """);
 
             String query2 = "select last(ts) as ts, " +
@@ -5266,13 +5267,17 @@ public class GroupByTest extends AbstractCairoTest {
 
             // joins
             for (String join : Arrays.asList("LT JOIN data ", "ASOF JOIN data ", "LEFT JOIN data on (tst.ts > data.dts) ", "INNER JOIN data on (tst.ts > data.dts) ", "CROSS JOIN data ")) {
+                // a relational join yields the same rows on every evaluation in the order of tst, so the GROUP BY
+                // streams them; an ASOF or LT join depends on the order of its rows
+                final boolean isStreamed = !join.startsWith("LT") && !join.startsWith("ASOF");
                 assertQuery("SELECT ts AS ref0, dts " +
                         "FROM tst " +
                         join +
                         "GROUP BY tst.ts, data.dts " +
                         "ORDER BY ts")
                         .timestamp("ref0")
-                        .expectSize()
+                        .supportsRandomAccess(!isStreamed)
+                        .expectSize(!isStreamed)
                         .noLeakCheck()
                         .returns("ref0\tdts\n2023-05-29T15:30:00.000000Z\t2023-05-29T15:29:59.000000Z\n");
 
@@ -5282,7 +5287,8 @@ public class GroupByTest extends AbstractCairoTest {
                         "GROUP BY ts, data.dts " +
                         "ORDER BY tst.ts")
                         .timestamp("ref0")
-                        .expectSize()
+                        .supportsRandomAccess(!isStreamed)
+                        .expectSize(!isStreamed)
                         .noLeakCheck()
                         .returns("ref0\tdts\n2023-05-29T15:30:00.000000Z\t2023-05-29T15:29:59.000000Z\n");
             }

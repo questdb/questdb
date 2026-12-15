@@ -519,6 +519,24 @@ public final class PlanToFactoryRules {
     }
 
     /**
+     * Whether a NULL key gate of the outer join step {@code step} reads the key {@code key} of {@code gateStep}, a later
+     * INNER step of the same join, see {@link #nullKeyGateStep}: the key pairs a key column of {@code step} with a
+     * column of the input of {@code gateStep}, whose two types join keys match exactly the values {@code =} pairs, see
+     * {@link LogicalPlans#isKeyMatchType}. A row that {@code step} NULL-extends holds the value a NULL record reads in
+     * that key column, so {@code gateStep} pairs it only with a row of its input that holds the same value in its own.
+     */
+    public static boolean isNullKeyGateKey(JoinInput step, JoinInput gateStep, JoinKey key) {
+        final int masterId = key.getMasterColumnId();
+        if (!step.hasKeyOn(masterId)) {
+            return false;
+        }
+        final OutputSchema master = gateStep.getOutput();
+        final OutputSchema slave = gateStep.getInput().getOutput();
+        return LogicalPlans.isKeyMatchType(master.getColumnType(master.getColumnIndexById(masterId)),
+                slave.getColumnType(slave.getColumnIndexById(key.getSlaveColumnId())));
+    }
+
+    /**
      * Whether the join step checks that the master columns of its keys hold the values of a NULL record, see
      * {@link JoinInput#getNullKeyCheck}: its ON residual decides the rows it NULL-extends, see
      * {@link JoinNullExtension#BY_ON_RESIDUAL}, and it NULL-extends master rows, as a LEFT or FULL join does, whose
@@ -647,12 +665,13 @@ public final class PlanToFactoryRules {
 
     /**
      * Whether the factories of the master of the join step at {@code position} of the join's ordered inputs and of its
-     * slave report one table, see {@link PhysicalProperties#tableToken}, so the join compares the keys of a SYMBOL column
-     * the two inputs read at the same position by symbol key.
+     * slave report one table, see {@link PhysicalProperties#masterTableToken} and
+     * {@link PhysicalProperties#slaveTableToken}, so the join compares the keys of a SYMBOL column both inputs read from
+     * that table by symbol key. The algorithm of the step is planned.
      */
     public static boolean isSelfJoin(JoinPlan join, int position) {
         final TableToken master = PhysicalProperties.masterTableToken(join, position);
-        return master != null && master.equals(PhysicalProperties.tableToken(join.getOrderedInputs().getQuick(position).getInput()));
+        return master != null && master.equals(PhysicalProperties.slaveTableToken(join.getOrderedInputs().getQuick(position)));
     }
 
     /**
@@ -672,12 +691,11 @@ public final class PlanToFactoryRules {
     }
 
     /**
-     * True when the leading cross input is fixed and the unkeyed step may cache its slave rows: a nested loop other than
-     * a RIGHT or FULL join, which rewinds the slave for every master row, over a slave join, whose rewind repeats the join.
+     * True when the unkeyed step may cache its slave rows: a nested loop other than a RIGHT or FULL join, which rewinds
+     * the slave for every master row, over a slave join, whose rewind repeats the join.
      */
-    public static boolean isSlaveMaterializable(JoinPlan join, JoinInput step) {
-        return join.isLeadingCrossJoinFixed() && step.isSlaveRewound() && step.getJoinType() != JoinKind.FULL_OUTER
-                && step.getInput() instanceof JoinPlan;
+    public static boolean isSlaveMaterializable(JoinInput step) {
+        return step.isSlaveRewound() && step.getJoinType() != JoinKind.FULL_OUTER && step.getInput() instanceof JoinPlan;
     }
 
     /**
@@ -788,6 +806,48 @@ public final class PlanToFactoryRules {
         }
         final ScanPlan scan = LogicalPlans.scanThroughFilter(LogicalPlans.skipProjects(join.getOrderedInputs().getQuick(0).getInput()));
         return scan != null && scan.getLimitLo() == limit.getLo() ? scan : null;
+    }
+
+    /**
+     * The later step of the join whose input decides whether a row the outer step at {@code position} of the join's
+     * ordered inputs NULL-extends by its ON residual, see {@link JoinNullExtension#BY_ON_RESIDUAL}, reaches the output of
+     * the join, see {@link JoinInput#getNullKeyGate}, which its hash join consults; null when there is none. Such a step
+     * NULL-extends only rows whose key columns all hold the values a NULL record reads for them, a master row no slave
+     * row matches when it is a LEFT or FULL join, see {@link #isMasterNullKeyChecked}, and a slave row no master row
+     * matches when it is a RIGHT or FULL join. The gate step is the first later INNER step keyed on a key column of the
+     * step, see {@link #isNullKeyGateKey}: it drops every such row unless a row of its input holds those values too, and
+     * a step between them changes no column of the rows it keeps. No step between them NULL-extends its master, see
+     * {@link JoinKind#isMasterNulling}, the rule that the inputs between the two of an implied key follow too: a SPLICE
+     * step pairs a slave row with the latest master row before it, which a row the step skips would change. The
+     * generator builds the input of the gate step again for the gate, as it builds the source of a source read again,
+     * see {@link ReadPlan.Algorithm#REGENERATED}: the input is a filtered scan, see {@link LogicalPlans#isScanShaped},
+     * whose rebuild costs no more than the scan the gate step reads anyway, unlike a sort or aggregate it would compute
+     * again for a run that meets few rows to NULL-extend; it holds no node the generator builds once, see
+     * {@link LogicalPlans#isRebuildableForSourceRead}, and yields the same rows on each build within an execution, see
+     * {@link LogicalPlans#isResultStable}, where {@code isParallelGroupByEnabled} says whether a GROUP BY may run in
+     * parallel.
+     */
+    public static @Nullable JoinInput nullKeyGateStep(JoinPlan join, int position, boolean isParallelGroupByEnabled) {
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        final JoinInput step = ordered.getQuick(position);
+        final JoinInput.Algorithm algorithm = step.getAlgorithm();
+        if (step.getNullExtension() != JoinNullExtension.BY_ON_RESIDUAL
+                || algorithm != JoinInput.Algorithm.HASH && algorithm != JoinInput.Algorithm.LIGHT_HASH) {
+            return null;
+        }
+        for (int i = position + 1, n = ordered.size(); i < n; i++) {
+            final JoinInput later = ordered.getQuick(i);
+            if (later.getJoinType().isMasterNulling()) {
+                return null;
+            }
+            if (later.getJoinType() == JoinKind.INNER && hasNullKeyGateKey(step, later)
+                    && LogicalPlans.isScanShaped(later.getInput())
+                    && LogicalPlans.isRebuildableForSourceRead(later.getInput())
+                    && LogicalPlans.isResultStable(later.getInput(), isParallelGroupByEnabled, null)) {
+                return later;
+            }
+        }
+        return null;
     }
 
     /**
@@ -1069,6 +1129,16 @@ public final class PlanToFactoryRules {
     private static boolean isMasterRewoundAfter(ObjList<JoinInput> ordered, int index) {
         for (int i = index + 1, n = ordered.size(); i < n; i++) {
             if (ordered.getQuick(i).isMasterRewound()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasNullKeyGateKey(JoinInput step, JoinInput gateStep) {
+        final ObjList<JoinKey> keys = gateStep.getKeys();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            if (isNullKeyGateKey(step, gateStep, keys.getQuick(i))) {
                 return true;
             }
         }

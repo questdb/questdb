@@ -83,6 +83,8 @@ final class JoinBinder implements Mutable {
      */
     private final ObjList<BoundExpression> onKeyEqualities = new ObjList<>();
     private final IntList onKeyEqualityInputs;
+    private final IntList orderedPendingInputs;
+    private final IntList orderedVisitedInputs;
     private int equalityLeftIndex = -1;
     private int equalityRightIndex = -1;
     private ExpressionNode firstForwardJoinReference;
@@ -121,6 +123,8 @@ final class JoinBinder implements Mutable {
         this.nonEquiNullingJoinInputs = temporaries.newIntList();
         this.nullingJoinBoundaries = temporaries.newIntList();
         this.onKeyEqualityInputs = temporaries.newIntList();
+        this.orderedPendingInputs = temporaries.newIntList();
+        this.orderedVisitedInputs = temporaries.newIntList();
     }
 
     @Override
@@ -235,33 +239,6 @@ final class JoinBinder implements Mutable {
         }
         for (int i = 0, n = expression.operandCount(); i < n; i++) {
             if (!isCompileTimeJoinConstant(expression.operandAt(i))) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
-     * Whether the input joins after every other input: a late input that no other input depends on, through a key,
-     * an ordering constraint or a lateral dependency.
-     */
-    private static boolean isJoinedLast(JoinGraph graph, int input) {
-        if (!graph.getLateInputs().contains(input)) {
-            return false;
-        }
-        final ObjList<JoinDependency> dependencies = graph.getDependencies();
-        for (int i = 0, n = dependencies.size(); i < n; i++) {
-            final JoinDependency dependency = dependencies.getQuick(i);
-            if (i != input && dependency != null && dependency.getParents().contains(input)) {
-                return false;
-            }
-        }
-        return isLeaf(graph.getOrderingConstraints(), input) && isLeaf(graph.getLateralDependencies(), input);
-    }
-
-    private static boolean isLeaf(IntList edges, int input) {
-        for (int i = 0, n = edges.size(); i < n; i += 2) {
-            if (edges.getQuick(i) == input) {
                 return false;
             }
         }
@@ -531,19 +508,17 @@ final class JoinBinder implements Mutable {
             for (int i = 1, n = inputs.size(); i < n; i++) {
                 final JoinInput step = inputs.getQuick(i);
                 final JoinDependency dependency = graph.getDependencies().getQuick(i);
+                final int masterTimestampId = step.getJoinType().isTemporal() && isMasterTimestampDropped(join, graph, i) ? -1 : timestampId;
                 if (step.getJoinType().isTemporal()) {
-                    validateTimeSeriesTimestamps(step.getPosition(), timestampId, step.getInput());
+                    validateTimeSeriesTimestamps(step.getPosition(), masterTimestampId, step.getInput());
                 }
                 JoinKeyRules.validateJoinKeys(ctx, join, dependency);
-                validateTemporalKeys(step, dependency, timestampId);
+                validateTemporalKeys(step, dependency, masterTimestampId);
                 if (step.getJoinType().isBarrier()) {
                     bindJoinOnResidual(joinScope.onNodes.getQuick(i), join, step, source, i, onKeyBase, executionContext);
                 }
                 bindJoinResiduals(join, graph, source, i, executionContext);
-                bindTolerance(join, step, joinModel(source, modelBase, i), timestampId);
-                if (step.getJoinType().isMasterNulling() && !join.hasExplicitTimestamp() && !isJoinedLast(graph, i)) {
-                    timestampId = -1;
-                }
+                bindTolerance(join, step, joinModel(source, modelBase, i), masterTimestampId);
             }
             join.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, inputs.size()));
 
@@ -1166,16 +1141,24 @@ final class JoinBinder implements Mutable {
 
     /**
      * Orders each LEFT input whose ON clause reads a column after the nearest input before it that it joins after, see
-     * {@link #leftJoinAnchor}. A LEFT input whose ON clause reads no column stays unanchored, so it trails the order.
+     * {@link #leftJoinAnchor}, and every LEFT input after the nearest RIGHT, FULL or SPLICE input before it: the ON
+     * clause sees the rows that input NULL-extends, and a temporal anchor between the two may join ahead of it. A LEFT
+     * input whose ON clause reads no column stays unanchored otherwise, so it trails the order.
      */
     private void constrainLeftJoins(JoinPlan join, QueryModel source, int modelBase) {
+        int masterNullingInput = -1;
         for (int i = 1, n = join.getInputs().size(); i < n; i++) {
-            if (join.getInputs().getQuick(i).getJoinType() == JoinKind.LEFT_OUTER
-                    && hasColumnReference(joinModel(source, modelBase, i).getJoinCriteria())) {
-                final int anchor = leftJoinAnchor(join, i);
+            final JoinKind type = join.getInputs().getQuick(i).getJoinType();
+            if (type == JoinKind.LEFT_OUTER) {
+                final int anchor = hasColumnReference(joinModel(source, modelBase, i).getJoinCriteria()) ? leftJoinAnchor(join, i) : -1;
                 if (anchor > -1) {
                     joinGraphBuilder.addOrderingConstraint(anchor, i);
                 }
+                if (masterNullingInput > -1 && masterNullingInput != anchor) {
+                    joinGraphBuilder.addOrderingConstraint(masterNullingInput, i);
+                }
+            } else if (type.isMasterNulling()) {
+                masterNullingInput = i;
             }
         }
     }
@@ -1329,6 +1312,23 @@ final class JoinBinder implements Mutable {
      */
     private boolean isLatestFilterTerm(ExpressionNode expression, JoinPlan join) {
         return joinExpressionSource(expression, join) == 0;
+    }
+
+    /**
+     * Whether a RIGHT, FULL or SPLICE input before the temporal step {@code step} drops the designated timestamp of the
+     * join's master that the step reads: the join designates no timestamp of its own, and its graph does not order the
+     * step ahead of the first such input, which every later one joins after, see {@link JoinGraphBuilder#prepare}.
+     */
+    private boolean isMasterTimestampDropped(JoinPlan join, JoinGraph graph, int step) {
+        if (join.hasExplicitTimestamp()) {
+            return false;
+        }
+        for (int i = 1; i < step; i++) {
+            if (join.getInputs().getQuick(i).getJoinType().isMasterNulling()) {
+                return !graph.isConstrainedBefore(step, i, orderedPendingInputs, orderedVisitedInputs);
+            }
+        }
+        return false;
     }
 
     private boolean isOuterColumn(ExpressionNode literal, int index) {

@@ -31,6 +31,7 @@ import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.ConstantValue;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjectPool;
@@ -79,5 +80,13 @@ public final class TestBindCallContext implements BindCallContext, Mutable {
     @Override
     public ConstantExpression nextConstant() {
         return constantPool.next();
+    }
+
+    /**
+     * Reads no value: the context builds no function.
+     */
+    @Override
+    public boolean readConstantValue(BoundExpression expression, ConstantValue sink) {
+        return false;
     }
 }

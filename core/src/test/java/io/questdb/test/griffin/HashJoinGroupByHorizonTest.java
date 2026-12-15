@@ -104,6 +104,8 @@ public class HashJoinGroupByHorizonTest extends AbstractCairoTest {
                                     """,
                             QueryAssertion::expectSize
                     );
+                    // the scalar sub-query reads a join of tables, which yields the same rows on every evaluation, so the
+                    // aggregate is stable and the SAMPLE BY streams its buckets on both plans
                     assertBothPlans(
                             "SELECT ts, sum(CASE WHEN qty * 50 > " + FALLBACK_SUBQUERY + " THEN qty ELSE 0.0 END) q, count() n FROM trades SAMPLE BY 1m",
                             context,
@@ -114,7 +116,7 @@ public class HashJoinGroupByHorizonTest extends AbstractCairoTest {
                                     2024-01-01T00:01:00.000000Z\t7.0\t2
                                     2024-01-02T00:00:00.000000Z\t5.0\t1
                                     """,
-                            assertion -> assertion.expectSize().timestamp("ts")
+                            assertion -> assertion.noRandomAccess().timestamp("ts")
                     );
                     // The fused sub-query in the same places.
                     assertSubqueryFuses(context);
@@ -132,6 +134,8 @@ public class HashJoinGroupByHorizonTest extends AbstractCairoTest {
                                     """,
                             QueryAssertion::expectSize
                     );
+                    // the scalar sub-query reads a join of tables, which yields the same rows on every evaluation, so the
+                    // aggregate is stable and the SAMPLE BY streams its buckets on both plans
                     assertResultsOfBothPlans(
                             "SELECT ts, sum(CASE WHEN qty * 50 > " + FUSED_SUBQUERY + " THEN qty ELSE 0.0 END) q, count() n FROM trades SAMPLE BY 1m",
                             context,
@@ -141,7 +145,7 @@ public class HashJoinGroupByHorizonTest extends AbstractCairoTest {
                                     2024-01-01T00:01:00.000000Z\t7.0\t2
                                     2024-01-02T00:00:00.000000Z\t5.0\t1
                                     """,
-                            assertion -> assertion.expectSize().timestamp("ts")
+                            assertion -> assertion.noRandomAccess().timestamp("ts")
                     );
                 }
             }

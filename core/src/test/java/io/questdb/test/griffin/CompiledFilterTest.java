@@ -28,6 +28,7 @@ import io.questdb.DefaultFactoryProvider;
 import io.questdb.FactoryProvider;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TickCalendarServiceFactory;
 import io.questdb.cairo.sql.Record;
@@ -1600,6 +1601,54 @@ public class CompiledFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testInvalidBindTextFailsAtCursorOpen() throws Exception {
+        // The interval scan under the filter reads the bound text when a cursor opens, and the JIT compiles the filter
+        // without opening one.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE s (sym SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO s VALUES
+                        ('a', 50, '2024-01-01'),
+                        ('b', 150, '2024-01-02'),
+                        ('a', 250, '2024-01-03'),
+                        ('b', 350, '2024-01-04')
+                    """);
+            final String[][] cases = {
+                    {"SELECT v FROM s WHERE v > 100 AND ts >= $1", "TIMESTAMP", "v\n250\n350\n", "v\n150\n250\n350\n"},
+                    {"SELECT v FROM s WHERE sym = 'b' AND ts >= $1", "TIMESTAMP", "v\n350\n", "v\n150\n350\n"},
+                    {"SELECT v FROM s WHERE v > 100 AND ts >= dateadd('d', 1, $1)", "TIMESTAMP_NS", "v\n350\n", "v\n250\n350\n"},
+                    {"SELECT sym, count() c FROM s WHERE v > 100 AND ts >= $1 ORDER BY sym", "TIMESTAMP", "sym\tc\na\t1\nb\t1\n", "sym\tc\na\t1\nb\t2\n"}
+            };
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_FORCE_SCALAR}) {
+                sqlExecutionContext.setJitMode(jitMode);
+                for (String[] testCase : cases) {
+                    final String sql = testCase[0];
+                    for (String compiledText : new String[]{"not-a-timestamp", "2024-01-03"}) {
+                        bindVariableService.clear();
+                        bindVariableService.setStr(0, compiledText);
+                        try (RecordCursorFactory factory = select(sql)) {
+                            Assert.assertEquals(sql, jitMode != SqlJitMode.JIT_MODE_DISABLED, factory.usesCompiledFilter());
+                            for (int i = 0; i < 2; i++) {
+                                bindVariableService.setStr(0, "not-a-timestamp");
+                                try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                                    Assert.fail(sql);
+                                } catch (ImplicitCastException e) {
+                                    Assert.assertEquals(sql, sql.indexOf("$1"), e.getPosition());
+                                    TestUtils.assertEquals("inconvertible value: `not-a-timestamp` [STRING -> " + testCase[1] + "]", e.getFlyweightMessage());
+                                }
+                                bindVariableService.setStr(0, "2024-01-03");
+                                assertCursorRows(testCase[2], factory);
+                                bindVariableService.setStr(0, "2024-01-02");
+                                assertCursorRows(testCase[3], factory);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testKeywordNamedBooleanColumns() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x (id INT, \"and\" BOOLEAN, \"not\" BOOLEAN, \"or\" BOOLEAN, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -3000,6 +3049,12 @@ public class CompiledFilterTest extends AbstractCairoTest {
 
     private void assertCountFollowsClock(String query, boolean isJitExpected, long micros1, long count1, long micros2, long count2) throws Exception {
         assertFollowsClock(query, isJitExpected, q -> q.expectSize().noRandomAccess(), micros1, "count\n" + count1 + "\n", micros2, "count\n" + count2 + "\n");
+    }
+
+    private void assertCursorRows(String expected, RecordCursorFactory factory) throws SqlException {
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            assertCursor(expected, cursor, factory.getMetadata(), true);
+        }
     }
 
     private void assertFilterFollowsClock(String filter, boolean isJitExpected, long micros1, String expected1, long micros2, String expected2) throws Exception {

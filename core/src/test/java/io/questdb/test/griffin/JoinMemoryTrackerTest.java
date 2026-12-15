@@ -27,6 +27,7 @@ package io.questdb.test.griffin;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompiler;
@@ -48,6 +49,7 @@ import io.questdb.griffin.engine.join.NestedLoopFullJoinRecordCursorFactory;
 import io.questdb.griffin.engine.join.SpliceJoinLightRecordCursorFactory;
 import io.questdb.std.Chars;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -979,6 +981,33 @@ public class JoinMemoryTrackerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMaterializedNestedOuterJoinCountsAgainstQueryMemoryLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a AS (SELECT x::INT id FROM long_sequence(3))");
+            execute("CREATE TABLE b AS (SELECT 1 k, x v FROM long_sequence(100_000))");
+            execute("CREATE TABLE c AS (SELECT 1 k FROM long_sequence(1))");
+            final String sql = "SELECT a.id, b.v FROM a, b FULL JOIN c ON c.k = b.k";
+            assertUsesMaterializedNestedLoop(sql);
+            // the cache holds the 100_000 LONG values of b once the first row of a is done
+            final long copyBytes = 100_000 * Long.BYTES;
+            final long roomyLimit = 64 * 1024 * 1024L;
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, roomyLimit);
+            final long cachedBytes = assertNestedOuterJoinRows(sql, roomyLimit);
+            Assert.assertTrue("the tracker must count the cache: " + cachedBytes, cachedBytes >= copyBytes);
+            // past the limit the join frees the cache and reads b and c again for each row of a
+            final long tightLimit = 512 * 1024L;
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, tightLimit);
+            final long streamedBytes = assertNestedOuterJoinRows(sql, tightLimit);
+            Assert.assertTrue("the join must free the cache: " + streamedBytes, streamedBytes < cachedBytes - copyBytes / 2);
+            // the hash table of the nested join itself does not fit, which fails the query
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4L);
+            assertQueryBreaches(sql);
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, roomyLimit);
+            assertNestedOuterJoinRows(sql, roomyLimit);
+        });
+    }
+
+    @Test
     public void testMaterializedNestedLoopRepeatedCursorRunsReleaseAllocations() throws Exception {
         // The reuse loop cycles the copy of the keyed component across of()/close(), after a full read and after a
         // LIMIT that stops part way through the first copy; assertMemoryLeak checks that its malloc/free stays
@@ -1218,6 +1247,32 @@ public class JoinMemoryTrackerTest extends AbstractCairoTest {
                 }
             }
         }
+    }
+
+    // Reads the rows of three rows of a over 100_000 rows of b, and returns the bytes in use after the first row of a.
+    private long assertNestedOuterJoinRows(String sql, long limit) throws Exception {
+        long usedBytes = 0;
+        try (RecordCursorFactory factory = select(sql);
+             RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            final MemoryTracker tracker = sqlExecutionContext.getMemoryTracker();
+            Assert.assertNotNull(tracker);
+            final Record record = cursor.getRecord();
+            for (int id = 1; id <= 3; id++) {
+                long sum = 0;
+                for (int i = 0; i < 100_000; i++) {
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals(id, record.getInt(0));
+                    sum += record.getLong(1);
+                    Assert.assertTrue(tracker.getUsed() <= limit);
+                }
+                Assert.assertEquals(5_000_050_000L, sum);
+                if (id == 1) {
+                    usedBytes = tracker.getUsed();
+                }
+            }
+            Assert.assertFalse(cursor.hasNext());
+        }
+        return usedBytes;
     }
 
     private void assertOpenFailureReleasesAllocations(String sql, Class<?> factoryClass) throws Exception {

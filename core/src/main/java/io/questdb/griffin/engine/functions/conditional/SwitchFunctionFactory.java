@@ -51,7 +51,6 @@ import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
-import io.questdb.griffin.engine.functions.array.ArrayCreateFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastStrToGeoHashFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.ArrayConstant;
 import io.questdb.griffin.engine.functions.constants.ByteConstant;
@@ -69,6 +68,7 @@ import io.questdb.griffin.engine.functions.memoization.MemoizerFunction;
 import io.questdb.griffin.model.ComparedInstant;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.ConstantValue;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.BitSet;
 import io.questdb.std.CharSequenceHashSet;
@@ -76,7 +76,6 @@ import io.questdb.std.CharSequenceObjHashMap;
 import io.questdb.std.Chars;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
-import io.questdb.std.DoubleList;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.IntList;
 import io.questdb.std.IntObjHashMap;
@@ -88,10 +87,10 @@ import io.questdb.std.LongHashSet;
 import io.questdb.std.LongList;
 import io.questdb.std.LongObjHashMap;
 import io.questdb.std.Misc;
-import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import io.questdb.std.ObjectPool;
 import io.questdb.std.Transient;
 import io.questdb.std.Uuid;
 import io.questdb.std.str.CharSink;
@@ -111,7 +110,8 @@ public class SwitchFunctionFactory implements FunctionFactory {
     private static final int EQUALITY_KEY_NULL = 0;
     private static final int EQUALITY_KEY_UNEQUAL = 1;
     private static final int EQUALITY_KEY_VALUE = 2;
-    private static final FiberLocal<BoundArrayKeys> tlArrayKeys = new FiberLocal<>(BoundArrayKeys::new);
+    private static final FiberLocal<ObjList<ConstantValue>> tlKeyValueList = new FiberLocal<>(ObjList::new);
+    private static final FiberLocal<ObjectPool<ConstantValue>> tlKeyValues = new FiberLocal<>(() -> new ObjectPool<>(ConstantValue::new, 4));
     private static final FiberLocal<ComparedInstant> tlComparedInstant = new FiberLocal<>(ComparedInstant::new);
     private static final FiberLocal<Decimal128> tlDecimal128Key = new FiberLocal<>(Decimal128::new);
     private static final FiberLocal<Decimal256> tlDecimalKey = new FiberLocal<>(Decimal256::new);
@@ -226,7 +226,7 @@ public class SwitchFunctionFactory implements FunctionFactory {
 
         if (isEqualityKeyed) {
             if (!isOperandKnown) {
-                checkBoundEqualityKeys(args, argPositions, n, keyType);
+                checkBoundEqualityKeys(args, argPositions, n, keyType, bindContext);
             }
         } else if (!isOperandKnown) {
             checkDuplicateBranches(keyType, longKeys, strKeys, keyPositions);
@@ -917,25 +917,25 @@ public class SwitchFunctionFactory implements FunctionFactory {
     /**
      * Reads the WHEN constants of a switch over an equality-keyed operand as the switch reads them, see
      * {@link #getEqualityKeyedFunction}, and reports what it reports: a key that fails to convert, and a key that =
-     * finds equal to an earlier one. It reads a {@link ConstantExpression} and an ARRAY[] literal, see
-     * {@link ArrayCreateFunctionFactory#readBoundValue}. The switch reports the first key equal to an earlier one, so
-     * the keys read stop at a key that can equal another key without the keys read telling: at any other array, and
-     * at the second BINARY that is not a ConstantExpression. The binder folds a NULL BINARY to a ConstantExpression,
-     * so such a BINARY holds a value, which only another such BINARY can equal.
+     * finds equal to an earlier one. It reads a {@link ConstantExpression}, and the value of an array or BINARY
+     * constant that the binder holds as a call, see {@link BindCallContext#readConstantValue}, which it reads first, as
+     * the function of each key is built before the switch. = finds a NULL array or BINARY equal to every other NULL one,
+     * so a NULL value joins the NULL constants. The switch reports the first key equal to an earlier one, so the keys
+     * read stop at a key whose value the binder does not read.
      */
     private static void checkBoundEqualityKeys(
             ObjList<BoundExpression> args,
             IntList argPositions,
             int n,
-            int operandType
+            int operandType,
+            BindCallContext bindContext
     ) throws SqlException {
+        final boolean isArrayOperand = ColumnType.isArray(operandType);
+        final ObjList<ConstantValue> values = tlKeyValueList.get();
+        readBoundKeyValues(args, n, isArrayOperand || ColumnType.tagOf(operandType) == ColumnType.BINARY, bindContext, values);
         final WideKeyIndex keys = tlEqualityKeys.get();
         keys.clear();
-        final BoundArrayKeys arrayKeys = tlArrayKeys.get();
-        arrayKeys.clear();
         final Long256Impl bits = tlEqualityKeyBits.get();
-        final boolean isArrayOperand = ColumnType.isArray(operandType);
-        boolean hasBinaryValue = false;
         for (int i = 1; i < n; i += 2) {
             final BoundExpression key = args.getQuick(i);
             final boolean isDuplicate;
@@ -944,14 +944,19 @@ public class SwitchFunctionFactory implements FunctionFactory {
                         && keys.add(bits.getLong0(), bits.getLong1(), bits.getLong2(), bits.getLong3()) > -1;
             } else if (isArrayOperand && EqDoubleArrayFunctionFactory.isAlwaysUnequal(operandType, boundKeyType(key))) {
                 // the switch leaves the key out, see toOperandKey()
-                continue;
-            } else if (isArrayOperand && arrayKeys.read(key)) {
-                isDuplicate = arrayKeys.add();
-            } else if (ColumnType.tagOf(operandType) == ColumnType.BINARY && !hasBinaryValue) {
-                hasBinaryValue = true;
+                values.setQuick(i >> 1, null);
                 continue;
             } else {
-                return;
+                final ConstantValue value = values.getQuick(i >> 1);
+                if (value == null) {
+                    return;
+                }
+                if (value.isNull()) {
+                    values.setQuick(i >> 1, null);
+                    isDuplicate = keys.add(0, 0, 0, 0) > -1;
+                } else {
+                    isDuplicate = isEarlierValue(values, i >> 1, isArrayOperand);
+                }
             }
             if (isDuplicate) {
                 throw SqlException.$(argPositions.getQuick(i), "duplicate branch");
@@ -1150,6 +1155,21 @@ public class SwitchFunctionFactory implements FunctionFactory {
             case ColumnType.BOOLEAN -> key.getBool(null);
             default -> key.getStrA(null);
         }
+    }
+
+    /**
+     * Whether = finds the value of the key at {@code index} equal to the value of an earlier key, see
+     * {@link #readBoundKeyValues}.
+     */
+    private static boolean isEarlierValue(ObjList<ConstantValue> values, int index, boolean isArray) {
+        final ConstantValue value = values.getQuick(index);
+        for (int i = 0; i < index; i++) {
+            final ConstantValue earlier = values.getQuick(i);
+            if (earlier != null && (isArray ? value.isEqualArray(earlier) : value.isEqualBinary(earlier))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -1443,6 +1463,37 @@ public class SwitchFunctionFactory implements FunctionFactory {
             }
         }
         return isNullKeyBits(operandType, bits) ? EQUALITY_KEY_NULL : EQUALITY_KEY_VALUE;
+    }
+
+    /**
+     * Reads into {@code values}, at the ordinal of each WHEN constant, the value of an array or BINARY constant that the
+     * binder holds as a call, see {@link BindCallContext#readConstantValue}, and null for every other key and for one
+     * whose value the binder does not read. The function of the untyped empty array takes the operand's element type,
+     * see {@link #toOperandKey}.
+     */
+    private static void readBoundKeyValues(
+            ObjList<BoundExpression> args,
+            int n,
+            boolean isValueKeyed,
+            BindCallContext bindContext,
+            ObjList<ConstantValue> values
+    ) throws SqlException {
+        final ObjectPool<ConstantValue> pool = tlKeyValues.get();
+        pool.clear();
+        values.clear();
+        for (int i = 1; i < n; i += 2) {
+            final BoundExpression key = args.getQuick(i);
+            ConstantValue value = null;
+            if (isValueKeyed && !(key instanceof ConstantExpression)) {
+                value = pool.next();
+                if (!bindContext.readConstantValue(key, value)) {
+                    value = null;
+                } else if (value.isUntypedEmpty()) {
+                    value.ofType(doubleArrayTypeOf(value.getType()));
+                }
+            }
+            values.add(value);
+        }
     }
 
     /**
@@ -2185,77 +2236,6 @@ public class SwitchFunctionFactory implements FunctionFactory {
     @FunctionalInterface
     private interface WideKeyReader {
         int read(Function function, Record record, WideKeyLookup keys);
-    }
-
-    /**
-     * The values of the array WHEN constants {@link #checkBoundEqualityKeys} reads, which it compares as
-     * {@link ArrayView#arrayEquals} compares the arrays the switch holds: two arrays are equal when they have the same
-     * shape and {@link Numbers#equals(double, double)} finds their elements pairwise equal.
-     */
-    private static class BoundArrayKeys implements Mutable {
-        private final IntList elementStarts = new IntList();
-        private final DoubleList elements = new DoubleList();
-        private final DoubleList keyElements = new DoubleList();
-        private final IntList keyShape = new IntList();
-        private final IntList shapeStarts = new IntList();
-        private final IntList shapes = new IntList();
-
-        @Override
-        public void clear() {
-            elementStarts.clear();
-            elements.clear();
-            keyElements.clear();
-            keyShape.clear();
-            shapeStarts.clear();
-            shapes.clear();
-        }
-
-        /**
-         * Adds the value {@link #read} read last; returns whether it equals a value added before.
-         */
-        boolean add() {
-            for (int i = 0, n = shapeStarts.size(); i < n; i++) {
-                if (isEqual(i)) {
-                    return true;
-                }
-            }
-            shapeStarts.add(shapes.size());
-            shapes.addAll(keyShape);
-            elementStarts.add(elements.size());
-            for (int i = 0, n = keyElements.size(); i < n; i++) {
-                elements.add(keyElements.getQuick(i));
-            }
-            return false;
-        }
-
-        /**
-         * Reads the value of a WHEN constant; returns false when its bound form does not tell the value.
-         */
-        boolean read(BoundExpression key) {
-            return ArrayCreateFunctionFactory.readBoundValue(key, keyShape, keyElements);
-        }
-
-        private boolean isEqual(int index) {
-            final int shapeStart = shapeStarts.getQuick(index);
-            final int shapeEnd = index + 1 < shapeStarts.size() ? shapeStarts.getQuick(index + 1) : shapes.size();
-            final int dims = keyShape.size();
-            if (shapeEnd - shapeStart != dims) {
-                return false;
-            }
-            for (int d = 0; d < dims; d++) {
-                if (shapes.getQuick(shapeStart + d) != keyShape.getQuick(d)) {
-                    return false;
-                }
-            }
-            // arrays of the same shape hold as many elements
-            final int elementStart = elementStarts.getQuick(index);
-            for (int i = 0, n = keyElements.size(); i < n; i++) {
-                if (!Numbers.equals(elements.getQuick(elementStart + i), keyElements.getQuick(i))) {
-                    return false;
-                }
-            }
-            return true;
-        }
     }
 
     /**

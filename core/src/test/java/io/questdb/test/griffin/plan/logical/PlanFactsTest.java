@@ -458,6 +458,10 @@ public class PlanFactsTest extends AbstractCairoTest {
         assertUndecided(step::getKeyCheck, "JoinInput.keyCheck");
         assertUndecided(step::getNullKeyCheck, "JoinInput.nullKeyCheck");
         assertUndecided(step::getSlaveNullKeyCheck, "JoinInput.slaveNullKeyCheck");
+        assertUndecided(step::getNullKeyGate, "JoinInput.nullKeyGate");
+        assertUndecided(step::getNullKeyGateAlgorithm, "JoinInput.nullKeyGateAlgorithm");
+        assertUndecided(step::getNullKeyGateStep, "JoinInput.nullKeyGateStep");
+        assertUndecided(step::isNullKeyGateJitEligible, "JoinInput.isNullKeyGateJitEligible");
         assertUndecided(step::getTimeFrameScan, "JoinInput.timeFrameScan");
         assertUndecided(step::getBuildSide, "JoinInput.buildSide");
         assertUndecided(step::getBuildSideRule, "JoinInput.buildSideRule");

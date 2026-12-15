@@ -407,6 +407,9 @@ final class ProjectionFactoryGenerator {
                         if (step.getSlaveNullKeyCheck() != null) {
                             addColumnReferences(frame, step.getSlaveNullKeyCheck(), 1);
                         }
+                        if (step.getNullKeyGate() != null) {
+                            addColumnReferences(frame, step.getNullKeyGate(), 1);
+                        }
                     }
                 }
                 setInputReferenceCounts(frame, join);

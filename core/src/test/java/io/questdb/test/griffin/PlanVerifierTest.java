@@ -1528,6 +1528,54 @@ public class PlanVerifierTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJoinNullKeyGate() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ng_a (id INT, w INT)");
+            execute("CREATE TABLE ng_b (id INT, x INT, k INT)");
+            execute("CREATE TABLE ng_c (id INT, k INT)");
+            final String query = "SELECT a.id, b.id, c.id FROM ng_a a LEFT JOIN ng_b b ON b.x > 1 JOIN ng_c c ON a.w = c.k AND b.k = c.k";
+            assertAlgorithmContradicts(query, JoinPlan.class, join -> {
+                final JoinInput step = nullExtendedStep(join);
+                Assert.assertSame(join.getOrderedInputs().getLast(), step.getNullKeyGateStep());
+                Assert.assertEquals(FilterPlan.Algorithm.PARALLEL, step.getNullKeyGateAlgorithm());
+                Assert.assertTrue(step.isNullKeyGateJitEligible());
+                step.setNullKeyGate(null, null, null, false);
+            }, PlanVerifier.JOIN_NULL_KEY_GATE);
+            assertAlgorithmContradicts(query, JoinPlan.class, join -> {
+                final JoinInput step = nullExtendedStep(join);
+                step.setNullKeyGate(join.getOrderedInputs().getQuick(0), ConstantExpression.FACTORY.newInstance().ofBoolean(true, 0),
+                        FilterPlan.Algorithm.SERIAL, false);
+            }, PlanVerifier.JOIN_NULL_KEY_GATE);
+            assertAlgorithmContradicts(query, JoinPlan.class, join -> {
+                final JoinInput step = nullExtendedStep(join);
+                step.setNullKeyGate(step.getNullKeyGateStep(), step.getNullKeyGate(), FilterPlan.Algorithm.SERIAL, true);
+            }, PlanVerifier.JOIN_NULL_KEY_GATE);
+            assertAlgorithmContradicts(query, JoinPlan.class, join -> {
+                final JoinInput step = nullExtendedStep(join);
+                step.setNullKeyGate(step.getNullKeyGateStep(), step.getNullKeyGate(), FilterPlan.Algorithm.WINDOW_KEEP_FLAG, false);
+            }, PlanVerifier.JOIN_NULL_KEY_GATE);
+            assertAlgorithmContradicts(query.replace("JOIN ng_c c", "JOIN (SELECT k, min(id) id FROM ng_c GROUP BY k) c"), JoinPlan.class, join -> {
+                final JoinInput step = nullExtendedStep(join);
+                Assert.assertNull(step.getNullKeyGateStep());
+                step.setNullKeyGate(join.getOrderedInputs().getLast(), ConstantExpression.FACTORY.newInstance().ofBoolean(true, 0),
+                        FilterPlan.Algorithm.SERIAL, false);
+            }, PlanVerifier.JOIN_NULL_KEY_GATE);
+            assertAlgorithmContradicts(query, JoinPlan.class, join -> {
+                final JoinInput gated = nullExtendedStep(join);
+                final JoinInput step = join.getOrderedInputs().getLast();
+                Assert.assertEquals(JoinNullExtension.BY_KEYS, step.getNullExtension());
+                Assert.assertNull(step.getNullKeyGateStep());
+                step.setNullKeyGate(gated.getNullKeyGateStep(), gated.getNullKeyGate(), FilterPlan.Algorithm.SERIAL, false);
+            }, PlanVerifier.JOIN_NULL_KEY_GATE);
+            assertAlgorithmContradicts(query, JoinPlan.class, join -> {
+                final JoinInput step = nullExtendedStep(join);
+                step.setNullKeyGate(step.getNullKeyGateStep(), column(step.getKeys().getQuick(0).getMasterColumnId(), ColumnType.BOOLEAN),
+                        FilterPlan.Algorithm.SERIAL, false);
+            }, PlanVerifier.UNRESOLVED_COLUMN);
+        });
+    }
+
+    @Test
     public void testJoinNullKeyMatch() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE nm_a (id INT, x INT, w INT)");

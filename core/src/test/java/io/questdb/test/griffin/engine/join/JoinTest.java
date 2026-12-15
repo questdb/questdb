@@ -9009,6 +9009,106 @@ public class JoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNonEquiOuterJoinThenAsOfJoinAheadOfLaterJoins() throws Exception {
+        // An ASOF join that reads only the prefix joins ahead of a non-equi RIGHT join that a later INNER or
+        // RIGHT join waits for, and ahead of a second non-equi RIGHT join, which joins after the first.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ta (ts TIMESTAMP, x INT, k INT) TIMESTAMP(ts)");
+            execute("INSERT INTO ta VALUES ('2024-01-01T00:00:02.000000Z', 10, 1)");
+            execute("CREATE TABLE b (y INT)");
+            execute("INSERT INTO b VALUES (5), (100)");
+            execute("CREATE TABLE d (k INT)");
+            execute("INSERT INTO d VALUES (5), (100)");
+            execute("CREATE TABLE td (ts TIMESTAMP, k INT, v SYMBOL) TIMESTAMP(ts)");
+            execute("INSERT INTO td VALUES ('2024-01-01T00:00:01.000000Z', 1, 'a1')");
+
+            assertQuery("SELECT ta.x, b.y, td.v, d.k FROM ta RIGHT JOIN b ON ta.x > b.y ASOF JOIN td JOIN d ON d.k = b.y ORDER BY b.y")
+                    .noLeakCheck()
+                    .returns("""
+                            x\ty\tv\tk
+                            10\t5\ta1\t5
+                            null\t100\t\t100
+                            """);
+            final String expected = """
+                    x\ty\tv\tk
+                    null\tnull\t\t5
+                    10\t5\ta1\t100
+                    """;
+            assertQuery("SELECT ta.x, b.y, td.v, d.k FROM ta RIGHT JOIN b ON ta.x > b.y ASOF JOIN td RIGHT JOIN d ON d.k > ta.x ORDER BY d.k")
+                    .noLeakCheck()
+                    .returns(expected);
+            assertQuery("SELECT ta.x, b.y, td.v, d.k FROM ta RIGHT JOIN b ON ta.x > b.y RIGHT JOIN d ON d.k > ta.x ASOF JOIN td ORDER BY d.k")
+                    .noLeakCheck()
+                    .returns(expected);
+        });
+    }
+
+    @Test
+    public void testNonEquiOuterJoinThenAsOfJoinsAroundLeftJoin() throws Exception {
+        // The ASOF and LT joins join ahead of the non-equi RIGHT/FULL join, while the LEFT join between them
+        // joins after it and matches its NULL-extended row too. An ASOF join keyed on that LEFT join has no
+        // timestamp: = matches NULL keys, so the LEFT join cannot join ahead of the outer join.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ta (ts TIMESTAMP, x INT, k INT) TIMESTAMP(ts)");
+            execute("INSERT INTO ta VALUES ('2024-01-01T00:00:02.000000Z', 10, 1)");
+            execute("CREATE TABLE b (y INT)");
+            execute("INSERT INTO b VALUES (5), (100)");
+            execute("CREATE TABLE c (k INT)");
+            execute("INSERT INTO c VALUES (1), (200)");
+            execute("CREATE TABLE td1 (ts TIMESTAMP, k INT, v SYMBOL) TIMESTAMP(ts)");
+            execute("INSERT INTO td1 VALUES ('2024-01-01T00:00:01.000000Z', 1, 'a1')");
+            execute("CREATE TABLE td2 (ts TIMESTAMP, k INT, w SYMBOL) TIMESTAMP(ts)");
+            execute("INSERT INTO td2 VALUES ('2024-01-01T00:00:01.500000Z', 1, 'b1')");
+
+            for (String outerJoin : new String[]{"RIGHT JOIN b ON ta.x > b.y", "FULL JOIN b ON ta.x > b.y"}) {
+                for (String firstJoin : new String[]{"ASOF JOIN td1", "LT JOIN td1", "ASOF JOIN td1 ON td1.k = ta.k"}) {
+                    final String prefix = "SELECT ta.x, b.y, td1.v, c.k FROM ta " + outerJoin + " " + firstJoin;
+                    assertQuery(prefix + " LEFT JOIN c ON c.k < 100 ORDER BY b.y")
+                            .noLeakCheck()
+                            .returns("""
+                                    x\ty\tv\tk
+                                    10\t5\ta1\t1
+                                    null\t100\t\t1
+                                    """);
+                    assertQuery(prefix + " LEFT JOIN c ON 1 = 1 ORDER BY b.y, c.k")
+                            .noLeakCheck()
+                            .returns("""
+                                    x\ty\tv\tk
+                                    10\t5\ta1\t1
+                                    10\t5\ta1\t200
+                                    null\t100\t\t1
+                                    null\t100\t\t200
+                                    """);
+                    assertQuery(prefix + " LEFT JOIN c ON c.k = ta.k ORDER BY b.y")
+                            .noLeakCheck()
+                            .returns("""
+                                    x\ty\tv\tk
+                                    10\t5\ta1\t1
+                                    null\t100\t\tnull
+                                    """);
+                    assertQuery("SELECT ta.x, b.y, td1.v, c.k, td2.w FROM ta " + outerJoin + " " + firstJoin
+                            + " LEFT JOIN c ON c.k < 100 ASOF JOIN td2 ORDER BY b.y")
+                            .noLeakCheck()
+                            .returns("""
+                                    x\ty\tv\tk\tw
+                                    10\t5\ta1\t1\tb1
+                                    null\t100\t\t1\t
+                                    """);
+                }
+                assertQuery("SELECT ta.x, b.y, c.k, td2.w FROM ta " + outerJoin + " LEFT JOIN c ON c.k < 100 ASOF JOIN td2 ORDER BY b.y")
+                        .noLeakCheck()
+                        .returns("""
+                                x\ty\tk\tw
+                                10\t5\t1\tb1
+                                null\t100\t1\t
+                                """);
+                final String sql = "SELECT ta.x, b.y, c.k, td2.w FROM ta " + outerJoin + " LEFT JOIN c ON c.k = ta.k ASOF JOIN td2 ON td2.k = c.k";
+                assertExceptionNoLeakCheck(sql, sql.indexOf("ASOF"), "left side of time series join has no timestamp");
+            }
+        });
+    }
+
+    @Test
     public void testNonEquiOuterJoinThenCrossJoinMultipliesNullExtendedRows() throws Exception {
         // CROSS JOIN x2 pairs every row of the non-equi RIGHT/FULL OUTER join with every x2 row,
         // including the NULL-master row for the unmatched b.y = 100. A later join on x2 made x2 a
@@ -9544,7 +9644,7 @@ public class JoinTest extends AbstractCairoTest {
             sql = "SELECT t0.id, t1.id, t2.id, t3.id FROM a t0 FULL JOIN b t1 ON t1.y = t1.id AND t1.y = t0.x LT JOIN a t2 ON (t2.x = t1.x) LT JOIN d t3 ON (t3.y = t3.id)";
             assertExceptionNoLeakCheck(sql, sql.indexOf("LT JOIN a"), "left side of time series join has no timestamp");
             sql = "SELECT t0.id, t1.id, t2.id, t3.id FROM a t0 RIGHT JOIN b t1 ON t0.id = t0.x AND t1.y = t1.x LT JOIN d t2 ON (t2.id = t0.id) ASOF JOIN b t3 ON (t3.x = t1.x)";
-            assertExceptionNoLeakCheck(sql, sql.indexOf("LT JOIN"), "left side of time series join has no timestamp");
+            assertExceptionNoLeakCheck(sql, sql.indexOf("ASOF JOIN"), "left side of time series join has no timestamp");
         });
     }
 
@@ -9564,6 +9664,37 @@ public class JoinTest extends AbstractCairoTest {
                                 2\tnull
                                 """);
             }
+        });
+    }
+
+    @Test
+    public void testQuotedDottedAliasQualifiesColumnAfterJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (id INT, k INT)");
+            execute("INSERT INTO m VALUES (1, 1), (2, 1), (3, 2)");
+            execute("CREATE TABLE s (id INT, k INT, v INT)");
+            execute("INSERT INTO s VALUES (10, 1, 1), (11, 1, 4), (12, 1, 9), (13, 1, 6), (14, 2, 3)");
+            final String expected = """
+                    id\tv
+                    1\t4
+                    1\t6
+                    1\t9
+                    2\t4
+                    2\t6
+                    2\t9
+                    3\t3
+                    """;
+            assertQuery("SELECT m.id, \"my.s\".v FROM m JOIN s \"my.s\" ON \"my.s\".k = m.k WHERE \"my.s\".v > m.k ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .returns(expected);
+            assertQuery("SELECT m.id, \"my.s\".v FROM m LEFT JOIN s \"my.s\" ON \"my.s\".k = m.k WHERE \"my.s\".v > m.k ORDER BY 1, 2")
+                    .noLeakCheck()
+                    .returns(expected);
+            assertException(
+                    "SELECT m.id FROM m JOIN s \"my.s\" ON \"my.s\".k = m.k WHERE \"my.s\".w > m.k",
+                    57,
+                    "Invalid column: \"my.s\".w"
+            );
         });
     }
 

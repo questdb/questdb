@@ -28,7 +28,6 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.Function;
-import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.async.PageFrameReduceTaskFactory;
@@ -71,8 +70,6 @@ import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
-
-import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ANY;
 
 final class FilterFactoryGenerator implements Mutable {
     private static final Log LOG = LogFactory.getLog(FilterFactoryGenerator.class);
@@ -140,11 +137,12 @@ final class FilterFactoryGenerator implements Mutable {
     }
 
     /**
-     * Compiles a page-frame filter of the base and its count-only variant, or, with no base, a LATEST BY filter, which
-     * runs on the cursor of a table reader: that cursor has the symbol table of every SYMBOL column. Throws the JIT's
-     * decline, leaving what it compiled in the prepared filter.
+     * Compiles a filter of the rows of the factory of {@code metadata}, and its count-only variant when
+     * {@code isCountOnlyCompiled}. Reads no bind variable value and opens no cursor, so a runtime constant, such as an
+     * interval bound of the scan, fails only when the cursor opens, and a filter compiled under one bind value holds
+     * under another. Throws the JIT's decline, leaving what it compiled in the prepared filter.
      */
-    private void compileJit(GenerationFrame frame, PreparedFilter target, @Nullable RecordCursorFactory base, BoundExpression predicate,
+    private void compileJit(GenerationFrame frame, PreparedFilter target, boolean isCountOnlyCompiled, BoundExpression predicate,
                             OutputSchema input, RecordMetadata metadata, SqlExecutionContext executionContext) throws SqlException {
         final ObjList<Function> bindVarFunctions = frame.functions;
         bindVarFunctions.clear();
@@ -155,13 +153,11 @@ final class FilterFactoryGenerator implements Mutable {
             Throwable cleanupFailure = null;
             try {
                 final boolean isScalarForced = executionContext.getJitMode() == SqlJitMode.JIT_MODE_FORCE_SCALAR;
-                try (PageFrameCursor cursor = base != null ? base.getPageFrameCursor(executionContext, ORDER_ANY) : null) {
-                    jitIRSerializer.of(jitIRMem, executionContext, metadata, input, cursor, bindVarFunctions);
-                    jitOptions = jitIRSerializer.serialize(predicate, isScalarForced, isJitDebugEnabled, isJitNullChecksEnabled);
-                }
+                jitIRSerializer.of(jitIRMem, executionContext, metadata, input, bindVarFunctions);
+                jitOptions = jitIRSerializer.serialize(predicate, isScalarForced, isJitDebugEnabled, isJitNullChecksEnabled);
                 compiledFilter = new CompiledFilter();
                 compiledFilter.compile(jitIRMem, jitOptions);
-                if (base != null) {
+                if (isCountOnlyCompiled) {
                     compiledCountOnlyFilter = new CompiledCountOnlyFilter();
                     compiledCountOnlyFilter.compile(jitIRMem, jitOptions);
                 }
@@ -265,10 +261,10 @@ final class FilterFactoryGenerator implements Mutable {
      * and logs the decline at debug level, after which the caller falls back to the Java filter, which EXPLAIN shows; a
      * failure to free it fails with the decline.
      */
-    private boolean tryCompileJit(GenerationFrame frame, PreparedFilter target, @Nullable RecordCursorFactory base, BoundExpression predicate,
+    private boolean tryCompileJit(GenerationFrame frame, PreparedFilter target, boolean isCountOnlyCompiled, BoundExpression predicate,
                                   OutputSchema input, RecordMetadata metadata, SqlExecutionContext executionContext) throws SqlException {
         try {
-            compileJit(frame, target, base, predicate, input, metadata, executionContext);
+            compileJit(frame, target, isCountOnlyCompiled, predicate, input, metadata, executionContext);
             return true;
         } catch (SqlException | LimitOverflowException decline) {
             final Throwable cleanup = target.freeJit();
@@ -317,7 +313,7 @@ final class FilterFactoryGenerator implements Mutable {
         final PreparedFilter jit = frame.pushPreparedFilter();
         Throwable primary = null;
         try {
-            if (!tryCompileJit(frame, jit, null, predicate, input, metadata, executionContext)) {
+            if (!tryCompileJit(frame, jit, false, predicate, input, metadata, executionContext)) {
                 return filter;
             }
             latestByColumns.clear();
@@ -602,10 +598,7 @@ final class FilterFactoryGenerator implements Mutable {
         final IntHashSet columns = new IntHashSet();
         collectColumnIndexes(predicate, input, columns);
         target.setColumns(columns);
-        if (target.isJitAllowed() && tryCompileJit(frame, target, leaf, predicate, input, leaf.getMetadata(), executionContext)) {
-            final CompiledCountOnlyFilter countOnlyFilter = target.getCompiledCountOnlyFilter();
-            target.setJit(target.getCompiledFilter(), null, target.getBindVarFunctions());
-            Misc.free(countOnlyFilter);
+        if (target.isJitAllowed() && tryCompileJit(frame, target, false, predicate, input, leaf.getMetadata(), executionContext)) {
             target.setBindVarMemory(Vm.getCARWInstance(
                     configuration.getSqlJitBindVarsMemoryPageSize(),
                     configuration.getSqlJitBindVarsMemoryMaxPages(),
@@ -647,7 +640,7 @@ final class FilterFactoryGenerator implements Mutable {
         boolean isFilterOwnedByJit = false;
         Throwable primary = null;
         try {
-            if (!tryCompileJit(frame, jit, base, predicate, input, base.getMetadata(), executionContext)) {
+            if (!tryCompileJit(frame, jit, true, predicate, input, base.getMetadata(), executionContext)) {
                 return null;
             }
             LOG.debug().$("JIT enabled for (sub)query [fd=").$(executionContext.getRequestFd()).I$();

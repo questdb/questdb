@@ -61,6 +61,7 @@ import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.Chars;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
+import io.questdb.std.IntObjHashMap;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
@@ -79,6 +80,8 @@ final class DecorrelationContext implements Mutable {
     private final LogicalPlanCopier copier;
     private final OuterColumnMapping mapping;
     private final IntList masterOuterIds;
+    // by column id: the name UniqueColumnNames#take gives each master column, see outerRefName()
+    private final IntObjHashMap<CharSequence> masterUniqueNames = new IntObjHashMap<>();
     private final IntIntHashMap outerAliases = new IntIntHashMap();
     private final PlanNodePools planNodes;
     private final PlanReadIds planReadIds;
@@ -94,6 +97,7 @@ final class DecorrelationContext implements Mutable {
     private JoinPlan master;
     private final PlanVisitor masterOuterCollector = this::collectNodeMasterOuterIds;
     private int masterLimit;
+    private int masterUniqueNameCount = -1;
     private int outerIdBase;
     private IntList outerIdSink;
     private int outerRefSequence = -1;
@@ -155,6 +159,8 @@ final class DecorrelationContext implements Mutable {
         domainSequence = 0;
         master = null;
         masterLimit = 0;
+        masterUniqueNames.clear();
+        masterUniqueNameCount = -1;
         outerIdBase = 0;
         outerIdSink = null;
         outerRefSequence = -1;
@@ -290,6 +296,8 @@ final class DecorrelationContext implements Mutable {
     void beginStep(JoinPlan join, int index) {
         master = join;
         masterLimit = index;
+        masterUniqueNames.clear();
+        masterUniqueNameCount = -1;
         outerAliases.clear();
     }
 
@@ -516,21 +524,26 @@ final class DecorrelationContext implements Mutable {
         return masterOuterIds;
     }
 
+    /**
+     * The name of the outer column in the body of the step: the step's outer reference prefix followed by the name
+     * {@link UniqueColumnNames#take} gives the column among the master's columns, which no other master column shares.
+     * The names of the master's columns are taken once per step, and again when the master gains or loses a column.
+     */
     CharSequence outerRefName(int outerId) {
         final OutputSchema output = master.getOutput();
-        final CharacterStoreEntry name = characterStore.newEntry();
-        final int index = output.getColumnIndexById(masterColumn(outerId));
-        final CharSequence columnName = output.getColumnName(index);
-        name.put(OUTER_REF_PREFIX).put(outerRefSequence).put('_').put(columnName);
-        int sameNameCount = 0;
-        for (int i = 0; i < index; i++) {
-            if (Chars.equalsIgnoreCase(output.getColumnName(i), columnName)) {
-                sameNameCount++;
+        final int columnId = masterColumn(outerId);
+        if (masterUniqueNameCount != output.getColumnCount()) {
+            masterUniqueNames.clear();
+            takenNames.clear();
+            for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+                masterUniqueNames.put(output.getColumnId(i), takenNames.take(output.getColumnName(i), characterStore));
             }
+            masterUniqueNameCount = output.getColumnCount();
         }
-        if (sameNameCount > 0) {
-            name.put(sameNameCount);
-        }
+        final CharSequence columnName = masterUniqueNames.get(columnId);
+        assert columnName != null : "outer column is not a column of the master";
+        final CharacterStoreEntry name = characterStore.newEntry();
+        name.put(OUTER_REF_PREFIX).put(outerRefSequence).put('_').put(columnName);
         return name.toImmutable();
     }
 

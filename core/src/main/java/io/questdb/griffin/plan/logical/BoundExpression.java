@@ -173,6 +173,14 @@ public abstract sealed class BoundExpression implements Mutable
         }
     }
 
+    /**
+     * The columns of the rows of a cursor whose plan binding knows, a sub-query's. Null for any other expression, a
+     * cursor call included: its function reports its columns once it is instantiated.
+     */
+    public @Nullable OutputSchema getCursorOutput() {
+        return null;
+    }
+
     public int getDataType() {
         return dataType;
     }

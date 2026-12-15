@@ -81,6 +81,11 @@ public class TimestampShuffleFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isRandom() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(
             int position,
             ObjList<Function> args,
@@ -140,12 +145,22 @@ public class TimestampShuffleFunctionFactory implements FunctionFactory {
 
         @Override
         public long getTimestamp(Record rec) {
-            return start + rnd.nextPositiveLong() % (end - start);
+            return start == end ? start : start + rnd.nextPositiveLong() % (end - start);
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
             rnd = executionContext.getRandom();
+        }
+
+        @Override
+        public boolean isNonDeterministic() {
+            return true;
+        }
+
+        @Override
+        public boolean isRandom() {
+            return true;
         }
 
         @Override

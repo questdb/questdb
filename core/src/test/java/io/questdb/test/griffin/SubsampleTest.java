@@ -4565,6 +4565,30 @@ public class SubsampleTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCadenceWithNullSeedUnderLateralJoin() throws Exception {
+        // each evaluation of a random cadence keeps the rows of its own offset, so the domain of l reads the rows the
+        // master holds: stride 3 over 10 rows keeps 4 rows at any offset, and the prices 1 to 10 each match only their own
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x::DOUBLE price, timestamp_sequence('2024-01-01', 3_600_000_000) ts FROM long_sequence(10)) TIMESTAMP(ts)");
+            final Rnd rnd = TestUtils.generateRandom(LOG);
+            sqlExecutionContext.setRandom(rnd);
+            try {
+                assertQuery("""
+                        SELECT count() FROM (SELECT price, ts FROM t SUBSAMPLE cadence(3, NULL)) s
+                        JOIN LATERAL (SELECT count() c FROM t WHERE t.price > s.price - 0.5 AND t.price < s.price + 0.5) l
+                        WHERE l.c = 1""")
+                        .noLeakCheck()
+                        .expectSize()
+                        .noRandomAccess()
+                        .withPlanContaining("__qdb_outer_ref__")
+                        .returns("count\n4\n");
+            } finally {
+                sqlExecutionContext.setRandom(null);
+            }
+        });
+    }
+
+    @Test
     public void testCadenceLastRowIncluded() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");

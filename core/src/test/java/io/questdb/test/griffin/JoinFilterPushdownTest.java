@@ -36,6 +36,7 @@ import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -268,6 +269,111 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
                             5\t5\t1
                             5\t5\t2
                             """);
+        });
+    }
+
+    @Test
+    public void testNullRejectingCopyKeepsGuardsBeforeTheirCondition() throws Exception {
+        // The guards keep a.s > 100 from reading 'bad', the text of a row 2, which b row 2 joins. No guard fails
+        // on the row that the join NULL-extends, and a.s > 100 is false on it, so the copy holds the guards and
+        // the condition in their written order: the WHERE clause drops the rows of b that lose their match to
+        // the copy as it drops b row 9, which matches no row of a.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ga (id INT, s STRING)");
+            execute("INSERT INTO ga VALUES (1, '200'), (2, 'bad'), (3, NULL)");
+            execute("CREATE TABLE gb (id INT, val INT)");
+            execute("INSERT INTO gb VALUES (1, 10), (2, 20), (9, 90)");
+            final String query = "SELECT a.id, b.id bid FROM ga a %s JOIN gb b ON a.id = b.id WHERE %s ORDER BY bid";
+            final String guard = "(a.s ~ '^[0-9]+$' OR a.id = $1)";
+            final String copiedGuard = "filter: ((s ~ ^[0-9]+$ or id=$0::int) and ";
+            for (String join : new String[]{"RIGHT", "FULL"}) {
+                for (int bindValue : new int[]{999, Numbers.INT_NULL}) {
+                    bindVariableService.clear();
+                    bindVariableService.setInt(0, bindValue);
+                    assertQuery(query.formatted(join, guard + " AND a.s > 100"))
+                            .noLeakCheck()
+                            .withPlanContaining(copiedGuard + "100<s")
+                            .returns("id\tbid\n1\t1\n");
+                    // the conjunct of b, which the RIGHT JOIN preserves, filters b, and the copy skips it
+                    assertQuery(query.formatted(join, guard + " AND b.val > 5 AND a.s > 100"))
+                            .noLeakCheck()
+                            .withPlanContaining(copiedGuard + "100<s", "RIGHT".equals(join) ? "filter: 5<val" : "and 5<b.val and ")
+                            .returns("id\tbid\n1\t1\n");
+                }
+                // a second guard drops row 2, which the first one keeps for $1 = 2
+                bindVariableService.clear();
+                bindVariableService.setInt(0, 2);
+                assertQuery(query.formatted(join, guard + " AND (a.id < 2 OR a.s IS NULL) AND a.s > 100"))
+                        .noLeakCheck()
+                        .withPlanContaining(copiedGuard + "(id<2 or ")
+                        .returns("id\tbid\n1\t1\n");
+            }
+            // neither conjunct is false on the row that the join NULL-extends, so nothing is copied, and the
+            // second keeps b row 9 when $1 is NULL
+            final String unrejected = query.formatted("RIGHT", guard + " AND (a.s IS NULL OR a.id > 0)");
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 999);
+            assertQuery(unrejected)
+                    .noLeakCheck()
+                    .withPlanNotContaining("filter: ((s ~")
+                    .returns("id\tbid\n1\t1\n");
+            bindVariableService.setInt(0, Numbers.INT_NULL);
+            assertQuery(unrejected)
+                    .noLeakCheck()
+                    .withPlanNotContaining("filter: ((s ~")
+                    .returns("id\tbid\n1\t1\nnull\t9\n");
+        });
+    }
+
+    @Test
+    public void testNullRejectingCopyStopsAtConjunctFailingOnNullExtendedRow() throws Exception {
+        // Reading CHAR NULL, '\0', as a number fails, so the copy ends before ca.ch < 9: the join keeps the rows
+        // of cb whose match the copy would drop, and the WHERE clause evaluates ca.ch < 9 on real rows only.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ca (id INT, ch CHAR)");
+            execute("INSERT INTO ca VALUES (1, '1'), (2, '5')");
+            execute("CREATE TABLE cb (id INT)");
+            execute("INSERT INTO cb VALUES (1), (2)");
+            final String query = "SELECT ca.id, cb.id bid FROM ca RIGHT JOIN cb ON ca.id = cb.id WHERE %s ORDER BY bid";
+            assertQuery(query.formatted("ca.ch < 9 AND ca.id > 1"))
+                    .noLeakCheck()
+                    .withPlanNotContaining("filter: 1<id")
+                    .returns("id\tbid\n2\t2\n");
+            assertQuery(query.formatted("ca.id > 1 AND ca.ch < 9"))
+                    .noLeakCheck()
+                    .withPlanContaining("filter: 1<id\n")
+                    .returns("id\tbid\n2\t2\n");
+        });
+    }
+
+    @Test
+    public void testNullRejectingCopyStopsAtMixedConjunctFailingOnNullExtendedRow() throws Exception {
+        // ma.ch < mb.n reads CHAR NULL, '\0', as a number, which fails, on each row that the join NULL-extends
+        // before ma.v > 10 drops it. A copy of ma.v > 10 would NULL-extend mb row 1, so the pass makes none.
+        // Written after ma.v > 10, the conjunct never runs on such a row, and the copy filters ma.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ma (id INT, ch CHAR, v INT)");
+            execute("INSERT INTO ma VALUES (1, '1', 5), (2, '5', 20)");
+            execute("CREATE TABLE mb (id INT, n INT)");
+            execute("INSERT INTO mb VALUES (1, 5), (2, 9)");
+            final String mixedFirst = "SELECT ma.id, mb.id bid FROM ma RIGHT JOIN mb ON ma.id = mb.id WHERE ma.ch < mb.n AND ma.v > 10 ORDER BY bid";
+            final String mixedLast = "SELECT ma.id, mb.id bid FROM ma RIGHT JOIN mb ON ma.id = mb.id WHERE ma.v > 10 AND ma.ch < mb.n ORDER BY bid";
+            assertQuery(mixedFirst)
+                    .noLeakCheck()
+                    .withPlanNotContaining("filter: 10<v")
+                    .returns("id\tbid\n2\t2\n");
+            assertQuery(mixedLast)
+                    .noLeakCheck()
+                    .withPlanContaining("filter: 10<v\n")
+                    .returns("id\tbid\n2\t2\n");
+            // mb row 3 matches no row of ma
+            execute("INSERT INTO mb VALUES (3, 1)");
+            assertQuery(mixedFirst)
+                    .noLeakCheck()
+                    .failsWith("[CHAR -> ");
+            assertQuery(mixedLast)
+                    .noLeakCheck()
+                    .returns("id\tbid\n2\t2\n");
         });
     }
 

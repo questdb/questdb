@@ -35,7 +35,6 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
 import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
@@ -58,7 +57,10 @@ public abstract class AbstractLongCursorFunctionFactory implements FunctionFacto
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        final OutputSchema output = ((CursorExpression) args.getQuick(1)).getPlan().getOutput();
+        final OutputSchema output = args.getQuick(1).getCursorOutput();
+        if (output == null) {
+            return null;
+        }
         if (output.getColumnCount() != 1) {
             throw SqlException.$(argPositions.getQuick(1), "select must provide exactly one column");
         }

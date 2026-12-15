@@ -903,20 +903,21 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
                     for (boolean isParallelWindowJoin : new boolean[]{false, true}) {
                         context.setParallelWindowJoinEnabled(isParallelWindowJoin);
                         for (String master : masters) {
+                            final boolean isUnfusedSizeKnown = !master.contains("LEFT JOIN");
                             for (String day : days) {
                                 for (int i = 0; i < prevailing.length; i++) {
                                     assertWindowJoin("SELECT m.ts, m.s, sum(wc.x) sx FROM (" + master.formatted(day) + ") m"
-                                            + window + prevailing[i], context, results[i], "Frame forward scan on: wc", true);
+                                            + window + prevailing[i], context, results[i], "Frame forward scan on: wc", true, isUnfusedSizeKnown);
                                 }
                             }
                         }
                         // The fused GROUP BY opens a chain of joins.
                         assertWindowJoin("SELECT m.ts, m.s, sum(wc.x) sx FROM (" + masters[0].formatted(days[0]) + ") m"
-                                + " JOIN wa t ON m.ts = t.ts" + window + prevailing[0], context, results[0], "Frame forward scan on: wc", false);
+                                + " JOIN wa t ON m.ts = t.ts" + window + prevailing[0], context, results[0], "Frame forward scan on: wc", false, false);
                         // The fused GROUP BY follows the chain's first table, whose interval the slave keeps.
                         assertWindowJoin("SELECT t.ts, g.s, sum(wc.x) sx FROM wa t"
                                 + " JOIN (SELECT wa.k, sum(wa.v) s FROM wa JOIN wb ON wa.k = wb.k WHERE wb.ts IN '2023-06-01') g ON t.k = g.k"
-                                + window + prevailing[0] + " WHERE t.ts IN '2024-01-01'", context, results[0], "Interval forward scan on: wc", false);
+                                + window + prevailing[0] + " WHERE t.ts IN '2024-01-01'", context, results[0], "Interval forward scan on: wc", false, false);
                     }
                 }
             }
@@ -1239,13 +1240,16 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
     }
 
     // Checks both plans against the same rows. The fused plan must keep the interval scan of its wb input
-    // and scan the WINDOW JOIN slave as fusedSlaveScan says.
+    // and scan the WINDOW JOIN slave as fusedSlaveScan says. An ordinary SAMPLE BY over a LEFT join streams its
+    // buckets, so its master may lack the size of the fused one; one over an INNER join with an interval does not,
+    // as the join picks its build side at execution.
     private void assertWindowJoin(
             String sql,
             SqlExecutionContextImpl context,
             String expected,
             String fusedSlaveScan,
-            boolean isSizeKnown
+            boolean isFusedSizeKnown,
+            boolean isUnfusedSizeKnown
     ) throws Exception {
         for (boolean isFused : new boolean[]{true, false}) {
             context.setParallelHashJoinGroupByEnabled(isFused);
@@ -1255,7 +1259,7 @@ public class HashJoinGroupBySemanticTest extends AbstractCairoTest {
                         .withContext(context)
                         .noLeakCheck()
                         .noRandomAccess()
-                        .expectSize(isSizeKnown)
+                        .expectSize(isFused ? isFusedSizeKnown : isUnfusedSizeKnown)
                         .timestamp("ts");
                 if (isFused) {
                     assertion.withPlanContaining("Hash Join Group By", "Interval forward scan on: wb", fusedSlaveScan);

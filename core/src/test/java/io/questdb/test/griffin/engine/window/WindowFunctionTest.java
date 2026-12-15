@@ -2987,7 +2987,8 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     1970-01-01T00:00:00.459999Z\t3\t420001.0\t5.600293334E9\tnull\t380003.0\t459999.0\t459999.0\t20001\t13334\t20001\t20001\t20001\t459999.0\t380003.0
                     """);
 
-            // cross-check with re-write using aggregate functions
+            // cross-check with re-write using aggregate functions; the join sorted by i yields the same rows on every
+            // evaluation, so the GROUP BY streams them, unsized
             assertQuery("select max(ts) as ts, i, avg(j) as avg, sum(j::double) as sum, first(j::double) as first_value, " +
                     "first_not_null(j::double) as first_value_ignore_nulls, " +
                     "last(j::double) as last_value, last_not_null(j::double) as last_value_ignore_nulls, " +
@@ -3001,7 +3002,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     ") " +
                     "group by i " +
                     "order by i")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns(expected);
 
@@ -3075,7 +3076,8 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     1970-01-01T00:00:01.099988Z\t20\t505.3122460824144\t1741306.0\t37.0\t37.0\t15.0\t15.0\t3767\t3446\t3767\t3443\t3767\t1000.0\t1.0
                     """);
 
-            // cross-check with re-write using aggregate functions
+            // cross-check with re-write using aggregate functions; the join sorted by i yields the same rows on every
+            // evaluation, so the GROUP BY streams them, unsized
             assertQuery("select max(ts) as ts, i, avg(j) as avg, sum(j::double) as sum, first(j::double) as first_value, " +
                     "first_not_null(j::double) as first_value_ignore_nulls, " +
                     "last(j::double) as last_value, last_not_null(j::double) as last_value_ignore_nulls, " +
@@ -3089,7 +3091,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     ") " +
                     "group by i " +
                     "order by i ")
-                    .expectSize()
+                    .noRandomAccess()
                     .noLeakCheck()
                     .returns(expected);
 

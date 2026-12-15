@@ -43,7 +43,6 @@ import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
 import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.griffin.model.ComparedInstant;
 import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
@@ -183,23 +182,32 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
     }
 
     static void validateBoundCursorHi(ObjList<BoundExpression> args, IntList argPositions) throws SqlException {
-        final int hiColumnType = assertComparableBoundCursorColumn(args.getQuick(2), argPositions.getQuick(2));
-        resolveLeftTimestampType(args.getQuick(0).getDataType(), argPositions.getQuick(0), hiColumnType, ColumnType.UNDEFINED);
+        final OutputSchema hi = args.getQuick(2).getCursorOutput();
+        if (hi != null) {
+            final int hiColumnType = assertComparableBoundCursorColumn(hi, argPositions.getQuick(2));
+            resolveLeftTimestampType(args.getQuick(0).getDataType(), argPositions.getQuick(0), hiColumnType, ColumnType.UNDEFINED);
+        }
     }
 
     static void validateBoundCursorLo(ObjList<BoundExpression> args, IntList argPositions) throws SqlException {
-        final int loColumnType = assertComparableBoundCursorColumn(args.getQuick(1), argPositions.getQuick(1));
-        resolveLeftTimestampType(args.getQuick(0).getDataType(), argPositions.getQuick(0), loColumnType, ColumnType.UNDEFINED);
+        final OutputSchema lo = args.getQuick(1).getCursorOutput();
+        if (lo != null) {
+            final int loColumnType = assertComparableBoundCursorColumn(lo, argPositions.getQuick(1));
+            resolveLeftTimestampType(args.getQuick(0).getDataType(), argPositions.getQuick(0), loColumnType, ColumnType.UNDEFINED);
+        }
     }
 
     static void validateBoundDualCursor(ObjList<BoundExpression> args, IntList argPositions) throws SqlException {
-        final int loColumnType = assertComparableBoundCursorColumn(args.getQuick(1), argPositions.getQuick(1));
-        final int hiColumnType = assertComparableBoundCursorColumn(args.getQuick(2), argPositions.getQuick(2));
-        resolveLeftTimestampType(args.getQuick(0).getDataType(), argPositions.getQuick(0), loColumnType, hiColumnType);
+        final OutputSchema lo = args.getQuick(1).getCursorOutput();
+        final OutputSchema hi = args.getQuick(2).getCursorOutput();
+        if (lo != null && hi != null) {
+            final int loColumnType = assertComparableBoundCursorColumn(lo, argPositions.getQuick(1));
+            final int hiColumnType = assertComparableBoundCursorColumn(hi, argPositions.getQuick(2));
+            resolveLeftTimestampType(args.getQuick(0).getDataType(), argPositions.getQuick(0), loColumnType, hiColumnType);
+        }
     }
 
-    private static int assertComparableBoundCursorColumn(BoundExpression cursorExpr, int position) throws SqlException {
-        final OutputSchema output = ((CursorExpression) cursorExpr).getPlan().getOutput();
+    private static int assertComparableBoundCursorColumn(OutputSchema output, int position) throws SqlException {
         if (output.getColumnCount() != 1) {
             throw SqlException.$(position, "select must provide exactly one column");
         }

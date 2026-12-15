@@ -267,7 +267,7 @@ final class RowCopyPlanning {
                     PlanToFactoryRules.isInputRowIdPassedOn(consumer) ? RowCopy.RANDOM_ACCESS : RowCopy.REPLAY, PlanToFactoryRules.InputAccess.REREAD);
             case REWOUND -> {
                 copyRowsForReread(input, RowCopy.RANDOM_ACCESS, PlanToFactoryRules.InputAccess.REWOUND);
-                if (step != null && input.getOutputCopy() == null && isSlaveMaterialized((JoinPlan) consumer, step)) {
+                if (step != null && input.getOutputCopy() == null && isSlaveMaterialized(step)) {
                     input.setOutputCopy(RowCopy.JOIN_CACHE);
                 }
             }
@@ -291,20 +291,11 @@ final class RowCopyPlanning {
     }
 
     /**
-     * True when the step {@link PlanToFactoryRules#isSlaveMaterializable may cache its slave rows} and every step of the
-     * slave join is {@link LogicalPlans#isStableJoinStep stable}, so every evaluation yields its rows.
+     * True when the step {@link PlanToFactoryRules#isSlaveMaterializable may cache its slave rows} and the slave join
+     * {@link LogicalPlans#isResultStable yields the same rows on every evaluation}, so every rewind replays its rows.
      */
-    private boolean isSlaveMaterialized(JoinPlan join, JoinInput step) {
-        if (!PlanToFactoryRules.isSlaveMaterializable(join, step) || PlanToFactoryRules.copyRejectedColumn(step.getInput()) >= 0) {
-            return false;
-        }
-        final boolean isParallelGroupByEnabled = context.isParallelGroupByEnabled();
-        final ObjList<JoinInput> steps = ((JoinPlan) step.getInput()).getOrderedInputs();
-        for (int i = 0, n = steps.size(); i < n; i++) {
-            if (!LogicalPlans.isStableJoinStep(steps.getQuick(i), isParallelGroupByEnabled, null)) {
-                return false;
-            }
-        }
-        return true;
+    private boolean isSlaveMaterialized(JoinInput step) {
+        return PlanToFactoryRules.isSlaveMaterializable(step) && PlanToFactoryRules.copyRejectedColumn(step.getInput()) < 0
+                && LogicalPlans.isResultStable(step.getInput(), context.isParallelGroupByEnabled(), null);
     }
 }

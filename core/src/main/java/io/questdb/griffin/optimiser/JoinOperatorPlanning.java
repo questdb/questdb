@@ -26,6 +26,7 @@ package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.TableAccessInfo;
+import io.questdb.cairo.sql.TableRowCountProbe;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.plan.logical.AggregatePlan;
@@ -224,8 +225,9 @@ final class JoinOperatorPlanning implements Mutable {
      * rows of the probed one. A cursor open past them compiles the statement again, and a compile at the same row
      * counts keeps them. Inputs whose rows one table gives record none when the LIMITs of the hashed one allow no more
      * rows than those of the other, as its row bound then never exceeds the other's. A fused GROUP BY over a hash join
-     * keeps its choice this way, as its choice shapes the factory; a light hash join makes its choice again at each
-     * cursor open, see {@link BuildSideRule}.
+     * keeps its choice this way, as its choice shapes the factory, and so does a stream GROUP BY, which reads the order
+     * the choice gives a light hash join; any other light hash join makes its choice again at each cursor open, see
+     * {@link BuildSideRule}.
      */
     static void keepBuildSide(LogicalPlan built, long builtRows, LogicalPlan probe, @Nullable ScanPlan probeScan, long probeRows) {
         final ScanPlan builtScan = PhysicalProperties.rowBoundScan(built);
@@ -343,6 +345,17 @@ final class JoinOperatorPlanning implements Mutable {
     }
 
     /**
+     * The probe the scan reports its table's row count to at each cursor open when a rule {@code isObserved}, else one no
+     * scan reports to; null for no scan.
+     */
+    private static @Nullable TableRowCountProbe rowCountProbe(@Nullable ScanPlan scan, boolean isObserved) {
+        if (scan == null) {
+            return null;
+        }
+        return isObserved ? scan.observeRowCount() : new TableRowCountProbe();
+    }
+
+    /**
      * Rejects the full-fat temporal join step whose map value cannot hold a slave column, see
      * {@link PlanToFactoryRules#fullFatTemporalRejectedColumn}.
      */
@@ -352,6 +365,37 @@ final class JoinOperatorPlanning implements Mutable {
             throw SqlException.position(step.getPosition()).put("right side column '")
                     .put(PlanToFactoryRules.factoryColumnName(step.getInput(), rejectedIndex)).put("' is of unsupported type");
         }
+    }
+
+    /**
+     * The rule that picks the input the light INNER hash join step at {@code inputIndex} hashes from the row counts of the
+     * tables that bound its two inputs; null when its master, the first {@code inputIndex} ordered inputs, joins several
+     * inputs or lacks the random access a hashed master needs, or when an input has no row bound. The scans report the
+     * row counts of their tables to the rule at each cursor open when it {@code isObserved}.
+     */
+    private @Nullable BuildSideRule buildSideRule(JoinPlan join, int inputIndex, JoinInput step, boolean isObserved) {
+        if (inputIndex != 1 || PhysicalProperties.masterSupportsRandomAccess(join, inputIndex) != PhysicalProperties.Capability.YES) {
+            return null;
+        }
+        final LogicalPlan master = join.getOrderedInputs().getQuick(0).getInput();
+        final LogicalPlan slave = step.getInput();
+        final ScanPlan masterScan = PhysicalProperties.rowBoundScan(master);
+        final ScanPlan slaveScan = PhysicalProperties.rowBoundScan(slave);
+        final long masterLimit = PhysicalProperties.rowBoundLimit(master);
+        final long slaveLimit = PhysicalProperties.rowBoundLimit(slave);
+        if (masterScan == null && masterLimit == Long.MAX_VALUE || slaveScan == null && slaveLimit == Long.MAX_VALUE) {
+            return null;
+        }
+        return new BuildSideRule(
+                rowCountProbe(masterScan, isObserved),
+                masterLimit,
+                PhysicalProperties.rowCountScan(master) != null,
+                PhysicalProperties.hasRuntimeLimitsOf(master, slave),
+                rowCountProbe(slaveScan, isObserved),
+                slaveLimit,
+                PhysicalProperties.rowCountScan(slave) != null,
+                PhysicalProperties.hasRuntimeLimitsOf(slave, master)
+        );
     }
 
     /**
@@ -417,6 +461,26 @@ final class JoinOperatorPlanning implements Mutable {
     }
 
     /**
+     * True when every step {@code proof} relies on hashes its slave, in the order of its master, even when no consumer
+     * pins it, see {@link #unpinnedBuildSide}, so reading that order costs no join the smaller hash. A step that would
+     * hash its master or leave the choice to execution fails the test.
+     */
+    boolean isBuildSideKept(OrderProof proof) {
+        final ObjList<JoinInput> steps = proof.getSteps();
+        for (int i = 0, n = steps.size(); i < n; i++) {
+            final JoinInput step = steps.getQuick(i);
+            final int index = undecidedSteps.indexOf(step);
+            assert index > -1 : "order proof holds a step operator planning does not settle";
+            final JoinPlan join = undecidedJoins.getQuick(index);
+            final int inputIndex = undecidedInputIndexes.getQuick(index);
+            if (unpinnedBuildSide(join, inputIndex, step, buildSideRule(join, inputIndex, step, false)) != BuildSide.SLAVE) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * True when the HORIZON JOIN reads the page frames of its master, or the frames under a filter it steals from the
      * master, in parallel once the master offers them, see {@link #horizonAlgorithm}: its slaves serve the concurrent
      * time frames its workers read.
@@ -459,6 +523,24 @@ final class JoinOperatorPlanning implements Mutable {
     }
 
     /**
+     * Keeps the choice of each step of {@code proof} to hash its slave, see {@link #isBuildSideKept}, for a consumer that
+     * pins it, see {@link #keepBuildSide}: a pinned step does not choose again at the next cursor open.
+     */
+    void keepBuildSides(OrderProof proof) {
+        final ObjList<JoinInput> steps = proof.getSteps();
+        for (int i = 0, n = steps.size(); i < n; i++) {
+            final JoinInput step = steps.getQuick(i);
+            final int index = undecidedSteps.indexOf(step);
+            final JoinPlan join = undecidedJoins.getQuick(index);
+            if (buildSideRule(join, undecidedInputIndexes.getQuick(index), step, false) != null) {
+                final LogicalPlan master = join.getOrderedInputs().getQuick(0).getInput();
+                final ScanPlan masterScan = PhysicalProperties.rowCountScan(master);
+                keepBuildSide(step.getInput(), context.rowBound(step.getInput()), master, masterScan, context.rowFloor(master, masterScan));
+            }
+        }
+    }
+
+    /**
      * The predicate over {@code output}, the output of the master or of the slave, that the columns of the keys it holds
      * all hold the values a NULL record reads for them, one check per column, see {@link JoinInput#getNullKeyCheck} and
      * {@link JoinInput#getSlaveNullKeyCheck}.
@@ -479,44 +561,44 @@ final class JoinOperatorPlanning implements Mutable {
     }
 
     /**
-     * Records the input the light INNER hash join step at {@code inputIndex} that the smaller input drives hashes: the
-     * slave when its master, the first {@code inputIndex} ordered inputs, lacks the random access a hashed master needs;
-     * the execution's choice, {@link BuildSide#SMALLER}, over a master of several inputs or when an input has no row
-     * bound; else the input the {@link BuildSideRule} of the two inputs picks from the row counts of their tables, with
-     * the rule, which the join applies again at each cursor open. The rule picks the input proven never to hold more
-     * rows than the other, and leaves the choice to execution where neither is, such as where a filter, an interval or
-     * a GROUP BY leaves an unknown part of the table of each input.
+     * Records the NULL key gate of the step at {@code inputIndex}, see {@link JoinInput#getNullKeyGate}, over the input of
+     * the later step {@link PlanToFactoryRules#nullKeyGateStep} finds: the conjunction of the checks that each column of
+     * that input its gate keys read, see {@link PlanToFactoryRules#isNullKeyGateKey}, holds the value a NULL record
+     * reads for it. The generator filters the input as a filter over it runs: folded when the conjunction is constant,
+     * else in parallel over its page frames when the parallel filter is enabled and the input offers them, which the JIT
+     * may compile, else serially.
+     */
+    private void planNullKeyGate(JoinPlan join, int inputIndex, JoinInput step) throws SqlException {
+        final JoinInput gateStep = PlanToFactoryRules.nullKeyGateStep(join, inputIndex, context.isParallelGroupByEnabled());
+        if (gateStep == null) {
+            step.setNullKeyGate(null, null, null, false);
+            return;
+        }
+        final LogicalPlan input = gateStep.getInput();
+        final ObjList<JoinKey> keys = gateStep.getKeys();
+        keyColumnIds.clear();
+        BoundExpression gate = null;
+        for (int k = 0, n = keys.size(); k < n; k++) {
+            final JoinKey key = keys.getQuick(k);
+            if (PlanToFactoryRules.isNullKeyGateKey(step, gateStep, key) && keyColumnIds.add(key.getSlaveColumnId())) {
+                gate = context.getRewriter().combineConjunction(gate,
+                        context.bindNullValueCheck(key.getSlaveColumnId(), input.getOutput(), key.getPosition()), key.getPosition());
+            }
+        }
+        final FilterPlan.Algorithm folded = OperatorPlanning.foldedAlgorithm(gate, true);
+        final boolean isParallel = folded == null && context.isParallelFilterEnabled()
+                && OperatorPlanning.isKnownYes(PhysicalProperties.supportsPageFrameCursor(input));
+        final FilterPlan.Algorithm algorithm = folded != null ? folded : isParallel ? FilterPlan.Algorithm.PARALLEL : FilterPlan.Algorithm.SERIAL;
+        step.setNullKeyGate(gateStep, gate, algorithm, isParallel && context.isJitApplicable(LogicalPlans.hasUpdateScan(input)));
+    }
+
+    /**
+     * Records the input the light INNER hash join step at {@code inputIndex} that no consumer pinned hashes, see
+     * {@link #unpinnedBuildSide}, with the rule that picked it, which the join applies again at each cursor open.
      */
     private void planBuildSide(JoinPlan join, int inputIndex, JoinInput step) {
-        if (PhysicalProperties.masterSupportsRandomAccess(join, inputIndex) != PhysicalProperties.Capability.YES) {
-            step.setBuildSide(BuildSide.SLAVE);
-            return;
-        }
-        if (inputIndex != 1) {
-            step.setBuildSide(BuildSide.SMALLER);
-            return;
-        }
-        final LogicalPlan master = join.getOrderedInputs().getQuick(0).getInput();
-        final LogicalPlan slave = step.getInput();
-        final ScanPlan masterScan = PhysicalProperties.rowBoundScan(master);
-        final ScanPlan slaveScan = PhysicalProperties.rowBoundScan(slave);
-        final long masterLimit = PhysicalProperties.rowBoundLimit(master);
-        final long slaveLimit = PhysicalProperties.rowBoundLimit(slave);
-        if (masterScan == null && masterLimit == Long.MAX_VALUE || slaveScan == null && slaveLimit == Long.MAX_VALUE) {
-            step.setBuildSide(BuildSide.SMALLER);
-            return;
-        }
-        final BuildSideRule rule = new BuildSideRule(
-                masterScan != null ? masterScan.observeRowCount() : null,
-                masterLimit,
-                PhysicalProperties.rowCountScan(master) != null,
-                PhysicalProperties.hasRuntimeLimitsOf(master, slave),
-                slaveScan != null ? slaveScan.observeRowCount() : null,
-                slaveLimit,
-                PhysicalProperties.rowCountScan(slave) != null,
-                PhysicalProperties.hasRuntimeLimitsOf(slave, master)
-        );
-        step.setBuildSide(rule.choose(tableRowCount(masterScan), tableRowCount(slaveScan)), rule);
+        final BuildSideRule rule = buildSideRule(join, inputIndex, step, true);
+        step.setBuildSide(unpinnedBuildSide(join, inputIndex, step, rule), rule);
     }
 
     /**
@@ -750,6 +832,7 @@ final class JoinOperatorPlanning implements Mutable {
             }
         }
         step.setSlaveNullKeyCheck(PlanToFactoryRules.isSlaveNullKeyChecked(step) ? nullKeyCheck(step, slave.getOutput()) : null);
+        planNullKeyGate(join, inputIndex, step);
     }
 
     /**
@@ -928,6 +1011,23 @@ final class JoinOperatorPlanning implements Mutable {
         }
         return OperatorPlanning.isKnownYes(PhysicalProperties.supportsTimeFrameCursor(slave))
                 ? JoinInput.Algorithm.TEMPORAL_TIME_FRAME : JoinInput.Algorithm.TEMPORAL;
+    }
+
+    /**
+     * The input the light INNER hash join step at {@code inputIndex} hashes when no consumer reads the order of its
+     * master: the slave when the master, the first {@code inputIndex} ordered inputs, lacks the random access a hashed
+     * master needs; the execution's choice, {@link BuildSide#SMALLER}, without a {@code rule}, see
+     * {@link #buildSideRule}; else the input the rule picks from the row counts of the tables. The rule picks the input
+     * proven never to hold more rows than the other, and leaves the choice to execution where neither is, such as where
+     * a filter, an interval or a GROUP BY leaves an unknown part of the table of each input.
+     */
+    private BuildSide unpinnedBuildSide(JoinPlan join, int inputIndex, JoinInput step, @Nullable BuildSideRule rule) {
+        if (PhysicalProperties.masterSupportsRandomAccess(join, inputIndex) != PhysicalProperties.Capability.YES) {
+            return BuildSide.SLAVE;
+        }
+        return rule == null ? BuildSide.SMALLER
+                : rule.choose(tableRowCount(PhysicalProperties.rowBoundScan(join.getOrderedInputs().getQuick(0).getInput())),
+                tableRowCount(PhysicalProperties.rowBoundScan(step.getInput())));
     }
 
     /**

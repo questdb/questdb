@@ -14430,16 +14430,21 @@ public class SampleByTest extends AbstractCairoTest {
             for (boolean isFusedEnabled : new boolean[]{true, false}) {
                 sqlExecutionContext.setParallelHashJoinGroupByEnabled(isFusedEnabled);
                 for (String input : inputs) {
-                    // GROUP BY rewrite; a RIGHT JOIN null-extends l.ts, which forms a NULL bucket
+                    // GROUP BY rewrite; a RIGHT JOIN null-extends l.ts, which forms a NULL bucket; a GROUP BY that does
+                    // not fuse into the hash join, as over a LIMIT, streams the buckets of an INNER or LEFT join, which
+                    // yields the same rows on every evaluation in the order of a, and so gives no random access or size
+                    final boolean isFused = isFusedEnabled && !input.contains("LIMIT");
                     assertQuery("SELECT count() c, sum(r.c1) s FROM a l JOIN " + input + " r ON l.k = r.k SAMPLE BY 1h")
-                            .expectSize()
+                            .supportsRandomAccess(isFused)
+                            .expectSize(isFused)
                             .returns("""
                                     c\ts
                                     2\t20.0
                                     2\t40.0
                                     """);
                     assertQuery("SELECT count() c, sum(r.c1) s FROM a l LEFT JOIN " + input + " r ON l.k = r.k SAMPLE BY 1h")
-                            .expectSize()
+                            .supportsRandomAccess(isFused)
+                            .expectSize(isFused)
                             .returns("""
                                     c\ts
                                     2\t20.0
@@ -14539,21 +14544,20 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery("SELECT count() c, sum(r.c1) s FROM a l JOIN (SELECT * FROM b LIMIT 10) r ON l.k = r.k SAMPLE BY 1h")
                     .assertsPlan("""
                             SelectedRecord
-                                Encode sort light
+                                Stream Group By
                                   keys: [ts]
-                                    GroupBy vectorized: false
-                                      keys: [ts]
-                                      values: [count(*),sum(r.c1)]
-                                        Hash Join Light
-                                          condition: r.k=l.k
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: a
-                                            Hash
-                                                Limit value: 10 skip-rows: 0 take-rows: 4
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: b
+                                  keyFunctions: [timestamp_floor_utc('1h',l.ts)]
+                                  values: [count(*),sum(r.c1)]
+                                    Hash Join Light
+                                      condition: r.k=l.k
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
+                                        Hash
+                                            Limit value: 10 skip-rows: 0 take-rows: 4
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: b
                             """);
             assertQuery("SELECT count() c, sum(r.c1) s FROM a l JOIN b r ON l.k = r.k SAMPLE BY 1h FROM '2024-01-01' TO '2024-01-01T04:00'")
                     .assertsPlanContaining(
@@ -18915,6 +18919,8 @@ public class SampleByTest extends AbstractCairoTest {
 
         execute("drop table x");
 
+        // LATEST ON yields the same rows on every evaluation, so a stream GROUP BY aggregates its buckets, as it does
+        // over a table, and the fill emits the keys in the order that GROUP BY first yields them
         assertQuery("select b, count(), k from (x latest on k partition by b) sample by 3h fill(linear) align to calendar")
                 .ddl("create table x as " +
                         "(" +
@@ -18937,119 +18943,119 @@ public class SampleByTest extends AbstractCairoTest {
                         ") timestamp(k)")
                 .returns("""
                         b\tcount\tk
-                        PVKN\t1\t1970-01-03T06:00:00.000000Z
                         WQXY\t1\t1970-01-03T06:00:00.000000Z
-                        NLRH\tnull\t1970-01-03T06:00:00.000000Z
+                        PVKN\t1\t1970-01-03T06:00:00.000000Z
                         CBWL\tnull\t1970-01-03T06:00:00.000000Z
                         PFYX\tnull\t1970-01-03T06:00:00.000000Z
                         \tnull\t1970-01-03T06:00:00.000000Z
-                        PVKN\tnull\t1970-01-03T09:00:00.000000Z
+                        NLRH\tnull\t1970-01-03T06:00:00.000000Z
                         WQXY\tnull\t1970-01-03T09:00:00.000000Z
-                        NLRH\t1\t1970-01-03T09:00:00.000000Z
+                        PVKN\tnull\t1970-01-03T09:00:00.000000Z
                         CBWL\t1\t1970-01-03T09:00:00.000000Z
                         PFYX\t1\t1970-01-03T09:00:00.000000Z
                         \t1\t1970-01-03T09:00:00.000000Z
+                        NLRH\t1\t1970-01-03T09:00:00.000000Z
                         """, """
                         b\tcount\tk
-                        PVKN\t1\t1970-01-03T06:00:00.000000Z
                         WQXY\t1\t1970-01-03T06:00:00.000000Z
-                        NLRH\tnull\t1970-01-03T06:00:00.000000Z
+                        PVKN\t1\t1970-01-03T06:00:00.000000Z
                         CBWL\tnull\t1970-01-03T06:00:00.000000Z
                         PFYX\tnull\t1970-01-03T06:00:00.000000Z
+                        NLRH\tnull\t1970-01-03T06:00:00.000000Z
                         QWPK\tnull\t1970-01-03T06:00:00.000000Z
-                        ONNL\tnull\t1970-01-03T06:00:00.000000Z
                         LHTI\tnull\t1970-01-03T06:00:00.000000Z
                         LFCY\tnull\t1970-01-03T06:00:00.000000Z
-                        \tnull\t1970-01-03T06:00:00.000000Z
                         ITWG\tnull\t1970-01-03T06:00:00.000000Z
-                        PVKN\tnull\t1970-01-03T09:00:00.000000Z
+                        \tnull\t1970-01-03T06:00:00.000000Z
+                        ONNL\tnull\t1970-01-03T06:00:00.000000Z
                         WQXY\tnull\t1970-01-03T09:00:00.000000Z
-                        NLRH\t1\t1970-01-03T09:00:00.000000Z
+                        PVKN\tnull\t1970-01-03T09:00:00.000000Z
                         CBWL\t1\t1970-01-03T09:00:00.000000Z
                         PFYX\t1\t1970-01-03T09:00:00.000000Z
+                        NLRH\t1\t1970-01-03T09:00:00.000000Z
                         QWPK\tnull\t1970-01-03T09:00:00.000000Z
-                        ONNL\tnull\t1970-01-03T09:00:00.000000Z
                         LHTI\tnull\t1970-01-03T09:00:00.000000Z
                         LFCY\tnull\t1970-01-03T09:00:00.000000Z
-                        \tnull\t1970-01-03T09:00:00.000000Z
                         ITWG\tnull\t1970-01-03T09:00:00.000000Z
-                        PVKN\tnull\t1970-01-03T12:00:00.000000Z
+                        \tnull\t1970-01-03T09:00:00.000000Z
+                        ONNL\tnull\t1970-01-03T09:00:00.000000Z
                         WQXY\tnull\t1970-01-03T12:00:00.000000Z
-                        NLRH\tnull\t1970-01-03T12:00:00.000000Z
+                        PVKN\tnull\t1970-01-03T12:00:00.000000Z
                         CBWL\tnull\t1970-01-03T12:00:00.000000Z
                         PFYX\tnull\t1970-01-03T12:00:00.000000Z
+                        NLRH\tnull\t1970-01-03T12:00:00.000000Z
                         QWPK\tnull\t1970-01-03T12:00:00.000000Z
-                        ONNL\tnull\t1970-01-03T12:00:00.000000Z
                         LHTI\tnull\t1970-01-03T12:00:00.000000Z
                         LFCY\tnull\t1970-01-03T12:00:00.000000Z
-                        \tnull\t1970-01-03T12:00:00.000000Z
                         ITWG\tnull\t1970-01-03T12:00:00.000000Z
-                        PVKN\tnull\t1970-01-03T15:00:00.000000Z
+                        \tnull\t1970-01-03T12:00:00.000000Z
+                        ONNL\tnull\t1970-01-03T12:00:00.000000Z
                         WQXY\tnull\t1970-01-03T15:00:00.000000Z
-                        NLRH\tnull\t1970-01-03T15:00:00.000000Z
+                        PVKN\tnull\t1970-01-03T15:00:00.000000Z
                         CBWL\tnull\t1970-01-03T15:00:00.000000Z
                         PFYX\tnull\t1970-01-03T15:00:00.000000Z
+                        NLRH\tnull\t1970-01-03T15:00:00.000000Z
                         QWPK\tnull\t1970-01-03T15:00:00.000000Z
-                        ONNL\tnull\t1970-01-03T15:00:00.000000Z
                         LHTI\tnull\t1970-01-03T15:00:00.000000Z
                         LFCY\tnull\t1970-01-03T15:00:00.000000Z
-                        \tnull\t1970-01-03T15:00:00.000000Z
                         ITWG\tnull\t1970-01-03T15:00:00.000000Z
-                        PVKN\tnull\t1970-01-03T18:00:00.000000Z
+                        \tnull\t1970-01-03T15:00:00.000000Z
+                        ONNL\tnull\t1970-01-03T15:00:00.000000Z
                         WQXY\tnull\t1970-01-03T18:00:00.000000Z
-                        NLRH\tnull\t1970-01-03T18:00:00.000000Z
+                        PVKN\tnull\t1970-01-03T18:00:00.000000Z
                         CBWL\tnull\t1970-01-03T18:00:00.000000Z
                         PFYX\tnull\t1970-01-03T18:00:00.000000Z
+                        NLRH\tnull\t1970-01-03T18:00:00.000000Z
                         QWPK\tnull\t1970-01-03T18:00:00.000000Z
-                        ONNL\tnull\t1970-01-03T18:00:00.000000Z
                         LHTI\tnull\t1970-01-03T18:00:00.000000Z
                         LFCY\tnull\t1970-01-03T18:00:00.000000Z
-                        \tnull\t1970-01-03T18:00:00.000000Z
                         ITWG\tnull\t1970-01-03T18:00:00.000000Z
-                        PVKN\tnull\t1970-01-03T21:00:00.000000Z
+                        \tnull\t1970-01-03T18:00:00.000000Z
+                        ONNL\tnull\t1970-01-03T18:00:00.000000Z
                         WQXY\tnull\t1970-01-03T21:00:00.000000Z
-                        NLRH\tnull\t1970-01-03T21:00:00.000000Z
+                        PVKN\tnull\t1970-01-03T21:00:00.000000Z
                         CBWL\tnull\t1970-01-03T21:00:00.000000Z
                         PFYX\tnull\t1970-01-03T21:00:00.000000Z
+                        NLRH\tnull\t1970-01-03T21:00:00.000000Z
                         QWPK\tnull\t1970-01-03T21:00:00.000000Z
-                        ONNL\tnull\t1970-01-03T21:00:00.000000Z
                         LHTI\tnull\t1970-01-03T21:00:00.000000Z
                         LFCY\tnull\t1970-01-03T21:00:00.000000Z
-                        \tnull\t1970-01-03T21:00:00.000000Z
                         ITWG\tnull\t1970-01-03T21:00:00.000000Z
-                        PVKN\tnull\t1970-01-04T00:00:00.000000Z
+                        \tnull\t1970-01-03T21:00:00.000000Z
+                        ONNL\tnull\t1970-01-03T21:00:00.000000Z
                         WQXY\tnull\t1970-01-04T00:00:00.000000Z
-                        NLRH\tnull\t1970-01-04T00:00:00.000000Z
+                        PVKN\tnull\t1970-01-04T00:00:00.000000Z
                         CBWL\tnull\t1970-01-04T00:00:00.000000Z
                         PFYX\tnull\t1970-01-04T00:00:00.000000Z
+                        NLRH\tnull\t1970-01-04T00:00:00.000000Z
                         QWPK\tnull\t1970-01-04T00:00:00.000000Z
-                        ONNL\tnull\t1970-01-04T00:00:00.000000Z
                         LHTI\tnull\t1970-01-04T00:00:00.000000Z
                         LFCY\tnull\t1970-01-04T00:00:00.000000Z
-                        \tnull\t1970-01-04T00:00:00.000000Z
                         ITWG\tnull\t1970-01-04T00:00:00.000000Z
-                        PVKN\tnull\t1970-01-04T03:00:00.000000Z
+                        \tnull\t1970-01-04T00:00:00.000000Z
+                        ONNL\tnull\t1970-01-04T00:00:00.000000Z
                         WQXY\tnull\t1970-01-04T03:00:00.000000Z
-                        NLRH\tnull\t1970-01-04T03:00:00.000000Z
+                        PVKN\tnull\t1970-01-04T03:00:00.000000Z
                         CBWL\tnull\t1970-01-04T03:00:00.000000Z
                         PFYX\tnull\t1970-01-04T03:00:00.000000Z
+                        NLRH\tnull\t1970-01-04T03:00:00.000000Z
                         QWPK\t1\t1970-01-04T03:00:00.000000Z
-                        ONNL\tnull\t1970-01-04T03:00:00.000000Z
                         LHTI\tnull\t1970-01-04T03:00:00.000000Z
                         LFCY\tnull\t1970-01-04T03:00:00.000000Z
-                        \tnull\t1970-01-04T03:00:00.000000Z
                         ITWG\tnull\t1970-01-04T03:00:00.000000Z
-                        PVKN\tnull\t1970-01-04T06:00:00.000000Z
+                        \tnull\t1970-01-04T03:00:00.000000Z
+                        ONNL\tnull\t1970-01-04T03:00:00.000000Z
                         WQXY\tnull\t1970-01-04T06:00:00.000000Z
-                        NLRH\tnull\t1970-01-04T06:00:00.000000Z
+                        PVKN\tnull\t1970-01-04T06:00:00.000000Z
                         CBWL\tnull\t1970-01-04T06:00:00.000000Z
                         PFYX\tnull\t1970-01-04T06:00:00.000000Z
+                        NLRH\tnull\t1970-01-04T06:00:00.000000Z
                         QWPK\tnull\t1970-01-04T06:00:00.000000Z
-                        ONNL\t1\t1970-01-04T06:00:00.000000Z
                         LHTI\t1\t1970-01-04T06:00:00.000000Z
                         LFCY\t1\t1970-01-04T06:00:00.000000Z
-                        \t1\t1970-01-04T06:00:00.000000Z
                         ITWG\t1\t1970-01-04T06:00:00.000000Z
+                        \t1\t1970-01-04T06:00:00.000000Z
+                        ONNL\t1\t1970-01-04T06:00:00.000000Z
                         """);
     }
 

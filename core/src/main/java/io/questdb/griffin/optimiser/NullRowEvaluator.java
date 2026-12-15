@@ -91,8 +91,20 @@ final class NullRowEvaluator implements Mutable {
      * or non-deterministic call, a sub-query and an outer column reference fail it.
      */
     boolean isNullRejecting(BoundExpression predicate) {
+        return nullRowValue(predicate) == NullValue.FALSE;
+    }
+
+    /**
+     * The {@link NullValue} of the predicate on the row whose every column it reads is NULL. {@link NullValue#MAY_FAIL}
+     * says that evaluating it there may fail, whatever else it reads; otherwise the value its calls declare, see
+     * {@link FunctionFactory#getNullArgumentValue}, for a predicate whose value on that row holds for every execution,
+     * see {@link #isNullRejecting}, and {@link NullValue#UNKNOWN} for any other predicate.
+     */
+    int nullRowValue(BoundExpression predicate) {
         isColumnRead = false;
-        return predicate.walk(gate) && isColumnRead && nullValueOf(predicate, 0) == NullValue.FALSE;
+        final boolean isStable = predicate.walk(gate) && isColumnRead;
+        final int value = nullValueOf(predicate, 0);
+        return isStable || value == NullValue.MAY_FAIL ? value : NullValue.UNKNOWN;
     }
 
     /**
@@ -107,6 +119,29 @@ final class NullRowEvaluator implements Mutable {
         final int typeWithFlags = overload.getArgTypeWithFlags(Math.min(index, count - 1));
         final short tag = FunctionFactoryDescriptor.toTypeTag(typeWithFlags);
         return FunctionFactoryDescriptor.isArray(typeWithFlags) || tag == ColumnType.VAR_ARG ? argument.getDataType() : tag;
+    }
+
+    /**
+     * The {@link NullValue} of the call on the row whose every column it reads is NULL: the value its factory declares
+     * over the values of its arguments, unless reading an argument may fail, which the call may then too.
+     */
+    private int callNullValue(FunctionExpression call, int depth) {
+        if (depth == argumentValues.size()) {
+            argumentValues.add(new ArgumentValues());
+        }
+        usedDepths = Math.max(usedDepths, depth + 1);
+        final IntList values = argumentValues.getQuick(depth).values;
+        values.clear();
+        final FunctionFactoryDescriptor overload = call.getOverload();
+        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+            final BoundExpression argument = call.argumentAt(i);
+            final int value = NullValue.ofArgument(argument, nullValueOf(argument, depth + 1), parameterType(overload, i, argument));
+            if (value == NullValue.MAY_FAIL) {
+                return NullValue.MAY_FAIL;
+            }
+            values.add(value);
+        }
+        return overload.getFactory().getNullArgumentValue(call.getArguments(), values);
     }
 
     /**
@@ -139,20 +174,7 @@ final class NullRowEvaluator implements Mutable {
         return switch (expression) {
             case ColumnExpression column -> NullValue.ofNullColumn(column.getDataType());
             case ConstantExpression constant -> NullValue.of(constant);
-            case FunctionExpression call -> {
-                if (depth == argumentValues.size()) {
-                    argumentValues.add(new ArgumentValues());
-                }
-                usedDepths = Math.max(usedDepths, depth + 1);
-                final IntList values = argumentValues.getQuick(depth).values;
-                values.clear();
-                final FunctionFactoryDescriptor overload = call.getOverload();
-                for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-                    final BoundExpression argument = call.argumentAt(i);
-                    values.add(NullValue.ofArgument(argument, nullValueOf(argument, depth + 1), parameterType(overload, i, argument)));
-                }
-                yield overload.getFactory().getNullArgumentValue(call.getArguments(), values);
-            }
+            case FunctionExpression call -> callNullValue(call, depth);
             default -> NullValue.UNKNOWN;
         };
     }

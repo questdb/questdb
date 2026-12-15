@@ -280,11 +280,34 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             final ObjList<ProjectedCursorFactory> factories = new ObjList<>();
             try {
-                registerProjectedCursor(RETYPED_FUNCTION_NAME, true, factories);
+                registerProjectedCursor(RETYPED_FUNCTION_NAME, true, false, factories);
                 // the domain of the LATERAL join reads the rows of the function through a shared copy, so the
                 // function opens once and keeps the type of ts that the statement bound
                 final String sql = "SELECT t.ts FROM " + RETYPED_FUNCTION_NAME + "() t"
                         + " JOIN LATERAL (SELECT count() c FROM long_sequence(3) l WHERE l.x::TIMESTAMP = t.ts) q";
+                try (RecordCursorFactory factory = select(sql)) {
+                    assertEquals(ColumnType.TIMESTAMP, factory.getMetadata().getColumnType(0));
+                }
+                assertEquals(1, factories.size());
+            } finally {
+                TableFunctionTestUtils.unregister(engine, RETYPED_FUNCTION_NAME);
+            }
+        });
+    }
+
+    @Test
+    public void testLateralJoinOverTwoInputsOpensItsTableFunctionSourceOnce() throws Exception {
+        assertMemoryLeak(() -> {
+            final ObjList<ProjectedCursorFactory> factories = new ObjList<>();
+            try {
+                registerProjectedCursor(RETYPED_FUNCTION_NAME, true, false, factories);
+                execute("CREATE TABLE z (k LONG)");
+                execute("INSERT INTO z VALUES (1)");
+                // the domain of the LATERAL join reads columns of the function and of z; a cursor of the function may
+                // yield other rows than the master's, so the domain reads its rows instead of a copy, and the
+                // function opens once and keeps the type of ts that the statement bound
+                final String sql = "SELECT t.ts FROM " + RETYPED_FUNCTION_NAME + "() t CROSS JOIN z"
+                        + " JOIN LATERAL (SELECT count() c FROM long_sequence(3) l WHERE l.x::TIMESTAMP = t.ts AND l.x >= z.k) q";
                 try (RecordCursorFactory factory = select(sql)) {
                     assertEquals(ColumnType.TIMESTAMP, factory.getMetadata().getColumnType(0));
                 }
@@ -577,7 +600,7 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
 
             final ObjList<ProjectedCursorFactory> factories = new ObjList<>();
             try {
-                registerProjectedCursor(RETYPED_FUNCTION_NAME, true, factories);
+                registerProjectedCursor(RETYPED_FUNCTION_NAME, true, true, factories);
                 // As in testProjectionFailureClosesReinstantiatedTableFunctionFactory, but the
                 // refusal comes from the plan of the IN sub-query, which generates while the
                 // statement binds. The compiler binds the statement again: the third and fourth
@@ -607,7 +630,7 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
 
             final ObjList<ProjectedCursorFactory> factories = new ObjList<>();
             try {
-                registerProjectedCursor(PROJECTED_FUNCTION_NAME, false, factories);
+                registerProjectedCursor(PROJECTED_FUNCTION_NAME, false, false, factories);
                 // Binding opens the table function of the IN sub-query, then fails on zx, a name
                 // the factory's metadata does not resolve: the column is col.zx. The factory holds
                 // native memory until it closes, so the leak check fails if the failed statement
@@ -717,9 +740,10 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             final ObjList<ProjectedCursorFactory> factories = new ObjList<>();
             try {
-                registerProjectedCursor(RETYPED_FUNCTION_NAME, true, factories);
-                // The LATERAL join reads columns of the function and of z, so decorrelation copies
-                // both for its domain, and generation opens the function again for the copy. The
+                registerProjectedCursor(RETYPED_FUNCTION_NAME, true, true, factories);
+                // The LATERAL join reads columns of the function and of z, and each cursor of the
+                // function yields the same rows, so decorrelation copies both for its domain, and
+                // generation opens the function again for the copy. The
                 // second factory types ts as LONG, as a file rewritten in between would, so
                 // generation refuses it once it has taken over and projected the first one. Both
                 // factories have to close, and the compiler binds the statement again: the third
@@ -743,7 +767,7 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             final ObjList<ProjectedCursorFactory> factories = new ObjList<>();
             try {
-                registerProjectedCursor(PROJECTED_FUNCTION_NAME, false, factories);
+                registerProjectedCursor(PROJECTED_FUNCTION_NAME, false, false, factories);
                 // Binding names each column as the factory's metadata does, col.zx included, and
                 // generation takes the factory over and projects it by column index, so the
                 // statement reads every column and its plan closes the factory.
@@ -1316,6 +1340,7 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
     private static void registerProjectedCursor(
             String functionName,
             boolean isTimestampRetyped,
+            boolean isDeterministic,
             ObjList<ProjectedCursorFactory> factories
     ) throws SqlException {
         final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
@@ -1342,7 +1367,7 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
                 final GenericRecordMetadata metadata = new GenericRecordMetadata();
                 metadata.add(new TableColumnMetadata("ts", isRetyped ? ColumnType.LONG : ColumnType.TIMESTAMP));
                 metadata.add(new TableColumnMetadata("col.zx", ColumnType.LONG));
-                final ProjectedCursorFactory factory = new ProjectedCursorFactory(metadata);
+                final ProjectedCursorFactory factory = new ProjectedCursorFactory(metadata, isDeterministic);
                 factories.add(factory);
                 return new CursorFunction(factory);
             }
@@ -1435,16 +1460,23 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
     // Holds native memory from construction until it closes, and returns no rows.
     private static class ProjectedCursorFactory extends ProjectableRecordCursorFactory {
         private static final long MEMORY_SIZE = 64;
+        private final boolean isDeterministic;
         private long memory;
 
-        private ProjectedCursorFactory(RecordMetadata metadata) {
+        private ProjectedCursorFactory(RecordMetadata metadata, boolean isDeterministic) {
             super(metadata);
+            this.isDeterministic = isDeterministic;
             memory = Unsafe.malloc(MEMORY_SIZE, MemoryTag.NATIVE_DEFAULT);
         }
 
         @Override
         public RecordCursor getCursor(SqlExecutionContext executionContext) {
             return EmptyTableRecordCursor.INSTANCE;
+        }
+
+        @Override
+        public boolean isNonDeterministic() {
+            return !isDeterministic;
         }
 
         @Override

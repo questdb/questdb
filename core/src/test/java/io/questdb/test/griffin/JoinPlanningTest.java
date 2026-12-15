@@ -802,7 +802,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                         .returns("count\tsum\n100000\t5000050000\n");
                 assertQuery(sql).noLeakCheck().fullFatJoins().noRandomAccess().expectSize()
                         .returns("count\tsum\n100000\t5000050000\n");
-                // A binder-created nested join fixes the leading input under the solver's existing stability rules.
+                // A binder-created nested join of tables yields the same rows on every rewind, so the join caches it.
                 final String commaSql = "SELECT count(), sum(b.v) FROM lp_comp_a a, lp_comp_b b FULL JOIN lp_comp_c c ON b.k = c.k";
                 assertQuery(commaSql).noLeakCheck().noRandomAccess().expectSize().withPlanContaining("Materialize")
                         .returns("count\tsum\n100000\t5000050000\n");

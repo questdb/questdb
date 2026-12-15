@@ -2994,8 +2994,9 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                     2024-01-02T00:00:00.000000Z\t1
                     2024-01-04T00:00:00.000000Z\t1
                     """;
+            // LATEST ON yields the same rows on every evaluation, so the SAMPLE BY streams its buckets
             assertQuery("SELECT ts, count() c FROM mv LATEST ON ts PARTITION BY k SAMPLE BY 1d")
-                    .noLeakCheck().timestamp("ts").expectSize()
+                    .noLeakCheck().timestamp("ts").noRandomAccess()
                     .withPlanContaining("filter: not (4<v)")
                     .returns(buckets);
             assertQuery("SELECT ts, count() c FROM mv LATEST BY k SAMPLE BY 1d")
@@ -4593,13 +4594,13 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
     public void testViewDefinitionCompiledAgainWhenThePolicyEpochMovesAsTheViewIsRecorded() throws Exception {
         // A policy change that lands after the compile, while CREATE VIEW records the view, makes CREATE VIEW compile
         // the SELECT once more for the definition the view keeps, under the policy in force: that compile reads mv
-        // again, and the view reads what the policy keeps. Each compile of the SELECT borrows three readers of mv:
-        // binding acquires the table, PlanTables.refresh() reads its facts again before generation, and the JIT
-        // compiler opens a page frame cursor of the scan to serialize the filter that applies the policy.
+        // again, and the view reads what the policy keeps. Each compile of the SELECT borrows two readers of mv:
+        // binding acquires the table, and PlanTables.refresh() reads its facts again before generation. The JIT
+        // compiler serializes the filter that applies the policy without opening a cursor of the scan.
         assertMemoryLeak(() -> {
             createPolicedViewBase();
-            assertEquals(3, createViewReadingMv("CREATE VIEW v0 AS SELECT k, v FROM mv", false));
-            assertEquals(6, createViewReadingMv("CREATE VIEW v1 AS SELECT k, v FROM mv", true));
+            assertEquals(2, createViewReadingMv("CREATE VIEW v0 AS SELECT k, v FROM mv", false));
+            assertEquals(4, createViewReadingMv("CREATE VIEW v1 AS SELECT k, v FROM mv", true));
             drainWalAndViewQueues();
             final LowerCaseCharSequenceHashSet columns = engine.getViewGraph().getViewDefinition(engine.verifyTableName("v1")).getDependencies().get("mv");
             assertEquals(2, columns.size());

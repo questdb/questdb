@@ -4627,6 +4627,71 @@ public class LateralCorrelationTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNullTypedOuterColumnInBodyConditions() throws Exception {
+        // a column of the NULL type reads NULL on every row, so o.n IS NULL holds and o.n IS NOT NULL never does
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE l (k INT, lv INT)");
+            execute("INSERT INTO l VALUES (1, 10), (2, 20)");
+            execute("CREATE TABLE r (k INT, rv INT)");
+            execute("INSERT INTO r VALUES (1, 100), (3, 300)");
+            final String outer = "WITH o AS (SELECT 1 id, NULL n UNION ALL SELECT 2 id, NULL n) ";
+            assertQuery(outer + """
+                    SELECT o.id, t.lk FROM o JOIN LATERAL (
+                        SELECT l.k lk FROM l WHERE l.k = o.id AND o.n IS NULL
+                    ) t ON true ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tlk
+                            1\t1
+                            2\t2
+                            """);
+            assertQuery(outer + """
+                    SELECT o.id, t.lk FROM o LEFT JOIN LATERAL (
+                        SELECT l.k lk FROM l WHERE l.k = o.id AND o.n IS NOT NULL
+                    ) t ON true ORDER BY 1, 2
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tlk
+                            1\tnull
+                            2\tnull
+                            """);
+            assertQuery(outer + """
+                    SELECT o.id, t.lk, t.rk FROM o JOIN LATERAL (
+                        SELECT l.k lk, r.k rk FROM l LEFT JOIN r ON r.k = l.k AND l.k = o.id AND o.n IS NULL
+                    ) t ON true ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tlk\trk
+                            1\t1\t1
+                            1\t2\tnull
+                            2\t1\tnull
+                            2\t2\tnull
+                            """);
+            assertQuery(outer + """
+                    SELECT o.id, t.lk, t.lv, t.rk, t.rv FROM o JOIN LATERAL (
+                        SELECT l.k lk, l.lv, r.k rk, r.rv FROM l FULL JOIN r ON l.k = r.k AND l.k = o.id AND o.n IS NULL
+                    ) t ON true ORDER BY 1, 2, 3, 4, 5
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tlk\tlv\trk\trv
+                            1\tnull\tnull\t3\t300
+                            1\t1\t10\t1\t100
+                            1\t2\t20\tnull\tnull
+                            2\tnull\tnull\t1\t100
+                            2\tnull\tnull\t3\t300
+                            2\t1\t10\tnull\tnull
+                            2\t2\t20\tnull\tnull
+                            """);
+        });
+    }
+
+    @Test
     public void testOrderByLimitOverJoinCorrelatedOnJoinedTable() throws Exception {
         // #7695
         assertMemoryLeak(() -> {
@@ -6059,6 +6124,70 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                             1\t22\t1\t5
                             2\t21\t2\t6
                             2\t23\t2\t6
+                            """);
+        });
+    }
+
+    @Test
+    public void testSameNamedOuterColumnsWithNumberedNames() throws Exception {
+        // the outer columns id, id, id1 and ID of four tables each carry a name of their own into the body, whichever
+        // order the tables join in
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (id INT, v INT)");
+            execute("INSERT INTO a VALUES (10, 1), (30, 2), (40, 3), (60, 4)");
+            execute("CREATE TABLE b (id INT, k INT)");
+            execute("INSERT INTO b VALUES (20, 1), (30, 2), (50, 3), (70, 4)");
+            execute("CREATE TABLE c (id1 INT, k INT)");
+            execute("INSERT INTO c VALUES (200, 1), (300, 2), (500, 3), (700, 4)");
+            execute("CREATE TABLE d (ID INT, k INT)");
+            execute("INSERT INTO d VALUES (2000, 1), (3000, 2), (5000, 3), (7000, 4)");
+            execute("CREATE TABLE r (cid INT, cv INT)");
+            execute("INSERT INTO r VALUES (10, 100), (30, 300), (60, 600), (99, 999)");
+            execute("CREATE TABLE t1 (m INT, x INT, y INT, v1 INT)");
+            execute("INSERT INTO t1 VALUES (1, 10, 20, 101), (2, 30, 30, 102), (3, 40, 50, 103)");
+            execute("CREATE TABLE t2 (m INT, v2 INT)");
+            execute("INSERT INTO t2 VALUES (1, 201), (2, 202), (4, 204)");
+            assertQuery("""
+                    SELECT a.id aid, b.id bid, c.id1 c1, d.ID did, t.cnt, r.cv
+                    FROM a JOIN b ON a.v = b.k JOIN c ON a.v = c.k JOIN d ON a.v = d.k
+                    CROSS JOIN LATERAL (
+                        SELECT count(*) cnt FROM t1 WHERE t1.x = a.id AND t1.y = b.id AND c.id1 > 0 AND d.ID > 0
+                    ) t
+                    RIGHT JOIN r ON a.id = r.cid
+                    ORDER BY r.cid
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            aid\tbid\tc1\tdid\tcnt\tcv
+                            10\t20\t200\t2000\t1\t100
+                            30\t30\t300\t3000\t1\t300
+                            60\t70\t700\t7000\t0\t600
+                            null\tnull\tnull\tnull\tnull\t999
+                            """);
+            assertQuery("""
+                    SELECT a.id aid, c.id1 c1, b.id bid, d.ID did, t.v1, t.v2, t.s
+                    FROM a JOIN c ON a.v = c.k JOIN b ON a.v = b.k JOIN d ON a.v = d.k
+                    CROSS JOIN LATERAL (
+                        SELECT c.id1 + b.id + d.ID s, t1.v1, t2.v2 FROM t1 RIGHT JOIN t2 ON t1.m = t2.m AND t1.x = a.id
+                    ) t
+                    ORDER BY aid, v2
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            aid\tc1\tbid\tdid\tv1\tv2\ts
+                            10\t200\t20\t2000\t101\t201\t2220
+                            10\t200\t20\t2000\tnull\t202\t2220
+                            10\t200\t20\t2000\tnull\t204\t2220
+                            30\t300\t30\t3000\tnull\t201\t3330
+                            30\t300\t30\t3000\t102\t202\t3330
+                            30\t300\t30\t3000\tnull\t204\t3330
+                            40\t500\t50\t5000\tnull\t201\t5550
+                            40\t500\t50\t5000\tnull\t202\t5550
+                            40\t500\t50\t5000\tnull\t204\t5550
+                            60\t700\t70\t7000\tnull\t201\t7770
+                            60\t700\t70\t7000\tnull\t202\t7770
+                            60\t700\t70\t7000\tnull\t204\t7770
                             """);
         });
     }

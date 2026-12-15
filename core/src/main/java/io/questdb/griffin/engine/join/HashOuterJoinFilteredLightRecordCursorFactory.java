@@ -79,6 +79,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
     private Map joinKeyMap;
     private Map matchIdsMap;
     private @Nullable Function nullKeyCheck;
+    private @Nullable RecordCursorFactory nullKeyGate;
     private LongChain slaveChain;
     private @Nullable Function slaveNullKeyCheck;
     private @Nullable SymbolTranslatingRecord symbolTranslatingRecord;
@@ -102,6 +103,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             @Nullable Function nullKeyCheck,
             @Nullable Function slaveNullKeyCheck,
             @Nullable NullKeyMatch nullKeyMatch,
+            @Nullable RecordCursorFactory nullKeyGate,
             @Nullable BuildSide buildSide
     ) {
         super(metadata, joinCondition, masterFactory, slaveFactory);
@@ -113,6 +115,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         this.nullKeyCheck = nullKeyCheck;
         this.slaveNullKeyCheck = slaveNullKeyCheck;
         this.nullKeyMatch = nullKeyMatch;
+        this.nullKeyGate = nullKeyGate;
         this.masterSymbolKeyColumnIndices = masterSymbolKeyColumnIndices;
         this.slaveSymbolKeyColumnIndices = slaveSymbolKeyColumnIndices;
         try {
@@ -229,6 +232,9 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         sink.attr("filter").val(filter);
         sink.child(masterFactory);
         sink.child("Hash", slaveFactory);
+        if (nullKeyGate != null) {
+            sink.child("Null key gate", nullKeyGate);
+        }
     }
 
     protected static CharSequence outerJoinTypeToString(JoinKind joinType) {
@@ -250,6 +256,8 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         this.nullKeyCheck = null;
         final Function slaveNullKeyCheck = this.slaveNullKeyCheck;
         this.slaveNullKeyCheck = null;
+        final RecordCursorFactory nullKeyGate = this.nullKeyGate;
+        this.nullKeyGate = null;
         final Map joinKeyMap = this.joinKeyMap;
         this.joinKeyMap = null;
         final Map matchIdsMap = this.matchIdsMap;
@@ -263,6 +271,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         failure = Misc.freeBestEffort(failure, filter);
         failure = Misc.freeBestEffort(failure, nullKeyCheck);
         failure = Misc.freeBestEffort(failure, slaveNullKeyCheck);
+        failure = Misc.freeBestEffort(failure, nullKeyGate);
         failure = Misc.freeBestEffort(failure, joinKeyMap);
         failure = Misc.freeBestEffort(failure, slaveChain);
         if (matchIdsMap != joinKeyMap) {
@@ -277,14 +286,16 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
 
         AbstractHashOuterJoinFilteredLightRecordCursor(int columnSplit, Map joinKeyMap, LongChain slaveChain) {
             super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord);
-            nullKeys = new HashOuterJoinNullKeys(new NullKeyChains(), filter, joinKeyMap, masterKeySink, nullExtension, nullKeyCheck, slaveNullKeyCheck, nullKeyMatch);
+            nullKeys = new HashOuterJoinNullKeys(new NullKeyChains(), filter, joinKeyMap, masterKeySink, nullExtension, nullKeyCheck, slaveNullKeyCheck,
+                    nullKeyMatch, nullKeyGate);
         }
 
         @Override
         public void close() {
+            Throwable failure = nullKeys.closeGateBestEffort(null);
             super.close();
             // _close() detaches the filter and the NULL key checks before it frees this cursor
-            Throwable failure = Function.cursorClosedBestEffort(null, filter);
+            failure = Function.cursorClosedBestEffort(failure, filter);
             failure = Function.cursorClosedBestEffort(failure, nullKeyCheck);
             failure = Function.cursorClosedBestEffort(failure, slaveNullKeyCheck);
             CairoException.rethrowCleanupFailure(failure);
@@ -305,7 +316,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         @Override
         protected void ofWithoutAdopt(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionContext sqlExecutionContext) throws SqlException {
             super.ofWithoutAdopt(masterCursor, slaveCursor, sqlExecutionContext);
-            nullKeys.clear();
+            nullKeys.of(sqlExecutionContext);
         }
 
         void initFunctions(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionContext sqlExecutionContext) throws SqlException {

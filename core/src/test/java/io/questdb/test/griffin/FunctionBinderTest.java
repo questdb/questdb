@@ -25,13 +25,18 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.ArrayColumnTypes;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.arr.ArrayView;
+import io.questdb.cairo.arr.DirectArray;
+import io.questdb.cairo.sql.ArrayFunction;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.vm.api.MemoryA;
 import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryCache;
@@ -48,11 +53,14 @@ import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.engine.functions.bin.Base64DecodeFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.OrFunctionFactory;
 import io.questdb.griffin.engine.functions.columns.ColumnFunction;
+import io.questdb.griffin.engine.functions.conditional.SwitchFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
+import io.questdb.griffin.engine.functions.eq.EqDoubleArrayFunctionFactory;
 import io.questdb.griffin.engine.functions.lt.LtLongFunctionFactory;
 import io.questdb.griffin.engine.functions.math.AddIntFunctionFactory;
 import io.questdb.griffin.engine.functions.str.ConcatFunctionFactory;
@@ -64,17 +72,20 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.ConstantValue;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.RequirementFact;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.TypeExpression;
+import io.questdb.std.BinarySequence;
 import io.questdb.std.Chars;
 import io.questdb.std.Decimals;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.Long256Impl;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8String;
@@ -1729,6 +1740,143 @@ public class FunctionBinderTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testReadConstantValue() throws Exception {
+        // the binder reads the value of a constant that reads no column, bind variable or sub-query,
+        // and closes the function it builds for it, also when reading it fails
+        assertMemoryLeak(() -> {
+            final int[] constructions = {0};
+            final int[] closes = {0};
+            final IntList reads = new IntList();
+            final ConstantValue value = new ConstantValue();
+            final java.util.ArrayList<FunctionFactory> factories = new java.util.ArrayList<>();
+            for (String signature : new String[]{"read_value(D[])", "read_value(I)", "read_value(U)"}) {
+                factories.add(new FunctionFactory() {
+                    @Override
+                    public BoundExpression bindCall(
+                            int position,
+                            ObjList<BoundExpression> args,
+                            IntList argPositions,
+                            io.questdb.cairo.CairoConfiguration configuration,
+                            BindCallContext bindContext
+                    ) throws SqlException {
+                        reads.add(bindContext.readConstantValue(args.getQuick(0), value) ? 1 : 0);
+                        return null;
+                    }
+
+                    @Override
+                    public Constness getConstness() {
+                        return Constness.ROW;
+                    }
+
+                    @Override
+                    public int getResultType(IntList argTypes) {
+                        return ColumnType.BOOLEAN;
+                    }
+
+                    @Override
+                    public String getSignature() {
+                        return signature;
+                    }
+
+                    @Override
+                    public Function newInstance(int position, ObjList<Function> args, IntList argPositions,
+                                                io.questdb.cairo.CairoConfiguration configuration, SqlExecutionContext context) {
+                        throw new UnsupportedOperationException();
+                    }
+                });
+            }
+            factories.add(new FunctionFactory() {
+                @Override
+                public Constness getConstness() {
+                    return Constness.CONSTANT;
+                }
+
+                @Override
+                public int getResultType(IntList argTypes) {
+                    return ColumnType.encodeArrayType(ColumnType.DOUBLE, 1);
+                }
+
+                @Override
+                public String getSignature() {
+                    return "counted_array(I)";
+                }
+
+                @Override
+                public Function newInstance(int position, ObjList<Function> args, IntList argPositions,
+                                            io.questdb.cairo.CairoConfiguration configuration, SqlExecutionContext context) {
+                    constructions[0]++;
+                    return new CountingArrayFunction(args.getQuick(0), position, closes);
+                }
+            });
+            factories.add(new Base64DecodeFunctionFactory());
+            factories.add(new EqDoubleArrayFunctionFactory());
+            factories.add(new SwitchFunctionFactory());
+            final FunctionParser parser = new FunctionParser(configuration, new FunctionFactoryCache(configuration, factories));
+            final int arrayType = ColumnType.encodeArrayType(ColumnType.DOUBLE, 1);
+            final OutputSchema input = new OutputSchema().add(7, "i", ColumnType.INT, true).add(9, "a", arrayType, true);
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 2);
+            try (FunctionBindingHarness binder = new FunctionBindingHarness(engine, parser)) {
+                binder.bind(readValue(countedArray(constant("3", 25))), input, "t", sqlExecutionContext);
+                Assert.assertEquals(1, reads.getLast());
+                Assert.assertEquals(arrayType, value.getType());
+                Assert.assertEquals(1, value.getDimCount());
+                Assert.assertEquals(3, value.getDimLen(0));
+                Assert.assertEquals(1, constructions[0]);
+                Assert.assertEquals(1, closes[0]);
+                // a call constant whatever its arguments still reads a column or a bind variable
+                binder.bind(readValue(countedArray(literal("i", 25))), input, "t", sqlExecutionContext);
+                binder.bind(readValue(countedArray(parameter("$1", 25))), input, "t", sqlExecutionContext);
+                // a value neither an array nor BINARY
+                binder.bind(readValue(constant("3", 11)), input, "t", sqlExecutionContext);
+                Assert.assertEquals(4, reads.size());
+                for (int i = 1; i < 4; i++) {
+                    Assert.assertEquals(0, reads.getQuick(i));
+                }
+                Assert.assertEquals(1, constructions[0]);
+                binder.bind(readValue(call("from_base64", 11, new ObjList<>(constant("'AQI='", 23)))), input, "t", sqlExecutionContext);
+                Assert.assertEquals(1, reads.getLast());
+                Assert.assertEquals(ColumnType.BINARY, value.getType());
+                Assert.assertTrue(value.isEqualBinary(binaryValue((byte) 1, (byte) 2)));
+                Assert.assertFalse(value.isEqualBinary(binaryValue((byte) 1)));
+                binder.bind(readValue(call("from_base64", 11, new ObjList<>(constant("null", 23)))), input, "t", sqlExecutionContext);
+                Assert.assertEquals(1, reads.getLast());
+                Assert.assertTrue(value.isNull());
+                // the switch reports a key equal to an earlier one, and stops at a key whose value it does not read
+                try {
+                    binder.bind(call("switch", 0, new ObjList<>(literal("a", 7), countedArray(constant("3", 25)), constant("true", 30),
+                            countedArray(constant("3", 45)), constant("false", 50))), input, "t", sqlExecutionContext);
+                    Assert.fail();
+                } catch (SqlException e) {
+                    Assert.assertEquals(11, e.getPosition());
+                    TestUtils.assertEquals("duplicate branch", e.getFlyweightMessage());
+                }
+                Assert.assertEquals(3, constructions[0]);
+                Assert.assertEquals(3, closes[0]);
+                binder.bind(call("switch", 0, new ObjList<>(literal("a", 7), countedArray(literal("i", 25)), constant("true", 30),
+                        countedArray(constant("3", 45)), constant("false", 50), countedArray(constant("3", 65)), constant("false", 70))), input, "t", sqlExecutionContext);
+                Assert.assertEquals(5, constructions[0]);
+                Assert.assertEquals(5, closes[0]);
+                try {
+                    binder.bind(readValue(countedArray(constant("-1", 25))), input, "t", sqlExecutionContext);
+                    Assert.fail();
+                } catch (SqlException e) {
+                    Assert.assertEquals(11, e.getPosition());
+                    TestUtils.assertEquals("negative length", e.getFlyweightMessage());
+                }
+                try {
+                    binder.bind(readValue(countedArray(constant("-2", 25))), input, "t", sqlExecutionContext);
+                    Assert.fail();
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isCancellation());
+                }
+                Assert.assertEquals(7, constructions[0]);
+                Assert.assertEquals(7, closes[0]);
+            }
+        });
+    }
+
+    @Test
     public void testRebuiltParentAdoptsPreparedChildrenOnceAndClosesFailedPartialGraph() throws Exception {
         assertMemoryLeak(() -> {
             final ObjList<Function> constructed = new ObjList<>();
@@ -2683,9 +2831,33 @@ public class FunctionBinderTest extends AbstractCairoTest {
         return expression;
     }
 
+    private static ConstantValue binaryValue(byte... bytes) {
+        final ConstantValue value = new ConstantValue();
+        value.ofBinary(new BinarySequence() {
+            @Override
+            public byte byteAt(long index) {
+                return bytes[(int) index];
+            }
+
+            @Override
+            public long length() {
+                return bytes.length;
+            }
+        });
+        return value;
+    }
+
+    private static ExpressionNode countedArray(ExpressionNode argument) {
+        return call("counted_array", 11, new ObjList<>(argument));
+    }
+
     private static ExpressionNode countedSubstring() {
         final ExpressionNode length = ExpressionNode.FACTORY.newInstance().of(ExpressionNode.FUNCTION, "counted_len", 0, 20);
         return call("substring", 7, new ObjList<>(literal("s", 17), literal("i", 19), length));
+    }
+
+    private static ExpressionNode readValue(ExpressionNode argument) {
+        return call("read_value", 0, new ObjList<>(argument));
     }
 
     private static Record intRecord(int value) {
@@ -2865,6 +3037,59 @@ public class FunctionBinderTest extends AbstractCairoTest {
         @Override
         public String toString() {
             return value;
+        }
+    }
+
+    private static class CountingArrayFunction extends ArrayFunction implements UnaryFunction {
+        private final Function arg;
+        private final int[] closes;
+        private final int position;
+        private DirectArray array;
+
+        private CountingArrayFunction(Function arg, int position, int[] closes) {
+            this.arg = arg;
+            this.position = position;
+            this.closes = closes;
+            this.type = ColumnType.encodeArrayType(ColumnType.DOUBLE, 1);
+        }
+
+        @Override
+        public void close() {
+            closes[0]++;
+            array = Misc.free(array);
+            arg.close();
+        }
+
+        @Override
+        public Function getArg() {
+            return arg;
+        }
+
+        @Override
+        public ArrayView getArray(Record rec) {
+            final int length = arg.getInt(rec);
+            if (length == -2) {
+                throw CairoException.queryCancelled();
+            }
+            if (length < 0) {
+                throw CairoException.nonCritical().position(position).put("negative length");
+            }
+            if (array == null) {
+                array = new DirectArray();
+            }
+            array.setType(type);
+            array.setDimLen(0, length);
+            array.applyShape();
+            final MemoryA memA = array.startMemoryA();
+            for (int i = 0; i < length; i++) {
+                memA.putDouble(i);
+            }
+            return array;
+        }
+
+        @Override
+        public String getName() {
+            return "counted_array";
         }
     }
 

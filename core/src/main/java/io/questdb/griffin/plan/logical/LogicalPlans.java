@@ -63,7 +63,8 @@ public final class LogicalPlans {
     private static final int RESULT_STABLE = 1;
     private static final int SEQUENCE_STABLE = RESULT_STABLE | ORDER_STABLE;
     private static final PlanVisitor SOURCE_READ_REBUILDS = plan -> plan instanceof SourceReadPlan || plan instanceof DomainReadPlan
-            || plan instanceof AggregatePlan aggregate && aggregate.getReaderCount() > 0 ? TreeWalk.STOP : TreeWalk.CONTINUE;
+            || plan instanceof AggregatePlan aggregate && aggregate.getReaderCount() > 0
+            || plan instanceof JoinPlan join && holdsDecorrelatedStep(join) ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final FiberLocal<OrderRange> tlOrderRange = new FiberLocal<>(OrderRange::new);
     private static final ExpressionVisitor UNSTABLE_NODES = expression -> isStableWithinExecution(expression) ? TreeWalk.CONTINUE : TreeWalk.STOP;
     private static final PlanVisitor UPDATE_SCANS = plan -> plan instanceof ScanPlan scan && scan.isUpdate() ? TreeWalk.STOP : TreeWalk.CONTINUE;
@@ -873,8 +874,9 @@ public final class LogicalPlans {
     /**
      * Whether the generator may build the plan again for a source read of its rows, see
      * {@link ReadPlan.Algorithm#REGENERATED}: the plan holds no source read, domain read or decorrelation domain that
-     * domain reads read, so it holds no node the generator builds once either, see {@link #holdsOnceBuiltNode}. A
-     * source read that builds its source again would build the source reads of the source again too, so the builds
+     * domain reads read, so it holds no node the generator builds once either, see {@link #holdsOnceBuiltNode}, and no
+     * decorrelated LATERAL join, see {@link JoinInput#isDecorrelated}. A source read that builds its source again would
+     * build the source reads of the source again too, and the copies of their sources that replaced them, so the builds
      * would double with each LATERAL join nested in the source.
      */
     public static boolean isRebuildableForSourceRead(LogicalPlan plan) {
@@ -925,6 +927,15 @@ public final class LogicalPlans {
             case FunctionExpression call -> isSameCall(call, (FunctionExpression) other);
             case CursorExpression _, OuterColumnExpression _ -> false;
         };
+    }
+
+    /**
+     * Whether the plan reads one table, see {@link ScanPlan}, natively or from parquet partitions, through filters and
+     * projections alone: building it again costs at most one filtered scan of the table, where a sort, aggregate,
+     * DISTINCT, window, LIMIT, join, set operation or read of a sub-query over it would compute its rows again.
+     */
+    public static boolean isScanShaped(LogicalPlan plan) {
+        return skipProjectsAndFilters(plan) instanceof ScanPlan;
     }
 
     /**
@@ -1656,6 +1667,16 @@ public final class LogicalPlans {
         return inputIndex >= 0 && canPushSetTimestamp(input, inputIndex);
     }
 
+    /**
+     * A fill derives the rows it adds from the buckets before and after them, so it yields the same rows when its input
+     * yields the same rows in the same order and its values and bounds are stable.
+     */
+    private static int fillStability(FillPlan fill, boolean isParallelGroupByEnabled, IntHashSet readColumnIds) {
+        return stability(fill.getChild(), isParallelGroupByEnabled, readColumnIds) == SEQUENCE_STABLE && areStable(fill.getValues())
+                && isStable(fill.getFrom()) && isStable(fill.getTo()) && isStable(fill.getOffset()) && isStable(fill.getTimezone())
+                ? RESULT_STABLE : 0;
+    }
+
     private static LogicalPlan firstColumnSource(BoundExpression expression, LogicalPlan input) {
         if (expression instanceof ColumnExpression column) {
             return columnSource(input, column.getColumnId());
@@ -1671,13 +1692,39 @@ public final class LogicalPlans {
         return null;
     }
 
+    /**
+     * A GROUP BY yields the same groups when its input yields the same rows and every key and read aggregate is stable,
+     * and, unless the input also yields them in the same order, every read aggregate is independent of their order,
+     * see {@link #isOrderIndependentAggregate}. Keyless, it yields one row; keyed, its groups keep the order of their
+     * first rows only when it reads the input in sequence, serially.
+     */
     private static int groupingStability(AggregatePlan aggregate, boolean isParallelGroupByEnabled, IntHashSet readColumnIds) {
-        if (stability(aggregate.getChild(), isParallelGroupByEnabled, readColumnIds) != SEQUENCE_STABLE
-                || !areStable(aggregate.getGroupingExpressions())
-                || !areStable(aggregate.getAggregates(), aggregate.getOutput(), aggregate.getGroupingExpressions().size(), readColumnIds)) {
+        final int inputStability = stability(aggregate.getChild(), isParallelGroupByEnabled, readColumnIds);
+        final ObjList<FunctionExpression> aggregates = aggregate.getAggregates();
+        final int keyCount = aggregate.getGroupingExpressions().size();
+        if (inputStability == 0 || !areStable(aggregate.getGroupingExpressions())
+                || !areStable(aggregates, aggregate.getOutput(), keyCount, readColumnIds)) {
             return 0;
         }
-        return aggregate.getGroupingExpressions().size() == 0 || !isParallelGroupByEnabled ? SEQUENCE_STABLE : RESULT_STABLE;
+        if (inputStability != SEQUENCE_STABLE) {
+            for (int i = 0, n = aggregates.size(); i < n; i++) {
+                if ((readColumnIds == null || readColumnIds.contains(aggregate.getOutput().getColumnId(keyCount + i)))
+                        && !isOrderIndependentAggregate(aggregates.getQuick(i))) {
+                    return 0;
+                }
+            }
+        }
+        return keyCount == 0 || inputStability == SEQUENCE_STABLE && !isParallelGroupByEnabled ? SEQUENCE_STABLE : RESULT_STABLE;
+    }
+
+    private static boolean holdsDecorrelatedStep(JoinPlan join) {
+        final ObjList<JoinInput> inputs = join.getInputs();
+        for (int i = 0, n = inputs.size(); i < n; i++) {
+            if (inputs.getQuick(i).isDecorrelated()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -1700,6 +1747,25 @@ public final class LogicalPlans {
 
     private static boolean isStable(BoundExpression expression) {
         return expression == null || isStableWithinExecution(expression);
+    }
+
+    /**
+     * A join yields the same rows on every evaluation when its WHERE and ON conjuncts are stable and every step is
+     * {@link #isStableJoinStep stable} and independent of the steps before it. No step proves the order of the rows it
+     * joins, and a temporal or UNNEST step depends on that order.
+     */
+    private static int joinStability(JoinPlan join, boolean isParallelGroupByEnabled, IntHashSet readColumnIds) {
+        if (!areStable(join.getFilterConjuncts())) {
+            return 0;
+        }
+        final ObjList<JoinInput> inputs = join.getInputs();
+        for (int i = 0, n = inputs.size(); i < n; i++) {
+            final JoinInput input = inputs.getQuick(i);
+            if (input.getInput() == null || input.isDependent() || !isStableJoinStep(input, isParallelGroupByEnabled, readColumnIds)) {
+                return 0;
+            }
+        }
+        return RESULT_STABLE;
     }
 
     /**
@@ -1736,6 +1802,19 @@ public final class LogicalPlans {
         return true;
     }
 
+    /**
+     * A SAMPLE BY reads its input in timestamp order, so it yields the same rows when its input yields the same rows in
+     * the same order and every expression it groups by, aggregates, fills with or buckets by is stable.
+     */
+    private static int sampleByStability(SampleByPlan sampleBy, boolean isParallelGroupByEnabled, IntHashSet readColumnIds) {
+        return stability(sampleBy.getChild(), isParallelGroupByEnabled, readColumnIds) == SEQUENCE_STABLE
+                && areStable(sampleBy.getGroupingExpressions())
+                && areStable(sampleBy.getAggregates())
+                && areStable(sampleBy.getFillValues()) && isStable(sampleBy.getBucket()) && isStable(sampleBy.getFrom())
+                && isStable(sampleBy.getTo()) && isStable(sampleBy.getOffset()) && isStable(sampleBy.getTimezone())
+                ? RESULT_STABLE : 0;
+    }
+
     private static int stability(LogicalPlan plan, boolean isParallelGroupByEnabled, IntHashSet readColumnIds) {
         return switch (plan) {
             case ScanPlan scan -> scan.getTableToken().isLiveView() ? 0 : SEQUENCE_STABLE;
@@ -1749,13 +1828,17 @@ public final class LogicalPlans {
             case LimitPlan limit -> isStable(limit.getLo()) && isStable(limit.getHi())
                     && stability(limit.getChild(), isParallelGroupByEnabled, readColumnIds) == SEQUENCE_STABLE ? SEQUENCE_STABLE : 0;
             case AggregatePlan aggregate -> groupingStability(aggregate, isParallelGroupByEnabled, readColumnIds);
+            case SampleByPlan sampleBy -> sampleByStability(sampleBy, isParallelGroupByEnabled, readColumnIds);
+            case FillPlan fill -> fillStability(fill, isParallelGroupByEnabled, readColumnIds);
+            case LatestByPlan latestBy ->
+                    stability(latestBy.getChild(), isParallelGroupByEnabled, readColumnIds) == SEQUENCE_STABLE ? RESULT_STABLE : 0;
+            case JoinPlan join -> joinStability(join, isParallelGroupByEnabled, readColumnIds);
             case WindowPlan window -> windowStability(window, isParallelGroupByEnabled, readColumnIds);
             case DistinctPlan distinct ->
                     stability(distinct.getChild(), isParallelGroupByEnabled, readColumnIds) & RESULT_STABLE;
             case SetOperationPlan operation -> stability(operation.getLeft(), isParallelGroupByEnabled, readColumnIds)
                     & stability(operation.getRight(), isParallelGroupByEnabled, readColumnIds);
-            case DomainReadPlan _, FillPlan _, HorizonJoinPlan _, JoinPlan _, LatestByPlan _, SampleByPlan _,
-                 SourceReadPlan _, WindowJoinPlan _ -> 0;
+            case DomainReadPlan _, HorizonJoinPlan _, SourceReadPlan _, WindowJoinPlan _ -> 0;
         };
     }
 

@@ -49,12 +49,17 @@ public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupB
     protected final SymbolFunction arg;
     private final NullIncludingSymbolTable.Slot staticSymbolTable = new NullIncludingSymbolTable.Slot();
     protected int valueIndex;
+    // The argument that minted the keys the map holds: this function's own, or the primary's for a
+    // shared instance, see initSharedFrom().
+    private SymbolFunction keyArg;
     // A view of its own: first(s) and last(s) would otherwise resolve through the one reader of
-    // column s and rebind each other's values inside nullif(first(s), last(s)) and alike.
+    // column s and rebind each other's values inside nullif(first(s), last(s)) and alike, and a
+    // shared instance would rebind the values its primary returns.
     private SymbolTable symbolTable;
 
     public FirstSymbolGroupByFunction(@NotNull SymbolFunction arg) {
         this.arg = arg;
+        this.keyArg = arg;
     }
 
     @Override
@@ -104,7 +109,7 @@ public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupB
     @Override
     public @Nullable StaticSymbolTable getStaticSymbolTable() {
         // Empty windows, empty aggregates and SAMPLE BY FILL(NULL) synthesize NULL even when the source has none.
-        return staticSymbolTable.getOrWrap(arg.getStaticSymbolTable());
+        return staticSymbolTable.getOrWrap(keyArg.getStaticSymbolTable());
     }
 
     @Override
@@ -125,11 +130,22 @@ public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupB
     @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         UnaryFunction.super.init(symbolTableSource, executionContext);
-        // A non-static argument never gets a view, so symbolTable stays null for it.
-        if (arg.isSymbolTableStatic() && !SymbolMapReaderImpl.isViewOfSameReader(symbolTable, arg.getStaticSymbolTable())) {
+        // A shared instance opens after its primary, so the primary's argument holds the keys of this execution.
+        if (keyArg.isSymbolTableStatic() ? !SymbolMapReaderImpl.isViewOfSameReader(symbolTable, keyArg.getStaticSymbolTable()) : keyArg != arg) {
             symbolTable = Misc.freeIfCloseable(symbolTable);
-            symbolTable = arg.newSymbolTable();
+            symbolTable = keyArg.newSymbolTable();
         }
+    }
+
+    /**
+     * The map holds the keys the primary's argument minted, which the shared instance's own argument resolves only
+     * while both read one static symbol table: a cast to SYMBOL mints keys in each instance. The shared instance
+     * therefore resolves them through the primary's argument.
+     */
+    @Override
+    public void initSharedFrom(GroupByFunction primary) {
+        GroupByFunction.super.initSharedFrom(primary);
+        keyArg = ((FirstSymbolGroupByFunction) primary).arg;
     }
 
     @Override
@@ -151,7 +167,7 @@ public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupB
 
     @Override
     public boolean isSymbolTableStatic() {
-        return arg.isSymbolTableStatic();
+        return keyArg.isSymbolTableStatic();
     }
 
     @Override
@@ -173,8 +189,8 @@ public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupB
     public @Nullable SymbolTable newSymbolTable() {
         // this implementation does not have its own symbol table
         // it fully relies on the argument
-        final SymbolTable table = arg.newSymbolTable();
-        return arg.isSymbolTableStatic() ? NullIncludingSymbolTable.wrapOwned(table, false) : table;
+        final SymbolTable table = keyArg.newSymbolTable();
+        return keyArg.isSymbolTableStatic() ? NullIncludingSymbolTable.wrapOwned(table, false) : table;
     }
 
     @Override
@@ -203,11 +219,11 @@ public class FirstSymbolGroupByFunction extends SymbolFunction implements GroupB
 
     @Override
     public CharSequence valueBOf(int key) {
-        return symbolTable != null ? symbolTable.valueBOf(key) : arg.valueBOf(key);
+        return symbolTable != null ? symbolTable.valueBOf(key) : keyArg.valueBOf(key);
     }
 
     @Override
     public CharSequence valueOf(int key) {
-        return symbolTable != null ? symbolTable.valueOf(key) : arg.valueOf(key);
+        return symbolTable != null ? symbolTable.valueOf(key) : keyArg.valueOf(key);
     }
 }

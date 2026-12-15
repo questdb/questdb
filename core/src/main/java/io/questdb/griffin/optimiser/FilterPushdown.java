@@ -49,6 +49,7 @@ import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanRewriter;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
@@ -76,6 +77,7 @@ import org.jetbrains.annotations.TestOnly;
  * decorrelation domain other consumers read, see {@link AggregatePlan#getReaderCount()}.
  */
 final class FilterPushdown implements OptimiserPass {
+    private static final int MOVED_CONJUNCT = Integer.MIN_VALUE;
     private static final int NULL_REJECTION_UNDECIDED = -1;
     private static final int OFFSET_LEAVES = 3;
     private static final ConjunctTest ORDER_INDEPENDENT_CONJUNCTS = LogicalPlans::isOrderIndependent;
@@ -95,6 +97,9 @@ final class FilterPushdown implements OptimiserPass {
     private final ObjList<BoundExpression> nullRejectingCopies = new ObjList<>();
     private final IntList nullRejectingCopySources = new IntList();
     private final NullRowEvaluator nullRowEvaluator = new NullRowEvaluator();
+    // by conjunct of tmpExpressions: the input that a conjunct staying above the join alone reads, else a negative
+    // value, MOVED_CONJUNCT for a conjunct that moves to an input
+    private final IntList stayingConjunctSources = new IntList();
     private final ObjList<BoundExpression> tmpExpressions;
     private final IntList transitiveFactNullRejections;
     private final IntList transitiveFactOrigins;
@@ -216,6 +221,7 @@ final class FilterPushdown implements OptimiserPass {
         nullRejectingCopied.clear();
         nullRejectingCopies.clear();
         nullRejectingCopySources.clear();
+        stayingConjunctSources.clear();
         pushedSetOperation = null;
         transitiveJoinStepCount = 0;
         unqualifiedStep = null;
@@ -609,19 +615,61 @@ final class FilterPushdown implements OptimiserPass {
     }
 
     /**
-     * Collects a copy of a conjunct that stays above the join because an outer step NULL-extends the one input it reads,
-     * for that input to filter its rows too: the conjunct drops the rows the outer steps NULL-extend, see
-     * {@link NullRowEvaluator#isNullRejecting}, so the rows the copy drops lose only the joined rows the conjunct drops.
-     * A conjunct the pass copied once stays above the join, where the pass visits it again, and gets no second copy.
+     * Collects a copy of the conjuncts of {@link #tmpExpressions} that stay above the join and read only the input at
+     * {@code source}, which an outer step NULL-extends, for that input to filter its rows too. The copy is the
+     * conjunction of the input's conjuncts from its first one, in their written order, for as long as each is
+     * order-independent and evaluates without failing on the row the outer steps NULL-extend, see
+     * {@link NullRowEvaluator#nullRowValue}, and the pass copies it only when one of them is false on that row. The
+     * copy evaluates a conjunct only where the input's conjuncts written before it hold, as the filter above the join
+     * does. A joined row the copy drops becomes a row the outer steps NULL-extend, on which the filter above the join
+     * evaluates its conjuncts in their written order until the input's first one that is false there drops it: the
+     * query keeps its rows. The pass makes no copy when a conjunct of that filter written before that one, whatever
+     * inputs it reads, may fail on such a row, so no conjunct fails on a row the copy NULL-extends. A run of conjuncts
+     * the pass copied once stays above the join, where the pass visits it again, and starts no second copy.
      */
-    private void collectNullRejectingCopy(BoundExpression conjunct, JoinPlan join, int lastInput) {
-        final int source = joinSourceOrdinal(conjunct, join);
-        if (source >= 0 && nullRejectingCopied.indexOf(conjunct) < 0 && LogicalPlans.isOrderIndependent(conjunct)
-                && LogicalPlans.canPushNullRejectingJoinFilter(join, source, lastInput) && nullRowEvaluator.isNullRejecting(conjunct)) {
-            nullRejectingCopied.add(conjunct);
-            nullRejectingCopies.add(context.getRewriter().copy(conjunct));
-            nullRejectingCopySources.add(source);
+    private void collectNullRejectingCopy(JoinPlan join, int source, int lastInput) throws SqlException {
+        if (!LogicalPlans.canPushNullRejectingJoinFilter(join, source, lastInput)) {
+            return;
         }
+        int end = 0;
+        int rejecting = -1;
+        boolean hasUncopied = false;
+        for (int n = tmpExpressions.size(); end < n; end++) {
+            if (stayingConjunctSources.getQuick(end) == source) {
+                final BoundExpression conjunct = tmpExpressions.getQuick(end);
+                if (!LogicalPlans.isOrderIndependent(conjunct)) {
+                    break;
+                }
+                final int value = nullRowEvaluator.nullRowValue(conjunct);
+                if (value == NullValue.MAY_FAIL) {
+                    break;
+                }
+                if (value == NullValue.FALSE && rejecting < 0) {
+                    rejecting = end;
+                }
+                hasUncopied |= nullRejectingCopied.indexOf(conjunct) < 0;
+            }
+        }
+        if (rejecting < 0 || !hasUncopied) {
+            return;
+        }
+        for (int i = 0; i < rejecting; i++) {
+            final int conjunctSource = stayingConjunctSources.getQuick(i);
+            if (conjunctSource != source && conjunctSource != MOVED_CONJUNCT
+                    && nullRowEvaluator.nullRowValue(tmpExpressions.getQuick(i)) == NullValue.MAY_FAIL) {
+                return;
+            }
+        }
+        BoundExpression copy = null;
+        for (int i = 0; i < end; i++) {
+            if (stayingConjunctSources.getQuick(i) == source) {
+                final BoundExpression conjunct = tmpExpressions.getQuick(i);
+                nullRejectingCopied.add(conjunct);
+                copy = context.getRewriter().combineConjunction(copy, context.getRewriter().copy(conjunct), conjunct.getPosition());
+            }
+        }
+        nullRejectingCopies.add(copy);
+        nullRejectingCopySources.add(source);
     }
 
     /**
@@ -660,11 +708,21 @@ final class FilterPushdown implements OptimiserPass {
         transitiveFactNullRejections.setAll(transitiveFacts.size(), NULL_REJECTION_UNDECIDED);
     }
 
-    private void deriveTransitiveFilter(BoundExpression predicate, int masterId, JoinInput slave, int keyIndex) throws SqlException {
+    /**
+     * Filters the input of {@code slave} by the fact over the master column of its key at {@code keyIndex}, moved to the
+     * key's slave column; {@code factIndex} is the fact's index for {@link #isNullRejectingFact(BoundExpression, int)}.
+     * A step that NULL-extends master rows by its ON residual, see {@link PlanToFactoryRules#isMasterNullKeyChecked},
+     * reads every row of its slave to decide which master rows whose keys hold the values of a NULL record it
+     * NULL-extends, so the filter may prune that slave only when the fact rejects NULL, which keeps no such master row.
+     */
+    private void deriveTransitiveFilter(BoundExpression predicate, int factIndex, int masterId, JoinInput slave, int keyIndex) throws SqlException {
         final int slaveId = slave.getKeys().getQuick(keyIndex).getSlaveColumnId();
         final ColumnExpression column = transitiveFilterColumn(predicate);
         final LogicalPlan target = slave.getInput();
         if (column == null || target == null || column.getColumnId() != masterId) {
+            return;
+        }
+        if (PlanToFactoryRules.isMasterNullKeyChecked(slave) && !isNullRejectingFact(predicate, factIndex)) {
             return;
         }
         final int index = target.getOutput().getColumnIndexById(slaveId);
@@ -706,7 +764,7 @@ final class FilterPushdown implements OptimiserPass {
             for (int k = 0, count = slave.getKeys().size(); k < count; k++) {
                 final int masterId = slave.getKeys().getQuick(k).getMasterColumnId();
                 if (pushedPredicate != null) {
-                    deriveTransitiveFilter(pushedPredicate, masterId, slave, k);
+                    deriveTransitiveFilter(pushedPredicate, -1, masterId, slave, k);
                 } else {
                     for (int f = 0, factCount = transitiveFacts.size(); f < factCount; f++) {
                         final BoundExpression fact = transitiveFacts.getQuick(f);
@@ -717,7 +775,7 @@ final class FilterPushdown implements OptimiserPass {
                             if (isInnerRegion || (origin < 0
                                     ? isTransitiveFactSafe(join, joinSourceOrdinal(column, join), isMasterNulled, fact, f)
                                     : isOnFactSafe(join, masterId, slave, origin, f))) {
-                                deriveTransitiveFilter(fact, masterId, slave, k);
+                                deriveTransitiveFilter(fact, f, masterId, slave, k);
                             }
                             break;
                         }
@@ -801,6 +859,14 @@ final class FilterPushdown implements OptimiserPass {
     }
 
     /**
+     * Whether the fact rejects NULL, see {@link NullRowEvaluator#isNullRejecting}: {@code factIndex} is its index among
+     * those {@link #collectTransitiveFacts} collected, see {@link #isNullRejectingFact(int)}, or -1 for a pushed predicate.
+     */
+    private boolean isNullRejectingFact(BoundExpression fact, int factIndex) {
+        return factIndex < 0 ? nullRowEvaluator.isNullRejecting(fact) : isNullRejectingFact(factIndex);
+    }
+
+    /**
      * Whether the transitive fact at {@code factIndex} of those {@link #collectTransitiveFacts} collected rejects NULL,
      * see {@link NullRowEvaluator#isNullRejecting}, which the pass decides once per fact.
      */
@@ -850,7 +916,7 @@ final class FilterPushdown implements OptimiserPass {
             return false;
         }
         if (isMasterNulled) {
-            return factIndex < 0 ? nullRowEvaluator.isNullRejecting(fact) : isNullRejectingFact(factIndex);
+            return isNullRejectingFact(fact, factIndex);
         }
         return LogicalPlans.canPushJoinFilter(join, source, join.getOrderedInputs().size() - 1);
     }
@@ -1376,15 +1442,18 @@ final class FilterPushdown implements OptimiserPass {
         final int base = joinConjunctTargets.size();
         final int copyBase = nullRejectingCopies.size();
         tmpExpressions.clear();
+        stayingConjunctSources.clear();
         LogicalPlans.collectConjuncts(predicate, tmpExpressions);
         for (int i = 0, n = tmpExpressions.size(); i < n; i++) {
             final BoundExpression conjunct = tmpExpressions.getQuick(i);
             final int target = joinConjunctTarget(conjunct, join, lastInput);
             joinConjunctTargets.add(target);
-            if (target < 0) {
-                collectNullRejectingCopy(conjunct, join, lastInput);
-            }
+            stayingConjunctSources.add(target < 0 ? joinSourceOrdinal(conjunct, join) : MOVED_CONJUNCT);
         }
+        for (int i = 0, n = join.getInputs().size(); i < n; i++) {
+            collectNullRejectingCopy(join, i, lastInput);
+        }
+        stayingConjunctSources.clear();
         tmpExpressions.clear();
         final BoundExpression residual = selectJoinConjuncts(predicate, base, -1);
         for (int i = 0, n = join.getInputs().size(); i < n; i++) {

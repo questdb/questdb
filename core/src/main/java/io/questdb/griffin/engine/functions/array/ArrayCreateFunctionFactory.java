@@ -45,9 +45,9 @@ import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.constants.ArrayConstant;
 import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.ConstantValue;
 import io.questdb.griffin.plan.logical.FunctionExpression;
-import io.questdb.std.DoubleList;
+import io.questdb.std.FiberLocal;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -59,27 +59,7 @@ import static io.questdb.cairo.ColumnType.commonWideningType;
 import static io.questdb.cairo.ColumnType.decodeArrayElementType;
 
 public class ArrayCreateFunctionFactory implements FunctionFactory {
-
-    /**
-     * Reads the value of an ARRAY[] literal from its bound form, as the array its function builds holds it: the length
-     * of each dimension into {@code shape} and the elements, in row-major order, into {@code elements}, each as
-     * {@link Function#getDouble} reads it, see {@link ConstantExpression#getDouble}, which fails as it does on text that
-     * is no number. The ARRAY[] literal reads as the empty array of one dimension. Returns false when the bound form
-     * does not tell the value: an element is neither a constant nor such a literal, or two sub-arrays have different
-     * lengths, which the function rejects.
-     */
-    public static boolean readBoundValue(BoundExpression expression, IntList shape, DoubleList elements) {
-        shape.clear();
-        elements.clear();
-        if (!(expression instanceof FunctionExpression call) || !isCreateCall(call)) {
-            return false;
-        }
-        if (call.getArgumentCount() == 0) {
-            shape.add(0);
-            return true;
-        }
-        return readBoundElements(call, 0, shape, elements);
-    }
+    private static final FiberLocal<BoundShapes> tlBoundShapes = new FiberLocal<>(BoundShapes::new);
 
     @Override
     public @Nullable BoundExpression bindCall(
@@ -90,6 +70,7 @@ public class ArrayCreateFunctionFactory implements FunctionFactory {
             BindCallContext bindContext
     ) throws SqlException {
         validateBoundArgsAndResolveType(args, argPositions, bindContext);
+        checkBoundShapes(args, argPositions, bindContext);
         return null;
     }
 
@@ -113,7 +94,13 @@ public class ArrayCreateFunctionFactory implements FunctionFactory {
             if (!ColumnType.isArray(typeI)) {
                 return ColumnType.UNDEFINED;
             }
-            commonElemType = commonWideningType(commonElemType, decodeArrayElementType(typeI));
+            // an empty sub-array of no element type, ARRAY[], takes the type of the others
+            final int elemTypeI = decodeArrayElementType(typeI);
+            if (commonElemType == ColumnType.UNDEFINED) {
+                commonElemType = elemTypeI;
+            } else if (elemTypeI != ColumnType.UNDEFINED) {
+                commonElemType = commonWideningType(commonElemType, elemTypeI);
+            }
         }
         return ColumnType.encodeArrayType(ColumnType.tagOf(commonElemType), nestedDims + 1);
     }
@@ -247,6 +234,43 @@ public class ArrayCreateFunctionFactory implements FunctionFactory {
         return validateBoundArgsAndResolveType(args, argPositions, bindContext);
     }
 
+    /**
+     * Reports what building the array of constant sub-arrays reports when their shapes differ, see
+     * {@link ArrayFunctionArrayFunction#getArray}: the function folds to a constant, which reads the array, so it fails
+     * at the first sub-array whose shape is not the first one's, unless a NULL sub-array comes first and makes the
+     * array NULL. It reads the shapes the binder knows, see {@link BoundShapes#read}, and stops at a sub-array whose
+     * shape it does not know or that is NULL, as the first one that differs may be that one.
+     */
+    private static void checkBoundShapes(
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final int n = args == null ? 0 : args.size();
+        if (n < 2 || !ColumnType.isArray(args.getQuick(0).getDataType())) {
+            return;
+        }
+        for (int i = 0; i < n; i++) {
+            if (!args.getQuick(i).isConstant()) {
+                return;
+            }
+        }
+        final BoundShapes shapes = tlBoundShapes.get();
+        final IntList shape0 = shapes.at(0);
+        if (!shapes.read(args.getQuick(0), shape0, 2, bindContext)) {
+            return;
+        }
+        final IntList shapeI = shapes.at(1);
+        for (int i = 1; i < n; i++) {
+            if (!shapes.read(args.getQuick(i), shapeI, 2, bindContext)) {
+                return;
+            }
+            if (!shapeI.equals(shape0)) {
+                throw SqlException.$(argPositions.getQuick(i), "array shapes don't match");
+            }
+        }
+    }
+
     private static int functionArrayFlatLen(BoundExpression expr) {
         if (expr instanceof FunctionExpression call && !call.isConstant() && isCreateCall(call)) {
             final int n = call.getArgumentCount();
@@ -272,31 +296,6 @@ public class ArrayCreateFunctionFactory implements FunctionFactory {
 
     private static boolean isCreateCall(FunctionExpression call) {
         return call.getOverload().getFactory() instanceof ArrayCreateFunctionFactory;
-    }
-
-    // The binder rejects a literal that mixes sub-arrays and other elements, sub-arrays of different dimensions, or an
-    // element of a type ConstantExpression.getDouble() does not read, see validateElemType(); one whose sub-arrays are
-    // all empty has no element type.
-    private static boolean readBoundElements(FunctionExpression call, int dim, IntList shape, DoubleList elements) {
-        final int n = call.getArgumentCount();
-        if (dim == shape.size()) {
-            shape.add(n);
-        } else if (shape.getQuick(dim) != n) {
-            return false;
-        }
-        for (int i = 0; i < n; i++) {
-            final BoundExpression element = call.argumentAt(i);
-            if (element instanceof FunctionExpression subArray && isCreateCall(subArray)) {
-                if (!readBoundElements(subArray, dim + 1, shape, elements)) {
-                    return false;
-                }
-            } else if (element instanceof ConstantExpression constant) {
-                elements.add(constant.getDouble());
-            } else {
-                return false;
-            }
-        }
-        return true;
     }
 
     private int validateBoundArgsAndResolveType(
@@ -388,6 +387,61 @@ public class ArrayCreateFunctionFactory implements FunctionFactory {
         }
     }
 
+    /**
+     * The shapes of constant arrays that {@link #checkBoundShapes} reads, a list of the length of each dimension.
+     */
+    private static class BoundShapes {
+        // the shapes read at each depth of the sub-arrays
+        private final ObjList<IntList> shapes = new ObjList<>();
+        private final ConstantValue value = new ConstantValue();
+
+        IntList at(int depth) {
+            while (shapes.size() <= depth) {
+                shapes.add(new IntList());
+            }
+            final IntList shape = shapes.getQuick(depth);
+            shape.clear();
+            return shape;
+        }
+
+        /**
+         * Appends the shape of a constant array to {@code sink}: of an ARRAY[] literal, its length and the shape of its
+         * sub-arrays, which the binder checks as it binds the literal, see {@link #checkBoundShapes}, and of any other
+         * constant array, the shape of the value the binder reads, see {@link BindCallContext#readConstantValue}.
+         * Returns false when it does not know the shape of the array or of one of its sub-arrays: the binder reads no
+         * value or a NULL.
+         */
+        boolean read(BoundExpression array, IntList sink, int depth, BindCallContext bindContext) throws SqlException {
+            sink.clear();
+            return append(array, sink, depth, bindContext);
+        }
+
+        private boolean append(BoundExpression array, IntList sink, int depth, BindCallContext bindContext) throws SqlException {
+            if (array instanceof FunctionExpression call && isCreateCall(call)) {
+                final int n = call.getArgumentCount();
+                sink.add(n);
+                if (n == 0 || !ColumnType.isArray(call.argumentAt(0).getDataType())) {
+                    return true;
+                }
+                final IntList subShape = at(depth);
+                for (int i = 1; i < n; i++) {
+                    subShape.clear();
+                    if (!append(call.argumentAt(i), subShape, depth + 1, bindContext)) {
+                        return false;
+                    }
+                }
+                return append(call.argumentAt(0), sink, depth + 1, bindContext);
+            }
+            if (!bindContext.readConstantValue(array, value) || value.isNull()) {
+                return false;
+            }
+            for (int d = 0, m = value.getDimCount(); d < m; d++) {
+                sink.add(value.getDimLen(d));
+            }
+            return true;
+        }
+    }
+
     private static class ArrayFunctionArrayFunction extends ArrayFunction implements MultiArgFunction {
         private final @NotNull IntList argPositions;
         private final @NotNull ObjList<Function> args;
@@ -429,9 +483,21 @@ public class ArrayCreateFunctionFactory implements FunctionFactory {
             MultiArgFunction.super.close();
         }
 
+        /**
+         * Builds the array of the sub-arrays, or a NULL array at the first NULL sub-array: a NULL array has no shape,
+         * and an array operator over a NULL array returns NULL.
+         */
         @Override
         public ArrayView getArray(Record rec) {
             final ArrayView array0 = args.getQuick(0).getArray(rec);
+            if (array0.isNull()) {
+                arrayOut.ofNull();
+                return arrayOut;
+            }
+            if (arrayOut.getType() != type) {
+                // a NULL row wiped the type and the shape
+                arrayOut.setType(type);
+            }
             final short type0 = array0.getElemType();
             final short outType = arrayOut.getElemType();
             if (type0 != ColumnType.UNDEFINED && type0 != outType) {
@@ -450,6 +516,10 @@ public class ArrayCreateFunctionFactory implements FunctionFactory {
             array0.appendDataToMem(memA);
             for (int n = args.size(), i = 1; i < n; i++) {
                 final ArrayView arrayI = args.getQuick(i).getArray(rec);
+                if (arrayI.isNull()) {
+                    arrayOut.ofNull();
+                    return arrayOut;
+                }
                 final int argPosI = argPositions.getQuick(i);
                 for (int dim = 0; dim < dims; dim++) {
                     if (arrayI.getDimLen(dim) != arrayOut.getDimLen(dim + 1)) {

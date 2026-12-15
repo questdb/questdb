@@ -25,6 +25,7 @@
 package io.questdb.test.griffin.engine.functions.conditional;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.ImplicitCastException;
@@ -1962,8 +1963,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                 final String sql = "SELECT CASE " + row[0] + " WHEN " + row[1] + " THEN 1 WHEN " + row[2] + " THEN 2 END FROM t";
                 assertQuery(sql).noLeakCheck().fails(sql.lastIndexOf(" WHEN ") + 6 + Integer.parseInt(row[3]), "duplicate branch");
             }
-            // The switch reports the first key equal to an earlier one. The binder reads the keys up
-            // to one whose value it does not know, so it does not report a later key first.
+            // the switch reports the first key equal to an earlier one, as the binder does
             final String[][] caseAndFirstDuplicate = {
                     {"CASE a WHEN ARRAY[1.0] THEN 1 WHEN '{1.0}'::double[] THEN 2 WHEN ARRAY[1.0] THEN 3 END", "::double[]"},
                     {"CASE a2 WHEN ARRAY[[1.0]] THEN 1 WHEN ARRAY['{1.0}'::double[]] THEN 2 WHEN ARRAY[[1.0]] THEN 3 END", "['{1.0}'"},
@@ -1976,10 +1976,9 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                 final String sql = "SELECT " + row[0] + " FROM t";
                 assertQuery(sql).noLeakCheck().fails(sql.indexOf(row[1]), "duplicate branch");
             }
-            // nor does it read an array of sub-arrays of different lengths, which the switch fails to build
-            assertQuery("SELECT CASE a2 WHEN ARRAY[[1.0], [2.0, 3.0]] THEN 1 WHEN ARRAY[[1.0], [2.0]] THEN 2 END FROM t")
-                    .noLeakCheck()
-                    .failsWith("array shapes don't match");
+            // an array of sub-arrays of different lengths fails where it is built, before the switch
+            final String ragged = "SELECT CASE a2 WHEN ARRAY[[1.0], [2.0, 3.0]] THEN 1 WHEN ARRAY[[1.0], [2.0]] THEN 2 END FROM t";
+            assertQuery(ragged).noLeakCheck().fails(ragged.indexOf("[2.0, 3.0]"), "array shapes don't match");
         });
     }
 
@@ -1989,9 +1988,9 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
         // switch does: it reports the errors that building the switch reports, and only those. The
         // function parser builds the switch without the binder, and shows what building it reports.
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t (u UUID, l LONG256, g GEOHASH(3c), d DECIMAL(10,2), ts TIMESTAMP, l128 LONG128, a DOUBLE[], a2 DOUBLE[][], b BINARY)");
+            execute("CREATE TABLE t (u UUID, l LONG256, g GEOHASH(3c), d DECIMAL(10,2), ts TIMESTAMP, l128 LONG128, a DOUBLE[], a2 DOUBLE[][], a3 DOUBLE[][][], b BINARY)");
             // the operand, the keys before the last separated by ' | ', the last key, where in it the
-            // error points: a cast at its '::', an array at its '[', and the error
+            // error points: a cast at its '::', an operator at itself, an array at its '[', and the error
             final String[][] operandKeysAndError = {
                     {"u", "'11111111-1111-1111-1111-111111111111'", "'11111111-1111-1111-1111-111111111111'::varchar", "38", "duplicate branch"},
                     {"u", "'11111111-1111-1111-1111-111111111111'", "1", "0", "type mismatch [expected=UUID, actual=INT]"},
@@ -2024,7 +2023,35 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                     {"a + $1", "ARRAY[[1.0]]", "ARRAY[[1.0]]", "5", "duplicate branch"},
                     {"a2", "ARRAY[[1.0], [2.0]]", "ARRAY[ARRAY[1.0], ARRAY[2.0]]", "5", "duplicate branch"},
                     // a BINARY that is not NULL equals no NULL key
-                    {"b", "NULL | from_base64('AQI=')", "NULL", "0", "duplicate branch"}
+                    {"b", "NULL | from_base64('AQI=')", "NULL", "0", "duplicate branch"},
+                    // array and BINARY keys that are casts or expressions
+                    {"a", "'{1.0, 2.0}'::double[]", "ARRAY[1.0, 2.0]", "5", "duplicate branch"},
+                    {"a", "ARRAY[1.0, 2.0]", "'{1.0, 2.0}'::double[]", "12", "duplicate branch"},
+                    {"a", "'{3.0}'::double[] | ARRAY[1.0]", "ARRAY[1.0]", "5", "duplicate branch"},
+                    {"a", "ARRAY[1.0] * 2", "ARRAY[2.0]", "5", "duplicate branch"},
+                    {"a", "ARRAY[]", "'{}'::double[]", "4", "duplicate branch"},
+                    {"a", "'{NaN}'::double[]", "ARRAY[NULL::double]", "5", "duplicate branch"},
+                    {"a2", "'{{1.0}, {2.0}}'::double[][]", "ARRAY[[1.0], [2.0]]", "5", "duplicate branch"},
+                    {"a2", "ARRAY[[1.0, 2.0]]", "transpose(ARRAY[[1.0], [2.0]])", "0", "duplicate branch"},
+                    {"b", "from_base64('AQI=')", "from_base64('AQI=')", "0", "duplicate branch"},
+                    {"b", "from_base64('AQID') | from_base64('AQI=')", "from_base64('AQI=')", "0", "duplicate branch"},
+                    {"b", "from_base64('')", "from_base64('')", "0", "duplicate branch"},
+                    // = finds a NULL array equal to every other NULL one
+                    {"a", "'{abc}'::double[]", "'{abc}'::double[]", "7", "duplicate branch"},
+                    {"a", "NULL::double[]", "'{abc}'::double[]", "7", "duplicate branch"},
+                    {"a", "'{abc}'::double[] | ARRAY[1.0]", "NULL", "0", "duplicate branch"},
+                    {"a", "'{abc}'::double[] | ARRAY[1.0]", "ARRAY[1.0]", "5", "duplicate branch"},
+                    // an array of sub-arrays of different shapes fails at the first sub-array whose shape is not the first one's
+                    {"a2", "ARRAY[[1.0]]", "ARRAY[[1.0, 2.0], [3.0]]", "18", "array shapes don't match"},
+                    {"a2", "ARRAY[[1.0]]", "ARRAY[[1, 2.0], [true]]", "16", "array shapes don't match"},
+                    {"a2", "ARRAY[[1.0]]", "ARRAY['{1.0, 2.0}'::double[], '{3.0}'::double[]]", "37", "array shapes don't match"},
+                    {"a3", "ARRAY[[[1.0]]]", "ARRAY[[[1.0], [2.0]], [[3.0]]]", "22", "array shapes don't match"},
+                    {"a3", "ARRAY[[[1.0]]]", "ARRAY[[[1.0]], [[2.0, 3.0]]]", "15", "array shapes don't match"},
+                    {"a3", "ARRAY[[[1.0]]]", "ARRAY[[[1.0], [2.0, 3.0]]]", "14", "array shapes don't match"},
+                    {"a2", "ARRAY[[1.0]]", "ARRAY[[1.0], []]", "13", "array shapes don't match"},
+                    {"a2", "ARRAY[[1.0]]", "ARRAY[[], [1.0]]", "10", "array shapes don't match"},
+                    // an array with a NULL sub-array is NULL
+                    {"a2", "NULL", "ARRAY[[1.0], NULL::double[]]", "5", "duplicate branch"}
             };
             final GenericRecordMetadata metadata = new GenericRecordMetadata();
             metadata.add(new TableColumnMetadata("u", ColumnType.UUID));
@@ -2035,6 +2062,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
             metadata.add(new TableColumnMetadata("l128", ColumnType.LONG128));
             metadata.add(new TableColumnMetadata("a", ColumnType.encodeArrayType(ColumnType.DOUBLE, 1)));
             metadata.add(new TableColumnMetadata("a2", ColumnType.encodeArrayType(ColumnType.DOUBLE, 2)));
+            metadata.add(new TableColumnMetadata("a3", ColumnType.encodeArrayType(ColumnType.DOUBLE, 3)));
             metadata.add(new TableColumnMetadata("b", ColumnType.BINARY));
             // keys that = finds unequal, of which the binder reports none
             final String[][] operandAndKeys = {
@@ -2044,7 +2072,20 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                     {"a", "NULL", "ARRAY[]"},
                     {"a", "ARRAY[[1.0]]", "ARRAY[[1.0]]"},
                     {"a + $1", "ARRAY[1.0]", "ARRAY[[1.0]]"},
-                    {"a2", "ARRAY[[1.0, 2.0]]", "ARRAY[[1.0], [2.0]]"}
+                    {"a2", "ARRAY[[1.0, 2.0]]", "ARRAY[[1.0], [2.0]]"},
+                    {"a", "'{0.3}'::double[]", "'{0.3000001}'::double[]"},
+                    {"a", "'{1.0}'::double[]", "ARRAY[1.0, 1.0]"},
+                    {"a", "ARRAY[1.0] * 2", "ARRAY[1.0]"},
+                    {"a2", "'{{1.0, 2.0}}'::double[][]", "'{{1.0}, {2.0}}'::double[][]"},
+                    // = compares a transposed array element by element, which NULL equals nothing
+                    {"a2", "ARRAY[[NULL::double]]", "transpose(ARRAY[[NULL::double]])"},
+                    {"a2", "transpose(ARRAY[[NULL::double]])", "ARRAY[[NULL::double]]"},
+                    {"b", "from_base64('AQI=')", "from_base64('AQID')"},
+                    {"b", "from_base64('AQI=')", "from_base64('AQM=')"},
+                    {"b", "NULL", "from_base64('AQI=')"},
+                    {"b", "NULL", "from_base64('')"},
+                    {"a", "'{abc}'::double[]", "ARRAY[1.0]"},
+                    {"a", "'{abc}'::double[]", "ARRAY[]"}
             };
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 for (String[] row : operandKeysAndError) {
@@ -2091,6 +2132,22 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                 parseFunction(compiler, nullOperand, xMetadata).close();
                 assertSwitchFails(compiler, failingCase, xMetadata, failingCase.indexOf("'sp'"), "string is too short to cast to chosen GEOHASH precision [len=2, precision=15]");
             }
+            // the same keys in a filter that does not fold, and in the projection
+            execute("CREATE TABLE t2 (a DOUBLE[], a2 DOUBLE[][], b BINARY)");
+            execute("INSERT INTO t2 VALUES (ARRAY[2.0], ARRAY[[1.0, 2.0]], from_base64('AQI=')), (ARRAY[1.0], ARRAY[[1.0], [2.0]], from_base64('AQID'))");
+            assertQuery("""
+                    SELECT CASE a WHEN '{1.0}'::double[] THEN 1 WHEN ARRAY[1.0] * 2 THEN 2 END k,
+                        CASE b WHEN from_base64('AQID') THEN 1 WHEN from_base64('AQI=') THEN 2 END kb,
+                        CASE a2 WHEN transpose(ARRAY[[1.0], [2.0]]) THEN 1 WHEN ARRAY['{1.0}'::double[], '{2.0}'::double[]] THEN 2 END k2
+                    FROM t2
+                    WHERE CASE a WHEN '{1.0}'::double[] THEN false WHEN ARRAY[1.0] * 2 THEN true END
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("switch(a,'{1.0}'::DOUBLE[],false,ARRAY[1.0]*2,true,false)")
+                    .returns("""
+                            k\tkb\tk2
+                            2\t2\t1
+                            """);
         });
     }
 
@@ -4646,7 +4703,7 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
         try {
             parseFunction(compiler, expression, metadata).close();
             Assert.fail(expression);
-        } catch (SqlException e) {
+        } catch (SqlException | CairoException e) {
             Assert.assertEquals(expression, position, e.getPosition());
             TestUtils.assertContains(e.getFlyweightMessage(), message);
         }

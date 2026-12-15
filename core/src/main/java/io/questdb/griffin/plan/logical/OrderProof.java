@@ -68,6 +68,14 @@ public final class OrderProof implements Mutable {
     }
 
     /**
+     * The steps the facts read so far rely on, which {@link #pin} fixes the master side of.
+     */
+    public ObjList<JoinInput> getSteps() {
+        assert isOpen : "order proof is not open";
+        return steps;
+    }
+
+    /**
      * Starts the proof of the next decision, which must find the last one ended.
      */
     public OrderProof open() {

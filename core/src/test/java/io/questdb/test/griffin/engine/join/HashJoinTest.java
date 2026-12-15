@@ -2617,6 +2617,23 @@ public class HashJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testHashOuterJoinNullKeyGateHonorsCircuitBreaker() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (k INT, x INT)");
+            execute("CREATE TABLE b (k INT, x INT)");
+            execute("CREATE TABLE c (k INT, x INT)");
+            execute("INSERT INTO a VALUES (1, 1), (NULL, 999)");
+            execute("INSERT INTO b VALUES (1, 10)");
+            execute("INSERT INTO b SELECT (x + 1)::INT, 2 FROM long_sequence(200)");
+            execute("INSERT INTO c VALUES (1, 0)");
+
+            final String sql = "SELECT a.k, a.x, b.x FROM a LEFT JOIN b ON a.x < b.x JOIN c ON a.k = c.k AND b.k = c.k";
+            assertCircuitBreakerTripsOnSecondRow(sql, false, "Null key gate", 1);
+            assertCircuitBreakerTripsOnSecondRow(sql, true, "Null key gate", 1);
+        });
+    }
+
+    @Test
     public void testHashOuterJoinMatchNullKeyRowsHonorsCircuitBreaker() throws Exception {
         // RIGHT and FULL JOIN NULL-extended BY_ON_RESIDUAL with NullKeyMatch.PER_PAIR walk the
         // slave NULL-key chain inside HashOuterJoinNullKeys.matchNullKeyRows() on each master row.
@@ -2630,11 +2647,12 @@ public class HashJoinTest extends AbstractCairoTest {
             // Row 1 matches on k = 1 after the hash build; row 2 also matches on k = 2 (or k = 1
             // via UNION ALL for FULL JOIN), so without circuit-breaker checks inside matchNullKeyRows
             // the 2nd hasNext() would return true after <= 5 breaker calls instead of tripping.
+            // The NULL key of c keeps the NULL key gate from skipping the walk.
             execute("INSERT INTO a VALUES (1, 1), (2, 2)");
             execute("INSERT INTO a_one VALUES (1, 1)");
             execute("INSERT INTO b VALUES (1, 10), (2, 10)");
             execute("INSERT INTO b SELECT CAST(NULL AS INT), 0 FROM long_sequence(200)");
-            execute("INSERT INTO c VALUES (1, 0), (2, 0)");
+            execute("INSERT INTO c VALUES (1, 0), (2, 0), (NULL, 0)");
 
             final String rightSql = "SELECT a.k, a.x, b.x FROM a RIGHT JOIN b ON a.x < b.x JOIN c ON a.k = c.k AND b.k = c.k";
             assertCircuitBreakerTripsOnSecondRow(rightSql, false, "Hash Right Outer Join Light\n");
@@ -2653,6 +2671,15 @@ public class HashJoinTest extends AbstractCairoTest {
             boolean fullFatJoins,
             String expectedPlanFragment
     ) throws Exception {
+        assertCircuitBreakerTripsOnSecondRow(sql, fullFatJoins, expectedPlanFragment, 10);
+    }
+
+    private static void assertCircuitBreakerTripsOnSecondRow(
+            String sql,
+            boolean fullFatJoins,
+            String expectedPlanFragment,
+            long tripAfter
+    ) throws Exception {
         final TripAfterCircuitBreaker breaker = new TripAfterCircuitBreaker();
         try (
                 SqlCompiler compiler = engine.getSqlCompiler();
@@ -2664,7 +2691,7 @@ public class HashJoinTest extends AbstractCairoTest {
                 TestUtils.assertContains(planText(factory), expectedPlanFragment);
                 try (RecordCursor cursor = factory.getCursor(ctx)) {
                     Assert.assertTrue("first row must match after build phase", cursor.hasNext());
-                    breaker.tripAfter(10);
+                    breaker.tripAfter(tripAfter);
                     try {
                         cursor.hasNext();
                         Assert.fail("expected circuit breaker to trip during null-key scan");

@@ -26,6 +26,7 @@ package io.questdb.griffin.plan.logical;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
+import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.model.IntervalSearch;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.std.IntList;
@@ -40,13 +41,20 @@ import io.questdb.std.Uuid;
  * the row a join NULL-extends: a column reads the NULL of its type, see {@link #ofNullColumn}, a constant reads its
  * value, and a call reads the value its factory declares over the values of its arguments, see
  * {@link io.questdb.griffin.FunctionFactory#getNullArgumentValue}. A predicate whose value is {@link #FALSE} drops that
- * row.
+ * row. A value whose evaluation may fail, see {@link #MAY_FAIL}, makes the call that reads it fail too.
  */
 public final class NullValue {
     /**
      * The value is false.
      */
     public static final int FALSE = 3;
+    /**
+     * Evaluating the value may fail, as the conversion of an argument to the type a parameter or a comparison reads it
+     * as fails: a CHAR read as a number parses the digit it spells and fails for any other character, the character
+     * zero it holds in place of NULL included.
+     * A call that reads such a value may fail too, whatever its factory declares over the values of its arguments.
+     */
+    public static final int MAY_FAIL = 5;
     /**
      * A value that is not NULL, of a type that has a NULL.
      */
@@ -86,6 +94,9 @@ public final class NullValue {
      * both are NULL or both are the same boolean, false when exactly one is NULL or they are different booleans.
      */
     public static int equality(int left, int right) {
+        if (left == MAY_FAIL || right == MAY_FAIL) {
+            return MAY_FAIL;
+        }
         if (left == UNKNOWN || right == UNKNOWN) {
             return UNKNOWN;
         }
@@ -152,6 +163,9 @@ public final class NullValue {
             final int element = argument instanceof ConstantExpression constant && constant.getIntervalSearch() != null
                     ? ofIntervalSearch(constant.getIntervalSearch())
                     : ofArgument(argument, argValues.getQuick(i), elementType);
+            if (element == MAY_FAIL) {
+                return MAY_FAIL;
+            }
             if (element == NULL) {
                 return TRUE;
             }
@@ -255,7 +269,12 @@ public final class NullValue {
      * NULL satisfies: false when either is NULL.
      */
     public static int ordering(ObjList<BoundExpression> args, IntList argValues, short type) {
-        return readAs(args.getQuick(0), argValues.getQuick(0), type) == NULL || readAs(args.getQuick(1), argValues.getQuick(1), type) == NULL ? FALSE : UNKNOWN;
+        final int left = readAs(args.getQuick(0), argValues.getQuick(0), type);
+        final int right = readAs(args.getQuick(1), argValues.getQuick(1), type);
+        if (left == MAY_FAIL || right == MAY_FAIL) {
+            return MAY_FAIL;
+        }
+        return left == NULL || right == NULL ? FALSE : UNKNOWN;
     }
 
     /**
@@ -263,11 +282,15 @@ public final class NullValue {
      * SHORT parameter, of a type without a NULL, reads NULL as zero, while a function may treat a NULL it reads as
      * BOOLEAN apart from false, and a NULL read as CHAR is the character zero, see {@link #of}, so their values are
      * unknown. A value that is not NULL stays so only through a conversion that keeps every value, such as an INT read
-     * as a LONG or a STRING read as a VARCHAR; text parsed as another type, for one, may read as NULL.
+     * as a LONG or a STRING read as a VARCHAR; text parsed as another type, for one, may read as NULL. A CHAR read as a
+     * number may fail, see {@link #MAY_FAIL}.
      */
     private static int asParameter(int value, int argumentType, int parameterType) {
         final short argumentTag = ColumnType.tagOf(argumentType);
         final short parameterTag = ColumnType.tagOf(parameterType);
+        if (isCharReadAsNumber(argumentTag, parameterTag)) {
+            return MAY_FAIL;
+        }
         if (value == NULL) {
             return switch (parameterTag) {
                 case ColumnType.BYTE, ColumnType.SHORT -> NOT_NULL;
@@ -280,6 +303,13 @@ public final class NullValue {
 
     private static boolean isBoolean(int value) {
         return value == TRUE || value == FALSE;
+    }
+
+    private static boolean isCharReadAsNumber(short from, short to) {
+        return from == ColumnType.CHAR && switch (to) {
+            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE -> true;
+            default -> false;
+        };
     }
 
     private static boolean isSameType(int argumentType, short parameterTag) {
@@ -307,6 +337,9 @@ public final class NullValue {
     }
 
     private static int negatedOrdering(int left, int right) {
+        if (left == MAY_FAIL || right == MAY_FAIL) {
+            return MAY_FAIL;
+        }
         if (left == NULL && right == NULL) {
             return TRUE;
         }
@@ -315,19 +348,21 @@ public final class NullValue {
 
     /**
      * The value of a constant read as {@code type}: its own value as its own type, the NULL of the type for the NULL
-     * literal, see {@link #asParameter}, and otherwise the value of the implicit conversion to the type, see
-     * {@link #ofConversion}, which is unknown when the conversion fails; text that is not NULL may parse to NULL, so a
-     * constant of another type does not keep its own value. The type is that of a parameter when {@code isParameter}
-     * holds and that of a comparison otherwise, and the two read two kinds of constant apart: a parameter reads a CHAR
-     * as {@link #asParameter} says, where a comparison parses the digit it spells, and a parameter reads a constant
-     * through a conversion this class does not model as {@link #asParameter} says, where a comparison reads it as
-     * unknown.
+     * literal, see {@link #asParameter}, a CHAR read as a number the digit it spells, see {@link #ofDigit}, and
+     * otherwise the value of the implicit conversion to the type, see {@link #ofConversion}, which is unknown when the
+     * conversion fails; text that is not NULL may parse to NULL, so a constant of another type does not keep its own
+     * value. The type is that of a parameter when {@code isParameter} holds and that of a comparison otherwise, and
+     * the two read two kinds of constant apart: a parameter reads a CHAR it reads as no number, and a constant through
+     * a conversion this class does not model, as {@link #asParameter} says, where a comparison reads them as unknown.
      */
     private static int ofConstant(ConstantExpression constant, int type, boolean isParameter) {
         final int value = of(constant);
         final int constantType = constant.getDataType();
         final short constantTag = ColumnType.tagOf(constantType);
         final short tag = ColumnType.tagOf(type);
+        if (isCharReadAsNumber(constantTag, tag)) {
+            return ofDigit(constant.getCharValue(), tag);
+        }
         if (isSameType(constantType, tag) || constantTag == ColumnType.NULL || (isParameter && constantTag == ColumnType.CHAR)) {
             return asParameter(value, constantType, type);
         }
@@ -399,6 +434,18 @@ public final class NullValue {
         };
     }
 
+    /**
+     * The value of a CHAR read as a number of {@code tag}: the digit it spells, and a failure for any other character.
+     */
+    private static int ofDigit(char value, short tag) {
+        try {
+            SqlUtil.implicitCastCharAsType(value, tag);
+            return NOT_NULL;
+        } catch (ImplicitCastException e) {
+            return MAY_FAIL;
+        }
+    }
+
     private static int ofDouble(double value) {
         if (Double.isNaN(value)) {
             return NULL;
@@ -451,9 +498,12 @@ public final class NullValue {
      * {@link ColumnType#UNDEFINED}.
      */
     private static int readAs(BoundExpression argument, int value, int type) {
-        if (type != ColumnType.UNDEFINED && argument instanceof ConstantExpression constant) {
+        if (type == ColumnType.UNDEFINED) {
+            return value;
+        }
+        if (argument instanceof ConstantExpression constant) {
             return ofConstant(constant, type, false);
         }
-        return value;
+        return isCharReadAsNumber(ColumnType.tagOf(argument.getDataType()), ColumnType.tagOf(type)) ? MAY_FAIL : value;
     }
 }

@@ -227,9 +227,10 @@ public final class JoinGraphBuilder implements Mutable {
 
     /**
      * Merges the collected equalities that key one input on one column and returns whether the join semantics admit
-     * an order: the edges they impose whatever the keys are acyclic. Keys each outer input on the equalities a later
-     * INNER input implies for it, see {@link #addImpliedKeys}, and drops the ordering constraints that others imply,
-     * see {@link #reduceOrderingConstraints}.
+     * an order: the edges they impose whatever the keys are acyclic. Orders each temporal step ahead of the RIGHT and
+     * FULL inputs before it where it can, see {@link #orderTemporalStepsAhead}, keys each outer input on the equalities
+     * a later INNER input implies for it, see {@link #addImpliedKeys}, and drops the ordering constraints that others
+     * imply, see {@link #reduceOrderingConstraints}.
      */
     boolean prepare() {
         requireCollecting();
@@ -246,6 +247,7 @@ public final class JoinGraphBuilder implements Mutable {
         if (JoinGraph.sortTopologically(semanticEdges, count, children, inCounts, ready, semanticEdges) < count) {
             return false;
         }
+        orderTemporalStepsAhead();
         addImpliedKeys();
         reduceOrderingConstraints();
         return true;
@@ -482,6 +484,39 @@ public final class JoinGraphBuilder implements Mutable {
             }
         }
         return result;
+    }
+
+    /**
+     * Orders each temporal step ahead of the first RIGHT, FULL or SPLICE input before it, which every later one joins
+     * after, when all of those inputs are late inputs, see {@link #addLateInput}, and the edges the join semantics
+     * impose order the step after none of them. Such an input drops the designated timestamp of the join's master,
+     * which the step reads, and an ASOF or LT step keeps each row of its master once, so it commutes with the input.
+     * Binding orders a SPLICE step, which NULL-extends its master, after every input before it. A join that
+     * designates its own timestamp keeps it across those inputs.
+     */
+    private void orderTemporalStepsAhead() {
+        if (join.hasExplicitTimestamp()) {
+            return;
+        }
+        final IntList lateInputs = graph.getLateInputs();
+        for (int step = 2, n = joinTypes.size(); step < n; step++) {
+            if (!joinTypes.getQuick(step).isTemporal()) {
+                continue;
+            }
+            int firstOuter = -1;
+            boolean isMovable = true;
+            for (int outer = 1; isMovable && outer < step; outer++) {
+                if (joinTypes.getQuick(outer).isMasterNulling()) {
+                    firstOuter = firstOuter < 0 ? outer : firstOuter;
+                    isMovable = lateInputs.contains(outer) && !waitsFor(step, outer);
+                }
+            }
+            if (isMovable && firstOuter > 0) {
+                graph.getOrderingConstraints().add(step);
+                graph.getOrderingConstraints().add(firstOuter);
+                link(step, firstOuter);
+            }
+        }
     }
 
     /**

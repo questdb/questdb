@@ -26,6 +26,7 @@ package io.questdb.griffin;
 
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.ConstantValue;
 import io.questdb.std.IntList;
 
 /**
@@ -66,4 +67,13 @@ public interface BindCallContext {
     default ConstantExpression nullConstant(int columnType, int position) {
         return nextConstant().ofNullOfType(columnType, position);
     }
+
+    /**
+     * Reads into {@code sink} the value of {@code expression}, a constant of an array or BINARY type that the binder
+     * holds as a call because a {@link ConstantExpression} holds no such value, see {@link ConstantValue}: the binder
+     * builds the function code generation builds for the expression, reads it and closes it, so it fails where building
+     * or reading the function fails. Returns false when it reads no value, and reads none of an expression that reads a
+     * column, a bind variable or a sub-query, even one the binder finds constant.
+     */
+    boolean readConstantValue(BoundExpression expression, ConstantValue sink) throws SqlException;
 }

@@ -165,9 +165,11 @@ final class OuterJoinCarriers implements Mutable {
 
     /**
      * Keys a deferred input on the carriers of the outer columns it maps; {@code isOutsideDomain} limits the keys
-     * to the outer columns WHERE equalities map.
+     * to the outer columns WHERE equalities map. When a WHERE equality maps the outer column to a column of the
+     * input itself, no key can join the input on it: the input's post-join filter keeps the rows whose mapped
+     * column equals that carrier, as the dropped equality did.
      */
-    private void keyDeferred(JoinInput input, int base, int deferredBase, boolean isOutsideDomain) {
+    private void keyDeferred(JoinPlan join, JoinInput input, int base, int deferredBase, boolean isOutsideDomain) throws SqlException {
         for (int i = deferredBase, n = keys.deferredMark(); i < n; i++) {
             if (keys.deferredInputAt(i) != input) {
                 continue;
@@ -177,8 +179,17 @@ final class OuterJoinCarriers implements Mutable {
                 continue;
             }
             final int carrierId = carrierOf(outerId, base);
-            if (carrierId > -1 && input.getSourceOutput().getColumnIndexById(carrierId) < 0) {
-                addCarrierKey(input, carrierId, keys.deferredColumnIdAt(i), ctx.outerRefName(outerId));
+            assert carrierId > -1 : "outer column has no carrier";
+            final int columnId = keys.deferredColumnIdAt(i);
+            if (input.getSourceOutput().getColumnIndexById(carrierId) < 0) {
+                addCarrierKey(input, carrierId, columnId, ctx.outerRefName(outerId));
+            } else {
+                final int position = input.getPosition();
+                final OutputSchema output = join.getOutput();
+                final BoundExpression equality = context.bindCall("=", position, ctx.column(output, carrierId, position),
+                        ctx.column(output, columnId, position), output);
+                final BoundExpression filter = input.getPostJoinFilter();
+                input.setPostJoinFilter(filter == null ? equality : context.getRewriter().combineConjunction(filter, equality, position));
             }
         }
     }
@@ -348,14 +359,14 @@ final class OuterJoinCarriers implements Mutable {
             if (p < from || !type.isMasterNulling()) {
                 remap(step, carrierIds, base, p < last);
                 keys.keyOuterConditions(join, step);
-                keyDeferred(step, base, deferredBase, false);
+                keyDeferred(join, step, base, deferredBase, false);
                 p++;
                 continue;
             }
             final boolean isFull = type.isSlaveNulling();
             final boolean isMarked = isFullNext(steps, p + 1, last);
             cross(join, step, deferredBase, !isFull && isMarked, position);
-            keyDeferred(step, base, deferredBase, true);
+            keyDeferred(join, step, base, deferredBase, true);
             if (carrierIds.size() > 0 && carrierIds.getQuick(0) > -1) {
                 for (int i = 0, n = outerIds.size(); i < n; i++) {
                     addCarrierKey(step, carrierIds.getQuick(i), slaveIds.getQuick(i), ctx.outerRefName(outerIds.getQuick(i)));
@@ -391,7 +402,7 @@ final class OuterJoinCarriers implements Mutable {
                 carrierIds.addAll(slaveIds);
             }
             for (int i = Math.max(last + 1, 1), n = steps.size(); i < n; i++) {
-                keyDeferred(steps.getQuick(i), base, deferredBase, false);
+                keyDeferred(join, steps.getQuick(i), base, deferredBase, false);
             }
             join.addMissingInputColumns();
         }

@@ -1206,10 +1206,13 @@ final class OperatorPlanning implements Mutable {
     /**
      * Decides whether the GROUP BY streams, see {@link AggregatePlan#getStreamKeyIndex()}, and records it. A GROUP BY
      * keeps its map when its consumer bounds a sort by one LONG column, or a TIMESTAMP column other than the stream
-     * key, by a top-K count: the long top-K of the map scans the map in place. A stream GROUP BY scans its input
-     * backward for a consumer that requests the key descending, which only the parallel one can, and pins the steps the
-     * order of its key relies on, see {@link OrderProof#pin}. A consumer that reads its rows again or by row id reads a copy
-     * of them, see {@link RowCopyPlanning#copyRows}.
+     * key, by a top-K count: the long top-K of the map scans the map in place. It keeps its map too when the order of its
+     * key relies on a hash join that would hash its master, or choose at execution, if no consumer read that order, see
+     * {@link JoinOperatorPlanning#isBuildSideKept}: hashing the larger input costs more than streaming saves. A stream
+     * GROUP BY scans its input backward for a consumer that requests the key descending, which only the parallel one can,
+     * and pins the steps the order of its key relies on, see {@link OrderProof#pin}, for as long as the row counts of
+     * their tables keep the choice, see {@link JoinOperatorPlanning#keepBuildSides}. A consumer that reads its rows again
+     * or by row id reads a copy of them, see {@link RowCopyPlanning#copyRows}.
      */
     private void planStream(AggregatePlan aggregate, LogicalPlan base) throws SqlException {
         final OrderProof proof = this.proof.open();
@@ -1219,7 +1222,8 @@ final class OperatorPlanning implements Mutable {
         final int topKColumnId = aggregate.getRequestedTopKColumnId();
         final LimitPlan topK = aggregate.getRequestedTopK();
         if (keyIndex < 0 || topK != null && isTopKCount(topK.getLo(), topK.getHi()) && isLongTopKColumn(aggregate.getOutput(), topKColumnId)
-                && (topKColumnId != keyColumnId || aggregate.getOutput().getColumnType(keyIndex) == ColumnType.LONG)) {
+                && (topKColumnId != keyColumnId || aggregate.getOutput().getColumnType(keyIndex) == ColumnType.LONG)
+                || !joinPlanning.isBuildSideKept(proof)) {
             proof.drop();
             aggregate.setStreaming(-1, false);
             return;
@@ -1228,6 +1232,7 @@ final class OperatorPlanning implements Mutable {
         final boolean isBackward = requestedColumnId == keyColumnId && aggregate.getRequestedDirection() == SortDirection.DESCENDING
                 && algorithm.isParallel();
         aggregate.setStreaming(keyIndex, isBackward);
+        joinPlanning.keepBuildSides(proof);
         proof.pin();
     }
 

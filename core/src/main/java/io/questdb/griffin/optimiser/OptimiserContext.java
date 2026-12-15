@@ -35,6 +35,7 @@ import io.questdb.griffin.engine.join.NullRecordFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.DomainReadPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.JoinInput;
@@ -142,16 +143,17 @@ final class OptimiserContext implements Mutable {
 
     /**
      * Binds the predicate that the column of {@code output} holds the value a NULL record reads for its type, see
-     * {@link NullRecordFactory}: {@code = NULL}, the parser's spelling of {@code IS NULL}, or, for a type with no NULL
-     * sentinel, see {@link ColumnType#isNoNullSentinelFixedType}, {@code =} its NULL constant, false or 0, which
-     * {@code = NULL} never matches.
+     * {@link NullRecordFactory}: {@code = NULL}, the parser's spelling of {@code IS NULL}, whose NULL is a literal as
+     * the parser's is, see {@link ConstantExpression#isLiteral}, or, for a type with no NULL sentinel, see
+     * {@link ColumnType#isNoNullSentinelFixedType}, {@code =} its NULL constant, false or 0, which {@code = NULL} never
+     * matches.
      */
     BoundExpression bindNullValueCheck(int columnId, OutputSchema output, int position) throws SqlException {
         final ColumnExpression column = column(output, columnId, position);
         final int type = column.getDataType();
         return bindCall("=", position, column, ColumnType.isNoNullSentinelFixedType(type)
                 ? planNodes.constants.next().ofNullOfType(type, position)
-                : planNodes.constants.next().ofNull(position), output);
+                : planNodes.constants.next().ofNull(position).markLiteral(), output);
     }
 
     /**

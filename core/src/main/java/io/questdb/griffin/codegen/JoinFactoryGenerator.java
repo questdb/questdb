@@ -116,6 +116,7 @@ import io.questdb.griffin.plan.logical.JoinKey;
 import io.questdb.griffin.plan.logical.JoinKind;
 import io.questdb.griffin.plan.logical.JoinNullExtension;
 import io.questdb.griffin.plan.logical.JoinPlan;
+import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.NullKeyMatch;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
@@ -499,6 +500,27 @@ final class JoinFactoryGenerator implements Mutable {
         );
     }
 
+    /**
+     * Builds the NULL key gate of the step, see {@link JoinInput#getNullKeyGate}: the input of its gate step built
+     * again, as a source read builds its source again, see {@link io.questdb.griffin.plan.logical.ReadPlan.Algorithm#REGENERATED},
+     * and filtered by the gate as operator planning decided, see {@link JoinInput#getNullKeyGateAlgorithm}.
+     */
+    private RecordCursorFactory generateNullKeyGate(GenerationFrame frame, JoinInput step, SqlExecutionContext executionContext) throws SqlException {
+        final LogicalPlan input = step.getNullKeyGateStep().getInput();
+        final BoundExpression gate = step.getNullKeyGate();
+        final int placementLo = frame.placementMark();
+        final RecordCursorFactory base = codeGenerator.generate(frame, input, executionContext);
+        final Function filter;
+        try {
+            filter = functionInstantiator.instantiate(gate, input.getOutput(), base.getMetadata(), executionContext);
+        } catch (Throwable th) {
+            Misc.free(base, th);
+            throw th;
+        }
+        return filterGenerator.generate(frame, gate, input.getOutput(), base, filter, placementLo, executionContext,
+                step.getNullKeyGateAlgorithm(), step.isNullKeyGateJitEligible(), null, false);
+    }
+
     private boolean isWindowJoinVectorized(WindowJoinPlan plan, int stepIndex, ObjList<GroupByFunction> groupByFunctions, int splitIndex) {
         final WindowJoinStep step = plan.getSteps().getQuick(stepIndex);
         final ObjList<FunctionExpression> aggregates = step.getAggregates();
@@ -679,6 +701,7 @@ final class JoinFactoryGenerator implements Mutable {
             Function filter,
             @Nullable Function nullKeyCheck,
             @Nullable Function slaveNullKeyCheck,
+            @Nullable RecordCursorFactory nullKeyGate,
             Plannable context
     ) {
         final JoinKind joinType = step.getJoinType();
@@ -688,6 +711,7 @@ final class JoinFactoryGenerator implements Mutable {
         frame.own(metadata);
         frame.own(slaveNullKeyCheck);
         frame.own(nullKeyCheck);
+        frame.own(nullKeyGate);
         frame.own(filter);
         try {
             final RecordMetadata masterMetadata = master.getMetadata();
@@ -702,6 +726,7 @@ final class JoinFactoryGenerator implements Mutable {
             final int[] slaveSymbolKeyCols = joinKeys.slaveSymbolKeys;
             final int masterColumnCount = masterMetadata.getColumnCount();
             assert step.getNullExtension() == JoinNullExtension.BY_KEYS || filter != null : "outer join NULL-extended by its ON residual has none";
+            assert nullKeyGate == null || filter != null && joinType.isOuter() : "NULL key gate of a join that consults none";
 
             assert joinType != JoinKind.OUTER_CROSS : "OUTER CROSS join has a join key";
             if (step.getAlgorithm() == JoinInput.Algorithm.LIGHT_HASH) {
@@ -756,6 +781,7 @@ final class JoinFactoryGenerator implements Mutable {
                             nullKeyCheck,
                             slaveNullKeyCheck,
                             nullKeyMatch,
+                            nullKeyGate,
                             step.getBuildSide()
                     );
                 }
@@ -829,7 +855,8 @@ final class JoinFactoryGenerator implements Mutable {
                         slaveSymbolKeyCols,
                         step.getNullExtension(),
                         nullKeyCheck,
-                        nullKeyMatch
+                        nullKeyMatch,
+                        nullKeyGate
                 );
             }
 
@@ -1050,9 +1077,10 @@ final class JoinFactoryGenerator implements Mutable {
                     frame.untrack(mark, master);
                     master = frame.own(frame.emptied(placementLo, slavePlacementLo, master));
                 }
+                final RecordCursorFactory nullKeyGate = step.getNullKeyGate() != null ? frame.own(generateNullKeyGate(frame, step, executionContext)) : null;
                 final Plannable condition = createCondition(step);
                 frame.commitResources(mark);
-                joined = createHashJoin(frame, metadata, master, slave, step, joinFilter, nullKeyCheck, slaveNullKeyCheck, condition);
+                joined = createHashJoin(frame, metadata, master, slave, step, joinFilter, nullKeyCheck, slaveNullKeyCheck, nullKeyGate, condition);
             }
         } catch (Throwable th) {
             frame.releaseResources(mark, th);

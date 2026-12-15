@@ -27,6 +27,7 @@ package io.questdb.test.griffin;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
@@ -2114,6 +2115,149 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testStreamGroupByKeepsJoinBuildSide() throws Exception {
+        assertMemoryLeak(() -> {
+            createStreamJoinTables();
+            // s holds fewer rows than f, so the join hashes s, which loses the order of s the GROUP BY would stream by
+            assertQuery("SELECT timestamp_floor('1d', s.ts) t, count() n, sum(f.v) v, sum(d.w) w FROM s JOIN f ON f.k = s.k"
+                    + " LEFT JOIN d ON d.k = s.k GROUP BY t ORDER BY t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("t")
+                    .withPlan("""
+                            Encode sort light
+                              keys: [t]
+                                GroupBy vectorized: false
+                                  keys: [t]
+                                  values: [count(*),sum(f.v),sum(d.w)]
+                                    Hash Left Outer Join Light
+                                      condition: d.k=s.k
+                                        Hash Join Light
+                                          condition: f.k=s.k
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: f
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: s
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: d
+                            """)
+                    .returns("""
+                            t\tn\tv\tw
+                            1970-01-01T00:00:00.000000Z\t32\t768\t320
+                            1970-01-02T00:00:00.000000Z\t16\t376\t320
+                            """);
+            assertQuery("SELECT s.ts, count() n, sum(f.v) v FROM s JOIN f ON f.k = s.k LEFT JOIN d ON d.k = s.k SAMPLE BY 1d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .withPlanNotContaining("Stream")
+                    .returns("""
+                            ts\tn\tv
+                            1970-01-01T00:00:00.000000Z\t32\t768
+                            1970-01-02T00:00:00.000000Z\t16\t376
+                            """);
+            // d holds fewer rows than f, so the join hashes d in the order of f whether or not the GROUP BY streams
+            final String streamed = """
+                    t\tn\tv\tw
+                    1970-01-01T00:00:00.000000Z\t16\t200\t240
+                    1970-01-02T00:00:00.000000Z\t16\t584\t240
+                    """;
+            assertQuery("SELECT timestamp_floor('1d', f.ts) t, count() n, sum(f.v) v, sum(d.w) w FROM f JOIN d ON d.k = f.k"
+                    + " LEFT JOIN d e ON e.k = f.k GROUP BY t ORDER BY t")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("t")
+                    .withPlan("""
+                            Stream Group By
+                              keys: [t]
+                              keyFunctions: [timestamp_floor('day',f.ts)]
+                              values: [count(*),sum(f.v),sum(d.w)]
+                                Hash Left Outer Join Light
+                                  condition: e.k=f.k
+                                    Hash Join Light
+                                      condition: d.k=f.k
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: f
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: d
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: d
+                            """)
+                    .returns(streamed);
+            // a filter leaves the rows of f unknown, so the join picks its build side at execution
+            assertQuery("SELECT timestamp_floor('1d', f.ts) t, count() n, sum(f.v) v, sum(d.w) w FROM (SELECT * FROM f WHERE v > 0) f"
+                    + " JOIN d ON d.k = f.k LEFT JOIN d e ON e.k = f.k GROUP BY t ORDER BY t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("t")
+                    .withPlanNotContaining("Stream")
+                    .returns(streamed);
+            // a LEFT join hashes its slave however many rows it holds, so nothing is pinned for the GROUP BY to stream
+            sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
+            try {
+                assertQuery("SELECT timestamp_floor('1d', s.ts) t, count() n, sum(f.v) v FROM s LEFT JOIN f ON f.k = s.k GROUP BY t ORDER BY t")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("t")
+                        .withPlanContaining("Stream Group By", "Hash Left Outer Join Light")
+                        .returns("""
+                                t\tn\tv
+                                1970-01-01T00:00:00.000000Z\t32\t768
+                                1970-01-02T00:00:00.000000Z\t16\t376
+                                """);
+            } finally {
+                sqlExecutionContext.setParallelHashJoinGroupByEnabled(configuration.isSqlParallelHashJoinGroupByEnabled());
+            }
+            assertQuery("SELECT timestamp_floor('1d', ts) t, count() n, sum(v) v FROM (SELECT * FROM f LATEST ON ts PARTITION BY k) GROUP BY t ORDER BY t")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("t")
+                    .withPlanContaining("Stream Group By", "LatestBy")
+                    .returns("""
+                            t\tn\tv
+                            1970-01-02T00:00:00.000000Z\t3\t141
+                            """);
+        });
+    }
+
+    @Test
+    public void testStreamGroupByRecompilesOnceItsJoinWouldHashTheMaster() throws Exception {
+        assertMemoryLeak(() -> {
+            createStreamJoinTables();
+            final String sql = "SELECT timestamp_floor('1d', f.ts) t, count() n, sum(f.v) v FROM f JOIN d ON d.k = f.k LEFT JOIN s ON s.k = -f.k - 1"
+                    + " GROUP BY t ORDER BY t";
+            final String rows = """
+                    t\tn\tv
+                    1970-01-01T00:00:00.000000Z\t16\t200
+                    1970-01-02T00:00:00.000000Z\t16\t584
+                    """;
+            try (RecordCursorFactory factory = select(sql)) {
+                // the scans keep the pinned build of d while d holds at most the 48 rows of f
+                assertQuery(sql).noLeakCheck().noRandomAccess().timestamp("t").withPlanContaining("Stream Group By").returns(rows);
+                execute("INSERT INTO d SELECT (100 + x)::INT, x FROM long_sequence(46)");
+                assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().timestamp("t").returns(rows);
+                execute("INSERT INTO d VALUES (200, 1)");
+                try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
+                    Assert.fail("a plan that pins the larger input as the build must ask for a recompile");
+                } catch (TableReferenceOutOfDateException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "row count has changed [table=d]");
+                }
+            }
+            assertQuery(sql).noLeakCheck().expectSize().timestamp("t").withPlanNotContaining("Stream").returns(rows);
+        });
+    }
+
+    @Test
     public void testSubQueryOrderUnderAggregateAtAnyDepth() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x (ts TIMESTAMP, k SYMBOL, a LONG, b LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -3054,6 +3198,21 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     ('S', 1, 'a', '2024-01-01T00:00:00.000000Z'),
                     ('T', 2, 'b', '2024-01-01T00:30:00.000000Z'),
                     ('S', 3, 'c', '2024-01-01T02:00:00.000000Z')
+                """);
+    }
+
+    // f holds an hourly row over two days, v from 1 to 48 and k = v % 3; d matches two of the three keys of f, and s reads
+    // two keys of f.
+    private static void createStreamJoinTables() throws Exception {
+        execute("CREATE TABLE f AS (SELECT ((x - 1) * 3_600_000_000L)::TIMESTAMP ts, (x % 3)::INT k, x v FROM long_sequence(48)) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE d (k INT, w LONG)");
+        execute("INSERT INTO d VALUES (0, 10), (1, 20)");
+        execute("CREATE TABLE s (ts TIMESTAMP, k INT) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO s VALUES
+                    ('1970-01-01T00:00:00.000000Z', 1),
+                    ('1970-01-01T12:00:00.000000Z', 2),
+                    ('1970-01-02T00:00:00.000000Z', 1)
                 """);
     }
 

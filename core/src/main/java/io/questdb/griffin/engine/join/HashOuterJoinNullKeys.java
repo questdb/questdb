@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.join;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.RecordIdSink;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.map.Map;
@@ -31,10 +32,15 @@ import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinNullExtension;
 import io.questdb.griffin.plan.logical.NullKeyMatch;
+import io.questdb.std.Misc;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -49,6 +55,12 @@ import org.jetbrains.annotations.Nullable;
  * A FULL join that hashes its master, see {@link #setMasterHashed}, probes it with the slave rows, which take the
  * place of the master rows above: the NULL key check of the slave, see {@link JoinInput#getSlaveNullKeyCheck}, tells a
  * probed row whose keys are all NULL, and the NULL key matches of the two inputs trade places.
+ * <p>
+ * The NULL key gate of the join, see {@link JoinInput#getNullKeyGate}, yields the rows of the input of a later INNER
+ * join that hold the values of a NULL record in their keys on the key columns of this join. When it yields none, the
+ * later join drops every row this join NULL-extends, so this join NULL-extends none and seeks none. The join opens
+ * the cursor of the gate when it opens its own, so that the gate reads the rows the later join reads, and asks it for
+ * a row once per execution, when it first meets a row it might NULL-extend.
  */
 final class HashOuterJoinNullKeys {
     private final SlaveChains chains;
@@ -57,11 +69,16 @@ final class HashOuterJoinNullKeys {
     private final RecordSink masterSink;
     private final JoinNullExtension nullExtension;
     private final @Nullable Function nullKeyCheck;
+    private final @Nullable RecordCursorFactory nullKeyGate;
     private final @Nullable NullKeyMatch nullKeyMatch;
     private final @Nullable Function slaveNullKeyCheck;
+    private SqlExecutionCircuitBreaker circuitBreaker;
+    private @Nullable RecordCursor gateCursor;
+    private boolean hasGateRow;
     private boolean hasMasterRow;
     private boolean hasNullKeyChain;
     private boolean hasPassingSlaveRow;
+    private boolean isGateSought;
     private boolean isMasterHashed;
     private boolean isPassingSlaveRowSought;
     private boolean isPerHashedRow;
@@ -77,8 +94,10 @@ final class HashOuterJoinNullKeys {
             JoinNullExtension nullExtension,
             @Nullable Function nullKeyCheck,
             @Nullable Function slaveNullKeyCheck,
-            @Nullable NullKeyMatch nullKeyMatch
+            @Nullable NullKeyMatch nullKeyMatch,
+            @Nullable RecordCursorFactory nullKeyGate
     ) {
+        assert nullKeyGate == null || nullExtension == JoinNullExtension.BY_ON_RESIDUAL : "NULL key gate of a join its keys NULL-extend";
         this.chains = chains;
         this.filter = filter;
         this.joinKeyMap = joinKeyMap;
@@ -87,16 +106,8 @@ final class HashOuterJoinNullKeys {
         this.nullKeyCheck = nullKeyCheck;
         this.slaveNullKeyCheck = slaveNullKeyCheck;
         this.nullKeyMatch = nullKeyMatch;
+        this.nullKeyGate = nullKeyGate;
         setMasterHashed(false);
-    }
-
-    /**
-     * Starts an execution, whose rows the join reads anew: forgets whether the master has a row and whether a slave row
-     * passes the ON residual.
-     */
-    void clear() {
-        hasMasterRow = false;
-        isPassingSlaveRowSought = false;
     }
 
     /**
@@ -110,12 +121,28 @@ final class HashOuterJoinNullKeys {
             final MapKey key = joinKeyMap.withKey();
             key.put(masterNullRecord, masterSink);
             final MapValue value = key.findValue();
-            if (value != null) {
+            if (value != null && hasGateRow()) {
                 hasNullKeyChain = true;
                 nullKeyChainHead = chains.chainHead(value);
                 nullKeyRowsToMatch = isPerHashedRow ? 0 : chains.chainSize(value);
             }
         }
+    }
+
+    /**
+     * Whether the cursor of the NULL key gate, see {@link JoinInput#getNullKeyGate}, has a row in this execution; true
+     * for a join without one. The join asks the cursor once per execution and stops at its first row.
+     */
+    private boolean hasGateRow() {
+        if (gateCursor == null) {
+            return true;
+        }
+        if (!isGateSought) {
+            circuitBreaker.statefulThrowExceptionIfTripped();
+            hasGateRow = gateCursor.hasNext();
+            isGateSought = true;
+        }
+        return hasGateRow;
     }
 
     /**
@@ -132,7 +159,7 @@ final class HashOuterJoinNullKeys {
         }
         final Function nullKeyCheck = isMasterHashed ? slaveNullKeyCheck : this.nullKeyCheck;
         assert nullKeyCheck != null : "outer join NULL-extended by its ON residual has no NULL key check of its probed rows";
-        if (!nullKeyCheck.getBool(masterRecord)) {
+        if (!nullKeyCheck.getBool(masterRecord) || !hasGateRow()) {
             return true;
         }
         if (isPerProbedRow) {
@@ -203,6 +230,32 @@ final class HashOuterJoinNullKeys {
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * Closes the cursor of the NULL key gate, see {@link #of}, as the cursor of the join closes; returns
+     * {@code failure} with any failure of the close added.
+     */
+    Throwable closeGateBestEffort(Throwable failure) {
+        final RecordCursor cursor = gateCursor;
+        gateCursor = null;
+        return Misc.freeBestEffort(failure, cursor);
+    }
+
+    /**
+     * Starts an execution under {@code executionContext}, whose rows the join reads anew: forgets whether the master
+     * has a row, whether a slave row passes the ON residual and whether the NULL key gate yields a row, and opens the
+     * cursor of the gate, which {@link #closeGateBestEffort} closes.
+     */
+    void of(SqlExecutionContext executionContext) throws SqlException {
+        circuitBreaker = executionContext.getCircuitBreaker();
+        hasMasterRow = false;
+        isGateSought = false;
+        isPassingSlaveRowSought = false;
+        CairoException.rethrowCleanupFailure(closeGateBestEffort(null));
+        if (nullKeyGate != null) {
+            gateCursor = nullKeyGate.getCursor(executionContext);
         }
     }
 

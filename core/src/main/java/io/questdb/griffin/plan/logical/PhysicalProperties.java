@@ -766,6 +766,15 @@ public final class PhysicalProperties {
     }
 
     /**
+     * The table the factory the join step joins to its master reports, see {@link #tableToken}: the factory under the
+     * filter the step steals from its input, or the factory of its input.
+     */
+    public static TableToken slaveTableToken(JoinInput step) {
+        return step.getAlgorithm() == JoinInput.Algorithm.TEMPORAL_STOLEN_FILTER
+                ? stolenFilterLeafTableToken(PlanToFactoryRules.temporalStolenFilter(step.getInput())) : tableToken(step.getInput());
+    }
+
+    /**
      * Whether the factory of the plan's own operator, without the copy its consumer may read, see
      * {@link LogicalPlan#getOutputCopy()}, serves shared cursors.
      */

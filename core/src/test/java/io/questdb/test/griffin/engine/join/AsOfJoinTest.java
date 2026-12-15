@@ -7333,6 +7333,71 @@ public class AsOfJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSelfJoinOnSymbolKeyOfFilteredSlave() throws Exception {
+        // The join steals the filter of its slave, and reads the slave's own table through any selection over it.
+        assertMemoryLeak(() -> {
+            final String ddl = " (v INT, k SYMBOL, other SYMBOL, t2 TIMESTAMP, ts #TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY";
+            executeWithRewriteTimestamp("CREATE TABLE m" + ddl, leftTableTimestampType.getTypeName());
+            executeWithRewriteTimestamp("CREATE TABLE m_copy" + ddl, leftTableTimestampType.getTypeName());
+            execute("""
+                    INSERT INTO m VALUES
+                        (1, 'a', 'b', '2024-01-01', '2024-01-01T00'),
+                        (2, 'b', 'a', '2024-01-05', '2024-01-01T01'),
+                        (3, null, 'a', '2024-01-05', '2024-01-01T02'),
+                        (4, 'a', null, '2024-01-05', '2024-01-01T03'),
+                        (5, 'c', 'a', '2024-01-01', '2024-01-01T04'),
+                        (6, null, null, '2024-01-01', '2024-01-02T05'),
+                        (7, 'b', 'c', '2024-01-05', '2024-01-02T06'),
+                        (8, 'a', 'a', '2024-01-01', '2024-01-02T07')
+                    """);
+            execute("INSERT INTO m_copy SELECT * FROM m");
+            assertQuery("SELECT m.v, s.v v2 FROM m ASOF JOIN (SELECT * FROM m WHERE t2 > '2024-01-03') s ON (k)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            v\tv2
+                            1\tnull
+                            2\t2
+                            3\t3
+                            4\t4
+                            5\tnull
+                            6\t3
+                            7\t7
+                            8\t4
+                            """);
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "2024-01-03");
+            final String[][] slaves = {
+                    {"#T", "k"},
+                    {"#T", "other"},
+                    {"(SELECT * FROM #T)", "k"},
+                    {"(SELECT * FROM #T WHERE v > 2)", "k"},
+                    {"(SELECT * FROM #T WHERE k != 'b')", "k"},
+                    {"(SELECT * FROM #T WHERE t2 > '2024-01-03')", "k"},
+                    {"(SELECT * FROM #T WHERE t2 > $1)", "k"},
+                    {"(SELECT * FROM #T WHERE t2 > '2024-01-03')", "other"},
+                    {"(SELECT v, ts, k FROM #T WHERE t2 > '2024-01-03')", "k"},
+                    {"(SELECT v, k AS kk, ts FROM #T WHERE t2 > '2024-01-03')", "kk"},
+                    {"(SELECT v, other AS k, k AS other, ts FROM #T WHERE t2 > '2024-01-03')", "k"},
+                    {"(SELECT v, other AS k, k AS other, ts FROM #T WHERE t2 > '2024-01-03')", "other"},
+            };
+            final String[] joins = {
+                    " m ASOF JOIN ", " m LT JOIN ", " m SPLICE JOIN "
+            };
+            final String[] hints = {"", "/*+ asof_linear(m s) */ ", "/*+ asof_index(m s) */ ", "/*+ asof_memoized(m s) */ ", "/*+ asof_dense(m s) */ "};
+            for (String join : joins) {
+                for (String hint : join.contains("ASOF") ? hints : new String[]{""}) {
+                    for (String[] slave : slaves) {
+                        final String sql = "SELECT " + hint + "m.v, m.k, s.v v2 FROM m" + join + slave[0] + " s ON m.k = s." + slave[1];
+                        assertSqlCursors(sql.replace("#T", "m_copy"), sql.replace("#T", "m"));
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testSelfJoinOnSymbolKeyOfOneColumn() throws Exception {
         assertMemoryLeak(() -> {
             createSelfJoinSymbolTables();

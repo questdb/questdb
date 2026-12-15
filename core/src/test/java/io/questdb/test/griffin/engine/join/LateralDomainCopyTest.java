@@ -298,13 +298,14 @@ public class LateralDomainCopyTest extends AbstractCairoTest {
                             3\t100.0\t2
                             3\t200.0\t1
                             """);
-            // the domain of l reads columns of m and q, so it reads the join of both; m holds a join with no LATERAL
-            // step, so the domain copies it
+            // the domain of l reads columns of m and q, so it reads the join of both; m limits a join, whose row order
+            // no plan property proves, so a copy of m might hold other rows, and the domain reads the rows of m that the
+            // master materializes instead
             assertQuery("SELECT m.k, q.px, l.c FROM (SELECT t.k, u.y FROM t JOIN u ON t.k = u.k LIMIT 10) m CROSS JOIN q"
                     + " CROSS JOIN LATERAL (SELECT count() c FROM u WHERE u.y > m.y / 10 + q.px * 5) l ORDER BY m.k, q.px")
                     .noLeakCheck()
                     .withPlanContaining("__qdb_outer_ref__")
-                    .withPlanNotContaining("(Shared)")
+                    .withPlanContaining("Materialize\n", "(Shared)\n", "source: m\n")
                     .returns("""
                             k\tpx\tc
                             1\t10.0\t2
@@ -373,6 +374,117 @@ public class LateralDomainCopyTest extends AbstractCairoTest {
                             2024-01-01T00:00:00.000000Z\t1
                             2024-01-01T00:00:02.000000Z\t1
                             2024-01-01T00:00:06.000000Z\t0
+                            """);
+        });
+    }
+
+    @Test
+    public void testDomainCopiesResultStableInputs() throws Exception {
+        // the domain of l reads columns of m and q, so it reads the join of both; m yields the same rows on every
+        // evaluation, so the domain copies it, unless m joins by timestamp, which depends on the order of its rows
+        assertMemoryLeak(() -> {
+            createTables();
+            assertQuery("SELECT m.k, q.px, l.c FROM (SELECT DISTINCT t.k, u.y FROM t JOIN u ON t.k = u.k) m CROSS JOIN q"
+                    + " CROSS JOIN LATERAL (SELECT count() c FROM u WHERE u.y > m.y / 10 + q.px * 5) l ORDER BY m.k, q.px")
+                    .noLeakCheck()
+                    .withPlanContaining("__qdb_outer_ref__")
+                    .withPlanNotContaining("(Shared)")
+                    .returns("""
+                            k\tpx\tc
+                            1\t10.0\t2
+                            1\t20.0\t1
+                            1\t30.0\t1
+                            2\t10.0\t2
+                            2\t20.0\t1
+                            2\t30.0\t1
+                            """);
+            // the fill fills by the order of the buckets, which a parallel GROUP BY yields in no proven order
+            final String fill = "SELECT m.ts, q.px, l.c FROM (SELECT ts, sum(x) x FROM t SAMPLE BY 2s FILL(PREV)) m CROSS JOIN q"
+                    + " CROSS JOIN LATERAL (SELECT count() c FROM u WHERE u.y > m.x * 20 + q.px) l ORDER BY m.ts, q.px";
+            final String fillRows = """
+                    ts\tpx\tc
+                    2024-01-01T00:00:00.000000Z\t10.0\t2
+                    2024-01-01T00:00:00.000000Z\t20.0\t1
+                    2024-01-01T00:00:00.000000Z\t30.0\t1
+                    2024-01-01T00:00:02.000000Z\t10.0\t2
+                    2024-01-01T00:00:02.000000Z\t20.0\t2
+                    2024-01-01T00:00:02.000000Z\t30.0\t1
+                    2024-01-01T00:00:04.000000Z\t10.0\t2
+                    2024-01-01T00:00:04.000000Z\t20.0\t2
+                    2024-01-01T00:00:04.000000Z\t30.0\t1
+                    2024-01-01T00:00:06.000000Z\t10.0\t0
+                    2024-01-01T00:00:06.000000Z\t20.0\t0
+                    2024-01-01T00:00:06.000000Z\t30.0\t0
+                    """;
+            assertQuery(fill)
+                    .timestamp("ts")
+                    .noLeakCheck()
+                    .withPlanContaining("__qdb_outer_ref__")
+                    .withPlanContaining("Materialize\n", "(Shared)\n", "source: m\n")
+                    .returns(fillRows);
+            final boolean wasParallel = sqlExecutionContext.isParallelGroupByEnabled();
+            sqlExecutionContext.setParallelGroupByEnabled(false);
+            try {
+                assertQuery(fill)
+                        .timestamp("ts")
+                        .noLeakCheck()
+                        .withPlanContaining("__qdb_outer_ref__")
+                        .withPlanNotContaining("(Shared)")
+                        .returns(fillRows);
+            } finally {
+                sqlExecutionContext.setParallelGroupByEnabled(wasParallel);
+            }
+            assertQuery("SELECT m.ts, q.px, l.c FROM (SELECT ts, avg(x) x FROM t SAMPLE BY 2s ALIGN TO FIRST OBSERVATION) m CROSS JOIN q"
+                    + " CROSS JOIN LATERAL (SELECT count() c FROM u WHERE u.y > m.x * 20 + q.px) l ORDER BY m.ts, q.px")
+                    .timestamp("ts")
+                    .noLeakCheck()
+                    .withPlanContaining("__qdb_outer_ref__")
+                    .withPlanNotContaining("(Shared)")
+                    .returns("""
+                            ts\tpx\tc
+                            2024-01-01T00:00:00.000000Z\t10.0\t2
+                            2024-01-01T00:00:00.000000Z\t20.0\t2
+                            2024-01-01T00:00:00.000000Z\t30.0\t2
+                            2024-01-01T00:00:02.000000Z\t10.0\t2
+                            2024-01-01T00:00:02.000000Z\t20.0\t2
+                            2024-01-01T00:00:02.000000Z\t30.0\t1
+                            2024-01-01T00:00:06.000000Z\t10.0\t0
+                            2024-01-01T00:00:06.000000Z\t20.0\t0
+                            2024-01-01T00:00:06.000000Z\t30.0\t0
+                            """);
+            assertQuery("SELECT m.sym, q.px, l.c FROM (SELECT * FROM t LATEST ON ts PARTITION BY sym) m CROSS JOIN q"
+                    + " CROSS JOIN LATERAL (SELECT count() c FROM u WHERE u.y > m.x * 20 + q.px) l ORDER BY m.sym, q.px")
+                    .noLeakCheck()
+                    .withPlanContaining("__qdb_outer_ref__")
+                    .withPlanNotContaining("(Shared)")
+                    .returns("""
+                            sym\tpx\tc
+                            \t10.0\t0
+                            \t20.0\t0
+                            \t30.0\t0
+                            a\t10.0\t2
+                            a\t20.0\t2
+                            a\t30.0\t1
+                            b\t10.0\t2
+                            b\t20.0\t2
+                            b\t30.0\t2
+                            """);
+            assertQuery("SELECT m.ts, u.y, l.c FROM (SELECT t.ts, q.px FROM t ASOF JOIN q ON (sym)) m CROSS JOIN u"
+                    + " CROSS JOIN LATERAL (SELECT count() c FROM q WHERE q.px > m.px - u.y / 10) l ORDER BY m.ts, u.y")
+                    .timestamp("ts")
+                    .noLeakCheck()
+                    .withPlanContaining("__qdb_outer_ref__")
+                    .withPlanContaining("Materialize\n", "(Shared)\n", "source: m\n")
+                    .returns("""
+                            ts\ty\tc
+                            2024-01-01T00:00:00.000000Z\t100.0\t0
+                            2024-01-01T00:00:00.000000Z\t200.0\t0
+                            2024-01-01T00:00:01.000000Z\t100.0\t0
+                            2024-01-01T00:00:01.000000Z\t200.0\t0
+                            2024-01-01T00:00:03.000000Z\t100.0\t1
+                            2024-01-01T00:00:03.000000Z\t200.0\t2
+                            2024-01-01T00:00:07.000000Z\t100.0\t0
+                            2024-01-01T00:00:07.000000Z\t200.0\t0
                             """);
         });
     }

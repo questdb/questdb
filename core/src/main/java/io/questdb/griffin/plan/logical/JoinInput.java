@@ -59,7 +59,9 @@ public final class JoinInput implements PlanFactSource {
     private FilterPlan.Algorithm filterAlgorithm;
     private int hints;
     private LogicalPlan input;
+    private boolean isDecorrelated;
     private boolean isDependent;
+    private boolean isNullKeyGateJitEligible;
     private boolean isSubquery;
     private BoundExpression joinedRowFilter;
     private JoinKind joinType;
@@ -70,6 +72,9 @@ public final class JoinInput implements PlanFactSource {
     private BoundExpression matchFilter;
     private JoinNullExtension nullExtension = JoinNullExtension.BY_KEYS;
     private BoundExpression nullKeyCheck;
+    private BoundExpression nullKeyGate;
+    private FilterPlan.Algorithm nullKeyGateAlgorithm;
+    private JoinInput nullKeyGateStep;
     private BoundExpression onResidual;
     private int position = -1;
     private BoundExpression postJoinFilter;
@@ -108,7 +113,9 @@ public final class JoinInput implements PlanFactSource {
         filterAlgorithm = null;
         hints = 0;
         input = null;
+        isDecorrelated = false;
         isDependent = false;
+        isNullKeyGateJitEligible = false;
         isSubquery = false;
         joinedRowFilter = null;
         keyCheck = null;
@@ -119,6 +126,9 @@ public final class JoinInput implements PlanFactSource {
         matchFilter = null;
         nullExtension = JoinNullExtension.BY_KEYS;
         nullKeyCheck = null;
+        nullKeyGate = null;
+        nullKeyGateAlgorithm = null;
+        nullKeyGateStep = null;
         onResidual = null;
         position = -1;
         postJoinFilter = null;
@@ -258,6 +268,37 @@ public final class JoinInput implements PlanFactSource {
         return nullKeyCheck;
     }
 
+    /**
+     * The predicate over the input of the later step {@link #getNullKeyGateStep} that its keys on the key columns of
+     * this step hold the values a NULL record reads for them, which operator planning records for a step NULL-extended
+     * by its ON residual, see {@link PlanToFactoryRules#nullKeyGateStep}: every row the step NULL-extends holds those
+     * values in its key columns, so it reaches the output only when a row of that input passes the predicate. The
+     * generator builds the input again and filters it, as {@link #getNullKeyGateAlgorithm} says, and the step asks the
+     * filtered rows once per execution, before it seeks the rows to NULL-extend; null when the step has no such gate.
+     */
+    public BoundExpression getNullKeyGate() {
+        PlanFacts.checkDecided(algorithm != null, "JoinInput.nullKeyGate");
+        return nullKeyGate;
+    }
+
+    /**
+     * How the generator filters the rows of the input it builds again for the NULL key gate, see
+     * {@link #getNullKeyGate}: in parallel over its page frames or serially; null when the step has no gate.
+     */
+    public FilterPlan.Algorithm getNullKeyGateAlgorithm() {
+        PlanFacts.checkDecided(algorithm != null, "JoinInput.nullKeyGateAlgorithm");
+        return nullKeyGateAlgorithm;
+    }
+
+    /**
+     * The later INNER step of the join whose input the NULL key gate reads, see {@link #getNullKeyGate}; null when the
+     * step has no gate.
+     */
+    public JoinInput getNullKeyGateStep() {
+        PlanFacts.checkDecided(algorithm != null, "JoinInput.nullKeyGateStep");
+        return nullKeyGateStep;
+    }
+
     public BoundExpression getOnResidual() {
         return onResidual;
     }
@@ -382,6 +423,14 @@ public final class JoinInput implements PlanFactSource {
     }
 
     /**
+     * True when decorrelation rewrote the step from a LATERAL step that read columns of the inputs before it, see
+     * {@link #isDependent}: its input may hold the domains of those columns and the reads of the inputs they come from.
+     */
+    public boolean isDecorrelated() {
+        return isDecorrelated;
+    }
+
+    /**
      * True when the input reads columns of the inputs before it through {@link OuterColumnExpression}s, as a
      * LATERAL body does; decorrelation rewrites the step into an ordinary one before optimisation.
      */
@@ -406,6 +455,14 @@ public final class JoinInput implements PlanFactSource {
      */
     public boolean isSlaveSymbolKeyMapped() {
         return joinType == JoinKind.ASOF && (algorithm == Algorithm.TEMPORAL || algorithm == Algorithm.TEMPORAL_TIME_FRAME);
+    }
+
+    /**
+     * Whether the JIT may compile the parallel filter of the NULL key gate, see {@link #getNullKeyGateAlgorithm}.
+     */
+    public boolean isNullKeyGateJitEligible() {
+        PlanFacts.checkDecided(algorithm != null, "JoinInput.isNullKeyGateJitEligible");
+        return isNullKeyGateJitEligible;
     }
 
     public boolean isSubquery() {
@@ -469,6 +526,10 @@ public final class JoinInput implements PlanFactSource {
         buildSideRule = rule;
     }
 
+    public void setDecorrelated(boolean isDecorrelated) {
+        this.isDecorrelated = isDecorrelated;
+    }
+
     public void setDependent(boolean isDependent) {
         this.isDependent = isDependent;
     }
@@ -516,6 +577,20 @@ public final class JoinInput implements PlanFactSource {
 
     public void setNullKeyCheck(BoundExpression nullKeyCheck) {
         this.nullKeyCheck = nullKeyCheck;
+    }
+
+    /**
+     * Records the NULL key gate of the step, see {@link #getNullKeyGate}: the later step whose input it reads, the
+     * predicate over that input, how the generator filters the input and whether the JIT may compile the filter; all
+     * null and false for a step without one.
+     */
+    public void setNullKeyGate(JoinInput gateStep, BoundExpression gate, FilterPlan.Algorithm gateAlgorithm, boolean isGateJitEligible) {
+        assert (gateStep == null) == (gate == null) && (gate == null) == (gateAlgorithm == null) && (gate != null || !isGateJitEligible)
+                : "NULL key gate is partially recorded";
+        nullKeyGateStep = gateStep;
+        nullKeyGate = gate;
+        nullKeyGateAlgorithm = gateAlgorithm;
+        isNullKeyGateJitEligible = isGateJitEligible;
     }
 
     public void setOnResidual(BoundExpression onResidual) {
@@ -585,6 +660,7 @@ public final class JoinInput implements PlanFactSource {
         keyFilter = PlanReads.expression(keyFilter, visitor);
         matchFilter = PlanReads.expression(matchFilter, visitor);
         nullKeyCheck = PlanReads.expression(nullKeyCheck, visitor);
+        nullKeyGate = PlanReads.expression(nullKeyGate, visitor);
         onResidual = PlanReads.expression(onResidual, visitor);
         postJoinFilter = PlanReads.expression(postJoinFilter, visitor);
         slaveNullKeyCheck = PlanReads.expression(slaveNullKeyCheck, visitor);

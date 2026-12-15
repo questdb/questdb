@@ -160,10 +160,12 @@ public class CadenceFunctionFactory extends AbstractWindowFunctionFactory {
             validateStride(((ConstantExpression) strideArg).getLong(), stridePosition);
         }
 
+        boolean isRandom = false;
         if (hasSeed) {
             final BoundExpression seedArg = args.getQuick(1);
             final int seedPosition = argPositions.getQuick(1);
-            if (!isNullConstant(seedArg)) {
+            isRandom = isNullConstant(seedArg);
+            if (!isRandom) {
                 if (!seedArg.isConstantOrRuntimeConstant()) {
                     throw SqlException.$(seedPosition, "seed must be a constant, bind variable, or NULL");
                 }
@@ -181,7 +183,8 @@ public class CadenceFunctionFactory extends AbstractWindowFunctionFactory {
             }
         }
 
-        return BoundExpression.MULTI_PASS | BoundExpression.ROW_SELECTING;
+        return BoundExpression.MULTI_PASS | BoundExpression.ROW_SELECTING
+                | (isRandom ? BoundExpression.NON_DETERMINISTIC | BoundExpression.RANDOM : 0);
     }
 
     // Shared by CadenceFunctionFactory (cadence(L)) and CadenceSeedFunctionFactory (cadence(LL)).
@@ -407,9 +410,19 @@ public class CadenceFunctionFactory extends AbstractWindowFunctionFactory {
         }
 
         @Override
+        public boolean isNonDeterministic() {
+            return seedMode == SEED_MODE_RANDOM;
+        }
+
+        @Override
         public boolean isPass1RecordRequired() {
             // pass1 only counts rows and enforces the SUBSAMPLE row limit.
             return false;
+        }
+
+        @Override
+        public boolean isRandom() {
+            return seedMode == SEED_MODE_RANDOM;
         }
 
         @Override

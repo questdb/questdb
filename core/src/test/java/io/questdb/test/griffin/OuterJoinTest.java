@@ -24,14 +24,19 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlCompilerImpl;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -589,6 +594,88 @@ public class OuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWhereCopyBelowNullingJoinKeepsConjunctOrder() throws Exception {
+        // The guard keeps a.s > 100 from reading 'bad', the row that b row 2 joins, as AND evaluates its
+        // conjuncts in order. A copy of a.s > 100 alone below the RIGHT JOIN read it: the guard is not
+        // NULL-rejecting with a bind variable. Each case counts b row 1, with a.s 200; the guard drops the
+        // row of b 9 that the join NULL-extends, or, with a NULL bind value, a.s > 100 does.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ga (id INT, s STRING)");
+            execute("INSERT INTO ga VALUES (1, '200'), (2, 'bad'), (3, NULL)");
+            execute("CREATE TABLE gb (id INT, val INT)");
+            execute("INSERT INTO gb VALUES (1, 10), (2, 20), (9, 90)");
+            final String guarded = "SELECT count(*) FROM ga a RIGHT JOIN gb b ON a.id = b.id WHERE (a.s ~ '^[0-9]+$' OR a.id = %s) AND a.s > 100";
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 999);
+            assertQuery(guarded.formatted("$1")).noLeakCheck().noRandomAccess().expectSize().returns("count\n1\n");
+            bindVariableService.setInt(0, Numbers.INT_NULL);
+            assertQuery(guarded.formatted("$1")).noLeakCheck().noRandomAccess().expectSize().returns("count\n1\n");
+            assertQuery(guarded.formatted("999")).noLeakCheck().noRandomAccess().expectSize().returns("count\n1\n");
+            assertQuery("SELECT count(*) FROM ga a RIGHT JOIN gb b ON a.id = b.id WHERE a.s > 100 AND (a.s ~ '^[0-9]+$' OR a.id = 999)")
+                    .noLeakCheck()
+                    .failsWith("inconvertible value: `bad`");
+        });
+    }
+
+    @Test
+    public void testWhereReadsCharAsNumberOnNullExtendedRow() throws Exception {
+        // A comparison reads a CHAR as a number only when it is a digit, and CHAR NULL is '\0': each
+        // condition fails on a row that the join NULL-extends, so it can neither turn the join into an
+        // INNER one nor filter ca below it. Without such a row, each returns the rows it holds for.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ca (id INT, ch CHAR)");
+            execute("INSERT INTO ca VALUES (1, '1'), (2, '5')");
+            execute("CREATE TABLE cb (id INT)");
+            execute("INSERT INTO cb VALUES (1), (2)");
+            final String[][] conditions = {
+                    {"ca.id < ca.ch", "2\t5\t2\n"},
+                    {"ca.ch < 9", "1\t1\t1\n2\t5\t2\n"},
+                    {"ca.ch > 1L", "2\t5\t2\n"},
+                    {"ca.ch < 9.5", "1\t1\t1\n2\t5\t2\n"},
+            };
+            for (String join : new String[]{"RIGHT", "FULL"}) {
+                for (String[] condition : conditions) {
+                    assertQuery("SELECT ca.id aid, ca.ch, cb.id bid FROM ca " + join + " JOIN cb ON ca.id = cb.id WHERE " + condition[0] + " ORDER BY bid")
+                            .noLeakCheck()
+                            .returns("aid\tch\tbid\n" + condition[1]);
+                }
+            }
+            execute("INSERT INTO cb VALUES (3)");
+            for (String join : new String[]{"RIGHT", "FULL"}) {
+                for (String[] condition : conditions) {
+                    assertQuery("SELECT ca.id aid, ca.ch, cb.id bid FROM ca " + join + " JOIN cb ON ca.id = cb.id WHERE " + condition[0])
+                            .noLeakCheck()
+                            .failsWith("[CHAR -> ");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testWhereReadsInvalidBindTextAtCursorOpen() throws Exception {
+        // Bind text that spells no timestamp fails the query when its cursor opens, whether or not a row reaches the
+        // comparison, and also where the RIGHT JOIN filters a copy of the WHERE below it.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE e0 (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE e2 (k INT)");
+            final String[] conjuncts = {"e0.ts >= $1", "e0.ts >= $1 AND e0.k > 0", "e0.k > 0 AND e0.ts >= $1"};
+            final String[] counts = {"count\n0\n", "count\n1\n"};
+            for (String count : counts) {
+                for (String conjunct : conjuncts) {
+                    final String sql = "SELECT count(*) FROM e0 RIGHT JOIN e2 ON e2.k = e0.k WHERE " + conjunct;
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, "2024-01-05");
+                    assertQuery(sql).noLeakCheck().noRandomAccess().expectSize().returns(count);
+                    bindVariableService.setStr(0, "not-a-timestamp");
+                    assertQuery(sql).noLeakCheck().fails(sql.indexOf("$1"), "inconvertible value: `not-a-timestamp` [STRING -> TIMESTAMP]");
+                }
+                execute("INSERT INTO e0 VALUES (1, '2024-01-04'), (2, '2024-01-06')");
+                execute("INSERT INTO e2 VALUES (1), (2), (3)");
+            }
+        });
+    }
+
+    @Test
     public void testBindVariableInnerOnBeforeRightOrFullJoin() throws Exception {
         assertInnerOnBeforeRightOrFullJoin(":has_match");
     }
@@ -1005,6 +1092,41 @@ public class OuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testImpliedKeyDerivesSlaveFilterFromNullRejectingFact() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE df_a (id INT, w INT, x INT)");
+            execute("CREATE TABLE df_b (id INT, k INT, y INT)");
+            execute("CREATE TABLE df_c (id INT, k INT)");
+            execute("INSERT INTO df_a VALUES (1, NULL, 0), (2, 1, 0), (3, NULL, 20), (4, 1, 20)");
+            execute("INSERT INTO df_b VALUES (10, 1, 10), (11, NULL, 30), (12, 1, 5)");
+            execute("INSERT INTO df_c VALUES (20, NULL), (21, 1)");
+            final String impliedKeyRows = """
+                    aid\tbid\tcid
+                    4\t10\t21
+                    4\t12\t21
+                    """;
+            final String impliedKeyQuery = "SELECT a.id aid, b.id bid, c.id cid FROM df_a a LEFT JOIN df_b b ON a.x > b.y JOIN df_c c ON c.k = a.w AND c.k = b.k WHERE a.w = %s ORDER BY 1, 2, 3";
+            assertQuery(impliedKeyQuery.formatted("1"))
+                    .withPlanContaining("condition: b.k=a.w", "filter: k=1")
+                    .returns(impliedKeyRows);
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            assertQuery(impliedKeyQuery.formatted("$1"))
+                    .withPlanContaining("condition: b.k=a.w")
+                    .withPlanNotContaining("filter: k=$")
+                    .returns(impliedKeyRows);
+            assertQuery("SELECT a.id aid, b.id bid FROM df_a a LEFT JOIN df_b b ON a.w = b.k AND a.x > b.y WHERE a.w = $1 ORDER BY 1, 2")
+                    .withPlanContaining("filter: k=$0::int")
+                    .returns("""
+                            aid\tbid
+                            2\tnull
+                            4\t10
+                            4\t12
+                            """);
+        });
+    }
+
+    @Test
     public void testImpliedKeyEvaluatesMasterOnlyOnResidualOncePerMasterRow() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE em_a (id INT, x INT, w INT)");
@@ -1096,6 +1218,43 @@ public class OuterJoinTest extends AbstractCairoTest {
                 }
             } finally {
                 TestLatchedCounterFunctionFactory.reset(null);
+            }
+        });
+    }
+
+    @Test
+    public void testImpliedKeyFactMatchingNullRecordKeepsNullExtension() throws Exception {
+        assertMemoryLeak(() -> {
+            bindVariableService.clear();
+            bindVariableService.setInt(0, Numbers.INT_NULL);
+            final String[] queries = {
+                    "SELECT a.id aid, b.id bid, c.id cid FROM nf_a a LEFT JOIN nf_b b ON a.x > b.y JOIN nf_c c ON c.k = a.k AND c.k = b.k WHERE a.k = %s ORDER BY 1, 2, 3",
+                    "SELECT a.id aid, b.id bid, c.id cid FROM nf_a a LEFT JOIN nf_b b ON a.x > b.y JOIN nf_c c ON c.k = a.k AND c.k = b.k AND a.k = %s ORDER BY 1, 2, 3",
+                    """
+                            SELECT aid, bid, cid
+                            FROM (SELECT a.id aid, a.k ak, b.id bid, c.id cid FROM nf_a a LEFT JOIN nf_b b ON a.x > b.y JOIN nf_c c ON c.k = a.k AND c.k = b.k)
+                            WHERE ak = %s
+                            ORDER BY 1, 2, 3
+                            """
+            };
+            for (String[] type : new String[][]{{"BOOLEAN", "false", "true", "false"}, {"BYTE", "0", "1", "0::BYTE"}, {"SHORT", "0", "1", "0::SHORT"}, {"INT", "NULL", "1", "$1"}}) {
+                execute("CREATE TABLE nf_a (id INT, k %s, x INT)".formatted(type[0]));
+                execute("CREATE TABLE nf_b (id INT, k %s, y INT)".formatted(type[0]));
+                execute("CREATE TABLE nf_c (id INT, k %s)".formatted(type[0]));
+                execute("INSERT INTO nf_a VALUES (1, %1$s, 0), (2, %2$s, 0), (3, %1$s, 20), (4, %2$s, 20)".formatted(type[1], type[2]));
+                execute("INSERT INTO nf_b VALUES (10, %2$s, 10), (11, %1$s, 30), (12, %2$s, 5)".formatted(type[1], type[2]));
+                execute("INSERT INTO nf_c VALUES (20, %s), (21, %s)".formatted(type[1], type[2]));
+                for (String query : queries) {
+                    for (boolean isFullFat : new boolean[]{false, true}) {
+                        assertRows(query.formatted(type[3]), isFullFat, "condition: b.k=a.k", """
+                                aid\tbid\tcid
+                                1\tnull\t20
+                                """);
+                    }
+                }
+                execute("DROP TABLE nf_a");
+                execute("DROP TABLE nf_b");
+                execute("DROP TABLE nf_c");
             }
         });
     }
@@ -1386,6 +1545,301 @@ public class OuterJoinTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createImpliedKeyRows();
             assertImpliedKeyNullExtension();
+        });
+    }
+
+    @Test
+    public void testImpliedKeyNullKeyGateDropsRowsNoGateRowJoins() throws Exception {
+        assertMemoryLeak(() -> {
+            for (String[] types : new String[][]{{"INT", "INT", "INT"}, {"SHORT", "SHORT", "SHORT"}, {"SYMBOL", "VARCHAR", "STRING"}}) {
+                createImpliedKeyRows(types[0], types[1], types[2]);
+                execute("CREATE TABLE ik_c3 AS (SELECT * FROM ik_c WHERE id <> 20)");
+                final String query = "SELECT a.id, b.id, c.id FROM %s a %s JOIN %s b ON b.x > %d JOIN ik_c3 c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2, 3";
+                final String keyedRows = """
+                        id\tid1\tid2
+                        2\t10\t21
+                        """;
+                for (boolean isFullFat : new boolean[]{false, true}) {
+                    assertGatedRows(query.formatted("ik_a", "LEFT", "ik_b", 1), isFullFat, keyedRows, """
+                            id\tid1\tid2
+                            1\t13\t20
+                            2\t10\t21
+                            4\t13\t20
+                            """);
+                    assertGatedRows(query.formatted("ik_a", "LEFT", "ik_b", 100), isFullFat, "id\tid1\tid2\n", """
+                            id\tid1\tid2
+                            1\tnull\t20
+                            4\tnull\t20
+                            """);
+                    assertGatedRows(query.formatted("ik_a", "RIGHT", "ik_b", 1), isFullFat, keyedRows, """
+                            id\tid1\tid2
+                            null\t11\t20
+                            1\t13\t20
+                            2\t10\t21
+                            4\t13\t20
+                            """);
+                    assertGatedRows(query.formatted("ik_a2", "RIGHT", "ik_b", 1), isFullFat, keyedRows, """
+                            id\tid1\tid2
+                            null\t11\t20
+                            2\t10\t21
+                            """);
+                    assertGatedRows(query.formatted("ik_a", "FULL", "ik_b", 1), isFullFat, keyedRows, """
+                            id\tid1\tid2
+                            null\t11\t20
+                            1\t13\t20
+                            2\t10\t21
+                            4\t13\t20
+                            """);
+                    assertGatedRows(query.formatted("ik_a", "FULL", "ik_b2", 1), isFullFat, keyedRows, """
+                            id\tid1\tid2
+                            null\t11\t20
+                            2\t10\t21
+                            """);
+                }
+                execute("DROP TABLE ik_a");
+                execute("DROP TABLE ik_a2");
+                execute("DROP TABLE ik_b");
+                execute("DROP TABLE ik_b2");
+                execute("DROP TABLE ik_c");
+                execute("DROP TABLE ik_c3");
+            }
+        });
+    }
+
+    @Test
+    public void testImpliedKeyNullKeyGateFailureClosesEveryOwnerOnce() throws Exception {
+        assertMemoryLeak(() -> {
+            try (
+                    OwnershipFixture fixture = new OwnershipFixture(engine);
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine)
+            ) {
+                execute("CREATE TABLE gate_c (id INT)");
+                final OwnershipFixture.TableSpec master = fixture.table("id", ColumnType.INT, "v", ColumnType.INT);
+                fixture.table("id", ColumnType.INT, "v", ColumnType.INT);
+                final String query = "SELECT * FROM owned_table(0) a LEFT JOIN owned_table(1) b ON b.v > 1 JOIN gate_c c ON a.id = c.id AND b.id = c.id";
+                for (boolean isFullFat : new boolean[]{false, true}) {
+                    compiler.setFullFatJoins(isFullFat);
+                    master.closeFailure = null;
+                    fixture.reset();
+                    try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
+                        TestUtils.assertContains(planText(factory), "Null key gate");
+                        Assert.assertEquals(2, fixture.tableCount());
+                    }
+                    fixture.assertAllClosedOnce();
+                    master.closeFailure = new RuntimeException("master close");
+                    fixture.assertMetadataFaultSweep(compiler, sqlExecutionContext, query);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testImpliedKeyNullKeyGateReadsRowsAtOpen() throws Exception {
+        assertMemoryLeak(() -> {
+            createImpliedKeyRows();
+            execute("CREATE TABLE ik_cw (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String query = "SELECT a.id, b.id, c.id FROM ik_a a LEFT JOIN ik_b b ON b.x > 100 JOIN %s c ON a.w = c.k AND b.k = c.k";
+            final String nullExtended = """
+                    id\tid1\tid2
+                    1\tnull\t20
+                    4\tnull\t20
+                    """;
+            for (String c : new String[]{"ik_c", "ik_cw"}) {
+                final boolean isWal = "ik_cw".equals(c);
+                for (boolean isFullFat : new boolean[]{false, true}) {
+                    execute("TRUNCATE TABLE " + c);
+                    execute("INSERT INTO " + c + (isWal ? " VALUES (20, NULL, 0), (21, 5, 0), (22, 9, 0)" : " VALUES (20, NULL), (21, 5), (22, 9)"));
+                    if (isWal) {
+                        drainWalQueue();
+                    }
+                    assertGateRowsAtOpen(query.formatted(c), isFullFat, isWal, "UPDATE " + c + " SET k = 5 WHERE id = 20", nullExtended);
+                    assertGateRowsAtOpen(query.formatted(c), isFullFat, isWal, "INSERT INTO " + c + (isWal ? " VALUES (23, NULL, 0)" : " VALUES (23, NULL)"), "id\tid1\tid2\n");
+                    assertGateRowsAtOpen(query.formatted(c), isFullFat, isWal, "UPDATE " + c + " SET k = 1 WHERE id = 23", """
+                            id\tid1\tid2
+                            1\tnull\t23
+                            4\tnull\t23
+                            """);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testImpliedKeyNullKeyGatePlan() throws Exception {
+        assertMemoryLeak(() -> {
+            createImpliedKeyRows();
+            execute("CREATE TABLE ts_a (id INT, x INT, w TIMESTAMP)");
+            execute("CREATE TABLE ts_b (id INT, x INT, k TIMESTAMP)");
+            execute("CREATE TABLE ts_c (id INT, k TIMESTAMP_NS)");
+            execute("INSERT INTO ts_a VALUES (1, 1, NULL), (2, 1, '2024-01-01T00:00:05.000000Z'), (3, 9, NULL)");
+            execute("INSERT INTO ts_b VALUES (10, 2, '2024-01-01T00:00:05.000000Z'), (11, 0, NULL), (13, 3, NULL)");
+            execute("INSERT INTO ts_c VALUES (20, NULL), (21, '2024-01-01T00:00:05.000000000Z')");
+            assertQuery("SELECT a.id, b.id, c.id FROM ik_a a LEFT JOIN ik_b b ON b.x > 1 JOIN ik_c c ON a.w = c.k AND b.k = c.k")
+                    .assertsPlan("""
+                            SelectedRecord
+                                Hash Join Light
+                                  condition: c.k=b.k
+                                    Hash Left Outer Join Light
+                                      condition: b.k=a.w
+                                      filter: 1<b.x
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: ik_a
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: ik_b
+                                        Null key gate
+                                            Async JIT Filter workers: 1
+                                              filter: k=null
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: ik_c
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: ik_c
+                            """);
+            assertQuery("SELECT a.id, b.id, c.id FROM ik_a a LEFT JOIN ik_b b ON b.x > 1 JOIN ik_a2 d ON d.x = a.x JOIN ik_c c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2, 3")
+                    .withPlanContaining("Null key gate", "filter: k=null")
+                    .returns("""
+                            id\tid1\tid2
+                            1\t13\t20
+                            1\t13\t20
+                            2\t10\t21
+                            2\t10\t21
+                            """);
+            assertQuery("SELECT a.id, b.id, c.id FROM ts_a a LEFT JOIN ts_b b ON b.x > a.x JOIN ts_c c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2, 3")
+                    .withPlanContaining("condition: b.k=a.w")
+                    .withPlanNotContaining("Null key gate")
+                    .returns("""
+                            id\tid1\tid2
+                            1\t13\t20
+                            2\t10\t21
+                            3\tnull\t20
+                            """);
+            final String inputQuery = "SELECT a.id, b.id, c.id FROM ik_a a LEFT JOIN ik_b b ON b.x > 1 JOIN %s c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2, 3";
+            final String inputRows = """
+                    id\tid1\tid2
+                    1\t13\t20
+                    2\t10\t21
+                    4\t13\t20
+                    """;
+            final String[] inputs = {
+                    "(SELECT id, k FROM ik_c ORDER BY id LIMIT 10)",
+                    "(SELECT k, min(id) id FROM ik_c GROUP BY k)",
+                    "(SELECT c1.id, c1.k FROM ik_c c1 JOIN ik_c c2 ON c1.id = c2.id)"
+            };
+            for (int i = 0; i < inputs.length; i++) {
+                assertQuery(inputQuery.formatted(inputs[i]))
+                        .expectSize(i == 2)
+                        .withPlanContaining("condition: b.k=a.w")
+                        .withPlanNotContaining("Null key gate")
+                        .returns(inputRows);
+            }
+            assertQuery(inputQuery.formatted("(SELECT id, k, id + 1 n FROM ik_c WHERE id < 22)"))
+                    .withPlanContaining("Null key gate", "k=null")
+                    .returns(inputRows);
+            sqlExecutionContext.setParallelFilterEnabled(false);
+            try {
+                assertQuery(inputQuery.formatted("ik_c"))
+                        .withPlanContaining("Null key gate", "Filter filter: k=null")
+                        .returns(inputRows);
+            } finally {
+                sqlExecutionContext.setParallelFilterEnabled(true);
+            }
+            assertQuery("""
+                    SELECT a.id, b.id, c.id
+                    FROM ik_a a
+                    LEFT JOIN ik_b b ON b.x > 1
+                    JOIN (SELECT id, k FROM ik_c WHERE rnd_int(1, 2, 0) > 0) c ON a.w = c.k AND b.k = c.k
+                    ORDER BY 1, 2, 3
+                    """)
+                    .withPlanContaining("condition: b.k=a.w")
+                    .withPlanNotContaining("Null key gate")
+                    .returns("""
+                            id\tid1\tid2
+                            1\t13\t20
+                            2\t10\t21
+                            4\t13\t20
+                            """);
+            assertQuery("""
+                    SELECT a.id, b.id, c.id, r.id, e.id
+                    FROM ik_a a
+                    LEFT JOIN ik_b b ON b.x > 1
+                    JOIN (SELECT id, k FROM ik_c WHERE rnd_int(1, 2, 0) > 0) c ON a.w = c.k AND b.k = c.k
+                    RIGHT JOIN ik_a2 r ON r.id = a.id
+                    JOIN ik_c e ON e.k = b.k
+                    ORDER BY 4
+                    """)
+                    .withPlanContaining("condition: b.k=a.w")
+                    .withPlanNotContaining("Null key gate")
+                    .returns("""
+                            id\tid1\tid2\tid3\tid4
+                            2\t10\t21\t2\t21
+                            null\tnull\tnull\t3\t20
+                            """);
+        });
+    }
+
+    @Test
+    public void testImpliedKeyNullKeyGateSkipsScanOfNullKeyRows() throws Exception {
+        final int n = 2_000;
+        final long maxLinearChecks = 50_000L;
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a_left (x INT, w INT)");
+            execute("INSERT INTO a_left SELECT CASE WHEN x % 2 = 0 THEN (-x)::INT ELSE 100 END, CASE WHEN x % 2 = 0 THEN NULL ELSE x::INT END FROM long_sequence(" + n + ")");
+            execute("CREATE TABLE b_left (x INT, k INT, u INT)");
+            execute("INSERT INTO b_left SELECT x::INT, x::INT, 10 FROM long_sequence(" + n + ")");
+            execute("CREATE TABLE c_no_null (k INT)");
+            execute("INSERT INTO c_no_null SELECT x::INT FROM long_sequence(" + n + ")");
+            execute("CREATE TABLE a_right (x INT, w INT)");
+            execute("INSERT INTO a_right SELECT 10, x::INT FROM long_sequence(" + n + ")");
+            execute("CREATE TABLE b_right (x INT, k INT, u INT)");
+            execute("INSERT INTO b_right SELECT x::INT, CASE WHEN x % 2 = 0 THEN NULL ELSE x::INT END, CASE WHEN x % 2 = 0 THEN (100 + x)::INT ELSE 0 END FROM long_sequence(" + n + ")");
+            execute("CREATE TABLE d_extra (k INT)");
+            execute("INSERT INTO d_extra VALUES (1)");
+            execute("CREATE TABLE a_short (x INT, w SHORT)");
+            execute("INSERT INTO a_short SELECT CASE WHEN x % 2 = 0 THEN (-x)::INT ELSE 100 END, CASE WHEN x % 2 = 0 THEN 0::SHORT ELSE x::SHORT END FROM long_sequence(" + n + ")");
+            execute("CREATE TABLE b_short (x INT, k SHORT, u INT)");
+            execute("INSERT INTO b_short SELECT x::INT, x::SHORT, 10 FROM long_sequence(" + n + ")");
+            execute("CREATE TABLE c_short (k SHORT)");
+            execute("INSERT INTO c_short SELECT x::SHORT FROM long_sequence(" + n + ")");
+            final String[] queries = {
+                    "SELECT a.x, b.k FROM a_left a LEFT JOIN b_left b ON a.x > b.u JOIN c_no_null c ON a.w = c.k AND b.k = c.k",
+                    "SELECT a.x, b.k FROM a_right a RIGHT JOIN b_right b ON a.x > b.u JOIN c_no_null c ON a.w = c.k AND b.k = c.k",
+                    "SELECT a.x, b.k FROM a_right a FULL JOIN b_right b ON a.x > b.u JOIN c_no_null c ON a.w = c.k AND b.k = c.k",
+                    "SELECT a.x, b.k FROM a_left a LEFT JOIN b_left b ON a.x > b.u JOIN c_no_null c ON a.w = c.k AND b.k = c.k WHERE (b.u IS NULL OR b.u > 0) AND (SELECT count() > 0 FROM d_extra)",
+                    "SELECT a.x, b.k FROM a_left a LEFT JOIN b_left b ON a.x > b.u LEFT JOIN d_extra d ON d.k = a.x JOIN c_no_null c ON a.w = c.k AND b.k = c.k",
+                    "SELECT a.x, b.k FROM a_short a LEFT JOIN b_short b ON a.x > b.u JOIN c_short c ON a.w = c.k AND b.k = c.k",
+                    "SELECT count() FROM a_left a LEFT JOIN b_left b ON a.x > b.u JOIN c_no_null c ON a.w = c.k AND b.k = c.k"
+            };
+            final long[] rowCounts = {n / 2, n / 2, n / 2, n / 2, n / 2, n / 2, 1};
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                for (int i = 0; i < queries.length; i++) {
+                    final String query = queries[i];
+                    final SqlExecutionCircuitBreaker original = sqlExecutionContext.getCircuitBreaker();
+                    final CountingSqlExecutionCircuitBreaker counting = new CountingSqlExecutionCircuitBreaker(original);
+                    try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                        compiler.setFullFatJoins(isFullFat);
+                        try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
+                            TestUtils.assertContains(planText(factory), "Null key gate");
+                            ((SqlExecutionContextImpl) sqlExecutionContext).with(counting);
+                            long rows = 0;
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                while (cursor.hasNext()) {
+                                    rows++;
+                                }
+                            }
+                            Assert.assertEquals(query, rowCounts[i], rows);
+                        }
+                    } finally {
+                        ((SqlExecutionContextImpl) sqlExecutionContext).with(original);
+                    }
+                    Assert.assertTrue(query + " checked the circuit breaker " + counting.getCheckCount() + " times",
+                            counting.getCheckCount() < maxLinearChecks);
+                }
+            }
         });
     }
 
@@ -2503,6 +2957,20 @@ public class OuterJoinTest extends AbstractCairoTest {
                 """.formatted(a, on), false, null, expected);
     }
 
+    private void assertGatedRows(String sql, boolean isFullFat, String withoutGateRow, String withGateRow) throws Exception {
+        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+            compiler.setFullFatJoins(isFullFat);
+            try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                TestUtils.assertContains(planText(factory), "Null key gate");
+                assertFactory(factory).withContext(sqlExecutionContext).inferRandomAccess().inferTimestamp().sizeMayVary().returns(withoutGateRow);
+                execute("INSERT INTO ik_c3 VALUES (20, NULL)");
+                assertFactory(factory).withContext(sqlExecutionContext).inferRandomAccess().inferTimestamp().sizeMayVary().returns(withGateRow);
+                execute("TRUNCATE TABLE ik_c3");
+                execute("INSERT INTO ik_c3 SELECT * FROM ik_c WHERE id <> 20");
+            }
+        }
+    }
+
     private void assertImpliedKeyNullExtension() throws Exception {
         final String query = "SELECT a.id, b.id, c.id FROM %s a %s JOIN %s b ON b.x > %d JOIN ik_c c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2, 3";
         for (boolean isFullFat : new boolean[]{false, true}) {
@@ -2662,6 +3130,22 @@ public class OuterJoinTest extends AbstractCairoTest {
         execute("INSERT INTO im VALUES (10, 5), (11, 6), (12, NULL)");
         execute("INSERT INTO ib VALUES (20, 1, 5), (21, 2, 6), (22, 3, 5), (23, 1, NULL), (24, NULL, NULL)");
         execute("INSERT INTO ic VALUES (30, 5), (31, 6), (32, NULL)");
+    }
+
+    private void assertGateRowsAtOpen(String query, boolean isFullFat, boolean isWal, String write, String expected) throws Exception {
+        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+            compiler.setFullFatJoins(isFullFat);
+            try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
+                TestUtils.assertContains(planText(factory), "Null key gate");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    execute(write);
+                    if (isWal) {
+                        drainWalQueue();
+                    }
+                    TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, sink);
+                }
+            }
+        }
     }
 
     private void createImpliedKeyRows() throws Exception {

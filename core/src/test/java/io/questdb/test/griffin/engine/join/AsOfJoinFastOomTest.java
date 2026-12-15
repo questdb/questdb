@@ -72,9 +72,14 @@ public class AsOfJoinFastOomTest extends AbstractOomSweepTest {
             bindVariableService.setStr(0, "not a timestamp");
             final String[] queries = {
                     "SELECT m.v, s.v FROM master m ASOF JOIN (SELECT * FROM slave WHERE t2 > $1) s ON (k)",
-                    "SELECT m.v, s.v FROM master m ASOF JOIN (SELECT * FROM slave WHERE t2 > $1) s"
+                    "SELECT m.v, s.v FROM master m ASOF JOIN (SELECT * FROM slave WHERE t2 = $1) s ON (k)",
+                    "SELECT m.v, s.v FROM master m ASOF JOIN (SELECT * FROM slave WHERE t2 > $1) s",
+                    "SELECT m.v, s.v FROM master m ASOF JOIN (SELECT * FROM slave WHERE t2 = $1) s"
             };
-            final Class<?>[] factories = {FilteredAsOfJoinFastRecordCursorFactory.class, FilteredAsOfJoinNoKeyFastRecordCursorFactory.class};
+            final Class<?>[] factories = {
+                    FilteredAsOfJoinFastRecordCursorFactory.class, FilteredAsOfJoinFastRecordCursorFactory.class,
+                    FilteredAsOfJoinNoKeyFastRecordCursorFactory.class, FilteredAsOfJoinNoKeyFastRecordCursorFactory.class
+            };
             for (int i = 0; i < queries.length; i++) {
                 try (RecordCursorFactory factory = select(queries[i])) {
                     TestUtils.assertFactoryInTree(factory, factories[i], queries[i]);

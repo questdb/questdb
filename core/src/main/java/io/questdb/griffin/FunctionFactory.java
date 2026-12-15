@@ -61,7 +61,8 @@ public interface FunctionFactory {
      * constructing a {@link io.questdb.griffin.engine.window.WindowFunction}, and returns the
      * window-specific {@link BoundExpression} flags ({@link BoundExpression#MULTI_PASS},
      * {@link BoundExpression#ROW_SELECTING}, {@link BoundExpression#STATIC_SYMBOL_TABLE},
-     * {@link BoundExpression#NO_PARALLELISM}).
+     * {@link BoundExpression#NO_PARALLELISM}), and {@link BoundExpression#NON_DETERMINISTIC} with
+     * {@link BoundExpression#RANDOM} for a call whose arguments make it return random values.
      */
     default int bindWindow(
             int position,

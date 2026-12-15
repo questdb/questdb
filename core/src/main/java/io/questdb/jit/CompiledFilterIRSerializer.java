@@ -34,7 +34,6 @@ import io.questdb.cairo.VarcharTypeDriver;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.CharacterStoreEntry;
@@ -358,8 +357,6 @@ public class CompiledFilterIRSerializer implements Mutable {
     private MemoryCARW memory;
     private OutputSchema input;
     private RecordMetadata metadata;
-    // the symbol tables of the cursor that runs the filter, null when it serves one for every SYMBOL column
-    private @Nullable SymbolTableSource symbolTableSource;
 
     /**
      * The temporary lists are borrowed from the generator: serialize() is a leaf window (it never
@@ -391,7 +388,6 @@ public class CompiledFilterIRSerializer implements Mutable {
         executionContext = null;
         input = null;
         metadata = null;
-        symbolTableSource = null;
         bindVarFunctions = null;
         forceScalarMode = false;
         hasEmittedWideLaneConversion = false;
@@ -434,25 +430,21 @@ public class CompiledFilterIRSerializer implements Mutable {
     }
 
     /**
-     * Prepares the serializer for a filter of the rows of {@code input}.
-     *
-     * @param symbolTableSource the symbol tables of the cursor that runs the filter, or null when that cursor serves
-     *                          the symbol table of every SYMBOL column, as the cursor of a table reader does: a
-     *                          constant compared with a SYMBOL column that has none declines the JIT
+     * Prepares the serializer for a filter of the rows of {@code input}, which the cursor of the factory of
+     * {@code metadata} reads. A constant compared with a SYMBOL column the metadata reports no static symbol table for
+     * declines the JIT: the filter has no key to compare.
      */
     public CompiledFilterIRSerializer of(
             MemoryCARW memory,
             SqlExecutionContext executionContext,
             RecordMetadata metadata,
             OutputSchema input,
-            @Nullable SymbolTableSource symbolTableSource,
             ObjList<Function> bindVarFunctions
     ) {
         this.memory = memory;
         this.executionContext = executionContext;
         this.metadata = metadata;
         this.input = input;
-        this.symbolTableSource = symbolTableSource;
         this.bindVarFunctions = bindVarFunctions;
         typeStack.clear();
         return this;
@@ -6656,7 +6648,7 @@ public class CompiledFilterIRSerializer implements Mutable {
                             .put("operators on different symbol columns are not supported by JIT: ")
                             .put(token(node));
                 }
-                hasSymbolTable = symbolTableSource == null || symbolTableSource.getSymbolTable(columnIndex) != null;
+                hasSymbolTable = metadata.isSymbolTableStatic(columnIndex);
                 symbolColumnIndex = columnIndex;
             }
 

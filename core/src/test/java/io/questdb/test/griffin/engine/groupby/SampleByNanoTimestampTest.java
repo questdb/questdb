@@ -9448,6 +9448,8 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
 
         execute("drop table x");
 
+        // LATEST ON yields the same rows on every evaluation, so a stream GROUP BY aggregates its buckets, as it does
+        // over a table, and the fill emits the keys in the order that GROUP BY first yields them
         assertQuery("select b, count(), k from (x latest on k partition by b) sample by 3h fill(linear) align to calendar")
                 .ddl("create table x as " +
                         "(" +
@@ -9470,119 +9472,119 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                 .expectSize()
                 .returns("""
                         b\tcount\tk
-                        PVKN\t1\t1970-01-03T06:00:00.000000000Z
                         WQXY\t1\t1970-01-03T06:00:00.000000000Z
-                        NLRH\tnull\t1970-01-03T06:00:00.000000000Z
+                        PVKN\t1\t1970-01-03T06:00:00.000000000Z
                         CBWL\tnull\t1970-01-03T06:00:00.000000000Z
                         PFYX\tnull\t1970-01-03T06:00:00.000000000Z
                         \tnull\t1970-01-03T06:00:00.000000000Z
-                        PVKN\tnull\t1970-01-03T09:00:00.000000000Z
+                        NLRH\tnull\t1970-01-03T06:00:00.000000000Z
                         WQXY\tnull\t1970-01-03T09:00:00.000000000Z
-                        NLRH\t1\t1970-01-03T09:00:00.000000000Z
+                        PVKN\tnull\t1970-01-03T09:00:00.000000000Z
                         CBWL\t1\t1970-01-03T09:00:00.000000000Z
                         PFYX\t1\t1970-01-03T09:00:00.000000000Z
                         \t1\t1970-01-03T09:00:00.000000000Z
+                        NLRH\t1\t1970-01-03T09:00:00.000000000Z
                         """, """
                         b\tcount\tk
-                        PVKN\t1\t1970-01-03T06:00:00.000000000Z
                         WQXY\t1\t1970-01-03T06:00:00.000000000Z
-                        NLRH\tnull\t1970-01-03T06:00:00.000000000Z
+                        PVKN\t1\t1970-01-03T06:00:00.000000000Z
                         CBWL\tnull\t1970-01-03T06:00:00.000000000Z
                         PFYX\tnull\t1970-01-03T06:00:00.000000000Z
+                        NLRH\tnull\t1970-01-03T06:00:00.000000000Z
                         QWPK\tnull\t1970-01-03T06:00:00.000000000Z
-                        ONNL\tnull\t1970-01-03T06:00:00.000000000Z
                         LHTI\tnull\t1970-01-03T06:00:00.000000000Z
                         LFCY\tnull\t1970-01-03T06:00:00.000000000Z
-                        \tnull\t1970-01-03T06:00:00.000000000Z
                         ITWG\tnull\t1970-01-03T06:00:00.000000000Z
-                        PVKN\tnull\t1970-01-03T09:00:00.000000000Z
+                        \tnull\t1970-01-03T06:00:00.000000000Z
+                        ONNL\tnull\t1970-01-03T06:00:00.000000000Z
                         WQXY\tnull\t1970-01-03T09:00:00.000000000Z
-                        NLRH\t1\t1970-01-03T09:00:00.000000000Z
+                        PVKN\tnull\t1970-01-03T09:00:00.000000000Z
                         CBWL\t1\t1970-01-03T09:00:00.000000000Z
                         PFYX\t1\t1970-01-03T09:00:00.000000000Z
+                        NLRH\t1\t1970-01-03T09:00:00.000000000Z
                         QWPK\tnull\t1970-01-03T09:00:00.000000000Z
-                        ONNL\tnull\t1970-01-03T09:00:00.000000000Z
                         LHTI\tnull\t1970-01-03T09:00:00.000000000Z
                         LFCY\tnull\t1970-01-03T09:00:00.000000000Z
-                        \tnull\t1970-01-03T09:00:00.000000000Z
                         ITWG\tnull\t1970-01-03T09:00:00.000000000Z
-                        PVKN\tnull\t1970-01-03T12:00:00.000000000Z
+                        \tnull\t1970-01-03T09:00:00.000000000Z
+                        ONNL\tnull\t1970-01-03T09:00:00.000000000Z
                         WQXY\tnull\t1970-01-03T12:00:00.000000000Z
-                        NLRH\tnull\t1970-01-03T12:00:00.000000000Z
+                        PVKN\tnull\t1970-01-03T12:00:00.000000000Z
                         CBWL\tnull\t1970-01-03T12:00:00.000000000Z
                         PFYX\tnull\t1970-01-03T12:00:00.000000000Z
+                        NLRH\tnull\t1970-01-03T12:00:00.000000000Z
                         QWPK\tnull\t1970-01-03T12:00:00.000000000Z
-                        ONNL\tnull\t1970-01-03T12:00:00.000000000Z
                         LHTI\tnull\t1970-01-03T12:00:00.000000000Z
                         LFCY\tnull\t1970-01-03T12:00:00.000000000Z
-                        \tnull\t1970-01-03T12:00:00.000000000Z
                         ITWG\tnull\t1970-01-03T12:00:00.000000000Z
-                        PVKN\tnull\t1970-01-03T15:00:00.000000000Z
+                        \tnull\t1970-01-03T12:00:00.000000000Z
+                        ONNL\tnull\t1970-01-03T12:00:00.000000000Z
                         WQXY\tnull\t1970-01-03T15:00:00.000000000Z
-                        NLRH\tnull\t1970-01-03T15:00:00.000000000Z
+                        PVKN\tnull\t1970-01-03T15:00:00.000000000Z
                         CBWL\tnull\t1970-01-03T15:00:00.000000000Z
                         PFYX\tnull\t1970-01-03T15:00:00.000000000Z
+                        NLRH\tnull\t1970-01-03T15:00:00.000000000Z
                         QWPK\tnull\t1970-01-03T15:00:00.000000000Z
-                        ONNL\tnull\t1970-01-03T15:00:00.000000000Z
                         LHTI\tnull\t1970-01-03T15:00:00.000000000Z
                         LFCY\tnull\t1970-01-03T15:00:00.000000000Z
-                        \tnull\t1970-01-03T15:00:00.000000000Z
                         ITWG\tnull\t1970-01-03T15:00:00.000000000Z
-                        PVKN\tnull\t1970-01-03T18:00:00.000000000Z
+                        \tnull\t1970-01-03T15:00:00.000000000Z
+                        ONNL\tnull\t1970-01-03T15:00:00.000000000Z
                         WQXY\tnull\t1970-01-03T18:00:00.000000000Z
-                        NLRH\tnull\t1970-01-03T18:00:00.000000000Z
+                        PVKN\tnull\t1970-01-03T18:00:00.000000000Z
                         CBWL\tnull\t1970-01-03T18:00:00.000000000Z
                         PFYX\tnull\t1970-01-03T18:00:00.000000000Z
+                        NLRH\tnull\t1970-01-03T18:00:00.000000000Z
                         QWPK\tnull\t1970-01-03T18:00:00.000000000Z
-                        ONNL\tnull\t1970-01-03T18:00:00.000000000Z
                         LHTI\tnull\t1970-01-03T18:00:00.000000000Z
                         LFCY\tnull\t1970-01-03T18:00:00.000000000Z
-                        \tnull\t1970-01-03T18:00:00.000000000Z
                         ITWG\tnull\t1970-01-03T18:00:00.000000000Z
-                        PVKN\tnull\t1970-01-03T21:00:00.000000000Z
+                        \tnull\t1970-01-03T18:00:00.000000000Z
+                        ONNL\tnull\t1970-01-03T18:00:00.000000000Z
                         WQXY\tnull\t1970-01-03T21:00:00.000000000Z
-                        NLRH\tnull\t1970-01-03T21:00:00.000000000Z
+                        PVKN\tnull\t1970-01-03T21:00:00.000000000Z
                         CBWL\tnull\t1970-01-03T21:00:00.000000000Z
                         PFYX\tnull\t1970-01-03T21:00:00.000000000Z
+                        NLRH\tnull\t1970-01-03T21:00:00.000000000Z
                         QWPK\tnull\t1970-01-03T21:00:00.000000000Z
-                        ONNL\tnull\t1970-01-03T21:00:00.000000000Z
                         LHTI\tnull\t1970-01-03T21:00:00.000000000Z
                         LFCY\tnull\t1970-01-03T21:00:00.000000000Z
-                        \tnull\t1970-01-03T21:00:00.000000000Z
                         ITWG\tnull\t1970-01-03T21:00:00.000000000Z
-                        PVKN\tnull\t1970-01-04T00:00:00.000000000Z
+                        \tnull\t1970-01-03T21:00:00.000000000Z
+                        ONNL\tnull\t1970-01-03T21:00:00.000000000Z
                         WQXY\tnull\t1970-01-04T00:00:00.000000000Z
-                        NLRH\tnull\t1970-01-04T00:00:00.000000000Z
+                        PVKN\tnull\t1970-01-04T00:00:00.000000000Z
                         CBWL\tnull\t1970-01-04T00:00:00.000000000Z
                         PFYX\tnull\t1970-01-04T00:00:00.000000000Z
+                        NLRH\tnull\t1970-01-04T00:00:00.000000000Z
                         QWPK\tnull\t1970-01-04T00:00:00.000000000Z
-                        ONNL\tnull\t1970-01-04T00:00:00.000000000Z
                         LHTI\tnull\t1970-01-04T00:00:00.000000000Z
                         LFCY\tnull\t1970-01-04T00:00:00.000000000Z
-                        \tnull\t1970-01-04T00:00:00.000000000Z
                         ITWG\tnull\t1970-01-04T00:00:00.000000000Z
-                        PVKN\tnull\t1970-01-04T03:00:00.000000000Z
+                        \tnull\t1970-01-04T00:00:00.000000000Z
+                        ONNL\tnull\t1970-01-04T00:00:00.000000000Z
                         WQXY\tnull\t1970-01-04T03:00:00.000000000Z
-                        NLRH\tnull\t1970-01-04T03:00:00.000000000Z
+                        PVKN\tnull\t1970-01-04T03:00:00.000000000Z
                         CBWL\tnull\t1970-01-04T03:00:00.000000000Z
                         PFYX\tnull\t1970-01-04T03:00:00.000000000Z
+                        NLRH\tnull\t1970-01-04T03:00:00.000000000Z
                         QWPK\t1\t1970-01-04T03:00:00.000000000Z
-                        ONNL\tnull\t1970-01-04T03:00:00.000000000Z
                         LHTI\tnull\t1970-01-04T03:00:00.000000000Z
                         LFCY\tnull\t1970-01-04T03:00:00.000000000Z
-                        \tnull\t1970-01-04T03:00:00.000000000Z
                         ITWG\tnull\t1970-01-04T03:00:00.000000000Z
-                        PVKN\tnull\t1970-01-04T06:00:00.000000000Z
+                        \tnull\t1970-01-04T03:00:00.000000000Z
+                        ONNL\tnull\t1970-01-04T03:00:00.000000000Z
                         WQXY\tnull\t1970-01-04T06:00:00.000000000Z
-                        NLRH\tnull\t1970-01-04T06:00:00.000000000Z
+                        PVKN\tnull\t1970-01-04T06:00:00.000000000Z
                         CBWL\tnull\t1970-01-04T06:00:00.000000000Z
                         PFYX\tnull\t1970-01-04T06:00:00.000000000Z
+                        NLRH\tnull\t1970-01-04T06:00:00.000000000Z
                         QWPK\tnull\t1970-01-04T06:00:00.000000000Z
-                        ONNL\t1\t1970-01-04T06:00:00.000000000Z
                         LHTI\t1\t1970-01-04T06:00:00.000000000Z
                         LFCY\t1\t1970-01-04T06:00:00.000000000Z
-                        \t1\t1970-01-04T06:00:00.000000000Z
                         ITWG\t1\t1970-01-04T06:00:00.000000000Z
+                        \t1\t1970-01-04T06:00:00.000000000Z
+                        ONNL\t1\t1970-01-04T06:00:00.000000000Z
                         """);
     }
 

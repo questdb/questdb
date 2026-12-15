@@ -73,6 +73,7 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
     private Map joinKeyMap;
     private Map matchIdsMap;
     private @Nullable Function nullKeyCheck;
+    private @Nullable RecordCursorFactory nullKeyGate;
     private RecordChain slaveChain;
     private SymbolTranslatingRecord symbolTranslatingRecord;
 
@@ -94,13 +95,15 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
             int @Nullable [] slaveSymbolKeyColumnIndices,
             JoinNullExtension nullExtension,
             @Nullable Function nullKeyCheck,
-            @Nullable NullKeyMatch nullKeyMatch
+            @Nullable NullKeyMatch nullKeyMatch,
+            @Nullable RecordCursorFactory nullKeyGate
     ) {
         super(metadata, joinCondition, masterFactory, slaveFactory);
         this.filter = filter;
         this.nullExtension = nullExtension;
         this.nullKeyCheck = nullKeyCheck;
         this.nullKeyMatch = nullKeyMatch;
+        this.nullKeyGate = nullKeyGate;
         try {
             this.masterSink = masterSink;
             this.slaveKeySink = slaveKeySink;
@@ -206,6 +209,9 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
         }
         sink.child(masterFactory);
         sink.child("Hash", slaveFactory);
+        if (nullKeyGate != null) {
+            sink.child("Null key gate", nullKeyGate);
+        }
     }
 
     @Override
@@ -216,6 +222,8 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
         this.filter = null;
         final Function nullKeyCheck = this.nullKeyCheck;
         this.nullKeyCheck = null;
+        final RecordCursorFactory nullKeyGate = this.nullKeyGate;
+        this.nullKeyGate = null;
         final Map joinKeyMap = this.joinKeyMap;
         this.joinKeyMap = null;
         final Map matchIdsMap = this.matchIdsMap;
@@ -228,6 +236,7 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
         failure = Misc.freeBestEffort(failure, cursor);
         failure = Misc.freeBestEffort(failure, filter);
         failure = Misc.freeBestEffort(failure, nullKeyCheck);
+        failure = Misc.freeBestEffort(failure, nullKeyGate);
         failure = Misc.freeBestEffort(failure, joinKeyMap);
         failure = Misc.freeBestEffort(failure, slaveChain);
         if (matchIdsMap != joinKeyMap) {
@@ -247,14 +256,15 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
 
         AbstractHashOuterJoinFilteredRecordCursor(int columnSplit, Map joinKeyMap, RecordChain slaveChain) {
             super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord);
-            nullKeys = new HashOuterJoinNullKeys(new NullKeyChains(), filter, joinKeyMap, masterSink, nullExtension, nullKeyCheck, null, nullKeyMatch);
+            nullKeys = new HashOuterJoinNullKeys(new NullKeyChains(), filter, joinKeyMap, masterSink, nullExtension, nullKeyCheck, null, nullKeyMatch, nullKeyGate);
         }
 
         @Override
         public void close() {
+            Throwable failure = nullKeys.closeGateBestEffort(null);
             super.close();
             // _close() detaches the filter and the NULL key check before it frees this cursor
-            Throwable failure = Function.cursorClosedBestEffort(null, filter);
+            failure = Function.cursorClosedBestEffort(failure, filter);
             failure = Function.cursorClosedBestEffort(failure, nullKeyCheck);
             CairoException.rethrowCleanupFailure(failure);
         }
@@ -271,7 +281,7 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
         @Override
         protected void ofWithoutAdopt(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionContext sqlExecutionContext) throws SqlException {
             super.ofWithoutAdopt(masterCursor, slaveCursor, sqlExecutionContext);
-            nullKeys.clear();
+            nullKeys.of(sqlExecutionContext);
         }
 
         void initFunctions(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionContext sqlExecutionContext) throws SqlException {
