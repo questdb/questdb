@@ -180,11 +180,6 @@ public class ArgSwappingFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public boolean isCursorArgumentExecutedPerWorker() {
-        return delegate.isCursorArgumentExecutedPerWorker();
-    }
-
-    @Override
     public boolean isNonDeterministic() {
         return delegate.isNonDeterministic();
     }

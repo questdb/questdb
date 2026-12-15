@@ -57,7 +57,6 @@ public class WrappingFunctionFactoryContractTest extends AbstractCairoTest {
         Assert.assertEquals("=(LI)", swapped.getSignature());
         Assert.assertTrue(swapped.isBoolean());
         Assert.assertTrue(swapped.isArgumentIgnoring());
-        Assert.assertTrue(swapped.isCursorArgumentExecutedPerWorker());
 
         bind(ColumnType.LONG, ColumnType.INT);
         Assert.assertEquals(FunctionFactory.SymbolRead.NONE, swapped.getSymbolReadBound(args));
@@ -84,7 +83,6 @@ public class WrappingFunctionFactoryContractTest extends AbstractCairoTest {
         Assert.assertEquals("!=(IL)", negated.getSignature());
         Assert.assertTrue(negated.isBoolean());
         Assert.assertTrue(negated.isArgumentIgnoring());
-        Assert.assertTrue(negated.isCursorArgumentExecutedPerWorker());
         Assert.assertEquals(FunctionFactory.SymbolRead.KEY_OR_TEXT, negated.getSymbolReadBound(args));
         Assert.assertFalse(negated.isSymbolKeySetProvider(args, true));
         Assert.assertEquals(FunctionFactory.PatternMatch.NONE, negated.getPatternMatch());
@@ -163,7 +161,6 @@ public class WrappingFunctionFactoryContractTest extends AbstractCairoTest {
         Assert.assertEquals(what, delegate.getConstness(), factory.getConstness());
         Assert.assertEquals(what, delegate.getExecutionRequirements(), factory.getExecutionRequirements());
         Assert.assertEquals(what, delegate.isArgumentIgnoring(), factory.isArgumentIgnoring());
-        Assert.assertEquals(what, delegate.isCursorArgumentExecutedPerWorker(), factory.isCursorArgumentExecutedPerWorker());
         Assert.assertEquals(what, delegate.isNonDeterministic(), factory.isNonDeterministic());
         Assert.assertEquals(what, delegate.isRandom(), factory.isRandom());
         Assert.assertEquals(what, delegate.isRuntimeConstant(), factory.isRuntimeConstant());
@@ -233,11 +230,6 @@ public class WrappingFunctionFactoryContractTest extends AbstractCairoTest {
 
         @Override
         public boolean isBoolean() {
-            return true;
-        }
-
-        @Override
-        public boolean isCursorArgumentExecutedPerWorker() {
             return true;
         }
 

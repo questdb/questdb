@@ -684,15 +684,10 @@ public final class FunctionInstantiator implements Mutable {
             hasOversizedInstantiationFrame = true;
         }
         try {
-            final boolean isSubqueryExecuted = workerCloneDepth > 0 && call.getOverload().getFactory().isCursorArgumentExecutedPerWorker();
             for (int i = 0; i < count; i++) {
                 // Reserve every slot before construction; each returned child is
                 // immediately owned by this frame until its factory consumes it.
-                final BoundExpression argument = call.argumentAt(i);
-                final Function child = isSubqueryExecuted && argument instanceof CursorExpression cursor
-                        ? new CursorFunction(generateSubquery(cursor, executionContext))
-                        : instantiateNew(argument, input, metadata, executionContext);
-                frame.functions.setQuick(i, child);
+                frame.functions.setQuick(i, instantiateNew(call.argumentAt(i), input, metadata, executionContext));
                 frame.positions.setQuick(i, call.getArgumentPosition(i));
             }
             FunctionFactoryDescriptor overload = call.getOverload();
