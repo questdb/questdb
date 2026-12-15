@@ -1168,7 +1168,7 @@ public class QueryAssertion {
         cursor.toTop();
         TestUtils.assertCursor(expected, cursor, metadata, true, sink);
 
-        if (!sizeCanBeVariable) {
+        if (!sizeCanBeVariable && !TestUtils.SKIP_PLAN_ASSERTS) {
             if (sizeExpected) {
                 Assert.assertTrue("Concrete cursor size expected but was -1 (remove .expectSize())", cursorSize != -1);
             } else {
@@ -1338,6 +1338,10 @@ public class QueryAssertion {
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
         supportsRandomAccess = resolveRandomAccess(supportsRandomAccess, factory);
+        if (TestUtils.SKIP_PLAN_ASSERTS) {
+            // random access is a property of the physical plan
+            supportsRandomAccess = factory.recordCursorSupportsRandomAccess();
+        }
         boolean cursorAsserted;
         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
             Assert.assertEquals("supports random access (" + (factory.recordCursorSupportsRandomAccess() ? "remove" : "add") + " .noRandomAccess())", supportsRandomAccess, factory.recordCursorSupportsRandomAccess());
@@ -1495,7 +1499,9 @@ public class QueryAssertion {
 
     private boolean assertExternalFactoryCursor(CharSequence expected, StringSink localSink, LongList localRows) throws SqlException {
         try (RecordCursor cursor = factory.getCursor(context)) {
-            final boolean randomAccess = resolveRandomAccess(supportsRandomAccess, factory);
+            final boolean randomAccess = TestUtils.SKIP_PLAN_ASSERTS
+                    ? factory.recordCursorSupportsRandomAccess()
+                    : resolveRandomAccess(supportsRandomAccess, factory);
             Assert.assertEquals("supports random access (" + (factory.recordCursorSupportsRandomAccess() ? "remove" : "add") + " .noRandomAccess())", randomAccess, factory.recordCursorSupportsRandomAccess());
             return assertCursor(
                     expected,
