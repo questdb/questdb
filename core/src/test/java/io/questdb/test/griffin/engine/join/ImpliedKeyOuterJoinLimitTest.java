@@ -126,6 +126,13 @@ public class ImpliedKeyOuterJoinLimitTest extends AbstractCairoTest {
                     assertQuery(sql + " LIMIT 0").noLeakCheck().assertsPlanNotContaining("nullKeyMatchBatch");
                     // an ON residual that may change its answer for a pair it evaluates again
                     assertQuery(onRandom(sql) + " LIMIT 3").noLeakCheck().assertsPlanNotContaining("nullKeyMatchBatch");
+                    // a NULL bound
+                    for (String limit : new String[]{" LIMIT NULL::LONG", " LIMIT NULL::INT", " LIMIT NULL::LONG, 3", " LIMIT 2, NULL::LONG"}) {
+                        assertQuery(sql + limit).noLeakCheck().assertsPlanNotContaining("nullKeyMatchBatch");
+                        assertSqlCursors(onRandom(sql) + limit, sql + limit);
+                    }
+                    assertQuery("SELECT * FROM (" + sql + " LIMIT NULL::LONG) ORDER BY a_id, b_id").noLeakCheck().expectSize()
+                            .returns(kind.equals("FULL") ? FULL_ROWS : RIGHT_ROWS);
                 }
                 // a LEFT join hashes no row it NULL-extends
                 assertQuery(join(master, "LEFT") + " LIMIT 3").noLeakCheck().assertsPlanNotContaining("nullKeyMatchBatch");
@@ -139,8 +146,18 @@ public class ImpliedKeyOuterJoinLimitTest extends AbstractCairoTest {
             final String randomInput = join("(SELECT id, k, v * rnd_int(1, 2, 0) v FROM a_big)", "FULL") + " LIMIT 3";
             assertQuery(randomInput).noLeakCheck().assertsPlanContaining("impliedKey: true", "rnd_int(1,2,0)");
             assertQuery(randomInput).noLeakCheck().assertsPlanNotContaining("nullKeyMatchBatch");
-            assertQuery(join("a_big", "FULL").replace("FROM a_big a", "FROM a_big a JOIN a c ON c.id = a.id") + " LIMIT 3")
-                    .noLeakCheck().assertsPlanNotContaining("nullKeyMatchBatch");
+            final String threeInputs = join("a_big", "FULL").replace("FROM a_big a", "FROM a_big a JOIN a c ON c.id = a.id") + " LIMIT 3";
+            assertQuery(threeInputs).noLeakCheck().assertsPlanNotContaining("nullKeyMatchBatch");
+            assertSqlCursors(onRandom(threeInputs), threeInputs);
+            execute("CREATE TABLE a_sym AS (SELECT id, k, v, 'x'::SYMBOL s FROM a_big), INDEX(s)");
+            final String indexed = join("(SELECT id, k, v FROM a_sym WHERE s = 'x' AND id > 0)", "FULL") + " LIMIT 3";
+            assertQuery(indexed).noLeakCheck().assertsPlanContaining("impliedKey: true", "Index forward scan", "filter: 0<id");
+            assertQuery(indexed).noLeakCheck().assertsPlanNotContaining("nullKeyMatchBatch");
+            assertSqlCursors(onRandom(indexed), indexed);
+            final String grouped = join("(SELECT k, max(v) v, max(id) id FROM a_big GROUP BY k ORDER BY k)", "FULL") + " LIMIT 3";
+            assertQuery(grouped).noLeakCheck().assertsPlanContaining("impliedKey: true", "GroupBy");
+            assertQuery(grouped).noLeakCheck().assertsPlanNotContaining("nullKeyMatchBatch");
+            assertSqlCursors(onRandom(grouped), grouped);
             // an ON residual that reads one input decides the pairs of its rows by that row alone
             final String masterResidual = join("a_big", "FULL").replace("ON a.v >= b.v", "ON a.v >= 5") + " LIMIT 3";
             assertQuery(masterResidual).noLeakCheck().assertsPlanContaining("impliedKey: true");

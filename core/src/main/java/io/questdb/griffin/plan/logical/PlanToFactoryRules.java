@@ -624,34 +624,38 @@ public final class PlanToFactoryRules {
      * {@link #isNullKeyMatchDeferrable}. Null otherwise.
      */
     public static @Nullable JoinInput deferredNullKeyStep(LimitPlan limit) {
-        if (!(LogicalPlans.skipProjects(limit.getChild()) instanceof JoinPlan join) || join.getOrderedInputs().size() < 2) {
-            return null;
+        if (LogicalPlans.skipProjects(limit.getChild()) instanceof JoinPlan join && isNullKeyMatchDeferrable(join, 1)) {
+            return join.getOrderedInputs().getQuick(1);
         }
-        final JoinInput step = join.getOrderedInputs().getLast();
-        return isNullKeyMatchDeferrable(join, step) ? step : null;
+        return null;
     }
 
     /**
-     * Whether the join step may defer matching the rows of its NULL key chain to its probed rows until the probe ends,
-     * so that the rows of that chain come out before the join matches them all: the step joins the two inputs of the
-     * join with a light RIGHT or FULL hash join NULL-extended by its ON residual, see
-     * {@link JoinNullExtension#BY_ON_RESIDUAL}, whose pairs of rows decide the ON residual, see
-     * {@link NullKeyMatch#PER_PAIR}. Each deferred pass reads the probed rows again, so the ON residual must give a pair
-     * the same answer each time within an execution, see {@link LogicalPlans#isOrderIndependent}, and each input must
-     * read its rows again at the cost of the scan alone, see {@link #isScanReread}: the join hashes either at execution.
+     * Whether the join step at {@code order} among the ordered inputs of the join may defer matching the rows of its
+     * NULL key chain to its probed rows until the probe ends, so that the rows of that chain come out before the join
+     * matches them all: the step joins the two inputs of the join with a light RIGHT or FULL hash join NULL-extended
+     * by its ON residual, see {@link JoinNullExtension#BY_ON_RESIDUAL}, whose pairs of rows decide the ON residual,
+     * see {@link NullKeyMatch#PER_PAIR}. Each deferred pass reads the probed rows again, so the ON residual must give a
+     * pair the same answer each time within an execution, see {@link LogicalPlans#isOrderIndependent}, and each input
+     * must read its rows again at the cost of the scan alone, see {@link #isScanReread}: the join hashes either at
+     * execution.
      */
-    public static boolean isNullKeyMatchDeferrable(JoinPlan join, JoinInput step) {
+    public static boolean isNullKeyMatchDeferrable(JoinPlan join, int order) {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
-        return ordered.size() == 2 && ordered.getQuick(1) == step && step.isAlgorithmDecided()
-                && step.getAlgorithm() == JoinInput.Algorithm.LIGHT_HASH
+        if (order != 1 || ordered.size() != 2) {
+            return false;
+        }
+        final JoinInput step = ordered.getQuick(1);
+        return step.getAlgorithm() == JoinInput.Algorithm.LIGHT_HASH
                 && (step.getJoinType() == JoinKind.FULL_OUTER || step.getJoinType() == JoinKind.RIGHT_OUTER)
                 && nullKeyMatch(step) == NullKeyMatch.PER_PAIR && LogicalPlans.isOrderIndependent(step.getMatchFilter())
                 && isScanReread(ordered.getQuick(0).getInput()) && isScanReread(step.getInput());
     }
 
     /**
-     * Whether reading the rows of the input again costs the scan of a table alone: a scan without a residual filter,
-     * under projections whose values stay the same within an execution, see {@link LogicalPlans#isStableWithinExecution}.
+     * Whether reading the rows of the input again costs the scan of a table alone: a scan under projections whose
+     * values stay the same within an execution, see {@link LogicalPlans#isStableWithinExecution}. Access path planning
+     * gives a scan a residual only from the filter or LATEST BY over it, which this input then lacks.
      */
     private static boolean isScanReread(LogicalPlan input) {
         while (input instanceof ProjectPlan project) {
@@ -660,7 +664,11 @@ public final class PlanToFactoryRules {
             }
             input = project.getChild();
         }
-        return input instanceof ScanPlan scan && scan.getResidual() == null;
+        if (input instanceof ScanPlan scan) {
+            assert scan.getResidual() == null;
+            return true;
+        }
+        return false;
     }
 
     /**
