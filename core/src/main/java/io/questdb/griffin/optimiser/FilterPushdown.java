@@ -491,10 +491,11 @@ final class FilterPushdown implements OptimiserPass {
 
     /**
      * The ordered position after which a RIGHT or FULL step NULL-extends the columns of the step at {@code position} as
-     * those of its master: the outer step before an OUTER CROSS step NULL-extends the columns of that step too.
+     * those of its master: the outer step before an OUTER CROSS or OUTER LEFT step NULL-extends the columns of that
+     * step too.
      */
     private static int masterPosition(ObjList<JoinInput> ordered, int position) {
-        return ordered.getQuick(position).getJoinType() == JoinKind.OUTER_CROSS ? position - 2 : position;
+        return ordered.getQuick(position).getJoinType().isMasterNullExtensionRead() ? position - 2 : position;
     }
 
     /**
@@ -789,6 +790,16 @@ final class FilterPushdown implements OptimiserPass {
             if (source >= 0 && isTransitiveFactSafe(join, source, isMasterNulled, predicate, -1)) {
                 deriveTransitiveFilters(join, predicate);
             }
+        }
+    }
+
+    /**
+     * Filters the rows a step joins with its ON residual once the step NULL-extends neither input.
+     */
+    private void filterReducedStep(JoinInput step) throws SqlException {
+        if (!step.getJoinType().isOuter() && step.getOnResidual() != null) {
+            step.setPostJoinFilter(context.getRewriter().combineConjunction(step.getOnResidual(), step.getPostJoinFilter(), step.getPosition()));
+            step.setOnResidual(null);
         }
     }
 
@@ -1511,8 +1522,9 @@ final class FilterPushdown implements OptimiserPass {
      * {@link JoinInput#dropSlaveNullExtension}. The steps in between pass such a row on with those columns NULL, or
      * drop it and, when they are RIGHT or FULL, NULL-extend the rows it matched, whose columns are NULL too; a SPLICE
      * step pairs the rows of its input with the master rows that remain, so no step before it reduces. An OUTER CROSS
-     * step joins as a CROSS step once the outer step before it NULL-extends no master row. A step reduced to INNER or
-     * CROSS filters the rows it joins with its ON residual. Returns whether a step changed.
+     * step joins as a CROSS step, and an OUTER LEFT step as a LEFT step, once the outer step before it NULL-extends no
+     * master row. A step reduced to INNER or CROSS filters the rows it joins with its ON residual. Returns whether a
+     * step changed.
      */
     private boolean reduceOuterJoins(JoinPlan join, BoundExpression predicate, int lastInput, int firstOuter) throws SqlException {
         if (predicate instanceof FunctionExpression call && call.isAnd()) {
@@ -1563,18 +1575,23 @@ final class FilterPushdown implements OptimiserPass {
             }
             if (isMasterRejected) {
                 step.dropMasterNullExtension();
-                if (i + 1 < ordered.size() && ordered.getQuick(i + 1).getJoinType() == JoinKind.OUTER_CROSS) {
-                    ordered.getQuick(i + 1).setJoinType(JoinKind.CROSS);
+                final JoinInput next = i + 1 < ordered.size() ? ordered.getQuick(i + 1) : null;
+                if (next != null && next.getJoinType() == JoinKind.OUTER_CROSS) {
+                    next.setJoinType(JoinKind.CROSS);
+                } else if (next != null && next.getJoinType() == JoinKind.OUTER_LEFT) {
+                    next.setJoinType(JoinKind.LEFT_OUTER);
+                    if (firstReadPosition <= i + 1 && i + 1 <= lastReadPosition
+                            && (firstReadPosition == lastReadPosition || isSideRejected(conjunct, i + 1, false))) {
+                        next.dropSlaveNullExtension();
+                        filterReducedStep(next);
+                    }
                 }
             }
             if (!isMasterRejected && !isSlaveRejected) {
                 continue;
             }
             isReduced = true;
-            if (!step.getJoinType().isOuter() && step.getOnResidual() != null) {
-                step.setPostJoinFilter(context.getRewriter().combineConjunction(step.getOnResidual(), step.getPostJoinFilter(), step.getPosition()));
-                step.setOnResidual(null);
-            }
+            filterReducedStep(step);
         }
         return isReduced;
     }

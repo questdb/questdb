@@ -24,12 +24,14 @@
 
 package io.questdb.test.griffin.engine.join;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
@@ -51,18 +53,10 @@ import org.junit.Assert;
 import org.junit.Test;
 
 /**
- * Verifies cost- and topology-aware pruning of scan-filter copies before RIGHT and FULL joins:
- * <ul>
- *   <li>DIRECT scans (plain equi RIGHT/FULL, outer loop of NestedLoopFullJoin, keyed INNER prefix):
- *       drop expensive per-row copies (regex, md5/sha, regexp_replace, glob, regex-fallback LIKE,
- *       json_extract, geo_distance), keep cheap siblings (and recover JIT on them), and keep access
- *       paths (interval scans, indexed symbol scans, symbol pattern indexes, Parquet pruning).</li>
- *   <li>RESCANNED inputs (master ahead of NestedLoopRightJoin / JOIN_CROSS_RIGHT, or slave of
- *       JOIN_CROSS before a nulling join): drop all residual per-row copies while still keeping
- *       interval/index/Parquet access paths.</li>
- *   <li>AMPLIFIED inputs (master ahead of CROSS / non-equi INNER / non-equi LEFT / UNNEST / LATERAL
- *       before a nulling join): keep scan-filter copies so O(|other|) row amplification is avoided.</li>
- * </ul>
+ * Verifies where the WHERE clause over a RIGHT or FULL join runs. A conjunct that rejects the row of NULLs reduces the
+ * join to INNER or LEFT, whose inputs take the conjuncts as those of a written INNER join do: a row evaluates each
+ * conjunct once, on the scan, however expensive it is, and the scan keeps its access path (interval, index, symbol
+ * pattern, Parquet row groups). A reference query, whose LIMIT keeps the whole filter above the join, gives the rows.
  */
 public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
     private static final String EXPECTED_ASYNC_FILTER = JitUtil.isJitSupported() ? "Async JIT Filter" : "Async Filter";
@@ -364,7 +358,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     "SELECT t1.id, t1.k, t1.k1 FROM (SELECT a.id, t1.k, b.k AS k1, t1.s FROM a CROSS JOIN t1 RIGHT JOIN b ON b.k = t1.k LIMIT 1_000_000_000) t1 WHERE md5(t1.s) IS NOT NULL"
             );
             final String crossSlaveMd5Below = planFrom(crossSlaveMd5, "Cross Join");
-            Assert.assertFalse(crossSlaveMd5Below, crossSlaveMd5Below.contains("md5("));
+            Assert.assertEquals(crossSlaveMd5Below, 1, countOccurrences(crossSlaveMd5Below, "md5("));
 
             final String crossSlaveId = "SELECT a.id, t1.k, b.k FROM a CROSS JOIN t1 RIGHT JOIN b ON b.k = t1.k WHERE t1.k > 0";
             assertMatchesReference(
@@ -384,7 +378,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             );
             final String crossSlaveIntervalBelow = planFrom(crossSlaveIntervalAndMd5, "Cross Join");
             Assert.assertTrue(crossSlaveIntervalBelow, crossSlaveIntervalBelow.contains("Interval forward scan on: t1"));
-            Assert.assertFalse(crossSlaveIntervalBelow, crossSlaveIntervalBelow.contains("md5("));
+            Assert.assertEquals(crossSlaveIntervalBelow, 1, countOccurrences(crossSlaveIntervalBelow, "md5("));
 
             // Non-equi INNER JOIN before RIGHT JOIN homogenizes to JOIN_CROSS: a is AMPLIFIED -> keeps regex
             assertPlanAndMatchesReference(
@@ -404,8 +398,8 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                             + " WHERE a.id > 0 AND md5(a.s) IS NOT NULL"
             );
             final String keyedPrefixBelow = planFrom(keyedPrefix, "Hash Join Light");
-            Assert.assertFalse(keyedPrefixBelow, keyedPrefixBelow.contains("md5("));
-            Assert.assertTrue(keyedPrefixBelow, keyedPrefixBelow.contains("filter: 0<id"));
+            Assert.assertEquals(keyedPrefixBelow, 1, countOccurrences(keyedPrefixBelow, "md5("));
+            Assert.assertTrue(keyedPrefixBelow, keyedPrefixBelow.contains("filter: (0<id and md5(s) is not null)"));
         });
     }
 
@@ -419,7 +413,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             final String twoExpensive = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE " + twoExpensiveWhere + " ORDER BY a.id, b.k";
             assertMatchesReference(twoExpensive, equiRightJoinRef(twoExpensiveWhere, " ORDER BY a.id, a.k"));
             final String twoExpensiveBelow = planFrom(twoExpensive, "Hash Join Light");
-            Assert.assertFalse(twoExpensiveBelow, twoExpensiveBelow.contains("Filter") || twoExpensiveBelow.contains("md5(") || twoExpensiveBelow.contains(" ~ "));
+            Assert.assertTrue(twoExpensiveBelow, twoExpensiveBelow.contains("filter: (md5(s) is not null and s ~ ^alpha)"));
 
             // Non-thread-safe NONE predicate + 1/2/3 cheap DIRECT conjuncts + expensive DIRECT conjunct
             // under parallel filter execution: exercises conjoin() building And/Ternary/Quaternary functions
@@ -442,7 +436,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                             .noLeakCheck()
                             .returns("id\tk\n1\t1\n");
                     final String below = planFrom(sql, "Hash Join Light");
-                    Assert.assertFalse(below, below.contains("md5("));
+                    Assert.assertEquals(below, 1, countOccurrences(below, "md5("));
                     Assert.assertTrue(below, below.contains("s ~ ^alpha") && below.contains("0<id"));
                 }
             } finally {
@@ -545,7 +539,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     .returns("id\ts\tk\n4\tt1_four\t4\n");
             final String postJoinBelow = planFrom(postJoinSql, "Hash Join Light");
             Assert.assertTrue(postJoinBelow, postJoinBelow.contains("10<v"));
-            Assert.assertFalse(postJoinBelow, postJoinBelow.contains("md5("));
+            Assert.assertEquals(postJoinBelow, 1, countOccurrences(postJoinBelow, "md5("));
 
             // 2) generateFilter0 callsite: idiomatic CTE & VIEW with IN (SELECT ... WHERE ...) + FULL JOIN + ~
             final String cteSql = """
@@ -563,7 +557,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     .returns("id\tk\n1\t1\n");
             final String cteBelow = planFrom(cteSql, "Hash Left Outer Join Light");
             Assert.assertTrue(cteBelow, cteBelow.contains("filter: active"));
-            Assert.assertFalse(cteBelow, cteBelow.contains("note ~ ^BUY"));
+            Assert.assertEquals(cteBelow, 1, countOccurrences(cteBelow, "note ~ ^BUY"));
 
             final String viewSql = """
                     SELECT o.id, b.k
@@ -605,7 +599,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     .returns("id\ts\tk\n4\ta_four\t4\n");
             final String latestOnBelow = planFrom(latestOnSubqSql, "Hash Join Light");
             Assert.assertTrue(latestOnBelow, latestOnBelow.contains("LatestBy"));
-            Assert.assertFalse(latestOnBelow, latestOnBelow.contains("md5("));
+            Assert.assertEquals(latestOnBelow, 1, countOccurrences(latestOnBelow, "md5("));
 
             // 4) generateFilter0 callsite: scalar LATEST ON + WHERE subquery (both must survive)
             final String latestOnWhereSubqSql = """
@@ -623,7 +617,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     .returns("id\ts\tk\n4\ta_four\t4\n");
             final String latestOnWhereBelow = planFrom(latestOnWhereSubqSql, "Hash Join Light");
             Assert.assertTrue(latestOnWhereBelow, latestOnWhereBelow.contains("LatestBy") && latestOnWhereBelow.contains("10<v"));
-            Assert.assertFalse(latestOnWhereBelow, latestOnWhereBelow.contains("md5("));
+            Assert.assertEquals(latestOnWhereBelow, 1, countOccurrences(latestOnWhereBelow, "md5("));
 
             // 5) generateFilter0 callsite: subquery with intrinsic timestamp interval (generateSelectChoose)
             final String intervalSubqSql = """
@@ -641,7 +635,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     .returns("id\ts\tk\n4\ta_four\t4\n");
             final String intervalSubqBelow = planFrom(intervalSubqSql, "Hash Join Light");
             Assert.assertTrue(intervalSubqBelow, intervalSubqBelow.contains("Interval forward scan on: c"));
-            Assert.assertFalse(intervalSubqBelow, intervalSubqBelow.contains("md5("));
+            Assert.assertEquals(intervalSubqBelow, 1, countOccurrences(intervalSubqBelow, "md5("));
 
             // 6) generateFilter0 callsite: IN (SELECT DISTINCT idx_sym ... WHERE ts ...)
             final String distinctSubqSql = """
@@ -659,7 +653,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     .returns("id\tsym\tk\n2\ts2\t2\n4\ts2\t4\n");
             final String distinctBelow = planFrom(distinctSubqSql, "Hash Join Light");
             Assert.assertTrue(distinctBelow, distinctBelow.contains("Interval forward scan on: c2"));
-            Assert.assertFalse(distinctBelow, distinctBelow.contains("md5("));
+            Assert.assertEquals(distinctBelow, 1, countOccurrences(distinctBelow, "md5("));
 
             // 7) generateFilter0 callsite: scalar boolean subquery coerced inside split AND
             final String boolSubqFalseSql = """
@@ -746,7 +740,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     .returns("id\ts\tk\n4\ta_four\t4\n");
             final String intrinsicBelow = planFrom(intrinsicSql, "Hash Join Light");
             Assert.assertTrue(intrinsicBelow, intrinsicBelow.contains("Index forward scan on: idx_sym") && intrinsicBelow.contains("10<v"));
-            Assert.assertFalse(intrinsicBelow, intrinsicBelow.contains("md5("));
+            Assert.assertEquals(intrinsicBelow, 1, countOccurrences(intrinsicBelow, "md5("));
 
             // 11) tryGenerateSymbolPatternIndex callsite: adaptive symbol pattern + scalar WHERE subquery + md5
             final String adaptiveSql = """
@@ -764,7 +758,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     .returns("id\ts\tk\n4\ta_four\t4\n");
             final String adaptiveBelow = planFrom(adaptiveSql, "Hash Join Light");
             Assert.assertTrue(adaptiveBelow, adaptiveBelow.contains("AdaptiveSymbolPattern") && adaptiveBelow.contains("10<v"));
-            Assert.assertFalse(adaptiveBelow, adaptiveBelow.contains("md5("));
+            Assert.assertEquals(adaptiveBelow, 1, countOccurrences(adaptiveBelow, "md5("));
         });
     }
 
@@ -992,7 +986,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             assertMatchesReference(intervalAndMd5, equiRightJoinRef(intervalAndMd5Where, ""));
             final String intervalBelow = planFrom(intervalAndMd5, "Hash Join Light");
             Assert.assertTrue(intervalBelow, intervalBelow.contains("Interval forward scan on: a"));
-            Assert.assertFalse(intervalBelow, intervalBelow.contains("md5("));
+            Assert.assertEquals(intervalBelow, 1, countOccurrences(intervalBelow, "md5("));
 
             // Indexed SYMBOL equality + md5 -> index scan kept, md5 dropped from residual filter
             final String idxEqAndMd5Where = "a.idx_sym = 's1' AND md5(a.s) IS NOT NULL";
@@ -1001,7 +995,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             final String idxEqBelow = planFrom(idxEqAndMd5, "Hash Join Light");
             Assert.assertTrue(idxEqBelow, idxEqBelow.contains("Index forward scan on: idx_sym")
                     || idxEqBelow.contains("Covering Index"));
-            Assert.assertFalse(idxEqBelow, idxEqBelow.contains("md5("));
+            Assert.assertEquals(idxEqBelow, 1, countOccurrences(idxEqBelow, "md5("));
 
             // Indexed static SYMBOL pattern scan + md5 -> pattern index kept, md5 dropped from residual
             final String idxPatAndMd5Where = "a.idx_sym ~ '^s1' AND md5(a.s) IS NOT NULL";
@@ -1009,7 +1003,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             assertMatchesReference(idxPatAndMd5, equiRightJoinRef(idxPatAndMd5Where, ""));
             final String idxPatBelow = planFrom(idxPatAndMd5, "Hash Join Light");
             Assert.assertTrue(idxPatBelow, idxPatBelow.contains("idx_sym ~ ^s1"));
-            Assert.assertFalse(idxPatBelow, idxPatBelow.contains("md5("));
+            Assert.assertEquals(idxPatBelow, 1, countOccurrences(idxPatBelow, "md5("));
         });
     }
 
@@ -1037,8 +1031,8 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                         final String directMixed = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE " + directMixedWhere;
                         assertMatchesReference(directMixed, equiRightJoinRef(directMixedWhere, ""));
                         final String directMixedBelow = planFrom(directMixed, "Hash Join Light");
-                        Assert.assertTrue(directMixedBelow, directMixedBelow.contains("filter: 0<id"));
-                        Assert.assertFalse(directMixedBelow, directMixedBelow.contains("md5("));
+                        Assert.assertTrue(directMixedBelow, directMixedBelow.contains("filter: (0<id and md5(s) is not null)"));
+                        Assert.assertEquals(directMixedBelow, 1, countOccurrences(directMixedBelow, "md5("));
 
                         // RESCANNED dropped in ALL modes
                         final String nonEquiMd5 = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.v > b.v WHERE " + directMixedWhere;
@@ -1089,8 +1083,8 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                             + " WHERE a.id > 0 AND md5(a.s) IS NOT NULL"
             );
             final String equiFullBelow = planFrom(equiFull, "Hash Left Outer Join Light");
-            Assert.assertTrue(equiFullBelow, equiFullBelow.contains(EXPECTED_ASYNC_FILTER) && equiFullBelow.contains("filter: 0<id"));
-            Assert.assertFalse(equiFullBelow, equiFullBelow.contains("md5("));
+            Assert.assertTrue(equiFullBelow, equiFullBelow.contains("Async Filter") && equiFullBelow.contains("filter: (0<id and md5(s) is not null)"));
+            Assert.assertEquals(equiFullBelow, 1, countOccurrences(equiFullBelow, "md5("));
 
             // Non-equi FULL JOIN: master is outer loop (DIRECT, scanned once), so keeps cheap sibling and drops md5
             final String nonEquiFullMixed = "SELECT a.id, b.k FROM a FULL JOIN b ON a.v > b.v WHERE a.id > 0 AND md5(a.s) IS NOT NULL";
@@ -1100,8 +1094,8 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                             + " WHERE a.id > 0 AND md5(a.s) IS NOT NULL"
             );
             final String nonEquiFullMixedBelow = planFrom(nonEquiFullMixed, "Nested Loop Left Join");
-            Assert.assertTrue(nonEquiFullMixedBelow, nonEquiFullMixedBelow.contains("filter: 0<id"));
-            Assert.assertFalse(nonEquiFullMixedBelow, nonEquiFullMixedBelow.contains("md5("));
+            Assert.assertTrue(nonEquiFullMixedBelow, nonEquiFullMixedBelow.contains("filter: (0<id and md5(s) is not null)"));
+            Assert.assertEquals(nonEquiFullMixedBelow, 1, countOccurrences(nonEquiFullMixedBelow, "md5("));
 
             // Non-equi FULL JOIN with md5 alone -> no scan filter under Nested Loop Full Join
             final String nonEquiFullMd5 = "SELECT a.id, b.k FROM a FULL JOIN b ON a.v > b.v WHERE md5(a.s) IS NOT NULL";
@@ -1111,7 +1105,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                             + " WHERE md5(a.s) IS NOT NULL"
             );
             final String nonEquiFullMd5Below = planFrom(nonEquiFullMd5, "Nested Loop Left Join");
-            Assert.assertFalse(nonEquiFullMd5Below, nonEquiFullMd5Below.contains("Filter"));
+            Assert.assertTrue(nonEquiFullMd5Below, nonEquiFullMd5Below.contains("filter: md5(s) is not null"));
         });
     }
 
@@ -1276,7 +1270,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             Assert.assertEquals(plan, 2, countOccurrences(plan, "Hash Join Light"));
             Assert.assertFalse(plan, plan.contains("Hash Right Outer Join"));
             Assert.assertFalse(plan, plan.contains("0<a.c"));
-            Assert.assertTrue(plan, plan.contains("filter: 0<c"));
+            Assert.assertTrue(plan, plan.contains("filter: (md5(s) is not null and 0<c)"));
 
             // Also verify equality (resolved via isFalseOnNullRow, not hasNullRejectingOperand) beats earlier md5
             final String sqlEq = "SELECT count(*) FROM a RIGHT JOIN b ON a.id = b.k RIGHT JOIN d ON a.c = d.k"
@@ -1287,7 +1281,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             Assert.assertEquals(planEq, 2, countOccurrences(planEq, "Hash Join Light"));
             Assert.assertFalse(planEq, planEq.contains("Hash Right Outer Join"));
             Assert.assertFalse(planEq, planEq.contains("a.c=1"));
-            Assert.assertTrue(planEq, planEq.contains("filter: c=1"));
+            Assert.assertTrue(planEq, planEq.contains("filter: (md5(s) is not null and c=1)"));
 
             // Also verify null-rejecting concat/trim written BEFORE cheap a.c > 0 still prefer cheap a.c > 0
             final String sqlConcat = "SELECT count(*) FROM a RIGHT JOIN b ON a.id = b.k RIGHT JOIN d ON a.c = d.k"
@@ -1298,7 +1292,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             Assert.assertEquals(planConcat, 2, countOccurrences(planConcat, "Hash Join Light"));
             Assert.assertFalse(planConcat, planConcat.contains("Hash Right Outer Join"));
             Assert.assertFalse(planConcat, planConcat.contains("0<a.c"));
-            Assert.assertTrue(planConcat, planConcat.contains("filter: 0<c"));
+            Assert.assertTrue(planConcat, planConcat.contains("filter: (''<concat([s,s]) and 0<c)"));
         });
     }
 
@@ -1379,8 +1373,8 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                             + " WHERE id > 0 AND md5(s) IS NOT NULL"
             );
             final String outerWhereBelow = planFrom(outerWhereSubq, "Hash Join Light");
-            Assert.assertTrue(outerWhereBelow, outerWhereBelow.contains(EXPECTED_ASYNC_FILTER) && outerWhereBelow.contains("filter: 0<id"));
-            Assert.assertFalse(outerWhereBelow, outerWhereBelow.contains("md5("));
+            Assert.assertTrue(outerWhereBelow, outerWhereBelow.contains("Async Filter") && outerWhereBelow.contains("filter: (0<id and md5(s) is not null)"));
+            Assert.assertEquals(outerWhereBelow, 1, countOccurrences(outerWhereBelow, "md5("));
 
             // CTE wrapping RIGHT JOIN
             final String cteSql = "WITH j AS (SELECT a.id, a.s, b.k FROM a RIGHT JOIN b ON a.id = b.k)"
@@ -1391,7 +1385,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                             + " SELECT id, k FROM j WHERE md5(s) IS NOT NULL"
             );
             final String cteBelow = planFrom(cteSql, "Hash Join Light");
-            Assert.assertFalse(cteBelow, cteBelow.contains("md5("));
+            Assert.assertEquals(cteBelow, 1, countOccurrences(cteBelow, "md5("));
 
             // View wrapping RIGHT JOIN
             execute("CREATE VIEW v_rj AS (SELECT a.id, a.s, b.k FROM a RIGHT JOIN b ON a.id = b.k)");
@@ -1401,7 +1395,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .returns("id\tk\n1\t1\n2\t2\n");
             final String viewBelow = planFrom(viewSql, "Hash Join Light");
-            Assert.assertFalse(viewBelow, viewBelow.contains("md5("));
+            Assert.assertEquals(viewBelow, 1, countOccurrences(viewBelow, "md5("));
 
             // UNION ALL on left of RIGHT JOIN: md5 dropped from both branches
             final String unionSql = "SELECT u.id, b.k FROM (SELECT id, s FROM a UNION ALL SELECT id, s FROM a) u"
@@ -1411,8 +1405,8 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .returns("id\tk\n1\t1\n2\t2\n1\t1\n2\t2\n");
             final String unionBelow = planFrom(unionSql, "Hash Join Light");
-            Assert.assertFalse(unionBelow, unionBelow.contains("md5("));
-            Assert.assertTrue(unionBelow, unionBelow.contains("filter: 0<id"));
+            Assert.assertEquals(unionBelow, 1, countOccurrences(unionBelow, "md5("));
+            Assert.assertTrue(unionBelow, unionBelow.contains("filter: (0<id and md5(s) is not null)"));
 
             // User's OWN WHERE md5(s) IS NOT NULL inside a subquery MUST be preserved (SCAN_FILTER_COPY_NONE)
             final String userOwnWhere = "SELECT sub.id, b.k FROM (SELECT id, s FROM a WHERE md5(s) IS NOT NULL) sub"
@@ -1433,7 +1427,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     .returns("id\tk\n1\t1\n2\t2\n");
             final String offsetBelow = planFrom(offsetSql, "Hash Join Light");
             Assert.assertTrue(offsetBelow, offsetBelow.contains("Interval forward scan on: a"));
-            Assert.assertFalse(offsetBelow, offsetBelow.contains("md5("));
+            Assert.assertEquals(offsetBelow, 1, countOccurrences(offsetBelow, "md5("));
 
             // LATEST BY (puts LATEST ON directly on tableModel -> postJoinWhereClause copy) before equi & non-equi RIGHT JOIN
             final String latestByEqui = "SELECT a.id, b.k FROM a LATEST BY sym"
@@ -1443,7 +1437,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .returns("id\tk\n2\t2\n");
             final String latestByEquiBelow = planFrom(latestByEqui, "Hash Join Light");
-            Assert.assertFalse(latestByEquiBelow, latestByEquiBelow.contains("md5("));
+            Assert.assertEquals(latestByEquiBelow, 1, countOccurrences(latestByEquiBelow, "md5("));
 
             final String latestByNonEqui = "SELECT a.id, b.k FROM a LATEST BY sym"
                     + " RIGHT JOIN b ON a.v > b.v WHERE a.id > 0 AND md5(a.s) IS NOT NULL";
@@ -1488,8 +1482,8 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             final String equiMixed = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE " + equiMixedWhere;
             assertMatchesReference(equiMixed, equiRightJoinRef(equiMixedWhere, ""));
             final String equiMixedBelow = planFrom(equiMixed, "Hash Join Light");
-            Assert.assertTrue(equiMixedBelow, equiMixedBelow.contains("filter: 0<id"));
-            Assert.assertFalse(equiMixedBelow, equiMixedBelow.contains("md5("));
+            Assert.assertTrue(equiMixedBelow, equiMixedBelow.contains("filter: (0<id and md5(s) is not null)"));
+            Assert.assertEquals(equiMixedBelow, 1, countOccurrences(equiMixedBelow, "md5("));
 
             // Native Parquet partition: RESCANNED drops per-row filter but keeps interval scan
             final String nonEquiIntervalMd5Where = "a.ts IN '2024-01-05' AND md5(a.s) IS NOT NULL";
@@ -1848,8 +1842,8 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             final String richOrWithMd5Plan = explainPlan(richOrWithMd5Sql);
             final int richOrMd5HjIdx = richOrWithMd5Plan.indexOf("Hash Join Light");
             Assert.assertTrue(richOrWithMd5Plan, richOrMd5HjIdx >= 0);
-            Assert.assertTrue(richOrWithMd5Plan, richOrWithMd5Plan.substring(0, richOrMd5HjIdx).contains("Filter"));
-            Assert.assertFalse(richOrWithMd5Plan, richOrWithMd5Plan.substring(richOrMd5HjIdx).contains("Filter"));
+            Assert.assertFalse(richOrWithMd5Plan, richOrWithMd5Plan.substring(0, richOrMd5HjIdx).contains("Filter"));
+            Assert.assertTrue(richOrWithMd5Plan, richOrWithMd5Plan.substring(richOrMd5HjIdx).contains("Filter"));
 
             // 3. Saturated cheap OR paired with an expensive sibling conjunct (AND md5(...)):
             //    cheap saturated OR stays on the DIRECT scan while md5 stays post-join only.
@@ -1860,9 +1854,9 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             final String richOrAndMd5Plan = explainPlan(richOrAndMd5Sql);
             final int richOrAndMd5HjIdx = richOrAndMd5Plan.indexOf("Hash Join Light");
             Assert.assertTrue(richOrAndMd5Plan, richOrAndMd5HjIdx >= 0);
-            Assert.assertTrue(richOrAndMd5Plan, richOrAndMd5Plan.substring(0, richOrAndMd5HjIdx).contains("md5("));
+            Assert.assertFalse(richOrAndMd5Plan, richOrAndMd5Plan.substring(0, richOrAndMd5HjIdx).contains("Filter"));
             Assert.assertTrue(richOrAndMd5Plan, richOrAndMd5Plan.substring(richOrAndMd5HjIdx).contains("Filter"));
-            Assert.assertFalse(richOrAndMd5Plan, richOrAndMd5Plan.substring(richOrAndMd5HjIdx).contains("md5("));
+            Assert.assertEquals(richOrAndMd5Plan, 1, countOccurrences(richOrAndMd5Plan.substring(richOrAndMd5HjIdx), "md5("));
 
             // 4. Balanced 10,000-branch cheap OR of a.c = i (complexity == COMPLEXITY_MAX = 10,000):
             //    must stay on the DIRECT scan and elide the post-join filter.
@@ -2129,6 +2123,1120 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDeepScanFilterCopyAndChainLinearAndIterative() throws Exception {
+        assertMemoryLeak(() -> {
+            createRichTables();
+
+            // 1. Linear O(K) residual scan-filter walk and bounded scratch retention across K=100, 400, 1_600.
+            //    Previously markExtractedScanFilterCopiesSeen() scanned O(K^2) nodes (~1.28M visits at K=1_600)
+            //    and IntHashSet retained peak capacity permanently.
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                for (int k : new int[]{100, 400, 1_600}) {
+                    final String sql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE "
+                            + buildLeftDeepGt("a.v", k) + " ORDER BY a.id, b.k";
+                    try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                        Assert.assertNotNull(factory);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            int rows = 0;
+                            while (cursor.hasNext()) {
+                                rows++;
+                            }
+                            Assert.assertEquals("Unexpected row count for K=" + k, 0, rows);
+                        }
+                    }
+                    compiler.clear();
+                }
+
+            // 2. Deep left-deep AND chain (K=3_000, safely under pre-existing optimiseBooleanNot stack ceiling
+                //    even under JaCoCo instrumentation with -Xss1m) across DIRECT (RIGHT/FULL/CTE/NOT-OR), AMPLIFIED,
+                //    and RESCANNED topologies: runs iteratively, matches expected rows, and shrinks scratch back.
+                final int deepK = 3_000;
+                final String deepRight = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.v > 0 AND "
+                        + buildLeftDeepNeq("a.id", deepK - 1) + " ORDER BY a.id, b.k";
+                final String deepFull = "SELECT a.id, b.k FROM a FULL JOIN b ON a.id = b.k WHERE a.v > 0 AND "
+                        + buildLeftDeepNeq("a.id", deepK - 1) + " ORDER BY a.id, b.k";
+                final String deepCte = "WITH c AS (SELECT id, v FROM a WHERE " + buildLeftDeepNeq("a.id", deepK - 1)
+                        + ") SELECT c.id, b.k FROM c RIGHT JOIN b ON c.id = b.k WHERE c.v > 0 ORDER BY c.id, b.k";
+                final String deepAmplified = "SELECT a.id, t1.k tk, b.k bk FROM a CROSS JOIN t1 RIGHT JOIN b ON a.id = b.k WHERE a.v > 0 AND "
+                        + buildLeftDeepNeq("a.id", deepK - 1) + " ORDER BY a.id, tk, bk";
+                final String deepRescanned = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.v > b.v WHERE a.v > 0 AND "
+                        + buildLeftDeepNeq("a.id", deepK - 1) + " ORDER BY a.id, b.k";
+
+                for (String sql : new String[]{deepRight, deepFull, deepCte, deepAmplified, deepRescanned}) {
+                    try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                        Assert.assertNotNull(factory);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            int rows = 0;
+                            while (cursor.hasNext()) {
+                                rows++;
+                            }
+                            Assert.assertTrue("Expected matching rows for: " + sql.substring(0, 80), rows >= 2);
+                        }
+                    }
+                    compiler.clear();
+                }
+
+                // 3. Verify deep NOT (a.id = ... OR ...) De Morgan rewrite + VIEW holding K-1 ANDs
+                final String deepNotOr = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.v > 0 AND NOT ("
+                        + buildLeftDeepEqOr("a.id", 1_000) + ") ORDER BY a.id, b.k";
+                assertQuery(deepNotOr)
+                        .noLeakCheck()
+                        .returns("""
+                                id\tk
+                                1\t1
+                                2\t2
+                                """);
+
+                execute("CREATE VIEW v_deep_neq AS (SELECT id, v FROM a WHERE " + buildLeftDeepNeq("a.id", 1_000) + ")");
+                assertQuery("SELECT v.id, b.k FROM v_deep_neq v RIGHT JOIN b ON v.id = b.k WHERE v.v > 0 ORDER BY v.id, b.k")
+                        .noLeakCheck()
+                        .returns("""
+                                id\tk
+                                1\t1
+                                2\t2
+                                """);
+            }
+
+            // 4. Balanced AND trees and right-deep AND chains across DIRECT (cheap, mixed cheap+expensive,
+            //    all-expensive), AMPLIFIED, and RESCANNED (pure + mixed with CTE non-copy predicates) — exercises
+            //    the stack-spill branches in hasScanFilterCopy*, scanFilterCopyFlags, collectScanFilterCopyIds*,
+            //    markScanFilterCopiesSeen, removeScanFilterCopies, elideEnforcedPostJoinFilters, and
+            //    compileAndPruneDirectScanFilter.
+            final String balancedCheap = buildBalancedAnd("a.v > -", 1, 64);
+            final String rightDeepCheap = buildRightDeepAnd("a.v > -", 1, 64);
+            final String balancedMixed = "(" + buildBalancedAnd("a.v > -", 1, 16)
+                    + " AND (md5(a.s) IS NOT NULL AND md5(a.s) != ''))"
+                    + " AND ((md5(a.s) IS NOT NULL AND " + buildBalancedAnd("a.id != ", 10_001, 10_016) + "))";
+            final String rightDeepMixed = "md5(a.s) IS NOT NULL AND (a.v > 0 AND (md5(a.s) != '' AND (a.id > 0 AND md5(a.s) != 'x')))";
+            final String balancedAllExpensive = "(md5(a.s) IS NOT NULL AND md5(a.s) != 'a')"
+                    + " AND (md5(a.s) != 'b' AND md5(a.s) != 'c')";
+
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                sqlExecutionContext.setJitMode(jitMode);
+                for (String where : new String[]{balancedCheap, rightDeepCheap, balancedMixed, rightDeepMixed, balancedAllExpensive}) {
+                    final String sql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE " + where + " ORDER BY a.id, b.k";
+                    assertMatchesReference(sql, equiRightJoinRef(where, " ORDER BY a.id, a.k"));
+                }
+
+                // Mixed cheap+expensive in balanced tree: md5 pruned from scan (single post-join eval), cheap kept on scan
+                final String mixedSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE " + balancedMixed + " ORDER BY a.id, b.k";
+                final String mixedPlan = explainPlan(mixedSql);
+                Assert.assertEquals(mixedPlan, 3, countOccurrences(mixedPlan, "md5("));
+                final String belowMixed = slicePlanFrom(mixedPlan, mixedSql, "Hash Join Light");
+                Assert.assertEquals(belowMixed, 3, countOccurrences(belowMixed, "md5("));
+
+                // All-expensive in balanced tree: entire scan filter pruned, md5 evaluated once post-join
+                final String allExpSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE " + balancedAllExpensive + " ORDER BY a.id, b.k";
+                final String belowAllExp = slicePlanFrom(explainPlan(allExpSql), allExpSql, "Hash Join Light");
+                Assert.assertEquals(belowAllExp, 4, countOccurrences(belowAllExp, "md5("));
+
+                // Balanced AMPLIFIED + balanced RESCANNED (pure + mixed with CTE non-copy)
+                final String ampSql = "SELECT a.id, t1.k tk, b.k bk FROM a CROSS JOIN t1 RIGHT JOIN b ON a.id = b.k WHERE "
+                        + balancedCheap + " ORDER BY a.id, tk, bk";
+                assertMatchesReference(
+                        ampSql,
+                        "SELECT a.id, a.tk, a.bk FROM (SELECT a.id, t1.k tk, b.k bk, a.v FROM a CROSS JOIN t1 RIGHT JOIN b ON a.id = b.k LIMIT 1_000_000_000) a"
+                                + " WHERE " + balancedCheap + " ORDER BY a.id, a.tk, a.bk"
+                );
+
+                final String rescPureSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.v > b.v WHERE " + balancedCheap + " ORDER BY a.id, b.k";
+                assertMatchesReference(rescPureSql, nonEquiRightJoinRef(balancedCheap) + " ORDER BY a.id, a.k");
+
+                final String rescMixedSql = "WITH c AS (SELECT id, v FROM a WHERE " + buildBalancedAnd("a.id != ", 20_001, 20_016) + ")"
+                        + " SELECT c.id, b.k FROM c RIGHT JOIN b ON c.v > b.v WHERE " + balancedCheap.replace("a.v", "c.v")
+                        + " ORDER BY c.id, b.k";
+                assertQuery(rescMixedSql)
+                        .noLeakCheck()
+                        .returns("""
+                                id\tk
+                                1\t1
+                                2\t1
+                                2\t2
+                                3\t1
+                                3\t2
+                                3\t9
+                                4\t1
+                                4\t2
+                                4\t9
+                                """);
+
+                // Interval extraction + empty-intrinsic (residualFilter == null) + indexed symbol extraction
+                final String intervalSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.ts IN '2024-01-05' AND "
+                        + balancedCheap + " ORDER BY a.id, b.k";
+                assertMatchesReference(intervalSql, equiRightJoinRef("a.ts IN '2024-01-05' AND " + balancedCheap, " ORDER BY a.id, a.k"));
+
+                final String emptyIntrinsicSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.ts IN '2024-01-05' AND a.ts IN '2024-01-06' AND "
+                        + balancedCheap + " ORDER BY a.id, b.k";
+                assertQuery(emptyIntrinsicSql)
+                        .noLeakCheck()
+                        .returns("id\tk\n");
+
+                final String indexedSymSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.idx_sym = 's1' AND "
+                        + balancedCheap + " ORDER BY a.id, b.k";
+                assertMatchesReference(indexedSymSql, equiRightJoinRef("a.idx_sym = 's1' AND " + balancedCheap, " ORDER BY a.id, a.k"));
+
+                // Indexed symbol exclusion (nKeyExcludedValues > 0) + keySubQuery (a.idx_sym IN (SELECT ...))
+                final String excludedSymSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.idx_sym != 's0' AND "
+                        + balancedCheap + " ORDER BY a.id, b.k";
+                assertMatchesReference(excludedSymSql, equiRightJoinRef("a.idx_sym != 's0' AND " + balancedCheap, " ORDER BY a.id, a.k"));
+
+                // CTE carrying indexed-symbol subquery (keySubQuery != null) paired with an outer
+                // RIGHT JOIN DIRECT copy so markExtractedScanFilterCopiesSeen() runs on the keySubQuery path.
+                final String keySubQuerySql = "WITH c AS (SELECT id, v, idx_sym FROM a WHERE a.idx_sym IN (SELECT a2.idx_sym FROM a a2 WHERE a2.id = 1))"
+                        + " SELECT c.id, b.k FROM c RIGHT JOIN b ON c.id = b.k WHERE c.v > 0 ORDER BY c.id, b.k";
+                assertQuery(keySubQuerySql)
+                        .noLeakCheck()
+                        .returns("""
+                                id\tk
+                                1\t1
+                                """);
+
+                // Two-AND-subtree join: when excluded symbol predicates exceed maxSymbolNotEqualsCount,
+                // SqlCodeGenerator restores keyExcludedNodes (an AND chain) alongside intrinsicModel.filter
+                // (another AND chain), exercising the stack-spill branch in hasScanFilterCopy*,
+                // collectScanFilterCopyIdsToBitSet, and markScanFilterCopiesSeen.
+                node1.setProperty(PropertyKey.CAIRO_SQL_MAX_SYMBOL_NOT_EQUALS_COUNT, 1);
+                try {
+                    final String restoredAndSubtrees = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
+                            + " WHERE a.idx_sym != 's0' AND a.idx_sym != 's9' AND a.v > 0 AND a.id != 99"
+                            + " ORDER BY a.id, b.k";
+                    assertMatchesReference(
+                            restoredAndSubtrees,
+                            equiRightJoinRef("a.idx_sym != 's0' AND a.idx_sym != 's9' AND a.v > 0 AND a.id != 99", " ORDER BY a.id, a.k")
+                    );
+                    // Single non-AND lhs (a.v > 0) joined with restored AND rhs (a.idx_sym != 's0' AND a.idx_sym != 's9'):
+                    // exercises the right-spine tail-loop branch (walkLhs=false, walkRhs=true).
+                    final String restoredRightSpine = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
+                            + " WHERE a.idx_sym != 's0' AND a.idx_sym != 's9' AND a.v > 0"
+                            + " ORDER BY a.id, b.k";
+                    assertMatchesReference(
+                            restoredRightSpine,
+                            equiRightJoinRef("a.idx_sym != 's0' AND a.idx_sym != 's9' AND a.v > 0", " ORDER BY a.id, a.k")
+                    );
+                    final String restoredRescanned = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.v > b.v"
+                            + " WHERE a.idx_sym != 's0' AND a.idx_sym != 's9' AND a.v > 0 AND a.id != 99"
+                            + " ORDER BY a.id, b.k";
+                    assertMatchesReference(
+                            restoredRescanned,
+                            nonEquiRightJoinRef("a.idx_sym != 's0' AND a.idx_sym != 's9' AND a.v > 0 AND a.id != 99") + " ORDER BY a.id, a.k"
+                    );
+                    final String restoredAmplified = "SELECT a.id, t1.k tk, b.k bk FROM a CROSS JOIN t1 RIGHT JOIN b ON a.id = b.k"
+                            + " WHERE a.idx_sym != 's0' AND a.idx_sym != 's9' AND a.v > 0 AND a.id != 99"
+                            + " ORDER BY a.id, tk, bk";
+                    assertMatchesReference(
+                            restoredAmplified,
+                            "SELECT a.id, a.tk, a.bk FROM (SELECT a.id, t1.k tk, b.k bk, a.idx_sym, a.v FROM a CROSS JOIN t1 RIGHT JOIN b ON a.id = b.k LIMIT 1_000_000_000) a"
+                                    + " WHERE a.idx_sym != 's0' AND a.idx_sym != 's9' AND a.v > 0 AND a.id != 99 ORDER BY a.id, a.tk, a.bk"
+                    );
+                } finally {
+                    node1.setProperty(PropertyKey.CAIRO_SQL_MAX_SYMBOL_NOT_EQUALS_COUNT, 100);
+                }
+            }
+            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+        });
+    }
+
+    @Test
+    public void testDirectScanFilterReentrancyRollbackAndFailureCleanup() throws Exception {
+        assertMemoryLeak(() -> {
+            createRichTables();
+
+            // 1. Nested subquery re-entrancy into compileAndPruneDirectScanFilter() and preExtractScanFilterCopyIds:
+            //    both outer and inner RIGHT JOINs hold >16 DIRECT conjuncts so inner triggers ObjStack growth
+            //    while outer's stack segment is live (bottom > 0), verifying inner exit does not truncate outer.
+            final String innerWhere = buildLeftDeepAnd("a2.v > -", 1, 24);
+            final String outerLeft = buildLeftDeepAnd("a.v > -", 1, 20);
+            final String outerRight = buildRightDeepAnd("a.id != ", 30_001, 30_020);
+            final String reentrantOk = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE "
+                    + outerLeft
+                    + " AND a.sym IN (SELECT a2.sym FROM a a2 RIGHT JOIN b b2 ON a2.id = b2.k WHERE " + innerWhere + ")"
+                    + " AND " + outerRight
+                    + " ORDER BY a.id, b.k";
+            assertQuery(reentrantOk)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tk
+                            1\t1
+                            2\t2
+                            """);
+
+            // 2. Failure paths: inner subquery throws mid-compile; outer right-deep chain throws after inner
+            //    subquery compiled (many queued Functions on compileScanFilterFuncStack); compiler remains usable
+            //    with zero leaked native memory, zero retained scratch refs, and bounded scratch capacity.
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                final String innerThrows = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE "
+                        + outerLeft
+                        + " AND a.sym IN (SELECT a2.sym FROM a a2 RIGHT JOIN b b2 ON a2.id = b2.k WHERE "
+                        + innerWhere + " AND a2.s ~ '[')"
+                        + " AND " + outerRight;
+                assertQuery(innerThrows)
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .fails(innerThrows.indexOf("'['") + 1, "Unclosed character class");
+                compiler.clear();
+
+                // Right-deep outer chain with both pruned (md5) and kept leaves queued on
+                // compileScanFilterFuncStack when the deepest right leaf fails compilation.
+                final String outerThrowsRightDeep = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE "
+                        + "a.v > 0 AND (md5(a.s) IS NOT NULL AND (a.sym IN (SELECT a2.sym FROM a a2 RIGHT JOIN b b2 ON a2.id = b2.k WHERE " + innerWhere + ")"
+                        + " AND (" + buildRightDeepAnd("a.v > -", 1, 30) + " AND a.s ~ '[')))";
+                assertQuery(outerThrowsRightDeep)
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .fails(outerThrowsRightDeep.indexOf("'['") + 1, "Unclosed character class");
+                compiler.clear();
+
+                // Pruned DIRECT leaf (md5) sitting on compileScanFilterFuncStack as PRUNED_SCAN_FILTER_FUNC
+                // when its right sibling fails compilation: catch must skip freeing the sentinel.
+                final String prunedThenThrows = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
+                        + " WHERE md5(a.s) IS NOT NULL AND a.s ~ '['";
+                assertQuery(prunedThenThrows)
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .fails(prunedThenThrows.indexOf("'['") + 1, "Unclosed character class");
+                compiler.clear();
+
+                // Verify compiler still produces exact results immediately after repeated compile failures.
+                assertQuery(reentrantOk)
+                        .withCompiler(compiler)
+                        .noLeakCheck()
+                        .returns("""
+                                id\tk
+                                1\t1
+                                2\t2
+                                """);
+                compiler.clear();
+            }
+
+            // 3. Constant-false folding inside iterative conjoin() frees folded Functions cleanly.
+            final String constFalseSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE "
+                    + buildBalancedAnd("a.v > -", 1, 16) + " AND false AND " + buildRightDeepAnd("a.id != ", 40_001, 40_016);
+            assertQuery(constFalseSql)
+                    .noLeakCheck()
+                    .returns("id\tk\n");
+
+            // 4. Bare scalar boolean subquery surfacing when all DIRECT siblings are pruned.
+            final String scalarCursorSurfaceSql = "WITH c AS (SELECT id, s FROM a WHERE (SELECT true))"
+                    + " SELECT c.id, b.k FROM c RIGHT JOIN b ON c.id = b.k"
+                    + " WHERE md5(c.s) IS NOT NULL AND md5(c.s) != 'z' ORDER BY c.id, b.k";
+            assertQuery(scalarCursorSurfaceSql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tk
+                            1\t1
+                            2\t2
+                            """);
+
+            // 5. Speculative symbol-pattern index path + rollback (exercises collectAndConjuncts and
+            //    BitSet snapshot/restore both when hasScanFilterCopyIds starts false and when it starts true).
+            final String symPatternBalanced = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
+                    + " WHERE a.idx_sym ~ 's[12]' AND " + buildBalancedAnd("a.v > -", 1, 16)
+                    + " ORDER BY a.id, b.k";
+            assertMatchesReference(
+                    symPatternBalanced,
+                    equiRightJoinRef("a.idx_sym ~ 's[12]' AND " + buildBalancedAnd("a.v > -", 1, 16), " ORDER BY a.id, a.k")
+            );
+
+            // Non-thread-safe residual (subquery IN) triggers speculative bailout in
+            // tryGenerateSymbolPatternIndex(), exercising BitSet rollback from both empty and populated states.
+            final String symPatternBailout = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
+                    + " WHERE a.idx_sym ~ 's[12]' AND a.sym IN (SELECT a2.sym FROM a a2 WHERE a2.id > 0) AND "
+                    + buildBalancedAnd("a.v > -", 1, 16)
+                    + " ORDER BY a.id, b.k";
+            assertMatchesReference(
+                    symPatternBailout,
+                    equiRightJoinRef("a.idx_sym ~ 's[12]' AND a.sym IN (SELECT a2.sym FROM a a2 WHERE a2.id > 0) AND "
+                            + buildBalancedAnd("a.v > -", 1, 16), " ORDER BY a.id, a.k")
+            );
+
+            // Chained RIGHT JOIN so an earlier table populates seenScanFilterCopyIds before the second
+            // table hits symbol-pattern speculative bailout (exercises non-null BitSet snapshot/restore).
+            final String symPatternBailoutPopulated = "SELECT a1.id, a2.id id2, b.k FROM a a1"
+                    + " RIGHT JOIN b ON a1.id = b.k"
+                    + " RIGHT JOIN a a2 ON b.k = a2.id"
+                    + " WHERE a1.v > 0 AND a2.idx_sym ~ 's[12]' AND a2.sym IN (SELECT a3.sym FROM a a3 WHERE a3.id > 0)"
+                    + " AND " + buildBalancedAnd("a2.v > -", 1, 16)
+                    + " ORDER BY a1.id, id2, b.k";
+            assertQuery(symPatternBailoutPopulated)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tid2\tk
+                            1\t1\t1
+                            2\t2\t2
+                            """);
+
+            // 6. HashJoinGroupBy fused path + build-retry without scan-filter copies
+            //    (restoreHashJoinBuildWithoutScanFilterCopies -> iterative removeScanFilterCopies())
+            //    + speculative rollback restoring BitSet snapshots (both empty and populated).
+            //    b_big has 6 rows >= a's 5 rows so RIGHT JOIN qualifies to build a and probe b_big.
+            execute("CREATE TABLE b_big (k INT, v INT)");
+            execute("INSERT INTO b_big VALUES (1, 50), (2, 150), (9, 250), (10, 350), (11, 450), (12, 550)");
+
+            final String hjGbFusedRetry = "SELECT b.k, count(a.id) cnt FROM a RIGHT JOIN b_big b ON a.id = b.k"
+                    + " WHERE a.idx_sym = 's1' AND a.v > 0 AND a.id != 99"
+                    + " GROUP BY b.k ORDER BY b.k";
+            assertQuery(hjGbFusedRetry)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Async Hash Join Group By")
+                    .returns("""
+                            k\tcnt
+                            1\t1
+                            """);
+
+            // Build side mixes a non-copy CTE predicate with a scan-filter copy so removeScanFilterCopies()
+            // rewires the AND tree keeping the CTE predicate while dropping the indexed-symbol copy.
+            final String hjGbFusedMixed = "WITH c AS (SELECT id, v, idx_sym FROM a WHERE a.id != 99 AND a.v > -10)"
+                    + " SELECT b.k, count(c.id) cnt FROM c RIGHT JOIN b_big b ON c.id = b.k"
+                    + " WHERE c.idx_sym = 's1' AND c.v > 0"
+                    + " GROUP BY b.k ORDER BY b.k";
+            assertQuery(hjGbFusedMixed)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Async Hash Join Group By")
+                    .returns("""
+                            k\tcnt
+                            1\t1
+                            """);
+
+            // Non-framed probe (LIMIT subquery) causes generateHashJoinGroupBy() to bail out after compiling
+            // the build side, exercising BitSet rollback from both empty and >256-bit oversized states.
+            final String hjGbBailout = "SELECT b.k, count(a.id) cnt FROM a RIGHT JOIN (SELECT k FROM b_big LIMIT 100) b ON a.id = b.k"
+                    + " WHERE " + buildLeftDeepNeq("a.id", 300) + " AND a.v > 0"
+                    + " GROUP BY b.k ORDER BY b.k";
+            assertQuery(hjGbBailout)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanNotContaining("Async Hash Join Group By")
+                    .returns("""
+                            k\tcnt
+                            1\t1
+                            2\t1
+                            """);
+
+            // Symbol-pattern bailout when speculative compile grows seenScanFilterCopyIds > 256 bits
+            // while saved was empty (exercises restoreBitSet(dst, null) resetCapacity branch).
+            final String symPatternLargeBailout = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
+                    + " WHERE a.idx_sym ~ 's[12]' AND a.sym IN (SELECT a2.sym FROM a a2 WHERE a2.id > 0) AND "
+                    + buildLeftDeepNeq("a.id", 300) + " AND a.v > 0"
+                    + " ORDER BY a.id, b.k";
+            assertQuery(symPatternLargeBailout)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tk
+                            1\t1
+                            2\t2
+                            """);
+
+            // Populated (>0 saved) + speculative growth > 256 bits bailout: both a1 and a2 sit on the
+            // master side of RIGHT JOIN b, so a1 populates seenScanFilterCopyIds (capacity 256) before a2
+            // grows it past 256 bits inside tryGenerateSymbolPatternIndex() and bails out, exercising
+            // restoreBitSet(dst, saved) shrinking dst back to initial capacity.
+            final String symPatternPopulatedLargeBailout = "SELECT a1.id, a2.id id2, b.k FROM a a1"
+                    + " INNER JOIN a a2 ON a1.id = a2.id"
+                    + " RIGHT JOIN b ON a2.id = b.k"
+                    + " WHERE a1.v > 0 AND a2.idx_sym ~ 's[12]' AND a2.sym IN (SELECT a3.sym FROM a a3 WHERE a3.id > 0)"
+                    + " AND " + buildLeftDeepNeq("a2.id", 300) + " AND a2.v > 0"
+                    + " ORDER BY a1.id, id2, b.k";
+            assertQuery(symPatternPopulatedLargeBailout)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tid2\tk
+                            1\t1\t1
+                            2\t2\t2
+                            """);
+
+            // Nested build with single non-AND non-copy WHERE on outer subquery + indexed copy on inner table:
+            // exercises removeScanFilterCopies() single-leaf return path inside restoreHashJoinBuildWithoutScanFilterCopies().
+            final String hjGbNestedSingleLeaf = "WITH inner_a AS (SELECT id, v, idx_sym FROM a)"
+                    + " SELECT b.k, count(outer_a.id) cnt"
+                    + " FROM (SELECT id, v, idx_sym FROM inner_a WHERE v > -10) outer_a"
+                    + " RIGHT JOIN b_big b ON outer_a.id = b.k"
+                    + " WHERE outer_a.idx_sym = 's1'"
+                    + " GROUP BY b.k ORDER BY b.k";
+            assertQuery(hjGbNestedSingleLeaf)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tcnt
+                            1\t1
+                            """);
+
+            final String hjGbSql = "SELECT a.id, count() cnt FROM a RIGHT JOIN b ON a.id = b.k"
+                    + " WHERE " + buildBalancedAnd("a.v > -", 1, 16)
+                    + " AND a.sym IN (SELECT a2.sym FROM a a2 WHERE a2.id > 0)"
+                    + " GROUP BY a.id ORDER BY a.id";
+            assertQuery(hjGbSql)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tcnt
+                            1\t1
+                            2\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testChainedCrossRightNullExtensionAndOmittedGuardsPreserveShortCircuiting() throws Exception {
+        assertMemoryLeak(() -> {
+            createShortCircuitTables();
+            execute("CREATE TABLE d_sc (id INT)");
+            execute("INSERT INTO d_sc VALUES (1), (2)");
+            execute("CREATE TABLE e_sc (id INT)");
+            execute("INSERT INTO e_sc VALUES (1), (2), (3)");
+
+            final String expectedChained = """
+                    id\tval\tcid
+                    1\t20\t1
+                    1\t30\t1
+                    1\t90\t1
+                    """;
+
+            // 1. NULL_EXT_CLONE_NOT_NULL: bare-column throwing < / > / BETWEEN after a guard emits `col is not null`
+            //    on intermediate Nested Loop Right Join instead of running the throwing comparison unguarded.
+            for (String where : new String[]{
+                    "a.s ~ '^[0-9]+$' AND a.s > 100",
+                    "a.s ~ '^[0-9]+$' AND 100 < a.s",
+                    "a.id != 2 AND a.s > 100",
+                    "a.s ~ '^[0-9]+$' AND a.s BETWEEN 100 AND 300",
+                    "a.s ~ '^[0-9]+$' AND a.id < a.s",
+                    "a.s ~ '^[0-9]+$' AND a.s > a.id",
+                    "a.s ~ '^[0-9]+$' AND a.k > 1m",
+                    "a.s ~ '^[0-9]+$' AND a.ts2 > '2024-01-05T00:00:00.000000Z'",
+                    "a.s ~ '^[0-9]+$' AND a.ts2 BETWEEN '2024-01-05T00:00:00.000000Z' AND '2024-01-05T23:59:59.000000Z'",
+            }) {
+                final String sql = "SELECT a.id, b.val, c.id cid"
+                        + " FROM a_sc a RIGHT JOIN b_sc b ON a.id < b.id RIGHT JOIN c_sc c ON a.id = c.id"
+                        + " WHERE " + where + " ORDER BY a.id, b.val, cid";
+                final String nullCheckMarker = where.contains("a.id < a.s")
+                        ? "a.id!=null"
+                        : where.contains("a.k > 1m")
+                          ? "a.k!=null"
+                          : where.contains("a.ts2")
+                            ? "null!=a.ts2"
+                            : "a.s is not null";
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .withPlanContaining("Nested Loop Right Join", nullCheckMarker)
+                        .returns(expectedChained);
+            }
+
+            // 2. NULL_EXT_SKIP_CLONE: non-bare-column throwing rejector (decimal division) is not cloned onto intermediate join,
+            //    and does not poison nullExtensionCheckedJoins for a later table `b` whose safe filter still clones onto `Nested Loop Right Join`.
+            final String skipCloneSql = "SELECT a.id, b.val, c.id cid"
+                    + " FROM a_sc a RIGHT JOIN b_sc b ON a.id < b.id RIGHT JOIN c_sc c ON a.id = c.id"
+                    + " WHERE (lower(a.status) = 'filled' OR a.status IS NULL) AND a.notional / a.qty > 100m"
+                    + " ORDER BY a.id, b.val, cid";
+            assertQuery(skipCloneSql)
+                    .noLeakCheck()
+                    .withPlanContaining("Nested Loop Right Join")
+                    .returns(expectedChained);
+            final String skipCloneBelowOuter = planFrom(skipCloneSql, "Hash Join Light");
+            Assert.assertFalse(skipCloneBelowOuter, skipCloneBelowOuter.contains("notional/a.qty"));
+
+            final String skipClonePreservesLaterTableSql = """
+                    SELECT a.id, b.id bid, c.id cid, d.id did
+                    FROM a_sc a INNER JOIN b_sc b ON a.id = b.id
+                    RIGHT JOIN c_sc c ON a.id < c.id
+                    RIGHT JOIN d_sc d ON a.id = d.id
+                    WHERE (lower(a.status) = 'filled' OR a.status IS NULL)
+                      AND a.notional / a.qty > 100m
+                      AND b.val > 0
+                    ORDER BY a.id, bid, cid, did
+                    """;
+            assertQuery(skipClonePreservesLaterTableSql)
+                    .noLeakCheck()
+                    .withPlanContaining("Nested Loop Right Join")
+                    .returns("""
+                            id\tbid\tcid\tdid
+                            1\t1\t2\t1
+                            1\t1\t9\t1
+                            """);
+            final String skipCloneLaterBelowOuter = planFrom(skipClonePreservesLaterTableSql, "Hash Join Light");
+            Assert.assertTrue(skipCloneLaterBelowOuter, skipCloneLaterBelowOuter.contains("filter: 0<b.val"));
+            Assert.assertFalse(skipCloneLaterBelowOuter, skipCloneLaterBelowOuter.contains("notional/a.qty"));
+
+            // 3. NULL_EXT_CLONE_NODE: non-throwing bare comparisons (numeric with every literal suffix, temporal,
+            //    string-like, BETWEEN) keep their exact selective predicate on the intermediate Nested Loop Right Join
+            //    rather than degrading to `!=null` / `is not null`.
+            final String[][] nonThrowingBareCases = {
+                    {"a.s ~ '^[0-9]+$' AND a.k > 0 AND a.k < 30", "0<a.k"},
+                    {"a.s ~ '^[0-9]+$' AND 0 < a.k AND a.k < 30", "0<a.k"},
+                    {"a.s ~ '^[0-9]+$' AND a.k BETWEEN 1 AND 15", "a.k between 1 and 15"},
+                    {"a.s ~ '^[0-9]+$' AND a.k BETWEEN a.id AND a.lg AND a.k < 15", "a.k between a.id and a.lg"},
+                    {"a.s ~ '^[0-9]+$' AND a.k > 1L AND a.k < 15", "1L<a.k"},
+                    {"a.s ~ '^[0-9]+$' AND a.k < 25l", "a.k<25L"},
+                    {"a.s ~ '^[0-9]+$' AND a.d > 1.0e+0f AND a.k < 15", "1.0f<a.d"},
+                    {"a.s ~ '^[0-9]+$' AND a.d < 20.0d", "a.d<20.0"},
+                    {"a.s ~ '^[0-9]+$' AND a.d > 5.0E-1F AND a.k < 15", "0.5f<a.d"},
+                    {"a.s ~ '^[0-9]+$' AND a.d < 20.0D", "a.d<20.0"},
+                    {"a.s ~ '^[0-9]+$' AND a.k > -5 AND a.k < 15", "-5<a.k"},
+                    {"a.s ~ '^[0-9]+$' AND a.ts < a.ts2", "a.ts<a.ts2"},
+                    {"a.s ~ '^[0-9]+$' AND a.ts BETWEEN a.ts AND a.ts2 AND a.k < 15", "a.ts between a.ts and a.ts2"},
+                    {"a.s ~ '^[0-9]+$' AND a.dt BETWEEN a.dt AND a.dt AND a.k < 15", "a.dt between a.dt and a.dt"},
+                    {"a.s ~ '^[0-9]+$' AND a.s > '1'", "'1'<a.s"},
+                    {"a.s ~ '^[0-9]+$' AND a.s < a.idx_sym", "a.s<a.idx_sym"},
+            };
+            for (String[] c : nonThrowingBareCases) {
+                final String sql = "SELECT a.id, b.val, c.id cid"
+                        + " FROM a_sc a RIGHT JOIN b_sc b ON a.id < b.id RIGHT JOIN c_sc c ON a.id = c.id"
+                        + " WHERE " + c[0] + " ORDER BY a.id, b.val, cid";
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .withPlanContaining("Nested Loop Right Join")
+                        .returns(expectedChained);
+                final String belowOuter = planFrom(sql, "Hash Join Light");
+                Assert.assertTrue(sql + '\n' + belowOuter, belowOuter.contains(c[1]));
+                Assert.assertFalse(sql + '\n' + belowOuter,
+                        belowOuter.contains("a.k!=null") || belowOuter.contains("a.d!=null")
+                                || belowOuter.contains("null!=a.ts") || belowOuter.contains("a.dt!=null")
+                                || belowOuter.contains("a.s is not null"));
+            }
+
+            // Expensive whitelisted non-throwing functions keep NULL_EXT_CLONE_NODE on intermediate Nested Loop Right Join
+            // when they are the chosen null rejector for table a.
+            final String[][] expensiveNonThrowingNullExtCases = {
+                    {"a.s = '200' AND md5(a.s) IS NOT NULL", "a.s='200'"},
+                    {"md5(a.s) IS NOT NULL AND a.s ~ '^200$'", "md5(a.s) is not null"},
+                    {"sha1(a.s) IS NOT NULL AND a.s ~ '^200$'", "sha1(a.s) is not null"},
+                    {"sha256(a.s) IS NOT NULL AND a.s ~ '^200$'", "sha256(a.s) is not null"},
+                    {"md5(a.bin) IS NOT NULL AND a.s ~ '^200$'", "md5(a.bin) is not null"},
+                    {"sha1(a.bin) IS NOT NULL AND a.s ~ '^200$'", "sha1(a.bin) is not null"},
+                    {"sha256(a.bin) IS NOT NULL AND a.s ~ '^200$'", "sha256(a.bin) is not null"},
+                    {"lower(a.status) = 'filled' AND a.s ~ '^200$'", "to_lowercase(a.status)='filled'"},
+                    {"to_lowercase(a.status) = 'filled' AND a.s ~ '^200$'", "to_lowercase(a.status)='filled'"},
+                    {"upper(a.status) = 'FILLED' AND a.s ~ '^200$'", "to_uppercase(a.status)='FILLED'"},
+                    {"to_uppercase(a.status) = 'FILLED' AND a.s ~ '^200$'", "to_uppercase(a.status)='FILLED'"},
+                    {"trim(a.s) = '200'", "trim(a.s)='200'"},
+                    {"ltrim(a.s) = '200'", "ltrim(a.s)='200'"},
+                    {"rtrim(a.s) = '200'", "rtrim(a.s)='200'"},
+                    {"substring(a.s, 1, 3) = '200'", "substring(a.s,1,3)='200'"},
+                    {"strpos(a.s, '2') = 1", "strpos(a.s,'2')=1"},
+                    {"strpos(a.s, a.ch) = 0 AND a.s ~ '^200$'", "strpos(a.s,a.ch)=0"},
+                    {"position(a.s, '0') = 2", "strpos(a.s,'0')=2"},
+                    {"(a.s || a.v) = '200200'", "concat([a.s,a.v])='200200'"},
+                    {"concat(a.s, a.v, '!') = '200200!'", "concat([a.s,a.v,'!'])='200200!'"},
+                    {"concat(a.s) = '200'", "concat([a.s])='200'"},
+                    {"a.s::INT = 200", "a.s::int=200"},
+                    {"a.s::BOOLEAN = true AND a.s ~ '^200$'", "a.s::boolean"},
+                    {"a.s::VARCHAR = '200'", "a.s::varchar='200'"},
+                    {"a.ch::STRING = '5' AND a.s ~ '^200$'", "a.ch::string='5'"},
+                    {"a.ch::VARCHAR = '5' AND a.s ~ '^200$'", "a.ch::varchar='5'"},
+                    {"a.flag::STRING = 'true' AND a.s ~ '^200$'", "a.flag::string='true'"},
+                    {"a.flag::VARCHAR = 'true' AND a.s ~ '^200$'", "a.flag::varchar='true'"},
+                    {"a.k::STRING = '10'", "a.k::string='10'"},
+                    {"a.k::VARCHAR = '10'", "a.k::varchar='10'"},
+                    {"to_timestamp(a.s, 'yyyy') IS NOT NULL AND a.s ~ '^200$'", "null!=to_timestamp(a.s)"},
+            };
+            for (String[] c : expensiveNonThrowingNullExtCases) {
+                final String sql = "SELECT a.id, b.val, c.id cid"
+                        + " FROM a_sc a RIGHT JOIN b_sc b ON a.id < b.id RIGHT JOIN c_sc c ON a.id = c.id"
+                        + " WHERE " + c[0] + " ORDER BY a.id, b.val, cid";
+                final String expected = (c[0].startsWith("to_timestamp") || c[0].startsWith("a.s::BOOLEAN"))
+                        ? "id\tval\tcid\n"
+                        : expectedChained;
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .withPlanContaining("Nested Loop Right Join")
+                        .returns(expected);
+                final String belowOuter = planFrom(sql, "Hash Join Light");
+                Assert.assertTrue(sql + '\n' + belowOuter, belowOuter.contains(c[1]));
+            }
+
+            // 4. Outer-subquery WHERE pushed through moveWhereInsideSubQueries() into chained RIGHT JOINs,
+            //    including multi-table guard before single-table cheap + throwing conjuncts.
+            final String pushedSubquerySql = """
+                    SELECT id, val, cid FROM (
+                        SELECT a.id, a.s, b.val, c.id cid
+                        FROM a_sc a RIGHT JOIN b_sc b ON a.id < b.id RIGHT JOIN c_sc c ON a.id = c.id
+                    ) WHERE s ~ '^[0-9]+$' AND s > 100
+                    ORDER BY id, val, cid
+                    """;
+            assertQuery(pushedSubquerySql)
+                    .noLeakCheck()
+                    .withPlanContaining("Nested Loop Right Join", "is not null")
+                    .returns(expectedChained);
+
+            final String multiTablePushdownSql = """
+                    SELECT id, val FROM (
+                        SELECT a.id, a.k, a.s, b.val
+                        FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id
+                    ) WHERE (s ~ '^[0-9]+$' OR val = 999) AND k > 0 AND s > 100
+                    ORDER BY id
+                    """;
+            assertFailsAsInnerJoin(multiTablePushdownSql, "inconvertible value: `bad` [STRING -> INT]");
+            assertEvaluatedInOrder(planFrom(multiTablePushdownSql, "Hash Join Light"), "0<k", "100<s");
+            // Inner subquery guards when moveWhereInsideSubQueries() pushes outer WHERE into RIGHT JOIN
+            // (non-null-rejecting inner guard, other-table inner guard, multi-table inner guard,
+            // unstable inner guard, and conditional bind-variable filter).
+            for (String innerWhere : new String[]{
+                    "a.s ~ '^[0-9]+$' OR a.s IS NULL",
+                    "b.val = 10",
+                    "a.s ~ '^[0-9]+$' OR b.val = 999",
+                    "a.id = 1 OR rnd_int(1, 2, 0) = 99",
+            }) {
+                final String innerGuardedSql = "SELECT id, s FROM ("
+                        + " SELECT a.id, a.s FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id"
+                        + " WHERE " + innerWhere
+                        + ") WHERE s > 100 ORDER BY id";
+                if (innerWhere.contains("b.val")) {
+                    assertFailsAsInnerJoin(innerGuardedSql, "inconvertible value: `bad` [STRING -> INT]");
+                    continue;
+                }
+                assertQuery(innerGuardedSql).noLeakCheck().returns("id\ts\n1\t200\n");
+                if (innerWhere.contains("rnd_int")) {
+                    final String below = planFrom(innerGuardedSql, "Hash Join Light");
+                    Assert.assertFalse(innerGuardedSql + '\n' + below, below.contains("100<s"));
+                } else {
+                    assertEvaluatedInOrder(planFrom(innerGuardedSql, "Hash Join Light"), "s ~ ^[0-9]+$", "100<s");
+                }
+            }
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 200);
+            final String innerGuardedCondSql = """
+                    SELECT id, s FROM (
+                        SELECT a.id, a.s FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id
+                        WHERE a.s ~ '^[0-9]+$' OR a.s IS NULL
+                    ) WHERE s = $1
+                    ORDER BY id
+                    """;
+            assertQuery(innerGuardedCondSql).noLeakCheck().returns("id\ts\n1\t200\n");
+            // INNER JOIN ON predicate held behind a master-nulling join (innerPredicate == true, modelOnJoinIndex >= 0)
+            // followed by another RIGHT JOIN: `a.s ~ ...` runs on c before `a.s > 100` runs on e, so `a.s > 100`
+            // must not execute unguarded on a_sc's scan.
+            final String innerOnBehindRightSql = """
+                    SELECT a.id, b.val, c.id cid, e.id eid
+                    FROM a_sc a
+                    RIGHT JOIN b_sc b ON a.id = b.id
+                    INNER JOIN c_sc c ON b.id = c.id AND a.s ~ '^[0-9]+$'
+                    RIGHT JOIN e_sc e ON c.id = e.id
+                    WHERE a.s > 100
+                    ORDER BY a.id
+                    """;
+            assertQuery(innerOnBehindRightSql).noLeakCheck().returns("id\tval\tcid\teid\n1\t10\t1\t1\n");
+            Assert.assertFalse(planFrom(innerOnBehindRightSql, "Hash Join Light").contains("100<s"));
+            // Guarded transitive pushdown into join subquery: deriveTransitiveFiltersFromPushedPredicate()
+            // must not synthesize an untagged throwing equality onto join partner c_sc.
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "bad");
+            assertFailsAsInnerJoin("""
+                    SELECT sub.id, b.val
+                    FROM (
+                        SELECT a.id, a.k
+                        FROM a_sc a
+                        INNER JOIN c_sc c ON a.id = c.id
+                    ) sub
+                    RIGHT JOIN b_sc b ON sub.id = b.id
+                    WHERE sub.k = 999 AND sub.id = ($1::DECIMAL(6, 2))::INT
+                    ORDER BY sub.id
+                    """, "inconvertible value: `bad` [STRING -> DECIMAL(6,2)]");
+            // dateadd('M', ...) with extreme stride overflows int month arithmetic in Micros.addMonths();
+            // FunctionParser must fail closed on 'M' so guarded scan copies drop it instead of throwing AIOOBE.
+            execute("CREATE TABLE a_feb (id INT, s STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO a_feb VALUES (1, '200', '2024-02-01T00:00:00.000000Z')");
+            assertQuery("""
+                    SELECT a.id, b.val
+                    FROM a_feb a RIGHT JOIN b_sc b ON a.id = b.id
+                    WHERE a.s ~ '^never_matches$' AND dateadd('M', 2_147_483_647, a.ts) > '2024-01-01T00:00:00.000000Z'
+                    ORDER BY a.id
+                    """)
+                    .noLeakCheck()
+                    .returns("id\tval\n");
+            // and_offset residual rewrite (rebuildAndOffsetResidual / tryRebuildAndOffsetNode) must preserve
+            // scanFilterCopyKind and isScanFilterCopyGuarded so throwing and RESCANNED copies stay pruned.
+            final String andOffsetThrowingSql = """
+                    SELECT id, t FROM (
+                        SELECT a.id, dateadd('h', 1, a.ts) AS t, b.val
+                        FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id
+                    ) WHERE val = 999 AND id > 0 AND (t::LONG)::DECIMAL(6, 2) > 0m
+                    ORDER BY id
+                    """;
+            assertQuery(andOffsetThrowingSql).noLeakCheck().returns("id\tt\n");
+            final String andOffsetRescannedSql = """
+                    SELECT id, t FROM (
+                        SELECT a.id, dateadd('M', 1, a.ts) AS t, b.val
+                        FROM a_sc a RIGHT JOIN b_sc b ON a.id < b.id
+                    ) WHERE t >= '2024-02-05T01:00:00.000000Z' AND id = 1
+                    ORDER BY id, t
+                    """;
+            assertQuery(andOffsetRescannedSql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tt
+                            1\t2024-02-05T01:00:00.000000Z
+                            1\t2024-02-05T01:00:00.000000Z
+                            1\t2024-02-05T01:00:00.000000Z
+                            """);
+            Assert.assertFalse(planFrom(andOffsetRescannedSql, "Nested Loop Right Join").contains("dateadd"));
+            // Outer WHERE over RIGHT JOIN with bind variable (moveWhereInsideSubQueries conditional scan filter + null-extension):
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "none");
+            final String outerCondSql = """
+                    SELECT id, val FROM (
+                        SELECT a.id, a.s, b.val
+                        FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id
+                    ) WHERE coalesce(s, $1) = '200' AND (s ~ '^[0-9]+$' OR s IS NULL) AND s > 100
+                    ORDER BY id
+                    """;
+            assertQuery(outerCondSql).noLeakCheck().returns("id\tval\n1\t10\n");
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "200");
+            assertQuery(outerCondSql).noLeakCheck().returns("id\tval\n1\t10\n");
+            // SCAN_FILTER_COPY_AMPLIFIED (CROSS JOIN -> RIGHT JOIN): keeps non-throwing predicates
+            // (including high-complexity non-throwing ones like UUID::STRING) while pruning throwing ones.
+            final String ampKeptSql = """
+                    SELECT a.id, b.val, c.id cid
+                    FROM a_sc a CROSS JOIN c_sc c RIGHT JOIN b_sc b ON a.id = b.id
+                    WHERE a.k = 10
+                    ORDER BY a.id, c.id
+                    """;
+            assertQuery(ampKeptSql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tval\tcid
+                            1\t10\tnull
+                            1\t10\t1
+                            1\t10\t2
+                            1\t10\t9
+                            """);
+            Assert.assertTrue(planFrom(ampKeptSql, "Hash Join Light").contains("k=10"));
+            final String ampCastSql = """
+                    SELECT a.id, b.val, c.id cid
+                    FROM a_sc a CROSS JOIN c_sc c RIGHT JOIN b_sc b ON a.id = b.id
+                    WHERE a.u::STRING = '11111111-1111-1111-1111-111111111111'
+                      AND a.ip::VARCHAR = '10.0.0.1'
+                      AND left(a.s, 1) = '2'
+                      AND right(a.s, 1) = '0'
+                    ORDER BY a.id, c.id
+                    """;
+            assertQuery(ampCastSql)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tval\tcid
+                            1\t10\tnull
+                            1\t10\t1
+                            1\t10\t2
+                            1\t10\t9
+                            """);
+            final String ampCastBelow = planFrom(ampCastSql, "Hash Join Light");
+            Assert.assertTrue(
+                    ampCastBelow,
+                    ampCastBelow.contains("u::string")
+                            && ampCastBelow.contains("ip::varchar")
+                            && ampCastBelow.contains("left(s,1)='2'")
+                            && ampCastBelow.contains("right(s,1)='0'")
+            );
+            // LATERAL FULL JOIN with coalesced tag before RIGHT JOIN: skipping a coalesced-tag guard marks the
+            // lateral table guarded so a throwing right conjunct does not run unguarded on the lateral scan.
+            assertQuery("""
+                    SELECT lat.s, c.id
+                    FROM c_sc o
+                    CROSS JOIN LATERAL (
+                        SELECT a.id AS aid, a.s, b.val
+                        FROM (SELECT id, s FROM a_sc WHERE id = o.id) a
+                        FULL JOIN (SELECT id, val FROM b_sc WHERE id = o.id) b ON a.id = b.id
+                    ) lat
+                    RIGHT JOIN c_sc c ON lat.aid = c.id
+                    WHERE lat.aid = 1 AND lat.s > 100
+                    ORDER BY c.id
+                    """)
+                    .noLeakCheck()
+                    .returns("s\tid\n200\t1\n");
+
+            // 5. Cached nullRejectionStateByNode: `a RIGHT JOIN b ON a.id > 0 INNER JOIN c ON c.id = a.id AND c.id = b.id`
+            //    invokes isNullRejectedAfter() on a's WHERE conjuncts before assignFilters(), exercising
+            //    NOT_REJECTING, REJECTING_CHEAP, REJECTING_EXPENSIVE, and REJECTING_THROWING states plus cached
+            //    unstable guard omission.
+            final String expectedCached = """
+                    id\tval\tcid
+                    1\t10\t1
+                    """;
+            for (String where : new String[]{
+                    "(lower(a.status) = 'filled' OR a.status IS NULL) AND a.notional / a.qty > 100m",
+                    "a.s ~ '^[0-9]+$' AND a.k = 10",
+                    "a.k = 10",
+                    "a.s ~ '^[0-9]+$' AND a.s > 100",
+                    "a.k = 10 AND a.s ~ '^[0-9]+$' AND a.s > 100",
+                    "(a.k = 10 OR a.k IS NULL) AND a.s ~ '^[0-9]+$' AND a.s > 100",
+                    "(a.id = 1 OR rnd_int(1, 2, 0) = 99) AND a.s = 200",
+                    "(a.id = 1 OR rnd_int(1, 2, 0) = 99) AND a.s > 100",
+                    "a.k < rnd_int(15, 16, 0) AND a.s > 100",
+                    "a.k + 1 BETWEEN 10 AND 20 AND a.s ~ '^[0-9]+$' AND a.s > 100",
+            }) {
+                final String sql = "SELECT a.id, b.val, c.id cid"
+                        + " FROM a_sc a RIGHT JOIN b_sc b ON a.id > 0"
+                        + " INNER JOIN c_sc c ON c.id = a.id AND c.id = b.id"
+                        + " WHERE " + where + " ORDER BY a.id, b.val, cid";
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .returns(expectedCached);
+            }
+            // Cached REJECTING_THROWING on chained non-equi + equi RIGHT JOIN skips cloning the throwing predicate
+            // and still returns the exact matching row (a.id <= b.id matches (1, 1)).
+            final String cachedRejectingThrowingSql = """
+                    SELECT a.id, b.val, c.id cid, e.id eid
+                    FROM a_sc a RIGHT JOIN b_sc b ON a.id <= b.id
+                    RIGHT JOIN c_sc c ON c.id = a.id
+                    INNER JOIN e_sc e ON e.id = a.id AND e.id = b.id
+                    WHERE (lower(a.status) = 'filled' OR a.status IS NULL) AND a.notional / a.qty > 100m
+                    ORDER BY a.id, b.val, cid, eid
+                    """;
+            assertQuery(cachedRejectingThrowingSql)
+                    .noLeakCheck()
+                    .withPlanContaining("condition: b.id=a.id", "b.id>=a.id")
+                    .returns("""
+                            id\tval\tcid\teid
+                            1\t10\t1\t1
+                            """);
+            final String cachedRejectingBelow = planFrom(cachedRejectingThrowingSql, "condition: c.id=a.id");
+            Assert.assertFalse(cachedRejectingBelow, cachedRejectingBelow.contains("notional/a.qty"));
+
+            // Bind variable / compound / throwing-other-operand bare comparisons on chained RIGHT JOINs:
+            // covers isNonThrowingFixedWidthNumericOperand (compound bound), isNullableColumnWithSafeOther
+            // (string const vs INT, throwing bind var, CHAR column), and nullOnNullRowType (rejectCharOperand).
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 5);
+            assertQuery("""
+                    SELECT a.id, b.val, c.id cid
+                    FROM a_sc a RIGHT JOIN b_sc b ON a.id < b.id RIGHT JOIN c_sc c ON a.id = c.id
+                    WHERE a.s ~ '^[0-9]+$' AND a.k > $1 AND a.k < 15
+                    ORDER BY a.id, b.val, cid
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Nested Loop Right Join", "a.k!=null")
+                    .returns(expectedChained);
+            assertQuery("""
+                    SELECT a.id, b.val, c.id cid
+                    FROM a_sc a RIGHT JOIN b_sc b ON a.id < b.id RIGHT JOIN c_sc c ON a.id = c.id
+                    WHERE a.s ~ '^[0-9]+$' AND a.k BETWEEN 1 AND (a.id + 15) AND a.k < 15
+                    ORDER BY a.id, b.val, cid
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Nested Loop Right Join", "a.k!=null")
+                    .returns(expectedChained);
+            assertQuery("""
+                    SELECT a.id, b.val, c.id cid
+                    FROM a_sc a RIGHT JOIN b_sc b ON a.id < b.id RIGHT JOIN c_sc c ON a.id = c.id
+                    WHERE a.s ~ '^[0-9]+$' AND a.k > '1' AND a.k < 15
+                    ORDER BY a.id, b.val, cid
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedChained);
+            assertQuery("""
+                    SELECT a.id, b.val, c.id cid
+                    FROM a_sc a RIGHT JOIN b_sc b ON a.id < b.id RIGHT JOIN c_sc c ON a.id = c.id
+                    WHERE a.s ~ '^[0-9]+$' AND a.k > a.ch AND a.k < 15
+                    ORDER BY a.id, b.val, cid
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedChained);
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "5");
+            assertQuery("""
+                    SELECT a.id, b.val, c.id cid
+                    FROM a_sc a RIGHT JOIN b_sc b ON a.id < b.id RIGHT JOIN c_sc c ON a.id = c.id
+                    WHERE a.s ~ '^[0-9]+$' AND a.k > $1 AND a.k < 15
+                    ORDER BY a.id, b.val, cid
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedChained);
+
+            // Chained non-equi RIGHT JOIN (RESCANNED): a.k = $1 prunes from a_sc's scan (no Conditional Filter)
+            // while Nested Loop Right Join keeps an O(1) Conditional Null-Extension Filter to drop !hasMaster() rows
+            // before c_sc (preventing NULL = NULL join blowup).
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 10);
+            assertQuery("""
+                    SELECT a.id, b.val, c.id cid
+                    FROM a_sc a RIGHT JOIN b_sc b ON a.id < b.id RIGHT JOIN c_sc c ON a.id = c.id
+                    WHERE a.k = $1
+                    ORDER BY a.id, b.val, cid
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Nested Loop Right Join", "Conditional Null-Extension Filter")
+                    .withPlanNotContaining("Conditional Filter")
+                    .returns(expectedChained);
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 200);
+            assertQuery("""
+                    SELECT a.id, b.val, c.id cid
+                    FROM a_sc a RIGHT JOIN b_sc b ON a.id < b.id RIGHT JOIN c_sc c ON a.id = c.id
+                    WHERE a.k < rnd_int(15, 16, 0) AND a.s = $1
+                    ORDER BY a.id, b.val, cid
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("Nested Loop Right Join")
+                    .withPlanNotContaining("Conditional Filter")
+                    .returns(expectedChained);
+
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 5);
+            final String compoundNullOnNullRowSql = """
+                    SELECT a.id, b.val, c.id cid
+                    FROM a_sc a RIGHT JOIN b_sc b ON a.id < b.id RIGHT JOIN c_sc c ON a.id = c.id
+                    WHERE a.s ~ '^[0-9]+$' AND (a.k + a.id) > $1 AND a.s > 100
+                    ORDER BY a.id, b.val, cid
+                    """;
+            assertQuery(compoundNullOnNullRowSql)
+                    .noLeakCheck()
+                    .withPlanContaining("Nested Loop Right Join")
+                    .returns(expectedChained);
+            final String compoundBelow = planFrom(compoundNullOnNullRowSql, "Hash Join Light");
+            Assert.assertFalse(compoundBelow, compoundBelow.contains("100<a.s"));
+            bindVariableService.clear();
+
+            // SPLICE JOIN disables scan-filter copies on the level.
+            assertQuery("""
+                    SELECT a.id, b.id bid
+                    FROM a_sc a SPLICE JOIN a_sc b
+                    WHERE a.s ~ '^[0-9]+$' AND a.s > 100
+                    ORDER BY a.id, bid
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tbid
+                            1\t1
+                            """);
+
+            // 6. Omitted unstable guards (systimestamp(), rnd_int()) and other-table guards (b.val = 10) mark
+            //    subsequent single-table copies guarded so SqlCodeGenerator prunes throwing right conjuncts while
+            //    cheap non-throwing siblings keep scan pushdown and JIT.
+            final String expectedSingle = """
+                    id\tval
+                    1\t10
+                    """;
+            for (String sql : new String[]{
+                    "SELECT a.id, b.val FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id WHERE (a.id = 1 OR systimestamp() < 0) AND a.s > 100 ORDER BY a.id",
+                    "SELECT a.id, b.val FROM a_sc a FULL OUTER JOIN b_sc b ON a.id = b.id WHERE (a.id = 1 OR systimestamp() < 0) AND a.s > 100 ORDER BY a.id",
+                    "SELECT a.id, b.val FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id WHERE (a.id = 1 OR rnd_int(1, 2, 0) = 99) AND a.s > 100 ORDER BY a.id",
+                    "SELECT a.id, b.val FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id WHERE a.k > 0 AND (a.id = 1 OR rnd_int(1, 2, 0) = 99) AND a.s > 100 ORDER BY a.id",
+                    "SELECT a.id, b.val FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id WHERE a.k < rnd_int(15, 16, 0) AND a.s > 100 ORDER BY a.id",
+            }) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .returns(expectedSingle);
+            }
+            // Cheap non-throwing sibling after an unstable or other-table guard keeps JIT scan pushdown while SqlCodeGenerator prunes the throwing right conjunct.
+            for (String sql : new String[]{
+                    "SELECT a.id, b.val FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id WHERE a.k < rnd_int(15, 16, 0) AND a.lg > 0 AND a.s > 100 ORDER BY a.id",
+                    "SELECT a.id, b.val FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id WHERE b.val = 10 AND a.lg > 0 AND a.s > 100 ORDER BY a.id",
+                    "SELECT a.id, b.val FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id WHERE b.val = 10 AND a.lg = 100L AND a.s > 100 ORDER BY a.id",
+            }) {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .withPlanContaining(EXPECTED_ASYNC_FILTER)
+                        .returns(expectedSingle);
+                final String below = planFrom(sql, "Hash Join Light");
+                Assert.assertTrue(sql + '\n' + below, below.contains("0<lg") || below.contains("lg=100"));
+                Assert.assertFalse(sql + '\n' + below, below.contains("100<s"));
+            }
+
+            // Guarded AMPLIFIED copy (a CROSS JOIN c RIGHT JOIN b) drops throwing predicates while keeping
+            // non-throwing string/cast predicates, and balanced AND trees of NONE inner predicates exercise
+            // scanFilterCopyFlags() stack traversal.
+            final String innerJoinRightSql = """
+                    SELECT a.id, b.val
+                    FROM a_sc a INNER JOIN d_sc d ON a.id = d.id
+                    RIGHT JOIN b_sc b ON a.id = b.id
+                    WHERE a.k > 0 AND a.k < 15
+                    ORDER BY a.id
+                    """;
+            assertQuery(innerJoinRightSql)
+                    .noLeakCheck()
+                    .withPlanContaining(EXPECTED_ASYNC_FILTER)
+                    .returns(expectedSingle);
+            Assert.assertTrue(planFrom(innerJoinRightSql, "Hash Join Light").contains("0<k"));
+            assertQuery("""
+                    SELECT sub.id, b.val
+                    FROM (
+                        SELECT id, k, lg, sh, bt, s
+                        FROM a_sc
+                        WHERE (k > 0 AND lg > 0) AND (sh > 0 AND bt > 0)
+                    ) sub
+                    RIGHT JOIN b_sc b ON sub.id = b.id
+                    WHERE sub.s ~ '^[0-9]+$' AND sub.s > 100
+                    ORDER BY sub.id
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedSingle);
+
+            // 7. Coalesced FULL JOIN tag guard followed by a throwing conjunct on the same table must not run the throwing conjunct ahead of the tag guard.
+            execute("CREATE TABLE o_tag (id INT)");
+            execute("INSERT INTO o_tag VALUES (1), (2)");
+            execute("CREATE TABLE r_tag (id INT, s STRING)");
+            execute("INSERT INTO r_tag VALUES (1, '200'), (2, 'bad')");
+            assertQuery("""
+                    SELECT o.id, l.rid, l.s
+                    FROM o_tag o
+                    CROSS JOIN LATERAL (
+                        SELECT r.id rid, r.s
+                        FROM (SELECT id FROM d_sc WHERE id = o.id) d
+                        FULL JOIN (SELECT id, s FROM r_tag WHERE id = o.id) r ON d.id = r.id
+                        RIGHT JOIN c_sc c ON r.id = c.id
+                        WHERE o.id = 1 AND r.s > 100
+                    ) l
+                    ORDER BY o.id, l.rid
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\trid\ts
+                            1\t1\t200
+                            """);
+
+            // 8. UNION ALL branch pushdown clears innerPredicate and RESCANNED-before-DIRECT propagates pruning.
+            assertQuery("""
+                    SELECT u.id, c.id cid FROM (
+                        SELECT a.id, a.s, a.ts FROM a_sc a RIGHT JOIN b_sc b ON a.id < b.id WHERE a.s ~ '^never_matches$'
+                        UNION ALL
+                        SELECT a.id, a.s, a.ts FROM a_sc a RIGHT JOIN b_sc b ON a.id < b.id WHERE a.s ~ '^never_matches$'
+                    ) u RIGHT JOIN c_sc c ON u.id = c.id
+                    WHERE (u.ts::LONG)::DECIMAL(6, 2) > 0m
+                    ORDER BY u.id, cid
+                    """)
+                    .noLeakCheck()
+                    .returns("id\tcid\n");
+
+            // 9. Symbol pattern index residual AND order must remain left-to-right (not reversed) under serial execution
+            //    where AdaptiveSymbolPattern is active (parallelFilterEnabled=true bails out on StrColumn.isThreadSafe()).
+            sqlExecutionContext.setParallelFilterEnabled(false);
+            try {
+                final String symPatRightJoinSql = "SELECT a.id, b.val FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id"
+                        + " WHERE a.idx_sym ~ '^s1' AND a.id != 2 AND a.s > 100 ORDER BY a.id";
+                assertQuery(symPatRightJoinSql)
+                        .noLeakCheck()
+                        .withPlanContaining("AdaptiveSymbolPattern")
+                        .returns(expectedSingle);
+                Assert.assertTrue(planFrom(symPatRightJoinSql, "Hash Join Light").contains("id!=2 and 100<s"));
+
+                final String symPatSingleSql = "SELECT a.id FROM a_sc a"
+                        + " WHERE a.idx_sym ~ '^s1' AND a.id != 2 AND a.s > 100 ORDER BY a.id";
+                assertQuery(symPatSingleSql)
+                        .noLeakCheck()
+                        .withPlanContaining("AdaptiveSymbolPattern", "id!=2 and 100<s")
+                        .returns("id\n1\n");
+            } finally {
+                sqlExecutionContext.setParallelFilterEnabled(true);
+            }
+
+            // 10. Scratch retention and reference counts remain bounded after compiling wide guarded queries.
+            final StringBuilder wideWhere = new StringBuilder("a.s ~ '^[0-9]+$'");
+            for (int i = 0; i < 24; i++) {
+                wideWhere.append(" AND a.k != ").append(100 + i);
+            }
+            wideWhere.append(" AND a.s > 100");
+            final String wideSql = "SELECT a.id, b.val FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id WHERE " + wideWhere;
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                try (RecordCursorFactory factory = compiler.compile(wideSql, sqlExecutionContext).getRecordCursorFactory()) {
+                    Assert.assertNotNull(factory);
+                }
+                compiler.clear();
+            }
+        });
+    }
+
+    @Test
     public void testConditionalScanFilterPreservesShortCircuitingWithBindVariables() throws Exception {
         assertMemoryLeak(() -> {
             createShortCircuitTables();
@@ -2230,250 +3338,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     WHERE a.ts >= $1 AND (a.s ~ '^[0-9]+$' OR a.id = $2) AND a.s = $3
                     ORDER BY a.id
                     """;
-            assertQuery(condIntervalSql)
-                    .noLeakCheck()
-                    .withPlanContaining("Conditional Filter", "Interval forward scan on: a_sc")
-                    .returns(expectedHit);
-            final String condIntervalBelow = planFrom(condIntervalSql, "Interval forward scan on: a_sc");
-            Assert.assertFalse(condIntervalBelow, condIntervalBelow.contains("s=$2"));
-
-            // 5. WhereClauseParser declines throwing runtime-constant & scalar-subquery timestamp bounds on scan-filter
-            //    copies (VARCHAR bind, TIMESTAMP_MICRO against TIMESTAMP_NS, multi-row subquery, throwing expression)
-            //    while preserving Interval forward scan for safe TIMESTAMP / STRING / to_timestamp() bounds.
-            bindVariableService.clear();
-            bindVariableService.setVarchar(0, new Utf8String("not_a_timestamp"));
-            assertQuery("""
-                    SELECT a.id, b.val
-                    FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id
-                    WHERE a.s ~ '^never_matches$' AND a.ts >= $1
-                    ORDER BY a.id
-                    """)
-                    .noLeakCheck()
-                    .returns("id\tval\n");
-            assertQuery("""
-                    SELECT a.id, b.val
-                    FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id
-                    WHERE a.s ~ '^never_matches$' AND a.ts <= $1
-                    ORDER BY a.id
-                    """)
-                    .noLeakCheck()
-                    .returns("id\tval\n");
-            bindVariableService.setVarchar(1, new Utf8String("also_bad"));
-            assertQuery("""
-                    SELECT a.id, b.val
-                    FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id
-                    WHERE a.s ~ '^never_matches$' AND a.ts BETWEEN $1 AND $2
-                    ORDER BY a.id
-                    """)
-                    .noLeakCheck()
-                    .returns("id\tval\n");
-            assertQuery("""
-                    SELECT a.id, b.val
-                    FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id
-                    WHERE a.s ~ '^never_matches$' AND dateadd('h', 1, a.ts) >= $1
-                    ORDER BY a.id
-                    """)
-                    .noLeakCheck()
-                    .returns("id\tval\n");
-
-            // Out-of-range TIMESTAMP_MICRO bind against TIMESTAMP_NS designated table
-            bindVariableService.clear();
-            bindVariableService.setTimestamp(0, -11_676_096_000_000_000L); // 1600-01-01 micros
-            assertQuery("""
-                    SELECT a.id, b.val
-                    FROM a_ns a RIGHT JOIN b_sc b ON a.id = b.id
-                    WHERE a.s ~ '^never_matches$' AND a.ts >= $1
-                    ORDER BY a.id
-                    """)
-                    .noLeakCheck()
-                    .returns("id\tval\n");
-            // DATE bind against TIMESTAMP_MICRO (safe -> interval scan) vs TIMESTAMP_NS (can overflow -> declined)
-            bindVariableService.clear();
-            bindVariableService.setDate(0, 1_704_412_800_000L);
-            assertQuery("""
-                    SELECT a.id, b.val
-                    FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id
-                    WHERE a.s ~ '^[0-9]+$' AND a.ts >= $1 AND a.s > 100
-                    ORDER BY a.id
-                    """)
-                    .noLeakCheck()
-                    .withPlanContaining("Interval forward scan on: a_sc")
-                    .returns(expectedHit);
-            bindVariableService.clear();
-            bindVariableService.setDate(0, -11_676_096_000_000L); // 1600-01-01 millis
-            assertQuery("""
-                    SELECT a.id, b.val
-                    FROM a_ns a RIGHT JOIN b_sc b ON a.id = b.id
-                    WHERE a.s ~ '^never_matches$' AND a.ts >= $1
-                    ORDER BY a.id
-                    """)
-                    .noLeakCheck()
-                    .returns("id\tval\n");
-            // Throwing runtime-constant expression as timestamp bound (`isFuncNonThrowing == false`),
-            // plus =, !=, IN ($1), NOT IN, NOT BETWEEN, OR-of-timestamps, scalar subquery, integer monotonic,
-            // and and_offset pushdown on scan-filter copies.
-            bindVariableService.clear();
-            bindVariableService.setStr(0, "not_a_decimal");
-            assertQuery("""
-                    SELECT a.id, b.val
-                    FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id
-                    WHERE a.s ~ '^never_matches$' AND a.ts >= ($1::DECIMAL(6, 2))::LONG::TIMESTAMP
-                    ORDER BY a.id
-                    """)
-                    .noLeakCheck()
-                    .returns("id\tval\n");
-            bindVariableService.clear();
-            bindVariableService.setStr(0, "2024-01-05");
-            // WhereClauseParser declines unwhitelisted runtime-const string interval expressions from Interval forward scan.
-            final String unwhitelistedStrIntervalSql = "SELECT a.id, b.val FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id"
-                    + " WHERE a.s ~ '^[0-9]+$' AND a.ts IN replace($1, 'x', 'y') AND a.s > 100 ORDER BY a.id";
-            assertQuery(unwhitelistedStrIntervalSql).noLeakCheck().returns(expectedHit);
-            Assert.assertFalse(planFrom(unwhitelistedStrIntervalSql, "Hash Join Light").contains("Interval forward scan"));
-            bindVariableService.clear();
-            bindVariableService.setStr(0, "not_a_decimal");
-            assertQuery("""
-                    SELECT a.id, b.val
-                    FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id
-                    WHERE a.s ~ '^never_matches$' AND year(a.ts) >= ($1::DECIMAL(6, 2))::INT
-                    ORDER BY a.id
-                    """)
-                    .noLeakCheck()
-                    .returns("id\tval\n");
-            bindVariableService.clear();
-            bindVariableService.setTimestamp(0, 1_704_416_400_000_000L); // 2024-01-05T01:00:00Z
-            assertQuery("""
-                    SELECT a.id, b.val
-                    FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id
-                    WHERE a.s ~ '^[0-9]+$' AND a.ts = $1 AND a.s > 100
-                    ORDER BY a.id
-                    """)
-                    .noLeakCheck()
-                    .withPlanContaining("Interval forward scan on: a_sc")
-                    .returns(expectedHit);
-            assertQuery("""
-                    SELECT a.id, b.val
-                    FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id
-                    WHERE a.s ~ '^[0-9]+$' AND a.ts IN ($1) AND a.s > 100
-                    ORDER BY a.id
-                    """)
-                    .noLeakCheck()
-                    .withPlanContaining("Interval forward scan on: a_sc")
-                    .returns(expectedHit);
-            assertQuery("""
-                    SELECT a.id, b.val
-                    FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id
-                    WHERE a.s ~ '^[0-9]+$' AND (a.ts = $1 OR a.ts = now()) AND a.s > 100
-                    ORDER BY a.id
-                    """)
-                    .noLeakCheck()
-                    .withPlanContaining("Interval forward scan on: a_sc")
-                    .returns(expectedHit);
-            assertQuery("""
-                    SELECT a.id, b.val
-                    FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id
-                    WHERE a.s ~ '^[0-9]+$' AND (a.ts IN ($1) OR a.ts IN ($1, now())) AND a.s > 100
-                    ORDER BY a.id
-                    """)
-                    .noLeakCheck()
-                    .withPlanContaining("Interval forward scan on: a_sc")
-                    .returns(expectedHit);
-            bindVariableService.clear();
-            bindVariableService.setTimestamp(0, 1_704_420_000_000_000L); // 2024-01-05T02:00:00Z
-            assertQuery("""
-                    SELECT a.id, b.val
-                    FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id
-                    WHERE a.s ~ '^[0-9]+$' AND a.ts != $1 AND a.s > 100
-                    ORDER BY a.id
-                    """)
-                    .noLeakCheck()
-                    .withPlanContaining("Interval forward scan on: a_sc")
-                    .returns(expectedHit);
-            bindVariableService.clear();
-            bindVariableService.setVarchar(0, new Utf8String("2024-01-05T02:00:00.000000Z"));
-            final String varcharNeqTsSql = "SELECT a.id, b.val FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id"
-                    + " WHERE a.s ~ '^[0-9]+$' AND a.ts != $1 AND a.s > 100 ORDER BY a.id";
-            assertQuery(varcharNeqTsSql).noLeakCheck().returns(expectedHit);
-            Assert.assertFalse(planFrom(varcharNeqTsSql, "Hash Join Light").contains("Interval forward scan"));
-            bindVariableService.clear();
-            bindVariableService.setStr(0, "2024-01-05");
-            assertQuery("""
-                    SELECT a.id, b.val
-                    FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id
-                    WHERE a.s ~ '^[0-9]+$' AND a.ts IN $1 AND a.s > 100
-                    ORDER BY a.id
-                    """)
-                    .noLeakCheck()
-                    .withPlanContaining("Interval forward scan on: a_sc")
-                    .returns(expectedHit);
-            assertQuery("""
-                    SELECT a.id, b.val
-                    FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id
-                    WHERE a.s ~ '^[0-9]+$' AND a.ts NOT IN '2024-01-06' AND a.ts NOT BETWEEN '2024-01-06T00:00:00.000000Z' AND '2024-01-07T00:00:00.000000Z' AND a.s > 100
-                    ORDER BY a.id
-                    """)
-                    .noLeakCheck()
-                    .withPlanContaining("Interval forward scan on: a_sc")
-                    .returns(expectedHit);
-            assertQuery("""
-                    SELECT sub.id, b.val
-                    FROM (SELECT id, s, dateadd('h', 1, ts) ts2 FROM a_sc) sub
-                    RIGHT JOIN b_sc b ON sub.id = b.id
-                    WHERE sub.s ~ '^[0-9]+$' AND sub.ts2 IN '2024-01-05' AND sub.s > 100
-                    ORDER BY sub.id
-                    """)
-                    .noLeakCheck()
-                    .withPlanContaining("Interval forward scan on: a_sc")
-                    .returns(expectedHit);
-            // Scalar subquery bounds on scan-filter copies (declined) vs non-copy (extracted + WhereClauseParser re-entrancy)
-            final String scalarSubQueryOrSql = "SELECT a.id, b.val FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id"
-                    + " WHERE a.s ~ '^[0-9]+$' AND (a.ts = (SELECT min(ts) FROM a_sc WHERE id = 1) OR a.ts = '2024-01-05T01:00:00.000000Z') AND a.s > 100 ORDER BY a.id";
-            assertQuery(scalarSubQueryOrSql).noLeakCheck().returns(expectedHit);
-            Assert.assertFalse(planFrom(scalarSubQueryOrSql, "Hash Join Light").contains("Interval forward scan"));
-            final String scalarSubQueryFuncSql = "SELECT a.id, b.val FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id"
-                    + " WHERE a.s ~ '^[0-9]+$' AND dateadd('h', 1, a.ts) >= (SELECT min(ts) FROM a_sc WHERE id = 1) AND a.s > 100 ORDER BY a.id";
-            assertQuery(scalarSubQueryFuncSql).noLeakCheck().returns(expectedHit);
-            Assert.assertFalse(planFrom(scalarSubQueryFuncSql, "Hash Join Light").contains("Interval forward scan"));
-            assertQuery("""
-                    SELECT a.id
-                    FROM a_sc a
-                    WHERE a.ts = (SELECT ts FROM a_sc WHERE ts = '2024-01-05T01:00:00.000000Z' LIMIT 1)
-                    ORDER BY a.id
-                    """)
-                    .noLeakCheck()
-                    .withPlanContaining("Interval forward scan on: a_sc")
-                    .returns("id\n1\n");
-            // Non-copy scalar subquery bounds (WhereClauseParser OR-union + monotonic + state save/restore)
-            assertQuery("""
-                    SELECT a.id
-                    FROM a_sc a
-                    WHERE a.ts = (SELECT min(ts) FROM a_sc WHERE id = 1) OR a.ts = '2024-01-05T01:00:00.000000Z'
-                    ORDER BY a.id
-                    """)
-                    .noLeakCheck()
-                    .withPlanContaining("Interval forward scan on: a_sc")
-                    .returns("id\n1\n");
-            assertQuery("""
-                    SELECT a.id
-                    FROM a_sc a
-                    WHERE dateadd('h', 1, a.ts) >= (SELECT max(ts) FROM a_sc WHERE id = 1)
-                    ORDER BY a.id
-                    """)
-                    .noLeakCheck()
-                    .withPlanContaining("Interval forward scan on: a_sc")
-                    .returns("id\n1\n2\n3\n4\n");
-            // Monotonic timestamp bounds on scan-filter copies (TimestampMonotonicInverter.resolveBound):
-            // STRING throws ImplicitCastException and DATE reads raw millis as micros -> both must be
-            // declined from monotonic scan extraction, while TIMESTAMP keeps Interval forward scan.
-            bindVariableService.clear();
-            bindVariableService.setStr(0, "not_a_timestamp");
-            assertQuery("""
-                    SELECT a.id, b.val
-                    FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id
-                    WHERE a.s ~ '^never_matches$' AND dateadd('h', 1, a.ts) >= $1
-                    ORDER BY a.id
-                    """)
-                    .noLeakCheck()
-                    .returns("id\tval\n");
+            assertFailsAsInnerJoin(condIntervalSql, "inconvertible value: `not_a_timestamp` [STRING -> TIMESTAMP]");
             bindVariableService.clear();
             bindVariableService.setDate(0, 1_704_499_200_000L); // 2024-01-06
             final String monotonicDateSql = "SELECT a.id, b.val FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id"
@@ -2663,10 +3528,8 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     WHERE sub.st = 'filled' AND sub.k > 0 AND sub.s > 100
                     ORDER BY sub.id
                     """;
-            assertQuery(subMixedSql).noLeakCheck().returns(expectedHit);
-            final String subMixedBelow = planFrom(subMixedSql, "Hash Join Light");
-            Assert.assertTrue(subMixedBelow, subMixedBelow.contains("0<k"));
-            Assert.assertFalse(subMixedBelow, subMixedBelow.contains("100<s"));
+            assertFailsAsInnerJoin(subMixedSql, "inconvertible value: `bad` [STRING -> INT]");
+            assertEvaluatedInOrder(planFrom(subMixedSql, "Hash Join Light"), "0<k", "100<s");
 
             // Guarded and_offset pushdown preserves timestamp interval scan while pruning throwing right conjunct.
             final String subOffsetSql = """
@@ -2676,10 +3539,10 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     WHERE sub.st = 'filled' AND sub.ts_plus >= '2024-01-05T02:00:00.000000Z' AND sub.s > 100
                     ORDER BY sub.id
                     """;
-            assertQuery(subOffsetSql).noLeakCheck().returns(expectedHit);
+            assertFailsAsInnerJoin(subOffsetSql, "inconvertible value: `bad` [STRING -> INT]");
             final String subOffsetBelow = planFrom(subOffsetSql, "Hash Join Light");
             Assert.assertTrue(subOffsetBelow, subOffsetBelow.contains("Interval forward scan"));
-            Assert.assertFalse(subOffsetBelow, subOffsetBelow.contains("100<s"));
+            Assert.assertEquals(subOffsetBelow, 1, countOccurrences(subOffsetBelow, "100<s"));
 
             // UNION ALL: non-timestamp earlier guard or partial branch pushdown marks pushed timestamp copies guarded.
             assertQuery("""
@@ -2720,24 +3583,20 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             // 2. Pre-existing filters placed before assignFilters / moveWhereInsideSubQueries:
             //    analyseEquals same-table equality on b (whereClause / postJoinWhereClause),
             //    table-free INNER JOIN ON predicate (constWhereClause / whereClause), and model constWhereClause.
-            assertQuery("""
+            assertFailsAsInnerJoin("""
                     SELECT a.id, b.val
                     FROM a_sc a
                     FULL OUTER JOIN b_eq b ON a.id = b.id
                     WHERE b.val = b.id AND a.s > 100
                     ORDER BY a.id
-                    """)
-                    .noLeakCheck()
-                    .returns(expectedEqHit);
-            assertQuery("""
+                    """, "inconvertible value: `bad` [STRING -> INT]");
+            assertFailsAsInnerJoin("""
                     SELECT a.id, b.val
                     FROM a_sc a
                     RIGHT JOIN b_eq b ON a.id = b.id
                     WHERE b.val = b.id AND a.s > 100
                     ORDER BY a.id
-                    """)
-                    .noLeakCheck()
-                    .returns(expectedEqHit);
+                    """, "inconvertible value: `bad` [STRING -> INT]");
             for (String emptySql : new String[]{
                     "SELECT a.id, b.val FROM a_sc a INNER JOIN d_sc d ON a.id = d.id AND now() < '1970-01-01' RIGHT JOIN b_sc b ON a.id = b.id WHERE a.s > 100 ORDER BY a.id",
                     "SELECT id, val FROM (SELECT a.id, a.s, b.val FROM a_sc a INNER JOIN d_sc d ON a.id = d.id AND now() < '1970-01-01' RIGHT JOIN b_sc b ON a.id = b.id) WHERE s > 100 ORDER BY id",
@@ -2745,7 +3604,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             }) {
                 assertQuery(emptySql).noLeakCheck().returns("id\tval\n");
             }
-            assertQuery("""
+            assertFailsAsInnerJoin("""
                     SELECT id, val
                     FROM (
                         SELECT a.id, a.s, b.val
@@ -2756,9 +3615,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     )
                     WHERE s > 100
                     ORDER BY id
-                    """)
-                    .noLeakCheck()
-                    .returns(expectedHit);
+                    """, "inconvertible value: `bad` [STRING -> INT]");
 
             // 3. INNER JOIN ON guards before RIGHT/FULL join must execute ahead of WHERE scan-filter copies
             //    and never allow a throwing WHERE copy to reorder to the left of ON.
@@ -2773,16 +3630,14 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             assertQuery(innerOnSameTableSql).noLeakCheck().returns(expectedHit);
             final String innerOnSameBelow = planFrom(innerOnSameTableSql, "Hash Join Light");
             Assert.assertFalse(innerOnSameBelow, innerOnSameBelow.contains("100<s"));
-            assertQuery("""
+            assertFailsAsInnerJoin("""
                     SELECT a.id, b.val
                     FROM a_sc a
                     INNER JOIN d_sc d ON a.id = d.id AND d.id = 1
                     RIGHT JOIN b_sc b ON a.id = b.id
                     WHERE a.s > 100
                     ORDER BY a.id
-                    """)
-                    .noLeakCheck()
-                    .returns(expectedHit);
+                    """, "inconvertible value: `bad` [STRING -> INT]");
             final String innerOnKeepNonThrowSql = """
                     SELECT a.id, b.val
                     FROM a_sc a
@@ -2791,10 +3646,8 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     WHERE a.k > 0 AND a.s > 100
                     ORDER BY a.id
                     """;
-            assertQuery(innerOnKeepNonThrowSql).noLeakCheck().returns(expectedHit);
-            final String innerOnKeepBelow = planFrom(innerOnKeepNonThrowSql, "Hash Join Light");
-            Assert.assertTrue(innerOnKeepBelow, innerOnKeepBelow.contains("0<k"));
-            Assert.assertFalse(innerOnKeepBelow, innerOnKeepBelow.contains("100<s"));
+            assertFailsAsInnerJoin(innerOnKeepNonThrowSql, "inconvertible value: `bad` [STRING -> INT]");
+            assertEvaluatedInOrder(planFrom(innerOnKeepNonThrowSql, "Hash Join Light"), "0<k", "100<s");
 
             // 4. Outer join ON non-equi expressions (outerJoinExpressionClause) guard WHERE scan-filter copies.
             for (String outerOnSql : new String[]{
@@ -2862,15 +3715,13 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
 
             bindVariableService.clear();
             bindVariableService.setStr(0, "not_a_decimal");
-            assertQuery("""
+            assertFailsAsInnerJoin("""
                     SELECT a.id, b.val
                     FROM a_sc a
                     RIGHT JOIN b_sc b ON a.id = b.id
                     WHERE a.s ~ '^never_matches$' AND dateadd('h', 1, a.ts) >= ($1::DECIMAL(6, 2))::LONG
                     ORDER BY a.id
-                    """)
-                    .noLeakCheck()
-                    .returns("id\tval\n");
+                    """, "inconvertible value: `not_a_decimal` [STRING -> DECIMAL(6,2)]");
             bindVariableService.clear();
 
             // 7. Multi-table / barrier-join / nested-RIGHT subquery postJoinWhereClause, UNNEST postJoinWhereClause,
@@ -2887,7 +3738,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             }) {
                 assertQuery(subPostJoinSql).noLeakCheck().returns(expectedHit);
             }
-            assertQuery("""
+            assertFailsAsInnerJoin("""
                     SELECT sub.id, sub.uval, b.val
                     FROM (
                         SELECT a.id, u.val AS uval
@@ -2897,13 +3748,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     RIGHT JOIN b_sc b ON sub.id = b.id
                     WHERE b.val = 10 AND sub.uval::DECIMAL(6, 2) > 0m
                     ORDER BY sub.id, sub.uval
-                    """)
-                    .noLeakCheck()
-                    .returns("""
-                            id\tuval\tval
-                            1\t1.0\t10
-                            1\t2.0\t10
-                            """);
+                    """, "inconvertible value: 1.0E30 [DOUBLE -> DECIMAL(6,2)]");
         });
     }
 
@@ -3020,8 +3865,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     WHERE b.val = 10 AND sub.id > 0 AND sub.uval::DECIMAL(6, 2) > 0m
                     ORDER BY sub.id, sub.uval
                     """;
-            assertQuery(unnestPrunedToNullSql).noLeakCheck().returns(expectedUnnestHit);
-            Assert.assertFalse(planFrom(unnestPrunedToNullSql, "Hash Join Light").contains("DECIMAL(6,2)"));
+            assertFailsAsInnerJoin(unnestPrunedToNullSql, "inconvertible value: 1.0E30 [DOUBLE -> DECIMAL(6,2)]");
 
             final String unnestMixedSql = """
                     SELECT sub.id, sub.uval, b.val
@@ -3034,10 +3878,8 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     WHERE b.val = 10 AND sub.id > 0 AND sub.uval > 0.0 AND sub.uval::DECIMAL(6, 2) > 0m
                     ORDER BY sub.id, sub.uval
                     """;
-            assertQuery(unnestMixedSql).noLeakCheck().returns(expectedUnnestHit);
-            final String unnestMixedBelow = planFrom(unnestMixedSql, "Hash Join Light");
-            Assert.assertTrue(unnestMixedBelow, unnestMixedBelow.contains("0.0<u.val"));
-            Assert.assertFalse(unnestMixedBelow, unnestMixedBelow.contains("DECIMAL(6,2)"));
+            assertFailsAsInnerJoin(unnestMixedSql, "inconvertible value: 1.0E30 [DOUBLE -> DECIMAL(6,2)]");
+            assertEvaluatedInOrder(planFrom(unnestMixedSql, "Hash Join Light"), "0.0<u.val", "DECIMAL(6,2)");
 
             assertQuery("""
                     SELECT a.id, u.val
@@ -3098,7 +3940,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .returns("id\tval\n");
-            assertQuery("""
+            assertFailsAsInnerJoin("""
                     SELECT id, val
                     FROM (
                         SELECT a.id, a.s, b.val
@@ -3109,10 +3951,8 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     )
                     WHERE s > 100
                     ORDER BY id
-                    """)
-                    .noLeakCheck()
-                    .returns(expectedHit);
-            assertQuery("""
+                    """, "inconvertible value: `bad` [STRING -> INT]");
+            assertFailsAsInnerJoin("""
                     SELECT o.id, lat.lk, lat.cid
                     FROM b_sc o
                     CROSS JOIN LATERAL (
@@ -3123,13 +3963,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                         WHERE o.id = 1 AND d.dval > 100
                     ) lat
                     ORDER BY o.id, lat.lk, lat.cid
-                    """)
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("""
-                            id\tlk\tcid
-                            1\t10\t1
-                            """);
+                    """, "inconvertible value: `bad` [STRING -> INT]");
             assertQuery("""
                     SELECT sub.id, b.val
                     FROM (
@@ -3469,6 +4303,18 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
         });
     }
 
+    /**
+     * Asserts that the scan evaluates the conjuncts, which no operator above repeats, in this order.
+     */
+    private static void assertEvaluatedInOrder(String plan, String... conjuncts) {
+        int from = 0;
+        for (String conjunct : conjuncts) {
+            final int at = plan.indexOf(conjunct, from);
+            Assert.assertTrue(conjunct + '\n' + plan, at >= 0);
+            from = at + conjunct.length();
+        }
+    }
+
     private static String buildBalancedAnd(String prefix, int lo, int hi) {
         final StringBuilder sb = new StringBuilder();
         appendBalancedAnd(sb, prefix, lo, hi);
@@ -3743,6 +4589,17 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
         final int idx = plan.indexOf(marker);
         Assert.assertTrue("Marker '" + marker + "' not found in plan for: " + sql + '\n' + plan, idx >= 0);
         return plan.substring(idx);
+    }
+
+    /**
+     * The WHERE clause reduces the outer join to INNER, whose inputs each take the conjuncts that read them, so the query
+     * fails on a value that an earlier conjunct drops over the join or over another input, as the INNER JOIN does.
+     */
+    private void assertFailsAsInnerJoin(String sql, String message) throws Exception {
+        final String innerSql = sql.replaceAll("(RIGHT|FULL OUTER|FULL) JOIN", "INNER JOIN");
+        Assert.assertNotEquals(innerSql, sql);
+        assertQuery(sql).noLeakCheck().failsWith(message);
+        assertQuery(innerSql).noLeakCheck().failsWith(message);
     }
 
     private void assertMatchesReference(String sql, String refSql) throws Exception {
