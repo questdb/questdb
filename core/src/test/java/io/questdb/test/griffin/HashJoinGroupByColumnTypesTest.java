@@ -137,10 +137,15 @@ public class HashJoinGroupByColumnTypesTest extends AbstractCairoTest {
                     assertDifferential("SELECT b." + column + " k, count(*) n FROM p LEFT JOIN b ON p.id=b.id",
                             context, false);
                 }
-                for (String predicate : new String[]{"b.vc IS NOT NULL", "b.str IS NOT NULL",
-                        "b.bin IS NOT NULL", "array_sum(b.arr) > 0.5"}) {
+                for (String predicate : new String[]{"b.vc IS NULL", "b.str IS NULL", "b.bin IS NULL", "array_sum(b.arr) > 0.5"}) {
                     assertDifferential("SELECT count(*) n FROM p LEFT JOIN b ON p.id=b.id WHERE " + predicate,
                             context, false);
+                }
+                // A predicate that rejects NULL makes the join INNER and filters the build's own rows,
+                // which copies no column.
+                for (String predicate : new String[]{"b.vc IS NOT NULL", "b.str IS NOT NULL", "b.bin IS NOT NULL"}) {
+                    assertDifferential("SELECT count(*) n FROM p LEFT JOIN b ON p.id=b.id WHERE " + predicate,
+                            context, true);
                 }
                 for (String column : PROBE_ONLY_COLUMNS) {
                     assertDifferential("SELECT count(b." + column + ") n FROM p LEFT JOIN b ON p.id=b.id", context, false);
@@ -394,7 +399,10 @@ public class HashJoinGroupByColumnTypesTest extends AbstractCairoTest {
                 assertAgainstOrdinaryPlan("SELECT count(b.str) n FROM p JOIN b ON p.id = b.id WHERE b.str = 'sa'", context);
                 assertAgainstOrdinaryPlan("SELECT sum(length(b.vc)) n FROM p JOIN b ON p.id = b.id WHERE b.vc ~ 'a'", context);
                 assertAgainstOrdinaryPlan("SELECT count(b.vc) n FROM p LEFT JOIN b ON p.id = b.id AND b.vc ~ 'a'", context);
-                assertAgainstOrdinaryPlan("SELECT count(*) n FROM p LEFT JOIN b ON p.id = b.id WHERE b.vc ~ 'a'", context);
+                assertAgainstOrdinaryPlan("SELECT count(*) n FROM p LEFT JOIN b ON p.id = b.id WHERE b.vc ~ 'a' OR b.vc IS NULL", context);
+                // Rejecting NULL, the filter makes the join INNER and is a build filter.
+                assertAgainstOrdinaryPlan("SELECT count(*) n FROM p LEFT JOIN b ON p.id = b.id WHERE b.vc ~ 'a'", context,
+                        "logicalJoinType: inner", "buildFilter: vc ~ a");
                 assertAgainstOrdinaryPlan("SELECT count(*) n FROM p LEFT JOIN b ON p.id = b.id AND b.str = 'sa' "
                         + "WHERE b.str IS NULL", context);
                 assertAgainstOrdinaryPlan("SELECT count(*) n FROM p LEFT JOIN b ON p.id = b.id AND b.vc <> p.vc", context);

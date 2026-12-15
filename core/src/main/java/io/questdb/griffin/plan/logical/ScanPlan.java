@@ -33,6 +33,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectFactory;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.Objects;
 
@@ -67,7 +68,9 @@ public final class ScanPlan extends LeafPlan {
     private final IntList sourceColumnIndexes = new IntList();
     private final LongList staticIntervals = new LongList();
     private AccessPath accessPath;
+    private UnnestSpec countedUnnest;
     private int depth;
+    private BoundExpression frameResidual;
     private boolean hasDelta;
     private int hints;
     private int indexColumnId = -1;
@@ -76,6 +79,7 @@ public final class ScanPlan extends LeafPlan {
     private IndexRead indexRead = IndexRead.NONE;
     private IntervalScan intervalScan = IntervalScan.NONE;
     private boolean isExpiringRead;
+    private boolean isMasterSuffixRead;
     private boolean isRandomAccess = true;
     private boolean isResidualJitEligible;
     private boolean isRewound;
@@ -144,6 +148,7 @@ public final class ScanPlan extends LeafPlan {
     public void clearAccessPath() {
         accessPath = null;
         depth = 0;
+        frameResidual = null;
         hasDelta = false;
         excludedKeys.clear();
         indexKeys.clear();
@@ -154,6 +159,8 @@ public final class ScanPlan extends LeafPlan {
         indexRead = IndexRead.NONE;
         intervalScan = IntervalScan.NONE;
         staticIntervals.clear();
+        countedUnnest = null;
+        isMasterSuffixRead = false;
         isTimestampDropped = false;
         joinIntervalStep = null;
         keyPattern = null;
@@ -202,6 +209,17 @@ public final class ScanPlan extends LeafPlan {
     }
 
     /**
+     * The UNNEST step of the join whose master the scan is, for which the parallel filter over the scan counts the
+     * rows of each master row it keeps, so that the LIMIT the scan is read for as {@link #isMasterSuffixRead} says
+     * reads just the last master rows that join its rows, see {@link PlanToFactoryRules#countedUnnest}. Null when the
+     * filter counts its own rows.
+     */
+    public @Nullable UnnestSpec getCountedUnnest() {
+        checkAccessPath("ScanPlan.countedUnnest");
+        return countedUnnest;
+    }
+
+    /**
      * The row count the filter over a covering index or symbol pattern access path may stop after: the plain LIMIT
      * count of the consumers when they request no order or ascending designated timestamp order, which both access
      * paths keep, otherwise null.
@@ -233,10 +251,23 @@ public final class ScanPlan extends LeafPlan {
     }
 
     /**
+     * The filter the scan applies if it reads page frames in place of the rows its symbol keys select from the index,
+     * see {@link #readFrames}; null for a scan that reads no symbol keys from an index.
+     */
+    public BoundExpression getFrameResidual() {
+        checkAccessPath("ScanPlan.frameResidual");
+        return frameResidual;
+    }
+
+    /**
      * The row count a filter over the scan may stop after: the plain LIMIT count of its consumers when the scan
-     * delivers the order they request, otherwise null.
+     * delivers the order they request, otherwise null; for a scan read as {@link #isMasterSuffixRead} says, the lower
+     * bound of the LIMIT that controls the count.
      */
     public BoundExpression getFilterLimit() {
+        if (isMasterSuffixRead) {
+            return limitLo;
+        }
         if (limitHi != null) {
             return null;
         }
@@ -561,6 +592,25 @@ public final class ScanPlan extends LeafPlan {
     }
 
     /**
+     * Whether the generator has the scan return its last rows ahead of the filter over the residual, if any, and read
+     * its page frames last one first: the scan is read as {@link #isMasterSuffixRead} says and no parallel filter over
+     * it returns the last rows that pass the filter.
+     */
+    public boolean isLastRowsRead() {
+        return isMasterSuffixRead && (residualAlgorithm == null || !residualAlgorithm.isParallel());
+    }
+
+    /**
+     * Whether a {@link LimitPlan.Application#MASTER_SUFFIX} LIMIT over the join whose master the scan is reads the last
+     * rows of the scan that its bounds, {@link #getLimitLo} and {@link #getLimitHi}, ask for, and older ones while the
+     * join emits too few, which operator planning records.
+     */
+    public boolean isMasterSuffixRead() {
+        checkAccessPath("ScanPlan.isMasterSuffixRead");
+        return isMasterSuffixRead;
+    }
+
+    /**
      * Whether the consumers request the order of the native designated timestamp alone, in either direction.
      */
     public boolean isNativeTimestampOrderRequested() {
@@ -697,8 +747,36 @@ public final class ScanPlan extends LeafPlan {
         isSequencedUpdate = true;
     }
 
+    /**
+     * Has the LIMIT over the join whose master the scan is read the scan as {@link #isMasterSuffixRead} says, or, when
+     * {@code limit} is null, read every row of it. {@code countedUnnest}: see {@link #getCountedUnnest()}.
+     */
+    public void readMasterSuffix(@Nullable LimitPlan limit, @Nullable UnnestSpec countedUnnest) {
+        this.countedUnnest = countedUnnest;
+        isMasterSuffixRead = limit != null;
+        limitLo = limit != null ? limit.getLo() : null;
+        limitHi = limit != null ? limit.getHi() : null;
+    }
+
     public ScanPlan of(TableToken tableToken, long metadataVersion, int position) {
         return of(tableToken, metadataVersion, position, false);
+    }
+
+    /**
+     * Makes a scan that reads the rows of symbol keys from the index read every page frame of its intervals, filtered
+     * by {@link #getFrameResidual}, as it does without the index.
+     */
+    public void readFrames() {
+        accessPath = AccessPath.PAGE_FRAMES;
+        residual = frameResidual;
+        frameResidual = null;
+        excludedKeys.clear();
+        indexKeys.clear();
+        indexColumnId = -1;
+        indexDirection = SortDirection.ASCENDING;
+        indexOrder = IndexOrder.NONE;
+        indexRead = IndexRead.NONE;
+        isTimestampDropped = false;
     }
 
     /**
@@ -732,6 +810,14 @@ public final class ScanPlan extends LeafPlan {
     public void setExcludedKeys(ObjList<BoundExpression> keys) {
         excludedKeys.clear();
         excludedKeys.addAll(keys);
+    }
+
+    /**
+     * Records the filter of a scan that reads the rows of symbol keys from the index, were it to read page frames
+     * instead, see {@link #readFrames}.
+     */
+    public void setFrameResidual(BoundExpression frameResidual) {
+        this.frameResidual = frameResidual;
     }
 
     public void setHasDelta(boolean hasDelta) {
@@ -858,6 +944,7 @@ public final class ScanPlan extends LeafPlan {
         visitor.facts("requestedOrder", requestedOrder.getDirections());
         visitor.facts("sourceColumnIndexes", sourceColumnIndexes);
         visitor.fact("accessPath", accessPath);
+        visitor.reference("countedUnnest", countedUnnest);
         visitor.fact("depth", depth);
         visitor.fact("hasDelta", hasDelta);
         visitor.fact("hints", hints);
@@ -865,6 +952,7 @@ public final class ScanPlan extends LeafPlan {
         visitor.fact("indexOrder", indexOrder);
         visitor.fact("indexRead", indexRead);
         visitor.fact("intervalScan", intervalScan);
+        visitor.fact("isMasterSuffixRead", isMasterSuffixRead);
         visitor.fact("isRandomAccess", isRandomAccess);
         visitor.fact("isResidualJitEligible", isResidualJitEligible);
         visitor.fact("isRewound", isRewound);
@@ -899,6 +987,7 @@ public final class ScanPlan extends LeafPlan {
         limitHi = PlanReads.expression(limitHi, visitor);
         indexColumnId = PlanReads.columnId(indexColumnId, -1, visitor);
         residual = PlanReads.expression(residual, visitor);
+        frameResidual = PlanReads.expression(frameResidual, visitor);
         PlanReads.expressions(indexKeys, visitor);
         PlanReads.expressions(excludedKeys, visitor);
         keySubquery = (CursorExpression) PlanReads.expression(keySubquery, visitor);

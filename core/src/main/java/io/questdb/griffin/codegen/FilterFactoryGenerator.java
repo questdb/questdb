@@ -40,7 +40,12 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.LimitOverflowException;
 import io.questdb.griffin.engine.functions.regex.MatchSymbolFunctionFactory;
 import io.questdb.griffin.engine.functions.regex.SymbolKeySetProvider;
+import io.questdb.griffin.engine.join.ArrayUnnestSource;
+import io.questdb.griffin.engine.join.JsonUnnestSource;
+import io.questdb.griffin.engine.join.UnnestFanOut;
+import io.questdb.griffin.engine.join.UnnestSource;
 import io.questdb.griffin.engine.table.AdaptiveSymbolPatternRecordCursorFactory;
+import io.questdb.griffin.engine.table.AsyncFilterFanOut;
 import io.questdb.griffin.engine.table.AsyncFilterResources;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
@@ -49,13 +54,17 @@ import io.questdb.griffin.engine.table.FilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByCompiledFilter;
 import io.questdb.griffin.engine.table.MasterSuffixLimitFunction;
 import io.questdb.griffin.engine.table.MasterSuffixRows;
+import io.questdb.griffin.engine.table.RecordFanOut;
 import io.questdb.griffin.engine.table.RuntimeConstGateRecordCursorFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.JoinInput;
+import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.ScanPlan;
+import io.questdb.griffin.plan.logical.UnnestSpec;
 import io.questdb.jit.CompiledCountOnlyFilter;
 import io.questdb.jit.CompiledFilter;
 import io.questdb.jit.CompiledFilterIRSerializer;
@@ -121,6 +130,13 @@ final class FilterFactoryGenerator implements Mutable {
             CairoException.rethrowCleanupFailure(failure);
         }
         return isTrue ? factory : frame.emptied(placementLo, frame.placementMark(), factory);
+    }
+
+    /**
+     * Whether {@code input} is the output of the master scan whose last rows the MASTER_SUFFIX LIMIT of the frame reads.
+     */
+    private static boolean isMasterSuffixInput(GenerationFrame frame, OutputSchema input) {
+        return frame.masterSuffixLimit != null && frame.masterSuffixScan.getOutput() == input;
     }
 
     private void clearJitScratch(Throwable failure) {
@@ -208,22 +224,81 @@ final class FilterFactoryGenerator implements Mutable {
                 return jitFactory;
             }
         }
+        AsyncFilterFanOut fanOut = null;
         Function limit = null;
         final ObjList<Function> workerFilters;
         try {
             if (limitCount != null) {
+                fanOut = instantiateFanOut(frame, input, base.getMetadata(), executionContext);
                 limit = instantiateLimit(frame, limitCount, input, executionContext);
             }
             workerFilters = functionInstantiator.instantiateWorkers(predicate, input, base.getMetadata(), filter,
                     executionContext.getSharedQueryWorkerCount(), executionContext);
         } catch (Throwable th) {
+            Misc.free(fanOut, th);
             Misc.free(limit, th);
             Misc.free(filter, th);
             Misc.free(base, th);
             throw th;
         }
         return generateJavaFilter(base, filter, true, columns, workerFilters, limit,
-                limitCount == null ? 0 : limitCount.getPosition(), isPreTouched, executionContext);
+                limitCount == null ? 0 : limitCount.getPosition(), isPreTouched, fanOut, executionContext);
+    }
+
+    /**
+     * The counter of the UNNEST rows for each master row of the MASTER_SUFFIX LIMIT of the frame, when the parallel
+     * filter over the scan with output {@code input} counts them, see {@link ScanPlan#getCountedUnnest()}; otherwise
+     * null. Precedes {@link #instantiateLimit}, after which the frame holds that LIMIT no longer.
+     */
+    private @Nullable AsyncFilterFanOut instantiateFanOut(
+            GenerationFrame frame,
+            OutputSchema input,
+            RecordMetadata metadata,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        final UnnestSpec unnest = isMasterSuffixInput(frame, input) ? frame.masterSuffixScan.getCountedUnnest() : null;
+        if (unnest == null) {
+            return null;
+        }
+        final int workerCount = ParallelWorkers.count(executionContext);
+        final ObjList<RecordFanOut> workers = new ObjList<>(workerCount);
+        RecordFanOut owner = null;
+        try {
+            owner = instantiateUnnestFanOut(unnest, input, metadata, executionContext);
+            for (int i = 0; i < workerCount; i++) {
+                workers.add(instantiateUnnestFanOut(unnest, input, metadata, executionContext));
+            }
+        } catch (Throwable th) {
+            Misc.free(owner, th);
+            Misc.freeObjList(workers, th);
+            throw th;
+        }
+        return new AsyncFilterFanOut(configuration, owner, workers);
+    }
+
+    private UnnestFanOut instantiateUnnestFanOut(
+            UnnestSpec unnest,
+            OutputSchema input,
+            RecordMetadata metadata,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        final ObjList<BoundExpression> expressions = unnest.getExpressions();
+        final int expressionCount = expressions.size();
+        final ObjList<Function> functions = new ObjList<>(expressionCount);
+        final ObjList<UnnestSource> sources = new ObjList<>(expressionCount);
+        try {
+            for (int i = 0; i < expressionCount; i++) {
+                final Function function = functionInstantiator.instantiate(expressions.getQuick(i), input, metadata, executionContext);
+                functions.add(function);
+                sources.add(unnest.getJsonColumnNames().getQuiet(i) != null
+                        ? JsonUnnestSource.newCountOnly(function) : new ArrayUnnestSource(function));
+            }
+            return new UnnestFanOut(functions, sources);
+        } catch (Throwable th) {
+            Misc.freeObjListIfCloseable(sources, th);
+            Misc.freeObjList(functions, th);
+            throw th;
+        }
     }
 
     private Function positivePattern(GenerationFrame frame, FunctionExpression pattern, OutputSchema input, RecordMetadata metadata,
@@ -414,7 +489,7 @@ final class FilterFactoryGenerator implements Mutable {
             final int limitPosition = limitCount == null ? 0 : limitCount.getPosition();
             frame.commitResources(mark);
             return generateJavaFilter(base, filter, isParallel, columns, workers,
-                    limit, limitPosition, isPreTouched, executionContext);
+                    limit, limitPosition, isPreTouched, null, executionContext);
         } catch (Throwable th) {
             frame.releaseResources(mark, th);
             throw th;
@@ -422,7 +497,7 @@ final class FilterFactoryGenerator implements Mutable {
     }
 
     /**
-     * Consumes the base, filter, worker functions and limit on entry, including on failure.
+     * Consumes the base, filter, worker functions, limit and fan-out on entry, including on failure.
      */
     RecordCursorFactory generateJavaFilter(
             RecordCursorFactory base,
@@ -433,6 +508,7 @@ final class FilterFactoryGenerator implements Mutable {
             @Nullable Function limit,
             int limitPosition,
             boolean isPreTouched,
+            @Nullable AsyncFilterFanOut fanOut,
             SqlExecutionContext executionContext
     ) {
         if (isParallel) {
@@ -440,10 +516,10 @@ final class FilterFactoryGenerator implements Mutable {
             return new AsyncFilteredRecordCursorFactory(
                     executionContext.getCairoEngine(), configuration, executionContext.getMessageBus(),
                     base, filter, columns, reduceTaskFactory, workers, limit, limitPosition,
-                    executionContext.getSharedQueryWorkerCount(), isPreTouched
+                    executionContext.getSharedQueryWorkerCount(), isPreTouched, fanOut
             );
         }
-        assert workers == null;
+        assert workers == null && fanOut == null;
         try {
             Misc.free(limit);
         } catch (Throwable th) {
@@ -497,22 +573,36 @@ final class FilterFactoryGenerator implements Mutable {
 
     /**
      * The LIMIT count a parallel filter over the scan with output {@code input} stops at; over the master scan of a
-     * MASTER_SUFFIX LIMIT, the count that LIMIT sets, recorded on the frame.
+     * MASTER_SUFFIX LIMIT, the count that LIMIT sets.
      */
     Function instantiateLimit(GenerationFrame frame, BoundExpression limitCount, OutputSchema input, SqlExecutionContext executionContext)
             throws SqlException {
-        final Function limit = functionInstantiator.instantiate(limitCount, input, executionContext);
-        if (frame.masterSuffixScan == null || frame.masterSuffixScan.getOutput() != input) {
-            return limit;
-        }
-        frame.masterSuffixScan = null;
+        return isMasterSuffixInput(frame, input)
+                ? instantiateMasterSuffixLimit(frame, executionContext)
+                : functionInstantiator.instantiate(limitCount, input, executionContext);
+    }
+
+    /**
+     * The count of the last rows of the master scan the MASTER_SUFFIX LIMIT of the frame sets, which controls those
+     * rows through the {@link MasterSuffixRows} it records on the frame. The frame holds the LIMIT no longer, so that
+     * another factory of the same scan, such as one of a source read, reads every row of it.
+     */
+    MasterSuffixLimitFunction instantiateMasterSuffixLimit(GenerationFrame frame, SqlExecutionContext executionContext) throws SqlException {
+        final LimitPlan limit = frame.masterSuffixLimit;
+        final OutputSchema input = frame.masterSuffixScan.getOutput();
+        frame.masterSuffixLimit = null;
+        Function lo = null;
+        Function hi = null;
         try {
+            lo = functionInstantiator.instantiate(limit.getLo(), input, executionContext);
+            hi = limit.getHi() == null ? null : functionInstantiator.instantiate(limit.getHi(), input, executionContext);
             final MasterSuffixRows rows = new MasterSuffixRows(configuration.getSqlMaxNegativeLimit());
-            final Function wrapped = new MasterSuffixLimitFunction(limit, rows);
+            final MasterSuffixLimitFunction count = new MasterSuffixLimitFunction(lo, hi, limit.getPosition(), rows);
             frame.masterSuffixRows = rows;
-            return wrapped;
+            return count;
         } catch (Throwable th) {
-            Misc.free(limit, th);
+            Misc.free(lo, th);
+            Misc.free(hi, th);
             throw th;
         }
     }
@@ -634,6 +724,7 @@ final class FilterFactoryGenerator implements Mutable {
             @Nullable BoundExpression limitCount
     ) throws SqlException {
         final PreparedFilter jit = frame.pushPreparedFilter();
+        AsyncFilterFanOut fanOut = null;
         Function limit = null;
         final int limitPosition;
         final AsyncFilterResources resources;
@@ -648,6 +739,7 @@ final class FilterFactoryGenerator implements Mutable {
             isFilterOwnedByJit = true;
             jit.setColumns(columns);
             if (limitCount != null) {
+                fanOut = instantiateFanOut(frame, input, base.getMetadata(), executionContext);
                 limit = instantiateLimit(frame, limitCount, input, executionContext);
                 limitPosition = limitCount.getPosition();
             } else {
@@ -658,6 +750,7 @@ final class FilterFactoryGenerator implements Mutable {
             resources = jit.adopt();
         } catch (Throwable th) {
             primary = th;
+            Misc.free(fanOut, th);
             Misc.free(limit, th);
             if (!isFilterOwnedByJit) {
                 Misc.free(filter, th);
@@ -670,7 +763,7 @@ final class FilterFactoryGenerator implements Mutable {
         return new AsyncJitFilteredRecordCursorFactory(
                 executionContext.getCairoEngine(), configuration, executionContext.getMessageBus(),
                 base, resources, reduceTaskFactory, limit, limitPosition,
-                executionContext.getSharedQueryWorkerCount(), isPreTouched
+                executionContext.getSharedQueryWorkerCount(), isPreTouched, fanOut
         );
     }
 }

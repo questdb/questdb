@@ -88,9 +88,9 @@ public class FilteredRecordCursorFactory extends AbstractRecordCursorFactory {
         try {
             this.cursor.of(cursor, executionContext);
             return this.cursor;
-        } catch (Throwable e) {
-            Misc.free(cursor);
-            throw e;
+        } catch (Throwable th) {
+            Misc.free(this.cursor, th);
+            throw th;
         }
     }
 

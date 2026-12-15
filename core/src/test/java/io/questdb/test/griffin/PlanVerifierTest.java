@@ -738,6 +738,7 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 outside.setFactory(producer.getFactory());
                 outside.setAlgorithm(producer.getAlgorithm());
                 outside.setSharedConsumerCount(producer.getSharedConsumerCount());
+                outside.addReader();
                 forgetStage(plan);
                 read.setProducer(outside);
                 assertFails(plan, PlanVerifier.DOMAIN_READ_PRODUCER, "DomainReadPlan");
@@ -1150,6 +1151,26 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 verifier.verify(plan, PlanStage.PHYSICAL, PASS);
                 step.setBuildSide(BuildSide.SLAVE);
                 assertFails(plan, PlanVerifier.LIMIT_APPLICATION, "LimitPlan");
+            }
+            // The parallel filter of the master counts the rows of UNNEST for the LIMIT that reads its last rows.
+            execute("CREATE TABLE bs_u (i INT, arr DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    RecordCursorFactory ignored = compiler.compile("SELECT u.i, e.v FROM bs_u u, UNNEST(u.arr) e(v) WHERE u.i > 0 LIMIT -1",
+                            sqlExecutionContext).getRecordCursorFactory()
+            ) {
+                final LogicalPlan plan = compiler.getPlanForTesting();
+                final LimitPlan limit = find(plan, LimitPlan.class);
+                final ScanPlan scan = find(plan, ScanPlan.class);
+                Assert.assertEquals(LimitPlan.Application.MASTER_SUFFIX, limit.getApplication());
+                Assert.assertSame(find(plan, JoinPlan.class).getOrderedInputs().getQuick(1).getUnnest(), scan.getCountedUnnest());
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
+                scan.readMasterSuffix(limit, null);
+                assertFails(plan, PlanVerifier.LIMIT_APPLICATION, "LimitPlan");
+                scan.readMasterSuffix(null, null);
+                assertFails(plan, PlanVerifier.LIMIT_APPLICATION, "LimitPlan");
+                limit.setApplication(LimitPlan.Application.OPERATOR);
+                verifier.verify(plan, PlanStage.PHYSICAL, PASS);
             }
             execute("INSERT INTO bs_a VALUES (1, 1, '2024-01-01'), (2, 2, '2024-01-01')");
             execute("INSERT INTO bs_b VALUES (1, 1), (2, 2), (3, 3)");

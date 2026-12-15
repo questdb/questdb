@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StatefulAtom;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.cairo.sql.async.PageFrameReduceTask;
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.Plannable;
@@ -45,6 +46,7 @@ import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Long256;
 import io.questdb.std.MemoryTracker;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -62,6 +64,7 @@ public class AsyncFilterAtom extends AsyncFilter implements StatefulAtom, PerWor
     private final PerWorkerLocks perWorkerLocks;
     private final boolean preTouchEnabled;
     private final double preTouchThreshold;
+    private AsyncFilterFanOut fanOut;
     private IntHashSet lateMatSkipColumnIndexes;
     // Per-query native memory tracker captured from SqlExecutionContext on init.
     // Null when no per-query limit applies. Workers and operator code feed it to
@@ -113,6 +116,40 @@ public class AsyncFilterAtom extends AsyncFilter implements StatefulAtom, PerWor
         CairoException.rethrowCleanupFailure(failure);
     }
 
+    @Override
+    public Throwable close(@Nullable Throwable cleanupFailure) {
+        return super.close(Misc.freeBestEffort(cleanupFailure, fanOut));
+    }
+
+    /**
+     * Counts the rows above the scan for the rows of the frame that the filter kept, where the read counts them, see
+     * {@link AsyncFilterFanOut#countRows}.
+     */
+    public void countFanOut(
+            int workerId,
+            boolean owner,
+            PageFrameMemoryRecord record,
+            PageFrameReduceTask task,
+            SqlExecutionCircuitBreaker circuitBreaker
+    ) {
+        if (fanOut != null) {
+            fanOut.countRows(workerId, owner, record, task, circuitBreaker);
+        }
+    }
+
+    @Override
+    public Throwable cursorClosed(@Nullable Throwable cleanupFailure) {
+        cleanupFailure = super.cursorClosed(cleanupFailure);
+        return fanOut != null ? fanOut.clear(cleanupFailure) : cleanupFailure;
+    }
+
+    /**
+     * The counter of the rows above the scan, null when the filter counts its own rows alone.
+     */
+    public @Nullable AsyncFilterFanOut getFanOut() {
+        return fanOut;
+    }
+
     public @Nullable IntHashSet getLateMaterializationSkipColumnIndexes() {
         final IntHashSet skipSet = lateMatSkipColumnIndexes;
         return skipSet != null ? skipSet : getFilterUsedColumnIndexes();
@@ -132,6 +169,14 @@ public class AsyncFilterAtom extends AsyncFilter implements StatefulAtom, PerWor
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         memoryTracker = executionContext.getMemoryTracker();
         initFilters(symbolTableSource, executionContext);
+        if (fanOut != null) {
+            try {
+                fanOut.init(symbolTableSource, executionContext);
+            } catch (Throwable th) {
+                cursorClosed(th);
+                throw th;
+            }
+        }
     }
 
     /**
@@ -249,6 +294,14 @@ public class AsyncFilterAtom extends AsyncFilter implements StatefulAtom, PerWor
         if (perWorkerLocks != null) {
             perWorkerLocks.releaseSlot(filterId);
         }
+    }
+
+    /**
+     * Takes the counter of the rows above the scan, which {@link #close()} frees.
+     */
+    public void setFanOut(@Nullable AsyncFilterFanOut fanOut) {
+        assert this.fanOut == null;
+        this.fanOut = fanOut;
     }
 
     /**

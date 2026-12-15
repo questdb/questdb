@@ -24,9 +24,7 @@
 
 package io.questdb.test.cutlass.pgwire;
 
-import io.questdb.std.Chars;
 import io.questdb.test.tools.TestUtils;
-import org.junit.Assert;
 import org.junit.Test;
 
 import java.sql.PreparedStatement;
@@ -37,8 +35,8 @@ import java.sql.Statement;
 /**
  * Prepared statements with a LIMIT bind variable over an INNER join, and over a LEFT join that a WHERE on
  * its joined table filters, see JoinScanLimitTest. The rows of t0 with c > 0 have k 0, 1 and 3, and k 3,
- * the last of them, matches no t2 row, so a filter of t0 that took a negative LIMIT read only the last rows
- * of t0 and returned too few rows. Each statement runs with LIMIT values of either sign, twice.
+ * the last of them, matches no t2 row, so the filter of t0, which returns its last rows first for a negative
+ * LIMIT, has to return older ones too. Each statement runs with LIMIT values of either sign, twice.
  */
 public class PGJoinScanLimitTest extends BasePGTest {
 
@@ -142,7 +140,8 @@ public class PGJoinScanLimitTest extends BasePGTest {
                     }
                     TestUtils.assertContains(sink, "Async");
                     TestUtils.assertContains(sink, "filter: 0<c");
-                    Assert.assertFalse(sink.toString(), Chars.contains(sink, "limit:"));
+                    TestUtils.assertContains(sink, "limit: 1\n");
+                    TestUtils.assertContains(sink, "Row backward scan");
                 }
                 try (PreparedStatement statement = connection.prepareStatement(sql + " LIMIT ?")) {
                     for (int i = 0; i < 2; i++) {

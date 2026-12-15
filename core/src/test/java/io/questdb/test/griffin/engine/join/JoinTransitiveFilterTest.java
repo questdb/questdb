@@ -467,11 +467,10 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
             assertQuery("SELECT a.ts, b.ts FROM l a JOIN (SELECT dateadd('h', 0, ts) ts FROM r) b ON a.ts = b.ts WHERE a.ts = '2024-01-01'")
                     .noLeakCheck()
                     .noRandomAccess()
-                    .timestamp("ts")
                     .withPlan("""
                             SelectedRecord
                                 Hash Join Light
-                                  condition: b.ts=a.ts
+                                  condition: ts=a.ts
                                     PageFrame
                                         Row forward scan
                                         Interval forward scan on: l
@@ -491,7 +490,6 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
             assertQuery("SELECT a.ts, b.ts FROM (SELECT dateadd('h', 0, ts) ts FROM l) a JOIN r b ON a.ts = b.ts WHERE a.ts = '2024-01-01'")
                     .noLeakCheck()
                     .noRandomAccess()
-                    .timestamp("ts")
                     .withPlanContaining("Interval forward scan on: r")
                     .returns("""
                             ts\tts1
@@ -1184,20 +1182,19 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlan("""
                             SelectedRecord
-                                Filter filter: a.k=1
-                                    Hash Right Outer Join Light
-                                      condition: b.k=a.k
+                                Hash Join Light
+                                  condition: b.k=a.k
+                                    Async JIT Filter workers: 1
+                                      filter: k=1
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
+                                    Hash
                                         Async JIT Filter workers: 1
                                           filter: k=1
                                             PageFrame
                                                 Row forward scan
-                                                Frame forward scan on: a
-                                        Hash
-                                            Async JIT Filter workers: 1
-                                              filter: k=1
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: b
+                                                Frame forward scan on: b
                             """)
                     .returns("""
                             k\tk1
@@ -1324,7 +1321,6 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
                     WHERE a.ts = '2024-02-20'""")
                     .noLeakCheck()
                     .noRandomAccess()
-                    .timestamp("ts")
                     .withPlanContaining("Interval forward scan on: r")
                     .returns("""
                             ts\tv\tval

@@ -1104,6 +1104,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             }
             memoryTracker = null;
             super.close();
+            filterCursorClosed();
         }
 
         @Override

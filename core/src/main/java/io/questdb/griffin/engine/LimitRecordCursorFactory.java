@@ -63,7 +63,8 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
     private ReverseLimitPageFrameRecordCursor reverseCursor;
 
     /**
-     * {@code masterSuffixRows}: the rows of the master filter of the join the base runs, which the base factory owns. When the join emits fewer rows than a negative LIMIT selects over the last master rows, the cursor rewinds
+     * {@code masterSuffixRows}: the last master rows of the join the base runs, which the base factory owns. When the
+     * join emits fewer rows than a negative LIMIT selects over the last master rows, the cursor rewinds
      * the join, which keeps its slave side, over older master rows only, until the join emits as many rows as the
      * LIMIT selects or reads all master rows. The rows of each master row come out together and in master order, so
      * the last rows of the join are those of the master rows it emitted them for, and the cursor rewinds the join over
@@ -236,8 +237,6 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         Throwable failure = Misc.freeBestEffort(null, reverse);
         failure = Misc.freeBestEffort(failure, base);
         failure = bounds.close(failure);
-        failure = Misc.freeBestEffort(failure, cursor.masterRowRing);
-        failure = Misc.freeBestEffort(failure, cursor.masterRows);
         CairoException.rethrowCleanupFailure(failure);
     }
 
@@ -247,6 +246,11 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
     public static class LimitRecordCursor implements RecordCursor {
         private final LimitBounds bounds;
         private final RecordCursor.Counter counter = new Counter();
+        // The trailing master rows of one read of the master scan whose joined rows cover the rows the LIMIT still
+        // misses, as a ring of (row id, joined row count) pairs; null, as masterRows, without masterSuffixRows.
+        private final DirectLongList masterRowRing;
+        // The master rows whose joined rows the LIMIT returns, newest first.
+        private final DirectLongList masterRows;
         private final MasterSuffixRows masterSuffixRows;
         private RecordCursor base;
         private long baseRowsToSkip;
@@ -255,11 +259,6 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         private SqlExecutionCircuitBreaker circuitBreaker;
         // The base sits at the first row the LIMIT returns, where toTop() left it.
         private boolean isBaseAtFirstRow;
-        // The trailing master rows of one read of the master filter whose joined rows cover the rows the LIMIT still
-        // misses, as a ring of (row id, joined row count) pairs.
-        private DirectLongList masterRowRing;
-        // The master rows whose joined rows the LIMIT returns, newest first.
-        private DirectLongList masterRows;
         private long remaining;
         private long ringCapacity;
         private long ringHead;
@@ -273,6 +272,8 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         public LimitRecordCursor(LimitBounds bounds, @Nullable MasterSuffixRows masterSuffixRows) {
             this.bounds = bounds;
             this.masterSuffixRows = masterSuffixRows;
+            this.masterRowRing = masterSuffixRows == null ? null : new DirectLongList(16, MemoryTag.NATIVE_DEFAULT, true);
+            this.masterRows = masterSuffixRows == null ? null : new DirectLongList(16, MemoryTag.NATIVE_DEFAULT, true);
         }
 
         @Override
@@ -294,6 +295,8 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
 
         @Override
         public void close() {
+            Misc.free(masterRowRing);
+            Misc.free(masterRows);
             base = Misc.free(base);
         }
 
@@ -434,7 +437,6 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
 
         private void ensureBoundsResolved() {
             if (!areBoundsResolved()) {
-                final long lo = bounds.getValues().getLo();
                 final long lastRowCount = bounds.getValues().getLastRowCount();
                 if (masterSuffixRows == null && lastRowCount > -1) {
                     base.expectLastRows(lastRowCount);
@@ -442,7 +444,7 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
                 // If baseSize was cheap to get, bounds would already have been sorted out in of().
                 // Now it's time to use the heavy-handed approach to getting baseSize.
                 calculateBaseSize();
-                if (masterSuffixRows != null && masterSuffixRows.isReadingLastRows(lo) && baseSize < -lo) {
+                if (masterSuffixRows != null && baseSize < lastRowCount && masterSuffixRows.hasOlderRows(lastRowCount)) {
                     readOlderMasterRows();
                 }
                 // If both LIMIT args were non-negative, we would have resolved the bounds without
@@ -464,26 +466,19 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         }
 
         /**
-         * The join emitted fewer rows than the LIMIT selects over the last master rows the filter returns, so it goes
+         * The join emitted fewer rows than the LIMIT selects over the last master rows the scan returns, so it goes
          * on over older master rows until it emits the {@code -lo} rows the LIMIT selects or runs out of master rows.
-         * Each read of the filter returns master rows the join has not read. The join emits the rows of a master row
-         * while its master cursor stands on that row, so the filter's cursor names the master row of each joined row,
+         * Each read of the scan returns master rows the join has not read. The join emits the rows of a master row
+         * while its master cursor stands on that row, so the scan's cursor names the master row of each joined row,
          * and the cursor keeps the master rows whose joined rows are among the last {@code -lo}, starting with those
-         * of the last master rows. The filter then returns just those master rows, and the join emits their rows,
+         * of the last master rows. The scan then returns just those master rows, and the join emits their rows,
          * which the bounds trim to the last {@code -lo}.
          */
         private void readOlderMasterRows() {
             final long rowCount = -bounds.getValues().getLo();
             final long ringCapacity = rowCount + 1;
-            if (masterRows == null) {
-                masterRows = new DirectLongList(rowCount, MemoryTag.NATIVE_DEFAULT);
-            }
-            if (masterRowRing == null) {
-                masterRowRing = new DirectLongList(2 * ringCapacity, MemoryTag.NATIVE_DEFAULT);
-            } else if (masterRowRing.getCapacity() < 2 * ringCapacity) {
-                masterRowRing.setCapacity(2 * ringCapacity);
-            }
-            masterRows.clear();
+            masterRows.setCapacity(rowCount);
+            masterRowRing.setCapacity(2 * ringCapacity);
             this.ringCapacity = ringCapacity;
             walkedRowCount = 0;
             long keptRowCount = 0;
@@ -530,6 +525,7 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
                 missingRowCount -= ringRowCount;
                 hasRows = masterSuffixRows.readOlderRows();
             }
+            Misc.free(masterRowRing);
             masterSuffixRows.readRows(masterRows);
             baseSize = keptRowCount;
         }

@@ -71,16 +71,21 @@ import io.questdb.cairo.wal.WalPurgeJob;
 import io.questdb.cutlass.http.client.HttpClient;
 import io.questdb.cutlass.text.CopyImportRequestJob;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.Plannable;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.PerWorkerLockOwner;
 import io.questdb.griffin.engine.PerWorkerLocks;
+import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.griffin.engine.functions.str.SizePrettyFunctionFactory;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.griffin.engine.ops.UpdateOperation;
+import io.questdb.griffin.engine.table.AbstractAsyncFilteredRecordCursorFactory;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.log.LogRecord;
@@ -1940,6 +1945,32 @@ public final class TestUtils {
                 execute(connection, sql);
             }
         }
+    }
+
+    /**
+     * Returns the only parallel filter in the plan of the factory, which reaches inputs that {@code getBaseFactory()}
+     * does not expose, such as the one of UNNEST. Fails when there is none.
+     */
+    public static AbstractAsyncFilteredRecordCursorFactory<?> findAsyncFilter(RecordCursorFactory factory, SqlExecutionContext ctx) {
+        final AbstractAsyncFilteredRecordCursorFactory<?>[] found = new AbstractAsyncFilteredRecordCursorFactory<?>[1];
+        final TextPlanSink sink = new TextPlanSink() {
+            @Override
+            public PlanSink child(Plannable p) {
+                if (p instanceof AbstractAsyncFilteredRecordCursorFactory<?> filter) {
+                    Assert.assertNull("one parallel filter", found[0]);
+                    found[0] = filter;
+                }
+                return super.child(p);
+            }
+        };
+        // QueryProgress prints the plan of its base in place of its own
+        final RecordCursorFactory root = factory instanceof QueryProgress ? factory.getBaseFactory() : factory;
+        if (root instanceof AbstractAsyncFilteredRecordCursorFactory<?> filter) {
+            return filter;
+        }
+        sink.of(root, ctx);
+        Assert.assertNotNull("no parallel filter under " + factory.getClass().getName(), found[0]);
+        return found[0];
     }
 
     /**

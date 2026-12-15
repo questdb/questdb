@@ -677,8 +677,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                       table: t2
                                       columns: [k, a]
                             """);
-            // The light INNER hash join hashes the input it finds smaller, and so keeps the order of neither, unlike the
-            // LEFT JOIN below: the query has no designated timestamp.
+            // The light INNER hash join hashes the input it finds smaller, and so keeps the order of neither: the query has
+            // no designated timestamp.
             assertQuery(latestQuery)
                     .noLeakCheck()
                     .noRandomAccess()
@@ -687,31 +687,31 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             1970-01-01T01:00:00.000000Z\tk1\t1
                             """);
 
+            // a = 2 drops the rows that the LEFT JOIN NULL-extends, so it runs as an INNER JOIN
             final String leftQuery = "SELECT * FROM (SELECT t1.ts, t1.k, t2.a FROM t1 LEFT JOIN t2 ON (k) LATEST ON ts PARTITION BY k) WHERE a = 2";
             assertQuery(leftQuery)
                     .noLeakCheck()
                     .assertsLogicalPlan("""
                             Project
                               columns: [t1.ts, t1.k, t2.a]
-                              Filter
-                                predicate: t2.a = 2
-                                Join
-                                  Master t1
-                                    LatestBy
-                                      keys: [t1.k]
-                                      timestamp: t1.ts
-                                      Scan
-                                        table: t1
-                                        columns: [ts, k]
-                                  LEFT t2
-                                    keys: [t2.k = t1.k]
+                              Join
+                                Master t1
+                                  LatestBy
+                                    keys: [t1.k]
+                                    timestamp: t1.ts
+                                    Scan
+                                      table: t1
+                                      columns: [ts, k]
+                                INNER t2
+                                  keys: [t2.k = t1.k]
+                                  Filter
+                                    predicate: t2.a = 2
                                     Scan
                                       table: t2
                                       columns: [k, a]
                             """);
             assertQuery(leftQuery)
                     .noLeakCheck()
-                    .timestamp("ts")
                     .noRandomAccess()
                     .returns("""
                             ts\tk\ta
@@ -3244,24 +3244,25 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     .assertsPlan("""
                             VirtualRecord
                               functions: [1]
-                                Filter filter: ((el.UserId=19 and el.TenantId=24024 and el.EventTypeId=1 and el.CreateDate>=2016-01-01T00:00:00.000000Z) and 2016-01-01T10:00:00.000000Z>=el.CreateDate)
-                                    Hash Right Outer Join Light
-                                      condition: ep.CreateDate=el.CreateDate and ep.WorkflowEventId=el.Id
-                                      filter: ep.ActionTypeId=8
-                                        Hash Right Outer Join Light
-                                          condition: ep0.CreateDate=el.CreateDate and ep0.WorkflowEventId=el.Id
-                                          filter: (ep0.ActionTypeId=13 and ep0.Message='2')
-                                            Async JIT Filter workers: 1
-                                              filter: (UserId=19 and TenantId=24024 and EventTypeId=1)
-                                                PageFrame
-                                                    Row forward scan
-                                                    Interval forward scan on: WorkflowEvent
-                                                      intervals: [("2016-01-01T00:00:00.000000Z","2016-01-01T10:00:00.000000Z")]
-                                            Hash
+                                Hash Join Light
+                                  condition: ep.CreateDate=el.CreateDate and ep.WorkflowEventId=el.Id
+                                    Hash Join Light
+                                      condition: ep0.CreateDate=el.CreateDate and ep0.WorkflowEventId=el.Id
+                                        Async JIT Filter workers: 1
+                                          filter: (UserId=19 and TenantId=24024 and EventTypeId=1)
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: WorkflowEvent
+                                                  intervals: [("2016-01-01T00:00:00.000000Z","2016-01-01T10:00:00.000000Z")]
+                                        Hash
+                                            Async Filter workers: 1
+                                              filter: (ActionTypeId=13 and Message='2')
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: WorkflowEventAction
-                                        Hash
+                                    Hash
+                                        Async JIT Filter workers: 1
+                                          filter: ActionTypeId=8
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: WorkflowEventAction
@@ -3291,23 +3292,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     .assertsPlan("""
                             VirtualRecord
                               functions: [1]
-                                Filter filter: ((el.UserId=19 and el.TenantId=24024 and el.EventTypeId=1 and el.CreateDate>=2016-01-01T00:00:00.000000Z) and 2016-01-01T10:00:00.000000Z>=el.CreateDate)
-                                    Hash Full Outer Join Light
-                                      condition: ep.CreateDate=el.CreateDate and ep.WorkflowEventId=el.Id
-                                      filter: ep.ActionTypeId=8
-                                        Hash Full Outer Join Light
-                                          condition: ep0.CreateDate=el.CreateDate and ep0.WorkflowEventId=el.Id
-                                          filter: (ep0.ActionTypeId=13 and ep0.Message='2')
-                                            Async JIT Filter workers: 1
-                                              filter: (UserId=19 and TenantId=24024 and EventTypeId=1)
-                                                PageFrame
-                                                    Row forward scan
-                                                    Interval forward scan on: WorkflowEvent
-                                                      intervals: [("2016-01-01T00:00:00.000000Z","2016-01-01T10:00:00.000000Z")]
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: WorkflowEventAction
+                                Hash Left Outer Join Light
+                                  condition: ep.CreateDate=el.CreateDate and ep.WorkflowEventId=el.Id
+                                  filter: ep.ActionTypeId=8
+                                    Hash Left Outer Join Light
+                                      condition: ep0.CreateDate=el.CreateDate and ep0.WorkflowEventId=el.Id
+                                      filter: (ep0.ActionTypeId=13 and ep0.Message='2')
+                                        Async JIT Filter workers: 1
+                                          filter: (UserId=19 and TenantId=24024 and EventTypeId=1)
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: WorkflowEvent
+                                                  intervals: [("2016-01-01T00:00:00.000000Z","2016-01-01T10:00:00.000000Z")]
                                         Hash
                                             PageFrame
                                                 Row forward scan
@@ -3438,16 +3434,17 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                       and   el.CreateDate <= '2016-01-01T10:00:00Z'""")
                     .noLeakCheck()
                     .noRandomAccess()
-                    // RIGHT nulls the master, so the same WHERE stays a post-join Filter; it rejects NULL, so a copy
-                    // also filters the el scan and the timestamp bounds prune it to an interval scan.
-                    .withPlanContaining("Filter filter:", "Interval forward scan on: WorkflowEvent")
+                    // WHERE drops the rows that RIGHT NULL-extends on el, so the join runs as an INNER join and the timestamp
+                    // bounds prune the el scan to an interval scan.
+                    .withPlanContaining("Hash Join Light", "Interval forward scan on: WorkflowEvent")
+                    .withPlanNotContaining("Filter filter:")
                     .returns("""
                             CreateDate\tId\tTenantId\tUserId\tEventTypeId\tCreateDate1\tWorkflowEventId\tActionTypeId\tMessage
                             2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t24024\t19\t1\t2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t13\t2
                             """);
 
-            // FULL nulls the master the same way RIGHT does: the master-only WHERE stays post-join, and its copy
-            // prunes the el scan to an interval. The single matched row is the only output (no NULL rows).
+            // FULL NULL-extends el as RIGHT does, and WHERE drops those rows, so the join runs as a LEFT join on the same
+            // interval scan. The single matched row is the only output (no NULL rows).
             assertQuery("""
                     SELECT  *
                     FROM    WorkflowEvent el
@@ -3465,7 +3462,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                       and   el.CreateDate <= '2016-01-01T10:00:00Z'""")
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withPlanContaining("Filter filter:", "Interval forward scan on: WorkflowEvent")
+                    .withPlanContaining("Hash Left Outer Join Light", "Interval forward scan on: WorkflowEvent")
+                    .withPlanNotContaining("Filter filter:")
                     .returns("""
                             CreateDate\tId\tTenantId\tUserId\tEventTypeId\tCreateDate1\tWorkflowEventId\tActionTypeId\tMessage
                             2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t24024\t19\t1\t2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t13\t2
@@ -4901,58 +4899,6 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             10000\t1970-01-01T00:00:00.010000Z\t9\t1970-01-01T00:00:00.000009Z
                             10000\t1970-01-01T00:00:00.010000Z\t10\t1970-01-01T00:00:00.000010Z
                             """);
-        });
-    }
-
-    @Test
-    public void testOuterJoinInnerDerivedKeyStaysFilterBeforeSpliceJoin() throws Exception {
-        // The INNER join c implies a.w = b.k, and WHERE b.u > 2 drops the rows that LEFT JOIN b NULL-extends.
-        // A later SPLICE JOIN would pair the rows that the key NULL-extends with d rows before WHERE drops
-        // them, so b keeps the equality as a filter and stays a keyless outer join. SqlCodeGenerator rejects
-        // this query, because the master of the SPLICE is a join, so only the optimised model shows the rule.
-        // An ASOF or LT JOIN in place of the SPLICE matches by the designated timestamp of a alone, so b
-        // hashes on the key. Parts of each model, as QueryModel.toSink0() prints them:
-        // - select-choose: SELECT * lists the columns of a, b, c and d, with suffixes on repeated names;
-        // - select [cols] from t timestamp (ts): each table, with the columns SELECT * uses, in written order;
-        // - SPLICE: b prints as " join ", the spelling of the keyless LEFT JOIN that homogenizeCrossJoins()
-        //   makes, with its ON clause as outer-join-expression and the equality as its post-join-where;
-        //   WHERE b.u > 2 stays after the SPLICE, as the post-join-where of d;
-        // - ASOF and LT: b prints as " left join " keyed on b.k = a.w, and WHERE b.u > 2 filters after b;
-        // - c keys on b.k, the other column of the equality class a.w = b.k = c.k that joins before c.
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE a (x INT, w INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE b (x INT, k INT, u INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE c (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE d (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            final String query = """
-                    SELECT * FROM a
-                    LEFT JOIN b ON a.x > b.u
-                    JOIN c ON a.w = c.k AND b.k = c.k
-                    SPLICE JOIN d
-                    WHERE b.u > 2
-                    """;
-            final String columns = "select-choose a.x x, a.w w, a.ts ts, b.x x1, b.k k, b.u u, b.ts ts1, c.k k1, c.ts ts2, d.v v, d.ts ts3";
-            assertQuery(
-                    columns + " from (select [x, w, ts] from a timestamp (ts)"
-                            + " join select [x, k, u, ts] from b timestamp (ts) outer-join-expression a.x > b.u post-join-where a.w = b.k"
-                            + " join select [k, ts] from c timestamp (ts) on c.k = b.k"
-                            + " splice join select [v, ts] from d timestamp (ts) post-join-where b.u > 2)",
-                    query
-            );
-            assertQuery(
-                    columns + " from (select [x, w, ts] from a timestamp (ts)"
-                            + " left join select [x, k, u, ts] from b timestamp (ts) on b.k = a.w outer-join-expression a.x > b.u post-join-where b.u > 2"
-                            + " join select [k, ts] from c timestamp (ts) on c.k = b.k"
-                            + " asof join select [v, ts] from d timestamp (ts))",
-                    query.replace("SPLICE JOIN d", "ASOF JOIN d")
-            );
-            assertQuery(
-                    columns + " from (select [x, w, ts] from a timestamp (ts)"
-                            + " left join select [x, k, u, ts] from b timestamp (ts) on b.k = a.w outer-join-expression a.x > b.u post-join-where b.u > 2"
-                            + " join select [k, ts] from c timestamp (ts) on c.k = b.k"
-                            + " lt join select [v, ts] from d timestamp (ts))",
-                    query.replace("SPLICE JOIN d", "LT JOIN d")
-            );
         });
     }
 

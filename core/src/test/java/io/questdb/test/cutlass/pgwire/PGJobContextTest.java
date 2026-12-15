@@ -1702,6 +1702,40 @@ if __name__ == "__main__":
     }
 
     @Test
+    public void testBareParameterIsBooleanPredicate() throws Exception {
+        // the simple query protocol sends the value as text, not as a parameter
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
+            execute("CREATE TABLE tab1 AS (SELECT x::INT v FROM long_sequence(2))");
+            final String[][] cases = {
+                    {"SELECT v FROM tab1 WHERE ?", "v[INTEGER]\n1\n2\n", "v[INTEGER]\n"},
+                    {"SELECT a.v, b.v w FROM tab1 a LEFT JOIN tab1 b ON ? ORDER BY 1, 2",
+                            "v[INTEGER],w[INTEGER]\n1,1\n1,2\n2,1\n2,2\n", "v[INTEGER],w[INTEGER]\n1,null\n2,null\n"}
+            };
+            for (String[] testCase : cases) {
+                try (PreparedStatement statement = connection.prepareStatement(testCase[0])) {
+                    for (Boolean value : new Boolean[]{true, false, null, true}) {
+                        statement.setObject(1, value, Types.BOOLEAN);
+                        sink.clear();
+                        try (ResultSet resultSet = statement.executeQuery()) {
+                            assertResultSet(testCase[value != null && value ? 1 : 2], sink, resultSet);
+                        }
+                    }
+                }
+                // a parameter whose type the client leaves to the server
+                try (PreparedStatement statement = connection.prepareStatement(testCase[0])) {
+                    for (String value : new String[]{"true", "false", null, "true"}) {
+                        statement.setObject(1, value, Types.OTHER);
+                        sink.clear();
+                        try (ResultSet resultSet = statement.executeQuery()) {
+                            assertResultSet(testCase["true".equals(value) ? 1 : 2], sink, resultSet);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testBasicFetch() throws Exception {
         assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);

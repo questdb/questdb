@@ -1230,7 +1230,7 @@ public interface CairoConfiguration {
 
     /**
      * Returns the rows of the first page frame of a parallel filter that a LIMIT above may stop
-     * early, such as the filter ahead of a RIGHT or FULL join. Its frames ramp up to the regular
+     * early, such as the filter of the rows a join reads first. Its frames ramp up to the regular
      * size, see {@link io.questdb.cairo.sql.PageFrameCursor#rampUpFrameSizes(int)}; 0 gives every
      * frame the regular size.
      */

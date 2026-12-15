@@ -25,6 +25,7 @@
 package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.sql.TableAccessInfo;
 import io.questdb.griffin.HashJoinGroupByKeys;
 import io.questdb.griffin.HashJoinGroupByMetadata;
 import io.questdb.griffin.SqlException;
@@ -65,15 +66,20 @@ import org.jetbrains.annotations.Nullable;
  * Decides for {@link OperatorPlanning} whether the GROUP BY of an aggregate fuses into the INNER, LEFT or RIGHT hash
  * join of two tables under it, and records how on a {@link HashJoinAggregation}. Each input is a table scan, under a
  * filter and column projections; the generator reads its page frames, or steals its parallel filter and reads the
- * frames under it. The build input is fixed for an outer join, the input it NULL-extends, and is the input with the
- * smaller row bound for an INNER join, see {@link OptimiserContext#rowBound}; when an interval scan can change which
- * input holds fewer rows, the decision also records the other build, which each execution may pick. A build that holds
- * no more rows than its probe sizes its key table by its rows, and its scans keep the row counts under which it does,
- * see {@link OperatorPlanning#keepBuildSide}. The filters between the aggregate and the join run as the ordinary plan
- * runs them: a runtime constant that gates the join gates both inputs once per execution, every other filter runs
- * over the joined rows, and an outer join's ON condition on the build alone runs over the build rows.
+ * frames under it, also where the ordinary plan reads the rows of symbol keys from an index, unless the index selects
+ * few rows, see {@link #isFrameReadPreferred}. The build input is fixed for an outer join, the input it NULL-extends,
+ * and is the input with the smaller row bound for an INNER join, see {@link OptimiserContext#rowBound}; when an
+ * interval scan can change which input holds fewer rows, the decision also records the other build, which each
+ * execution may pick. A build that holds no more rows than its probe sizes its key table by its rows, and its scans
+ * keep the row counts under which it does, see {@link OperatorPlanning#keepBuildSide}. The filters between the
+ * aggregate and the join run as the ordinary plan runs them: a runtime constant that gates the join gates both inputs
+ * once per execution, every other filter runs over the joined rows, and an outer join's ON condition on the build alone
+ * runs over the build rows.
  */
 final class HashJoinAggregationPlanning implements Mutable {
+    // The fused operator reads page frames in parallel where the ordinary plan hashes and probes on one thread the rows an
+    // index selects. Over 10 million rows, 4 workers caught up with an index that left the ordinary plan one row in 100.
+    private static final int FRAME_ROWS_PER_INDEXED_ROW = 32;
     private static final ExpressionVisitor HAS_COLUMN = node -> node instanceof ColumnExpression ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final ExpressionVisitor PARALLEL_STABLE = node -> node instanceof CursorExpression || node instanceof OuterColumnExpression
             ? TreeWalk.STOP : TreeWalk.CONTINUE;
@@ -145,6 +151,15 @@ final class HashJoinAggregationPlanning implements Mutable {
 
     private static boolean isBooleanOperation(FunctionExpression call) {
         return call.isAnd() || call.isOr() || call.isNot() || call.getComparisonOperator() != null;
+    }
+
+    /**
+     * True when the generator can read the page frames of a scan that reads a symbol index, and run the filter it then
+     * applies on the workers.
+     */
+    private static boolean isFrameReadable(LogicalPlan source) {
+        final ScanPlan scan = frameScan(source);
+        return scan.getLimitLo() == null && scan.getLimitHi() == null && isParallelStable(scan.getFrameResidual());
     }
 
     /**
@@ -273,6 +288,25 @@ final class HashJoinAggregationPlanning implements Mutable {
         return frameScan(input) != null ? input : null;
     }
 
+    private HashJoinAggregation.InputRead inputRead(LogicalPlan source, boolean isFrameReadPreferred) {
+        return !isIndexRead(source) ? inputRead(source)
+                : isFrameReadPreferred && isFrameReadable(source) ? HashJoinAggregation.InputRead.STOLEN_FILTER : null;
+    }
+
+    /**
+     * True when the fused operator over the page frames of both inputs is expected to take less time than the ordinary
+     * plan over the rows a symbol index selects: the index leaves it more than one row in
+     * {@link #FRAME_ROWS_PER_INDEXED_ROW} of those in both tables. Takes the rows of a table to spread evenly over the
+     * values of the symbol, and counts no row of an input a filter or an interval reduces, so that it keeps the index
+     * where it cannot tell.
+     */
+    private boolean isFrameReadPreferred(LogicalPlan master, LogicalPlan slave) {
+        final long masterRows = context.rowBound(master);
+        final long slaveRows = context.rowBound(slave);
+        return context.isParallelFilterEnabled() && masterRows >= 0 && slaveRows >= 0
+                && ordinaryRows(master, masterRows) + ordinaryRows(slave, slaveRows) >= (masterRows + slaveRows) / FRAME_ROWS_PER_INDEXED_ROW;
+    }
+
     private boolean isPostConjunct(BoundExpression expression) {
         return LogicalPlans.walkConjuncts(expression, postConjunctCheck);
     }
@@ -284,6 +318,24 @@ final class HashJoinAggregationPlanning implements Mutable {
     private boolean onlyReads(BoundExpression expression, OutputSchema schema) {
         readSchema = schema;
         return expression.walk(schemaReads);
+    }
+
+    /**
+     * The rows of the input the ordinary plan is expected to hash or probe, of the {@code tableRows} rows of its table,
+     * see {@link #isFrameReadPreferred}.
+     */
+    private long ordinaryRows(LogicalPlan source, long tableRows) {
+        if (!isIndexRead(source)) {
+            return context.rowFloor(source, PhysicalProperties.rowFloorScan(source));
+        }
+        final ScanPlan scan = frameScan(source);
+        final TableAccessInfo table = context.getTableAccessInfo(scan);
+        final OutputSchema output = scan.getOutput();
+        final CharSequence keyName = output.getColumnName(output.getColumnIndexById(scan.getIndexColumnId()));
+        final int symbolCount = table.getSymbolCount(table.getColumnIndex(keyName));
+        final int keyCount = scan.getAccessPath() == ScanPlan.AccessPath.SYMBOL_INDEX
+                ? scan.getIndexKeys().size() : symbolCount - scan.getExcludedKeys().size();
+        return symbolCount > 0 ? (long) (tableRows * Math.clamp((double) keyCount / symbolCount, 0.0, 1.0)) : 0;
     }
 
     /**
@@ -515,11 +567,21 @@ final class HashJoinAggregationPlanning implements Mutable {
     }
 
     /**
+     * True when the source scans a table by the symbol keys its filter implies, from an index.
+     */
+    static boolean isIndexRead(LogicalPlan source) {
+        final ScanPlan scan = frameScan(source);
+        return scan != null && (scan.getAccessPath() == ScanPlan.AccessPath.SYMBOL_INDEX
+                || scan.getAccessPath() == ScanPlan.AccessPath.EXCLUDED_SYMBOL_INDEX);
+    }
+
+    /**
      * The fusion of the aggregate's GROUP BY into the hash join under it, or null when the shape keeps the ordinary
      * plan. Bounds the rows of its inputs as {@link OptimiserContext#rowBound} does. A RIGHT join builds its master,
      * while the ordinary plan hashes its slave, so it fuses only when the slave reads its table whole, see
      * {@link PhysicalProperties#rowFloorScan}, and the master never holds more rows than that table, see
-     * {@link OptimiserContext#rowFloor}.
+     * {@link OptimiserContext#rowFloor}. It leaves the plan as it is: the caller makes an input that reads an index read
+     * page frames, see {@link ScanPlan#readFrames}.
      */
     HashJoinAggregation plan(AggregatePlan aggregate) throws SqlException {
         clear();
@@ -557,8 +619,9 @@ final class HashJoinAggregationPlanning implements Mutable {
         if (slave == null) {
             return null;
         }
-        final HashJoinAggregation.InputRead masterRead = inputRead(master);
-        final HashJoinAggregation.InputRead slaveRead = inputRead(slave);
+        final boolean isFrameReadPreferred = (isIndexRead(master) || isIndexRead(slave)) && isFrameReadPreferred(master, slave);
+        final HashJoinAggregation.InputRead masterRead = inputRead(master, isFrameReadPreferred);
+        final HashJoinAggregation.InputRead slaveRead = inputRead(slave, isFrameReadPreferred);
         if (masterRead == null || slaveRead == null) {
             return null;
         }

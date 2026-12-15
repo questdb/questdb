@@ -31,6 +31,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 import java.util.Objects;
@@ -65,13 +66,12 @@ public final class OutputSchema implements Mutable {
     private final IntList columnTypes = new IntList();
     private final IntList columnFlags = new IntList();
     private final IntIntHashMap idIndexes = new IntIntHashMap();
-    private final IntList nameSlots = new IntList();
-    private final IntList sameNamePrevious = new IntList();
+    private final NameIndex nameIndex = new NameIndex(false);
     private int idIndexedCount;
     private int idScanCount;
-    private int nameIndexedCount;
-    private int nameScanCount;
     private int nameScope;
+    // created by the first qualified lookup that needs it, as most schemas never serve one
+    private NameIndex qualifiedNameIndex;
     private int timestampIndex = -1;
 
     public OutputSchema add(int columnId, CharSequence name, int type, boolean isVisible) {
@@ -217,12 +217,12 @@ public final class OutputSchema implements Mutable {
         if (idIndexes.size() > 0) {
             idIndexes.clear();
         }
-        nameSlots.clear();
-        sameNamePrevious.clear();
         idIndexedCount = 0;
         idScanCount = 0;
-        nameIndexedCount = 0;
-        nameScanCount = 0;
+        nameIndex.clear();
+        if (qualifiedNameIndex != null) {
+            qualifiedNameIndex.clear();
+        }
         nameScope = 0;
         timestampIndex = -1;
     }
@@ -245,8 +245,8 @@ public final class OutputSchema implements Mutable {
             columnTypes.restoreInitialCapacity();
             columnFlags.restoreInitialCapacity();
             idIndexes.restoreInitialCapacity();
-            nameSlots.restoreInitialCapacity();
-            sameNamePrevious.restoreInitialCapacity();
+            nameIndex.restoreInitialCapacity();
+            qualifiedNameIndex = null;
         }
         clear();
     }
@@ -294,18 +294,17 @@ public final class OutputSchema implements Mutable {
     }
 
     public int getColumnIndexQuiet(CharSequence name, int lo, int hi) {
-        if (isNameIndexWorthwhile()) {
-            int index = findIndexedColumn(name, lo, hi);
+        if (nameIndex.isWorthwhile()) {
+            int index = nameIndex.find(null, 0, 0, name, lo, hi);
             if (index > -1) {
-                for (int previous = sameNamePrevious.getQuick(index); previous > -1; previous = sameNamePrevious.getQuick(previous)) {
+                for (int previous = nameIndex.getPrevious(index); previous > -1; previous = nameIndex.getPrevious(previous)) {
                     index = previous;
                 }
             }
             return index;
         }
         for (int i = 0, n = columnNames.size(); i < n; i++) {
-            final CharSequence column = columnNames.getQuick(i);
-            if (isReferenceable(i) && column.length() == hi - lo && Chars.equalsIgnoreCase(column, name, lo, hi)) {
+            if (isReferenceable(i) && equalsIgnoreCase(columnNames.getQuick(i), name, lo, hi)) {
                 return i;
             }
         }
@@ -319,25 +318,31 @@ public final class OutputSchema implements Mutable {
      * The ordinary name lookup above intentionally retains projection-alias precedence.
      */
     public int getColumnIndexQuiet(CharSequence qualifier, CharSequence name, int lo, int hi) {
+        return getColumnIndexQuiet(qualifier, 0, qualifier == null ? 0 : qualifier.length(), name, lo, hi);
+    }
+
+    /**
+     * Resolves a reference as {@link #getColumnIndexQuiet(CharSequence, CharSequence, int, int)} does, under the
+     * qualifier that {@code qualifier[qualifierLo, qualifierHi)} spells.
+     */
+    public int getColumnIndexQuiet(CharSequence qualifier, int qualifierLo, int qualifierHi, CharSequence name, int lo, int hi) {
         int index = -1;
-        if (isNameIndexWorthwhile()) {
+        final NameIndex names = qualifier == null ? nameIndex : qualifiedNameIndex();
+        if (names.isWorthwhile()) {
             boolean isAmbiguous = false;
-            for (int i = findIndexedColumn(name, lo, hi); i > -1; i = sameNamePrevious.getQuick(i)) {
-                if (qualifier == null || Chars.equalsIgnoreCaseNc(qualifier, columnQualifiers.getQuick(i))) {
-                    // the chain leads from the last column of the name to the first
-                    isAmbiguous = index != -1 && (index < nameScope || i >= nameScope);
-                    index = i;
-                    if (isAmbiguous && i < nameScope) {
-                        break;
-                    }
+            for (int i = names.find(qualifier, qualifierLo, qualifierHi, name, lo, hi); i > -1; i = names.getPrevious(i)) {
+                // the chain leads from the last column of the name to the first
+                isAmbiguous = index != -1 && (index < nameScope || i >= nameScope);
+                index = i;
+                if (isAmbiguous && i < nameScope) {
+                    break;
                 }
             }
             return isAmbiguous ? COLUMN_AMBIGUOUS : index;
         }
         for (int i = 0, n = columnNames.size(); i < n; i++) {
-            final CharSequence column = columnNames.getQuick(i);
-            if (isReferenceable(i) && (qualifier == null || Chars.equalsIgnoreCaseNc(qualifier, columnQualifiers.getQuick(i)))
-                    && column.length() == hi - lo && Chars.equalsIgnoreCase(column, name, lo, hi)) {
+            if (isReferenceable(i) && (qualifier == null || equalsIgnoreCase(columnQualifiers.getQuick(i), qualifier, qualifierLo, qualifierHi))
+                    && equalsIgnoreCase(columnNames.getQuick(i), name, lo, hi)) {
                 if (index != -1) {
                     return index < nameScope && i >= nameScope ? index : COLUMN_AMBIGUOUS;
                 }
@@ -370,7 +375,7 @@ public final class OutputSchema implements Mutable {
 
     @TestOnly
     public int getNameSlotCount() {
-        return nameSlots.size();
+        return nameIndex.slots.size();
     }
 
     public int getTimestampColumnId() {
@@ -513,7 +518,7 @@ public final class OutputSchema implements Mutable {
         columnTypes.setPos(n);
         columnFlags.setPos(n);
         idIndexedCount = 0;
-        nameIndexedCount = 0;
+        invalidateNameIndex(-1);
         setTimestampColumnId(timestampId);
     }
 
@@ -563,28 +568,13 @@ public final class OutputSchema implements Mutable {
         timestampIndex = index;
     }
 
+    private static boolean equalsIgnoreCase(@Nullable CharSequence text, CharSequence token, int lo, int hi) {
+        return text != null && text.length() == hi - lo && Chars.equalsIgnoreCase(text, token, lo, hi);
+    }
+
     private static void truncate(ObjList<?> list, int size) {
         list.set(size, list.size(), null);
         list.setPos(size);
-    }
-
-    /**
-     * Returns the last referenceable column named {@code name[lo, hi)} in any case, or -1; earlier ones chain
-     * through {@link #sameNamePrevious}.
-     */
-    private int findIndexedColumn(CharSequence name, int lo, int hi) {
-        indexNames();
-        final int mask = nameSlots.size() - 1;
-        for (int slot = Chars.lowerCaseHashCode(name, lo, hi) & mask; ; slot = (slot + 1) & mask) {
-            final int index = nameSlots.getQuick(slot) - 1;
-            if (index < 0) {
-                return -1;
-            }
-            final CharSequence column = columnNames.getQuick(index);
-            if (column.length() == hi - lo && Chars.equalsIgnoreCase(column, name, lo, hi)) {
-                return index;
-            }
-        }
     }
 
     /**
@@ -605,37 +595,6 @@ public final class OutputSchema implements Mutable {
         idIndexedCount = count;
     }
 
-    /**
-     * Extends the name index over the columns appended since the last lookup, rebuilding it after an
-     * invalidation or when it must grow.
-     */
-    private void indexNames() {
-        final int count = columnNames.size();
-        if (nameIndexedCount == count) {
-            return;
-        }
-        final int capacity = Numbers.ceilPow2(count * 2);
-        if (nameIndexedCount == 0 || nameSlots.size() < capacity) {
-            nameIndexedCount = 0;
-            nameSlots.setAll(capacity, 0);
-        }
-        sameNamePrevious.setPos(count);
-        final int mask = nameSlots.size() - 1;
-        for (int i = nameIndexedCount; i < count; i++) {
-            if (isReferenceable(i)) {
-                final CharSequence name = columnNames.getQuick(i);
-                int slot = Chars.lowerCaseHashCode(name) & mask;
-                int indexed;
-                while ((indexed = nameSlots.getQuick(slot)) != 0 && !Chars.equalsIgnoreCase(columnNames.getQuick(indexed - 1), name)) {
-                    slot = (slot + 1) & mask;
-                }
-                sameNamePrevious.setQuick(i, indexed - 1);
-                nameSlots.setQuick(slot, i + 1);
-            }
-        }
-        nameIndexedCount = count;
-    }
-
     private void invalidateIdIndex(int index) {
         if (index < idIndexedCount) {
             idIndexedCount = 0;
@@ -643,8 +602,9 @@ public final class OutputSchema implements Mutable {
     }
 
     private void invalidateNameIndex(int index) {
-        if (index < nameIndexedCount) {
-            nameIndexedCount = 0;
+        nameIndex.invalidate(index);
+        if (qualifiedNameIndex != null) {
+            qualifiedNameIndex.invalidate(index);
         }
     }
 
@@ -656,16 +616,114 @@ public final class OutputSchema implements Mutable {
         return columnIds.size() >= ID_INDEX_MIN_COLUMNS && (idIndexedCount > 0 || ++idScanCount > INDEX_MIN_SCANS);
     }
 
-    /**
-     * Whether a lookup should use the name index: the schema is wide, and the index is built or the schema has
-     * already been scanned often enough to amortise building it.
-     */
-    private boolean isNameIndexWorthwhile() {
-        return columnNames.size() >= NAME_INDEX_MIN_COLUMNS && (nameIndexedCount > 0 || ++nameScanCount > INDEX_MIN_SCANS);
-    }
-
     private boolean isReferenceable(int index) {
         return (columnFlags.getQuick(index) & (VISIBLE | NAME_PROTECTED)) == VISIBLE;
     }
 
+    private NameIndex qualifiedNameIndex() {
+        if (qualifiedNameIndex == null) {
+            qualifiedNameIndex = new NameIndex(true);
+        }
+        return qualifiedNameIndex;
+    }
+
+    /**
+     * Finds the referenceable columns by name, or by qualifier and name, in any case. Every table of a join may have a
+     * column of one name, so a qualified reference does not search the columns that share its name.
+     */
+    private final class NameIndex implements Mutable {
+        private final boolean isQualified;
+        // for each indexed column the one before it under the same key, or -1
+        private final IntList previous = new IntList();
+        private final IntList slots = new IntList();
+        private int indexedCount;
+        private int scanCount;
+
+        private NameIndex(boolean isQualified) {
+            this.isQualified = isQualified;
+        }
+
+        @Override
+        public void clear() {
+            previous.clear();
+            slots.clear();
+            indexedCount = 0;
+            scanCount = 0;
+        }
+
+        /**
+         * Extends the index over the columns appended since the last lookup, rebuilding it after an invalidation or
+         * when it must grow.
+         */
+        private void extend() {
+            final int count = columnNames.size();
+            if (indexedCount == count) {
+                return;
+            }
+            final int capacity = Numbers.ceilPow2(count * 2);
+            if (indexedCount == 0 || slots.size() < capacity) {
+                indexedCount = 0;
+                slots.setAll(capacity, 0);
+            }
+            previous.setPos(count);
+            for (int i = indexedCount; i < count; i++) {
+                final CharSequence name = columnNames.getQuick(i);
+                final CharSequence qualifier = isQualified ? columnQualifiers.getQuick(i) : null;
+                if (isReferenceable(i) && (!isQualified || qualifier != null)) {
+                    final int slot = findSlot(qualifier, 0, isQualified ? qualifier.length() : 0, name, 0, name.length());
+                    previous.setQuick(i, slots.getQuick(slot) - 1);
+                    slots.setQuick(slot, i + 1);
+                }
+            }
+            indexedCount = count;
+        }
+
+        /**
+         * Returns the last referenceable column of the name, or -1; the earlier ones chain through
+         * {@link #getPrevious}.
+         */
+        private int find(CharSequence qualifier, int qualifierLo, int qualifierHi, CharSequence name, int lo, int hi) {
+            extend();
+            return slots.getQuick(findSlot(qualifier, qualifierLo, qualifierHi, name, lo, hi)) - 1;
+        }
+
+        private int findSlot(CharSequence qualifier, int qualifierLo, int qualifierHi, CharSequence name, int lo, int hi) {
+            final int mask = slots.size() - 1;
+            int hash = Chars.lowerCaseHashCode(name, lo, hi);
+            if (isQualified) {
+                hash = 31 * hash + Chars.lowerCaseHashCode(qualifier, qualifierLo, qualifierHi);
+            }
+            int slot = hash & mask;
+            int indexed;
+            while ((indexed = slots.getQuick(slot)) != 0
+                    && !(equalsIgnoreCase(columnNames.getQuick(indexed - 1), name, lo, hi)
+                    && (!isQualified || equalsIgnoreCase(columnQualifiers.getQuick(indexed - 1), qualifier, qualifierLo, qualifierHi)))) {
+                slot = (slot + 1) & mask;
+            }
+            return slot;
+        }
+
+        private int getPrevious(int index) {
+            return previous.getQuick(index);
+        }
+
+        private void invalidate(int index) {
+            if (index < indexedCount) {
+                indexedCount = 0;
+            }
+        }
+
+        /**
+         * Whether a lookup should use the index: the schema is wide, and the index is built or the schema has already
+         * been scanned often enough to amortise building it.
+         */
+        private boolean isWorthwhile() {
+            return columnNames.size() >= NAME_INDEX_MIN_COLUMNS && (indexedCount > 0 || ++scanCount > INDEX_MIN_SCANS);
+        }
+
+        private void restoreInitialCapacity() {
+            previous.restoreInitialCapacity();
+            slots.restoreInitialCapacity();
+        }
+    }
 }

@@ -607,14 +607,14 @@ public class LimitTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createJoinLimitTables();
             // the slave filter rejects the master row 6
-            assertQuery("SELECT a.ts, a.l, b.v FROM t a LEFT JOIN sp b ON a.l = b.l WHERE a.i > 5 AND b.v > 102 LIMIT 2")
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a LEFT JOIN sp b ON a.l = b.l WHERE a.i > 5 AND coalesce(b.v, 0) > 102 LIMIT 2")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
                     .withPlan("""
                             Limit value: 2 skip-rows-max: 0 take-rows-max: 2
                                 SelectedRecord
-                                    Filter filter: 102<b.v
+                                    Filter filter: 102<coalesce(b.v,0)
                                         Hash Left Outer Join Light
                                           condition: b.l=a.l
                                             Async JIT Filter workers: 1
@@ -1206,9 +1206,11 @@ public class LimitTest extends AbstractCairoTest {
                                 SelectedRecord
                                     Hash Left Outer Join Light
                                       condition: b.l=a.l
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: t
+                                        Last Rows
+                                          limit: 3
+                                            PageFrame
+                                                Row backward scan
+                                                Frame backward scan on: t
                                         Hash
                                             PageFrame
                                                 Row forward scan
@@ -1297,9 +1299,11 @@ public class LimitTest extends AbstractCairoTest {
                                     Cross Join
                                         Hash Join Light
                                           condition: c.cid=b.bid
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: b
+                                            Last Rows
+                                              limit: 5
+                                                PageFrame
+                                                    Row backward scan
+                                                    Frame backward scan on: b
                                             Hash
                                                 PageFrame
                                                     Row forward scan
@@ -1358,9 +1362,11 @@ public class LimitTest extends AbstractCairoTest {
                             Limit value: -5 skip-rows: baseRows-5 take-rows-max: 5
                                 SelectedRecord
                                     Cross Join
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: b
+                                        Last Rows
+                                          limit: 5
+                                            PageFrame
+                                                Row backward scan
+                                                Frame backward scan on: b
                                         Async JIT Filter workers: 1
                                           limit: 5
                                           filter: 1<aid
@@ -1395,9 +1401,11 @@ public class LimitTest extends AbstractCairoTest {
                                 SelectedRecord
                                     Filter filter: b.bid*6<a.aid
                                         Cross Join
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: b
+                                            Last Rows
+                                              limit: 5
+                                                PageFrame
+                                                    Row backward scan
+                                                    Frame backward scan on: b
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: a
@@ -1420,9 +1428,11 @@ public class LimitTest extends AbstractCairoTest {
                                 SelectedRecord
                                     Cross Join
                                         Cross Join
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: b
+                                            Last Rows
+                                              limit: 5
+                                                PageFrame
+                                                    Row backward scan
+                                                    Frame backward scan on: b
                                             Async JIT Filter workers: 1
                                               filter: 1<aid
                                                 PageFrame
@@ -2779,7 +2789,7 @@ public class LimitTest extends AbstractCairoTest {
     public void testNegativeLimitReachesLeftJoinMasterUnderSlaveFilter() throws Exception {
         assertMemoryLeak(() -> {
             createJoinLimitTables();
-            assertQuery("SELECT a.ts, a.l, b.v FROM t a LEFT JOIN sp b ON a.l = b.l WHERE a.i > 5 AND b.v > 100 LIMIT -3")
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a LEFT JOIN sp b ON a.l = b.l WHERE a.i > 5 AND coalesce(b.v, 0) > 100 LIMIT -3")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
@@ -2787,7 +2797,7 @@ public class LimitTest extends AbstractCairoTest {
                     .withPlan("""
                             Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
                                 SelectedRecord
-                                    Filter filter: 100<b.v
+                                    Filter filter: 100<coalesce(b.v,0)
                                         Hash Left Outer Join Light
                                           condition: b.l=a.l
                                             Async JIT Filter workers: 1
@@ -2797,6 +2807,36 @@ public class LimitTest extends AbstractCairoTest {
                                                     Row backward scan
                                                     Frame backward scan on: t
                                             Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: sp
+                            """)
+                    .returns("""
+                            ts\tl\tv
+                            1970-01-01T00:00:16.000000Z\t1\t102
+                            1970-01-01T00:00:17.000000Z\t2\t103
+                            1970-01-01T00:00:20.000000Z\t0\t101
+                            """);
+            // a filter that a NULL fails makes the join an INNER join
+            assertQuery("SELECT a.ts, a.l, b.v FROM t a LEFT JOIN sp b ON a.l = b.l WHERE a.i > 5 AND b.v > 100 LIMIT -3")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: b.l=a.l
+                                        Async JIT Filter workers: 1
+                                          limit: 3
+                                          filter: 5<i
+                                            PageFrame
+                                                Row backward scan
+                                                Frame backward scan on: t
+                                        Hash
+                                            Async JIT Filter workers: 1
+                                              filter: 100<v
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: sp

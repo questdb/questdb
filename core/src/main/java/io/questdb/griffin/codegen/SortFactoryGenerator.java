@@ -267,6 +267,9 @@ final class SortFactoryGenerator {
         if (algorithm.isParallel()) {
             return generateParallelTopK(frame, sort, limit, executionContext);
         }
+        if (limit.getApplication() == LimitPlan.Application.MASTER_SUFFIX) {
+            return codeGenerator.generateMasterSuffixLimit(frame, limit, sort, executionContext);
+        }
         final RecordCursorFactory base = codeGenerator.generate(frame, sort.getChild(), executionContext);
         if (limit.getApplication() == LimitPlan.Application.INPUT) {
             return generate(frame, sort, base, null);

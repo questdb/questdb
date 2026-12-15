@@ -267,21 +267,20 @@ final class PhysicalChoiceVerifier {
     }
 
     /**
-     * Whether a step of the join under a MASTER_SUFFIX LIMIT may emit its rows in another order than its master's, see
-     * {@link JoinInput#isMasterOrderLost}, although the master's parallel filter returns the last rows of the master,
-     * whose suffix the LIMIT reads in master order.
+     * Whether the LIMIT reads the last rows of the join under it as its application says. A MASTER_SUFFIX LIMIT reads
+     * the last rows of the master scan its bounds ask for, see {@link ScanPlan#isMasterSuffixRead}, whose suffix every
+     * step of the join emits in master order; any other LIMIT leaves the parallel filter of a master scan whose rows the
+     * join may drop to return every row.
      */
-    private static boolean isMasterSuffixOrderLost(JoinPlan join) {
-        final ObjList<JoinInput> ordered = join.getOrderedInputs();
-        if (PhysicalProperties.implementsLimit(ordered.getQuick(0).getInput()) == PhysicalProperties.Capability.NO) {
-            return false;
+    private static boolean isMasterSuffixConsistent(LimitPlan limit) {
+        final ScanPlan scan = PlanToFactoryRules.masterSuffixScan(limit);
+        if (limit.getApplication() == LimitPlan.Application.MASTER_SUFFIX) {
+            final JoinPlan join = PlanToFactoryRules.masterSuffixJoin(limit);
+            return scan != null && scan.isMasterSuffixRead() && scan.getLimitLo() == limit.getLo() && scan.getLimitHi() == limit.getHi()
+                    && scan.getCountedUnnest() == PlanToFactoryRules.countedUnnest(join, scan) && !OperatorPlanning.isMasterOrderLost(join);
         }
-        for (int i = 1, n = ordered.size(); i < n; i++) {
-            if (ordered.getQuick(i).isMasterOrderLost()) {
-                return true;
-            }
-        }
-        return false;
+        return scan == null || !scan.isMasterSuffixRead() && (scan.getFilterLimit() == null || scan.getResidualAlgorithm() == null
+                || !scan.getResidualAlgorithm().isParallel() || LogicalPlans.isMasterRowPreserved(PlanToFactoryRules.masterSuffixJoin(limit)));
     }
 
     /**
@@ -915,8 +914,7 @@ final class PhysicalChoiceVerifier {
         final SortPlan sort = LogicalPlans.hasSortUnderStableProjects(limited) ? (SortPlan) LogicalPlans.skipProjects(limited) : null;
         final boolean isInput = OperatorPlanning.isInputLimit(sort != null ? sort.getChild() : limited);
         if ((application == LimitPlan.Application.INPUT) != isInput || isInput && !isInputLimited(sort != null ? sort.getChild() : limited, limit)
-                || (application == LimitPlan.Application.MASTER_SUFFIX) != (PlanToFactoryRules.masterSuffixScan(limit) != null)
-                || application == LimitPlan.Application.MASTER_SUFFIX && isMasterSuffixOrderLost(PlanToFactoryRules.masterSuffixJoin(limit))) {
+                || !isMasterSuffixConsistent(limit)) {
             return PlanVerifier.LIMIT_APPLICATION;
         }
         final SortPlan.Algorithm algorithm = sort != null ? sort.getAlgorithm() : null;

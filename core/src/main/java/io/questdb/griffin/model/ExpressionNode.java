@@ -76,6 +76,8 @@ public class ExpressionNode implements Mutable, Sinkable {
     public static final int VALUE_LIST = SET_OPERATION + 1;
     public static final ExpressionNodeFactory FACTORY = new ExpressionNodeFactory();
     public static final int UNKNOWN = 0;
+    // recursive tree walks hand a subtree below this depth to a walk that keeps its nodes on the heap
+    private static final int MAX_RECURSION_DEPTH = 64;
     public final ObjList<ExpressionNode> args = new ObjList<>(0);
     public boolean implemented;
     public boolean innerPredicate = false;
@@ -398,138 +400,7 @@ public class ExpressionNode implements Mutable, Sinkable {
      * {@code false} otherwise
      */
     public boolean reassociateConstants(boolean cairoSqlLegacyOperatorPrecedence) {
-        if (type == CONSTANT) {
-            isConstantExpression = true;
-            cacheConstantFold();
-            return true;
-        }
-
-        if (paramCount > 2) {
-            // For n-ary operators, we reassociate inner arguments without changing the tree structure.
-            for (int i = 0; i < paramCount; i++) {
-                // Every args child is guaranteed non-null by the expression parser (ExpressionParser.onNode)
-                // and no later transformation violates this invariant.
-                final ExpressionNode arg = args.getQuick(i);
-                if (arg.type == CONSTANT) {
-                    // A CONSTANT argument of an n-ary node needs the constancy mark but not the fold
-                    // cache. isReassociationSafe is the only reader of that cache, and it only ever
-                    // receives a node reachable as lhs / rhs (or a grandchild of one) of a node this
-                    // pass has recursed into as a BINARY pair - which always re-caches through the
-                    // CONSTANT arm above. An args slot is never on that route. IN (1, ..., 10_000)
-                    // therefore parsed ten thousand tokens for a fold nothing reads, and a LONG-range
-                    // element paid a guaranteed-failing parseInt first: NumericException.instance()
-                    // allocates and fills a stack trace under -ea, which is how QuestDB runs its
-                    // tests.
-                    arg.isConstantExpression = true;
-                    // Fail closed rather than merely unread. The cleared defaults spell "no widening,
-                    // no valid long fold", which isReassociationSafe answers "safe to regroup" for -
-                    // the opposite of what a real integer or quoted leaf gets. Marking it widening
-                    // keeps the guard shut if a future caller ever does read it.
-                    // ConstantReassociationTest#testNaryConstantArgsSkipFoldParsing pins this arm;
-                    // restoring the cacheConstantFold() call here turns it red.
-                    arg.isConstFoldWidening = true;
-                } else {
-                    arg.reassociateConstants(cairoSqlLegacyOperatorPrecedence);
-                }
-            }
-            return false;
-        }
-
-        // Recurse bottom-up. Each child caches its result in isConstantExpression (and its
-        // fold triple via cacheConstantFold), so grandchild constancy checks and the
-        // reassociation-safety guard below are O(1) field reads.
-        boolean lhsConst = lhs != null && lhs.reassociateConstants(cairoSqlLegacyOperatorPrecedence);
-        boolean rhsConst = rhs != null && rhs.reassociateConstants(cairoSqlLegacyOperatorPrecedence);
-
-        if (type != OPERATION || paramCount != 2) {
-            return false;
-        }
-
-        if (lhsConst && rhsConst) {
-            isConstantExpression = true;
-            cacheConstantFold();
-            return true;
-        }
-
-        // op is never null: every OPERATION node with paramCount == 2 gets its token
-        // from the operator registry during parsing or optimization, and the same
-        // registry is selected here via cairoSqlLegacyOperatorPrecedence.
-        OperatorExpression op = OperatorExpression.chooseRegistry(cairoSqlLegacyOperatorPrecedence).getOperatorDefinition(token);
-        if (!op.isAssociative()) {
-            return false;
-        }
-
-        // In every pattern below, !lhsConst (or !rhsConst) guarantees that the
-        // inner OPERATION node has at most one constant child. So when we confirm
-        // which grandchild IS constant, the other one is implicitly NOT constant
-        // — no need to check it.
-
-        if (rhsConst && lhs.type == OPERATION
-                && lhs.paramCount == 2
-                && lhs.token.equals(token)) {
-            if (lhs.rhs.isConstantExpression) {
-                // Pattern A: (A op C1) op C2 → A op (C1 op C2)
-                if (isReassociationSafe(lhs.rhs, rhs)) {
-                    ExpressionNode inner = lhs;
-                    ExpressionNode a = inner.lhs;
-                    ExpressionNode c1 = inner.rhs;
-                    ExpressionNode c2 = rhs;
-                    this.lhs = a;
-                    this.rhs = inner;
-                    inner.lhs = c1;
-                    inner.rhs = c2;
-                    inner.isConstantExpression = true;
-                    inner.cacheConstantFold();
-                }
-            } else if (op.isCommutative() && lhs.lhs.isConstantExpression) {
-                // Pattern B: (C1 op A) op C2 → A op (C1 op C2)
-                if (isReassociationSafe(lhs.lhs, rhs)) {
-                    ExpressionNode inner = lhs;
-                    ExpressionNode c1 = inner.lhs;
-                    ExpressionNode a = inner.rhs;
-                    ExpressionNode c2 = rhs;
-                    this.lhs = a;
-                    this.rhs = inner;
-                    inner.lhs = c1;
-                    inner.rhs = c2;
-                    inner.isConstantExpression = true;
-                    inner.cacheConstantFold();
-                }
-            }
-
-            return false;
-        }
-
-        if (lhsConst && rhs.type == OPERATION
-                && rhs.paramCount == 2
-                && rhs.token.equals(token)) {
-            if (op.isCommutative() && rhs.rhs.isConstantExpression) {
-                // Mirror A: C2 op (A op C1) → A op (C2 op C1)
-                if (isReassociationSafe(lhs, rhs.rhs)) {
-                    ExpressionNode inner = rhs;
-                    ExpressionNode c2 = lhs;
-                    this.lhs = inner.lhs;
-                    inner.lhs = c2;
-                    inner.isConstantExpression = true;
-                    inner.cacheConstantFold();
-                }
-            } else if (rhs.lhs.isConstantExpression) {
-                // Mirror B: C2 op (C1 op A) → (C2 op C1) op A
-                if (isReassociationSafe(lhs, rhs.lhs)) {
-                    ExpressionNode inner = rhs;
-                    ExpressionNode c2 = lhs;
-                    ExpressionNode c1 = inner.lhs;
-                    this.rhs = inner.rhs;
-                    this.lhs = inner;
-                    inner.lhs = c2;
-                    inner.rhs = c1;
-                    inner.isConstantExpression = true;
-                    inner.cacheConstantFold();
-                }
-            }
-        }
-
-        return false;
+        return reassociateConstants(cairoSqlLegacyOperatorPrecedence, 0);
     }
 
     /**
@@ -561,6 +432,16 @@ public class ExpressionNode implements Mutable, Sinkable {
     @Override
     public String toString() {
         return Objects.toString(token);
+    }
+
+    private static void addOperandOrMarkConstant(ExpressionNode operand, ObjList<ExpressionNode> nodes) {
+        if (operand != null) {
+            if (operand.type == CONSTANT) {
+                operand.markOperandConstant();
+            } else {
+                nodes.add(operand);
+            }
+        }
     }
 
     /**
@@ -848,6 +729,31 @@ public class ExpressionNode implements Mutable, Sinkable {
         }
     }
 
+    private void markArgumentConstant() {
+        // A CONSTANT argument of an n-ary node needs the constancy mark but not the fold
+        // cache. isReassociationSafe is the only reader of that cache, and it only ever
+        // receives a node reachable as lhs / rhs (or a grandchild of one) of a node this
+        // pass has visited as a BINARY pair - which always re-caches through
+        // markOperandConstant(). An args slot is never on that route. IN (1, ..., 10_000)
+        // therefore parsed ten thousand tokens for a fold nothing reads, and a LONG-range
+        // element paid a guaranteed-failing parseInt first: NumericException.instance()
+        // allocates and fills a stack trace under -ea, which is how QuestDB runs its
+        // tests.
+        isConstantExpression = true;
+        // Fail closed rather than merely unread. The cleared defaults spell "no widening,
+        // no valid long fold", which isReassociationSafe answers "safe to regroup" for -
+        // the opposite of what a real integer or quoted leaf gets. Marking it widening
+        // keeps the guard shut if a future caller ever does read it.
+        // ConstantReassociationTest#testNaryConstantArgsSkipFoldParsing pins this;
+        // calling cacheConstantFold() here turns it red.
+        isConstFoldWidening = true;
+    }
+
+    private void markOperandConstant() {
+        isConstantExpression = true;
+        cacheConstantFold();
+    }
+
     // The parser unquotes a name and records on isQuoted that it had quotes. A qualified name loses the quotes of the
     // name after the last dot, and those of a qualifier that holds no dot, so this quotes both. A qualifier with a dot
     // keeps its quotes, and so does a last part with a dot, which ends the token.
@@ -869,6 +775,165 @@ public class ExpressionNode implements Mutable, Sinkable {
         }
         sink.putAscii('.');
         SqlUtil.putQuotedName(sink, token, dot + 1, n);
+    }
+
+    private boolean reassociateConstants(boolean cairoSqlLegacyOperatorPrecedence, int depth) {
+        if (type == CONSTANT) {
+            markOperandConstant();
+            return true;
+        }
+        if (depth == MAX_RECURSION_DEPTH) {
+            return reassociateDeepConstants(cairoSqlLegacyOperatorPrecedence);
+        }
+
+        if (paramCount > 2) {
+            // For n-ary operators, we reassociate inner arguments without changing the tree structure.
+            for (int i = 0; i < paramCount; i++) {
+                // Every args child is guaranteed non-null by the expression parser (ExpressionParser.onNode)
+                // and no later transformation violates this invariant.
+                final ExpressionNode arg = args.getQuick(i);
+                if (arg.type == CONSTANT) {
+                    arg.markArgumentConstant();
+                } else {
+                    arg.reassociateConstants(cairoSqlLegacyOperatorPrecedence, depth + 1);
+                }
+            }
+            return false;
+        }
+
+        // Recurse bottom-up. Each child caches its result in isConstantExpression (and its
+        // fold triple via cacheConstantFold), so grandchild constancy checks and the
+        // reassociation-safety guard below are O(1) field reads.
+        final boolean isLhsConst = lhs != null && lhs.reassociateConstants(cairoSqlLegacyOperatorPrecedence, depth + 1);
+        final boolean isRhsConst = rhs != null && rhs.reassociateConstants(cairoSqlLegacyOperatorPrecedence, depth + 1);
+        return reassociateOperands(isLhsConst, isRhsConst, cairoSqlLegacyOperatorPrecedence);
+    }
+
+    /**
+     * Does what {@link #reassociateConstants(boolean, int)} does without recursing, so that the depth of a generated
+     * tree, such as a chain of thousands of ORs, does not matter.
+     */
+    private boolean reassociateDeepConstants(boolean cairoSqlLegacyOperatorPrecedence) {
+        // the list holds a node before its operands, so its reverse order visits the operands first
+        final ObjList<ExpressionNode> nodes = new ObjList<>();
+        nodes.add(this);
+        for (int i = 0; i < nodes.size(); i++) {
+            final ExpressionNode node = nodes.getQuick(i);
+            if (node.paramCount > 2) {
+                for (int k = 0; k < node.paramCount; k++) {
+                    final ExpressionNode arg = node.args.getQuick(k);
+                    if (arg.type == CONSTANT) {
+                        arg.markArgumentConstant();
+                    } else {
+                        nodes.add(arg);
+                    }
+                }
+            } else {
+                addOperandOrMarkConstant(node.lhs, nodes);
+                addOperandOrMarkConstant(node.rhs, nodes);
+            }
+        }
+        for (int i = nodes.size() - 1; i > -1; i--) {
+            final ExpressionNode node = nodes.getQuick(i);
+            node.reassociateOperands(
+                    node.lhs != null && node.lhs.isConstantExpression,
+                    node.rhs != null && node.rhs.isConstantExpression,
+                    cairoSqlLegacyOperatorPrecedence
+            );
+        }
+        return isConstantExpression;
+    }
+
+    private boolean reassociateOperands(boolean isLhsConst, boolean isRhsConst, boolean cairoSqlLegacyOperatorPrecedence) {
+        if (type != OPERATION || paramCount != 2) {
+            return false;
+        }
+
+        if (isLhsConst && isRhsConst) {
+            isConstantExpression = true;
+            cacheConstantFold();
+            return true;
+        }
+
+        // op is never null: every OPERATION node with paramCount == 2 gets its token
+        // from the operator registry during parsing or optimization, and the same
+        // registry is selected here via cairoSqlLegacyOperatorPrecedence.
+        OperatorExpression op = OperatorExpression.chooseRegistry(cairoSqlLegacyOperatorPrecedence).getOperatorDefinition(token);
+        if (!op.isAssociative()) {
+            return false;
+        }
+
+        // In every pattern below, !isLhsConst (or !isRhsConst) guarantees that the
+        // inner OPERATION node has at most one constant child. So when we confirm
+        // which grandchild IS constant, the other one is implicitly NOT constant
+        // — no need to check it.
+
+        if (isRhsConst && lhs.type == OPERATION
+                && lhs.paramCount == 2
+                && lhs.token.equals(token)) {
+            if (lhs.rhs.isConstantExpression) {
+                // Pattern A: (A op C1) op C2 → A op (C1 op C2)
+                if (isReassociationSafe(lhs.rhs, rhs)) {
+                    ExpressionNode inner = lhs;
+                    ExpressionNode a = inner.lhs;
+                    ExpressionNode c1 = inner.rhs;
+                    ExpressionNode c2 = rhs;
+                    this.lhs = a;
+                    this.rhs = inner;
+                    inner.lhs = c1;
+                    inner.rhs = c2;
+                    inner.isConstantExpression = true;
+                    inner.cacheConstantFold();
+                }
+            } else if (op.isCommutative() && lhs.lhs.isConstantExpression) {
+                // Pattern B: (C1 op A) op C2 → A op (C1 op C2)
+                if (isReassociationSafe(lhs.lhs, rhs)) {
+                    ExpressionNode inner = lhs;
+                    ExpressionNode c1 = inner.lhs;
+                    ExpressionNode a = inner.rhs;
+                    ExpressionNode c2 = rhs;
+                    this.lhs = a;
+                    this.rhs = inner;
+                    inner.lhs = c1;
+                    inner.rhs = c2;
+                    inner.isConstantExpression = true;
+                    inner.cacheConstantFold();
+                }
+            }
+
+            return false;
+        }
+
+        if (isLhsConst && rhs.type == OPERATION
+                && rhs.paramCount == 2
+                && rhs.token.equals(token)) {
+            if (op.isCommutative() && rhs.rhs.isConstantExpression) {
+                // Mirror A: C2 op (A op C1) → A op (C2 op C1)
+                if (isReassociationSafe(lhs, rhs.rhs)) {
+                    ExpressionNode inner = rhs;
+                    ExpressionNode c2 = lhs;
+                    this.lhs = inner.lhs;
+                    inner.lhs = c2;
+                    inner.isConstantExpression = true;
+                    inner.cacheConstantFold();
+                }
+            } else if (rhs.lhs.isConstantExpression) {
+                // Mirror B: C2 op (C1 op A) → (C2 op C1) op A
+                if (isReassociationSafe(lhs, rhs.lhs)) {
+                    ExpressionNode inner = rhs;
+                    ExpressionNode c2 = lhs;
+                    ExpressionNode c1 = inner.lhs;
+                    this.rhs = inner.rhs;
+                    this.lhs = inner;
+                    inner.lhs = c2;
+                    inner.rhs = c1;
+                    inner.isConstantExpression = true;
+                    inner.cacheConstantFold();
+                }
+            }
+        }
+
+        return false;
     }
 
     private void toSink(@NotNull CharSink<?> sink, boolean isSql) {

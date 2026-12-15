@@ -589,6 +589,37 @@ public class QueryFuzzTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFusedFullJoinToleratedOnlyWhenWhereReducesIt() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE l (k INT, lk LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE r (k INT, lk LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO l SELECT (x % 5)::INT, 100 + x, timestamp_sequence('2024-01-01', 1_000_000L) FROM long_sequence(20)");
+            execute("INSERT INTO r SELECT (x % 7)::INT, 100 + x, timestamp_sequence('2024-01-01', 1_000_000L) FROM long_sequence(10)");
+            final QueryRunner runner = new QueryRunner(
+                    engine, sqlExecutionContext,
+                    true, false, true, false, null, true, new ObjList<>(), null
+            );
+            final String fullJoin = "SELECT count(), count(r.k) FROM l FULL JOIN r ON l.k = r.k";
+            // the WHERE drops the rows that each side NULL-extends, so the fused INNER join runs
+            final String reduced = fullJoin + " WHERE l.lk > 100 AND r.lk > 100";
+            try (RecordCursorFactory factory = select(reduced)) {
+                Assert.assertTrue(QueryRunner.factoryHasFusedHashJoin(factory));
+            }
+            for (String sql : new String[]{fullJoin, reduced}) {
+                final QueryRunner.Result result = runner.run(new GeneratedQuery(sql, true).withShape(QueryShape.HASH_JOIN_GROUP_BY));
+                Assert.assertFalse(sql + ": " + (result.getFailure() != null ? result.getFailure().getMessage() : ""), result.isFailed());
+                Assert.assertFalse(sql, result.isSkipped());
+            }
+            // a fused run of a query whose ordinary plan runs a FULL join fails
+            final QueryRunner.Outcome fused = QueryRunner.Outcome.ok(0, false, false, false, false, true, false, false, false, new boolean[0]);
+            final QueryRunner.Outcome ordinary = QueryRunner.Outcome.ok(0, false, false, false, false, false, false, false, true, new boolean[0]);
+            final QueryRunner.Result result = runner.runFusedVariant(new GeneratedQuery(fullJoin, true).withShape(QueryShape.HASH_JOIN_GROUP_BY), fused, ordinary);
+            Assert.assertTrue(result.isFailed());
+            TestUtils.assertContains(result.getFailure().getMessage(), "the fused hash join GROUP BY ran a FULL join");
+        });
+    }
+
+    @Test
     public void testFusedShareGuard() {
         // A working planner drew 2 fused of 26 completed comparisons on CI, which the old 15% floor
         // failed. Every share at or above the baseline passes.
@@ -1799,7 +1830,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
 
             // every other axis that reruns the query on the same tables reports the asymmetry as well
             final QueryRunner.Outcome erroring = QueryRunner.Outcome.error(SqlException.$(0, "rejected"), "rejected", false);
-            final QueryRunner.Outcome folded = QueryRunner.Outcome.ok(0, true, false, false, false, false, false, false, new boolean[0]);
+            final QueryRunner.Outcome folded = QueryRunner.Outcome.ok(0, true, false, false, false, false, false, false, false, new boolean[0]);
             final RowSetDigest empty = new RowSetDigest();
             for (String diffName : new String[]{"JIT divergence", "fused hash join GROUP BY divergence", "map page divergence", "stream GROUP BY divergence"}) {
                 Assert.assertTrue(diffName, runner.reconcilePair("q", folded, erroring, empty, empty, true, diffName, "a", "b").isFailed());
@@ -1916,7 +1947,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
             // without an Empty table in the plan of the side that returned no rows, the asymmetry is a divergence
             final SqlException rejected = SqlException.$(0, "rejected");
             final QueryRunner.Outcome erroring = QueryRunner.Outcome.error(rejected, "rejected", false);
-            final QueryRunner.Outcome scanned = QueryRunner.Outcome.ok(0, false, false, false, false, false, false, false, new boolean[0]);
+            final QueryRunner.Outcome scanned = QueryRunner.Outcome.ok(0, false, false, false, false, false, false, false, false, new boolean[0]);
             final RowSetDigest empty = new RowSetDigest();
             Assert.assertTrue(runner.reconcilePair("q", scanned, erroring, empty, empty, true, "storage divergence", "primary", "shadow ").isFailed());
             Assert.assertTrue(runner.reconcilePair("q", erroring, scanned, empty, empty, true, "storage divergence", "primary", "shadow ").isFailed());
@@ -1926,8 +1957,8 @@ public class QueryFuzzTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = select("SELECT * FROM (SELECT count() c FROM short_primary" + where + ") CROSS JOIN (SELECT 1 x)")) {
                 Assert.assertFalse(QueryRunner.factoryHasAggregateOverEmptyTable(factory));
             }
-            final QueryRunner.Outcome joined = QueryRunner.Outcome.ok(1, true, false, false, false, false, false, false, new boolean[0]);
-            final QueryRunner.Outcome twoRows = QueryRunner.Outcome.ok(2, true, true, false, false, false, false, false, new boolean[0]);
+            final QueryRunner.Outcome joined = QueryRunner.Outcome.ok(1, true, false, false, false, false, false, false, false, new boolean[0]);
+            final QueryRunner.Outcome twoRows = QueryRunner.Outcome.ok(2, true, true, false, false, false, false, false, false, new boolean[0]);
             for (QueryRunner.Outcome succeeding : new QueryRunner.Outcome[]{joined, twoRows}) {
                 Assert.assertTrue(runner.reconcilePair("q", succeeding, erroring, empty, empty, true, "storage divergence", "primary", "shadow ").isFailed());
                 Assert.assertTrue(runner.reconcilePair("q", erroring, succeeding, empty, empty, true, "storage divergence", "primary", "shadow ").isFailed());

@@ -88,9 +88,10 @@ public final class LimitPlan extends ForwardingPlan {
          */
         OPERATOR,
         /**
-         * A LIMIT operator over a join whose master's parallel filter returns the master's last rows: when the join
-         * emits fewer rows than a negative LIMIT selects, the operator rewinds the join over more master rows,
-         * until it emits enough or reads them all, see {@link PlanToFactoryRules#masterSuffixJoin}.
+         * A LIMIT operator over a join whose master scan returns the master's last rows, see
+         * {@link ScanPlan#isMasterSuffixRead}: when the join emits fewer rows than a negative LIMIT selects, the
+         * operator rewinds the join over older master rows, until it emits enough or reads them all, see
+         * {@link PlanToFactoryRules#masterSuffixJoin}.
          */
         MASTER_SUFFIX,
         /**

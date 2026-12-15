@@ -324,6 +324,11 @@ public class ColumnNamedAndFilterTest extends AbstractCairoTest {
             assertSizedRows("SELECT k FROM tw WHERE tw.\"OR\" LATEST ON ts PARTITION BY s", "k\n1\n3\n");
             assertSizedRows("SELECT k FROM tw WHERE tw.\"within\" LATEST ON ts PARTITION BY s", "k\n1\n3\n");
             assertSizedRows("SELECT k FROM tw WHERE tw.\"WITHIN\" LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE \"and\" LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE \"or\" LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE \"within\" LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE \"WITHIN\" LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE NOT \"within\" LATEST ON ts PARTITION BY s", "k\n2\n4\n");
 
             // 2. Comparisons on non-BOOLEAN (INT) columns, qualified and unqualified
             assertSizedRows("SELECT k FROM ti WHERE ti.\"and\" = 1 LATEST ON ts PARTITION BY s", "k\n1\n3\n");
@@ -346,6 +351,8 @@ public class ColumnNamedAndFilterTest extends AbstractCairoTest {
             assertSizedRows("SELECT k FROM tw WHERE tw.\"or\" AND g WITHIN (#u33) LATEST ON ts PARTITION BY s", "k\n1\n3\n");
             assertSizedRows("SELECT k FROM tw WHERE g WITHIN (#u33) AND tw.\"and\" LATEST ON ts PARTITION BY s", "k\n1\n3\n");
             assertSizedRows("SELECT k FROM tw WHERE g WITHIN (#u33) AND tw.\"within\" LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE g WITHIN (#u33) AND \"within\" LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            assertSizedRows("SELECT k FROM tw WHERE \"within\" AND g WITHIN (#u33) LATEST ON ts PARTITION BY s", "k\n1\n3\n");
             assertSizedRows("SELECT k FROM ti WHERE g WITHIN (#u33) AND ti.\"or\" = 1 LATEST ON ts PARTITION BY s", "k\n1\n3\n");
             assertSizedRows("SELECT k FROM ti WHERE g WITHIN (#u33) AND ti.\"and\" = 1 LATEST ON ts PARTITION BY s", "k\n1\n3\n");
             assertSizedRows("SELECT k FROM ti WHERE g WITHIN (#u33) AND ti.\"within\" = 1 LATEST ON ts PARTITION BY s", "k\n1\n3\n");
@@ -368,7 +375,9 @@ public class ColumnNamedAndFilterTest extends AbstractCairoTest {
 
             // 7. Top-level OR with WITHIN and with columns named "and"/"or", plus tokenless sub-queries
             assertSizedRows("SELECT k FROM tw WHERE tw.\"or\" OR tw.\"and\" LATEST ON ts PARTITION BY s", "k\n1\n3\n");
-            assertSizedRows("SELECT k FROM tw WHERE g WITHIN (#u33) OR tw.\"or\" LATEST ON ts PARTITION BY s", "k\n1\n3\n");
+            //    k=2 lies within #u33 while its "or" is false, so the OR keeps it and it is the latest row of 'a';
+            //    k=4 fails both operands, which leaves k=3 for 'b'.
+            assertSizedRows("SELECT k FROM tw WHERE g WITHIN (#u33) OR tw.\"or\" LATEST ON ts PARTITION BY s", "k\n2\n3\n");
             assertSizedRows("SELECT k FROM tw WHERE g WITHIN (#u33) AND (tw.k = 99 OR tw.\"or\") LATEST ON ts PARTITION BY s", "k\n1\n3\n");
             assertSizedRows("SELECT k FROM tw WHERE s IN (SELECT s FROM tw WHERE tw.\"within\") LATEST ON ts PARTITION BY s", "k\n2\n4\n");
             assertSizedRows("SELECT k FROM tw WHERE tw.\"or\" AND (SELECT true) LATEST ON ts PARTITION BY s", "k\n1\n3\n");

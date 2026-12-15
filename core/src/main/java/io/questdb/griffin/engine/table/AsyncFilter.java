@@ -128,6 +128,7 @@ public class AsyncFilter implements QuietCloseable {
      * {@code cleanupFailure}, which it returns.
      */
     public Throwable close(@Nullable Throwable cleanupFailure) {
+        isFiltersInitialized = false;
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, compiledFilter);
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, bindVarMemory);
         cleanupFailure = Misc.freeObjListBestEffort(cleanupFailure, bindVarFunctions);
@@ -201,14 +202,19 @@ public class AsyncFilter implements QuietCloseable {
 
     /**
      * Initializes the filter and its clones, see {@link ClonedFunction#init}, and the bind variable functions, whose
-     * values it then copies to the bind variable memory.
+     * values it then copies to the bind variable memory. Releases what the functions built when it throws.
      */
     public void initFilters(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         isFiltersInitialized = true;
-        filter.init(symbolTableSource, executionContext);
-        if (bindVarFunctions != null) {
-            Function.init(bindVarFunctions, symbolTableSource, executionContext, null);
-            AsyncFilterUtils.prepareBindVarMemory(executionContext, symbolTableSource, bindVarFunctions, bindVarMemory);
+        try {
+            filter.init(symbolTableSource, executionContext);
+            if (bindVarFunctions != null) {
+                Function.init(bindVarFunctions, symbolTableSource, executionContext, null);
+                AsyncFilterUtils.prepareBindVarMemory(executionContext, symbolTableSource, bindVarFunctions, bindVarMemory);
+            }
+        } catch (Throwable th) {
+            cursorClosed(th);
+            throw th;
         }
     }
 

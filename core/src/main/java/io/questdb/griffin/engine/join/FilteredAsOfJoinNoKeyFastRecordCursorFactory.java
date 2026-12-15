@@ -182,18 +182,27 @@ public final class FilteredAsOfJoinNoKeyFastRecordCursorFactory extends Abstract
         // Cross-pass filter-only cache (of() resets it; toTop() also resets it when !isFilterStable).
         // emptyGap invariant: every slave row strictly between (emptyAfterFrameIndex, emptyAfterRowId)
         // and (emptyUntilFrameIndex, emptyUntilRowId) fails slaveRecordFilter. emptyUntilFrameIndex == -1
-        // marks the gap absent.
+        // marks the gap absent. Within a pass it is the gap found last, the one the next master rows search through.
         private int emptyAfterFrameIndex = -1;
         private long emptyAfterRowId = -1;
         private int emptyUntilFrameIndex = -1;
         private long emptyUntilRowId = -1;
         private Record filterRecord;
+        // The earliest gap of the pass once the pass found a later one; toTop() makes it the gap again, as the next
+        // pass may read older master rows.
+        private int frontierAfterFrameIndex = -1;
+        private long frontierAfterRowId = -1;
+        private int frontierUntilFrameIndex = -1;
+        private long frontierUntilRowId = -1;
         // globalNoMatch invariant: every slave row strictly before (globalNoMatchFrameIndex, globalNoMatchRowId)
         // fails slaveRecordFilter. It grows monotonically and never takes a tolerance cutoff.
         private int globalNoMatchFrameIndex = 0;
         private long globalNoMatchRowId = 0;
         private boolean hasCrossPassCache;
+        // Whether the row at emptyAfter passed slaveRecordFilter; the tolerance cutoff ends a gap at an untested row.
+        private boolean isEmptyAfterMatch;
         private boolean isFilterStable;
+        private boolean isFrontierAfterMatch;
         // Per-pass forward watermark (toTop() resets it): within the current non-decreasing master pass,
         // no slave row strictly before (passNoMatchFrameIndex, passNoMatchRowId) can match (it either fails
         // slaveRecordFilter or lies below masterTimestamp - toleranceInterval for all later master rows).
@@ -333,6 +342,13 @@ public final class FilteredAsOfJoinNoKeyFastRecordCursorFactory extends Abstract
             passNoMatchRowId = 0;
             if (!isFilterStable) {
                 resetCrossPassCache();
+            } else if (frontierUntilFrameIndex >= 0) {
+                emptyAfterFrameIndex = frontierAfterFrameIndex;
+                emptyAfterRowId = frontierAfterRowId;
+                emptyUntilFrameIndex = frontierUntilFrameIndex;
+                emptyUntilRowId = frontierUntilRowId;
+                isEmptyAfterMatch = isFrontierAfterMatch;
+                frontierUntilFrameIndex = -1;
             }
         }
 
@@ -375,7 +391,7 @@ public final class FilteredAsOfJoinNoKeyFastRecordCursorFactory extends Abstract
             }
         }
 
-        private void recordEmptyGap(int afterFrameIndex, long afterRowId, int untilFrameIndex, long untilRowId) {
+        private void recordEmptyGap(int afterFrameIndex, long afterRowId, int untilFrameIndex, long untilRowId, boolean isAfterMatch) {
             if (!isFilterStable) {
                 return;
             }
@@ -385,32 +401,35 @@ public final class FilteredAsOfJoinNoKeyFastRecordCursorFactory extends Abstract
             }
             assert !isPosLess(afterFrameIndex, afterRowId, globalNoMatchFrameIndex, globalNoMatchRowId);
             assert afterFrameIndex < untilFrameIndex || (afterFrameIndex == untilFrameIndex && afterRowId + 1 < untilRowId);
-            if (emptyUntilFrameIndex < 0) {
-                emptyAfterFrameIndex = afterFrameIndex;
-                emptyAfterRowId = afterRowId;
-                emptyUntilFrameIndex = untilFrameIndex;
-                emptyUntilRowId = untilRowId;
-                hasCrossPassCache = true;
-                return;
-            }
             // Exclusive intervals (a1, b1) and (a2, b2) overlap/connect iff a2 < b1 && a1 < b2.
-            if (!isPosLess(emptyAfterFrameIndex, emptyAfterRowId, untilFrameIndex, untilRowId)) {
-                // Strictly earlier disjoint gap (newUntil <= oldAfter): advance backward frontier.
-                emptyAfterFrameIndex = afterFrameIndex;
-                emptyAfterRowId = afterRowId;
-                emptyUntilFrameIndex = untilFrameIndex;
-                emptyUntilRowId = untilRowId;
-            } else if (isPosLess(afterFrameIndex, afterRowId, emptyUntilFrameIndex, emptyUntilRowId)) {
+            if (emptyUntilFrameIndex >= 0
+                    && isPosLess(emptyAfterFrameIndex, emptyAfterRowId, untilFrameIndex, untilRowId)
+                    && isPosLess(afterFrameIndex, afterRowId, emptyUntilFrameIndex, emptyUntilRowId)) {
                 if (isPosLess(afterFrameIndex, afterRowId, emptyAfterFrameIndex, emptyAfterRowId)) {
                     emptyAfterFrameIndex = afterFrameIndex;
                     emptyAfterRowId = afterRowId;
+                    isEmptyAfterMatch = isAfterMatch;
                 }
                 if (isPosLess(emptyUntilFrameIndex, emptyUntilRowId, untilFrameIndex, untilRowId)) {
                     emptyUntilFrameIndex = untilFrameIndex;
                     emptyUntilRowId = untilRowId;
                 }
+                return;
             }
-            // Strictly later disjoint gap (newAfter >= oldUntil): keep the earlier frontier for backward frames.
+            if (emptyUntilFrameIndex >= 0 && frontierUntilFrameIndex < 0
+                    && isPosLess(emptyAfterFrameIndex, emptyAfterRowId, afterFrameIndex, afterRowId)) {
+                frontierAfterFrameIndex = emptyAfterFrameIndex;
+                frontierAfterRowId = emptyAfterRowId;
+                frontierUntilFrameIndex = emptyUntilFrameIndex;
+                frontierUntilRowId = emptyUntilRowId;
+                isFrontierAfterMatch = isEmptyAfterMatch;
+            }
+            emptyAfterFrameIndex = afterFrameIndex;
+            emptyAfterRowId = afterRowId;
+            emptyUntilFrameIndex = untilFrameIndex;
+            emptyUntilRowId = untilRowId;
+            isEmptyAfterMatch = isAfterMatch;
+            hasCrossPassCache = true;
         }
 
         private void resetCrossPassCache() {
@@ -420,6 +439,7 @@ public final class FilteredAsOfJoinNoKeyFastRecordCursorFactory extends Abstract
             emptyAfterRowId = -1;
             emptyUntilFrameIndex = -1;
             emptyUntilRowId = -1;
+            frontierUntilFrameIndex = -1;
             hasCrossPassCache = false;
         }
 
@@ -444,11 +464,12 @@ public final class FilteredAsOfJoinNoKeyFastRecordCursorFactory extends Abstract
                         && scaleTimestamp(slaveRecB.getTimestamp(slaveTimestampIndex), slaveTimestampScale) < masterTimestamp - toleranceInterval) {
                     record.hasSlave(false);
                     setPassNoMatch(initialFilteredFrameIndex, initialFilteredRowId + 1);
-                    recordEmptyGap(filteredFrameIndex, filteredRowId, initialFilteredFrameIndex, initialFilteredRowId + 1);
+                    recordEmptyGap(filteredFrameIndex, filteredRowId, initialFilteredFrameIndex, initialFilteredRowId + 1, isEmptyAfterMatch);
                     return true;
                 }
-                if (slaveRecordFilter.getBool(filterRecord)) {
-                    recordEmptyGap(filteredFrameIndex, filteredRowId, initialFilteredFrameIndex, initialFilteredRowId + 1);
+                if (isEmptyAfterMatch || slaveRecordFilter.getBool(filterRecord)) {
+                    isEmptyAfterMatch = true;
+                    recordEmptyGap(filteredFrameIndex, filteredRowId, initialFilteredFrameIndex, initialFilteredRowId + 1, true);
                     return true;
                 }
             }
@@ -458,6 +479,7 @@ public final class FilteredAsOfJoinNoKeyFastRecordCursorFactory extends Abstract
             for (; ; ) {
                 // let's try to move backwards in the slave cursor until we have a match
                 filteredRowId--;
+                boolean isKnownMatch = false;
 
                 if (filteredRowId < currentFrameLo) {
                     // ops, we exhausted this frame, let's try the previous one
@@ -469,7 +491,7 @@ public final class FilteredAsOfJoinNoKeyFastRecordCursorFactory extends Abstract
                         // until we either exhaust the cursor or find a matching record
                         record.hasSlave(false);
                         setPassNoMatch(initialFilteredFrameIndex, initialFilteredRowId + 1);
-                        recordEmptyGap(-1, -1, initialFilteredFrameIndex, initialFilteredRowId + 1);
+                        recordEmptyGap(-1, -1, initialFilteredFrameIndex, initialFilteredRowId + 1, false);
                         return true;
                     }
 
@@ -489,16 +511,16 @@ public final class FilteredAsOfJoinNoKeyFastRecordCursorFactory extends Abstract
                     if (isPosLess(filteredFrameIndex, filteredRowId, globalNoMatchFrameIndex, globalNoMatchRowId)) {
                         record.hasSlave(false);
                         setPassNoMatch(initialFilteredFrameIndex, initialFilteredRowId + 1);
-                        recordEmptyGap(-1, -1, initialFilteredFrameIndex, initialFilteredRowId + 1);
+                        recordEmptyGap(-1, -1, initialFilteredFrameIndex, initialFilteredRowId + 1, false);
                         return true;
                     }
                     if (isPosLess(filteredFrameIndex, filteredRowId, passNoMatchFrameIndex, passNoMatchRowId)) {
                         record.hasSlave(false);
                         setPassNoMatch(initialFilteredFrameIndex, initialFilteredRowId + 1);
                         if (toleranceInterval == Numbers.LONG_NULL) {
-                            recordEmptyGap(-1, -1, initialFilteredFrameIndex, initialFilteredRowId + 1);
+                            recordEmptyGap(-1, -1, initialFilteredFrameIndex, initialFilteredRowId + 1, false);
                         } else {
-                            recordEmptyGap(filteredFrameIndex, filteredRowId, initialFilteredFrameIndex, initialFilteredRowId + 1);
+                            recordEmptyGap(filteredFrameIndex, filteredRowId, initialFilteredFrameIndex, initialFilteredRowId + 1, false);
                         }
                         return true;
                     }
@@ -508,7 +530,7 @@ public final class FilteredAsOfJoinNoKeyFastRecordCursorFactory extends Abstract
                     if (isPosLess(emptyAfterFrameIndex, emptyAfterRowId, passNoMatchFrameIndex, passNoMatchRowId)) {
                         record.hasSlave(false);
                         setPassNoMatch(initialFilteredFrameIndex, initialFilteredRowId + 1);
-                        recordEmptyGap(emptyAfterFrameIndex, emptyAfterRowId, initialFilteredFrameIndex, initialFilteredRowId + 1);
+                        recordEmptyGap(emptyAfterFrameIndex, emptyAfterRowId, initialFilteredFrameIndex, initialFilteredRowId + 1, isEmptyAfterMatch);
                         return true;
                     }
                     if (filteredFrameIndex != emptyAfterFrameIndex) {
@@ -519,6 +541,7 @@ public final class FilteredAsOfJoinNoKeyFastRecordCursorFactory extends Abstract
                         slaveTimeFrameCursor.recordAt(slaveRecB, filteredFrameIndex, emptyAfterRowId);
                     }
                     filteredRowId = emptyAfterRowId;
+                    isKnownMatch = isEmptyAfterMatch;
                     stopUnderRowId = computeFrameStopRow(filteredFrameIndex, filteredRowId);
                 }
 
@@ -527,12 +550,12 @@ public final class FilteredAsOfJoinNoKeyFastRecordCursorFactory extends Abstract
                     // we are past the tolerance interval, no need to traverse the slave cursor any further
                     record.hasSlave(false);
                     setPassNoMatch(initialFilteredFrameIndex, initialFilteredRowId + 1);
-                    recordEmptyGap(filteredFrameIndex, filteredRowId, initialFilteredFrameIndex, initialFilteredRowId + 1);
+                    recordEmptyGap(filteredFrameIndex, filteredRowId, initialFilteredFrameIndex, initialFilteredRowId + 1, isKnownMatch);
                     return true;
                 }
-                if (slaveRecordFilter.getBool(filterRecord)) {
+                if (isKnownMatch || slaveRecordFilter.getBool(filterRecord)) {
                     // we have a match, that's awesome, no need to traverse the slave cursor!
-                    recordEmptyGap(filteredFrameIndex, filteredRowId, initialFilteredFrameIndex, initialFilteredRowId + 1);
+                    recordEmptyGap(filteredFrameIndex, filteredRowId, initialFilteredFrameIndex, initialFilteredRowId + 1, true);
                     return true;
                 }
             }

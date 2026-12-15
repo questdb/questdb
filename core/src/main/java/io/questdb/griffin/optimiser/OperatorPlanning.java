@@ -258,6 +258,26 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
+     * Whether the cursor of the join finds its row count only by reading its rows: a step other than an ASOF or LT join,
+     * which emits one row for each master row, or a CROSS join without a filter over its slave.
+     */
+    private static boolean isSizeUnknown(JoinPlan join) {
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        for (int i = 1, n = ordered.size(); i < n; i++) {
+            final JoinInput step = ordered.getQuick(i);
+            final boolean isSizeKnown = switch (step.getJoinType()) {
+                case ASOF, LT -> true;
+                case CROSS -> !hasFilter(step.getInput());
+                default -> false;
+            };
+            if (!isSizeKnown || step.getPostJoinFilter() != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Whether a sort by the column of the output may run as a long top-K over the map of a GROUP BY: the column is a
      * LONG or a TIMESTAMP.
      */
@@ -292,6 +312,20 @@ final class OperatorPlanning implements Mutable {
                             && LogicalPlans.isStableWithinExecution(residual);
             case null, default -> false;
         };
+    }
+
+    /**
+     * Whether a step of the join may emit its rows in another order than its master's, see
+     * {@link JoinInput#isMasterOrderLost}.
+     */
+    static boolean isMasterOrderLost(JoinPlan join) {
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        for (int i = 1, n = ordered.size(); i < n; i++) {
+            if (ordered.getQuick(i).isMasterOrderLost()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -909,6 +943,8 @@ final class OperatorPlanning implements Mutable {
                 && (factory == PlanToFactoryRules.AggregateFactory.GROUP_BY || factory == PlanToFactoryRules.AggregateFactory.COUNT)) {
             final HashJoinAggregation hashJoin = hashJoinPlanning.plan(aggregate);
             if (hashJoin != null) {
+                planFrameRead(hashJoin.getProbeInput());
+                planFrameRead(hashJoin.getBuildInput());
                 aggregate.setHashJoin(hashJoin);
                 return;
             }
@@ -995,6 +1031,19 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
+     * Makes the table scan of an input of a fused hash join read page frames where it reads a symbol index, as
+     * {@link HashJoinAggregationPlanning} chose, and decides how its filter runs over them.
+     */
+    private void planFrameRead(LogicalPlan input) {
+        if (input instanceof FilterPlan filter && HashJoinAggregationPlanning.isIndexRead(input)) {
+            final ScanPlan scan = (ScanPlan) filter.getChild();
+            scan.readFrames();
+            ParquetPushdownPlanning.plan(scan, context.isParquetRowGroupPruningEnabled());
+            planFilter(filter);
+        }
+    }
+
+    /**
      * Decides how a LATEST BY that does not scan a table reads its base: by row id when the base offers it, else twice,
      * the latest row of each key and then the rows at their positions, from a copy of rows a stream GROUP BY would
      * compute again, see {@link RowCopyPlanning#copyInput}. The light one that takes the last row of a key as its
@@ -1035,11 +1084,8 @@ final class OperatorPlanning implements Mutable {
         if (!LogicalPlans.hasSortUnderStableProjects(limited)) {
             if (isInputLimit(limited)) {
                 limit.setApplication(LimitPlan.Application.INPUT);
-            } else if (PlanToFactoryRules.masterSuffixScan(limit) != null) {
-                limit.setApplication(LimitPlan.Application.MASTER_SUFFIX);
-                readMasterSuffixOrder(PlanToFactoryRules.masterSuffixJoin(limit));
             } else {
-                limit.setApplication(LimitPlan.Application.OPERATOR);
+                limit.setApplication(planMasterSuffix(limit) ? LimitPlan.Application.MASTER_SUFFIX : LimitPlan.Application.OPERATOR);
             }
             return;
         }
@@ -1051,9 +1097,10 @@ final class OperatorPlanning implements Mutable {
         final SortPlan.Algorithm deliveredAlgorithm = deliveredSortAlgorithm(sort, isTimestampRequired, proof);
         final boolean isInputLimit = isInputLimit(input);
         if (isInputLimit || deliveredAlgorithm != null) {
-            limit.setApplication(isInputLimit ? LimitPlan.Application.INPUT : LimitPlan.Application.OPERATOR);
             proof.pinIf(deliveredAlgorithm != null);
             sort.setAlgorithm(deliveredAlgorithm != null ? deliveredAlgorithm : sortAlgorithm(input));
+            limit.setApplication(isInputLimit ? LimitPlan.Application.INPUT
+                    : planMasterSuffix(limit) ? LimitPlan.Application.MASTER_SUFFIX : LimitPlan.Application.OPERATOR);
             return;
         }
         final BoundExpression lo = limit.getLo();
@@ -1204,6 +1251,52 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
+     * Decides whether the LIMIT reads the last rows of the join under it from a growing suffix of the join's master
+     * rows, see {@link LimitPlan.Application#MASTER_SUFFIX}, and has the master scan return them, see
+     * {@link ScanPlan#readMasterSuffix}: from its parallel filter, which counts the rows of an UNNEST step as it
+     * filters, see {@link ScanPlan#getCountedUnnest}, or from its page frames, read last one first. The
+     * filter of a join that emits a row for each master row stops by itself at the plain count order planning gave it,
+     * so the LIMIT applies over that join as over any input. The LIMIT reads the rows of each master row together, in
+     * master order, from every step of the join, so it fixes the master side of every light INNER hash join step. Over a
+     * master without a filter it does so only where the join tells its row count by reading its rows alone, see
+     * {@link #isSizeUnknown}, and where no step would hash the master otherwise, see
+     * {@link JoinOperatorPlanning#isBuildSideKept}: hashing the larger input costs more than the scan of the master saves.
+     */
+    private boolean planMasterSuffix(LimitPlan limit) {
+        final JoinPlan join = PlanToFactoryRules.masterSuffixJoin(limit);
+        final ScanPlan scan = join == null ? null : PlanToFactoryRules.masterSuffixScan(limit);
+        if (scan == null) {
+            return false;
+        }
+        final boolean isPlainLimit = limit.getHi() == null && scan.getLimitLo() == limit.getLo() && LogicalPlans.isMasterRowPreserved(join);
+        final FilterPlan.Algorithm filter = scan.getResidualAlgorithm();
+        final boolean isPageFrames = scan.getAccessPath() == ScanPlan.AccessPath.PAGE_FRAMES && !scan.getTableToken().isLiveView()
+                && !scan.isUpdate() && !scan.isSequencedUpdate() && !OrderPlanning.isPastFilterCapacity(limit, configuration);
+        final OrderProof proof = this.proof.open();
+        final boolean isOrdered = !isMasterOrderLost(join);
+        proof.addSteps(join, join.getOrderedInputs().size());
+        final boolean isSuffixRead;
+        if (filter != null && filter.isParallel()) {
+            isSuffixRead = isOrdered && !isPlainLimit && (isPageFrames || scan.getLimitLo() == limit.getLo() && limit.getHi() == null);
+            if (!isSuffixRead && !isPlainLimit) {
+                scan.readMasterSuffix(null, null);
+            }
+        } else if (filter == FilterPlan.Algorithm.SERIAL) {
+            isSuffixRead = isOrdered && isPageFrames && LogicalPlans.isStableWithinExecution(scan.getResidual());
+        } else {
+            isSuffixRead = isOrdered && isPageFrames && filter != FilterPlan.Algorithm.FOLDED_FALSE && isSizeUnknown(join)
+                    && joinPlanning.isBuildSideKept(proof);
+            if (isSuffixRead) {
+                joinPlanning.keepBuildSides(proof);
+            }
+        }
+        if (proof.pinIf(isSuffixRead)) {
+            scan.readMasterSuffix(limit, PlanToFactoryRules.countedUnnest(join, scan));
+        }
+        return isSuffixRead;
+    }
+
+    /**
      * Decides whether the GROUP BY streams, see {@link AggregatePlan#getStreamKeyIndex()}, and records it. A GROUP BY
      * keeps its map when its consumer bounds a sort by one LONG column, or a TIMESTAMP column other than the stream
      * key, by a top-K count: the long top-K of the map scans the map in place. It keeps its map too when the order of its
@@ -1301,20 +1394,6 @@ final class OperatorPlanning implements Mutable {
             return AggregatePlan.Algorithm.PARALLEL;
         }
         return isStolenFilter(base, FilterConsumer.FRAME_REDUCER) ? AggregatePlan.Algorithm.PARALLEL_STOLEN_FILTER : AggregatePlan.Algorithm.SERIAL;
-    }
-
-    /**
-     * A MASTER_SUFFIX LIMIT whose master's parallel filter returns the last rows of the master reads the rows of each
-     * master row together, in master order, from every step of the join, so it fixes the master side of every light
-     * INNER hash join step.
-     */
-    private void readMasterSuffixOrder(JoinPlan join) {
-        final ObjList<JoinInput> ordered = join.getOrderedInputs();
-        if (PhysicalProperties.implementsLimit(ordered.getQuick(0).getInput()) != PhysicalProperties.Capability.NO) {
-            final OrderProof proof = this.proof.open();
-            proof.addSteps(join, ordered.size());
-            proof.pin();
-        }
     }
 
     /**

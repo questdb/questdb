@@ -608,19 +608,20 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
 
     @Test
     public void testShapesWithoutFanOutLimit() throws Exception {
-        // A filter after UNNEST, an INNER join or a second UNNEST drop rows that the scan cannot count, and a
-        // random array may change between two reads of a row. The filter of t takes no LIMIT then.
+        // A filter after UNNEST, an INNER join or a second UNNEST drop rows that the scan cannot count, so the LIMIT
+        // starts with the last rows of the filter of t and goes on to older ones. A RIGHT join and a random array,
+        // which may change between two reads of a row, have the filter return every row.
         assertMemoryLeak(() -> {
             createTable();
             createZipTable();
             execute("CREATE TABLE w (k INT)");
             execute("INSERT INTO w VALUES (5)");
-            assertNoScanLimit(
+            assertLastRows(
                     SQL + " AND u.val > 5.6 LIMIT -2",
                     HEADER + "7\t7.5\n8\t8.0\n"
             );
             // the last rows of ta unnest into the LIMIT rows, but only row 5 matches w
-            assertNoScanLimit(
+            assertLastRows(
                     "SELECT t.id, u.val FROM ta t, UNNEST(t.arr) u(val) JOIN w ON w.k = t.id WHERE t.x > 1 LIMIT -2",
                     HEADER + "5\t5.5\n5\t5.75\n"
             );
@@ -630,7 +631,7 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                     HEADER
             );
             // only row 1 of tz holds elements in both arrays, and each array holds elements in a later row
-            assertNoScanLimit(
+            assertLastRows(
                     "SELECT t.id, u.a, v.b FROM tz t, UNNEST(t.a) u(a), UNNEST(t.b) v(b) WHERE t.x > 1 LIMIT -1",
                     "id\ta\tb\n1\t1.0\t1.75\n"
             );
@@ -671,20 +672,18 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
     @Test
     public void testUnnestOfJoinedColumns() throws Exception {
         // The scan counts the rows of UNNEST on its own rows, ahead of the joins between the two. So it takes no
-        // fan-out limit when UNNEST reads a column that a join adds, or an expression whose columns the code
-        // generator does not follow, such as an array slice. With no join in between, UNNEST reads the rows of
-        // the scan, whatever its expression.
+        // fan-out limit when UNNEST reads a column that a join adds.
         assertMemoryLeak(() -> {
             createTable();
             execute("CREATE TABLE w (k INT, warr DOUBLE[])");
             execute("INSERT INTO w VALUES (7, ARRAY[70.0, 70.5]), (8, ARRAY[]::DOUBLE[])");
             // rows 7 and 8 match w, and only the array of row 7 holds elements
-            assertNoScanLimit(
+            assertLastRows(
                     "SELECT t.id, u.val FROM ta t LEFT JOIN w ON w.k = t.id CROSS JOIN UNNEST(w.warr) u(val) WHERE t.x > 1 LIMIT -1",
                     HEADER + "7\t70.5\n"
             );
             // the slice keeps the first two elements of each array
-            assertNoScanLimit(
+            assertFanOutLimit(
                     "SELECT t.id, u.val FROM ta t LEFT JOIN w ON w.k = t.id CROSS JOIN UNNEST(t.arr[1:3]) u(val) WHERE t.x > 1 LIMIT -3",
                     HEADER + "7\t7.0\n7\t7.5\n8\t8.0\n"
             );
@@ -702,9 +701,9 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
 
     @Test
     public void testUnnestExpressionsBehindJoin() throws Exception {
-        // The code generator follows functions, operators, constants and bind variables to the columns that
-        // an UNNEST expression behind a join reads. w holds one row per key, so the LEFT join keeps the rows
-        // of ta one for one.
+        // The planner follows functions, operators, constants and bind variables to the columns that an UNNEST
+        // expression behind a join reads. w holds one row per key, so the LEFT join keeps the rows of ta one for
+        // one.
         assertMemoryLeak(() -> {
             createTable();
             execute("CREATE TABLE w (k INT, warr DOUBLE[])");
@@ -735,16 +734,16 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                     "SELECT t.id, u.val " + from + "UNNEST(CASE WHEN t.x > 9 THEN t.arr ELSE t.arr * 10.0 END) u(val) WHERE t.x > 1 LIMIT -4",
                     HEADER + "5\t57.5\n7\t7.0\n7\t7.5\n8\t8.0\n"
             );
-            assertNoScanLimit(
+            assertLastRows(
                     "SELECT t.id, u.val " + from + "UNNEST(w.warr * 2.0) u(val) WHERE t.x > 1 LIMIT -1",
                     HEADER + "7\t141.0\n"
             );
             // the joined array of row 7 runs to 140.5, and that of row 8 is empty
-            assertNoScanLimit(
+            assertLastRows(
                     "SELECT t.id, u.val " + from + "UNNEST(array_cum_sum(w.warr)) u(val) WHERE t.x > 1 LIMIT -1",
                     HEADER + "7\t140.5\n"
             );
-            assertNoScanLimit(
+            assertLastRows(
                     "SELECT t.id, u.val " + from + "UNNEST(CASE WHEN t.x > 9 THEN w.warr ELSE t.arr END) u(val) WHERE t.x > 1 LIMIT -2",
                     HEADER + "7\t70.0\n7\t70.5\n"
             );
@@ -872,7 +871,11 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                         } else {
                             assertQuery(SQL + " LIMIT -2")
                                     .noLeakCheck()
-                                    .assertsPlanNotContaining("limit:");
+                                    .assertsPlanContaining("""
+                                            Filter filter: 1<x
+                                                            Last Rows
+                                                              limit: 2
+                                            """);
                         }
                     }
                 }
@@ -902,6 +905,18 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
         assertFanOutLimit(sql + " LIMIT -3", header + "1\t1\n1\t2\n3\t3\n");
         assertFanOutLimit(sql + " LIMIT -4", header + "1\t1\n1\t2\n3\t3\n");
         assertRowsWithHeader(sql + " LIMIT 2", header + "1\t1\n1\t2\n");
+    }
+
+    // the filter of t counts its own rows for the LIMIT, scanning backward, and the query returns the expected rows
+    private void assertLastRows(String sql, String expected) throws Exception {
+        assertQuery(sql)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .sizeMayVary()
+                .withPlanContaining(" limit: ", "Row backward scan")
+                .withPlanNotContaining("fan-out limit:")
+                .returns(expected);
     }
 
     private void assertLimits(String sql) throws Exception {

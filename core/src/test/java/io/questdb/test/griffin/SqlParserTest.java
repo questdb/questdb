@@ -1086,13 +1086,14 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             SelectedRecord
-                                Filter filter: (ty.a=1 or ty.b=2)
-                                    Hash Left Outer Join Light
-                                      condition: yid=xid
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: x
-                                        Hash
+                                Hash Join Light
+                                  condition: yid=xid
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
+                                    Hash
+                                        Async JIT Filter workers: 1
+                                          filter: (a=1 or b=2)
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: y
@@ -1119,13 +1120,14 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             SelectedRecord
-                                Filter filter: (ty.a=1 or ty.b=2)
-                                    Hash Full Outer Join Light
-                                      condition: yid=xid
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: x
-                                        Hash
+                                Hash Right Outer Join Light
+                                  condition: yid=xid
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: x
+                                    Hash
+                                        Async JIT Filter workers: 1
+                                          filter: (a=1 or b=2)
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: y
@@ -1160,36 +1162,34 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             SelectedRecord
-                                Filter filter: (tx.a=1 or tx.b=2)
-                                    Hash Right Outer Join Light
-                                      condition: yid=xid
-                                        Async JIT Filter workers: 1
-                                          filter: (a=1 or b=2)
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: x
-                                        Hash
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: y
+                                Hash Join Light
+                                  condition: yid=xid
+                                    Async JIT Filter workers: 1
+                                      filter: (a=1 or b=2)
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: x
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: y
                             """);
             assertColumnNames("select tx.a, tx.b from x as tx right join y as ty on xid = yid where tx.a = 1 or tx.b=2", "a", "b");
             assertQuery("select tx.a, tx.b from x as tx full join y as ty on xid = yid where tx.a = 1 or tx.b=2")
                     .noLeakCheck()
                     .assertsPlan("""
                             SelectedRecord
-                                Filter filter: (tx.a=1 or tx.b=2)
-                                    Hash Full Outer Join Light
-                                      condition: yid=xid
-                                        Async JIT Filter workers: 1
-                                          filter: (a=1 or b=2)
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: x
-                                        Hash
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: y
+                                Hash Left Outer Join Light
+                                  condition: yid=xid
+                                    Async JIT Filter workers: 1
+                                      filter: (a=1 or b=2)
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: x
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: y
                             """);
             assertColumnNames("select tx.a, tx.b from x as tx full join y as ty on xid = yid where tx.a = 1 or tx.b=2", "a", "b");
         });
@@ -6505,20 +6505,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noRandomAccess()
                     .withPlan("""
                             SelectedRecord
-                                Filter filter: 100=c.customerId
-                                    Hash Right Outer Join Light
-                                      condition: o.customerId=c.customerId
+                                Hash Join Light
+                                  condition: o.customerId=c.customerId
+                                    Async JIT Filter workers: 1
+                                      filter: 100=customerId
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: customers
+                                    Hash
                                         Async JIT Filter workers: 1
-                                          filter: 100=customerId
+                                          filter: customerId=100
                                             PageFrame
                                                 Row forward scan
-                                                Frame forward scan on: customers
-                                        Hash
-                                            Async JIT Filter workers: 1
-                                              filter: customerId=100
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: orders
+                                                Frame forward scan on: orders
                             """)
                     .returns("customerId\tcustomerId1\n");
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
@@ -6526,20 +6525,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noRandomAccess()
                     .withPlan("""
                             SelectedRecord
-                                Filter filter: 100=c.customerId
-                                    Hash Full Outer Join Light
-                                      condition: o.customerId=c.customerId
+                                Hash Left Outer Join Light
+                                  condition: o.customerId=c.customerId
+                                    Async JIT Filter workers: 1
+                                      filter: 100=customerId
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: customers
+                                    Hash
                                         Async JIT Filter workers: 1
-                                          filter: 100=customerId
+                                          filter: customerId=100
                                             PageFrame
                                                 Row forward scan
-                                                Frame forward scan on: customers
-                                        Hash
-                                            Async JIT Filter workers: 1
-                                              filter: customerId=100
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: orders
+                                                Frame forward scan on: orders
                             """)
                     .returns("customerId\tcustomerId1\n");
         });
@@ -6578,20 +6576,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noRandomAccess()
                     .withPlan("""
                             SelectedRecord
-                                Filter filter: c.customerId=100
-                                    Hash Right Outer Join Light
-                                      condition: o.customerId=c.customerId
+                                Hash Join Light
+                                  condition: o.customerId=c.customerId
+                                    Async JIT Filter workers: 1
+                                      filter: customerId=100
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: customers
+                                    Hash
                                         Async JIT Filter workers: 1
                                           filter: customerId=100
                                             PageFrame
                                                 Row forward scan
-                                                Frame forward scan on: customers
-                                        Hash
-                                            Async JIT Filter workers: 1
-                                              filter: customerId=100
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: orders
+                                                Frame forward scan on: orders
                             """)
                     .returns("customerId\tcustomerId1\n");
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
@@ -6599,20 +6596,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noRandomAccess()
                     .withPlan("""
                             SelectedRecord
-                                Filter filter: c.customerId=100
-                                    Hash Full Outer Join Light
-                                      condition: o.customerId=c.customerId
+                                Hash Left Outer Join Light
+                                  condition: o.customerId=c.customerId
+                                    Async JIT Filter workers: 1
+                                      filter: customerId=100
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: customers
+                                    Hash
                                         Async JIT Filter workers: 1
                                           filter: customerId=100
                                             PageFrame
                                                 Row forward scan
-                                                Frame forward scan on: customers
-                                        Hash
-                                            Async JIT Filter workers: 1
-                                              filter: customerId=100
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: orders
+                                                Frame forward scan on: orders
                             """)
                     .returns("customerId\tcustomerId1\n");
         });
@@ -6668,20 +6664,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noRandomAccess()
                     .withPlan("""
                             SelectedRecord
-                                Filter filter: c.customerId=100
-                                    Hash Right Outer Join Light
-                                      condition: customerId=c.customerId
+                                Hash Join Light
+                                  condition: customerId=c.customerId
+                                    Async JIT Filter workers: 1
+                                      filter: customerId=100
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: customers
+                                    Hash
                                         Async JIT Filter workers: 1
-                                          filter: customerId=100
+                                          filter: (x=10 and customerId=100)
                                             PageFrame
                                                 Row forward scan
-                                                Frame forward scan on: customers
-                                        Hash
-                                            Async JIT Filter workers: 1
-                                              filter: (x=10 and customerId=100)
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: orders
+                                                Frame forward scan on: orders
                             """)
                     .returns("customerId\tcustomerId1\tx\n");
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
@@ -6689,20 +6684,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noRandomAccess()
                     .withPlan("""
                             SelectedRecord
-                                Filter filter: c.customerId=100
-                                    Hash Full Outer Join Light
-                                      condition: customerId=c.customerId
+                                Hash Left Outer Join Light
+                                  condition: customerId=c.customerId
+                                    Async JIT Filter workers: 1
+                                      filter: customerId=100
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: customers
+                                    Hash
                                         Async JIT Filter workers: 1
-                                          filter: customerId=100
+                                          filter: (x=10 and customerId=100)
                                             PageFrame
                                                 Row forward scan
-                                                Frame forward scan on: customers
-                                        Hash
-                                            Async JIT Filter workers: 1
-                                              filter: (x=10 and customerId=100)
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: orders
+                                                Frame forward scan on: orders
                             """)
                     .returns("customerId\tcustomerId1\tx\n");
         });
@@ -6744,23 +6738,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noRandomAccess()
                     .withPlan("""
                             SelectedRecord
-                                Filter filter: c.customerId=100
-                                    Hash Right Outer Join
-                                      condition: customerId=c.customerId
-                                        Async JIT Filter workers: 1
-                                          filter: customerId=100
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: customers
-                                        Hash
-                                            Filter filter: (x=10 and customerId=100)
-                                                Union
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: orders
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: orders
+                                Hash Join
+                                  condition: customerId=c.customerId
+                                    Async JIT Filter workers: 1
+                                      filter: customerId=100
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: customers
+                                    Hash
+                                        Filter filter: (x=10 and customerId=100)
+                                            Union
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: orders
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: orders
                             """)
                     .returns("customerId\tcustomerId1\tx\n");
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
@@ -6768,23 +6761,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noRandomAccess()
                     .withPlan("""
                             SelectedRecord
-                                Filter filter: c.customerId=100
-                                    Hash Full Outer Join
-                                      condition: customerId=c.customerId
-                                        Async JIT Filter workers: 1
-                                          filter: customerId=100
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: customers
-                                        Hash
-                                            Filter filter: (x=10 and customerId=100)
-                                                Union
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: orders
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: orders
+                                Hash Left Outer Join
+                                  condition: customerId=c.customerId
+                                    Async JIT Filter workers: 1
+                                      filter: customerId=100
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: customers
+                                    Hash
+                                        Filter filter: (x=10 and customerId=100)
+                                            Union
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: orders
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: orders
                             """)
                     .returns("customerId\tcustomerId1\tx\n");
         });
@@ -6846,36 +6838,34 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .withPlan("""
                             Union All
                                 SelectedRecord
-                                    Filter filter: c.customerId=100
-                                        Hash Right Outer Join Light
-                                          condition: customerId=c.customerId
-                                            Async JIT Filter workers: 1
-                                              filter: customerId=100
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: customers
-                                            Hash
-                                                SelectedRecord
-                                                    Async JIT Filter workers: 1
-                                                      filter: (x=10 and customerId=100)
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: orders
-                                SelectedRecord
-                                    Filter filter: c.customerId=100
-                                        Hash Right Outer Join Light
-                                          condition: o.customerId=c.customerId
-                                            Async JIT Filter workers: 1
-                                              filter: customerId=100
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: customers
-                                            Hash
+                                    Hash Join Light
+                                      condition: customerId=c.customerId
+                                        Async JIT Filter workers: 1
+                                          filter: customerId=100
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: customers
+                                        Hash
+                                            SelectedRecord
                                                 Async JIT Filter workers: 1
-                                                  filter: customerId=100
+                                                  filter: (x=10 and customerId=100)
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: orders
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: o.customerId=c.customerId
+                                        Async JIT Filter workers: 1
+                                          filter: customerId=100
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: customers
+                                        Hash
+                                            Async JIT Filter workers: 1
+                                              filter: customerId=100
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: orders
                             """)
                     .returns("customerId\n");
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
@@ -6884,36 +6874,34 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .withPlan("""
                             Union All
                                 SelectedRecord
-                                    Filter filter: c.customerId=100
-                                        Hash Full Outer Join Light
-                                          condition: customerId=c.customerId
-                                            Async JIT Filter workers: 1
-                                              filter: customerId=100
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: customers
-                                            Hash
-                                                SelectedRecord
-                                                    Async JIT Filter workers: 1
-                                                      filter: (x=10 and customerId=100)
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: orders
-                                SelectedRecord
-                                    Filter filter: c.customerId=100
-                                        Hash Full Outer Join Light
-                                          condition: o.customerId=c.customerId
-                                            Async JIT Filter workers: 1
-                                              filter: customerId=100
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: customers
-                                            Hash
+                                    Hash Left Outer Join Light
+                                      condition: customerId=c.customerId
+                                        Async JIT Filter workers: 1
+                                          filter: customerId=100
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: customers
+                                        Hash
+                                            SelectedRecord
                                                 Async JIT Filter workers: 1
-                                                  filter: customerId=100
+                                                  filter: (x=10 and customerId=100)
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: orders
+                                SelectedRecord
+                                    Hash Left Outer Join Light
+                                      condition: o.customerId=c.customerId
+                                        Async JIT Filter workers: 1
+                                          filter: customerId=100
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: customers
+                                        Hash
+                                            Async JIT Filter workers: 1
+                                              filter: customerId=100
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: orders
                             """)
                     .returns("customerId\n");
         });
@@ -7469,23 +7457,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             Encode sort
                               keys: [customerId]
                                 SelectedRecord
-                                    Filter filter: (400<c.customerId and c.customerId<1200 and 1<c.count)
-                                        Hash Right Outer Join Light
-                                          condition: o.customerId=c.customerId
-                                            Filter filter: 1<count
-                                                Async JIT Group By workers: 1
-                                                  keys: [customerId,customerName]
-                                                  values: [count(*)]
-                                                  filter: (400<customerId and customerId<1200)
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: customers
-                                            Hash
-                                                Async JIT Filter workers: 1
-                                                  filter: orderId=null
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: orders
+                                    Hash Join Light
+                                      condition: o.customerId=c.customerId
+                                        Filter filter: 1<count
+                                            Async JIT Group By workers: 1
+                                              keys: [customerId,customerName]
+                                              values: [count(*)]
+                                              filter: (400<customerId and customerId<1200)
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: customers
+                                        Hash
+                                            Async JIT Filter workers: 1
+                                              filter: orderId=null
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: orders
                             """)
                     .returns("customerId\tcustomerName\tcount\torderId\tcustomerId1\n");
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
@@ -7494,8 +7481,8 @@ public class SqlParserTest extends AbstractSqlParserTest {
                             Encode sort
                               keys: [customerId]
                                 SelectedRecord
-                                    Filter filter: (o.orderId=null and 400<c.customerId and c.customerId<1200 and 1<c.count)
-                                        Hash Full Outer Join Light
+                                    Filter filter: o.orderId=null
+                                        Hash Left Outer Join Light
                                           condition: o.customerId=c.customerId
                                             Filter filter: 1<count
                                                 Async JIT Group By workers: 1
@@ -9766,23 +9753,22 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                         Filter filter: (nspname !~ ^pg_ and nspname!='information_schema')
                                             GenericRecord
                                         Hash
-                                            Filter filter: (c.relname ~ quickstart-events2 and c.relkind=r)
-                                                Hash Right Outer Join
-                                                  condition: dn.oid=dc.relnamespace
-                                                  filter: dn.nspname='pg_catalog'
-                                                    Hash Right Outer Join
-                                                      condition: dc.oid=d.classoid
-                                                      filter: dc.relname='pg_class'
-                                                        Hash Right Outer Join Light
-                                                          condition: d.objoid=c.oid
-                                                          filter: d.objsubid=0
-                                                            Filter filter: (relname ~ quickstart-events2 and relkind=r)
-                                                                pg_class
-                                                            Hash
-                                                                Empty table
-                                                        Hash
+                                            Hash Join
+                                              condition: dn.oid=dc.relnamespace
+                                                Hash Join
+                                                  condition: dc.oid=d.classoid
+                                                    Hash Join Light
+                                                      condition: d.objoid=c.oid
+                                                        Filter filter: (relname ~ quickstart-events2 and relkind=r)
                                                             pg_class
+                                                        Hash
+                                                            Filter filter: objsubid=0
+                                                                Empty table
                                                     Hash
+                                                        Filter filter: relname='pg_class'
+                                                            pg_class
+                                                Hash
+                                                    Filter filter: nspname='pg_catalog'
                                                         GenericRecord
                             """)
                     .returns("TABLE_CAT\tTABLE_SCHEM\tTABLE_NAME\tTABLE_TYPE\tREMARKS\tTYPE_CAT\tTYPE_SCHEM\tTYPE_NAME\tSELF_REFERENCING_COL_NAME\tREF_GENERATION\n");
@@ -9798,24 +9784,23 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                         Filter filter: (nspname !~ ^pg_ and nspname!='information_schema')
                                             GenericRecord
                                         Hash
-                                            Filter filter: (c.relname ~ quickstart-events2 and c.relkind=r)
-                                                Hash Full Outer Join
-                                                  condition: dn.oid=dc.relnamespace
-                                                  filter: dn.nspname='pg_catalog'
-                                                    Hash Full Outer Join
-                                                      condition: dc.oid=d.classoid
-                                                      filter: dc.relname='pg_class'
-                                                        Hash Full Outer Join Light
-                                                          condition: d.objoid=c.oid
-                                                          filter: d.objsubid=0
-                                                            Filter filter: (relname ~ quickstart-events2 and relkind=r)
-                                                                pg_class
-                                                            Hash
-                                                                Empty table
-                                                        Hash
+                                            Hash Left Outer Join
+                                              condition: dn.oid=dc.relnamespace
+                                              filter: dn.nspname='pg_catalog'
+                                                Hash Left Outer Join
+                                                  condition: dc.oid=d.classoid
+                                                  filter: dc.relname='pg_class'
+                                                    Hash Left Outer Join Light
+                                                      condition: d.objoid=c.oid
+                                                      filter: d.objsubid=0
+                                                        Filter filter: (relname ~ quickstart-events2 and relkind=r)
                                                             pg_class
+                                                        Hash
+                                                            Empty table
                                                     Hash
-                                                        GenericRecord
+                                                        pg_class
+                                                Hash
+                                                    GenericRecord
                             """)
                     .returns("TABLE_CAT\tTABLE_SCHEM\tTABLE_NAME\tTABLE_TYPE\tREMARKS\tTYPE_CAT\tTYPE_SCHEM\tTYPE_NAME\tSELF_REFERENCING_COL_NAME\tREF_GENERATION\n");
         });
@@ -10354,14 +10339,14 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noRandomAccess()
                     .withPlan("""
                             SelectedRecord
-                                Filter filter: 20<b.m
-                                    Hash Left Outer Join Light
-                                      condition: b.id=a.id
-                                      filter: b.c=2
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: a
-                                        Hash
+                                Hash Join Light
+                                  condition: b.id=a.id
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: a
+                                    Hash
+                                        Async JIT Filter workers: 1
+                                          filter: (c=2 and 20<m)
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: b
@@ -10391,14 +10376,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noRandomAccess()
                     .withPlan("""
                             SelectedRecord
-                                Filter filter: 20<b.m
-                                    Hash Full Outer Join Light
-                                      condition: b.id=a.id
-                                      filter: b.c=2
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: a
-                                        Hash
+                                Hash Right Outer Join Light
+                                  condition: b.id=a.id
+                                  filter: b.c=2
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: a
+                                    Hash
+                                        Async JIT Filter workers: 1
+                                          filter: 20<m
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: b
@@ -10440,14 +10426,14 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noRandomAccess()
                     .withPlan("""
                             SelectedRecord
-                                Filter filter: 20<b.m
-                                    Hash Left Outer Join Light
-                                      condition: b.id=a.id
-                                      filter: (b.c=2 or b.c=10)
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: a
-                                        Hash
+                                Hash Join Light
+                                  condition: b.id=a.id
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: a
+                                    Hash
+                                        Async JIT Filter workers: 1
+                                          filter: ((c=2 or c=10) and 20<m)
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: b
@@ -10477,14 +10463,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noRandomAccess()
                     .withPlan("""
                             SelectedRecord
-                                Filter filter: 20<b.m
-                                    Hash Full Outer Join Light
-                                      condition: b.id=a.id
-                                      filter: (b.c=2 or b.c=10)
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: a
-                                        Hash
+                                Hash Right Outer Join Light
+                                  condition: b.id=a.id
+                                  filter: (b.c=2 or b.c=10)
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: a
+                                    Hash
+                                        Async JIT Filter workers: 1
+                                          filter: 20<m
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: b
@@ -10504,14 +10491,14 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noRandomAccess()
                     .withPlan("""
                             SelectedRecord
-                                Filter filter: 20<b.m
-                                    Hash Left Outer Join Light
-                                      condition: b.id=a.id
-                                      filter: 0<b.c
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: a
-                                        Hash
+                                Hash Join Light
+                                  condition: b.id=a.id
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: a
+                                    Hash
+                                        Async JIT Filter workers: 1
+                                          filter: (0<c and 20<m)
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: b
@@ -10541,14 +10528,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noRandomAccess()
                     .withPlan("""
                             SelectedRecord
-                                Filter filter: 20<b.m
-                                    Hash Full Outer Join Light
-                                      condition: b.id=a.id
-                                      filter: 0<b.c
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: a
-                                        Hash
+                                Hash Right Outer Join Light
+                                  condition: b.id=a.id
+                                  filter: 0<b.c
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: a
+                                    Hash
+                                        Async JIT Filter workers: 1
+                                          filter: 20<m
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: b
@@ -11228,21 +11216,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noRandomAccess()
                     .withPlan("""
                             SelectedRecord
-                                Filter filter: 100=c.cid
-                                    Hash Right Outer Join Light
-                                      condition: o.customerId=c.cid
-                                        SelectedRecord
-                                            Async JIT Filter workers: 1
-                                              filter: 100=customerId
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: customers
-                                        Hash
-                                            Async JIT Filter workers: 1
-                                              filter: customerId=100
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: orders
+                                Hash Join Light
+                                  condition: o.customerId=c.cid
+                                    SelectedRecord
+                                        Async JIT Filter workers: 1
+                                          filter: 100=customerId
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: customers
+                                    Hash
+                                        Async JIT Filter workers: 1
+                                          filter: customerId=100
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: orders
                             """)
                     .returns("customerId\n");
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "full"))
@@ -11250,21 +11237,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noRandomAccess()
                     .withPlan("""
                             SelectedRecord
-                                Filter filter: 100=c.cid
-                                    Hash Full Outer Join Light
-                                      condition: o.customerId=c.cid
-                                        SelectedRecord
-                                            Async JIT Filter workers: 1
-                                              filter: 100=customerId
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: customers
-                                        Hash
-                                            Async JIT Filter workers: 1
-                                              filter: customerId=100
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: orders
+                                Hash Left Outer Join Light
+                                  condition: o.customerId=c.cid
+                                    SelectedRecord
+                                        Async JIT Filter workers: 1
+                                          filter: 100=customerId
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: customers
+                                    Hash
+                                        Async JIT Filter workers: 1
+                                          filter: customerId=100
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: orders
                             """)
                     .returns("customerId\n");
         });
@@ -11456,21 +11442,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .withPlan("""
                             Limit value: 10 skip-rows-max: 0 take-rows-max: 10
                                 SelectedRecord
-                                    Filter filter: ord.customerId!=null
-                                        Hash Left Outer Join Light
-                                          condition: ord.customerId=cust.customerId
-                                            Async Filter workers: 1
-                                              filter: name ~ X
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: customers
-                                            Hash
-                                                SelectedRecord
-                                                    Async JIT Filter workers: 1
-                                                      filter: 100<amount
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: orders
+                                    Hash Join Light
+                                      condition: ord.customerId=cust.customerId
+                                        Async Filter workers: 1
+                                          filter: name ~ X
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: customers
+                                        Hash
+                                            SelectedRecord
+                                                Async JIT Filter workers: 1
+                                                  filter: (100<amount and customerId!=null)
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: orders
                             """)
                     .returns("customerId\tname\tcustomerId1\n");
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
@@ -11501,21 +11486,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .withPlan("""
                             Limit value: 10 skip-rows-max: 0 take-rows-max: 10
                                 SelectedRecord
-                                    Filter filter: ord.customerId!=null
-                                        Hash Full Outer Join Light
-                                          condition: ord.customerId=cust.customerId
-                                            Async Filter workers: 1
-                                              filter: name ~ X
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: customers
-                                            Hash
-                                                SelectedRecord
-                                                    Async JIT Filter workers: 1
-                                                      filter: 100<amount
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: orders
+                                    Hash Right Outer Join Light
+                                      condition: ord.customerId=cust.customerId
+                                        Async Filter workers: 1
+                                          filter: name ~ X
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: customers
+                                        Hash
+                                            SelectedRecord
+                                                Async JIT Filter workers: 1
+                                                  filter: (100<amount and customerId!=null)
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: orders
                             """)
                     .returns("customerId\tname\tcustomerId1\n");
         });
@@ -11538,21 +11522,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .withPlan("""
                             Limit value: 10 skip-rows-max: 0 take-rows-max: 10
                                 SelectedRecord
-                                    Filter filter: o.customerId!=null
-                                        Hash Left Outer Join Light
-                                          condition: o.customerId=c.customerId
-                                            Async Filter workers: 1
-                                              filter: name ~ X
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: customers
-                                            Hash
-                                                SelectedRecord
-                                                    Async JIT Filter workers: 1
-                                                      filter: 100<amount
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: orders
+                                    Hash Join Light
+                                      condition: o.customerId=c.customerId
+                                        Async Filter workers: 1
+                                          filter: name ~ X
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: customers
+                                        Hash
+                                            SelectedRecord
+                                                Async JIT Filter workers: 1
+                                                  filter: (100<amount and customerId!=null)
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: orders
                             """)
                     .returns("customerId\tname\tcustomerId1\n");
             assertQuery(query.replace("#OUTER_JOIN_TYPE", "right"))
@@ -11583,21 +11566,20 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .withPlan("""
                             Limit value: 10 skip-rows-max: 0 take-rows-max: 10
                                 SelectedRecord
-                                    Filter filter: o.customerId!=null
-                                        Hash Full Outer Join Light
-                                          condition: o.customerId=c.customerId
-                                            Async Filter workers: 1
-                                              filter: name ~ X
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: customers
-                                            Hash
-                                                SelectedRecord
-                                                    Async JIT Filter workers: 1
-                                                      filter: 100<amount
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: orders
+                                    Hash Right Outer Join Light
+                                      condition: o.customerId=c.customerId
+                                        Async Filter workers: 1
+                                          filter: name ~ X
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: customers
+                                        Hash
+                                            SelectedRecord
+                                                Async JIT Filter workers: 1
+                                                  filter: (100<amount and customerId!=null)
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: orders
                             """)
                     .returns("customerId\tname\tcustomerId1\n");
         });
@@ -14435,15 +14417,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .withPlan("""
                             Limit value: 10 skip-rows-max: 0 take-rows-max: 10
                                 Async Hash Join Group By workers: 1
-                                  logicalJoinType: left outer
-                                  physicalJoinType: left outer
+                                  logicalJoinType: inner
+                                  physicalJoinType: inner
                                   inputSwapped: false
                                   condition: c.customerId=o.customerId
                                   buildStrategy: shared
                                   buildPayload: copied when the probe is large enough
                                   keys: [customerId,kk]
                                   values: [count(*)]
-                                  postJoinFilter: o.customerId=10
+                                  buildJitFilter: customerId=10
                                     Probe
                                         PageFrame
                                             Row forward scan
@@ -14481,13 +14463,14 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                 GroupBy vectorized: false
                                   keys: [customerId,kk]
                                   values: [count(*)]
-                                    Filter filter: o.customerId=10
-                                        Hash Full Outer Join Light
-                                          condition: o.customerId=c.customerId
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: customers
-                                            Hash
+                                    Hash Right Outer Join Light
+                                      condition: o.customerId=c.customerId
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: customers
+                                        Hash
+                                            Async JIT Filter workers: 1
+                                              filter: customerId=10
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: orders
@@ -14584,13 +14567,14 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noRandomAccess()
                     .withPlan("""
                             SelectedRecord
-                                Filter filter: 0<r.y
-                                    Hash Left Outer Join Light
-                                      condition: r.y=l.x
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: l
-                                        Hash
+                                Hash Join Light
+                                  condition: r.y=l.x
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: l
+                                    Hash
+                                        Async JIT Filter workers: 1
+                                          filter: 0<y
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: r
@@ -14619,13 +14603,14 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noRandomAccess()
                     .withPlan("""
                             SelectedRecord
-                                Filter filter: 0<r.y
-                                    Hash Full Outer Join Light
-                                      condition: r.y=l.x
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: l
-                                        Hash
+                                Hash Right Outer Join Light
+                                  condition: r.y=l.x
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: l
+                                    Hash
+                                        Async JIT Filter workers: 1
+                                          filter: 0<y
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: r
@@ -14648,13 +14633,14 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noRandomAccess()
                     .withPlan("""
                             SelectedRecord
-                                Filter filter: (0<r.y or 10<r.y)
-                                    Hash Left Outer Join Light
-                                      condition: r.y=l.x
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: l
-                                        Hash
+                                Hash Join Light
+                                  condition: r.y=l.x
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: l
+                                    Hash
+                                        Async JIT Filter workers: 1
+                                          filter: (0<y or 10<y)
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: r
@@ -14683,13 +14669,14 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noRandomAccess()
                     .withPlan("""
                             SelectedRecord
-                                Filter filter: (0<r.y or 10<r.y)
-                                    Hash Full Outer Join Light
-                                      condition: r.y=l.x
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: l
-                                        Hash
+                                Hash Right Outer Join Light
+                                  condition: r.y=l.x
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: l
+                                    Hash
+                                        Async JIT Filter workers: 1
+                                          filter: (0<y or 10<y)
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: r
@@ -20941,20 +20928,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                   functions: [1,2,3]
                                     long_sequence count: 1
                                 SelectedRecord
-                                    Filter filter: c.customerId=100
-                                        Hash Right Outer Join Light
-                                          condition: customerId=c.customerId
+                                    Hash Join Light
+                                      condition: customerId=c.customerId
+                                        Async JIT Filter workers: 1
+                                          filter: customerId=100
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: customers
+                                        Hash
                                             Async JIT Filter workers: 1
-                                              filter: customerId=100
+                                              filter: (x=10 and customerId=100)
                                                 PageFrame
                                                     Row forward scan
-                                                    Frame forward scan on: customers
-                                            Hash
-                                                Async JIT Filter workers: 1
-                                                  filter: (x=10 and customerId=100)
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: orders
+                                                    Frame forward scan on: orders
                             """);
             assertQuery("select 1, 2, 3 from long_sequence(1) union customers c full join (orders o where o.x = 10) o on c.customerId = o.customerId where c.customerId = 100")
                     .noLeakCheck()
@@ -20964,20 +20950,19 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                   functions: [1,2,3]
                                     long_sequence count: 1
                                 SelectedRecord
-                                    Filter filter: c.customerId=100
-                                        Hash Full Outer Join Light
-                                          condition: customerId=c.customerId
+                                    Hash Left Outer Join Light
+                                      condition: customerId=c.customerId
+                                        Async JIT Filter workers: 1
+                                          filter: customerId=100
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: customers
+                                        Hash
                                             Async JIT Filter workers: 1
-                                              filter: customerId=100
+                                              filter: (x=10 and customerId=100)
                                                 PageFrame
                                                     Row forward scan
-                                                    Frame forward scan on: customers
-                                            Hash
-                                                Async JIT Filter workers: 1
-                                                  filter: (x=10 and customerId=100)
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: orders
+                                                    Frame forward scan on: orders
                             """);
         });
     }
@@ -21531,39 +21516,37 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             SelectedRecord
-                                Filter filter: c.weight=100
-                                    Hash Right Outer Join Light
-                                      condition: o.customerId=c.customerId
+                                Hash Join Light
+                                  condition: o.customerId=c.customerId
+                                    Async JIT Filter workers: 1
+                                      filter: weight=100
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: customers
+                                    Hash
                                         Async JIT Filter workers: 1
-                                          filter: weight=100
+                                          filter: x=10
                                             PageFrame
                                                 Row forward scan
-                                                Frame forward scan on: customers
-                                        Hash
-                                            Async JIT Filter workers: 1
-                                              filter: x=10
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: orders
+                                                Frame forward scan on: orders
                             """);
             assertQuery("customers c full join (orders o where o.x = 10) o on c.customerId = o.customerId where c.weight = 100")
                     .noLeakCheck()
                     .assertsPlan("""
                             SelectedRecord
-                                Filter filter: c.weight=100
-                                    Hash Full Outer Join Light
-                                      condition: o.customerId=c.customerId
+                                Hash Left Outer Join Light
+                                  condition: o.customerId=c.customerId
+                                    Async JIT Filter workers: 1
+                                      filter: weight=100
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: customers
+                                    Hash
                                         Async JIT Filter workers: 1
-                                          filter: weight=100
+                                          filter: x=10
                                             PageFrame
                                                 Row forward scan
-                                                Frame forward scan on: customers
-                                        Hash
-                                            Async JIT Filter workers: 1
-                                              filter: x=10
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: orders
+                                                Frame forward scan on: orders
                             """);
         });
     }
