@@ -41,6 +41,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointLayout;
 import io.questdb.cairo.lv.LiveViewCheckpointMetaStore;
 import io.questdb.cairo.lv.LiveViewCheckpointRecoveryPhase;
 import io.questdb.cairo.lv.LiveViewDefinition;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewFunctionSnapshot;
 import io.questdb.cairo.lv.LiveViewWindow;
 import io.questdb.cairo.lv.LiveViewInMemoryBuffer;
@@ -68,6 +69,7 @@ import io.questdb.cairo.wal.WalUtils;
 import io.questdb.griffin.engine.lv.LiveViewRecordCursorFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.window.WindowFunction;
+import io.questdb.log.LogLevel;
 import io.questdb.std.Chars;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
@@ -83,7 +85,6 @@ import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.std.TestFilesFacadeImpl;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Assume;
@@ -6321,8 +6322,8 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
         final LiveViewCheckpointDiskFullFault fault = new LiveViewCheckpointDiskFullFault();
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_PURGE_INTERVAL, 0);
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(fault, () -> {
                 final long t0 = MicrosTimestampDriver.floor("2026-05-31T00:00:00.000000Z");
@@ -6364,8 +6365,7 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
                 Assert.assertNotNull(restored);
                 Assert.assertEquals("the seal must publish over a failed sweep", 0, restored.getCheckpointSealFailures());
                 Assert.assertEquals(2L, restored.getHeadCheckpointBaseSeqTxn());
-                capture.drain();
-                capture.assertLogged("could not purge live view checkpoint segments, deferring to the next sweep");
+                events.assertLogged(LiveViewEvent.SEGMENT_PURGE_DEFERRED);
                 Assert.assertFalse(
                         "a failed sweep must leave the reconciliation owed",
                         engine.getLiveViewCheckpointPurgeState().isReconciled(lifecycleIdentity)
@@ -6400,7 +6400,7 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
                 execute("DROP LIVE VIEW lv");
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -9295,8 +9295,8 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
             }
         };
 
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(ff, () -> {
                 setCurrentMicros(0);
@@ -9327,8 +9327,7 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
                                 1, instance.getFlushRetryCount());
                         Assert.assertFalse("LV must still be valid after one failure",
                                 instance.isInvalid());
-                        capture.drain();
-                        capture.assertNotLogged("live view refresh budget exhausted, invalidating");
+                        events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED);
 
                         setCurrentMicros(400_000L);
                         execute("INSERT INTO base (ts, x) VALUES ('2026-04-01T00:00:00.000003Z', 3)");
@@ -9348,9 +9347,7 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
                     drainJob(job);
                     Assert.assertTrue(instance.isInvalid());
                 }
-                capture.drain();
-                capture.assertLoggedRE("C i\\.q\\.c\\.l\\.LiveViewRefreshJob live view refresh budget exhausted, invalidating "
-                        + "\\[view=lv, retryCount=2, elapsedUs=200000, error=");
+                events.assertLoggedRE(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, LogLevel.CRITICAL, "\\[view=lv, retryCount=2, elapsedUs=200000, error=");
                 assertQuery("SELECT view_status, invalidation_reason FROM live_views() WHERE view_name = 'lv'")
                         .noLeakCheck()
                         .noRandomAccess()
@@ -9374,7 +9371,7 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
                 execute("DROP LIVE VIEW lv");
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 

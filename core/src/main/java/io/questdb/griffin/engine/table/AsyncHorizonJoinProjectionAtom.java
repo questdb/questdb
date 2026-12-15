@@ -164,6 +164,8 @@ public class AsyncHorizonJoinProjectionAtom implements StatefulAtom, PerWorkerLo
         for (int s = 0; s < count; s++) {
             failure = slaveStates.getQuick(s).cursorClosed(failure);
         }
+        failure = Function.cursorClosedBestEffort(failure, ownerFilter);
+        failure = Function.cursorClosedBestEffort(failure, perWorkerFilters);
         memoryTracker = null;
         CairoException.rethrowCleanupFailure(failure);
     }

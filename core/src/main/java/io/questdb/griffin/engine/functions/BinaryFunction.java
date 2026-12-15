@@ -93,18 +93,6 @@ public interface BinaryFunction extends Function {
     }
 
     @Override
-    default boolean isEquivalentTo(Function other) {
-        if (other == this) {
-            return true;
-        }
-        if (other != null && getClass() == other.getClass()) {
-            final BinaryFunction that = (BinaryFunction) other;
-            return getLeft().isEquivalentTo(that.getLeft()) && getRight().isEquivalentTo(that.getRight());
-        }
-        return false;
-    }
-
-    @Override
     default boolean isNonDeterministic() {
         return getLeft().isNonDeterministic() || getRight().isNonDeterministic();
     }

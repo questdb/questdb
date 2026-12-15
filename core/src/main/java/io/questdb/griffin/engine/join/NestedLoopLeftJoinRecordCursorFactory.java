@@ -178,13 +178,15 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
         final Function filter = this.filter;
         this.filter = null;
         Throwable failure = closeJoinOwnersBestEffort();
-        failure = Misc.freeBestEffort(failure, filter);
+        // the cursor releases the filter's cursor state on close, so it closes before the filter
         failure = Misc.freeBestEffort(failure, cursor);
+        failure = Misc.freeBestEffort(failure, filter);
         CairoException.rethrowCleanupFailure(failure);
     }
 
     private static class NestedLoopLeftRecordCursor extends AbstractJoinCursor {
         private final Function filter;
+        private final JoinSymbolTableSource filterSymbolTableSource;
         private final JoinKeyFilterGate keyFilterGate = new JoinKeyFilterGate();
         private final OuterJoinRecord record;
         private SqlExecutionCircuitBreaker circuitBreaker;
@@ -204,7 +206,14 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
                     ? new CoalescedTagOuterJoinRecord(columnSplit, nullRecord, tagSpec, getDynamicSymbolDicts())
                     : new OuterJoinRecord(columnSplit, nullRecord);
             this.filter = filter;
+            this.filterSymbolTableSource = new JoinSymbolTableSource(columnSplit);
             this.isMatch = false;
+        }
+
+        @Override
+        public void close() {
+            super.close();
+            filter.cursorClosed();
         }
 
         @Override
@@ -293,10 +302,12 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
         }
 
         void of(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionContext executionContext) throws SqlException {
-            this.masterCursor = masterCursor;
-            this.slaveCursor = slaveCursor;
+            // filter.init() resolves symbols through a source over the master/slave cursors. Adopt the
+            // cursors last so an init() throw leaves them unset: the getCursor() catch closes them, and
+            // close() must not close them again after the child factories freed their functions.
             initDynamicSymbolDicts(executionContext);
-            filter.init(this, executionContext);
+            filterSymbolTableSource.of(masterCursor, slaveCursor);
+            filter.init(filterSymbolTableSource, executionContext);
             if (outerJoinCheck != null) {
                 outerJoinCheck.of();
             }
@@ -308,6 +319,8 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
             // not the slave's size: a parent may still be opening its other cursors, see JoinKeyFilterGate
             keyFilterGate.of(slaveCursor);
             circuitBreaker = executionContext.getCircuitBreaker();
+            this.masterCursor = masterCursor;
+            this.slaveCursor = slaveCursor;
         }
     }
 }

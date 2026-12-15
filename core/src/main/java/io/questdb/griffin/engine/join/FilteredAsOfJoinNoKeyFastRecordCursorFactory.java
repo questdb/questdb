@@ -161,8 +161,13 @@ public final class FilteredAsOfJoinNoKeyFastRecordCursorFactory extends Abstract
         CairoException.rethrowCleanupFailure(failure);
     }
 
+    // The cursor calls this from close() to release what slaveRecordFilter.init() built. _close()
+    // nulls the filter before it closes the cursor.
+    private void filterCursorClosed() {
+        CairoException.rethrowCleanupFailure(Function.cursorClosedBestEffort(null, slaveRecordFilter));
+    }
+
     private class FilteredAsOfJoinKeyedFastRecordCursor extends AbstractAsOfJoinFastRecordCursor {
-        private SqlExecutionCircuitBreaker circuitBreaker;
         // Cross-pass filter-only cache (of() resets it; toTop() also resets it when !isFilterStable).
         // emptyGap invariant: every slave row strictly between (emptyAfterFrameIndex, emptyAfterRowId)
         // and (emptyUntilFrameIndex, emptyUntilRowId) fails slaveRecordFilter. emptyUntilFrameIndex == -1
@@ -196,6 +201,12 @@ public final class FilteredAsOfJoinNoKeyFastRecordCursorFactory extends Abstract
                 int lookahead
         ) {
             super(columnSplit, nullRecord, masterTimestampIndex, masterTimestampType, slaveTimestampIndex, slaveTimestampType, lookahead);
+        }
+
+        @Override
+        public void close() {
+            super.close();
+            filterCursorClosed();
         }
 
         @Override
@@ -289,8 +300,7 @@ public final class FilteredAsOfJoinNoKeyFastRecordCursorFactory extends Abstract
         public void of(RecordCursor masterCursor, TimeFrameCursor slaveCursor, Record filterRecord, SqlExecutionCircuitBreaker circuitBreaker) {
             this.isFilterStable = slaveRecordFilter.isStableWithinExecution();
             resetCrossPassCache();
-            super.of(masterCursor, slaveCursor);
-            this.circuitBreaker = circuitBreaker;
+            super.of(masterCursor, slaveCursor, circuitBreaker);
             this.filterRecord = filterRecord;
         }
 

@@ -94,6 +94,11 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public void cursorClosed() {
+            longIncrement.cursorClosed();
+        }
+
+        @Override
         public Function getArg() {
             return longIncrement;
         }
@@ -181,6 +186,12 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
         public void close() {
             Misc.free(start);
             Misc.free(longIncrement);
+        }
+
+        @Override
+        public void cursorClosed() {
+            start.cursorClosed();
+            longIncrement.cursorClosed();
         }
 
         @Override

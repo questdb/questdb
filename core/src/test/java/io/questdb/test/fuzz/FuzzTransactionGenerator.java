@@ -136,7 +136,8 @@ public class FuzzTransactionGenerator {
      * PARQUET change a STRING, SYMBOL or VARCHAR column to BOOLEAN, BYTE or SHORT, lazily on the parquet
      * partition, and lets BOOLEAN, BYTE and SHORT columns change to text. Those types read their column
      * top as 0 or false; the change back to text shows whether CONVERT TO NATIVE and the ALTER COLUMN TYPE
-     * pre-pass kept the top, as the non-WAL twin does.
+     * pre-pass kept the top, as the non-WAL twin does. Until the text to BOOLEAN, BYTE or SHORT change, no
+     * type change or DROP COLUMN removes the last text column.
      * <p>
      * That change back also shows every other place where the WAL tables and the twin hold the top rows
      * differently, so the generator keeps those out. A native O3 merge and an in-place parquet update
@@ -639,7 +640,7 @@ public class FuzzTransactionGenerator {
             boolean wantToDropNewestPartitions = !wantSomething && rndDouble < aggregateProbability;
 
             if (wantToRemoveColumn) {
-                RecordMetadata newTableMetadata = generateDropColumn(transactionList, metaVersion, waitBarrierVersion, rnd, meta);
+                RecordMetadata newTableMetadata = generateDropColumn(transactionList, metaVersion, waitBarrierVersion, rnd, meta, !isTextToNoSentinelChangeSpent);
                 if (newTableMetadata != null) {
                     // Sometimes there is nothing to remove
                     metaVersion++;
@@ -733,14 +734,14 @@ public class FuzzTransactionGenerator {
                     // column type change
                     if (isNoSentinelWideningEnabled) {
                         // only a widening changes a column without a NULL sentinel, see the javadoc
-                        final RecordMetadata changedMeta = FuzzChangeColumnTypeOperation.generateColumnTypeChange(transactionList, estimatedTotalRows, metaVersion, waitBarrierVersion, rnd, meta, true, false);
+                        final RecordMetadata changedMeta = FuzzChangeColumnTypeOperation.generateColumnTypeChange(transactionList, estimatedTotalRows, metaVersion, waitBarrierVersion, rnd, meta, true, false, !isTextToNoSentinelChangeSpent);
                         if (changedMeta != null) {
                             meta = changedMeta;
                             metaVersion++;
                             waitBarrierVersion++;
                         }
                     } else {
-                        meta = FuzzChangeColumnTypeOperation.generateColumnTypeChange(transactionList, estimatedTotalRows, metaVersion++, waitBarrierVersion++, rnd, meta, false, isNoSentinelTypeChangeEnabled);
+                        meta = FuzzChangeColumnTypeOperation.generateColumnTypeChange(transactionList, estimatedTotalRows, metaVersion++, waitBarrierVersion++, rnd, meta, false, isNoSentinelTypeChangeEnabled, !isTextToNoSentinelChangeSpent);
                     }
                 }
             } else if (wantToValidateSymbolAccess) {
@@ -1522,12 +1523,17 @@ public class FuzzTransactionGenerator {
         return nextWaitBarrierVersion;
     }
 
+    /**
+     * Drops a column, with {@code isLastTextKept} not the last STRING, SYMBOL or VARCHAR column. Returns null when no
+     * column can be dropped.
+     */
     static RecordMetadata generateDropColumn(
             ObjList<FuzzTransaction> transactionList,
             int metadataVersion,
             int waitBarrierVersion,
             Rnd rnd,
-            RecordMetadata tableMetadata
+            RecordMetadata tableMetadata,
+            boolean isLastTextKept
     ) {
         FuzzTransaction transaction = new FuzzTransaction();
         int startColumnIndex = rnd.nextInt(tableMetadata.getColumnCount());
@@ -1535,7 +1541,9 @@ public class FuzzTransactionGenerator {
             int columnIndex = (startColumnIndex + i) % tableMetadata.getColumnCount();
 
             int type = tableMetadata.getColumnType(columnIndex);
-            if (type > 0 && columnIndex != tableMetadata.getTimestampIndex()) {
+            if (type > 0
+                    && columnIndex != tableMetadata.getTimestampIndex()
+                    && !(isLastTextKept && FuzzChangeColumnTypeOperation.isLastTextColumn(tableMetadata, columnIndex))) {
                 String columnName = tableMetadata.getColumnName(columnIndex);
                 transaction.operationList.add(new FuzzDropColumnOperation(rnd, columnName));
                 transaction.structureVersion = metadataVersion;
@@ -1547,7 +1555,6 @@ public class FuzzTransactionGenerator {
             }
         }
 
-        // nothing to drop, only timestamp column left
         return null;
     }
 

@@ -88,9 +88,13 @@ class PageFrameTailWindowRecordCursor extends AbstractPageFrameRecordCursor impl
             final int ordinal = frameCount++;
             frameAddressCache.add(ordinal, frame);
             final PageFrameMemory frameMemory = frameMemoryPool.navigateTo(ordinal);
+            final long decodedRowCount = frameMemory.getRowCount();
+            if (decodedRowCount <= 0) {
+                continue;
+            }
             recordA.init(frameMemory);
             activeFrameIndex = ordinal;
-            frameRowCount = rowCount;
+            frameRowCount = decodedRowCount;
             frameRowIndex = 0;
             return true;
         }
@@ -132,7 +136,7 @@ class PageFrameTailWindowRecordCursor extends AbstractPageFrameRecordCursor impl
 
     @Override
     public long getTailWindowOriginalSize() {
-        return frameCursor.hasActivePushdownFilter() ? -1 : frameCursor.size();
+        return frameCursor.hasActivePushdownFilter() ? -1 : frameCursor.sizeEstimate();
     }
 
     @Override

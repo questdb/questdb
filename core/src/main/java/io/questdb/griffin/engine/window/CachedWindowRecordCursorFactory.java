@@ -647,7 +647,7 @@ public class CachedWindowRecordCursorFactory extends AbstractRecordCursorFactory
             }
             Function.init(allFunctions, this, executionContext, null);
             if (orderedGroupCount > 0) {
-                final long expectedRows = baseCursor.size();
+                final long expectedRows = baseCursor.sizeEstimate();
                 for (int i = 0; i < orderedGroupCount; i++) {
                     sortBuffers.getQuick(i).of(this, expectedRows);
                 }

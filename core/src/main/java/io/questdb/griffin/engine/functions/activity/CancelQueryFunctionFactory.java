@@ -80,6 +80,11 @@ public class CancelQueryFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public void cursorClosed() {
+            queryIdFunc.cursorClosed();
+        }
+
+        @Override
         public boolean getBool(Record rec) {
             long queryId = queryIdFunc.getLong(rec);
             if (queryId < 0) {
@@ -127,6 +132,11 @@ public class CancelQueryFunctionFactory implements FunctionFactory {
         @Override
         public void toPlan(PlanSink sink) {
             sink.val(NAME).val('(').val(queryIdFunc).val(')');
+        }
+
+        @Override
+        public void toTop() {
+            queryIdFunc.toTop();
         }
     }
 }

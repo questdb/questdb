@@ -26,6 +26,7 @@ package io.questdb.test.cairo.lv;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewState;
@@ -36,7 +37,6 @@ import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.std.TestFilesFacadeImpl;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -226,11 +226,11 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
             ('2026-01-02T00:01:30.000000Z', 'b', 12)""";
     private static final String SCHEMA_CHANGE_SELECT = "SELECT ts, sym, x, sum(x) OVER (PARTITION BY sym ORDER BY ts "
             + "ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS v FROM ";
-    private final LogCapture capture = new LogCapture();
+    private final LiveViewEventRecorder events = new LiveViewEventRecorder();
 
     @After
     public void stopCapture() {
-        capture.stop();
+        events.stop();
     }
 
     @Before
@@ -376,7 +376,7 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
         // which no longer holds the dropped day. The view keeps that day's rows, and recomputes
         // every row above them from the rows the base holds, which the repair reports.
         assertSchemaChangeBehindALateRowRecomputesOverTheBase("ALTER TABLE base ALTER COLUMN z TYPE LONG", null);
-        capture.assertNotLogged("live view could not read a base schema change");
+        events.assertNotLogged(LiveViewEvent.REBUILD_GUARD_SCHEMA_CHANGE_UNREADABLE, LiveViewEvent.O3_REPAIR_SCHEMA_CHANGE_UNREADABLE);
     }
 
     @Test
@@ -387,7 +387,7 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
         final MetadataChangeLogFault fault = new MetadataChangeLogFault();
         assertSchemaChangeBehindALateRowRecomputesOverTheBase("ALTER TABLE base ADD COLUMN note INT", fault);
         Assert.assertTrue(fault.getFailedOpens() > 0);
-        capture.assertLogged("live view could not read a base schema change, an out-of-order repair rebuilds from the view's boundary [table=base");
+        events.assertLogged(LiveViewEvent.O3_REPAIR_SCHEMA_CHANGE_UNREADABLE, "[table=base");
     }
 
     @Test
@@ -1738,7 +1738,7 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
     // the repair's first read of it faults, and the recovery of that drift restores the runtime from
     // the timeline and repairs again. That fault is the only one, and the view stays active.
     private void assertSchemaChangeMetOnce() throws Exception {
-        capture.assertLogged("live view restored its runtime from the checkpoint timeline [view=lv, cause=base table metadata change");
+        events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, "[view=lv, cause=base table metadata change");
         final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
         Assert.assertNotNull(instance);
         Assert.assertEquals("the drift is the one fault", 1, instance.getRefreshFaultCount());
@@ -1759,7 +1759,7 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         assertMemoryLeak(() -> {
             createSchemaChangeBaseAndView();
-            capture.start();
+            events.start();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 if (isSeeding) {
                     // Two rows swept, one a turn: the sweep has pinned the base before the drop.
@@ -1778,7 +1778,6 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
                 }
                 dropThenLateRowThenSchemaChange(job, schemaChange);
             }
-            capture.drain();
             TestUtils.assertSqlCursors(
                     engine,
                     sqlExecutionContext,
@@ -1789,8 +1788,8 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
             );
             // The repair resumes from the root at 00:01:30, the newest one below the late row. The
             // drained commits hold the drop, which a ROWS frame cannot localize over.
-            capture.assertLogged("resumeFromAnchor=true, denial=not insert only, anchorCheckpointId=");
-            capture.assertNotLogged("resumeFromAnchor=false");
+            events.assertLogged(LiveViewEvent.O3_REPLAY, "resumeFromAnchor=true, denial=not insert only, anchorCheckpointId=");
+            events.assertNotLogged(LiveViewEvent.O3_REPLAY, "resumeFromAnchor=false");
             assertRepairOutcome("resume from anchor", "not insert only");
             assertLostRowsRebuilds(0);
             assertSchemaChangeMetOnce();
@@ -1805,7 +1804,7 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 driveSeedToCompletion(job, "lv");
                 refreshAll(job);
-                capture.start();
+                events.start();
                 if (fault != null) {
                     // Armed once the base has applied the schema change, so only the repair's own
                     // reads of the change log fail.
@@ -1822,7 +1821,6 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
                     dropThenLateRowThenSchemaChange(job, schemaChange);
                 }
             }
-            capture.drain();
             // The rows of the dropped day keep the values the view emitted, which the shadow, holding
             // every row, gives.
             TestUtils.assertSqlCursors(
@@ -1844,12 +1842,11 @@ public class LiveViewApplyAheadRemovalTest extends AbstractLiveViewTest {
             );
             // The range ahead of the late row denies the root at 00:01:30, and the drop the ROWS frame's
             // localization.
-            capture.assertLogged("resumeFromAnchor=false, denial=not insert only, anchorCheckpointId=null");
-            capture.assertNotLogged("resumeFromAnchor=true");
+            events.assertLogged(LiveViewEvent.O3_REPLAY, "resumeFromAnchor=false, denial=not insert only, anchorCheckpointId=null");
+            events.assertNotLogged(LiveViewEvent.O3_REPLAY, "resumeFromAnchor=true");
             assertRepairOutcome("boundary rebuild", "not insert only");
             assertLostRowsRebuilds(1);
-            capture.assertLogged("live view out-of-order repair recomputed the view over a base that lost rows the view keeps, "
-                    + "values those rows fed may have changed [view=lv, lostRowTs=2026-01-01T00:00:10.000000Z, "
+            events.assertLogged(LiveViewEvent.O3_REPAIR_RECOMPUTED_OVER_LOST_ROWS, "[view=lv, lostRowTs=2026-01-01T00:00:10.000000Z, "
                     + "baseMinTs=2026-01-02T00:00:10.000000Z, replaceLowTs=2026-01-02T00:00:10.000000Z]");
             assertSchemaChangeMetOnce();
             execute("DROP LIVE VIEW lv");

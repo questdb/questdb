@@ -46,7 +46,8 @@ import org.jetbrains.annotations.NotNull;
  * identifies the shared group. The optimizer skips wrapped models during
  * optimization. Getter methods delegate to the underlying model; all mutation
  * methods throw {@link UnsupportedOperationException} to prevent accidental
- * modification of the shared delegate.
+ * modification of the shared delegate, except {@link #setViewNameExpr}, which
+ * leaves the delegate as it is.
  */
 public class QueryModelWrapper implements IQueryModel {
     public static final WrapperFactory FACTORY = new WrapperFactory();
@@ -1104,6 +1105,11 @@ public class QueryModelWrapper implements IQueryModel {
     }
 
     @Override
+    public boolean isWrittenInView() {
+        return delegate.isWrittenInView();
+    }
+
+    @Override
     public void makeCorrelatedAtDepth(int depth, int flags) {
         throw new UnsupportedOperationException();
     }
@@ -1613,15 +1619,25 @@ public class QueryModelWrapper implements IQueryModel {
         throw new UnsupportedOperationException();
     }
 
+    /**
+     * Takes no view name. The view a model reads through cascades from the model that holds it, see
+     * {@link QueryModel#setViewNameExpr}, and reaches the delegate through the place that holds the delegate itself,
+     * which sits in the same view as every wrapper of it, so a cascade that reaches the wrapper leaves the delegate
+     * as it is. It does not walk the delegate again either: the models that nested LATERAL joins share are reached
+     * along a number of paths that grows exponentially with the depth of the joins.
+     */
     @Override
     public void setViewNameExpr(ExpressionNode viewNameExpr) {
-        // A model passes the name of its view down to its nested, union and join models, and so
-        // reaches a wrapper. The wrapper only refers to the shared model, which the tree holds itself
-        // where it takes the name.
+        assert delegate.getViewNameExpr() == null || delegate.getViewNameExpr() == viewNameExpr : "a shared model reads through one view";
     }
 
     @Override
     public void setWhereClause(ExpressionNode whereClause) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setWrittenInView(boolean isWrittenInView) {
         throw new UnsupportedOperationException();
     }
 

@@ -93,18 +93,6 @@ public interface UnaryFunction extends Function {
     }
 
     @Override
-    default boolean isEquivalentTo(Function other) {
-        if (other == this) {
-            return true;
-        }
-        if (other != null && getClass() == other.getClass()) {
-            final UnaryFunction that = (UnaryFunction) other;
-            return getArg().isEquivalentTo(that.getArg());
-        }
-        return false;
-    }
-
-    @Override
     default boolean isNonDeterministic() {
         return getArg().isNonDeterministic();
     }

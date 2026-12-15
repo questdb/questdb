@@ -147,13 +147,13 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
             masterCursor = masterFactory.getCursor(executionContext);
             boolean swapped = false;
             if (masterFactory.recordCursorSupportsRandomAccess() && !masterDetermined) {
-                long masterSize = masterCursor.size();
+                long masterSize = masterCursor.sizeEstimate();
                 boolean isTailWindowMaster = false;
                 if (masterSize < 0) {
                     masterSize = masterCursor.getTailWindowOriginalSize();
                     isTailWindowMaster = masterSize > 0;
                 }
-                long slaveSize = slaveCursor.size();
+                long slaveSize = slaveCursor.sizeEstimate();
 
                 if (masterSize > 0 && slaveSize > 0 && masterSize < slaveSize) {
                     if (isTailWindowMaster) {

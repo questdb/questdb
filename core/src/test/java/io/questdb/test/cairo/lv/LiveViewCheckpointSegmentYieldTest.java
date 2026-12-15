@@ -35,6 +35,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointOutputUniqueness.GroupKeySet;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairRoute;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairSession;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineStoreWriter;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -50,7 +51,6 @@ import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.std.TestFilesFacadeImpl;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -1176,7 +1176,7 @@ public class LiveViewCheckpointSegmentYieldTest extends AbstractLiveViewTest {
                 final LiveViewCheckpointRepairSession parked = viewInstance().getSuspendedRepair();
                 Assert.assertNotNull("the repair must park for the case to reach a second park", parked);
                 Assert.assertNotNull(
-                        "the parked repair must hold a staged capture, or there is nothing to strand",
+                        "the parked repair must hold a staged events, or there is nothing to strand",
                         parked.getCaptureForTest()
                 );
 
@@ -1812,7 +1812,7 @@ public class LiveViewCheckpointSegmentYieldTest extends AbstractLiveViewTest {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_REPLAY_MAX_ROWS, 1);
         assertMemoryLeak(() -> {
-            final LogCapture capture = new LogCapture();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 parkAStagedCapture(job);
                 final LiveViewInstance instance = viewInstance();
@@ -1822,14 +1822,13 @@ public class LiveViewCheckpointSegmentYieldTest extends AbstractLiveViewTest {
                 final AtomicBoolean isFrozen = new AtomicBoolean();
                 final AtomicReference<Throwable> agentError = new AtomicReference<>();
                 final Thread agent = newCheckpointAgentThread(instance, isFrozen, agentError);
-                capture.start();
+                events.start();
                 try {
                     invalidateWhileTheAgentHoldsTheLatch(instance, agent);
                     joinWithoutError(agent, agentError);
-                    capture.drain();
-                    capture.assertNotLogged(FAILED_FREEZE_FREE_LINE);
+                    events.assertNotLogged(LiveViewEvent.RUNTIME_STATE_FREE_FAILED);
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
                 Assert.assertTrue("the freeze of a view that is not dropped must be published", isFrozen.get());
                 Assert.assertTrue(instance.isFreezeInProgress());
@@ -2089,9 +2088,9 @@ public class LiveViewCheckpointSegmentYieldTest extends AbstractLiveViewTest {
      * keeps it.
      */
     private static Object stagedCaptureScratch(LiveViewCheckpointRepairSession session) {
-        final LiveViewCheckpointTimelineStoreWriter.RepairCapture capture = session.getCaptureForTest();
-        Assert.assertNotNull("the parked repair must hold a staged capture", capture);
-        return capture.getScratchForTest();
+        final LiveViewCheckpointTimelineStoreWriter.RepairCapture events = session.getCaptureForTest();
+        Assert.assertNotNull("the parked repair must hold a staged capture", events);
+        return events.getScratchForTest();
     }
 
     // Parks a staged capture, invalidates its view while the checkpoint agent holds the refresh latch, and fails the
@@ -2102,7 +2101,7 @@ public class LiveViewCheckpointSegmentYieldTest extends AbstractLiveViewTest {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_REPLAY_MAX_ROWS, 1);
         assertMemoryLeak(() -> {
-            final LogCapture capture = new LogCapture();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 parkAStagedCapture(job);
                 final LiveViewInstance instance = viewInstance();
@@ -2116,15 +2115,14 @@ public class LiveViewCheckpointSegmentYieldTest extends AbstractLiveViewTest {
                         failRelease.run();
                     }
                 });
-                capture.start();
+                events.start();
                 try {
                     invalidateWhileTheAgentHoldsTheLatch(instance, agent);
                     joinWithoutError(agent, agentError);
-                    capture.drain();
-                    Assert.assertEquals(1, capture.countOccurrences(FAILED_FREEZE_FREE_LINE + " [view=lv"));
-                    Assert.assertEquals(1, capture.countOccurrences(INJECTED_RELEASE_FAILURE));
+                    Assert.assertEquals(1, events.count(LiveViewEvent.RUNTIME_STATE_FREE_FAILED, FAILED_FREEZE_FREE_LINE + " [view=lv"));
+                    Assert.assertEquals(1, events.count(INJECTED_RELEASE_FAILURE));
                 } finally {
-                    capture.stop();
+                    events.stop();
                     writer.setRepairScratchReleaseHookForTest(null);
                 }
                 Assert.assertSame("the discard must fail on the freeze's thread", agent, failedReleaseThread.get());

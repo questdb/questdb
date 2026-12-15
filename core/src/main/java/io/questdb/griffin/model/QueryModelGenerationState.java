@@ -167,9 +167,15 @@ public final class QueryModelGenerationState implements Mutable {
         boolean hasWindowSubQuery = false;
         for (int i = 0; i < columns.size(); i++) {
             QueryColumn column = columns.getQuick(i);
-            add(edges, column.getAst());
-            if (pending != null) {
-                hasWindowSubQuery |= column.isWindowExpression() && containsSubQuery(column.getAst(), pending);
+            final ExpressionNode ast = column.getAst();
+            add(edges, ast);
+            if (column instanceof WindowExpression window) {
+                if (ast == null || ast.windowExpression != window) {
+                    addWindow(edges, window);
+                }
+                if (pending != null) {
+                    hasWindowSubQuery |= containsSubQuery(ast, window, pending);
+                }
             }
         }
         return hasWindowSubQuery;
@@ -256,9 +262,16 @@ public final class QueryModelGenerationState implements Mutable {
         }
     }
 
-    private static boolean containsSubQuery(ExpressionNode expression, ObjList<ExpressionNode> pending) {
+    private static boolean containsSubQuery(
+            @Nullable ExpressionNode expression,
+            @Nullable WindowExpression window,
+            ObjList<ExpressionNode> pending
+    ) {
         pending.clear();
         pending.add(expression);
+        if (window != null && (expression == null || expression.windowExpression != window)) {
+            enqueueWindow(pending, window);
+        }
         while (pending.size() > 0) {
             ExpressionNode node = pending.popLast();
             if (node == null) {
@@ -270,8 +283,20 @@ public final class QueryModelGenerationState implements Mutable {
             pending.add(node.lhs);
             pending.add(node.rhs);
             pending.addAll(node.args);
+            enqueueWindow(pending, node.windowExpression);
         }
         return false;
+    }
+
+    private static void enqueueWindow(ObjList<ExpressionNode> pending, @Nullable WindowExpression window) {
+        if (window != null) {
+            pending.addAll(window.getPartitionBy());
+            pending.addAll(window.getOrderBy());
+            pending.add(window.getRowsLoExpr());
+            pending.add(window.getRowsHiExpr());
+            pending.add(window.getAnchorExpression());
+            pending.add(window.getPendingSubsample());
+        }
     }
 
     private static ExpressionNode copy(ExpressionNode node, IdentityHashMap<ExpressionNode, ExpressionNode> memo, ObjectPool<ExpressionNode> pool) {
@@ -442,6 +467,7 @@ public final class QueryModelGenerationState implements Mutable {
                 exprPending.add(node.lhs);
                 exprPending.add(node.rhs);
                 exprPending.addAll(node.args);
+                enqueueWindow(exprPending, node.windowExpression);
             }
             if (modelPending.size() == 0) {
                 return null;

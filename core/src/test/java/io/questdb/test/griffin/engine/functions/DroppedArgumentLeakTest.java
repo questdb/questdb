@@ -127,15 +127,12 @@ public class DroppedArgumentLeakTest extends AbstractCairoTest {
                         true
                         false
                         """,
-                true,
                 true
         );
     }
 
     @Test
     public void testMatchSymbolBindVariablePatternFilter() throws Exception {
-        // the filter keeps the result buffers of json_extract() after the cursor closes, see
-        // https://github.com/questdb/questdb/issues/8730
         assertSymbolMatchNoLeak(
                 "SELECT s FROM t WHERE s ~ json_extract($1, '$.p')",
                 """
@@ -143,7 +140,6 @@ public class DroppedArgumentLeakTest extends AbstractCairoTest {
                         abc
                         zabcz
                         """,
-                false,
                 false
         );
     }
@@ -242,10 +238,8 @@ public class DroppedArgumentLeakTest extends AbstractCairoTest {
         assertNoLeak("timestamp_sequence(0, json_extract(v, '$.i')::long)", "1970-01-01T00:00:00.000000Z", false);
     }
 
-    // The GROUP BY factory keeps the json_extract() parser state of its per-worker functions
-    // until the factory closes, which is more than the cursor may keep after it closes.
     private void assertAggregateNoLeak(String expression, String expectedValue) throws Exception {
-        assertNoLeak(expression, expectedValue, false, false);
+        assertNoLeak(expression, expectedValue, false);
     }
 
     private void assertFailsWithoutLeak(String expression, String offendingToken, String message) throws Exception {
@@ -260,28 +254,20 @@ public class DroppedArgumentLeakTest extends AbstractCairoTest {
     }
 
     private void assertNoLeak(String expression, String expectedValue) throws Exception {
-        assertNoLeak(expression, expectedValue, true, true);
+        assertNoLeak(expression, expectedValue, true);
     }
 
     private void assertNoLeak(String expression, String expectedValue, boolean supportsRandomAccess) throws Exception {
-        assertNoLeak(expression, expectedValue, supportsRandomAccess, true);
+        assertNoLeak(expression, null, expectedValue, supportsRandomAccess);
     }
 
-    private void assertNoLeak(
-            String expression,
-            String expectedValue,
-            boolean supportsRandomAccess,
-            boolean checkCursorMemory
-    ) throws Exception {
-        assertNoLeak(expression, null, expectedValue, supportsRandomAccess, checkCursorMemory);
-    }
-
+    // The cursor memory check confirms that every function that keeps json_extract() passes
+    // cursorClosed() on to it, so json_extract() frees the result buffers its init() allocated.
     private void assertNoLeak(
             String expression,
             String bindValue,
             String expectedValue,
-            boolean supportsRandomAccess,
-            boolean checkCursorMemory
+            boolean supportsRandomAccess
     ) throws Exception {
         assertMemoryLeak(() -> {
             if (bindValue != null) {
@@ -291,32 +277,21 @@ public class DroppedArgumentLeakTest extends AbstractCairoTest {
             execute("""
                     INSERT INTO x VALUES ('{"a":"abc,def","i":1,"n":1.5,"t":"2020-01-01T00:00:00.000000Z"}')
                     """);
-            final QueryAssertion assertion = assertQuery("SELECT " + expression + " r FROM x")
+            assertQuery("SELECT " + expression + " r FROM x")
                     .noLeakCheck()
                     .expectSize()
-                    .supportsRandomAccess(supportsRandomAccess);
-            if (!checkCursorMemory) {
-                assertion.noMemoryUsageCheck();
-            }
-            assertion.returns("r\n" + expectedValue + "\n");
+                    .supportsRandomAccess(supportsRandomAccess)
+                    .returns("r\n" + expectedValue + "\n");
         });
     }
 
-    // json_extract() over the bind variable $1 is a runtime constant that allocates its result
-    // buffers in init() and frees them in cursorClosed(). The cursor memory check confirms that the
-    // function that keeps it passes cursorClosed() on.
     private void assertNoLeakWithBindVariable(String expression, String bindValue, String expectedValue) throws Exception {
-        assertNoLeak(expression, bindValue, expectedValue, true, true);
+        assertNoLeak(expression, bindValue, expectedValue, true);
     }
 
     // A symbol column with a static symbol table matches a runtime-constant pattern through the
     // pattern function that scans the symbol keys, which the scan counter confirms.
-    private void assertSymbolMatchNoLeak(
-            String query,
-            String expected,
-            boolean isSizeExpected,
-            boolean isCursorMemoryChecked
-    ) throws Exception {
+    private void assertSymbolMatchNoLeak(String query, String expected, boolean isSizeExpected) throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (s SYMBOL)");
             execute("INSERT INTO t VALUES ('abc'), ('xyz'), ('zabcz'), (NULL)");
@@ -327,9 +302,6 @@ public class DroppedArgumentLeakTest extends AbstractCairoTest {
                 final QueryAssertion assertion = assertQuery(query).noLeakCheck();
                 if (isSizeExpected) {
                     assertion.expectSize();
-                }
-                if (!isCursorMemoryChecked) {
-                    assertion.noMemoryUsageCheck();
                 }
                 assertion.returns(expected);
             } finally {

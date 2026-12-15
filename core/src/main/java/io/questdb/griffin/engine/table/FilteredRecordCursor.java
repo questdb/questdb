@@ -50,7 +50,7 @@ class FilteredRecordCursor implements RecordCursor {
             Throwable failure = Misc.freeBestEffort(null, base);
             base = null;
             record = null;
-            failure = AsyncFilterUtils.cursorClosedBestEffort(failure, filter);
+            failure = Function.cursorClosedBestEffort(failure, filter);
             CairoException.rethrowCleanupFailure(failure);
         }
     }

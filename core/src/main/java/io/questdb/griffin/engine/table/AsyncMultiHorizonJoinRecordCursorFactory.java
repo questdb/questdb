@@ -293,7 +293,7 @@ public class AsyncMultiHorizonJoinRecordCursorFactory extends AbstractRecordCurs
             @NotNull UnorderedPageFrameSequence<?> frameSequence,
             @Nullable UnorderedPageFrameSequence<?> stealingFrameSequence
     ) {
-        final long frameRowCount = frameSequence.getFrameRowCount(frameIndex);
+        long frameRowCount = frameSequence.getFrameRowCount(frameIndex);
         assert frameRowCount > 0;
 
         @SuppressWarnings("unchecked") final AsyncMultiHorizonJoinAtom atom =
@@ -308,6 +308,9 @@ public class AsyncMultiHorizonJoinRecordCursorFactory extends AbstractRecordCurs
         final int slotId = atom.maybeAcquire(workerId, owner, circuitBreaker);
         PageFrameMemoryPool frameMemoryPool = null;
         try {
+            if (!frameSequence.isActive()) {
+                return;
+            }
             final AsyncFilterContext filterCtx = atom.getFilterContext();
             final PageFrameAddressCache addressCache = frameSequence.getPageFrameAddressCache();
             final boolean isParquetFrame = addressCache.getFrameFormat(frameIndex) == PartitionFormat.PARQUET;
@@ -317,8 +320,12 @@ public class AsyncMultiHorizonJoinRecordCursorFactory extends AbstractRecordCurs
             final PageFrameMemory frameMemory;
             if (useLateMaterialization) {
                 frameMemory = frameMemoryPool.navigateTo(frameIndex, filterCtx.getFilterUsedColumnIndexes());
+                // A frame whose row count is inexact reports its decoded count once decoded.
+                frameRowCount = frameMemory.getRowCount();
             } else {
                 frameMemory = frameMemoryPool.navigateTo(frameIndex);
+                // A frame whose row count is inexact reports its decoded count once decoded.
+                frameRowCount = frameMemory.getRowCount();
             }
             record.init(frameMemory);
 
@@ -383,6 +390,9 @@ public class AsyncMultiHorizonJoinRecordCursorFactory extends AbstractRecordCurs
                     circuitBreaker,
                     slotId
             );
+        } catch (Throwable th) {
+            frameSequence.onReducerError(th);
+            throw th;
         } finally {
             // Release the slot even if buffer cleanup throws; a stranded slot never returns (PerWorkerLocks has no reset).
             try {
@@ -511,7 +521,7 @@ public class AsyncMultiHorizonJoinRecordCursorFactory extends AbstractRecordCurs
             @NotNull UnorderedPageFrameSequence<?> frameSequence,
             @Nullable UnorderedPageFrameSequence<?> stealingFrameSequence
     ) {
-        final long frameRowCount = frameSequence.getFrameRowCount(frameIndex);
+        long frameRowCount = frameSequence.getFrameRowCount(frameIndex);
         assert frameRowCount > 0;
 
         @SuppressWarnings("unchecked") final AsyncMultiHorizonJoinAtom atom =
@@ -526,9 +536,14 @@ public class AsyncMultiHorizonJoinRecordCursorFactory extends AbstractRecordCurs
         final int slotId = atom.maybeAcquire(workerId, owner, circuitBreaker);
         PageFrameMemoryPool frameMemoryPool = null;
         try {
+            if (!frameSequence.isActive()) {
+                return;
+            }
             final AsyncFilterContext filterCtx = atom.getFilterContext();
             frameMemoryPool = filterCtx.getMemoryPool(slotId);
             final PageFrameMemory frameMemory = frameMemoryPool.navigateTo(frameIndex);
+            // A frame whose row count is inexact reports its decoded count once decoded.
+            frameRowCount = frameMemory.getRowCount();
             record.init(frameMemory);
 
             final GroupByFunctionsUpdater functionUpdater = atom.getFunctionUpdater(slotId);
@@ -556,6 +571,9 @@ public class AsyncMultiHorizonJoinRecordCursorFactory extends AbstractRecordCurs
                     circuitBreaker,
                     slotId
             );
+        } catch (Throwable th) {
+            frameSequence.onReducerError(th);
+            throw th;
         } finally {
             // Release the slot even if buffer cleanup throws; a stranded slot never returns (PerWorkerLocks has no reset).
             try {

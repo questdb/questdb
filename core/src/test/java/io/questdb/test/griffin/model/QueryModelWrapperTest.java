@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.model;
 
+import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.QueryModelWrapper;
 import org.junit.Assert;
@@ -75,5 +76,36 @@ public class QueryModelWrapperTest {
         } catch (UnsupportedOperationException ignore) {
         }
         Assert.assertTrue(model.isMovableAfterOuterJoins());
+    }
+
+    @Test
+    public void testViewNameIsTheDelegatesAndCascadesStopAtTheWrapper() {
+        final QueryModel model = QueryModel.FACTORY.newInstance();
+        final QueryModelWrapper wrapper = new QueryModelWrapper().of(model, 1);
+        final ExpressionNode viewNameExpr = ExpressionNode.FACTORY.newInstance().of(ExpressionNode.LITERAL, "v", 0, 0);
+        // A model that reads through a view gives the view to the models it holds, a wrapper included. The cascade
+        // leaves the delegate as it is, whether it reaches the wrapper before the place that holds the delegate,
+        final QueryModel holder = QueryModel.FACTORY.newInstance();
+        holder.setViewNameExpr(viewNameExpr);
+        holder.setNestedModel(wrapper);
+        Assert.assertNull(model.getViewNameExpr());
+        Assert.assertNull(wrapper.getViewNameExpr());
+        // or after it.
+        model.setViewNameExpr(viewNameExpr);
+        holder.setViewNameExpr(viewNameExpr);
+        Assert.assertSame(viewNameExpr, model.getViewNameExpr());
+        Assert.assertSame(viewNameExpr, wrapper.getViewNameExpr());
+    }
+
+    @Test
+    public void testWrittenInViewIsTheDelegatesAndReadOnly() {
+        final QueryModel model = QueryModel.FACTORY.newInstance();
+        final QueryModelWrapper wrapper = new QueryModelWrapper().of(model, 1);
+        Assert.assertFalse(wrapper.isWrittenInView());
+        model.setWrittenInView(true);
+        Assert.assertTrue(wrapper.isWrittenInView());
+        // the wrapper shares the model with another place of the query, and only the parser marks a model
+        Assert.assertThrows(UnsupportedOperationException.class, () -> wrapper.setWrittenInView(false));
+        Assert.assertTrue(model.isWrittenInView());
     }
 }

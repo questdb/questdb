@@ -642,7 +642,7 @@ public class CachedWindowLightRecordCursorFactory extends AbstractRecordCursorFa
             // recordA pre-positioned so encoded sort key encoders can read base columns through it.
             recordA.of(baseRecord, narrowChain.getRecord(), -1);
 
-            final long baseSize = baseCursor.size();
+            final long baseSize = baseCursor.sizeEstimate();
             if (baseSize > 0) {
                 baseRowIds.setCapacity(baseSize);
             }
@@ -911,7 +911,7 @@ public class CachedWindowLightRecordCursorFactory extends AbstractRecordCursorFa
             lightSpi.of(baseCursor);
             Function.init(allFunctions, this, executionContext, null);
             if (orderedGroupCount > 0) {
-                final long expectedRows = baseCursor.size();
+                final long expectedRows = baseCursor.sizeEstimate();
                 for (int i = 0; i < orderedGroupCount; i++) {
                     sortBuffers.getQuick(i).of(this, expectedRows);
                 }

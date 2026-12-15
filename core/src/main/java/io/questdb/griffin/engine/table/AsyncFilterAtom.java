@@ -68,6 +68,7 @@ public class AsyncFilterAtom implements StatefulAtom, PerWorkerLockOwner, Planna
     private final double preTouchThreshold;
     // counts the rows above the scan on the thread that filters a frame, see setFanOut()
     private AsyncFilterFanOut fanOut;
+    // True from init() until clear() releases what the filters' init() built
     private boolean isFiltersInitialized;
     private IntHashSet lateMatSkipColumnIndexes;
     // Per-query native memory tracker captured from SqlExecutionContext on init.
@@ -111,8 +112,10 @@ public class AsyncFilterAtom implements StatefulAtom, PerWorkerLockOwner, Planna
         Throwable failure = null;
         if (isFiltersInitialized) {
             isFiltersInitialized = false;
-            failure = AsyncFilterUtils.cursorClosedBestEffort(failure, filter);
-            failure = AsyncFilterUtils.cursorClosedBestEffort(failure, perWorkerFilters);
+            // The page frame sequence clears the atom only once no task runs, so no worker still
+            // reads a filter copy here.
+            failure = Function.cursorClosedBestEffort(failure, filter);
+            failure = Function.cursorClosedBestEffort(failure, perWorkerFilters);
         }
         if (fanOut != null) {
             try {
@@ -207,6 +210,8 @@ public class AsyncFilterAtom implements StatefulAtom, PerWorkerLockOwner, Planna
     @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         memoryTracker = executionContext.getMemoryTracker();
+        // set before the calls, so the next clear() also releases the filters that a failed init()
+        // left initialized
         isFiltersInitialized = true;
         try {
             filter.init(symbolTableSource, executionContext);

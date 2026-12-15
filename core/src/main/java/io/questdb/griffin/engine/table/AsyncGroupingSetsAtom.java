@@ -40,6 +40,7 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.PerWorkerLockOwner;
 import io.questdb.griffin.engine.PerWorkerLocks;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.PerWorkerFunctionList;
@@ -58,6 +59,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import java.io.Closeable;
 
@@ -67,7 +69,7 @@ import java.io.Closeable;
  * update aggregate state without synchronization. The owner merges those maps
  * after page-frame dispatch completes.
  */
-public class AsyncGroupingSetsAtom implements StatefulAtom, Reopenable, Closeable {
+public class AsyncGroupingSetsAtom implements StatefulAtom, PerWorkerLockOwner, Reopenable, Closeable {
     private final ObjList<GroupByAllocator> allocators;
     private final CairoConfiguration configuration;
     private final ObjList<RecordSink> functionSinks;
@@ -242,8 +244,15 @@ public class AsyncGroupingSetsAtom implements StatefulAtom, Reopenable, Closeabl
         for (int i = 0, n = allocators.size(); i < n; i++) {
             Misc.clear(allocators.getQuick(i));
         }
-        filterContext.clear();
+        // The page frame sequence clears the atom only once no task runs, so no worker still reads
+        // these functions here.
+        Throwable failure = Function.cursorClosedBestEffort(null, ownerKeyFunctions);
+        failure = Function.cursorClosedBestEffort(failure, ownerGroupByFunctions);
+        failure = PerWorkerFunctionList.cursorClosedEachBestEffort(failure, perWorkerKeyFunctions);
+        failure = PerWorkerFunctionList.cursorClosedEachBestEffort(failure, perWorkerGroupByFunctions);
+        failure = Misc.clearBestEffort(failure, filterContext);
         memoryTracker = null;
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     public AsyncFilterContext getFilterContext() {
@@ -264,6 +273,12 @@ public class AsyncGroupingSetsAtom implements StatefulAtom, Reopenable, Closeabl
 
     public ObjList<Function> getOwnerKeyFunctions() {
         return ownerKeyFunctions;
+    }
+
+    @Override
+    @TestOnly
+    public PerWorkerLocks getPerWorkerLocks() {
+        return locks;
     }
 
     public RecordSink getRecordSink(int slotId) {

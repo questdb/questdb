@@ -28,9 +28,9 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.MetadataCacheReader;
 import io.questdb.cairo.MetadataCacheWriter;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -68,11 +68,11 @@ public class LiveViewColdMetadataCacheTest extends AbstractLiveViewCheckpointCom
     private static final int BOUNDARIES = 5;
     private static final String DAILY_ANCHOR = "2026-01-01T";
     private static final String HEAD_BOUNDARY = "2026-01-01T09:00:40.000000Z";
-    private static final LogCapture capture = new LogCapture();
+    private static final LiveViewEventRecorder events = new LiveViewEventRecorder();
 
     @After
     public void resetClock() {
-        capture.stop();
+        events.stop();
         setCurrentMicros(-1);
     }
 
@@ -82,7 +82,7 @@ public class LiveViewColdMetadataCacheTest extends AbstractLiveViewCheckpointCom
         // resumed one rather than a difference of zero.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         setCurrentMicros(0);
-        capture.start();
+        events.start();
     }
 
     @Test
@@ -94,7 +94,7 @@ public class LiveViewColdMetadataCacheTest extends AbstractLiveViewCheckpointCom
             // Re-arm the capture so the two assertNotLogged below describe the restart alone.
             // Left spanning the seed, they would be asserting something about the seed as well,
             // and would fail for the wrong reason the day a seed legitimately rebuilds.
-            capture.start();
+            events.start();
 
             restartWithAColdCatalogue();
             Assert.assertNull(
@@ -114,9 +114,8 @@ public class LiveViewColdMetadataCacheTest extends AbstractLiveViewCheckpointCom
             // The load-bearing pair. isCheckpointRestoreSucceeded() cannot carry this on its
             // own - the from-base rebuild sets it too - so the witness is the ladder the
             // rebuild would have retired, and the absence of the rebuild's own log line.
-            capture.drain();
-            capture.assertNotLogged("could not restore live view from checkpoint timeline, rebuilding derived state");
-            capture.assertNotLogged("live view restart rebuilding from applied base");
+            events.assertNotLogged(LiveViewEvent.TIMELINE_RESTORE_FAILED);
+            events.assertNotLogged(LiveViewEvent.RESTART_REBUILD);
             Assert.assertEquals(
                     "a restart ahead of the hydrator must resume the ladder, not retire it",
                     BOUNDARIES,

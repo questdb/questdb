@@ -328,10 +328,7 @@ class EncodedSortLimitedLightRecordCursor implements DelegatingRecordCursor, Rec
             if (limit == Long.MAX_VALUE) {
                 // Unbounded build keeps every scanned row, so pre-size the buffer the
                 // way EncodedSortLightRecordCursor does instead of growing per row.
-                final long estimatedSize = baseCursor.size();
-                if (estimatedSize > 0) {
-                    entries.presize(estimatedSize);
-                }
+                entries.presize(baseCursor);
             }
             runBuild();
         }

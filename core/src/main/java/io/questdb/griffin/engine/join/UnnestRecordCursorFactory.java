@@ -70,7 +70,7 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory imple
         if (hasOrdinality) {
             sources.add(new OrdinalityUnnestSource());
         }
-        this.cursor = new UnnestRecordCursor(columnSplit, sources);
+        this.cursor = new UnnestRecordCursor(columnSplit, functions, sources);
     }
 
     @Override
@@ -274,8 +274,10 @@ public class UnnestRecordCursorFactory extends AbstractRecordCursorFactory imple
 
         public UnnestRecordCursor(
                 int columnSplit,
+                ObjList<Function> functions,
                 ObjList<UnnestSource> sources
         ) {
+            this.functions = functions;
             this.sources = sources;
             this.record = new UnnestRecord(columnSplit, sources);
         }
