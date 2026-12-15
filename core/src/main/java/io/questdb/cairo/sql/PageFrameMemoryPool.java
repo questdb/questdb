@@ -492,6 +492,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         final DecodedFrameBuffers cached = byFrameIndex.get(frameIndex);
         return cached != null && cached.trailingMaxRows > 0;
     }
+
     public long getBindGeneration() {
         return bindGeneration;
     }

@@ -1979,9 +1979,9 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             for (boolean isFullFat : new boolean[]{false, true}) {
                 final String sql = isFullFat
                         ? "SELECT a.v, b.id FROM p3la_a a RIGHT JOIN p3la_b b ON a.v > b.u "
-                        + "JOIN p3la_c c ON a.k = c.k AND b.k = c.k AND b.tag = c.tag LIMIT 1"
+                          + "JOIN p3la_c c ON a.k = c.k AND b.k = c.k AND b.tag = c.tag LIMIT 1"
                         : "SELECT a.v, b.id FROM p3la_a a RIGHT JOIN (SELECT * FROM p3la_b ORDER BY id DESC) b ON a.v > b.u "
-                        + "JOIN p3la_c c ON a.k = c.k AND b.k = c.k AND b.tag = c.tag LIMIT 1";
+                          + "JOIN p3la_c c ON a.k = c.k AND b.k = c.k AND b.tag = c.tag LIMIT 1";
                 if (!isFullFat) {
                     assertQuery(sql)
                             .noLeakCheck()
@@ -6122,7 +6122,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             TestUtils.assertContains(expected.getFlyweightMessage(), "scalar sub-query returned more than one row");
                         }
                         Assert.assertTrue("expected O(M) checks (< 50_000) for scalar subquery " + scalarSql
-                                + ", got " + counting.getCheckCount() + " (fullFat=" + isFullFat + ")",
+                                        + ", got " + counting.getCheckCount() + " (fullFat=" + isFullFat + ")",
                                 counting.getCheckCount() < 50_000L);
                     } finally {
                         ((SqlExecutionContextImpl) sqlExecutionContext).with(prev);
@@ -6501,7 +6501,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         final int earlyEvals = TestLatchedCounterFunctionFactory.getCount();
                         final long baseEvals = 4_096L * 20L + stopAt * 100L;
                         Assert.assertTrue("expected < 2x BASE ON evals at unannounced stop E=" + stopAt
-                                + " (evals=" + earlyEvals + ", base=" + baseEvals + ", fullFat=" + isFullFat + ")",
+                                        + " (evals=" + earlyEvals + ", base=" + baseEvals + ", fullFat=" + isFullFat + ")",
                                 earlyEvals < baseEvals * 2L);
                     } finally {
                         TestLatchedCounterFunctionFactory.reset(null);
