@@ -25,6 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.AbstractRecordCursorFactory;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
@@ -32,6 +33,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.table.RuntimeConstGateRecordCursorFactory;
@@ -181,6 +183,53 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
             println(factory.getMetadata(), cursor);
             TestUtils.assertEquals(expected, sink);
         }
+    }
+
+    @Test
+    public void testBareBindVarIsBooleanPredicate() throws Exception {
+        // a predicate admits only a BOOLEAN, so a bind variable that is the whole WHERE or ON clause has that type
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("INSERT INTO t VALUES ('2018-01-02T00:00:00.000000Z', 2, 'b')");
+            // the rows with the variable set to true, and those with it set to false
+            final String[][] cases = {
+                    {"SELECT v FROM t WHERE $1", "v\n1\n2\n", "v\n"},
+                    {"SELECT count() c FROM t WHERE $1", "c\n2\n", "c\n0\n"},
+                    {"SELECT a.v, b.v FROM t a JOIN t b ON $1 ORDER BY 1, 2", "v\tv1\n1\t1\n1\t2\n2\t1\n2\t2\n", "v\tv1\n"},
+                    {"SELECT a.v, b.v FROM t a LEFT JOIN t b ON $1 ORDER BY 1, 2", "v\tv1\n1\t1\n1\t2\n2\t1\n2\t2\n", "v\tv1\n1\tnull\n2\tnull\n"},
+                    {"SELECT a.v, b.v FROM t a RIGHT JOIN t b ON $1 ORDER BY 1, 2", "v\tv1\n1\t1\n1\t2\n2\t1\n2\t2\n", "v\tv1\nnull\t1\nnull\t2\n"},
+                    {"SELECT a.v, b.v FROM t a FULL JOIN t b ON $1 ORDER BY 1, 2", "v\tv1\n1\t1\n1\t2\n2\t1\n2\t2\n", "v\tv1\nnull\t1\nnull\t2\n1\tnull\n2\tnull\n"}
+            };
+            for (String[] testCase : cases) {
+                bindVariableService.clear();
+                try (RecordCursorFactory factory = select(testCase[0])) {
+                    Assert.assertEquals(testCase[0], ColumnType.BOOLEAN, bindVariableService.getFunction(0).getType());
+                    for (int i = 0; i < 2; i++) {
+                        bindVariableService.setBoolean(0, true);
+                        assertQueryResult(factory, testCase[1]);
+                        bindVariableService.setBoolean(0, false);
+                        assertQueryResult(factory, testCase[2]);
+                        bindVariableService.setStr(0, "true");
+                        assertQueryResult(factory, testCase[1]);
+                        // a BOOLEAN holds no NULL: it reads false
+                        bindVariableService.setStr(0, null);
+                        assertQueryResult(factory, testCase[2]);
+                    }
+                    try {
+                        bindVariableService.setLong(0, 1);
+                        Assert.fail(testCase[0]);
+                    } catch (SqlException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "bind variable at 0 is defined as BOOLEAN and cannot accept LONG");
+                    }
+                }
+                // a variable whose type the client set before the query compiles keeps it, and none but BOOLEAN is a predicate
+                for (int type : new int[]{ColumnType.LONG, ColumnType.DOUBLE, ColumnType.STRING, ColumnType.VARCHAR, ColumnType.TIMESTAMP}) {
+                    bindVariableService.clear();
+                    bindVariableService.define(0, type, 0);
+                    assertExceptionNoLeakCheck(testCase[0], testCase[0].indexOf("$1"), "boolean expression expected");
+                }
+            }
+        });
     }
 
     @Test

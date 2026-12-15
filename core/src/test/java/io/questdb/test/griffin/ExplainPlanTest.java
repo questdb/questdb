@@ -220,15 +220,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
                           functions: [a.name,a.age,b.address,a.ts,dateadd('m',-1,b.ts),dateadd('m',1,b.ts)]
                             Filter filter: a.ts>=dateadd('m',-1,b2.ts)
                                 Cross Join
-                                    Filter filter: b.age=10
-                                        Nested Loop Left Join
-                                          filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts)
+                                    Filter filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts)
+                                        Cross Join
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: table_1
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: table_2
+                                            Async JIT Filter workers: 1
+                                              filter: age=10
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: table_2
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: table_2
@@ -344,15 +345,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 .assertsPlan("""
                         VirtualRecord
                           functions: [a.name,a.age,b.address,a.ts,dateadd('m',-1,b.ts),dateadd('m',1,b.ts)]
-                            Filter filter: b.age=10
-                                Nested Loop Left Join
-                                  filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts)
+                            Filter filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts)
+                                Cross Join
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: table_1
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: table_2
+                                    Async JIT Filter workers: 1
+                                      filter: age=10
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: table_2
                         """);
     }
 
@@ -4413,18 +4415,29 @@ public class ExplainPlanTest extends AbstractCairoTest {
             execute("create table a ( i int)");
             execute("create table b ( i int)");
             String[] joinTypes = {"LEFT", "RIGHT", "FULL"};
-            String[] joinFactoryTypes = {"Hash Left Outer Join Light", "Hash Right Outer Join Light", "Hash Full Outer Join Light"};
+            String[] joinFactoryTypes = {"Hash Join Light", "Hash Right Outer Join Light", "Hash Right Outer Join Light"};
 
             for (int i = 0; i < joinTypes.length; i++) {
                 String joinType = joinTypes[i];
                 String factoryType = joinFactoryTypes[i];
-                // A RIGHT join preserves b, so the predicate filters b before the join. LEFT and FULL
-                // NULL-extend b, so it stays a filter above the join.
+                // The predicate rejects NULL, so it filters b's scan. It drops the rows that LEFT and FULL extend with a
+                // NULL b, which leaves an INNER and a RIGHT join.
                 assertQuery("select * from a " + joinType + " join b on i where b.i is not null")
                         .noLeakCheck()
-                        .assertsPlan("RIGHT".equals(joinType)
-                                ? "SelectedRecord\n" + "    " + factoryType + "\n" + "      condition: b.i=a.i\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: a\n" + "        Hash\n" + "            Async JIT Filter workers: 1\n" + "              filter: i!=null\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: b\n"
-                                : "SelectedRecord\n" + "    Filter filter: b.i!=null\n" + "        " + factoryType + "\n" + "          condition: b.i=a.i\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: a\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: b\n");
+                        .assertsPlan("""
+                                SelectedRecord
+                                    %s
+                                      condition: b.i=a.i
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
+                                        Hash
+                                            Async JIT Filter workers: 1
+                                              filter: i!=null
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: b
+                                """.formatted(factoryType));
             }
         });
     }
@@ -6033,17 +6046,17 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 .ddl("CREATE TABLE ta (akey SYMBOL INDEX, av STRING)", "CREATE TABLE tb (bkey SYMBOL INDEX, bv STRING)")
                 .assertsPlan("""
                         SelectedRecord
-                            Filter filter: b.bkey='x'
-                                Hash Left Outer Join Light
-                                  condition: b.bkey=a.akey
-                                  symbolKeyJoin: true
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: ta
-                                    Hash
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: tb
+                            Hash Join Light
+                              condition: b.bkey=a.akey
+                              symbolKeyJoin: true
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: ta
+                                Hash
+                                    DeferredSingleSymbolFilterPageFrame
+                                        Index forward scan on: bkey deferred: true
+                                          filter: bkey='x'
+                                        Frame forward scan on: tb
                         """);
     }
 
@@ -6502,14 +6515,6 @@ public class ExplainPlanTest extends AbstractCairoTest {
             for (int i = 0; i < 3; i++) {
                 String joinType = joinTypes[i];
                 String factoryType = joinFactoryTypes[i];
-                // RIGHT and FULL OUTER NULL-extend T1, so a T1 predicate stays a post-join filter; one that rejects
-                // NULL filters T1's scan as well.
-                boolean isLeftNulled = "RIGHT".equals(joinType) || "FULL".equals(joinType);
-                String downgradedFactoryType = "RIGHT".equals(joinType)
-                        ? "Hash Join Light"
-                        : "FULL".equals(joinType)
-                          ? "Hash Left Outer Join Light"
-                          : factoryType;
                 // The three-input queries below keep the ordinary plan; the two parent-model
                 // ones are two-input joins that the fused hash join GROUP BY takes, except for the
                 // RIGHT join's predicate on T2, its preserved side.
@@ -6517,18 +6522,64 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 boolean isSwapped = "RIGHT".equals(joinType);
                 boolean isT2Fused = isFused && !isSwapped;
 
+                // A T1 predicate that rejects NULL filters T1's scan and drops the rows that RIGHT and FULL extend with
+                // a NULL T1, which leaves an INNER and a LEFT join.
+                String leftFilteredFactoryType = switch (joinType) {
+                    case "RIGHT" -> "Hash Join Light";
+                    case "FULL" -> "Hash Left Outer Join Light";
+                    default -> factoryType;
+                };
                 assertQuery("SELECT count(1) " + "FROM tab as T1 " + joinType + " JOIN tab as T2 ON T1.created=T2.created " + "JOIN tab as T3 ON T2.created=T3.created " + "WHERE T1.value=1")
                         .noLeakCheck()
-                        .assertsPlan(isLeftNulled
-                                ? "Count\n" + "    Hash Join Light\n" + "      condition: T3.created=T2.created\n" + "        Filter filter: T1.value=1\n" + "            " + factoryType + "\n" + "              condition: T2.created=T1.created\n" + "                Async JIT Filter workers: 1\n" + "                  filter: value=1\n" + "                    PageFrame\n" + "                        Row forward scan\n" + "                        Frame forward scan on: tab\n" + "                Hash\n" + "                    PageFrame\n" + "                        Row forward scan\n" + "                        Frame forward scan on: tab\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n"
-                                : "Count\n" + "    Hash Join Light\n" + "      condition: T3.created=T2.created\n" + "        " + factoryType + "\n" + "          condition: T2.created=T1.created\n" + "            Async JIT Filter workers: 1\n" + "              filter: value=1\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n");
+                        .assertsPlan("""
+                                Count
+                                    Hash Join Light
+                                      condition: T3.created=T2.created
+                                        %s
+                                          condition: T2.created=T1.created
+                                            Async JIT Filter workers: 1
+                                              filter: value=1
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: tab
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: tab
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tab
+                                """.formatted(leftFilteredFactoryType));
 
-                // A RIGHT join preserves T2, so the predicate narrows T2's scan to an interval.
+                // A T2 predicate that rejects NULL narrows T2's scan to an interval and drops the rows that LEFT and
+                // FULL extend with a NULL T2. LEFT becomes an INNER join, across which the predicate copies onto T3.
+                final String intervalScan = """
+                        Interval forward scan on: tab
+                          intervals: [("1970-01-01T00:00:00.000001Z","1970-01-01T00:00:00.000001Z")]
+                        """;
                 assertQuery("SELECT count(1) " + "FROM tab as T1 " + joinType + " JOIN tab as T2 ON T1.created=T2.created " + "JOIN tab as T3 ON T2.created=T3.created " + "WHERE T2.created=1")
                         .noLeakCheck()
-                        .assertsPlan(isSwapped
-                                ? "Count\n" + "    Hash Join Light\n" + "      condition: T3.created=T2.created\n" + "        " + factoryType + "\n" + "          condition: T2.created=T1.created\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Interval forward scan on: tab\n" + "                      intervals: [(\"1970-01-01T00:00:00.000001Z\",\"1970-01-01T00:00:00.000001Z\")]\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n"
-                                : "Count\n" + "    Hash Join Light\n" + "      condition: T3.created=T2.created\n" + "        Filter filter: 1=T2.created\n" + "            " + factoryType + "\n" + "              condition: T2.created=T1.created\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n" + "                Hash\n" + "                    PageFrame\n" + "                        Row forward scan\n" + "                        Frame forward scan on: tab\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n");
+                        .assertsPlan("""
+                                Count
+                                    Hash Join Light
+                                      condition: T3.created=T2.created
+                                        %s
+                                          condition: T2.created=T1.created
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tab
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                """.formatted("LEFT".equals(joinType) ? "Hash Join Light" : "Hash Right Outer Join Light")
+                                + intervalScan.indent(20)
+                                + """
+                                Hash
+                                    PageFrame
+                                        Row forward scan
+                                """.indent(8)
+                                + ("LEFT".equals(joinType) ? intervalScan : "Frame forward scan on: tab\n").indent(16));
 
                 assertQuery("SELECT count(1) " + "FROM tab as T1 " + joinType + " JOIN tab as T2 ON T1.created=T2.created " + "JOIN tab as T3 ON T2.created=T3.created " + "WHERE T3.value=1")
                         .noLeakCheck()
@@ -6561,9 +6612,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .assertsPlan(isFused
                                 ? fusedCountPlan(isSwapped, isSwapped ? "postJoinFilter: T1.value=T1.value" : null, false)
-                                : isLeftNulled
-                                  ? "Count\n" + "    Filter filter: T1.value=T1.value\n" + "        " + factoryType + "\n" + "          condition: T2.created=T1.created\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n"
-                                  : "Count\n" + "    SelectedRecord\n" + "        " + factoryType + "\n" + "          condition: T2.created=T1.created\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n");
+                                : "Count\n" + "    Filter filter: T1.value=T1.value\n" + "        " + factoryType + "\n" + "          condition: T2.created=T1.created\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n");
             }
         });
     }
@@ -6652,8 +6701,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .assertsPlan("""
                                 Limit value: 10 skip-rows-max: 0 take-rows-max: 10
-                                    VirtualRecord
-                                      functions: [a.x,h.offset,b.y]
+                                    SelectedRecord
                                         Async JIT Horizon Join Projection workers: 1 offsets: 1
                                           filter: v=0
                                             PageFrame
@@ -7399,12 +7447,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             Encode sort
                               keys: [ak, r1k, l1k, r2k, mk]
                                 SelectedRecord
-                                    Filter filter: 0<l1.x
-                                        Hash Join Light
-                                          condition: m.k=r2.k
-                                            Nested Loop Right Join
-                                              filter: l1.x<r2.x
-                                                Hash Left Outer Join Light
+                                    Hash Join Light
+                                      condition: m.k=r2.k
+                                        Filter filter: l1.x<r2.x
+                                            Cross Join
+                                                Hash Join Light
                                                   condition: l1.k=r1.k
                                                     Nested Loop Right Join
                                                       filter: a.x<r1.x
@@ -7415,16 +7462,18 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                                             Row forward scan
                                                             Frame forward scan on: r1
                                                     Hash
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: l1
+                                                        Async JIT Filter workers: 1
+                                                          filter: 0<x
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: l1
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: r2
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: m
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: m
                             """)
                     .returns("""
                             ak\tr1k\tl1k\tr2k\tmk
@@ -7442,19 +7491,19 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                     Filter filter: 0<q.v
                                         Hash Join Light
                                           condition: m.k=r1.k
-                                            Nested Loop Right Join
-                                              filter: a.x<r1.x
-                                                AsOf Join Fast
-                                                  condition: q.k=a.k
+                                            Filter filter: a.x<r1.x
+                                                Cross Join
+                                                    AsOf Join Fast
+                                                      condition: q.k=a.k
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: a
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: q
                                                     PageFrame
                                                         Row forward scan
-                                                        Frame forward scan on: a
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: q
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: r1
+                                                        Frame forward scan on: r1
                                             Hash
                                                 PageFrame
                                                     Row forward scan
@@ -13746,29 +13795,30 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 AsOf Join Fast
                                     Hash Join Light
                                       condition: a2.t=a3.tn
-                                        Filter filter: __timestamp_key_eq(a1.t,a3.tn)
+                                        Hash Join Light
+                                          condition: a1.l=a3.l and a1.t=a3.t
                                             Hash Join Light
-                                              condition: a1.t=a3.t and a1.l=a3.l
+                                              condition: a3.s=a4.s
+                                              symbolKeyJoin: true
                                                 Hash Join Light
-                                                  condition: a3.s=a4.s
-                                                  symbolKeyJoin: true
-                                                    Hash Join Light
-                                                      condition: a4.k=a0.k
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: trades
-                                                        Hash
-                                                            PageFrame
-                                                                Row forward scan
-                                                                Frame forward scan on: accts
+                                                  condition: a4.k=a0.k
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: trades
                                                     Hash
                                                         PageFrame
                                                             Row forward scan
-                                                            Frame forward scan on: routes
+                                                            Frame forward scan on: accts
                                                 Hash
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: books
+                                                    Async Filter workers: 1
+                                                      filter: __timestamp_key_eq(t,tn)
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: routes
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: books
                                         Hash
                                             PageFrame
                                                 Row forward scan
@@ -13790,29 +13840,30 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                       condition:\s
                                         Hash Join
                                           condition: a2.t=a3.tn
-                                            Filter filter: __timestamp_key_eq(a1.t,a3.tn)
+                                            Hash Join
+                                              condition: a1.l=a3.l and a1.t=a3.t
                                                 Hash Join
-                                                  condition: a1.t=a3.t and a1.l=a3.l
+                                                  condition: a3.s=a4.s
+                                                  symbolKeyJoin: true
                                                     Hash Join
-                                                      condition: a3.s=a4.s
-                                                      symbolKeyJoin: true
-                                                        Hash Join
-                                                          condition: a4.k=a0.k
-                                                            PageFrame
-                                                                Row forward scan
-                                                                Frame forward scan on: trades
-                                                            Hash
-                                                                PageFrame
-                                                                    Row forward scan
-                                                                    Frame forward scan on: accts
+                                                      condition: a4.k=a0.k
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: trades
                                                         Hash
                                                             PageFrame
                                                                 Row forward scan
-                                                                Frame forward scan on: routes
+                                                                Frame forward scan on: accts
                                                     Hash
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: books
+                                                        Async Filter workers: 1
+                                                          filter: __timestamp_key_eq(t,tn)
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: routes
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: books
                                             Hash
                                                 PageFrame
                                                     Row forward scan
@@ -13835,22 +13886,23 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 AsOf Join Fast
                                     Hash Join Light
                                       condition: a2.t=a3.tn
-                                        Filter filter: __timestamp_key_eq(a1.t,a3.tn)
+                                        Hash Join Light
+                                          condition: a1.t=a3.t
                                             Hash Join Light
-                                              condition: a1.t=a3.t
-                                                Hash Join Light
-                                                  condition: a3.k=a0.k
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: trades
-                                                    Hash
+                                              condition: a3.k=a0.k
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: trades
+                                                Hash
+                                                    Async Filter workers: 1
+                                                      filter: __timestamp_key_eq(t,tn)
                                                         PageFrame
                                                             Row forward scan
                                                             Frame forward scan on: routes
-                                                Hash
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: books
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: books
                                         Hash
                                             PageFrame
                                                 Row forward scan
@@ -13876,31 +13928,32 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 AsOf Join Fast
                                     Hash Join Light
                                       condition: a2.t=a3.tn
-                                        Filter filter: __timestamp_key_eq(a1.t,a3.tn)
+                                        Hash Join Light
+                                          condition: a1.l=a3.l and a1.t=a3.t
                                             Hash Join Light
-                                              condition: a1.t=a3.t and a1.l=a3.l
+                                              condition: a3.s=a4.s
+                                              symbolKeyJoin: true
                                                 Hash Join Light
-                                                  condition: a3.s=a4.s
-                                                  symbolKeyJoin: true
-                                                    Hash Join Light
-                                                      condition: a4.k=a0.k
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: trades
-                                                        Hash
-                                                            PageFrame
-                                                                Row forward scan
-                                                                Frame forward scan on: accts
+                                                  condition: a4.k=a0.k
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: trades
                                                     Hash
                                                         PageFrame
                                                             Row forward scan
-                                                            Frame forward scan on: routes
+                                                            Frame forward scan on: accts
                                                 Hash
-                                                    VirtualRecord
-                                                      functions: [dateadd('s',0,t),l]
+                                                    Async Filter workers: 1
+                                                      filter: __timestamp_key_eq(t,tn)
                                                         PageFrame
                                                             Row forward scan
-                                                            Frame forward scan on: books
+                                                            Frame forward scan on: routes
+                                            Hash
+                                                VirtualRecord
+                                                  functions: [dateadd('s',0,t),l]
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: books
                                         Hash
                                             PageFrame
                                                 Row forward scan
@@ -13925,10 +13978,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             SelectedRecord
                                 AsOf Join Fast
                                     Hash Join Light
-                                      condition: a2.t=a3.t
+                                      condition: a2.t=a1.t
                                         Hash Join Light
-                                          condition: a1.t=a3.T and a1.l=a3.l
-                                          filter: __timestamp_key_eq(a1.tn,a1.t)
+                                          condition: a1.l=a3.l and a1.t=a3.T
                                             Hash Join Light
                                               condition: a3.s=a4.s
                                               symbolKeyJoin: true
@@ -13946,9 +13998,11 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                                         Row forward scan
                                                         Frame forward scan on: books
                                             Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: routes
+                                                Async Filter workers: 1
+                                                  filter: __timestamp_key_eq(tn,t)
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: routes
                                         Hash
                                             PageFrame
                                                 Row forward scan
@@ -13974,30 +14028,31 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 AsOf Join Fast
                                     Hash Join Light
                                       condition: a2.s=a3.v
-                                        Filter filter: a1.s=a3.v
+                                        Hash Join Light
+                                          condition: a1.l=a3.l and a1.s=a3.s
+                                          symbolKeyJoin: true
                                             Hash Join Light
-                                              condition: a1.s=a3.s and a1.l=a3.l
+                                              condition: a3.s=a4.s
                                               symbolKeyJoin: true
                                                 Hash Join Light
-                                                  condition: a3.s=a4.s
-                                                  symbolKeyJoin: true
-                                                    Hash Join Light
-                                                      condition: a4.k=a0.k
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: trades
-                                                        Hash
-                                                            PageFrame
-                                                                Row forward scan
-                                                                Frame forward scan on: accts
+                                                  condition: a4.k=a0.k
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: trades
                                                     Hash
                                                         PageFrame
                                                             Row forward scan
-                                                            Frame forward scan on: routes
+                                                            Frame forward scan on: accts
                                                 Hash
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: books
+                                                    Async Filter workers: 1
+                                                      filter: s=v
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: routes
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: books
                                         Hash
                                             PageFrame
                                                 Row forward scan

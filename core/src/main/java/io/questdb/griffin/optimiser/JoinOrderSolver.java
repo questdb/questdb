@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.optimiser;
 
+import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
@@ -70,6 +71,7 @@ final class JoinOrderSolver implements Mutable {
     private final ObjectPool<IntHashSet> childrenPool;
     private final OptimiserContext context;
     private final ObjectPool<JoinDependency> dependencyPool;
+    private final ObjectPool<JoinEquality> equalityPool;
     /**
      * The index of the key that stands for each slave column the input being keyed filters on the equality with the
      * slave column of that key, see {@link #addKey}.
@@ -77,6 +79,10 @@ final class JoinOrderSolver implements Mutable {
     private final IntIntHashMap filteredColumnKeys = new IntIntHashMap();
     private final IntList inCounts;
     private final ObjList<JoinKind> joinTypes;
+    /**
+     * The inputs that a key ties to each input, see {@link #linkKeyPartners}.
+     */
+    private final ObjList<IntHashSet> keyPartners = new ObjList<>();
     /**
      * The inputs that paths of ordering constraints order after each input, see {@link JoinGraph#setReachableInputs}.
      */
@@ -126,6 +132,7 @@ final class JoinOrderSolver implements Mutable {
     ) {
         this.context = context;
         this.dependencyPool = planNodes.joinDependencies;
+        this.equalityPool = planNodes.joinEqualities;
         this.markedIndexes = markedIndexes;
         this.stagedIndexes = stagedIndexes;
         this.bestOrder = bestOrder;
@@ -146,6 +153,7 @@ final class JoinOrderSolver implements Mutable {
     public void clear() {
         bestJoinTypes.clear();
         filteredColumnKeys.clear();
+        keyPartners.clear();
         movedKeys.clear();
         replacedKeys.clear();
         dependencies = null;
@@ -199,6 +207,7 @@ final class JoinOrderSolver implements Mutable {
                 }
             }
             reorder();
+            keyRepeatedColumnsEarlier(join);
             validateOrder();
             if (!isDecorrelated) {
                 liftKeylessInputs(join, readColumnIds);
@@ -256,6 +265,19 @@ final class JoinOrderSolver implements Mutable {
             }
         }
         return false;
+    }
+
+    /**
+     * Whether join keys on columns of the two types match the values that {@link LogicalPlans#keyEqualityName} equates,
+     * and two columns that match a third one match each other.
+     */
+    private static boolean isKeyMatchTransitive(int typeA, int typeB) {
+        return LogicalPlans.isKeyMatchType(typeA, typeB) || ColumnType.isTimestamp(typeA) && ColumnType.isTimestamp(typeB);
+    }
+
+    private static int keyColumnType(JoinPlan join, JoinEquality key, int source) {
+        final OutputSchema output = join.getInputs().getQuick(source).getSourceOutput();
+        return output.getColumnType(output.getColumnIndexById(key.getColumnId(source)));
     }
 
     /**
@@ -344,9 +366,12 @@ final class JoinOrderSolver implements Mutable {
 
     /**
      * Appends the source to the candidate order, readies the inputs that waited for it alone, and returns its cost.
+     * With {@code isKeySideFree}, it also readies the inputs that a key ties to the source, see
+     * {@link #topologicalOrder}.
      */
-    private int appendToOrder(int source) {
+    private int appendToOrder(int source, boolean isKeySideFree) {
         candidateOrder.add(source);
+        inCounts.setQuick(source, -1);
         final IntHashSet sourceChildren = children.getQuick(source);
         for (int i = 0, n = sourceChildren.size(); i < n; i++) {
             final int child = sourceChildren.get(i);
@@ -358,7 +383,29 @@ final class JoinOrderSolver implements Mutable {
                 }
             }
         }
+        if (isKeySideFree) {
+            final IntHashSet partners = keyPartners.getQuick(source);
+            for (int i = 0, n = partners.size(); i < n; i++) {
+                final int partner = partners.get(i);
+                if (inCounts.getQuick(partner) == 0 && markedIndexes.add(partner)) {
+                    ready.add(partner);
+                }
+            }
+        }
         return joinTypes.getQuick(source) == JoinKind.CROSS ? 10 : 5;
+    }
+
+    /**
+     * The CROSS steps after the first step of the order.
+     */
+    private int countCrossSteps(IntList order) {
+        int count = 0;
+        for (int i = 1, n = order.size(); i < n; i++) {
+            if (joinTypes.getQuick(order.getQuick(i)) == JoinKind.CROSS) {
+                count++;
+            }
+        }
+        return count;
     }
 
     private boolean dependsOn(int source, int target) {
@@ -542,6 +589,87 @@ final class JoinOrderSolver implements Mutable {
     }
 
     /**
+     * Whether one of two keys of the step can go as the equality they imply holds without it, see
+     * {@link #keyRepeatedColumnsEarlier}: join keys on the three columns match transitively, and either a key of an
+     * INNER step holds the equality, or the method keys or filters an INNER or CROSS input on it, which no RIGHT, FULL
+     * or SPLICE step, the last of them before the step at {@code nulling}, separates from the step.
+     */
+    private boolean isRepeatedKeyReplaced(JoinPlan join, int step, JoinEquality a, JoinEquality b, IntList positions, int nulling) throws SqlException {
+        final int stepType = keyColumnType(join, a, step);
+        final int aSource = a.getOtherSource(step);
+        final int bSource = b.getOtherSource(step);
+        if (a.getColumnId(step) != b.getColumnId(step) || a.getColumnId(aSource) == b.getColumnId(bSource)
+                || !isKeyMatchTransitive(stepType, keyColumnType(join, a, aSource))
+                || !isKeyMatchTransitive(stepType, keyColumnType(join, b, bSource))) {
+            return false;
+        }
+        final boolean isALater = positions.getQuick(aSource) > positions.getQuick(bSource);
+        final int later = isALater ? aSource : bSource;
+        final int earlier = isALater ? bSource : aSource;
+        final JoinDependency dependency = dependencies.getQuick(later);
+        if (joinTypes.getQuick(later) == JoinKind.INNER && dependency.findKey(a.getColumnId(aSource), b.getColumnId(bSource)) != null) {
+            return true;
+        }
+        final JoinKind type = joinTypes.getQuick(step);
+        if (type != JoinKind.INNER && type != JoinKind.RIGHT_OUTER || joinTypes.getQuick(later).isBarrier()
+                || joinTypes.getQuick(earlier).isBarrier() || positions.getQuick(later) <= nulling) {
+            return false;
+        }
+        if (aSource == bSource) {
+            final int position = a.getPosition(aSource);
+            graph.addResidual(context.bindEquality(b.getColumnId(bSource), a.getColumnId(aSource), join.getOutput(), position), aSource);
+            return true;
+        }
+        addParent(earlier, later);
+        dependencies.getQuick(later).getKeys().add(equalityPool.next().ofDerived(isALater ? b : a, earlier, isALater ? a : b, later));
+        joinTypes.setQuick(later, JoinKind.INNER);
+        return true;
+    }
+
+    /**
+     * Where two keys of a step read one of its columns, they equate the columns they read on the inputs before it.
+     * Drops one of the two keys where a key of an INNER step holds that equality already. Otherwise, where the step
+     * drops the rows that fail it, an INNER or a RIGHT step, keys the later of these inputs on the other, or filters
+     * the input both keys read, in place of one of the two keys: the rows drop out at the first step that can tell.
+     * The steps run last to first, as a key moves to an earlier step.
+     */
+    private void keyRepeatedColumnsEarlier(JoinPlan join) throws SqlException {
+        final IntList positions = inCounts;
+        positions.setAll(dependencies.size(), 0);
+        int nulling = -1;
+        for (int i = 0, n = bestOrder.size(); i < n; i++) {
+            positions.setQuick(bestOrder.getQuick(i), i);
+            if (joinTypes.getQuick(bestOrder.getQuick(i)).isMasterNulling()) {
+                nulling = i;
+            }
+        }
+        for (int position = bestOrder.size() - 1; position > 0; position--) {
+            final int step = bestOrder.getQuick(position);
+            if (position == nulling) {
+                do {
+                    nulling--;
+                } while (nulling > -1 && !joinTypes.getQuick(bestOrder.getQuick(nulling)).isMasterNulling());
+            }
+            final JoinDependency dependency = dependencies.getQuick(step);
+            if (dependency != null && !dependency.hasImpliedKeys()) {
+                final ObjList<JoinEquality> keys = dependency.getKeys();
+                for (int i = keys.size() - 1; i > 0; i--) {
+                    for (int k = i - 1; k >= 0; k--) {
+                        if (isRepeatedKeyReplaced(join, step, keys.getQuick(i), keys.getQuick(k), positions, nulling)) {
+                            // the key that reads the earlier input stays
+                            if (positions.getQuick(keys.getQuick(i).getOtherSource(step)) < positions.getQuick(keys.getQuick(k).getOtherSource(step))) {
+                                keys.setQuick(k, keys.getQuick(i));
+                            }
+                            keys.remove(i);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * Joins a key-less CROSS or LEFT input that the master side of a RIGHT or FULL step holds after that step instead,
      * as an {@link JoinKind#OUTER_CROSS} or {@link JoinKind#OUTER_LEFT} step, so the outer step joins each master row
      * once instead of once per row the input joins to it, and a LEFT input evaluates its ON clause only for the rows
@@ -596,6 +724,32 @@ final class JoinOrderSolver implements Mutable {
         }
     }
 
+    /**
+     * Collects the inputs that the keys tie to each input, whichever of the two holds the key, into
+     * {@link #keyPartners}. A key of a RIGHT, FULL or SPLICE step ties no input to it: the step joins after every input
+     * before it.
+     */
+    private void linkKeyPartners() {
+        keyPartners.clear();
+        for (int i = 0, n = dependencies.size(); i < n; i++) {
+            keyPartners.add(childrenPool.next());
+        }
+        for (int i = 0, n = dependencies.size(); i < n; i++) {
+            final JoinDependency dependency = dependencies.getQuick(i);
+            if (dependency != null) {
+                final ObjList<JoinEquality> keys = dependency.getKeys();
+                for (int k = 0, count = keys.size(); k < count; k++) {
+                    final int left = keys.getQuick(k).getLeftSource();
+                    final int right = keys.getQuick(k).getRightSource();
+                    if (!joinTypes.getQuick(left).isMasterNulling() && !joinTypes.getQuick(right).isMasterNulling()) {
+                        keyPartners.getQuick(left).add(right);
+                        keyPartners.getQuick(right).add(left);
+                    }
+                }
+            }
+        }
+    }
+
     private JoinDependency moveClauses(JoinDependency from, JoinDependency to) {
         final JoinDependency retained = dependencyPool.next().of(from.getSlave());
         int nextPosition = 0;
@@ -643,15 +797,19 @@ final class JoinOrderSolver implements Mutable {
     }
 
     /**
-     * Orders by the edges the join semantics impose alone and keys every INNER or CROSS step by the equalities whose
-     * other input the order joins earlier: the fallback when no candidate of the cost search orders the keys. A key
-     * that reads an outer or temporal input stays where it is.
+     * Orders by the edges the join semantics impose alone, leaving the order in {@link #candidateOrder}, and keys
+     * every INNER or CROSS step by the equalities whose other input the order joins earlier. A key that reads an outer
+     * or temporal input stays where it is.
      */
     private void orderBySemantics() {
         movedKeys.clear();
         for (int i = 1, n = dependencies.size(); i < n; i++) {
+            if (joinTypes.getQuick(i).isBarrier()) {
+                continue;
+            }
+            joinTypes.setQuick(i, JoinKind.CROSS);
             final JoinDependency dependency = dependencies.getQuick(i);
-            if (dependency != null && !joinTypes.getQuick(i).isBarrier()) {
+            if (dependency != null) {
                 dependencies.setQuick(i, null);
                 final ObjList<JoinEquality> keys = dependency.getKeys();
                 for (int k = 0, count = keys.size(); k < count; k++) {
@@ -668,35 +826,37 @@ final class JoinOrderSolver implements Mutable {
         }
         final IntList lateral = graph.getLateralDependencies();
         for (int i = 0, n = lateral.size(); i < n; i += 2) {
-            addParent(lateral.getQuick(i), lateral.getQuick(i + 1));
+            final int input = lateral.getQuick(i + 1);
+            addParent(lateral.getQuick(i), input);
+            if (!joinTypes.getQuick(input).isBarrier()) {
+                joinTypes.setQuick(input, JoinKind.INNER);
+            }
         }
         final IntList constraints = graph.getOrderingConstraints();
         for (int i = 0, n = constraints.size(); i < n; i += 2) {
             addParent(constraints.getQuick(i), constraints.getQuick(i + 1));
         }
         linkDependencies();
-        if (topologicalOrder() == Integer.MAX_VALUE) {
+        if (topologicalOrder(true) == Integer.MAX_VALUE) {
             throw new IllegalStateException("join semantics admit no order");
+        }
+        final IntList positions = inCounts;
+        for (int i = 0, n = candidateOrder.size(); i < n; i++) {
+            positions.setQuick(candidateOrder.getQuick(i), i);
         }
         for (int i = 0, n = movedKeys.size(); i < n; i++) {
             final JoinEquality key = movedKeys.getQuick(i);
-            final boolean isLeftLater = position(key.getLeftSource()) > position(key.getRightSource());
+            final boolean isLeftLater = positions.getQuick(key.getLeftSource()) > positions.getQuick(key.getRightSource());
             final int slave = isLeftLater ? key.getLeftSource() : key.getRightSource();
             addParent(isLeftLater ? key.getRightSource() : key.getLeftSource(), slave);
             dependencies.getQuick(slave).getKeys().add(key);
         }
-        for (int i = 1, n = joinTypes.size(); i < n; i++) {
-            if (!joinTypes.getQuick(i).isBarrier()) {
-                final JoinDependency dependency = dependencies.getQuick(i);
-                joinTypes.setQuick(i, dependency != null && dependency.getKeys().size() > 0 ? JoinKind.INNER : JoinKind.CROSS);
+        for (int i = 0, n = joinTypes.size(); i < n; i++) {
+            final JoinDependency dependency = dependencies.getQuick(i);
+            if (joinTypes.getQuick(i) == JoinKind.CROSS && dependency != null && dependency.getKeys().size() > 0) {
+                joinTypes.setQuick(i, JoinKind.INNER);
             }
         }
-        bestOrder.clear();
-        bestOrder.addAll(candidateOrder);
-    }
-
-    private int position(int source) {
-        return candidateOrder.indexOf(source, 0, candidateOrder.size());
     }
 
     /**
@@ -711,7 +871,21 @@ final class JoinOrderSolver implements Mutable {
         return 0;
     }
 
+    private void publishBestOrder() {
+        dependencies.clear();
+        dependencies.addAll(stagedDependencies);
+        joinTypes.clear();
+        joinTypes.addAll(bestJoinTypes);
+    }
+
+    /**
+     * Selects the cheapest order of a bounded search that tries each parentless input as the root of the order and
+     * moves keys towards the others. A move reverses one edge of a step that keeps another key, so the search can miss
+     * an order that keys every step; when its best order holds a CROSS step, the order that follows the keys from the
+     * first input replaces it if it holds fewer, see {@link #orderBySemantics()}.
+     */
     private void reorder() {
+        linkKeyPartners();
         bestJoinTypes.clear();
         bestOrder.clear();
         roots.clear();
@@ -725,6 +899,7 @@ final class JoinOrderSolver implements Mutable {
         final int rootCount = roots.size();
         if ((long) rootCount * rootCount * dependencies.size() > MAX_ORDER_SEARCH_STEPS) {
             orderBySemantics();
+            setBestOrder();
             return;
         }
         final IntList constraints = graph.getOrderingConstraints();
@@ -758,12 +933,11 @@ final class JoinOrderSolver implements Mutable {
                 continue;
             }
             isOrderStale = false;
-            final int cost = topologicalOrder();
+            final int cost = topologicalOrder(false);
             if (cost != Integer.MAX_VALUE && (!hasCandidate || cost < bestCost)) {
                 bestCost = cost;
                 hasCandidate = true;
-                bestOrder.clear();
-                bestOrder.addAll(candidateOrder);
+                setBestOrder();
                 bestJoinTypes.clear();
                 bestJoinTypes.addAll(joinTypes);
                 stagedDependencies.clear();
@@ -780,16 +954,28 @@ final class JoinOrderSolver implements Mutable {
                 }
             }
         }
-        if (hasCandidate) {
-            // Candidate search mutates dependencies. Publish the winning order's keys,
-            // not the final candidate's keys under an earlier candidate's order.
-            dependencies.clear();
-            dependencies.addAll(stagedDependencies);
-            joinTypes.clear();
-            joinTypes.addAll(bestJoinTypes);
-        } else {
+        if (!hasCandidate) {
             orderBySemantics();
+            setBestOrder();
+            return;
         }
+        // Candidate search mutates dependencies. Publish the winning order's keys,
+        // not the final candidate's keys under an earlier candidate's order.
+        publishBestOrder();
+        final int crossCount = countCrossSteps(bestOrder);
+        if (crossCount > 0) {
+            orderBySemantics();
+            if (countCrossSteps(candidateOrder) < crossCount) {
+                setBestOrder();
+            } else {
+                publishBestOrder();
+            }
+        }
+    }
+
+    private void setBestOrder() {
+        bestOrder.clear();
+        bestOrder.addAll(candidateOrder);
     }
 
     private void swap(int target, int source) {
@@ -825,16 +1011,18 @@ final class JoinOrderSolver implements Mutable {
     }
 
     /**
-     * Kahn's order; returns the order's cost, or {@link Integer#MAX_VALUE} when the
-     * dependencies are cyclic. A late input joins only when no other input is ready, so that the keyed steps that need
-     * not wait for it drop rows first, an unkeyed CROSS step only when no late input is either, and an input that no
-     * edge ties to another joins last.
+     * Kahn's order; returns the order's cost, or {@link Integer#MAX_VALUE} when the dependencies are cyclic. A late
+     * input joins only when no other input is ready, so that the keyed steps that need not wait for it drop rows first,
+     * an unkeyed CROSS step only when no late input is either, those that a key ties to another input first, and an
+     * input that no edge ties to another joins last. With {@code isKeySideFree} the dependencies hold no key between
+     * two INNER or CROSS inputs, and such a key readies whichever input of the two the order has not joined yet.
      */
-    private int topologicalOrder() {
+    private int topologicalOrder(boolean isKeySideFree) {
         stagedIndexes.clear();
         candidateOrder.clear();
         pendingSources.clear();
         ready.clear();
+        markedIndexes.clear();
         final IntList lateInputs = graph.getLateInputs();
         inCounts.setAll(dependencies.size(), 0);
         for (int i = 0, n = dependencies.size(); i < n; i++) {
@@ -842,36 +1030,46 @@ final class JoinOrderSolver implements Mutable {
             if (dependency != null && dependency.getParents().size() > 0) {
                 inCounts.setQuick(i, dependency.getParents().size());
             } else if (i > 0 || !isFirstInputFixed) {
-                if (children.getQuick(i).size() > 0) {
+                if (children.getQuick(i).size() > 0 || isKeySideFree && keyPartners.getQuick(i).size() > 0) {
                     ready.add(i);
                 } else {
                     stagedIndexes.add(i);
                 }
             }
         }
-        int cost = isFirstInputFixed ? appendToOrder(0) : 0;
-        // the late inputs held back end at lateEnd, and the CROSS steps held back follow them
+        int cost = isFirstInputFixed ? appendToOrder(0, isKeySideFree) : 0;
+        // the late inputs held back end at lateEnd, the CROSS steps held back that a key ties to another input end at
+        // keyedEnd, and the other CROSS steps follow them
         int heldCount = 0;
         int lateEnd = 0;
+        int keyedEnd = 0;
         while (true) {
             final int source;
             if (ready.notEmpty()) {
                 source = ready.poll();
                 if (lateInputs.contains(source)) {
                     pendingSources.insert(lateEnd++, source);
+                    keyedEnd++;
                     continue;
                 }
-                if (joinTypes.getQuick(source) == JoinKind.CROSS && isParentless(source)) {
-                    pendingSources.add(source);
+                if (joinTypes.getQuick(source) == JoinKind.CROSS && isParentless(source) && !markedIndexes.contains(source)) {
+                    if (keyPartners.getQuick(source).size() > 0) {
+                        pendingSources.insert(keyedEnd++, source);
+                    } else {
+                        pendingSources.add(source);
+                    }
                     continue;
                 }
             } else if (heldCount < pendingSources.size()) {
                 source = pendingSources.getQuick(heldCount++);
                 lateEnd = Math.max(lateEnd, heldCount);
+                keyedEnd = Math.max(keyedEnd, heldCount);
             } else {
                 break;
             }
-            cost += appendToOrder(source);
+            if (inCounts.getQuick(source) == 0) {
+                cost += appendToOrder(source, isKeySideFree);
+            }
         }
         for (int i = 0, n = dependencies.size(); i < n; i++) {
             if (dependencies.getQuick(i) != null && inCounts.getQuick(i) > 0) {

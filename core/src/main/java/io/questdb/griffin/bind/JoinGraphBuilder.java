@@ -55,12 +55,12 @@ import org.jetbrains.annotations.TestOnly;
 public final class JoinGraphBuilder implements Mutable {
     private final ObjList<IntHashSet> children = new ObjList<>();
     private final ObjectPool<IntHashSet> childrenPool;
-    private final IntHashSet constrainedInputs = new IntHashSet();
     private final ObjectPool<JoinDependency> dependencyPool;
     private final ObjectPool<JoinEquality> equalityPool;
     private final ObjList<JoinEquality> impliedKeys = new ObjList<>();
     private final IntList inCounts;
     private final ObjList<JoinKind> joinTypes = new ObjList<>();
+    private final IntHashSet linkedInputs = new IntHashSet();
     private final IntHashSet markedIndexes = new IntHashSet();
     private final LongList reachableInputs;
     private final IntSortedList ready = new IntSortedList();
@@ -96,7 +96,7 @@ public final class JoinGraphBuilder implements Mutable {
     public void reset() {
         children.clear();
         childrenPool.rewind(0);
-        constrainedInputs.clear();
+        linkedInputs.clear();
         impliedKeys.clear();
         joinTypes.clear();
         if (markedIndexes.size() > 0) {
@@ -176,8 +176,19 @@ public final class JoinGraphBuilder implements Mutable {
         if (parent != child) {
             graph.getOrderingConstraints().add(parent);
             graph.getOrderingConstraints().add(child);
-            constrainedInputs.add(parent);
-            constrainedInputs.add(child);
+            addReference(parent, child);
+        }
+    }
+
+    /**
+     * Records that the ON clause of {@code child} reads {@code parent} without ordering the two, see
+     * {@link #hasJoinDependency}.
+     */
+    void addReference(int parent, int child) {
+        requireCollecting();
+        if (parent != child) {
+            linkedInputs.add(parent);
+            linkedInputs.add(child);
         }
     }
 
@@ -213,8 +224,12 @@ public final class JoinGraphBuilder implements Mutable {
         return sourceFilters;
     }
 
+    /**
+     * Whether a key, a lateral dependency, an ordering constraint or an ON clause that reads one of the two ties the
+     * input to another input.
+     */
     boolean hasJoinDependency(int source) {
-        return hasParents(source) || children.getQuick(source).size() > 0 || constrainedInputs.contains(source);
+        return hasParents(source) || children.getQuick(source).size() > 0 || linkedInputs.contains(source);
     }
 
     /**
@@ -261,18 +276,6 @@ public final class JoinGraphBuilder implements Mutable {
     static boolean isKeyable(JoinPlan join, JoinEquality key) {
         return LogicalPlans.isJoinKeyable(join.getInputs().getQuick(key.getLeftSource()).getSourceOutput(), key.getLeftColumnId(),
                 join.getInputs().getQuick(key.getRightSource()).getSourceOutput(), key.getRightColumnId());
-    }
-
-    private static JoinEquality findKey(JoinDependency dependency, JoinEquality key) {
-        final ObjList<JoinEquality> keys = dependency.getKeys();
-        for (int i = 0, n = keys.size(); i < n; i++) {
-            final JoinEquality candidate = keys.getQuick(i);
-            if (candidate.getLeftColumnId() == key.getLeftColumnId() && candidate.getRightColumnId() == key.getRightColumnId()
-                    || candidate.getLeftColumnId() == key.getRightColumnId() && candidate.getRightColumnId() == key.getLeftColumnId()) {
-                return candidate;
-            }
-        }
-        return null;
     }
 
     private void addContext(JoinDependency dependency) {
@@ -431,7 +434,7 @@ public final class JoinGraphBuilder implements Mutable {
             final ObjList<JoinEquality> keys = b.getKeys();
             for (int i = 0, n = keys.size(); i < n; i++) {
                 final JoinEquality key = keys.getQuick(i);
-                final JoinEquality same = findKey(a, key);
+                final JoinEquality same = a.findKey(key.getLeftColumnId(), key.getRightColumnId());
                 if (same == null) {
                     stageImpliedKeys(a, key);
                     a.getKeys().add(key);

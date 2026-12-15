@@ -738,6 +738,7 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 outside.setFactory(producer.getFactory());
                 outside.setAlgorithm(producer.getAlgorithm());
                 outside.setSharedConsumerCount(producer.getSharedConsumerCount());
+                outside.addReader();
                 forgetStage(plan);
                 read.setProducer(outside);
                 assertFails(plan, PlanVerifier.DOMAIN_READ_PRODUCER, "DomainReadPlan");

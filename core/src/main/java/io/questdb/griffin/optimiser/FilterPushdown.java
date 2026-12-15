@@ -849,9 +849,9 @@ final class FilterPushdown implements OptimiserPass {
     }
 
     /**
-     * Moves the conjunct, which the step at {@link #hoistPosition} of {@link #hoistJoin} filters with, to the INNER,
-     * CROSS or LEFT step before it that joins the last input the conjunct reads, when only such steps lie between them.
-     * Returns whether the conjunct moved.
+     * Moves the conjunct, which the step at {@link #hoistPosition} of {@link #hoistJoin} filters with, or a filter over
+     * the join when that is the number of steps, to the INNER, CROSS or LEFT step before it that joins the last input
+     * the conjunct reads, when only such steps lie between them. Returns whether the conjunct moved.
      */
     private boolean hoistEarlierJoinConjunct(BoundExpression conjunct) throws SqlException {
         if (!LogicalPlans.isOrderIndependent(conjunct)) {
@@ -1399,8 +1399,9 @@ final class FilterPushdown implements OptimiserPass {
     /**
      * Reduces the steps whose NULL-extended rows the filter drops, see {@link #reduceSteps}, moves the conjuncts that
      * read one input of the join into that input, see {@link #pushSingleSourceJoinFilter}, keys the steps
-     * on the equalities of the rest, see {@link #keyStepOnConjunct}, and derives the filters the transitive facts of the
-     * filter imply for the other inputs.
+     * on the equalities of the rest, see {@link #keyStepOnConjunct}, moves what remains to the earliest step that can
+     * evaluate it, see {@link #hoistEarlierJoinConjunct}, and derives the filters the transitive facts of the filter
+     * imply for the other inputs.
      */
     private LogicalPlan pushDownFilterIntoJoin(LogicalPlan result, UnaryPlan parent, FilterPlan filter, JoinPlan join) throws SqlException {
         final int firstReducible = firstReducibleStep(join);
@@ -1411,7 +1412,7 @@ final class FilterPushdown implements OptimiserPass {
         final int lastInput = join.getOrderedInputs().size() - 1;
         final BoundExpression residual = keySteps(join, pushSingleSourceJoinFilter(join, filter.getPredicate(), lastInput), lastInput);
         deriveTransitiveFiltersFromPushedPredicate(join, filter.getPredicate(), LogicalPlans.lastMasterNullingStep(join) >= 0);
-        return spliceResidual(result, parent, filter, join, residual);
+        return spliceResidual(result, parent, filter, join, hoistEarlierJoinConjuncts(join, residual, lastInput + 1));
     }
 
     /**

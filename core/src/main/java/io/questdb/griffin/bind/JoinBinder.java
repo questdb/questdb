@@ -999,6 +999,11 @@ final class JoinBinder implements Mutable {
         return routeJoinResidual(expression, join, origin);
     }
 
+    /**
+     * Orders the input {@code origin} after the inputs its ON clause reads. An INNER or CROSS input commutes with the
+     * INNER and CROSS inputs before it, so a condition on such an input orders neither: the optimiser keys whichever
+     * of the two joins later, and filters a residual conjunct once both have joined.
+     */
     private void collectJoinDependencies(ExpressionNode expression, JoinPlan join, int origin, boolean isDeferred) {
         if (expression == null) {
             return;
@@ -1013,7 +1018,12 @@ final class JoinBinder implements Mutable {
                     firstForwardJoinReference = expression;
                 }
             }
-            joinGraphBuilder.addOrderingConstraint(source, origin);
+            final ObjList<JoinInput> inputs = join.getInputs();
+            if (source > origin || inputs.getQuick(source).getJoinType().isBarrier() || inputs.getQuick(origin).getJoinType().isBarrier()) {
+                joinGraphBuilder.addOrderingConstraint(source, origin);
+            } else {
+                joinGraphBuilder.addReference(source, origin);
+            }
         }
         for (int i = 0, n = expression.operandCount(); i < n; i++) {
             collectJoinDependencies(expression.operandAt(i), join, origin, isDeferred);

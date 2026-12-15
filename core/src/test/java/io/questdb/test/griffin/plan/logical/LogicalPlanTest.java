@@ -62,15 +62,20 @@ import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.griffin.plan.logical.WindowSpec;
+import io.questdb.log.Log;
+import io.questdb.log.LogFactory;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
+import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
 public class LogicalPlanTest {
+    private static final Log LOG = LogFactory.getLog(LogicalPlanTest.class);
+
     @Test
     public void testAggregatePoolResetPreservesBorrowedExpressionAndInput() throws Exception {
         final ObjectPool<AggregatePlan> aggregates = new ObjectPool<>(AggregatePlan.FACTORY, 1);
@@ -480,6 +485,47 @@ public class LogicalPlanTest {
         Assert.assertEquals(2, copy.getColumnIndexById(15));
         Assert.assertEquals(11, copy.getTimestampColumnId());
         Assert.assertEquals(3, copy.getColumnCount());
+    }
+
+    @Test
+    public void testSchemaNameScopeHidesLaterColumns() {
+        // a wide schema builds its name index after a few lookups and extends it over the columns added later, so each
+        // schema answers many lookups; the model counts the columns that match in the scope and after it
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        final String[] names = {"a", "A", "b", "c", "long_name", "LONG_name", "d"};
+        final String[] qualifiers = {"t", "u", "v"};
+        for (int i = 0; i < 500; i++) {
+            final OutputSchema schema = new OutputSchema();
+            final ObjList<String> columnNames = new ObjList<>();
+            final ObjList<String> columnQualifiers = new ObjList<>();
+            final int initialCount = rnd.nextInt(40);
+            for (int lookup = 0; lookup < 60; lookup++) {
+                while (columnNames.size() < initialCount || rnd.nextInt(8) == 0) {
+                    final String name = names[rnd.nextInt(names.length)];
+                    final String qualifier = qualifiers[rnd.nextInt(qualifiers.length)];
+                    final boolean isVisible = rnd.nextInt(6) > 0;
+                    schema.add(columnNames.size(), name, ColumnType.INT, null, isVisible, qualifier);
+                    columnNames.add(isVisible ? name : null);
+                    columnQualifiers.add(qualifier);
+                }
+                final int scope = rnd.nextInt(columnNames.size() + 1);
+                final String name = names[rnd.nextInt(names.length)];
+                final String qualifier = rnd.nextBoolean() ? null : qualifiers[rnd.nextInt(qualifiers.length)];
+                int first = -1;
+                int scopeMatches = 0;
+                int laterMatches = 0;
+                for (int c = 0, n = columnNames.size(); c < n; c++) {
+                    if (name.equalsIgnoreCase(columnNames.getQuick(c)) && (qualifier == null || qualifier.equals(columnQualifiers.getQuick(c)))) {
+                        first = first < 0 ? c : first;
+                        scopeMatches += c < scope ? 1 : 0;
+                        laterMatches += c < scope ? 0 : 1;
+                    }
+                }
+                final boolean isAmbiguous = scopeMatches > 1 || scopeMatches == 0 && laterMatches > 1;
+                schema.setNameScope(scope);
+                Assert.assertEquals(isAmbiguous ? OutputSchema.COLUMN_AMBIGUOUS : first, schema.getColumnIndexQuiet(qualifier, "x." + name, 2, 2 + name.length()));
+            }
+        }
     }
 
     @Test
