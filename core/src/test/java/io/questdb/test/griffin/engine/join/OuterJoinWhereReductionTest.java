@@ -69,6 +69,58 @@ public class OuterJoinWhereReductionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConstantFilterKeepsRightJoin() throws Exception {
+        // a constant WHERE conjunct reads no input, so it reduces no join, and the join binds once, as written:
+        // b.k 4 matches no a.k, and the NULL b.k matches the NULL a.k
+        assertMemoryLeak(() -> {
+            createTables();
+            final String query = "SELECT a.k ak, b.k bk FROM a RIGHT JOIN b ON a.k = b.k WHERE 1 = 1 ORDER BY bk, ak";
+            assertQuery(query)
+                    .noLeakCheck()
+                    .withPlanOf("SELECT a.k ak, b.k bk FROM a RIGHT JOIN b ON a.k = b.k ORDER BY bk, ak")
+                    .withPlanContaining("Hash Right Outer Join")
+                    .returns("""
+                            ak\tbk
+                            null\tnull
+                            1\t1
+                            2\t2
+                            null\t4
+                            5\t5
+                            """);
+        });
+    }
+
+    @Test
+    public void testFallibleConjunctKeepsWrittenJoin() throws Exception {
+        // l.s > 100 may fail on a value of s, so the RIGHT JOIN binds as written and the conjunct stays behind the
+        // unstable one, which keeps the l rows of id 1 and 4 alone and so never reads the bad value of id 2; the scan
+        // of l runs l.v = 1, which drops id 4. The INNER JOIN spelling scans l by l.s > 100, which reads the bad value.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE l (id INT, s STRING, v INT)");
+            execute("INSERT INTO l VALUES (1, '200', 1), (2, 'bad', 1), (3, NULL, 1), (4, '300', 0)");
+            execute("CREATE TABLE r (id INT)");
+            execute("INSERT INTO r VALUES (1), (2), (3), (4), (9)");
+            final String query = "SELECT l.id, l.s FROM l RIGHT JOIN r ON l.id = r.id"
+                    + " WHERE (l.id IN (1, 4) OR r.id = rnd_int(100, 200, 0)) AND l.s > 100 AND l.v = 1";
+            assertQuery(query)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining(
+                            "Filter filter: ((l.id in [1,4] or r.id=rnd_int(100,200,0)) and 100<l.s)\n",
+                            "filter: v=1\n"
+                    )
+                    .withPlanNotContaining("Outer Join")
+                    .returns("""
+                            id\ts
+                            1\t200
+                            """);
+            assertQuery(query.replace("RIGHT JOIN", "JOIN"))
+                    .noLeakCheck()
+                    .failsWith("inconvertible value: `bad` [STRING -> INT]");
+        });
+    }
+
+    @Test
     public void testForwardReferenceOfReducedJoinFails() throws Exception {
         // the ON clause of the written FULL JOIN reads c, which joins later, so the query fails although WHERE reduces
         // the FULL JOIN to INNER, whose ON clause may read c
@@ -143,6 +195,41 @@ public class OuterJoinWhereReductionTest extends AbstractCairoTest {
     @Test
     public void testRightJoinReducesToInner() throws Exception {
         assertReduced("a RIGHT JOIN b ON a.k = b.k", "a.x > 0", "a JOIN b ON a.k = b.k");
+    }
+
+    @Test
+    public void testTimeSeriesJoinAfterRightJoinBindsOnce() throws Exception {
+        // ASOF JOIN tq reads the timestamp of ta, which RIGHT JOIN tr drops, so the join binds once, as written,
+        // and the graph orders the ASOF join ahead of the RIGHT JOIN; ta.x > 0 then reduces the RIGHT JOIN after
+        // join ordering. tr.x 3 exceeds the ta.x of k 1 and 2, tr.x 0 that of k 2, and tr.x -5 none; ta.x > 0 keeps
+        // k 1, whose latest tq row of k 1 is v 10
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ta (k INT, x INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO ta VALUES
+                    (1, 1, '2024-01-01T00:01:00.000000Z'),
+                    (2, -1, '2024-01-01T00:02:00.000000Z'),
+                    (3, 5, '2024-01-01T00:03:00.000000Z')
+                    """);
+            execute("CREATE TABLE tr (x INT)");
+            execute("INSERT INTO tr VALUES (3), (0), (-5)");
+            execute("CREATE TABLE tq (k INT, v INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO tq VALUES
+                    (1, 10, '2024-01-01T00:00:00.000000Z'),
+                    (3, 30, '2024-01-01T00:02:00.000000Z'),
+                    (1, 11, '2024-01-01T00:04:00.000000Z')
+                    """);
+            assertQuery("SELECT ta.k, tr.x, tq.v FROM ta RIGHT JOIN tr ON tr.x > ta.x ASOF JOIN tq ON (tq.k = ta.k)"
+                    + " WHERE ta.x > 0 ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .withPlanOf("SELECT ta.k, tr.x, tq.v FROM ta ASOF JOIN tq ON (tq.k = ta.k) JOIN tr ON tr.x > ta.x"
+                            + " WHERE ta.x > 0 ORDER BY 1, 2, 3")
+                    .returns("""
+                            k\tx\tv
+                            1\t3\t10
+                            """);
+        });
     }
 
     private static String columns(String join) {
