@@ -96,7 +96,8 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
                 : "hashed master lacks random access";
         // Operator planning gave the slave random access, of its own or from a copy, while the input to hash was open.
         assert buildSideRule == null || slaveFactory.recordCursorSupportsRandomAccess() : "hashed slave lacks random access";
-        assert keyTable == null || buildSide == BuildSide.FIXED_MASTER : "published key table of a join that may hash its master";
+        assert keyTable == null || (buildSide == BuildSide.FIXED_MASTER || buildSide == BuildSide.SLAVE) && buildSideRule == null
+                : "published key table of a join that may hash its master";
         this.buildSide = buildSide;
         this.keyTable = keyTable;
         this.buildSideRule = buildSideRule;

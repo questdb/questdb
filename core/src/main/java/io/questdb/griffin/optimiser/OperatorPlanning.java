@@ -1596,10 +1596,11 @@ final class OperatorPlanning implements Mutable {
 
     /**
      * Lets the smaller input drive every light INNER hash join that no decision pinned since {@link #planOperators}
-     * planned it, see {@link JoinOperatorPlanning#settleMasterSides()}.
+     * planned it, then plans what the outer join steps read of the later steps, see
+     * {@link JoinOperatorPlanning#settleJoinSteps()}.
      */
-    void settleMasterSides() {
-        joinPlanning.settleMasterSides();
+    void settleJoinSteps() throws SqlException {
+        joinPlanning.settleJoinSteps();
     }
 
     /**

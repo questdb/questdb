@@ -47,10 +47,6 @@ import org.jetbrains.annotations.Nullable;
  */
 public final class PlanToFactoryRules {
     /**
-     * The most slots per master row, offsets times slaves, for which a HORIZON JOIN projection over a master with
-     * random access runs in parallel, see {@link #isHorizonWithinSlotCap}.
-     */
-    /**
      * The keys of a later join step read columns of a join step, see {@link #keyTableReads}, that hold one value for a
      * master row and every row of the key chain it finds.
      */
@@ -60,6 +56,10 @@ public final class PlanToFactoryRules {
      * slave row and every row of the key chain it finds when the step hashes its master.
      */
     public static final int KEY_TABLE_PER_SLAVE_ROW = 2;
+    /**
+     * The most slots per master row, offsets times slaves, for which a HORIZON JOIN projection over a master with
+     * random access runs in parallel, see {@link #isHorizonWithinSlotCap}.
+     */
     public static final int MAX_HORIZON_SLOTS_PER_MASTER_ROW = 100;
 
     private PlanToFactoryRules() {
@@ -898,7 +898,7 @@ public final class PlanToFactoryRules {
             if (index < 0 || index != laterMaster.getColumnIndexById(columnId)) {
                 return 0;
             }
-            if (!isMatchKeyColumn(step, columnId)) {
+            if (!isMatchKeyColumn(step, master, columnId)) {
                 reads &= master.getColumnIndexById(columnId) >= 0 ? KEY_TABLE_PER_MASTER_ROW : KEY_TABLE_PER_SLAVE_ROW;
             }
         }
@@ -925,8 +925,7 @@ public final class PlanToFactoryRules {
                 || algorithm != JoinInput.Algorithm.HASH && algorithm != JoinInput.Algorithm.LIGHT_HASH) {
             return null;
         }
-        final int usedReads = algorithm == JoinInput.Algorithm.LIGHT_HASH && step.getBuildSide() == BuildSide.SMALLER
-                ? KEY_TABLE_PER_MASTER_ROW | KEY_TABLE_PER_SLAVE_ROW : KEY_TABLE_PER_MASTER_ROW;
+        final int usedReads = probedReads(step);
         for (int i = position + 1, n = ordered.size(); i < n; i++) {
             final JoinInput later = ordered.getQuick(i);
             if (later.getJoinType().isMasterNulling()) {
@@ -1280,6 +1279,26 @@ public final class PlanToFactoryRules {
         return false;
     }
 
+    /**
+     * Whether {@code columnId} is a key column of the join step, of its master or its slave, whose key pairs it with a
+     * column of the other input that join keys match exactly the values {@code =} pairs, see
+     * {@link LogicalPlans#isKeyMatchType}: the rows of one key chain then hold one value in it, and a row the step
+     * NULL-extends by its ON residual the value of a NULL record.
+     */
+    private static boolean isMatchKeyColumn(JoinInput step, OutputSchema master, int columnId) {
+        final OutputSchema slave = step.getInput().getOutput();
+        final ObjList<JoinKey> keys = step.getKeys();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final JoinKey key = keys.getQuick(i);
+            if (key.isOn(columnId) && LogicalPlans.isKeyMatchType(
+                    master.getColumnType(master.getColumnIndexById(key.getMasterColumnId())),
+                    slave.getColumnType(slave.getColumnIndexById(key.getSlaveColumnId())))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static boolean isNeverMatchingKeyedStep(JoinInput step) {
         return step.isKeyed() && LogicalPlans.constantTruth(step.getOnResidual()) == 0;
     }
@@ -1367,6 +1386,20 @@ public final class PlanToFactoryRules {
         return algorithm == JoinInput.Algorithm.HASH && !isSlaveEmptied(step) || algorithm == JoinInput.Algorithm.FULL_FAT_TEMPORAL;
     }
 
+    /**
+     * Whether the INNER hash join step hashes its slave on every execution, so its table holds the keys of its slave
+     * before it reads a row of its master: a full-fat hash join always does, and a light one that hashes the slave
+     * without a rule that picks the build side again at each cursor open, see {@link JoinInput#getBuildSideRule}.
+     */
+    private static boolean isSlaveAlwaysHashed(JoinInput step) {
+        return switch (step.getAlgorithm()) {
+            case HASH -> true;
+            case LIGHT_HASH -> (step.getBuildSide() == BuildSide.FIXED_MASTER || step.getBuildSide() == BuildSide.SLAVE)
+                    && step.getBuildSideRule() == null;
+            default -> false;
+        };
+    }
+
     private static InputAccess joinInputAccess(ObjList<JoinInput> ordered, int index) {
         if (index == 0) {
             if (ordered.size() > 1 && isMasterReadByRowId(ordered.getQuick(1))) {
@@ -1394,6 +1427,22 @@ public final class PlanToFactoryRules {
      * over it requests, reaches when that column is the input's timestamp, passed through or, for a TIMESTAMP column,
      * computed by calls that keep its order, see {@link LogicalPlans#requestedSourceColumnId}.
      */
+    /**
+     * Which rows of the hash join step NULL-extended by its ON residual probe its table, as {@link #keyTableReads}
+     * counts them: the master rows of a step that hashes its slave, the slave rows of one that hashes its master, and
+     * either of a step that hashes the smaller input at execution.
+     */
+    private static int probedReads(JoinInput step) {
+        if (step.getAlgorithm() != JoinInput.Algorithm.LIGHT_HASH) {
+            return KEY_TABLE_PER_MASTER_ROW;
+        }
+        return switch (step.getBuildSide()) {
+            case MASTER -> KEY_TABLE_PER_SLAVE_ROW;
+            case SMALLER -> KEY_TABLE_PER_MASTER_ROW | KEY_TABLE_PER_SLAVE_ROW;
+            case null, default -> KEY_TABLE_PER_MASTER_ROW;
+        };
+    }
+
     private static int requestedTimestampIndex(ProjectPlan project, int inputTimestampIndex) {
         if (!project.getRequestedOrder().isEmpty() && inputTimestampIndex < 0 && hasNativeFilterInput(project)) {
             return -1;
