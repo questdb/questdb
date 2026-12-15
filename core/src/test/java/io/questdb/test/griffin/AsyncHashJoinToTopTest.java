@@ -48,6 +48,7 @@ import io.questdb.jit.JitUtil;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.WorkerPoolMode;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
@@ -904,8 +905,8 @@ public class AsyncHashJoinToTopTest extends AbstractCairoTest {
                 //    The probe-filtered INNER JOIN skips the build payload copy, so outer1 calibrates
                 //    its tight limit separately so Pass 2 is equally tight.
                 setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_TUPLE_RING_MAX_SIZE, 64L * 1024 * 1024);
-                final long tightLimit = findTightLimit(db, cross1Sql, expectedCross1, context);
-                final long tightLimitSelective = findTightLimit(db, crossSelective1Sql, expectedCrossSelective1, context);
+                final long tightLimit = findTightLimit(db, cross1Sql, expectedCross1, frameBytes, context);
+                final long tightLimitSelective = findTightLimit(db, crossSelective1Sql, expectedCrossSelective1, frameBytes / 2, context);
 
                 // outer2 rewinding queries must succeed at tightLimit (Pass 1 + Pass 2) with
                 // dispatchLimit < entryCount. Without releaseAll(), Pass 2 retains uncollected Pass 1
@@ -957,18 +958,40 @@ public class AsyncHashJoinToTopTest extends AbstractCairoTest {
         }
     }
 
-    private static String selectResult(CairoEngine db, String sql, SqlExecutionContext context) throws Exception {
-        try (RecordCursorFactory factory = db.select(sql, context)) {
-            return ParallelHashJoinTestUtils.result(factory, context);
-        }
-    }
-
-    private long findTightLimit(CairoEngine db, String sql, String expected, SqlExecutionContext context) throws Exception {
+    private long findTightLimit(
+            CairoEngine db,
+            String sql,
+            String expected,
+            long entryBytes,
+            SqlExecutionContext context
+    ) throws Exception {
         for (long limit = 128L * 1024; limit <= 8L * 1024 * 1024; limit += 16L * 1024) {
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
             try {
-                Assert.assertEquals(expected, selectResult(db, sql, context));
-                return limit;
+                try (RecordCursorFactory factory = db.select(sql, context)) {
+                    final ObjList<AsyncHashJoinRecordCursorFactory> joins = findAll(factory, context);
+                    Assert.assertEquals(1, joins.size());
+                    final AsyncHashJoinRecordCursorFactory join = joins.getQuick(0);
+                    try (RecordCursor cursor = factory.getCursor(context)) {
+                        Assert.assertEquals(expected, readAllRows(cursor, factory));
+                        final HashJoinTupleRing ring = join.getAtom().getRing();
+                        final MemoryTracker tracker = context.getMemoryTracker();
+                        Assert.assertNotNull(tracker);
+                        // Drain in-flight tasks and release ring entries so tracker.getUsed()
+                        // reflects steady-state build memory alone. Under concurrent workers, a
+                        // single Pass 1 run can succeed below buildBytes + dispatchLimit * entryBytes
+                        // when fewer than dispatchLimit entries overlap; require limit to cover the
+                        // full in-flight window so subsequent multi-pass queries are deterministic.
+                        cursor.toTop();
+                        Assert.assertEquals(0, ring.getAllocatedBytes());
+                        final long buildBytes = tracker.getUsed();
+                        final int dispatchLimit = ring.getDispatchLimit();
+                        final long worstCasePeak = buildBytes + (long) dispatchLimit * entryBytes;
+                        if (limit >= worstCasePeak) {
+                            return limit;
+                        }
+                    }
+                }
             } catch (CairoException e) {
                 Assert.assertTrue(e.getMessage(), e.isOutOfMemory());
             }
