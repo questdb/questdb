@@ -50,6 +50,16 @@ public final class PlanToFactoryRules {
      * The most slots per master row, offsets times slaves, for which a HORIZON JOIN projection over a master with
      * random access runs in parallel, see {@link #isHorizonWithinSlotCap}.
      */
+    /**
+     * The keys of a later join step read columns of a join step, see {@link #keyTableReads}, that hold one value for a
+     * master row and every row of the key chain it finds.
+     */
+    public static final int KEY_TABLE_PER_MASTER_ROW = 1;
+    /**
+     * The keys of a later join step read columns of a join step, see {@link #keyTableReads}, that hold one value for a
+     * slave row and every row of the key chain it finds when the step hashes its master.
+     */
+    public static final int KEY_TABLE_PER_SLAVE_ROW = 2;
     public static final int MAX_HORIZON_SLOTS_PER_MASTER_ROW = 100;
 
     private PlanToFactoryRules() {
@@ -823,6 +833,69 @@ public final class PlanToFactoryRules {
     }
 
     /**
+     * What the keys of {@code later}, a later step of the join, read of the step at {@code position} of the join's
+     * ordered inputs, the union of {@link #KEY_TABLE_PER_MASTER_ROW} and {@link #KEY_TABLE_PER_SLAVE_ROW}: both when
+     * they read nothing but key columns of the step whose two types join keys match exactly the values {@code =} pairs,
+     * see {@link LogicalPlans#isKeyMatchType}, as every row of a key chain then holds one value in them and every row
+     * the step NULL-extends by its ON residual the value of a NULL record. A key column of any other types, two DOUBLE
+     * ones for one, counts as a column of its own input. 0 when the keys read columns of both inputs or a column of no
+     * input of the step, or one that {@code later} reads at another position than the output of the step holds it at.
+     */
+    public static int keyTableReads(JoinPlan join, int position, JoinInput later) {
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        final JoinInput step = ordered.getQuick(position);
+        final OutputSchema master = ordered.getQuick(position - 1).getOutput();
+        final OutputSchema laterMaster = ordered.getQuick(ordered.indexOf(later) - 1).getOutput();
+        final ObjList<JoinKey> keys = later.getKeys();
+        int reads = KEY_TABLE_PER_MASTER_ROW | KEY_TABLE_PER_SLAVE_ROW;
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final int columnId = keys.getQuick(i).getMasterColumnId();
+            final int index = step.getOutput().getColumnIndexById(columnId);
+            if (index < 0 || index != laterMaster.getColumnIndexById(columnId)) {
+                return 0;
+            }
+            if (!isMatchKeyColumn(step, columnId)) {
+                reads &= master.getColumnIndexById(columnId) >= 0 ? KEY_TABLE_PER_MASTER_ROW : KEY_TABLE_PER_SLAVE_ROW;
+            }
+        }
+        return reads;
+    }
+
+    /**
+     * The later step of the join whose key table the outer step at {@code position} of the join's ordered inputs reads,
+     * see {@link JoinInput#getKeyTableStep}; null when there is none. A hash join step NULL-extended by its ON residual,
+     * see {@link JoinNullExtension#BY_ON_RESIDUAL}, evaluates that residual on each pair of rows its keys match, and a
+     * later INNER step drops the pairs whose key its own table does not hold: the step asks the table once per key chain
+     * instead, for the first later INNER step that always hashes its slave, whose keys read the step as
+     * {@link #keyTableReads} tells. It skips a chain only where the later step drops each row it would emit for it, so
+     * the later step may hold a key any number of times and the residual may take another value on each evaluation; a
+     * join order that joined the later input first would evaluate the residual again for each row that repeats a key. No
+     * step between the two NULL-extends its master, see {@link JoinKind#isMasterNulling}, as that step would pair
+     * otherwise without the rows the step skips.
+     */
+    public static @Nullable JoinInput keyTableStep(JoinPlan join, int position) {
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        final JoinInput step = ordered.getQuick(position);
+        final JoinInput.Algorithm algorithm = step.getAlgorithm();
+        if (step.getNullExtension() != JoinNullExtension.BY_ON_RESIDUAL
+                || algorithm != JoinInput.Algorithm.HASH && algorithm != JoinInput.Algorithm.LIGHT_HASH) {
+            return null;
+        }
+        final int usedReads = algorithm == JoinInput.Algorithm.LIGHT_HASH && step.getBuildSide() == BuildSide.SMALLER
+                ? KEY_TABLE_PER_MASTER_ROW | KEY_TABLE_PER_SLAVE_ROW : KEY_TABLE_PER_MASTER_ROW;
+        for (int i = position + 1, n = ordered.size(); i < n; i++) {
+            final JoinInput later = ordered.getQuick(i);
+            if (later.getJoinType().isMasterNulling()) {
+                return null;
+            }
+            if (later.getJoinType() == JoinKind.INNER && isSlaveAlwaysHashed(later) && (keyTableReads(join, position, later) & usedReads) != 0) {
+                return later;
+            }
+        }
+        return null;
+    }
+
+    /**
      * The later step of the join whose input decides whether a row the outer step at {@code position} of the join's
      * ordered inputs NULL-extends by its ON residual, see {@link JoinNullExtension#BY_ON_RESIDUAL}, reaches the output of
      * the join, see {@link JoinInput#getNullKeyGate}, which its hash join consults; null when there is none. Such a step
@@ -839,7 +912,7 @@ public final class PlanToFactoryRules {
      * again for a run that meets few rows to NULL-extend; it holds no node the generator builds once, see
      * {@link LogicalPlans#isRebuildableForSourceRead}, and yields the same rows on each build within an execution, see
      * {@link LogicalPlans#isResultStable}, where {@code isParallelGroupByEnabled} says whether a GROUP BY may run in
-     * parallel.
+     * parallel. A step that reads the answer off the key table of a later step, see {@link #keyTableStep}, has no gate.
      */
     public static @Nullable JoinInput nullKeyGateStep(JoinPlan join, int position, boolean isParallelGroupByEnabled) {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
@@ -847,6 +920,10 @@ public final class PlanToFactoryRules {
         final JoinInput.Algorithm algorithm = step.getAlgorithm();
         if (step.getNullExtension() != JoinNullExtension.BY_ON_RESIDUAL
                 || algorithm != JoinInput.Algorithm.HASH && algorithm != JoinInput.Algorithm.LIGHT_HASH) {
+            return null;
+        }
+        final JoinInput keyTableStep = keyTableStep(join, position);
+        if (keyTableStep != null && keyTableReads(join, position, keyTableStep) == (KEY_TABLE_PER_MASTER_ROW | KEY_TABLE_PER_SLAVE_ROW)) {
             return null;
         }
         for (int i = position + 1, n = ordered.size(); i < n; i++) {

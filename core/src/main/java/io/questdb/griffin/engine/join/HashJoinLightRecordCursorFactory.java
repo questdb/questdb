@@ -56,6 +56,7 @@ import org.jetbrains.annotations.TestOnly;
 public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFactory {
     private final BuildSide buildSide;
     private final @Nullable BuildSideRule buildSideRule;
+    private final @Nullable JoinKeyTable keyTable;
     private final RecordSink masterSink;
     private final int @Nullable [] masterSymbolKeyColumnIndices;
     private final RecordSink slaveKeySink;
@@ -69,6 +70,8 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
     /**
      * {@code slaveFilter} reads columns of the slave alone. A cursor that hashes its master evaluates it once for each
      * slave row whose key the master holds, and one that hashes its slave once per pair of rows it joins.
+     * {@code keyTable} publishes the table of a join that hashes its slave to an outer join under it; null when none
+     * reads it.
      */
     public HashJoinLightRecordCursorFactory(
             CairoConfiguration configuration,
@@ -85,14 +88,17 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
             int @Nullable [] slaveSymbolKeyColumnIndices,
             BuildSide buildSide,
             @Nullable BuildSideRule buildSideRule,
-            @Nullable Function slaveFilter
+            @Nullable Function slaveFilter,
+            @Nullable JoinKeyTable keyTable
     ) {
         super(metadata, joinCondition, masterFactory, slaveFactory);
         assert buildSide != BuildSide.SMALLER && buildSideRule == null || masterFactory.recordCursorSupportsRandomAccess()
                 : "hashed master lacks random access";
         // Operator planning gave the slave random access, of its own or from a copy, while the input to hash was open.
         assert buildSideRule == null || slaveFactory.recordCursorSupportsRandomAccess() : "hashed slave lacks random access";
+        assert keyTable == null || buildSide == BuildSide.FIXED_MASTER : "published key table of a join that may hash its master";
         this.buildSide = buildSide;
+        this.keyTable = keyTable;
         this.buildSideRule = buildSideRule;
         this.slaveFilter = slaveFilter;
         this.slaveFilterSymbolTableSource = new JoinSymbolTableSource(columnSplit);
@@ -302,6 +308,9 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
         public void close() {
             if (isOpen) {
                 isOpen = false;
+                if (keyTable != null) {
+                    keyTable.clear();
+                }
                 Throwable failure = Misc.freeBestEffort(null, joinKeyMap);
                 failure = Misc.freeBestEffort(failure, slaveChain);
                 failure = Misc.freeBestEffort(failure, symbolTranslatingRecord);
@@ -454,6 +463,9 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
                 populateRowIDHashMap(circuitBreaker, slaveCursor, joinKeyMap, slaveCursorSink, slaveChain, keyRecord);
                 isMapBuilt = true;
                 isMapEmpty = joinKeyMap.size() == 0;
+                if (keyTable != null) {
+                    keyTable.of(joinKeyMap, masterCursorSink);
+                }
             }
         }
 

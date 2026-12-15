@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -62,6 +63,10 @@ import org.jetbrains.annotations.Nullable;
  * the place of the master rows above: the NULL key check of the slave, see {@link JoinInput#getSlaveNullKeyCheck},
  * tells a probed row whose keys are all NULL, and the NULL key matches of the two inputs trade places.
  * <p>
+ * A join that reads the key table of a later INNER join, see {@link JoinKeyTableRead}, skips the key chains whose rows
+ * the INNER join drops, see {@link #isChainSkipped}, and NULL-extends no row when the table tells that the INNER join
+ * drops every such row.
+ * <p>
  * The NULL key gate of the join, see {@link JoinInput#getNullKeyGate}, yields the rows of the input of a later INNER
  * join that hold the values of a NULL record in their keys on the key columns of this join. When it yields none, the
  * later join drops every row this join NULL-extends, so this join NULL-extends none and seeks none. The join opens
@@ -74,11 +79,14 @@ final class HashOuterJoinNullKeys {
     private final SlaveChains chains;
     private final Function filter;
     private final Map joinKeyMap;
+    private final @Nullable JoinKeyTableRead keyTableRead;
     private final RecordSink masterSink;
     private final JoinNullExtension nullExtension;
     private final @Nullable Function nullKeyCheck;
     private final @Nullable RecordCursorFactory nullKeyGate;
     private final @Nullable NullKeyMatch nullKeyMatch;
+    // the key of every row the join NULL-extends in the table of keyTableRead, null when those rows have several
+    private final @Nullable Record nullKeyRecord;
     private final @Nullable Function slaveNullKeyCheck;
     // the row ids of the slave rows on the NULL key chain no master row matched yet, see matchNullKeyRows()
     private final DirectLongList unmatchedRowIds = new DirectLongList(UNMATCHED_ROWS_CAPACITY, MemoryTag.NATIVE_DEFAULT, true);
@@ -90,6 +98,7 @@ final class HashOuterJoinNullKeys {
     private boolean hasNullKeyRowsToMatch;
     private boolean hasPassingSlaveRow;
     private boolean isGateSought;
+    private boolean isKeyTableRead;
     private boolean isMasterHashed;
     private boolean isMatchRecorded;
     private boolean isPassingSlaveRowSought;
@@ -108,8 +117,11 @@ final class HashOuterJoinNullKeys {
             @Nullable Function nullKeyCheck,
             @Nullable Function slaveNullKeyCheck,
             @Nullable NullKeyMatch nullKeyMatch,
-            @Nullable RecordCursorFactory nullKeyGate
+            @Nullable RecordCursorFactory nullKeyGate,
+            @Nullable JoinKeyTableRead keyTableRead,
+            RecordMetadata joinedMetadata
     ) {
+        assert keyTableRead == null || nullExtension == JoinNullExtension.BY_ON_RESIDUAL : "key table read by a join its keys NULL-extend";
         assert nullKeyGate == null || nullExtension == JoinNullExtension.BY_ON_RESIDUAL : "NULL key gate of a join its keys NULL-extend";
         this.chains = chains;
         this.filter = filter;
@@ -120,6 +132,10 @@ final class HashOuterJoinNullKeys {
         this.slaveNullKeyCheck = slaveNullKeyCheck;
         this.nullKeyMatch = nullKeyMatch;
         this.nullKeyGate = nullKeyGate;
+        this.keyTableRead = keyTableRead;
+        this.nullKeyRecord = keyTableRead != null && keyTableRead.isPerMasterRow() && keyTableRead.isPerSlaveRow()
+                ? NullRecordFactory.getInstance(joinedMetadata) : null;
+        assert nullKeyRecord == null || nullKeyGate == null : "NULL key gate of a join that reads the answer off a key table";
         setMasterHashed(false);
     }
 
@@ -150,16 +166,18 @@ final class HashOuterJoinNullKeys {
     }
 
     /**
-     * Whether the cursor of the NULL key gate, see {@link JoinInput#getNullKeyGate}, has a row in this execution; true
-     * for a join without one. The join asks the cursor once per execution and stops at its first row.
+     * Whether a later INNER join may join a row this join NULL-extends: the cursor of the NULL key gate, see
+     * {@link JoinInput#getNullKeyGate}, has a row in this execution, or the key table the join reads holds the one key
+     * of those rows; true for a join with neither. The join asks once per execution and stops at the first row of the
+     * gate.
      */
     private boolean hasGateRow() {
-        if (gateCursor == null) {
+        if (gateCursor == null && nullKeyRecord == null) {
             return true;
         }
         if (!isGateSought) {
             circuitBreaker.statefulThrowExceptionIfTripped();
-            hasGateRow = gateCursor.hasNext();
+            hasGateRow = gateCursor != null ? gateCursor.hasNext() : keyTableRead.table().hasKeyOf(nullKeyRecord);
             isGateSought = true;
         }
         return hasGateRow;
@@ -180,6 +198,26 @@ final class HashOuterJoinNullKeys {
                 unmatchedRowIds.add(slaveRecord.getRowId());
             }
         }
+    }
+
+    /**
+     * Whether the join skips the key chain {@code probed} refers to: a later INNER join drops every pair of the probed
+     * row with a row of the chain, whose keys in its table equal that of the first pair, see {@link JoinKeyTableRead},
+     * set on {@code joined}. A chain of one row costs its ON evaluation no more than the lookup. The join reads the NULL
+     * key chain whose rows it may NULL-extend, as the rows it skips there would count as unmatched. A probed row that
+     * skips its chain and that the join then NULL-extends has the key of the skipped pairs, so the INNER join drops it.
+     */
+    boolean isChainSkipped(Record joined, MapValue probed) {
+        if (!isKeyTableRead || !chains.hasSeveralRows(probed)) {
+            return false;
+        }
+        final long chainHead = chains.chainHead(probed);
+        if (hasNullKeyChain && chainHead == nullKeyChainHead) {
+            return false;
+        }
+        chains.toChain(chainHead);
+        chains.nextChainRow();
+        return !keyTableRead.table().hasKeyOf(joined);
     }
 
     /**
@@ -343,6 +381,7 @@ final class HashOuterJoinNullKeys {
      */
     void setMasterHashed(boolean isMasterHashed) {
         this.isMasterHashed = isMasterHashed;
+        isKeyTableRead = keyTableRead != null && (isMasterHashed ? keyTableRead.isPerSlaveRow() : keyTableRead.isPerMasterRow());
         isPerProbedRow = nullKeyMatch == (isMasterHashed ? NullKeyMatch.PER_SLAVE_ROW : NullKeyMatch.PER_MASTER_ROW);
         isPerHashedRow = nullKeyMatch == (isMasterHashed ? NullKeyMatch.PER_MASTER_ROW : NullKeyMatch.PER_SLAVE_ROW);
     }
@@ -361,6 +400,11 @@ final class HashOuterJoinNullKeys {
          * slave record to, apart from the rows on the chain at {@code skippedChainHead}, -1 to skip none.
          */
         boolean hasPassingSlaveRow(Function filter, Record joined, long skippedChainHead);
+
+        /**
+         * Whether the chain of slave rows that the key map value refers to has more than one row.
+         */
+        boolean hasSeveralRows(MapValue value);
 
         /**
          * Moves the slave record to the next row of the chain {@link #toChain} started, and returns false past its
