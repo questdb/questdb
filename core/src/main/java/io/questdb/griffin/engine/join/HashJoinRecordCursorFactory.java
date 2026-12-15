@@ -252,6 +252,11 @@ public class HashJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory
         }
 
         @Override
+        public boolean isKnownEmpty() {
+            return masterCursor.isKnownEmpty() || slaveCursor.isKnownEmpty();
+        }
+
+        @Override
         public long preComputedStateSize() {
             return isMapBuilt ? 1 : 0;
         }
@@ -308,7 +313,9 @@ public class HashJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory
             }
             useSlaveCursor = false;
             size = -1;
-            isMapBuilt = false;
+            // An input known to hold no rows empties the join, which then reads neither input.
+            isMapEmpty = masterCursor.isKnownEmpty() || slaveCursor.isKnownEmpty();
+            isMapBuilt = isMapEmpty;
             // Adopt the cursors last so an initSources() breach above leaves them unset for the getCursor() catch.
             this.masterCursor = masterCursor;
             this.slaveCursor = slaveCursor;

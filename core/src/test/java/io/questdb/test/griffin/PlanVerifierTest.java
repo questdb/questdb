@@ -1715,10 +1715,51 @@ public class PlanVerifierTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJoinOuterLeft() throws Exception {
+        final JoinPlan unordered = join(source(), source(5, 6));
+        unordered.getInputs().getQuick(1).setJoinType(JoinKind.OUTER_LEFT);
+        assertFails(unordered, PlanVerifier.JOIN_OUTER_LEFT, "JoinPlan");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ol_a (k INT, x INT)");
+            execute("CREATE TABLE ol_m (k INT)");
+            execute("CREATE TABLE ol_b (k INT, x INT)");
+            final String query = "SELECT a.k, m.k, b.k FROM ol_a a LEFT JOIN ol_m m ON a.x > m.k RIGHT JOIN ol_b b ON b.k = a.k";
+            assertAlgorithmContradicts(query, JoinPlan.class, join -> {
+                final ObjList<JoinInput> ordered = join.getOrderedInputs();
+                final JoinInput outer = ordered.getQuick(1);
+                final JoinInput step = ordered.getQuick(2);
+                Assert.assertEquals(JoinKind.RIGHT_OUTER, outer.getJoinType());
+                Assert.assertEquals(JoinKind.OUTER_LEFT, step.getJoinType());
+                Assert.assertNotNull(step.getOnResidual());
+                step.addKey(outer.getKeys().getQuick(0).getMasterColumnId(), step.getSourceOutput().getColumnId(0), "a.k", "m.k", 0);
+            }, PlanVerifier.JOIN_OUTER_LEFT);
+            assertAlgorithmContradicts(query, JoinPlan.class, join -> {
+                final JoinInput outer = join.getOrderedInputs().getQuick(1);
+                Assert.assertEquals(JoinKind.RIGHT_OUTER, outer.getJoinType());
+                outer.setJoinType(JoinKind.LEFT_OUTER);
+            }, PlanVerifier.JOIN_OUTER_LEFT);
+        });
+    }
+
+    @Test
     public void testJoinOutput() {
         final JoinPlan join = join(source(), source(5, 6));
         join.getOutput().remove(0);
         assertFails(join, PlanVerifier.JOIN_OUTPUT, "JoinPlan");
+    }
+
+    @Test
+    public void testJoinSlaveFilterReadsMaster() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE sf_a (id INT, w INT)");
+            execute("CREATE TABLE sf_b (id INT, x INT)");
+            assertAlgorithmContradicts("SELECT a.id, b.id FROM sf_a a JOIN sf_b b ON a.id = b.id AND a.id < b.x", JoinPlan.class, join -> {
+                final JoinInput step = join.getOrderedInputs().getLast();
+                Assert.assertNotNull(step.getSlaveFilter());
+                Assert.assertNull(step.getJoinedRowFilter());
+                step.setSlaveFilter(step.getPostJoinFilter());
+            }, PlanVerifier.UNRESOLVED_COLUMN);
+        });
     }
 
     @Test

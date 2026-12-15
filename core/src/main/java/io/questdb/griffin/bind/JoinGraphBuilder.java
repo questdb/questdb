@@ -163,7 +163,8 @@ public final class JoinGraphBuilder implements Mutable {
     }
 
     /**
-     * Holds the input while nothing depends on it until no other input is ready, so a context-free outer join goes last.
+     * Holds the input until no other input is ready, so an outer join without a key joins after every keyed join that
+     * need not wait for it.
      */
     void addLateInput(int source) {
         requireCollecting();
