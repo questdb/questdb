@@ -249,46 +249,55 @@ public class BlockFileReader implements Closeable {
 
             @Override
             public boolean getBool(long offset) {
+                assert isInPayload(offset, Byte.BYTES);
                 return memory.getBool(payloadOffset + offset);
             }
 
             @Override
             public byte getByte(long offset) {
+                assert isInPayload(offset, Byte.BYTES);
                 return memory.getByte(payloadOffset + offset);
             }
 
             @Override
             public char getChar(long offset) {
+                assert isInPayload(offset, Character.BYTES);
                 return memory.getChar(payloadOffset + offset);
             }
 
             @Override
             public double getDouble(long offset) {
+                assert isInPayload(offset, Double.BYTES);
                 return memory.getDouble(payloadOffset + offset);
             }
 
             @Override
             public float getFloat(long offset) {
+                assert isInPayload(offset, Float.BYTES);
                 return memory.getFloat(payloadOffset + offset);
             }
 
             @Override
             public int getInt(long offset) {
+                assert isInPayload(offset, Integer.BYTES);
                 return memory.getInt(payloadOffset + offset);
             }
 
             @Override
             public long getLong(long offset) {
+                assert isInPayload(offset, Long.BYTES);
                 return memory.getLong(payloadOffset + offset);
             }
 
             @Override
             public short getShort(long offset) {
+                assert isInPayload(offset, Short.BYTES);
                 return memory.getShort(payloadOffset + offset);
             }
 
             @Override
             public CharSequence getStr(long offset) {
+                assert isInPayload(offset, Integer.BYTES);
                 return memory.getStrA(payloadOffset + offset);
             }
 
@@ -302,8 +311,8 @@ public class BlockFileReader implements Closeable {
                 return length;
             }
 
-            public void of(int length, int type, long blockOffset) {
-                this.length = length;
+            public void of(int blockLength, int type, long blockOffset) {
+                this.length = blockLength - BLOCK_HEADER_SIZE;
                 this.type = type;
                 this.payloadOffset = blockOffset + BLOCK_HEADER_SIZE;
             }
@@ -311,6 +320,10 @@ public class BlockFileReader implements Closeable {
             @Override
             public int type() {
                 return type;
+            }
+
+            private boolean isInPayload(long offset, int size) {
+                return offset >= 0 && offset + size <= length;
             }
         }
     }

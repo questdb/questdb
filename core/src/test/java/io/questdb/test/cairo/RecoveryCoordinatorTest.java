@@ -203,7 +203,7 @@ public class RecoveryCoordinatorTest extends AbstractCairoTest {
                     return super.close(fd);
                 }
             };
-            try (Path path = new Path(); DurableEpochManifest.TxnSectionCache cache = new DurableEpochManifest.TxnSectionCache()) {
+            try (Path path = new Path(); DurableEpochManifest.TxnSectionCache cache = new DurableEpochManifest.TxnSectionCache(MemoryTag.NATIVE_O3)) {
                 final int rootLen = path.of(configuration.getDbRoot()).concat(token).size();
                 final long previousLimit = Unsafe.getRssMemLimit();
                 final long beforeMemory = Unsafe.getMemUsed();

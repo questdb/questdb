@@ -5786,11 +5786,12 @@ public class CheckpointTest extends AbstractCairoTest {
 
                 @Override
                 public long openRW(LPSZ name, int opts) {
-                    final long fd = super.openRW(name, opts);
-                    if (fd > -1 && Utf8s.containsAscii(name, tableToken.getDirName()) && Utf8s.endsWithAscii(name, WalUtils.TXNLOG_FILE_NAME)) {
-                        fds.add(fd);
-                    }
-                    return fd;
+                    return track(name, super.openRW(name, opts));
+                }
+
+                @Override
+                public long openRWExisting(LPSZ name) {
+                    return track(name, super.openRWExisting(name));
                 }
 
                 private void onFlush(long fd) {
@@ -5801,6 +5802,13 @@ public class CheckpointTest extends AbstractCairoTest {
                             throw new RuntimeException(e);
                         }
                     }
+                }
+
+                private long track(LPSZ name, long fd) {
+                    if (fd > -1 && Utf8s.containsAscii(name, tableToken.getDirName()) && Utf8s.endsWithAscii(name, WalUtils.TXNLOG_FILE_NAME)) {
+                        fds.add(fd);
+                    }
+                    return fd;
                 }
             };
             final byte[] image;

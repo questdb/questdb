@@ -266,6 +266,8 @@ public class CairoEngine implements Closeable, WriterSource {
     public static final String REASON_BUSY_SEQUENCER_METADATA_POOL = "busySequencerMetaPool";
     public static final String REASON_BUSY_TABLE_READER_METADATA_POOL = "busyTableReaderMetaPool";
     public static final String REASON_CHECKPOINT_IN_PROGRESS = "checkpointInProgress";
+    public static final String REASON_TABLE_EXISTS = "table exists";
+    private static final long LOCK_ALL_RETRY_MAX_SLEEP_MILLIS = 32;
     private static final Log LOG = LogFactory.getLog(CairoEngine.class);
     // Every engine between construction and close: a failed flush is told to the engines whose files facade ran it.
     private static final CopyOnWriteArrayList<CairoEngine> LIVE_ENGINES = new CopyOnWriteArrayList<>();
@@ -973,7 +975,8 @@ public class CairoEngine implements Closeable, WriterSource {
                             }
                         }
                     } catch (Throwable th) {
-                        final LogRecord rec = LOG.error().$("could not load view [view=").$(tableToken);
+                        // errorW: a full log ring must not drop the only record of why the view is missing
+                        final LogRecord rec = LOG.errorW().$("could not load view [view=").$(tableToken);
                         if (th instanceof CairoException ce) {
                             rec.$(", msg=").$(ce.getFlyweightMessage())
                                     .$(", errno=").$(ce.getErrno());
@@ -1625,7 +1628,7 @@ public class CairoEngine implements Closeable, WriterSource {
         return null;
     }
 
-    public void createLiveView(
+    public @NotNull CreateTableResult createLiveView(
             CreateLiveViewOperation op,
             TableToken baseTableToken,
             SqlExecutionContext executionContext
@@ -1992,11 +1995,10 @@ public class CairoEngine implements Closeable, WriterSource {
             // below. The registry commit is the LV's atomic CREATE point - a
             // concurrent reader that resolves the name will get
             // "table does not exist" until commitDeferredTableNameAndRelease
-            // runs, so it cannot see a half-built LV. A null return signals
-            // that no deferred handoff happened: IF NOT EXISTS hit the
-            // pre-existing token path, or lockAll lost the race to a concurrent
-            // CREATE. Either way the caller has nothing left to finalise.
-            final TableToken liveViewToken = createTableOrViewOrMatViewUnsecure(
+            // runs, so it cannot see a half-built LV. When IF NOT EXISTS finds
+            // the name taken, no deferred handoff happened, and there is
+            // nothing left to finalise.
+            final CreateTableResult result = createTableOrViewOrMatViewUnsecure(
                     executionContext.getSecurityContext(),
                     mem,
                     blockFileWriter,
@@ -2008,9 +2010,10 @@ public class CairoEngine implements Closeable, WriterSource {
                     TableUtils.TABLE_KIND_REGULAR_TABLE,
                     true
             );
-            if (liveViewToken == null) {
-                return;
+            if (!result.isCreated()) {
+                return result;
             }
+            final TableToken liveViewToken = result.tableToken();
 
             // From here on, any failure must roll back the table to avoid orphan
             // LV-typed directories the startup loader skips and never reclaims.
@@ -2140,10 +2143,11 @@ public class CairoEngine implements Closeable, WriterSource {
                 }
                 throw t;
             }
+            return result;
         }
     }
 
-    public @NotNull MatViewDefinition createMatView(
+    public @NotNull CreateTableResult createMatView(
             SecurityContext securityContext,
             MemoryMARW mem,
             BlockFileWriter blockFileWriter,
@@ -2154,7 +2158,11 @@ public class CairoEngine implements Closeable, WriterSource {
             boolean inVolume
     ) {
         securityContext.authorizeMatViewCreate();
-        final TableToken matViewToken = createTableOrViewOrMatViewUnsecure(securityContext, mem, blockFileWriter, path, ifNotExists, operation, keepLock, inVolume, TableUtils.TABLE_KIND_REGULAR_TABLE, false);
+        final CreateTableResult result = createTableOrViewOrMatViewUnsecure(securityContext, mem, blockFileWriter, path, ifNotExists, operation, keepLock, inVolume, TableUtils.TABLE_KIND_REGULAR_TABLE, false);
+        if (!result.isCreated()) {
+            return result;
+        }
+        final TableToken matViewToken = result.tableToken();
         final MatViewDefinition matViewDefinition = operation.getMatViewDefinition();
         try {
             if (dependentViewGraph.addView(matViewDefinition)) {
@@ -2167,7 +2175,7 @@ public class CairoEngine implements Closeable, WriterSource {
             dropTableOrViewOrMatView(path, matViewToken);
             throw e;
         }
-        return matViewDefinition;
+        return result;
     }
 
     public @NotNull TableToken createTable(
@@ -2178,7 +2186,7 @@ public class CairoEngine implements Closeable, WriterSource {
             TableStructure struct,
             boolean keepLock
     ) {
-        return createTable(securityContext, mem, path, ifNotExists, struct, keepLock, false, TableUtils.TABLE_KIND_REGULAR_TABLE);
+        return createTable(securityContext, mem, path, ifNotExists, struct, keepLock, false, TableUtils.TABLE_KIND_REGULAR_TABLE).tableToken();
     }
 
     public @NotNull TableToken createTable(
@@ -2190,10 +2198,10 @@ public class CairoEngine implements Closeable, WriterSource {
             boolean keepLock,
             int tableKind
     ) {
-        return createTable(securityContext, mem, path, ifNotExists, struct, keepLock, false, tableKind);
+        return createTable(securityContext, mem, path, ifNotExists, struct, keepLock, false, tableKind).tableToken();
     }
 
-    public @NotNull TableToken createTable(
+    public @NotNull CreateTableResult createTable(
             SecurityContext securityContext,
             MemoryMARW mem,
             Path path,
@@ -2212,7 +2220,7 @@ public class CairoEngine implements Closeable, WriterSource {
         return createTableOrViewOrMatViewUnsecure(securityContext, mem, null, path, ifNotExists, struct, keepLock, inVolume, tableKind, false);
     }
 
-    public @NotNull ViewDefinition createView(
+    public @NotNull CreateTableResult createView(
             SecurityContext securityContext,
             MemoryMARW mem,
             BlockFileWriter blockFileWriter,
@@ -2222,7 +2230,11 @@ public class CairoEngine implements Closeable, WriterSource {
             @Nullable RecordMetadata metadata
     ) {
         securityContext.authorizeViewCreate();
-        final TableToken viewToken = createTableOrViewOrMatViewUnsecure(securityContext, mem, blockFileWriter, path, ifNotExists, operation, false, false, TableUtils.TABLE_KIND_REGULAR_TABLE, false);
+        final CreateTableResult result = createTableOrViewOrMatViewUnsecure(securityContext, mem, blockFileWriter, path, ifNotExists, operation, false, false, TableUtils.TABLE_KIND_REGULAR_TABLE, false);
+        if (!result.isCreated()) {
+            return result;
+        }
+        final TableToken viewToken = result.tableToken();
         final ViewDefinition viewDefinition = operation.getViewDefinition();
         try {
             if (viewGraph.addView(viewDefinition)) {
@@ -2232,7 +2244,7 @@ public class CairoEngine implements Closeable, WriterSource {
             dropTableOrViewOrMatView(path, viewToken);
             throw e;
         }
-        return viewDefinition;
+        return result;
     }
 
     public ViewCompilerExecutionContext createViewCompilerContext(int workerCount) {
@@ -4896,7 +4908,8 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     private static void logMatViewLoadFailure(TableToken tableToken, Throwable th) {
-        final LogRecord rec = LOG.error().$("could not load materialized view [view=").$(tableToken);
+        // errorW: a full log ring must not drop the only record of why the view is missing
+        final LogRecord rec = LOG.errorW().$("could not load materialized view [view=").$(tableToken);
         if (th instanceof CairoException ce) {
             rec.$(", msg=").$safe(ce.getFlyweightMessage())
                     .$(", errno=").$(ce.getErrno());
@@ -5291,18 +5304,26 @@ public class CairoEngine implements Closeable, WriterSource {
      * Creates the on-disk filesystem skeleton for a table / view / mat view /
      * live view and reserves the registry name. When deferRegisterName is
      * false (the default for CREATE TABLE / VIEW / MAT VIEW), the registry
-     * commit is the last step before return and the result is always non-null.
+     * commit is the last step before return.
      * <p>
      * When deferRegisterName is true (CREATE LIVE VIEW), the registry commit
      * is held back: the caller now owns the name + create locks and must
      * invoke {@link #commitDeferredTableNameAndRelease} after fsyncing any
      * follow-up artifacts (e.g. {@code _lv.s} / {@code _lv}), or
-     * {@link #rollbackDeferredLiveViewCreate} on failure. In deferred mode the
-     * result is null when no deferred handoff took place - the IF NOT EXISTS
-     * pre-existing path or the IF NOT EXISTS lock-race-lost path - so the
-     * caller has no follow-up work in that case.
+     * {@link #rollbackDeferredLiveViewCreate} on failure.
+     * <p>
+     * With ifNotExists, a name that is taken creates nothing: the result is
+     * not created, and carries the token of what holds the name, which the
+     * struct is not initialised with. The caller then owns no lock, and has
+     * nothing to follow up, even when it asked to keep the lock.
+     * <p>
+     * When the pools of the new table's directory stay busy through the wait
+     * of {@link #lockAllOfNewTable}, it fails with a non-critical
+     * {@link CairoException} that carries the busy reason. Not with an
+     * {@link EntryUnavailableException}: that tells callers to retry a busy
+     * table, and the wait for the pools was the retry.
      */
-    private TableToken createTableOrViewOrMatViewUnsecure(
+    private CreateTableResult createTableOrViewOrMatViewUnsecure(
             SecurityContext securityContext,
             MemoryMARW mem,
             @Nullable BlockFileWriter blockFileWriter,
@@ -5323,7 +5344,7 @@ public class CairoEngine implements Closeable, WriterSource {
         }
     }
 
-    private TableToken createTableOrViewOrMatViewUnsecure0(
+    private CreateTableResult createTableOrViewOrMatViewUnsecure0(
             SecurityContext securityContext,
             MemoryMARW mem,
             @Nullable BlockFileWriter blockFileWriter,
@@ -5342,21 +5363,17 @@ public class CairoEngine implements Closeable, WriterSource {
         final int tableId = nextTableId(struct);
 
         while (true) {
-            TableToken tableToken = lockTableName(tableName, tableId, struct.isView(), struct.isMatView(), struct.isLiveView(), struct.isWalEnabled());
+            final TableToken tableToken = lockTableName(tableName, tableId, struct.isView(), struct.isMatView(), struct.isLiveView(), struct.isWalEnabled());
             if (tableToken == null) {
                 if (ifNotExists) {
-                    tableToken = getTableTokenIfExists(tableName);
-                    if (tableToken != null) {
-                        struct.init(tableToken);
-                        // Deferred mode: the LV already exists - no handoff,
-                        // no follow-up. Returning null tells the caller to
-                        // skip the FS writes and the commit step.
-                        return deferRegisterName ? null : tableToken;
+                    final TableToken existingToken = getTableTokenIfExists(tableName);
+                    if (existingToken != null) {
+                        return new CreateTableResult(existingToken, false);
                     }
                     Os.pause();
                     continue;
                 }
-                throw EntryUnavailableException.instance("table exists");
+                throw EntryUnavailableException.instance(REASON_TABLE_EXISTS);
             }
             struct.init(tableToken);
             while (!lockTableCreate(tableToken)) {
@@ -5366,12 +5383,10 @@ public class CairoEngine implements Closeable, WriterSource {
             // Tracks whether the deferred caller now owns the name lock and the
             // per-token create lock. Stays false on every error path so the
             // outer finally unwinds the locks the same way as a non-deferred
-            // create, and stays false on the lockedReason+ifNotExists fall-
-            // through path so deferred callers see a null return instead of a
-            // token whose name was never registered.
+            // create.
             boolean deferredHandoff = false;
             try {
-                String lockedReason = lockAll(tableToken, "createTable", true);
+                final String lockedReason = lockAllOfNewTable(tableToken);
                 boolean locked = true;
                 if (lockedReason == null) {
                     try {
@@ -5435,9 +5450,7 @@ public class CairoEngine implements Closeable, WriterSource {
                         }
                     }
                 } else {
-                    if (!ifNotExists) {
-                        throw EntryUnavailableException.instance(lockedReason);
-                    }
+                    throw CairoException.nonCritical().put("table busy [reason=").put(lockedReason).put(']');
                 }
             } catch (Throwable th) {
                 if (struct.isWalEnabled()) {
@@ -5482,14 +5495,9 @@ public class CairoEngine implements Closeable, WriterSource {
             }
 
             if (!deferredHandoff) {
-                if (deferRegisterName) {
-                    // IF NOT EXISTS lost the lockAll race - the helper did no
-                    // work the deferred caller can finalise.
-                    return null;
-                }
                 enqueueCompileView(tableToken);
             }
-            return tableToken;
+            return new CreateTableResult(tableToken, true);
         }
     }
 
@@ -6166,6 +6174,34 @@ public class CairoEngine implements Closeable, WriterSource {
             if (callback != null) {
                 callback.run();
             }
+        }
+    }
+
+    /**
+     * Locks the pools of the directory of a table that CREATE makes, under the name it reserved. A dropped non-WAL
+     * table of the same name had the same directory, and its pools may still be busy: the DROP gives the name back
+     * before it lets go of them, and a borrow that resolved the table before the DROP can take a pool slot after it,
+     * until opening the table fails. Retries a busy lock with a growing sleep, because every failed pool lock logs,
+     * for at most the spin lock timeout. The caller keeps the name throughout, so that no other session makes a table
+     * of that name in the meantime.
+     * <p>
+     * Stops retrying as soon as a role switch, such as a demote, waits for the role-switch read lock that the calling
+     * execution holds, as pg-wire and HTTP run DDL, see {@link #isRoleSwitchWaitingForCurrentReadHold()}: the switch,
+     * and every fenced commit queued behind it, would otherwise wait for the pools too.
+     *
+     * @return null when the pools are locked, or the reason of the last failed attempt
+     */
+    private String lockAllOfNewTable(TableToken tableToken) {
+        final MillisecondClock clock = configuration.getMillisecondClock();
+        final long deadline = clock.getTicks() + configuration.getSpinLockTimeout();
+        long sleepMillis = 1;
+        while (true) {
+            final String lockedReason = lockAll(tableToken, "createTable", true);
+            if (lockedReason == null || clock.getTicks() > deadline || isRoleSwitchWaitingForCurrentReadHold()) {
+                return lockedReason;
+            }
+            Os.sleep(sleepMillis);
+            sleepMillis = Math.min(sleepMillis * 2, LOCK_ALL_RETRY_MAX_SLEEP_MILLIS);
         }
     }
 
