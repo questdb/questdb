@@ -95,33 +95,20 @@ final class JoinNesting implements OptimiserPass {
         this.filters = filters;
     }
 
-    @Override
-    public LogicalPlan apply(LogicalPlan plan) throws SqlException {
-        return plan.rewriteBottomUp(runs);
-    }
-
-    @Override
-    public void clear() {
-        readJoin = null;
-        sourceReadTargets.clear();
-    }
-
-    @Override
-    public String getName() {
-        return "join nesting";
-    }
-
-    private boolean isRunStep(JoinInput step) {
-        return !step.getJoinType().isBarrier() && sourceReadTargets.indexOf(step) < 0
-                && LogicalPlans.isStableJoinStep(step, context.isParallelGroupByEnabled(), null);
-    }
-
     /**
      * Replaces the ordered steps from {@code start} to {@code end} with a CROSS step of a join of their inputs, which
      * the join keeps in occurrence order where the first of them stood. The first step's conditions, which read its
      * input alone, filter that input.
      */
-    private void nest(JoinPlan join, int start, int end) throws SqlException {
+    static void nest(
+            OptimiserContext context,
+            ObjectPool<JoinPlan> joins,
+            ObjectPool<JoinInput> joinInputs,
+            ObjectPool<FilterPlan> filters,
+            JoinPlan join,
+            int start,
+            int end
+    ) throws SqlException {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         final ObjList<JoinInput> inputs = join.getInputs();
         final JoinInput first = ordered.getQuick(start);
@@ -150,6 +137,27 @@ final class JoinNesting implements OptimiserPass {
         }
         join.nestSteps(start, end, nested, joinInputs.next().of(nested, JoinKind.CROSS, null, first.getPosition()), occurrence);
         nested.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(nested, end - start + 1));
+    }
+
+    @Override
+    public LogicalPlan apply(LogicalPlan plan) throws SqlException {
+        return plan.rewriteBottomUp(runs);
+    }
+
+    @Override
+    public void clear() {
+        readJoin = null;
+        sourceReadTargets.clear();
+    }
+
+    @Override
+    public String getName() {
+        return "join nesting";
+    }
+
+    private boolean isRunStep(JoinInput step) {
+        return !step.getJoinType().isBarrier() && sourceReadTargets.indexOf(step) < 0
+                && LogicalPlans.isStableJoinStep(step, context.isParallelGroupByEnabled(), null);
     }
 
     private LogicalPlan nestRuns(LogicalPlan plan) throws SqlException {
@@ -184,7 +192,7 @@ final class JoinNesting implements OptimiserPass {
                     end++;
                 }
                 if (end > start) {
-                    nest(join, start, end);
+                    nest(context, joins, joinInputs, filters, join, start, end);
                 }
             }
         } finally {

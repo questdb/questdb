@@ -850,6 +850,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     1\t2\t1001\t1000
                     2\t3\t2001\t2000
                     """;
+            // no .expectSize(): the body reads only o.b besides t, so t joins o directly in a Hash Join Light, which reports no size
             assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, b + 1 AS c, b FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v")
                     .noLeakCheck()
                     .returns(expectedSameColumn);
@@ -934,6 +935,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     .fails(44, "Invalid column: b");
             assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, b + 1 AS c, v AS b FROM t WHERE t.sym = o.sym) l")
                     .fails(44, "Invalid column: b");
+            // no .expectSize(): the body reads only o.b besides t, so t joins o directly in a Hash Join Light, which reports no size
             assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, b + 1 AS c, o.b AS b FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v")
                     .noLeakCheck()
                     .returns("""
@@ -963,6 +965,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .returns(expected);
+            // no .expectSize(): the body reads only o.b besides t, so t joins o directly in a Hash Join Light, which reports no size
             assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, b AS x, b AS y FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v")
                     .noLeakCheck()
                     .returns(expected);
@@ -7410,6 +7413,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             2\t60
                             """);
 
+            // no .expectSize(): the body joins o in a Hash Join Light, which reports no size
             assertQuery("""
                     SELECT o.id, lat.*
                     FROM outer_t o
@@ -8792,6 +8796,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             4\tnull
                             """);
 
+            // no .expectSize(): the count joins t1 in a Hash Left Outer Join Light, which reports no size
             assertQuery("""
                     SELECT t1.k, l.v
                     FROM t1
@@ -8814,6 +8819,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             3\t2
                             """);
 
+            // no .expectSize(): the count joins t1 in a Hash Left Outer Join Light, which reports no size
             assertQuery("""
                     SELECT t1.k, l.v
                     FROM t1
@@ -8870,6 +8876,7 @@ public class LateralJoinTest extends AbstractCairoTest {
             assertQuery("SELECT t1.k, l.v FROM t1 CROSS JOIN LATERAL (" + bareBody + ") l ORDER BY t1.k")
                     .noLeakCheck()
                     .returns(crossExpected);
+            // no .expectSize(): the count joins t1 in a Hash Left Outer Join Light, which reports no size
             assertQuery("SELECT t1.k, l.v FROM t1 CROSS JOIN LATERAL (" + wrappedBody + ") l ORDER BY t1.k")
                     .noLeakCheck()
                     .returns(crossExpected);
@@ -9927,6 +9934,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                         .returns("id\tz\n");
 
                 // Renamed sibling alias referenced alongside an outer column (CROSS / JOIN / LEFT / empty)
+                // no .expectSize(): the body joins o in a Hash Join Light, which reports no size
                 assertQuery("""
                         SELECT o.id, l.z
                         FROM o CROSS JOIN LATERAL (
@@ -9942,6 +9950,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                                 4\t104
                                 """);
 
+                // no .expectSize(): the body joins o in a Hash Join Light, which reports no size
                 assertQuery("""
                         SELECT o.id, l.z
                         FROM o JOIN LATERAL (
@@ -10050,6 +10059,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                                 """);
 
                 // Base column takes precedence over a same-named computed sibling alias
+                // no .expectSize(): the body joins o in a Hash Join Light, which reports no size
                 assertQuery("""
                         SELECT o.id, l.z
                         FROM o CROSS JOIN LATERAL (
@@ -11453,6 +11463,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                 for (int i = 0; i < 2; i++) {
                     assertQuery(sql)
                             .noLeakCheck()
+                            .expectSize()
                             .sizeMayVary()
                             .returns(c[1]);
                 }
@@ -29100,6 +29111,7 @@ public class LateralJoinTest extends AbstractCairoTest {
             // WHERE has both eq correlation (order_id) and non-eq correlation (qty > min_qty)
             // order 1 (min_qty=15): only qty=20 passes ON condition, factor=1.5, result=30
             // order 2 (min_qty=5): only qty=30 passes ON condition, factor=2.0, result=60
+            // no .expectSize(): t.qty > o.min_qty filters the decorrelated join, and a filter reports no size
             assertQuery("""
                     SELECT o.id, sub.adjusted_qty
                     FROM orders o
@@ -30256,12 +30268,14 @@ public class LateralJoinTest extends AbstractCairoTest {
             assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, y, row_number() OVER (ORDER BY v DESC) rn FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.rn")
                     .noLeakCheck()
                     .returns(expected);
+            // no .expectSize(): the body joins o in a Hash Join Light, which reports no size
             assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, y FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v DESC")
                     .noLeakCheck()
                     .returns(expectedPlain);
             assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, o.y, row_number() OVER (ORDER BY v DESC) rn FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.rn")
                     .noLeakCheck()
                     .returns(expected);
+            // no .expectSize(): the body joins o in a Hash Join Light, which reports no size
             assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, o.y FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v DESC")
                     .noLeakCheck()
                     .returns(expectedPlain);
@@ -30300,6 +30314,7 @@ public class LateralJoinTest extends AbstractCairoTest {
                             2\t4\t200\t1
                             2\t3\t200\t2
                             """);
+            // no .expectSize(): the body joins o in a Hash Join Light, which reports no size
             assertQuery("SELECT o.id, l.* FROM o, LATERAL (SELECT v, y AS oy FROM t WHERE t.sym = o.sym) l ORDER BY o.id, l.v DESC")
                     .noLeakCheck()
                     .returns("""

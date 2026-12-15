@@ -26,11 +26,14 @@ package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.json.JsonExtractFunction;
@@ -335,6 +338,25 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCancelledCircuitBreakerDoesNotAbortDeepSubQueryCompile() throws Exception {
+        // The planner compiles each nested sub-query once and does not poll the circuit breaker while it compiles, as
+        // a PGWire Parse compiles under the timer of the statement before.
+        withParallelPool((engine, compiler, ctx) -> {
+            createStandardTables(engine, ctx, 30);
+            final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine);
+            breaker.cancel();
+            final SqlExecutionContext cancelledCtx = new SqlExecutionContextImpl(engine, 4)
+                    .with(AllowAllSecurityContext.INSTANCE)
+                    .with(breaker);
+            try (RecordCursorFactory factory = compiler.compile(buildNestedGroupByQuery(10, false), cancelledCtx).getRecordCursorFactory()) {
+                assertFactory(factory).withContext(ctx).noRandomAccess().expectSize().returns("max\n20\n");
+            } finally {
+                breaker.unsetTimer();
+            }
+        });
+    }
+
+    @Test
     public void testCompositeNonArityFunctionsBorrowSubQueries() throws Exception {
         withParallelPool((engine, compiler, ctx) -> {
             createStandardTables(engine, ctx, 20);
@@ -518,13 +540,14 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                         .returns("sum\n55\n");
                 Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("live0"));
             }
-            for (int i = 0; i < depth; i++) {
+            Assert.assertEquals(1, TestCloseCounterFunctionFactory.closeCalls("live0"));
+            for (int i = 1; i < depth; i++) {
                 final String tag = "live" + i;
-                Assert.assertTrue(tag, TestCloseCounterFunctionFactory.created(tag) <= 1);
-                Assert.assertEquals(tag, TestCloseCounterFunctionFactory.created(tag), TestCloseCounterFunctionFactory.closeCalls(tag));
+                Assert.assertEquals(tag, 0, TestCloseCounterFunctionFactory.created(tag));
+                Assert.assertEquals(tag, 0, TestCloseCounterFunctionFactory.closeCalls(tag));
             }
-            Assert.assertTrue(TestCloseCounterFunctionFactory.created("dead_leaf") <= 1);
-            Assert.assertEquals(TestCloseCounterFunctionFactory.created("dead_leaf"), TestCloseCounterFunctionFactory.closeCalls("dead_leaf"));
+            Assert.assertEquals(0, TestCloseCounterFunctionFactory.created("dead_leaf"));
+            Assert.assertEquals(0, TestCloseCounterFunctionFactory.closeCalls("dead_leaf"));
             Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
         });
     }
@@ -857,6 +880,60 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
                 Assert.assertEquals(1, TestCloseCounterFunctionFactory.closeCalls("d" + i));
             }
             Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
+        });
+    }
+
+    @Test
+    public void testTouchSharedWithWorkersOfLateralGroupBy() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 10);
+        withParallelPool((engine, compiler, ctx) -> {
+            engine.execute("CREATE TABLE c AS (SELECT x::INT id, timestamp_sequence('2024-01-01', 3_600_000_000L) ts FROM long_sequence(50)) TIMESTAMP(ts) PARTITION BY DAY", ctx);
+            engine.execute("CREATE TABLE c2 AS (SELECT * FROM c) TIMESTAMP(ts) PARTITION BY DAY", ctx);
+            engine.execute("INSERT INTO c2 VALUES (51, '2024-01-10')", ctx);
+            engine.execute("CREATE TABLE t AS (SELECT x::INT id, (x % 4)::INT k, timestamp_sequence('2024-01-01', 60_000_000L) ts FROM long_sequence(200)) TIMESTAMP(ts) PARTITION BY HOUR", ctx);
+            engine.execute("CREATE TABLE o (id INT, k INT)", ctx);
+            engine.execute("INSERT INTO o VALUES (1, 0), (2, 1), (3, 2), (4, 7), (5, NULL)", ctx);
+            final String full = querySingleStr(compiler, ctx, "SELECT touch(SELECT * FROM c)");
+            final String fullAfterInsert = querySingleStr(compiler, ctx, "SELECT touch(SELECT * FROM c2)");
+            final String day = querySingleStr(compiler, ctx, "SELECT touch(SELECT * FROM c WHERE ts IN '2024-01-01')");
+            Assert.assertNotEquals(full, fullAfterInsert);
+            Assert.assertNotEquals(full.length(), day.length());
+
+            final String keySql = "SELECT o.id, l.tk, l.c FROM o JOIN LATERAL (SELECT touch(SELECT * FROM c) tk, count() c FROM t WHERE t.k = o.k GROUP BY tk) l ORDER BY o.id";
+            final String aggregateSql = "SELECT o.id, l.s, l.c FROM o LEFT JOIN LATERAL (SELECT sum(length(touch(SELECT * FROM c))) s, count() c FROM t WHERE t.k = o.k) l ON true ORDER BY o.id";
+            final String bothSql = "SELECT o.id, l.k2, l.s FROM o JOIN LATERAL (SELECT k + length(touch(SELECT * FROM c)) k2, "
+                    + "max(length(touch(SELECT * FROM c WHERE ts IN '2024-01-01'))) s FROM t WHERE t.k = o.k GROUP BY k2) l ORDER BY o.id";
+            try (
+                    RecordCursorFactory keyFactory = compiler.compile(keySql, ctx).getRecordCursorFactory();
+                    RecordCursorFactory aggregateFactory = compiler.compile(aggregateSql, ctx).getRecordCursorFactory();
+                    RecordCursorFactory bothFactory = compiler.compile(bothSql, ctx).getRecordCursorFactory()
+            ) {
+                for (RecordCursorFactory factory : new RecordCursorFactory[]{keyFactory, aggregateFactory, bothFactory}) {
+                    TestUtils.assertContains(planToString(factory, ctx), "Async Group By workers: 4");
+                }
+                assertFactory(keyFactory).withContext(ctx).returns(
+                        "id\ttk\tc\n1\t" + full + "\t50\n2\t" + full + "\t50\n3\t" + full + "\t50\n"
+                );
+                assertFactory(aggregateFactory).withContext(ctx).returns(
+                        "id\ts\tc\n1\t" + 50 * full.length() + "\t50\n2\t" + 50 * full.length() + "\t50\n3\t" + 50 * full.length() + "\t50\n4\tnull\t0\n5\tnull\t0\n"
+                );
+                assertFactory(bothFactory).withContext(ctx).returns(
+                        "id\tk2\ts\n1\t" + full.length() + "\t" + day.length() + "\n2\t" + (1 + full.length()) + "\t" + day.length()
+                                + "\n3\t" + (2 + full.length()) + "\t" + day.length() + "\n"
+                );
+                for (RecordCursorFactory factory : new RecordCursorFactory[]{keyFactory, aggregateFactory, bothFactory}) {
+                    TestUtils.assertContains(planToString(factory, ctx), "[state-shared]");
+                }
+
+                engine.execute("INSERT INTO c VALUES (51, '2024-01-10')", ctx);
+                assertFactory(keyFactory).withContext(ctx).returns(
+                        "id\ttk\tc\n1\t" + fullAfterInsert + "\t50\n2\t" + fullAfterInsert + "\t50\n3\t" + fullAfterInsert + "\t50\n"
+                );
+                assertFactory(aggregateFactory).withContext(ctx).returns(
+                        "id\ts\tc\n1\t" + 50 * fullAfterInsert.length() + "\t50\n2\t" + 50 * fullAfterInsert.length() + "\t50\n3\t" + 50 * fullAfterInsert.length()
+                                + "\t50\n4\tnull\t0\n5\tnull\t0\n"
+                );
+            }
         });
     }
 

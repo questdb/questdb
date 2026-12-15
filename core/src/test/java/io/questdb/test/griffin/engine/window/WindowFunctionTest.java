@@ -10247,7 +10247,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     "GROUP BY category " +
                     "WINDOW w AS (ORDER BY category)")
                     .noLeakCheck()
-                    .fails(0, "Window function is not allowed in context of aggregation. Use sub-query.");
+                    .fails(34, "Window function is not allowed in context of aggregation. Use sub-query.");
         });
     }
 

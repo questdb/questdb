@@ -41,6 +41,7 @@ import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.join.JoinRecordMetadata;
@@ -3413,6 +3414,53 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testProjectionWorkerPoolSharesTouchWithFilterClones() throws Exception {
+        // touch() evaluates once on the owner and hands its summary to the filter clone of each
+        // worker, on the master and on the right-hand side alike.
+        setProperty(PropertyKey.CAIRO_SMALL_SQL_PAGE_FRAME_MAX_ROWS, 300);
+        setProperty(PropertyKey.CAIRO_SMALL_SQL_PAGE_FRAME_MIN_ROWS, 100);
+        assertMemoryLeak(() -> {
+            final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+            TestUtils.execute(
+                    pool,
+                    (engine, compiler, context) -> {
+                        createRandomTradesAndQuotes(engine, context, 5_000, 20_000, 30);
+                        final String quotesTouch = touchSummary(engine, context, "quotes");
+                        final String tradesTouch = touchSummary(engine, context, "trades");
+                        final String masterSql = "SELECT t.id, h.offset, q.bid FROM trades t HORIZON JOIN quotes q ON (sym) LIST (-1s, 0s, 1s) AS h WHERE t.qty > 0.5";
+                        final String slaveSql = "SELECT t.id, h.offset, q.bid FROM trades t HORIZON JOIN (quotes WHERE bid > 0.3) q ON (sym) LIST (-1s, 0s, 1s) AS h";
+                        final ObjList<String> references = new ObjList<>(masterSql, slaveSql);
+                        final ObjList<String> queries = new ObjList<>(
+                                masterSql + " AND touch(SELECT * FROM quotes) = '" + quotesTouch + "'",
+                                slaveSql.replace("bid > 0.3", "bid > 0.3 AND touch(SELECT * FROM trades) = '" + tradesTouch + "'")
+                        );
+                        final StringSink expected = new StringSink();
+                        for (int i = 0, n = queries.size(); i < n; i++) {
+                            context.setParallelHorizonJoinEnabled(false);
+                            TestUtils.printSql(engine, context, references.getQuick(i), expected);
+                            Assert.assertTrue(expected.length() > 1_000);
+                            context.setParallelHorizonJoinEnabled(true);
+                            try (RecordCursorFactory factory = engine.select(queries.getQuick(i), context)) {
+                                assertProjectionFactory(factory, true);
+                                new QueryAssertion(engine, factory).withContext(context).noRandomAccess().expectSize(i == 1).returns(expected);
+                                final TextPlanSink planSink = new TextPlanSink();
+                                planSink.of(factory, context);
+                                final StringSink plan = new StringSink();
+                                for (int l = 1, m = planSink.getLineCount(); l <= m; l++) {
+                                    plan.put(planSink.getLine(l)).put('\n');
+                                }
+                                TestUtils.assertContains(plan, "Horizon Join Projection workers: 4");
+                                TestUtils.assertContains(plan, "[state-shared]");
+                            }
+                        }
+                    },
+                    configuration,
+                    LOG
+            );
+        });
+    }
+
+    @Test
     public void testSingleSymbolAndUnkeyedProjection() throws Exception {
         assertMemoryLeak(() -> {
             createTradesAndQuotes();
@@ -3944,6 +3992,16 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
      * Asserts that a single-offset HORIZON JOIN projection returns the rows of the ASOF JOIN with
      * the same key, in the same order. The master table needs an ascending id column.
      */
+    private static String touchSummary(CairoEngine engine, SqlExecutionContext context, String table) throws Exception {
+        try (
+                RecordCursorFactory factory = engine.select("SELECT touch(SELECT * FROM " + table + ")", context);
+                RecordCursor cursor = factory.getCursor(context)
+        ) {
+            Assert.assertTrue(cursor.hasNext());
+            return cursor.getRecord().getStrA(0).toString();
+        }
+    }
+
     private void assertMatchesAsOfJoin(String master, String slave, String on, String columns) throws Exception {
         final StringSink expected = new StringSink();
         printSql("SELECT " + columns + " FROM " + master + " t ASOF JOIN " + slave + " q " + on, expected);

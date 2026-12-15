@@ -1408,7 +1408,7 @@ public class LateralSetOpScalarAggregateTest extends AbstractCairoTest {
             String binOpPosSql = "SELECT o.id, l.c FROM o JOIN LATERAL ("
                     + "SELECT row_number() OVER () rn, 1L + count(*) c FROM t WHERE t.k = o.k "
                     + "UNION ALL SELECT 1L, 7L FROM t WHERE t.k = o.k) l";
-            assertException(binOpPosSql, 0, windowMsg);
+            assertException(binOpPosSql, binOpPosSql.indexOf("row_number"), windowMsg);
 
             String childWinPosSql = "SELECT o.id, l.c FROM o JOIN LATERAL ("
                     + "SELECT (row_number() OVER () + 1L) rn, count(*) c FROM t WHERE t.k = o.k "
@@ -1418,7 +1418,7 @@ public class LateralSetOpScalarAggregateTest extends AbstractCairoTest {
             String multiArgPosSql = "SELECT o.id, l.c FROM o JOIN LATERAL ("
                     + "SELECT row_number() OVER () rn, coalesce(abs(sum(t.x)), 0L, 1L) c FROM t WHERE t.k = o.k "
                     + "UNION ALL SELECT 1L, 7L FROM t WHERE t.k = o.k) l";
-            assertException(multiArgPosSql, 0, windowMsg);
+            assertException(multiArgPosSql, multiArgPosSql.indexOf("row_number"), windowMsg);
         });
     }
 
@@ -1888,7 +1888,7 @@ public class LateralSetOpScalarAggregateTest extends AbstractCairoTest {
             String windowBesideCountSql = "SELECT o.id, l.c FROM o JOIN LATERAL ("
                     + "SELECT count(*) c, row_number() OVER () rn FROM t WHERE t.k = o.k "
                     + "UNION ALL SELECT 7L, 1L FROM t WHERE t.k = o.k) l";
-            assertException(windowBesideCountSql, 0, "Window function is not allowed in context of aggregation. Use sub-query.");
+            assertException(windowBesideCountSql, windowBesideCountSql.indexOf("row_number"), "Window function is not allowed in context of aggregation. Use sub-query.");
 
             // Unqualified bare outer column in SELECT alongside scalar aggregate
             String bareOuterColSql = "SELECT o.id, l.lim, l.c FROM o JOIN LATERAL ("

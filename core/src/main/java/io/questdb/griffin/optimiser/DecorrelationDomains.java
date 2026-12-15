@@ -541,6 +541,35 @@ final class DecorrelationDomains implements Mutable {
     }
 
     /**
+     * Nests the steps ordered before the dependent step at {@code index} of the join's inputs into one input of the
+     * join when a condition of one of them may yield another value at each evaluation: a copy of those steps, which a
+     * domain of the step may build, see {@link #copyPrefix}, would match other rows than the join does, so the domain
+     * reads the rows of the nested input through a shared cursor instead, see {@link #readSource}. Returns the index
+     * of the step among the join's inputs.
+     */
+    int nestUnstablePrefix(JoinPlan join, int index) throws SqlException {
+        final JoinInput step = join.getInputs().getQuick(index);
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        final int stepOrder = ordered.indexOf(step);
+        if (stepOrder < 2) {
+            return index;
+        }
+        boolean isUnstable = false;
+        for (int i = 0; i < stepOrder; i++) {
+            final JoinInput input = ordered.getQuick(i);
+            if (input.getInput() == null || input.isDependent()) {
+                return index;
+            }
+            isUnstable |= !LogicalPlans.hasStableConditions(input);
+        }
+        if (!isUnstable) {
+            return index;
+        }
+        JoinNesting.nest(context, planNodes.joins, planNodes.joinInputs, planNodes.filters, join, 0, stepOrder - 1);
+        return join.getInputs().indexOf(step);
+    }
+
+    /**
      * Retires the domains the step built since {@code mark}, see {@link #producerMark}: their consumer releases them
      * before the step's later consumers read, so those build their own, see {@link #buildDomain}.
      */

@@ -475,8 +475,9 @@ public class WindowPlanningTest extends AbstractCairoTest {
             assertQuery("SELECT id FROM lp_window ORDER BY sum(v) OVER()").noLeakCheck().fails(34, "Window function is not allowed in context of aggregation. Use sub-query.");
             assertQuery("SELECT row_number() OVER(PARTITION BY row_number() OVER()) FROM lp_window").noLeakCheck().fails(38, "window function is not allowed in PARTITION BY clause");
             assertQuery("SELECT sum(v) OVER(ORDER BY missing) FROM lp_window").noLeakCheck().fails(28, "Invalid column: missing");
-            assertQuery("SELECT sum(v),row_number() OVER() FROM lp_window").noLeakCheck().fails(0, "Window function is not allowed in context of aggregation. Use sub-query.");
-            assertQuery("SELECT row_number() OVER(),sum(v) FROM lp_window").noLeakCheck().fails(0, "Window function is not allowed in context of aggregation. Use sub-query.");
+            assertQuery("SELECT sum(v),row_number() OVER() FROM lp_window").noLeakCheck().fails(14, "Window function is not allowed in context of aggregation. Use sub-query.");
+            assertQuery("SELECT row_number() OVER(),sum(v) FROM lp_window").noLeakCheck().fails(7, "Window function is not allowed in context of aggregation. Use sub-query.");
+            assertQuery("SELECT sum(v),rank() OVER(),row_number() OVER() FROM lp_window").noLeakCheck().fails(14, "Window function is not allowed in context of aggregation. Use sub-query.");
             assertQuery("SELECT sum(v),row_number() OVER()+1 FROM lp_window").noLeakCheck().fails(14, "Window function is not allowed in context of aggregation. Use sub-query.");
             assertQuery("SELECT sum(v) OVER(ORDER BY ts ROWS BETWEEN -1 PRECEDING AND CURRENT ROW) FROM lp_window").noLeakCheck().fails(44, "non-negative integer expression expected");
             assertQuery("SELECT sum(v) OVER(ORDER BY ts RANGE BETWEEN 9223372036854775807 SECOND PRECEDING AND CURRENT ROW) FROM lp_window").noLeakCheck().fails(45, "RANGE frame start is out of range for the designated timestamp [width=9223372036854775807 second, max=9223372036854 second]");

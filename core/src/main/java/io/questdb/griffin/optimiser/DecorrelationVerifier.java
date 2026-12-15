@@ -71,13 +71,17 @@ final class DecorrelationVerifier {
     }
 
     /**
-     * True when a step at an ordered position up to {@code through} null-extends the input at {@code input} and
-     * matches per outer row: it null-extends its master and reads a carrier, or it keys on a carrier of its prefix.
+     * True when a step at an ordered position up to {@code through} null-extends the column {@code columnId} of the
+     * input at {@code input} and matches per outer row: it null-extends its master and reads a carrier, or it keys on
+     * a carrier of its prefix and the column is one of its own carriers. A step that null-extends only its own input
+     * leaves the outer values its other columns carry to the inputs before it, which it does not null-extend.
      */
-    private boolean isNulledPerOuterRow(JoinPlan join, int input, int through) {
+    private boolean isNulledPerOuterRow(JoinPlan join, int input, int through, int columnId) {
         final ObjList<JoinInput> steps = LogicalPlans.orderedSteps(join);
         for (int i = 1; i <= through; i++) {
-            if (LogicalPlans.isNullingStep(join, steps.getQuick(i), steps.getQuick(input)) && isOuterDependent(steps.getQuick(i))) {
+            final JoinInput step = steps.getQuick(i);
+            if (LogicalPlans.isNullingStep(join, step, steps.getQuick(input)) && isOuterDependent(step)
+                    && (step.getJoinType().isMasterNulling() || carriers.of(step).contains(columnId))) {
                 return true;
             }
         }
@@ -122,7 +126,7 @@ final class DecorrelationVerifier {
                     if (source < 0 || source >= p) {
                         throw PlanVerifier.failure(PlanVerifier.DECORRELATION_CARRIER_UNRESOLVED, columnId, null, join, pass, root);
                     }
-                    if (isNulledPerOuterRow(join, source, p - 1)) {
+                    if (isNulledPerOuterRow(join, source, p - 1, columnId)) {
                         throw PlanVerifier.failure(PlanVerifier.DECORRELATION_CARRIER, columnId, null, join, pass, root);
                     }
                     resolveCarrier(steps.getQuick(source).getInput(), columnId);
@@ -196,7 +200,7 @@ final class DecorrelationVerifier {
                     if (source < 0) {
                         return;
                     }
-                    if (isNulledPerOuterRow(join, source, steps.size() - 1)) {
+                    if (isNulledPerOuterRow(join, source, steps.size() - 1, columnId)) {
                         throw PlanVerifier.failure(PlanVerifier.DECORRELATION_CARRIER, columnId, null, join, pass, root);
                     }
                     plan = steps.getQuick(source).getInput();
