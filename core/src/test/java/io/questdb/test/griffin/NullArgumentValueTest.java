@@ -221,17 +221,20 @@ public class NullArgumentValueTest extends AbstractCairoTest {
                 }
             }
             Assert.assertEquals("", failures.toString());
-            // dateadd() takes no constant NULL stride and no unit the texts spell, glob() no NULL pattern and in() no
-            // UUID list of constants alone; the NULL-extended row audit builds glob() and in() over a NULL column, and
+            // base64() takes no NULL length, dateadd() no constant NULL stride and no unit the texts spell, glob() no NULL pattern and in() no
+            // UUID list of constants alone, and json_extract() reads its target type from a constant that is not NULL;
+            // the NULL-extended row audit builds glob() and in() over a NULL column, and
             // RightJoinWhereScanFilterTest#testSeveralColumns dateadd()
-            Assert.assertEquals("[dateadd(AIN)[0,1,1], dateadd(AIN)[0,1,2], dateadd(AIN)[0,2,1], dateadd(AIN)[2,1,1], "
-                            + "dateadd(AIN)[2,1,2], dateadd(AIN)[2,2,1], glob(Ss)[1,1], glob(Ss)[2,1], in(Zv)[1,1,1], in(Zv)[1,1,2], in(Zv)[1,1], in(Zv)[1,2,1]]",
+            Assert.assertEquals("[base64(Ui)[1,1], dateadd(AIN)[0,1,1], dateadd(AIN)[0,1,2], dateadd(AIN)[0,2,1], dateadd(AIN)[2,1,1], "
+                            + "dateadd(AIN)[2,1,2], dateadd(AIN)[2,2,1], glob(Ss)[1,1], glob(Ss)[2,1], in(Zv)[1,1,1], in(Zv)[1,1,2], in(Zv)[1,1], in(Zv)[1,2,1], "
+                            + "json_extract(ØØi)[1,1,1], json_extract(ØØi)[1,2,1], json_extract(ØØi)[2,1,1]]",
                     unbuilt(declaredSignatures, builtSignatures));
             Assert.assertTrue(booleanOverloads.size() > 200);
             Assert.assertTrue(String.valueOf(checked), checked > 300);
             Assert.assertEquals(
-                    "[!=, !~, %, *, +, -, /, <, <<, <<=, <=, <>, =, >, >=, >>, >>=, __timestamp_key_eq, and, between, cast, dateadd, glob, hour, ilike, in, "
-                            + "is_end_of_month, is_leap_year, like, not, or, starts_with, within, ~]",
+                    "[!=, !~, %, *, +, -, /, <, <<, <<=, <=, <>, =, >, >=, >>, >>=, __timestamp_key_eq, and, base64, between, cast, "
+                            + "dateadd, glob, hour, ilike, in, is_end_of_month, is_leap_year, json_extract, like, md5, not, or, "
+                            + "regexp_replace, sha1, sha256, starts_with, to_char, within, ~]",
                     declaring.toString()
             );
             // the overloads of the families that declare no value over NULL arguments:
