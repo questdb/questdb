@@ -182,6 +182,13 @@ public class EqTimestampCursorFunctionFactory implements FunctionFactory {
             }
         }
 
+        // init() runs the sub-query once per cursor and offerStateTo() hands its epoch to the per-worker clones,
+        // which never run it, so only the left operand decides
+        @Override
+        public boolean isStableWithinCursor() {
+            return leftFunc.isStableWithinCursor();
+        }
+
         @Override
         public boolean isThreadSafe() {
             return leftFunc.isThreadSafe();
@@ -257,6 +264,13 @@ public class EqTimestampCursorFunctionFactory implements FunctionFactory {
                     epoch = Numbers.LONG_NULL;
                 }
             }
+        }
+
+        // init() runs the sub-query once per cursor and offerStateTo() hands its epoch to the per-worker clones,
+        // which never run it, so only the left operand decides
+        @Override
+        public boolean isStableWithinCursor() {
+            return leftFunc.isStableWithinCursor();
         }
 
         @Override
@@ -339,6 +353,13 @@ public class EqTimestampCursorFunctionFactory implements FunctionFactory {
                     epoch = Numbers.LONG_NULL;
                 }
             }
+        }
+
+        // init() runs the sub-query once per cursor and offerStateTo() hands its epoch to the per-worker clones,
+        // which never run it, so only the left operand decides
+        @Override
+        public boolean isStableWithinCursor() {
+            return leftFunc.isStableWithinCursor();
         }
 
         @Override

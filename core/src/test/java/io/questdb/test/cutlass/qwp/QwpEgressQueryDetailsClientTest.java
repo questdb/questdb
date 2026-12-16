@@ -176,6 +176,34 @@ public class QwpEgressQueryDetailsClientTest extends AbstractQwpQueryDetailsTest
     }
 
     @Test
+    public void testNullAndNegativeLimitRowCounts() throws Exception {
+        // A NULL LIMIT is no limit and LIMIT -3 keeps the last three rows, over a WHERE on rnd_double() too: /exec
+        // counts the rows after its first page and the client is told the count of the rows it receives.
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startFragmented();
+                 QwpQueryClient client = newClient()) {
+                client.connect();
+                createWindowTable(serverMain, 1_000);
+                final Object[][] cases = {
+                        {"SELECT x FROM qd_window WHERE rnd_double() < 2 LIMIT null::LONG", 0L, 1_000L},
+                        {"SELECT x FROM qd_window WHERE rnd_double() < 2 LIMIT -3", 997L, 3L},
+                };
+                for (Object[] c : cases) {
+                    final String sql = (String) c[0];
+                    final long first = (long) c[1];
+                    final long count = (long) c[2];
+                    Assert.assertEquals(sql, count, execCount(sql));
+                    final Collector rows = new Collector();
+                    client.execute(sql, rows, new QwpQueryOptions().countRows(true));
+                    Assert.assertTrue(sql, rows.hasRowCount);
+                    Assert.assertEquals(sql, count, rows.rowCount);
+                    assertSequence(rows.longs, first, 1, count);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testRowWindowAndCountMatchSqlLimit() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (TestServerMain serverMain = startFragmented();

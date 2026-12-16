@@ -257,6 +257,11 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean supportsRandomAccess() {
+            return lat2Func.supportsRandomAccess() && lon2Func.supportsRandomAccess();
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val("geo_distance_meters(")
                     .val(lat1).val(',')
@@ -408,6 +413,14 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
                     && lon1Func.isThreadSafe()
                     && lat2Func.isThreadSafe()
                     && lon2Func.isThreadSafe();
+        }
+
+        @Override
+        public boolean supportsRandomAccess() {
+            return lat1Func.supportsRandomAccess()
+                    && lon1Func.supportsRandomAccess()
+                    && lat2Func.supportsRandomAccess()
+                    && lon2Func.supportsRandomAccess();
         }
 
         @Override

@@ -25,7 +25,11 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.griffin.engine.functions.test.TestTimestampCounterFactory;
+import io.questdb.mp.WorkerPool;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.griffin.engine.functions.test.SubQueryWorkerCloneAssert;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Test;
 
 /**
@@ -364,6 +368,46 @@ public class BooleanSubQueryPredicateTest extends AbstractCairoTest {
             // a true predicate updates the matching rows
             update("update t set v = 42 where (select b from x_true limit 1)");
             assertCount("1", "select count() from t where v = 42");
+        });
+    }
+
+    @Test
+    public void testWorkerCloneEvaluatesFrameWithDonatedUnprovenSubQueryState() throws Exception {
+        // The DISTINCT of the boolean sub-query does not prove itself stable within an execution, yet the conjunct
+        // beside a price comparison runs in the parallel filter, under count() and taken over by a keyed
+        // parallel GROUP BY. The query thread runs the sub-query once, and every worker clone reads its true, which lets the
+        // prices above 5_000 through.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_ENABLED, "true");
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1000);
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_SHARD_COUNT, 4);
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            try (WorkerPool pool = new WorkerPool(() -> 4)) {
+                TestUtils.execute(pool, (_, compiler, ctx) -> {
+                    execute(compiler, "CREATE TABLE src (ts TIMESTAMP)", ctx);
+                    execute(compiler, "INSERT INTO src VALUES (5000)", ctx);
+                    execute(
+                            compiler,
+                            "CREATE TABLE t AS (" +
+                                    "  SELECT x::DOUBLE price, (x % 3)::INT k, timestamp_sequence(0, 1_000_000) ts" +
+                                    "  FROM long_sequence(10_000)" +
+                                    ") TIMESTAMP(ts) PARTITION BY DAY",
+                            ctx
+                    );
+                    final String filter = "test_worker_clone("
+                            + "price::STRING::DOUBLE > 5000 AND (SELECT DISTINCT test_timestamp_counter(ts) > 0 FROM src), price"
+                            + ")";
+                    SubQueryWorkerCloneAssert.assertClonesShareSubQueryResult(
+                            compiler, ctx, "SELECT count() c FROM t WHERE " + filter, 5, 5000, 10_000,
+                            TestTimestampCounterFactory.COUNTER, 1, "c\n5000\n"
+                    );
+                    // x % 3 over 5_001..10_000: 1_667 multiples of 3, 1_667 that leave 1 and 1_666 that leave 2
+                    SubQueryWorkerCloneAssert.assertClonesShareSubQueryResult(
+                            compiler, ctx, "SELECT k, count() c FROM t WHERE " + filter + " GROUP BY k ORDER BY k", 9, 5000, 10_000,
+                            TestTimestampCounterFactory.COUNTER, 1, "k\tc\n0\t1667\n1\t1667\n2\t1666\n"
+                    );
+                }, configuration, LOG);
+            }
         });
     }
 

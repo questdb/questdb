@@ -28,6 +28,8 @@ import io.questdb.test.griffin.fuzz.types.FuzzColumnType;
 
 public final class FuzzColumn {
     private final FuzzIndex index;
+    private final boolean isCoveringScanKey;
+    private final boolean isKeyedBySource;
     private final String name;
     private final FuzzColumnType type;
 
@@ -36,9 +38,33 @@ public final class FuzzColumn {
     }
 
     public FuzzColumn(String name, FuzzColumnType type, FuzzIndex index) {
+        this(name, type, index, false, false);
+    }
+
+    private FuzzColumn(String name, FuzzColumnType type, FuzzIndex index, boolean isKeyedBySource, boolean isCoveringScanKey) {
         this.name = name;
         this.type = type;
         this.index = index;
+        this.isKeyedBySource = isKeyedBySource;
+        this.isCoveringScanKey = isCoveringScanKey;
+    }
+
+    /**
+     * This column as the key of the covering-index scan of
+     * {@link FuzzSource#rowIdJoinSide}, which reads the rows of one value of it
+     * through its posting index. The source keys it, see
+     * {@link #asKeyedBySource}.
+     */
+    public FuzzColumn asCoveringScanKey() {
+        return new FuzzColumn(name, type, index, true, true);
+    }
+
+    /**
+     * This column as one that the WHERE of its source keys, so that a WHERE
+     * over the source meets that key in the scan it reads.
+     */
+    public FuzzColumn asKeyedBySource() {
+        return new FuzzColumn(name, type, index, true, isCoveringScanKey);
     }
 
     /**
@@ -57,7 +83,15 @@ public final class FuzzColumn {
         return type;
     }
 
+    public boolean isCoveringScanKey() {
+        return isCoveringScanKey;
+    }
+
     public boolean isIndexed() {
         return index != null;
+    }
+
+    public boolean isKeyedBySource() {
+        return isKeyedBySource;
     }
 }

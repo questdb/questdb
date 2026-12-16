@@ -210,9 +210,25 @@ public class WithinRadiusFunctionFactory implements FunctionFactory {
                     && (yFunc.isConstant() || yFunc.isRuntimeConstant());
         }
 
+        // reads only its arguments and constants, and offerStateTo() hands the state of the arguments to the
+        // worker clones, so it is as stable within a cursor as its arguments
+        @Override
+        public boolean isStableWithinCursor() {
+            return xFunc.isStableWithinCursor() && yFunc.isStableWithinCursor();
+        }
+
         @Override
         public boolean isThreadSafe() {
             return xFunc.isThreadSafe() && yFunc.isThreadSafe();
+        }
+
+        @Override
+        public void offerStateTo(Function that) {
+            // a worker clone compiles from the same expression, so it is of this class with the same constants
+            if (that instanceof ConstRadiusGeoWithinRadiusFunction other) {
+                xFunc.offerStateTo(other.xFunc);
+                yFunc.offerStateTo(other.yFunc);
+            }
         }
 
         @Override
@@ -362,6 +378,17 @@ public class WithinRadiusFunctionFactory implements FunctionFactory {
                     && (radiusFunc.isConstant() || radiusFunc.isRuntimeConstant());
         }
 
+        // reads only its arguments, and offerStateTo() hands the state of the arguments to the worker clones, so it
+        // is as stable within a cursor as its arguments
+        @Override
+        public boolean isStableWithinCursor() {
+            return xFunc.isStableWithinCursor()
+                    && yFunc.isStableWithinCursor()
+                    && centerXFunc.isStableWithinCursor()
+                    && centerYFunc.isStableWithinCursor()
+                    && radiusFunc.isStableWithinCursor();
+        }
+
         @Override
         public boolean isThreadSafe() {
             return xFunc.isThreadSafe()
@@ -369,6 +396,18 @@ public class WithinRadiusFunctionFactory implements FunctionFactory {
                     && centerXFunc.isThreadSafe()
                     && centerYFunc.isThreadSafe()
                     && radiusFunc.isThreadSafe();
+        }
+
+        @Override
+        public void offerStateTo(Function that) {
+            // a worker clone compiles from the same expression, so it is of this class
+            if (that instanceof GeoWithinRadiusFunction other) {
+                xFunc.offerStateTo(other.xFunc);
+                yFunc.offerStateTo(other.yFunc);
+                centerXFunc.offerStateTo(other.centerXFunc);
+                centerYFunc.offerStateTo(other.centerYFunc);
+                radiusFunc.offerStateTo(other.radiusFunc);
+            }
         }
 
         @Override

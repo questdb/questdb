@@ -62,8 +62,10 @@ import java.util.Comparator;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Parallel filters (Async Filter and Async JIT Filter) over a native table: a full read of the matching rows, a
- * LIMIT the first frames satisfy, and a negative LIMIT that reads the frames from the end.
+ * Filters over a native table: a full read of the matching rows, a LIMIT the first frames satisfy, a negative LIMIT
+ * that reads the frames from the end, and a NULL LIMIT, which is no limit. A stable WHERE runs as a parallel filter
+ * (Async Filter or Async JIT Filter); an unstable one, which ANDs an always-true conjunct on rnd_double() to it, runs as
+ * a serial filter, which takes a negative LIMIT itself and leaves a positive or NULL one to a Limit above it.
  */
 @State(Scope.Benchmark)
 @BenchmarkMode(Mode.AverageTime)
@@ -72,6 +74,9 @@ import java.util.concurrent.TimeUnit;
 @Measurement(iterations = 5, time = 1)
 @Fork(value = 1, jvmArgsAppend = "--add-exports=java.base/jdk.internal.vm=ALL-UNNAMED")
 public class AsyncFilterBenchmark {
+    // stable: d < 3; unstable: d < 3 AND rnd_double() < 2, which keeps the same rows
+    @Param({"stable", "unstable"})
+    public String filterKind;
     @Param({"100000"})
     public int frameRows;
     @Param({"true", "false"})
@@ -89,7 +94,7 @@ public class AsyncFilterBenchmark {
     public int stealingThreshold;
     @Param({"8"})
     public int workers;
-    @Param({"rows", "limit", "negative_limit"})
+    @Param({"rows", "limit", "negative_limit", "null_limit"})
     public String workload;
     private SqlCompiler compiler;
     private SqlExecutionContextImpl context;
@@ -176,14 +181,21 @@ public class AsyncFilterBenchmark {
                 case "rows" -> "";
                 case "limit" -> " LIMIT 10";
                 case "negative_limit" -> " LIMIT -10";
+                case "null_limit" -> " LIMIT null::LONG";
                 default -> throw new IllegalArgumentException("unknown workload: " + workload);
             };
+            final boolean isStable = switch (filterKind) {
+                case "stable" -> true;
+                case "unstable" -> false;
+                default -> throw new IllegalArgumentException("unknown filter kind: " + filterKind);
+            };
             // d cycles through 0 to 30, so the filter keeps about one row in ten.
-            factory = compiler.compile("SELECT ts, v, d FROM t WHERE d < 3" + limit, context)
+            factory = compiler.compile("SELECT ts, v, d FROM t WHERE d < 3" + (isStable ? "" : " AND rnd_double() < 2") + limit, context)
                     .getRecordCursorFactory();
             final TextPlanSink plan = new TextPlanSink();
             plan.of(factory, context);
-            final String expected = isJit ? "Async JIT Filter" : "Async Filter";
+            // the serial filter prints as Filter, its limit, if it takes one, on a line of its own
+            final String expected = isStable ? (isJit ? "Async JIT Filter" : "Async Filter") : "Filter";
             boolean isExpectedPlan = false;
             for (int i = 1; i <= plan.getLineCount(); i++) {
                 isExpectedPlan |= plan.getLine(i).toString().trim().startsWith(expected);

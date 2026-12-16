@@ -131,6 +131,13 @@ public class BooleanSubQueryFunction extends BooleanFunction implements UnaryFun
         return true;
     }
 
+    // init() runs the sub-query once per cursor and offerStateTo() hands its value to the per-worker clones, which
+    // never run it, and the sub-query is the only argument
+    @Override
+    public boolean isStableWithinCursor() {
+        return true;
+    }
+
     @Override
     public void offerStateTo(Function that) {
         // state moves only between clones compiled from the same expression

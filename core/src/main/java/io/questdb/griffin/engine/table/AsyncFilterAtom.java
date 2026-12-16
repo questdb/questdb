@@ -330,4 +330,13 @@ public class AsyncFilterAtom implements StatefulAtom, PerWorkerLockOwner, Planna
             sink.val(" [pre-touch]");
         }
     }
+
+    public void toTop() {
+        filter.toTop();
+        if (perWorkerFilters != null) {
+            for (int i = 0, n = perWorkerFilters.size(); i < n; i++) {
+                perWorkerFilters.getQuick(i).toTop();
+            }
+        }
+    }
 }

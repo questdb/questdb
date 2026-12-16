@@ -966,16 +966,15 @@ public class IODispatcherTest extends AbstractTest {
                 Content-Disposition: attachment; filename="questdb-query-0.csv"\r
                 Keep-Alive: timeout=5, max=10000\r
                 \r
-                ed\r
+                010d\r
                 "QUERY PLAN"\r
-                "VirtualRecord"\r
-                "  functions: [1]"\r
-                "    Async Filter workers: 2"\r
-                "      limit: 1"\r
-                "      filter: (systimestamp()<f and f<0)"\r
-                "        PageFrame"\r
-                "            Row forward scan"\r
-                "            Frame forward scan on: x"\r
+                "Limit value: 1 skip-rows-max: 0 take-rows-max: 1"\r
+                "    VirtualRecord"\r
+                "      functions: [1]"\r
+                "        Filter filter: (systimestamp()<f and f<0)"\r
+                "            PageFrame"\r
+                "                Row forward scan"\r
+                "                Frame forward scan on: x"\r
                 \r
                 00\r
                 \r
@@ -1080,18 +1079,17 @@ public class IODispatcherTest extends AbstractTest {
                 Content-Type: application/json; charset=utf-8\r
                 Keep-Alive: timeout=5, max=10000\r
                 \r
-                0188\r
+                01a7\r
                 {"query":"explain select 1 from x where f>systimestamp() and f<0 limit 1","columns":[{"name":"QUERY PLAN","type":"STRING"}],\
                 "timestamp":-1,"dataset":\
-                [["VirtualRecord"],\
-                ["  functions: [1]"],\
-                ["    Async Filter workers: 2"],\
-                ["      limit: 1"],\
-                ["      filter: (systimestamp()<f and f<0)"],\
-                ["        PageFrame"],\
-                ["            Row forward scan"],\
-                ["            Frame forward scan on: x"]],\
-                "count":8}\r
+                [["Limit value: 1 skip-rows-max: 0 take-rows-max: 1"],\
+                ["    VirtualRecord"],\
+                ["      functions: [1]"],\
+                ["        Filter filter: (systimestamp()<f and f<0)"],\
+                ["            PageFrame"],\
+                ["                Row forward scan"],\
+                ["                Frame forward scan on: x"]],\
+                "count":7}\r
                 00\r
                 \r
                 """, 1);

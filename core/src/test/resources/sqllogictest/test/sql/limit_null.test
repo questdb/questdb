@@ -1,0 +1,86 @@
+# LIMIT with a NULL count over a WHERE, a GROUP BY, a JOIN, a UNION and an ORDER BY. PostgreSQL treats
+# a NULL count as LIMIT ALL and returns every row, and so does QuestDB, which reads the rows once.
+# QuestDB differs in two places, both left out here: it needs a typed NULL, as it rejects a bare
+# LIMIT NULL ("invalid type: NULL"), and a negative count is its extension that keeps the last rows.
+# The tables bypass the WAL, so each insert is visible to the query after it.
+
+statement ok
+create table t (id int, grp int, ts timestamp) timestamp(ts) partition by day bypass wal;
+
+statement ok
+insert into t values
+    (1, 1, '2024-01-01T00:00:00.000000Z'),
+    (2, 2, '2024-01-01T00:00:01.000000Z'),
+    (3, 1, '2024-01-01T00:00:02.000000Z'),
+    (4, 2, '2024-01-01T00:00:03.000000Z'),
+    (5, 1, '2024-01-01T00:00:04.000000Z');
+
+statement ok
+create table u (id int, ts timestamp) timestamp(ts) partition by day bypass wal;
+
+statement ok
+insert into u values
+    (2, '2024-01-01T00:00:00.000000Z'),
+    (4, '2024-01-01T00:00:01.000000Z'),
+    (6, '2024-01-01T00:00:02.000000Z');
+
+# a WHERE keeps four rows, and the NULL count keeps all of them
+query I rowsort
+select id from t where id > 1 limit null::long;
+----
+2
+3
+4
+5
+
+# the NULL count of an INT type, and one an expression folds to
+query I rowsort
+select id from t where id > 1 limit null::int;
+----
+2
+3
+4
+5
+
+query I rowsort
+select id from t where id > 1 limit 1 + null::long;
+----
+2
+3
+4
+5
+
+# a GROUP BY returns both groups
+query II rowsort
+select grp, count(*) from t group by grp limit null::long;
+----
+1 3
+2 2
+
+# a JOIN returns both matches
+query II rowsort
+select t.id, u.id from t join u on t.id = u.id limit null::long;
+----
+2 2
+4 4
+
+# a UNION returns the six distinct ids
+query I rowsort
+select id from t union select id from u limit null::long;
+----
+1
+2
+3
+4
+5
+6
+
+# an ORDER BY returns every row in its order
+query I
+select id from t order by id desc limit null::long;
+----
+5
+4
+3
+2
+1

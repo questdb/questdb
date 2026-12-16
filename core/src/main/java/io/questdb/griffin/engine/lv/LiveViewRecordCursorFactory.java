@@ -555,6 +555,12 @@ public class LiveViewRecordCursorFactory extends AbstractRecordCursorFactory {
         return base.supportsConcurrentTimeFrameCursor();
     }
 
+    // getPageFrameCursor() routes by the order it is asked for, and serves the reversed lead first for a descending read
+    @Override
+    public boolean supportsNegativeLimitPageFrame() {
+        return base.supportsNegativeLimitPageFrame();
+    }
+
     /**
      * Follows the base scan, so a live-view read gets the engine's page-frame machinery
      * whenever a plain read of the same table would: the parallel filter, the JIT-compiled

@@ -24,22 +24,27 @@
 
 package io.questdb.test.griffin.engine.functions.bool;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.bool.InSymbolCursorFunctionFactory;
+import io.questdb.griffin.engine.functions.test.TestTimestampCounterFactory;
+import io.questdb.mp.WorkerPool;
 import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
@@ -47,6 +52,9 @@ import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.griffin.engine.functions.test.SubQueryWorkerCloneAssert;
+import io.questdb.test.mp.TestWorkerPool;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -218,6 +226,30 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
                     .expectSize()
                     .withPlanContaining("GroupBy vectorized: true")
                     .returns("matched\ntrue\ntrue\ntrue\ntrue\ntrue\nfalse\n");
+        });
+    }
+
+    @Test
+    public void testIsStableWithinCursorFollowsValueArgument() throws Exception {
+        // The IN function runs its sub-query once per cursor and hands the result to the worker clones, so the value
+        // argument alone decides whether it is stable within a cursor, whether its symbol table is static, as a
+        // symbol column's is, or not, as a symbol expression's is. A value stable within a cursor only, as a CASE over
+        // a sub-query is, keeps it stable within a cursor. The sub-query's factory proves nothing, which keeps the
+        // function unstable within an execution.
+        assertMemoryLeak(() -> {
+            for (boolean isStatic : new boolean[]{false, true}) {
+                // whether the value is stable within a cursor and within an execution
+                for (boolean[] valueStability : new boolean[][]{{false, false}, {true, false}, {true, true}}) {
+                    final ObjList<Function> args = new ObjList<>();
+                    args.add(new StubSymbolFunction(isStatic, valueStability[0], valueStability[1]));
+                    args.add(new CursorFunction(new TestCursorFactory(ColumnType.SYMBOL)));
+                    try (Function function = new InSymbolCursorFunctionFactory().newInstance(0, args, new IntList(), configuration, sqlExecutionContext)) {
+                        Assert.assertEquals(isStatic ? "SymbolInCursorFunc" : "StrInCursorFunc", function.getClass().getSimpleName());
+                        Assert.assertEquals(valueStability[0], function.isStableWithinCursor());
+                        Assert.assertFalse(function.isStableWithinExecution());
+                    }
+                }
+            }
         });
     }
 
@@ -517,6 +549,58 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUnprovenSubQueryNullAndEmptySetsOnParallelFilter() throws Exception {
+        // An IN sub-query, whose DISTINCT does not prove itself stable within an execution, runs in the parallel
+        // filter, whose worker clones of a symbol cast share its set. A NULL in the set matches the row whose symbol
+        // is NULL, through a symbol column and through a cast, NOT IN keeps the other rows, an empty set matches no
+        // row and its NOT IN every row, and a constant or a bind variable on the left tests one value against the
+        // set {A, NULL}.
+        runWithPool((compiler, ctx) -> {
+            execute(compiler, "CREATE TABLE t (id INT, sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", ctx);
+            execute(compiler, "INSERT INTO t VALUES (1, NULL, 0), (2, 'A', 1000000), (3, 'B', 2000000), (4, 'C', 3000000)", ctx);
+            execute(compiler, "CREATE TABLE dim (sym SYMBOL, grp INT)", ctx);
+            execute(compiler, "INSERT INTO dim VALUES ('A', 1), (NULL, 1), ('C', 0)", ctx);
+            final String set = "(SELECT DISTINCT sym FROM dim WHERE grp > 0)";
+            final String empty = "(SELECT DISTINCT sym FROM dim WHERE grp > 9)";
+            final String[][] cases = {
+                    {"sym IN " + set, "id\n1\n2\n"},
+                    {"sym::STRING::SYMBOL IN " + set, "id\n1\n2\n"},
+                    {"NOT (sym IN " + set + ")", "id\n3\n4\n"},
+                    {"NOT (sym::STRING::SYMBOL IN " + set + ")", "id\n3\n4\n"},
+                    {"sym::STRING::SYMBOL IN " + empty, "id\n"},
+                    {"NOT (sym::STRING::SYMBOL IN " + empty + ")", "id\n1\n2\n3\n4\n"},
+                    {"'A'::SYMBOL IN " + set, "id\n1\n2\n3\n4\n"},
+                    {"'B'::SYMBOL IN " + set, "id\n"},
+            };
+            for (String[] c : cases) {
+                assertQuery("SELECT id FROM t WHERE " + c[0])
+                        .withContext(ctx)
+                        .noLeakCheck()
+                        .withPlanContaining("Async Filter workers: 4")
+                        .withPlanNotContaining("Filter filter: ")
+                        .returns(c[1]);
+            }
+            final BindVariableService bindVariableService = ctx.getBindVariableService();
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "A");
+            assertQuery("SELECT id FROM t WHERE $1::SYMBOL IN " + set)
+                    .withContext(ctx)
+                    .noLeakCheck()
+                    .withPlanContaining("Async Filter workers: 4")
+                    .withPlanNotContaining("Filter filter: ")
+                    .returns("id\n1\n2\n3\n4\n");
+            bindVariableService.setStr(0, "B");
+            assertQuery("SELECT id FROM t WHERE $1::SYMBOL IN " + set)
+                    .withContext(ctx)
+                    .noLeakCheck()
+                    .withPlanContaining("Async Filter workers: 4")
+                    .withPlanNotContaining("Filter filter: ")
+                    .returns("id\n");
+            bindVariableService.clear();
+        });
+    }
+
+    @Test
     public void testUnsupportedColumnType() throws Exception {
         assertQuery("select * from x where b in (select 12, rnd_str('RXGZ', 'HYRX', null) a from long_sequence(10))")
                 .ddl("create table x as (" +
@@ -527,6 +611,40 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
                         " from long_sequence(20)" +
                         ") timestamp(k) partition by DAY")
                 .fails(24, "supported column types are VARCHAR, SYMBOL and STRING, found: INT");
+    }
+
+    @Test
+    public void testWorkerCloneEvaluatesFrameWithDonatedUnprovenSubQueryState() throws Exception {
+        // The DISTINCT of the sub-query does not prove itself stable within an execution, yet the IN predicate runs
+        // in the parallel filter, under count() and taken over by a keyed parallel GROUP BY. The query thread runs the
+        // sub-query once, reading the two rows of src, and every worker clone reads the set {A, B} it hands over:
+        // the clone's answer must match the value, 1.0 for A and B and 0.0 for C and D.
+        runWithPool((compiler, ctx) -> {
+            execute(compiler, "CREATE TABLE src (ts TIMESTAMP, sym SYMBOL)", ctx);
+            execute(compiler, "INSERT INTO src VALUES (0, 'A'), (1, 'B')", ctx);
+            execute(
+                    compiler,
+                    "CREATE TABLE t AS (" +
+                            "  SELECT x, (CASE x % 4 WHEN 0 THEN 'A' WHEN 1 THEN 'B' WHEN 2 THEN 'C' ELSE 'D' END)::SYMBOL sym," +
+                            "  timestamp_sequence(0, 1_000_000) ts" +
+                            "  FROM long_sequence(10_000)" +
+                            ") TIMESTAMP(ts) PARTITION BY DAY",
+                    ctx
+            );
+            final String filter = "test_worker_clone("
+                    + "sym::STRING::SYMBOL IN (SELECT DISTINCT sym FROM src WHERE test_timestamp_counter(ts) >= 0), "
+                    + "CASE WHEN sym IN ('A', 'B') THEN 1.0 ELSE 0.0 END"
+                    + ")";
+            // A and B take half of x from 1 to 10_000, 2_500 rows each
+            SubQueryWorkerCloneAssert.assertClonesShareSubQueryResult(
+                    compiler, ctx, "SELECT count() c FROM t WHERE " + filter, 5, 0.5, 10_000,
+                    TestTimestampCounterFactory.COUNTER, 2, "c\n5000\n"
+            );
+            SubQueryWorkerCloneAssert.assertClonesShareSubQueryResult(
+                    compiler, ctx, "SELECT sym, count() c FROM t WHERE " + filter + " GROUP BY sym ORDER BY sym", 9, 0.5, 10_000,
+                    TestTimestampCounterFactory.COUNTER, 2, "sym\tc\nA\t2500\nB\t2500\n"
+            );
+        });
     }
 
     private static CharSequence key(CharSequenceHashSet set, CharSequence value) {
@@ -596,6 +714,25 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
         return ((InSymbolCursorFunctionFactory.StrInCursorFunc) function).getValueSet();
     }
 
+    // Runs the body against four workers, with the parallel filter in 1_000-row page frames and the dev-mode test
+    // functions enabled.
+    private void runWithPool(WorkerPoolRunnable body) throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_ENABLED, "true");
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1000);
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_SHARD_COUNT, 4);
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            try (WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)))) {
+                TestUtils.execute(pool, (_, compiler, ctx) -> body.run(compiler, ctx), configuration, LOG);
+            }
+        });
+    }
+
+    @FunctionalInterface
+    private interface WorkerPoolRunnable {
+        void run(SqlCompiler compiler, SqlExecutionContext ctx) throws Exception;
+    }
+
     private static class CopyCountingSequence implements CharSequence {
         private int copyCount;
         private String value = "";
@@ -619,6 +756,58 @@ public class InSymbolCursorFunctionFactoryTest extends AbstractCairoTest {
         public String toString() {
             copyCount++;
             return new String(value.toCharArray());
+        }
+    }
+
+    private static class StubSymbolFunction extends SymbolFunction {
+        private final boolean isStableWithinCursor;
+        private final boolean isStableWithinExecution;
+        private final boolean isStatic;
+
+        private StubSymbolFunction(boolean isStatic, boolean isStableWithinCursor, boolean isStableWithinExecution) {
+            this.isStatic = isStatic;
+            this.isStableWithinCursor = isStableWithinCursor;
+            this.isStableWithinExecution = isStableWithinExecution;
+        }
+
+        @Override
+        public int getInt(Record rec) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public CharSequence getSymbol(Record rec) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public CharSequence getSymbolB(Record rec) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean isStableWithinCursor() {
+            return isStableWithinCursor;
+        }
+
+        @Override
+        public boolean isStableWithinExecution() {
+            return isStableWithinExecution;
+        }
+
+        @Override
+        public boolean isSymbolTableStatic() {
+            return isStatic;
+        }
+
+        @Override
+        public CharSequence valueBOf(int key) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public CharSequence valueOf(int key) {
+            throw new UnsupportedOperationException();
         }
     }
 

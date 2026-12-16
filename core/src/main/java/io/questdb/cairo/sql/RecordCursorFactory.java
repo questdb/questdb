@@ -499,6 +499,21 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
     }
 
     /**
+     * Returns true when {@link #getPageFrameCursor} reads the rows of this factory from either end: for
+     * {@link PartitionFrameCursorFactory#ORDER_DESC} it returns them in frames from the last to the first, and for
+     * {@link PartitionFrameCursorFactory#ORDER_ASC} from the first to the last, rows ascending within each frame. A
+     * negative LIMIT then reads the last rows of the scan order of this factory without reading the rows before them.
+     * <p>
+     * Fail-safe: a factory that cannot prove it answers false, the default, and a negative LIMIT over it reads its
+     * rows in scan order.
+     *
+     * @return true if page frames can be read backward
+     */
+    default boolean supportsNegativeLimitPageFrame() {
+        return false;
+    }
+
+    /**
      * Returns true if the factory supports page frame cursor.
      *
      * @return true if page frame cursor is supported

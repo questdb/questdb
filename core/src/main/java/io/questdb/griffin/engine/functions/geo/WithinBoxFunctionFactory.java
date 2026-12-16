@@ -229,9 +229,25 @@ public class WithinBoxFunctionFactory implements FunctionFactory {
                     && (yFunc.isConstant() || yFunc.isRuntimeConstant());
         }
 
+        // reads only its arguments and constants, and offerStateTo() hands the state of the arguments to the
+        // worker clones, so it is as stable within a cursor as its arguments
+        @Override
+        public boolean isStableWithinCursor() {
+            return xFunc.isStableWithinCursor() && yFunc.isStableWithinCursor();
+        }
+
         @Override
         public boolean isThreadSafe() {
             return xFunc.isThreadSafe() && yFunc.isThreadSafe();
+        }
+
+        @Override
+        public void offerStateTo(Function that) {
+            // a worker clone compiles from the same expression, so it is of this class with the same constants
+            if (that instanceof ConstBoxGeoWithinBoxFunction other) {
+                xFunc.offerStateTo(other.xFunc);
+                yFunc.offerStateTo(other.yFunc);
+            }
         }
 
         @Override
@@ -389,6 +405,18 @@ public class WithinBoxFunctionFactory implements FunctionFactory {
                     && (maxYFunc.isConstant() || maxYFunc.isRuntimeConstant());
         }
 
+        // reads only its arguments, and offerStateTo() hands the state of the arguments to the worker clones, so it
+        // is as stable within a cursor as its arguments
+        @Override
+        public boolean isStableWithinCursor() {
+            return xFunc.isStableWithinCursor()
+                    && yFunc.isStableWithinCursor()
+                    && minXFunc.isStableWithinCursor()
+                    && minYFunc.isStableWithinCursor()
+                    && maxXFunc.isStableWithinCursor()
+                    && maxYFunc.isStableWithinCursor();
+        }
+
         @Override
         public boolean isThreadSafe() {
             return xFunc.isThreadSafe()
@@ -397,6 +425,19 @@ public class WithinBoxFunctionFactory implements FunctionFactory {
                     && minYFunc.isThreadSafe()
                     && maxXFunc.isThreadSafe()
                     && maxYFunc.isThreadSafe();
+        }
+
+        @Override
+        public void offerStateTo(Function that) {
+            // a worker clone compiles from the same expression, so it is of this class
+            if (that instanceof GeoWithinBoxFunction other) {
+                xFunc.offerStateTo(other.xFunc);
+                yFunc.offerStateTo(other.yFunc);
+                minXFunc.offerStateTo(other.minXFunc);
+                minYFunc.offerStateTo(other.minYFunc);
+                maxXFunc.offerStateTo(other.maxXFunc);
+                maxYFunc.offerStateTo(other.maxYFunc);
+            }
         }
 
         @Override

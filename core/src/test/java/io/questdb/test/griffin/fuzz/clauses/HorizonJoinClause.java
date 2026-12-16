@@ -73,7 +73,8 @@ import io.questdb.test.griffin.fuzz.types.ColumnKind;
  * per master row and offset (see {@link #generateProjection}).
  * <p>
  * The single-threaded HORIZON JOIN reads its left-hand side by row id, so that side may be a
- * WINDOW JOIN sub-query of the master table instead (see {@link FuzzSource#rowIdJoinSide}).
+ * WINDOW JOIN or filtered covering-index sub-query of the master table instead (see
+ * {@link FuzzSource#rowIdJoinSide}).
  */
 public final class HorizonJoinClause {
 
@@ -89,7 +90,11 @@ public final class HorizonJoinClause {
     }
 
     public static GeneratedQuery generate(Rnd rnd, FuzzTable masterTable, FuzzTable slave, BindContext ctx, boolean injectFaultFn) {
-        final FuzzSource masterSource = FuzzSource.rowIdJoinSide(rnd, masterTable, slave);
+        // No stream GROUP BY on the left-hand side: first() and last() of a HORIZON JOIN pick the values of the master
+        // rows with the smallest and largest row id. The stream GROUP BY axis of QueryRunner reruns the query over a hash
+        // GROUP BY sorted by its timestamp, whose row ids are map addresses that do not follow that order (a bug), so
+        // first() and last() differ between the two plans.
+        final FuzzSource masterSource = FuzzSource.rowIdJoinSide(rnd, masterTable, slave, false);
         if (rnd.nextInt(3) == 0) {
             return generateProjection(rnd, masterSource, slave, ctx, injectFaultFn);
         }

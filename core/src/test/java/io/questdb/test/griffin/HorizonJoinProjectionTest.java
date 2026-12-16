@@ -916,6 +916,53 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testProjectionCoveringIndexUnstableResidual() throws Exception {
+        // A covering-index scan offers page frames but no random access, and a residual that is unstable within a
+        // cursor runs as a serial filter, which offers neither. The filter copies the rows it passes, and the
+        // projection reads the copy, with parallel HORIZON JOIN on or off. So does an unstable WHERE above an ORDER
+        // BY that skips its sort for it: the copy sits directly above its Filter. The trades of A at 0s, twice, see
+        // the quote 10 at both offsets; the one at 2s sees 10 at offset 0 and 14 at 1s.
+        assertMemoryLeak(() -> {
+            createTradesAndQuotes();
+            execute("CREATE TABLE TaqTradeCov (ts TIMESTAMP, sym SYMBOL INDEX TYPE POSTING EF INCLUDE (price), price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO TaqTradeCov SELECT * FROM TaqTrade");
+            final String query = "SELECT t.ts, t.sym, h.offset, q.bid FROM %s t HORIZON JOIN TaqQuote q ON (sym) LIST (0s, 1s) AS h "
+                    + "WHERE t.sym = 'A' AND t.ts < systimestamp() ORDER BY t.ts, h.offset";
+            final String ordered = "SELECT t.ts, t.sym, h.offset, q.bid FROM (SELECT * FROM (SELECT ts, sym, price FROM %s WHERE sym = 'A' ORDER BY ts) "
+                    + "WHERE rnd_double() < 2) t HORIZON JOIN TaqQuote q ON (sym) LIST (0s, 1s) AS h ORDER BY t.ts, h.offset";
+            final String expected = """
+                    ts\tsym\toffset\tbid
+                    2026-01-01T00:00:00.000000Z\tA\t0\t10.0
+                    2026-01-01T00:00:00.000000Z\tA\t0\t10.0
+                    2026-01-01T00:00:00.000000Z\tA\t1000000\t10.0
+                    2026-01-01T00:00:00.000000Z\tA\t1000000\t10.0
+                    2026-01-01T00:00:02.000000Z\tA\t0\t10.0
+                    2026-01-01T00:00:02.000000Z\tA\t1000000\t14.0
+                    """;
+            for (boolean isParallel : MODES) {
+                sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
+                assertQuery(query.formatted("TaqTradeCov"))
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Materialize\n", "Filter filter: ts<systimestamp()\n", "CoveringIndex on: sym")
+                        .withPlanNotContaining("Async Horizon Join")
+                        .returns(expected);
+                assertSqlCursors(query.formatted("TaqTrade"), query.formatted("TaqTradeCov"));
+                assertQuery(ordered.formatted("TaqTradeCov"))
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining(
+                                "Horizon Join Projection",
+                                "\n            Materialize\n                Filter filter: rnd_double()<2\n                    CoveringIndex on: sym"
+                        )
+                        .withPlanNotContaining("Async Horizon Join")
+                        .returns(expected);
+                assertSqlCursors(ordered.formatted("TaqTrade"), ordered.formatted("TaqTradeCov"));
+            }
+        });
+    }
+
+    @Test
     public void testProjectionCreateTableAsSelectInheritsTimestamp() throws Exception {
         // CREATE TABLE AS SELECT without a TIMESTAMP clause takes the designated timestamp of its
         // SELECT. The projection keeps the master's timestamp in every spelling, so the new table

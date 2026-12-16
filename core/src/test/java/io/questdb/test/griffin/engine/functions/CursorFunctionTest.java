@@ -234,6 +234,27 @@ public class CursorFunctionTest {
     }
 
     /**
+     * A CursorFunction answers stability within a cursor as its factory answers stability within an
+     * execution, so a consumer that opens the cursor on every row, as {@code touch()} does, gets no
+     * stability its factory does not prove. The sub-query predicates that run their sub-query once
+     * per cursor and hand the result to the worker clones claim the stronger property themselves.
+     */
+    @Test
+    public void testIsStableWithinCursorFollowsFactory() {
+        for (boolean isFactoryStable : new boolean[]{false, true}) {
+            try (CursorFunction cursorFunction = new CursorFunction(new EmptyTableRecordCursorFactory(new GenericRecordMetadata()) {
+                @Override
+                public boolean isStableWithinExecution() {
+                    return isFactoryStable;
+                }
+            })) {
+                Assert.assertEquals(isFactoryStable, cursorFunction.isStableWithinCursor());
+                Assert.assertEquals(isFactoryStable, cursorFunction.isStableWithinExecution());
+            }
+        }
+    }
+
+    /**
      * External-source reporting is the fail-open, opt-in property the materialized-view guard is
      * allowed to reject on, and it must propagate from the factory tree.
      * <p>

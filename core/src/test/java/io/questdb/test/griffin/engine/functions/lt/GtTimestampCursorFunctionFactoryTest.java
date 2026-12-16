@@ -24,8 +24,19 @@
 
 package io.questdb.test.griffin.engine.functions.lt;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.sql.BindVariableService;
+import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.test.TestTimestampCounterFactory;
+import io.questdb.griffin.engine.functions.test.TestTimestampDriftFactory;
+import io.questdb.mp.WorkerPool;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.griffin.engine.functions.test.SubQueryWorkerCloneAssert;
+import io.questdb.test.mp.TestWorkerPool;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Test;
 
 public class GtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
@@ -413,6 +424,101 @@ public class GtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUnprovenSubQueryNullAndEmptyResultsOnParallelFilter() throws Exception {
+        // An empty sub-query, whose ORDER BY ... LIMIT does not prove itself stable within an execution, reaches the
+        // parallel filter as a NULL bound that the worker clones of the cast left operand share. The strict
+        // comparisons match no row, while = and the negated inclusive forms follow NULL = NULL and match the row
+        // whose ts2 is NULL. A constant and a bind variable on the left compare with the timestamp of the highest
+        // price, 00:00:02.
+        runWithPool((compiler, ctx) -> {
+            execute(compiler, "CREATE TABLE t (id INT, ts2 TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", ctx);
+            execute(
+                    compiler,
+                    "INSERT INTO t VALUES (1, NULL, 0), (2, '2024-01-01T00:00:01.000000Z', 1000000), (3, '2024-01-01T00:00:03.000000Z', 2000000)",
+                    ctx
+            );
+            execute(compiler, "CREATE TABLE dim (grp INT, ts TIMESTAMP, price DOUBLE)", ctx);
+            execute(compiler, "INSERT INTO dim VALUES (1, '2024-01-01T00:00:02.000000Z', 3.0), (0, '2024-01-01T00:00:05.000000Z', 0.5)", ctx);
+            final String empty = "(SELECT ts FROM dim WHERE grp > 9 ORDER BY price DESC LIMIT 1)";
+            final String highest = "(SELECT ts FROM dim ORDER BY price DESC LIMIT 1)";
+            final String[][] cases = {
+                    {"ts2::string::timestamp > " + empty, "id\n"},
+                    {"ts2::string::timestamp < " + empty, "id\n"},
+                    {"ts2::string::timestamp = " + empty, "id\n1\n"},
+                    {"NOT (ts2::string::timestamp > " + empty + ")", "id\n1\n"},
+                    {"NOT (ts2::string::timestamp < " + empty + ")", "id\n1\n"},
+                    {"NOT (ts2::string::timestamp = " + empty + ")", "id\n2\n3\n"},
+                    {"ts2::string::timestamp > " + highest, "id\n3\n"},
+                    {"'2024-01-01T00:00:03.000000Z'::TIMESTAMP > " + highest, "id\n1\n2\n3\n"},
+                    {"'2024-01-01T00:00:01.000000Z'::TIMESTAMP > " + highest, "id\n"},
+            };
+            for (String[] c : cases) {
+                assertQuery("SELECT id FROM t WHERE " + c[0])
+                        .withContext(ctx)
+                        .noLeakCheck()
+                        .withPlanContaining("Async Filter workers: 4")
+                        .withPlanNotContaining("Filter filter: ")
+                        .returns(c[1]);
+            }
+            final BindVariableService bindVariableService = ctx.getBindVariableService();
+            bindVariableService.clear();
+            // 2024-01-01T00:00:03Z and 00:00:01Z
+            bindVariableService.setTimestamp(0, 1_704_067_203_000_000L);
+            assertQuery("SELECT id FROM t WHERE $1 > " + highest)
+                    .withContext(ctx)
+                    .noLeakCheck()
+                    .withPlanContaining("Async Filter workers: 4")
+                    .withPlanNotContaining("Filter filter: ")
+                    .returns("id\n1\n2\n3\n");
+            bindVariableService.setTimestamp(0, 1_704_067_201_000_000L);
+            assertQuery("SELECT id FROM t WHERE $1 > " + highest)
+                    .withContext(ctx)
+                    .noLeakCheck()
+                    .withPlanContaining("Async Filter workers: 4")
+                    .withPlanNotContaining("Filter filter: ")
+                    .returns("id\n");
+            bindVariableService.clear();
+        });
+    }
+
+    @Test
+    public void testWorkerCloneEvaluatesFrameWithDonatedUnprovenSubQueryState() throws Exception {
+        // The DISTINCT of the sub-query does not prove itself stable within an execution, yet the comparison runs in
+        // the parallel filter, under count() and taken over by a keyed parallel GROUP BY. The query thread runs the
+        // sub-query once and every worker clone reads the bound it hands over: ts2 runs from 0 to 9_999s and passes
+        // above 5_000s for x from 5_002 to 10_000.
+        runWithPool((compiler, ctx) -> {
+            createWorkerCloneTables(compiler, ctx);
+            final String filter = "test_worker_clone(ts2::string::timestamp > (SELECT DISTINCT test_timestamp_counter(ts) FROM src), ts2::long::double)";
+            SubQueryWorkerCloneAssert.assertClonesShareSubQueryResult(
+                    compiler, ctx, "SELECT count() c FROM t WHERE " + filter, 5, 5_000_000_000.0, 10_000,
+                    TestTimestampCounterFactory.COUNTER, 1, "c\n4999\n"
+            );
+            SubQueryWorkerCloneAssert.assertClonesShareSubQueryResult(
+                    compiler, ctx, "SELECT x % 2 k, count() c FROM t WHERE " + filter + " GROUP BY k ORDER BY k", 9, 5_000_000_000.0, 10_000,
+                    TestTimestampCounterFactory.COUNTER, 1, "k\tc\n0\t2500\n1\t2499\n"
+            );
+        });
+    }
+
+    @Test
+    public void testWorkerClonesReadFirstResultOfDriftingSubQuery() throws Exception {
+        // test_timestamp_drift() returns a later bound on every evaluation, so a sub-query over it returns a new value
+        // each time it runs: the result is not stable within an execution, and the comparison still reaches the
+        // parallel filter. The query thread runs the sub-query once, and every worker clone reads that first bound,
+        // 5_000s: no clone sees the 6_000s a second run would return.
+        runWithPool((compiler, ctx) -> {
+            createWorkerCloneTables(compiler, ctx);
+            TestTimestampDriftFactory.STEP.set(1_000_000_000L);
+            final String filter = "test_worker_clone(ts2::string::timestamp > (SELECT DISTINCT test_timestamp_drift(ts) FROM src), ts2::long::double)";
+            SubQueryWorkerCloneAssert.assertClonesShareSubQueryResult(
+                    compiler, ctx, "SELECT count() c FROM t WHERE " + filter, 5, 5_000_000_000.0, 10_000,
+                    TestTimestampDriftFactory.OPENS, 1, "c\n4999\n"
+            );
+        });
+    }
+
+    @Test
     public void testEmptyIntervalShortCircuitWithCursorBound() throws Exception {
         // WhereClauseParser traverses AND predicates right-to-left: `ts = NULL::TIMESTAMP` empties
         // the interval model before the scalar sub-query predicate on the left is parsed. The
@@ -556,6 +662,34 @@ public class GtTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
             execute("create table x (a string, ts timestamp) timestamp(ts) partition by day");
             assertQuery("select * from x where a <= (select '1970-01-01T00:00:00.000000Z'::string)")
                     .fails(22, "left operand must be a DOUBLE or FLOAT, found: STRING");
+        });
+    }
+
+    // src holds the bound 5_000s, and t holds x from 1 to 10_000 with ts and ts2 at x - 1 seconds.
+    private static void createWorkerCloneTables(SqlCompiler compiler, SqlExecutionContext ctx) throws SqlException {
+        execute(compiler, "CREATE TABLE src (ts TIMESTAMP)", ctx);
+        execute(compiler, "INSERT INTO src VALUES (5_000_000_000)", ctx);
+        execute(
+                compiler,
+                "CREATE TABLE t AS (" +
+                        "  SELECT x, timestamp_sequence(0, 1_000_000) ts, timestamp_sequence(0, 1_000_000) ts2" +
+                        "  FROM long_sequence(10_000)" +
+                        ") TIMESTAMP(ts) PARTITION BY DAY",
+                ctx
+        );
+    }
+
+    // Runs the body against four workers, with the parallel filter in 1_000-row page frames and the dev-mode test
+    // functions enabled.
+    private void runWithPool(AbstractCursorFunctionFactoryTest.PoolRunnable body) throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_ENABLED, "true");
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1000);
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_SHARD_COUNT, 4);
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            try (WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)))) {
+                TestUtils.execute(pool, (_, compiler, ctx) -> body.run(compiler, ctx), configuration, LOG);
+            }
         });
     }
 

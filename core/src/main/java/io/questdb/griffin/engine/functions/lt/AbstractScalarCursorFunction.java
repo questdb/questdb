@@ -95,6 +95,13 @@ public abstract class AbstractScalarCursorFunction extends NegatableBooleanFunct
         }
     }
 
+    // init() runs the sub-query once per cursor and offerStateTo() hands its scalar to the per-worker clones, which
+    // never run it, so only the left operand decides
+    @Override
+    public boolean isStableWithinCursor() {
+        return leftFunc.isStableWithinCursor();
+    }
+
     @Override
     public boolean isThreadSafe() {
         return leftFunc.isThreadSafe();

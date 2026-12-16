@@ -31,6 +31,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByRecordCursorFactory;
+import io.questdb.griffin.engine.table.FilteredLimitRecordCursorFactory;
 import io.questdb.griffin.engine.table.FilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.RuntimeConstGateRecordCursorFactory;
 import io.questdb.test.AbstractCairoTest;
@@ -77,6 +78,52 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = select("SELECT * FROM notwal WHERE wait_wal_table('notwal') AND v > 0")) {
                 Assert.assertTrue(containsFactory(factory, AsyncFilteredRecordCursorFactory.class));
                 Assert.assertFalse(containsFactory(factory, FilteredRecordCursorFactory.class));
+            }
+        });
+    }
+
+    @Test
+    public void testWaitFunctionDoesNotDisableParallelFilterOnWalTable() throws Exception {
+        // getBool() returns true for every record once the WAL catches up, so a filter that
+        // combines it with a column predicate keeps the parallel filter, and a negative LIMIT
+        // over that filter stays inside the parallel filter instead of a serial tail read.
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE wal_tab (ts TIMESTAMP, v LONG)
+                    TIMESTAMP(ts) PARTITION BY DAY WAL
+                    """);
+            execute("""
+                    INSERT INTO wal_tab VALUES
+                    ('2024-01-01T00:00:00.000000Z', -1),
+                    ('2024-01-01T00:00:01.000000Z', 1),
+                    ('2024-01-01T00:00:02.000000Z', 2),
+                    ('2024-01-01T00:00:03.000000Z', 3),
+                    ('2024-01-01T00:00:04.000000Z', 0)
+                    """);
+            drainWalQueue();
+            final String[] waitCalls = {
+                    "wait_wal_table('wal_tab')",
+                    "wait_wal_table('wal_tab', 1L)",
+                    "wait_wal_table('wal_tab', $1)"
+            };
+            for (String waitCall : waitCalls) {
+                bindVariableService.clear();
+                bindVariableService.setLong(0, 1);
+                final String sql = "SELECT * FROM wal_tab WHERE " + waitCall + " AND v > 0 LIMIT -2";
+                try (RecordCursorFactory factory = select(sql)) {
+                    Assert.assertTrue(sql, containsFactory(factory, AsyncFilteredRecordCursorFactory.class));
+                    Assert.assertFalse(sql, containsFactory(factory, FilteredRecordCursorFactory.class));
+                    Assert.assertFalse(sql, containsFactory(factory, FilteredLimitRecordCursorFactory.class));
+                }
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .sizeMayVary()
+                        .returns("""
+                                ts\tv
+                                2024-01-01T00:00:02.000000Z\t2
+                                2024-01-01T00:00:03.000000Z\t3
+                                """);
             }
         });
     }

@@ -233,6 +233,12 @@ public class RuntimeConstGateRecordCursorFactory extends AbstractRecordCursorFac
         return filterExpr != null && base != null && base.supportsPageFrameCursor();
     }
 
+    // getPageFrameCursor() passes the order to the base, and a false gate yields no frames of a base cursor opened in it
+    @Override
+    public boolean supportsNegativeLimitPageFrame() {
+        return base.supportsNegativeLimitPageFrame();
+    }
+
     // The gate keeps the base's page-frame capability: TRUE delegates to the base cursor (full
     // parallel scan), FALSE returns an empty page-frame cursor. Reporting the base's value lets a
     // parent parallel/vectorized operator keep its page-frame path instead of falling back to

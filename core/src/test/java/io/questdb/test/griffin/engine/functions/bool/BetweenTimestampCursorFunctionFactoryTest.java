@@ -24,8 +24,21 @@
 
 package io.questdb.test.griffin.engine.functions.bool;
 
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
+import io.questdb.griffin.engine.functions.CursorFunction;
+import io.questdb.griffin.engine.functions.TimestampFunction;
+import io.questdb.griffin.engine.functions.bool.BetweenTimestampCursorLoFunctionFactory;
+import io.questdb.griffin.engine.functions.columns.TimestampColumn;
+import io.questdb.std.IntList;
+import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
+import org.junit.Assert;
 import org.junit.Test;
 
 /**
@@ -162,6 +175,36 @@ public class BetweenTimestampCursorFunctionFactoryTest extends AbstractCairoTest
             final String hiQuery = "SELECT x FROM t WHERE ts2 BETWEEN (SELECT lo FROM b) AND (SELECT 'hello'::varchar)";
             assertQuery(hiQuery)
                     .fails(hiQuery.indexOf("(SELECT 'hello'") + 1, "the cursor selected invalid timestamp value: hello");
+        });
+    }
+
+    @Test
+    public void testIsStableWithinCursorFollowsNonCursorArguments() throws Exception {
+        // BETWEEN with a sub-query bound runs the sub-query once per cursor and hands the bound to the worker clones,
+        // so its other arguments alone decide whether it is stable within a cursor. A constant or runtime-constant
+        // bound folds into an epoch that the clones receive as well, yet one that is not stable within a cursor
+        // still makes the function unstable, and one stable within a cursor only keeps it stable within a cursor.
+        // No such TIMESTAMP function reaches a filter today, so a stub stands in. The sub-query's factory proves
+        // nothing, which keeps the function unstable within an execution.
+        assertMemoryLeak(() -> {
+            // whether the bound is stable within a cursor and within an execution
+            for (boolean[] boundStability : new boolean[][]{{false, false}, {true, false}, {true, true}}) {
+                final GenericRecordMetadata metadata = new GenericRecordMetadata();
+                metadata.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+                final ObjList<Function> args = new ObjList<>();
+                args.add(TimestampColumn.newInstance(0, ColumnType.TIMESTAMP));
+                args.add(new CursorFunction(new EmptyTableRecordCursorFactory(metadata)));
+                args.add(new RuntimeConstantTimestampFunction(boundStability[0], boundStability[1]));
+                final IntList argPositions = new IntList();
+                argPositions.add(0);
+                argPositions.add(1);
+                argPositions.add(2);
+                try (Function function = new BetweenTimestampCursorLoFunctionFactory().newInstance(0, args, argPositions, configuration, sqlExecutionContext)) {
+                    Assert.assertTrue(function.getClass().getName(), function.getClass().getName().endsWith("$CursorScalarFunc"));
+                    Assert.assertEquals(boundStability[0], function.isStableWithinCursor());
+                    Assert.assertFalse(function.isStableWithinExecution());
+                }
+            }
         });
     }
 
@@ -521,5 +564,36 @@ public class BetweenTimestampCursorFunctionFactoryTest extends AbstractCairoTest
                 """);
         execute("CREATE TABLE b_ns (lo TIMESTAMP_NS, hi TIMESTAMP_NS)");
         execute("INSERT INTO b_ns VALUES ('2020-01-01T01:00:00.000000000Z', '2020-01-01T03:00:00.000000000Z')");
+    }
+
+    private static class RuntimeConstantTimestampFunction extends TimestampFunction {
+        private final boolean isStableWithinCursor;
+        private final boolean isStableWithinExecution;
+
+        private RuntimeConstantTimestampFunction(boolean isStableWithinCursor, boolean isStableWithinExecution) {
+            super(ColumnType.TIMESTAMP);
+            this.isStableWithinCursor = isStableWithinCursor;
+            this.isStableWithinExecution = isStableWithinExecution;
+        }
+
+        @Override
+        public long getTimestamp(Record rec) {
+            return 0;
+        }
+
+        @Override
+        public boolean isRuntimeConstant() {
+            return true;
+        }
+
+        @Override
+        public boolean isStableWithinCursor() {
+            return isStableWithinCursor;
+        }
+
+        @Override
+        public boolean isStableWithinExecution() {
+            return isStableWithinExecution;
+        }
     }
 }

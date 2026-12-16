@@ -324,6 +324,7 @@ import io.questdb.griffin.engine.table.ExtraNullColumnCursorFactory;
 import io.questdb.griffin.engine.table.FilterOnExcludedValuesRecordCursorFactory;
 import io.questdb.griffin.engine.table.FilterOnSubQueryRecordCursorFactory;
 import io.questdb.griffin.engine.table.FilterOnValuesRecordCursorFactory;
+import io.questdb.griffin.engine.table.FilteredLimitRecordCursorFactory;
 import io.questdb.griffin.engine.table.FilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.HashJoinGroupByBuildChoiceRecordCursorFactory;
 import io.questdb.griffin.engine.table.HorizonJoinNotKeyedRecordCursorFactory;
@@ -611,6 +612,16 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     // id: the model whose ORDER BY produces that operand's rows. generateOrderBy() keeps its sort when the rows
     // already arrive in order but only the sort can give them random access.
     private IQueryModel rowIdOrderByModel;
+    // While generateJoins() generates an operand that SPLICE JOIN or the single-threaded HORIZON JOIN reads by row id
+    // and an ORDER BY produces its rows: the topmost model of rowIdScanFilterModels. When the page frames of those
+    // rows reach its constant-true or runtime-constant WHERE unread, maybeRestoreSkippedRowIdRandomAccess() copies them.
+    private IQueryModel rowIdOrderByTopFilterModel;
+    // While generateJoins() generates an operand that SPLICE JOIN or the single-threaded HORIZON JOIN reads by row id:
+    // the models, topmost first, below the first VIRTUAL projection, LIMIT or set operation, whose WHERE may read the
+    // page frames its rows arrive in: with an ORDER BY, the models above it, which find those frames when ORDER BY
+    // skips its sort; without one, the table model whose scan produces the rows and the models above it. Null when
+    // there are none, and when parallel filters are disabled.
+    private ObjList<IQueryModel> rowIdScanFilterModels;
     private int whereClauseParserDepth;
     // Positive while compilePerWorkerInnerProjectionFunctions() or compileWorkerFiltersConditionally()
     // compiles per-worker clones of thread-unsafe functions or filters. Each clone takes sub-query
@@ -793,6 +804,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         horizonJoinSlaveModel = null;
         rowIdOrderByModel = null;
         isRowIdOrderByFrameReaderAbove = false;
+        rowIdOrderByTopFilterModel = null;
+        rowIdScanFilterModels = null;
         whereClauseParserDepth = 0;
         workerCopyDepth = 0;
         symbolEstimator.clear();
@@ -2201,6 +2214,20 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
         }
         return false;
+    }
+
+    // A Limit over a serial Filter answers a negative LIMIT by counting the rows the filter passes, rewinding and skipping,
+    // so a filter that evaluates differently on a rewind, such as one on rnd_*() or a clock, would count the rows of one
+    // evaluation of the WHERE and return those of another. FilteredLimitRecordCursorFactory takes the LIMIT of such a
+    // filter itself and reads the tail of the page frames once, from the newest row. That walk needs a base that serves
+    // its page frames backward, which read_parquet() and a multi-key covering scan do not, and a filter whose functions
+    // return the same value for a row whichever rows they evaluated before it. timestamp_sequence() counts its calls, so
+    // it reports supportsRandomAccess() false, and a filter on it keeps the Limit, whose rewind resets the count.
+    private static boolean isNegativeLimitTailReadable(RecordCursorFactory base, Function filter) {
+        return !filter.isStableWithinCursor()
+                && filter.supportsRandomAccess()
+                && base.supportsPageFrameCursor()
+                && base.supportsNegativeLimitPageFrame();
     }
 
     // Whether a lax copy sits between the factory and the stream GROUP BY that a rewind of its cursor reruns; a stream
@@ -4135,7 +4162,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     // cut the readers above them off. A UNION never offers random access and LATEST ON over a random-access input
     // emits rows in key order (LatestByLightRecordCursorFactory), so both stop the walk, as do the models that build
     // their own cursors: GROUP BY, window, WINDOW JOIN, HORIZON JOIN, DISTINCT, cursor and SHOW models, joins and
-    // tables.
+    // tables. At the ORDER BY it also records the models above it whose WHERE may read the page frames of its rows,
+    // and the topmost of them. When the walk ends at a table instead, it records the table model and the models whose
+    // WHERE may read its scan's page frames. In both cases a constant or runtime-constant WHERE and a
+    // SELECT_MODEL_CHOOSE projection pass the frames up, so which WHERE reads them shows only when its filter compiles.
     private void findRowIdOrderByModel(
             IQueryModel model,
             boolean processJoins,
@@ -4143,7 +4173,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             boolean isParallelFilterEnabled
     ) {
         rowIdOrderByModel = null;
+        rowIdOrderByTopFilterModel = null;
+        rowIdScanFilterModels = null;
         boolean isFrameReaderAbove = isFrameReaderAtTop;
+        final ObjList<IQueryModel> scanFilterModels = new ObjList<>();
         while (true) {
             if (model instanceof QueryModelWrapper wrapper) {
                 // generateQuery0() generates a shared model through its delegate
@@ -4157,13 +4190,19 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     return;
                 }
                 isFrameReaderAbove = false;
+                scanFilterModels.clear();
             }
             if (model.getLimitLo() != null || model.getLimitHi() != null) {
                 isFrameReaderAbove = false;
+                scanFilterModels.clear();
             }
             if (model.getOrderHash().size() > 0) {
                 rowIdOrderByModel = model;
                 isRowIdOrderByFrameReaderAbove = isFrameReaderAbove;
+                if (scanFilterModels.size() > 0) {
+                    rowIdOrderByTopFilterModel = scanFilterModels.getQuick(0);
+                    rowIdScanFilterModels = scanFilterModels;
+                }
                 return;
             }
             if (model.getLatestBy().size() > 0) {
@@ -4173,7 +4212,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 case IQueryModel.SELECT_MODEL_CHOOSE -> {
                 }
                 // its WHERE reads the projection, which offers no page frames
-                case IQueryModel.SELECT_MODEL_VIRTUAL -> isFrameReaderAbove = false;
+                case IQueryModel.SELECT_MODEL_VIRTUAL -> {
+                    isFrameReaderAbove = false;
+                    scanFilterModels.clear();
+                }
                 case IQueryModel.SELECT_MODEL_GROUP_BY, IQueryModel.SELECT_MODEL_WINDOW,
                      IQueryModel.SELECT_MODEL_WINDOW_JOIN,
                      IQueryModel.SELECT_MODEL_HORIZON_JOIN, IQueryModel.SELECT_MODEL_DISTINCT,
@@ -4183,7 +4225,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 }
                 default -> {
                     // generateSelect() builds a join, reads a table or function, or wraps the sub-query
-                    if (model.getTableNameExpr() != null || (processJoins && model.getJoinModels().size() > 1)) {
+                    if (processJoins && model.getJoinModels().size() > 1) {
+                        return;
+                    }
+                    if (model.getTableNameExpr() != null) {
+                        if (isParallelFilterEnabled) {
+                            scanFilterModels.add(model);
+                            rowIdScanFilterModels = scanFilterModels;
+                        }
                         return;
                     }
                 }
@@ -4193,6 +4242,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     && model.getSelectModelType() != IQueryModel.SELECT_MODEL_VIRTUAL
                     && (model.getWhereClause() != null || model.getBackupWhereClause() != null)) {
                 isFrameReaderAbove = true;
+                scanFilterModels.add(model);
             }
             model = model.getNestedModel();
             assert model != null; // generateSubQuery() asserts the same
@@ -5930,7 +5980,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         if (filter.isConstant()) {
             try {
                 if (filter.getBool(null)) {
-                    return factory;
+                    return maybeRestoreSkippedRowIdRandomAccess(factory, model);
                 }
                 RecordMetadata metadata = factory.getMetadata();
                 assert (metadata instanceof GenericRecordMetadata);
@@ -5954,6 +6004,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         // construction steps, and the outer catch alike. One variable, one owner - two of them
         // left the Java branch's copy invisible to the only catch that could free it.
         Function limitLoFunction = null;
+        final boolean isRowIdScanCopyRequired;
+        final RecordCursorFactory serialFilter;
         try {
             if (filter.isRuntimeConstant()) {
                 // The whole predicate is a runtime constant (e.g. a scalar boolean sub-query used
@@ -5962,6 +6014,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 // cursor without opening the base, true delegates straight to the base. The
                 // retained expression clone backs the gate's filter-stealing contract, which the
                 // ASOF/LT join fast paths use to unwrap the gate over a time-frame-capable base.
+                final RecordCursorFactory base = factory;
+                factory = null;
+                factory = maybeRestoreSkippedRowIdRandomAccess(base, model);
                 return new RuntimeConstGateRecordCursorFactory(factory, filter, deepClone(expressionNodePool, filterExpr));
             }
 
@@ -5974,7 +6029,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
             final boolean enableParallelFilter = executionContext.isParallelFilterEnabled();
             final boolean enablePreTouch = SqlHints.hasEnablePreTouchHint(model, model.getName());
-            if (enableParallelFilter && factory.supportsPageFrameCursor()) {
+            if (enableParallelFilter && factory.supportsPageFrameCursor() && filter.isStableWithinCursor()) {
                 IntHashSet filterUsedColumnIndexes = new IntHashSet();
                 collectColumnIndexes(sqlNodeStack, factory.getMetadata(), filterExpr, filterUsedColumnIndexes);
 
@@ -6105,7 +6160,23 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 perWorkerFilters = null;
                 return asyncFilterFactory;
             }
-            return new FilteredRecordCursorFactory(factory, filter);
+            isRowIdScanCopyRequired = isRowIdScanCopyRequired(factory, filter, model);
+            if (!isRowIdScanCopyRequired && isNegativeLimitTailReadable(factory, filter)) {
+                limitLoFunction = getLimitLoFunctionOnly(model, executionContext);
+                if (limitLoFunction != null && mayBeNegativeLimit(limitLoFunction, executionContext)) {
+                    final FilteredLimitRecordCursorFactory limitedFilter = new FilteredLimitRecordCursorFactory(
+                            configuration,
+                            factory,
+                            filter,
+                            limitLoFunction
+                    );
+                    limitLoFunction = null;
+                    return limitedFilter;
+                }
+                // generateLimit() applies the LIMIT above the Filter
+                limitLoFunction = Misc.free(limitLoFunction);
+            }
+            serialFilter = new FilteredRecordCursorFactory(factory, filter);
         } catch (Throwable e) {
             // Non-null when a construction step or an async factory constructor threw. Both async
             // constructors null every per-worker filter slot they release, so retaining the list until
@@ -6117,6 +6188,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             Misc.free(factory, e);
             throw e;
         }
+        return isRowIdScanCopyRequired ? materialize(serialFilter, true) : serialFilter;
     }
 
     private RecordCursorFactory generateFunctionQuery(IQueryModel model, SqlExecutionContext executionContext) throws SqlException {
@@ -7620,6 +7692,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     final IQueryModel previousHorizonSlaveModel = horizonJoinSlaveModel;
                     final IQueryModel previousRowIdOrderByModel = rowIdOrderByModel;
                     final boolean previousRowIdOrderByFrameReaderAbove = isRowIdOrderByFrameReaderAbove;
+                    final IQueryModel previousRowIdOrderByTopFilterModel = rowIdOrderByTopFilterModel;
+                    final ObjList<IQueryModel> previousRowIdScanFilterModels = rowIdScanFilterModels;
                     if (slaveModel.getJoinType() == IQueryModel.JOIN_HORIZON) {
                         horizonJoinSlaveModel = slaveModel;
                         while (horizonJoinSlaveModel.getNestedModel() != null) {
@@ -7638,6 +7712,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             );
                         } else {
                             rowIdOrderByModel = null;
+                            rowIdScanFilterModels = null;
                         }
                         slaveToFree = generateQuery(slaveModel, executionContext, index > 0);
                         if (slaveModel.getJoinType() == IQueryModel.JOIN_HORIZON) {
@@ -7684,6 +7759,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         horizonJoinSlaveModel = previousHorizonSlaveModel;
                         rowIdOrderByModel = previousRowIdOrderByModel;
                         isRowIdOrderByFrameReaderAbove = previousRowIdOrderByFrameReaderAbove;
+                        rowIdOrderByTopFilterModel = previousRowIdOrderByTopFilterModel;
+                        rowIdScanFilterModels = previousRowIdScanFilterModels;
                     }
 
                     // check if this is the root of joins
@@ -8773,7 +8850,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             // branch that builds EmptyTableRecordCursorFactory over the freed
                             // master's JoinRecordMetadata - no incrementRefCount is needed here.
                             master = new RuntimeConstGateRecordCursorFactory(master, filter, deepClone(expressionNodePool, filterExpr));
-                        } else if (executionContext.isParallelFilterEnabled() && master.supportsPageFrameCursor()) {
+                        } else if (executionContext.isParallelFilterEnabled() && master.supportsPageFrameCursor() && filter.isStableWithinCursor()) {
                             IntHashSet filterUsedColumnIndexes = new IntHashSet();
                             collectColumnIndexes(sqlNodeStack, postJoinFilterMetadata, filterExpr, filterUsedColumnIndexes);
 
@@ -16129,7 +16206,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             // bind variable, and exactly one owner (the async factory) closes it. The workers share that
             // instance too, which the return above for an unshareable residual makes safe.
             boolean isSelfFiltering = false;
-            if (coveringDelegate == null && executionContext.isParallelFilterEnabled()) {
+            if (coveringDelegate == null && executionContext.isParallelFilterEnabled() && preparedFilter.isStableWithinCursor()) {
                 assert preparedFilter.isThreadSafe();
                 final IntHashSet filterUsedColumnIndexes = new IntHashSet();
                 collectColumnIndexes(sqlNodeStack, queryMeta, intrinsicModel.filter, filterUsedColumnIndexes);
@@ -16227,6 +16304,22 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 && Chars.equalsIgnoreCase(model.getOrderByAdvice().getQuick(0).token, model.getTimestamp().token);
     }
 
+    // With parallel filters enabled, a WHERE over page frames runs serially only when its filter is unstable within a
+    // cursor. In an operand that SPLICE JOIN or the single-threaded HORIZON JOIN reads by row id, the parallel filter
+    // such a WHERE ran as supplied the random access its rows lack (a scan's, or those of an ORDER BY that skipped its
+    // sort for it), so its serial filter copies the rows it passes. The copy also replays them on a rewind, so no row
+    // is filtered twice.
+    private boolean isRowIdScanCopyRequired(RecordCursorFactory base, Function filter, IQueryModel model) {
+        if (rowIdScanFilterModels != null
+                && rowIdScanFilterModels.contains(model) // identity: QueryModel does not override equals()
+                && base.supportsPageFrameCursor()
+                && !base.recordCursorSupportsRandomAccess()) {
+            assert !filter.isStableWithinCursor();
+            return true;
+        }
+        return false;
+    }
+
     // SPLICE JOIN and the single-threaded HORIZON JOIN read the rows of rowIdOrderByModel by row id. Its sort supplies
     // the random access when the rows arrive without it, unless a reader above takes their page frames instead: a
     // parallel filter supplies random access itself, and the parallel HORIZON JOIN reads page frames. Rows of a stream
@@ -16312,6 +16405,17 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     // A copy of stream GROUP BY rows stands in for the map of a hash GROUP BY, which only the query memory limit bounds.
     private long sortValueMaxBytes(RecordCursorFactory base) {
         return isOverStreamGroupBy(base) ? Long.MAX_VALUE : configuration.getSqlSortValueMaxBytes();
+    }
+
+    // A constant-true or runtime-constant WHERE passes the page frames of its input up, so a WHERE above it may still
+    // filter them and copy only the rows it passes (isRowIdScanCopyRequired()). When the page frames of the rows of
+    // rowIdOrderByModel reach the topmost WHERE that may read them without random access, ORDER BY skipped its sort for
+    // a reader that never read them, and that WHERE copies the rows.
+    private RecordCursorFactory maybeRestoreSkippedRowIdRandomAccess(RecordCursorFactory factory, IQueryModel model) {
+        if (model == rowIdOrderByTopFilterModel && factory.supportsPageFrameCursor() && !factory.recordCursorSupportsRandomAccess()) {
+            return materialize(factory, true);
+        }
+        return factory;
     }
 
     /**
@@ -16858,8 +16962,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             IQueryModel model,
             SqlExecutionContext executionContext
     ) throws SqlException {
+        final boolean isRowIdScanCopyRequired;
+        final RecordCursorFactory serialFilter;
         try {
-            if (executionContext.isParallelFilterEnabled() && adaptiveFactory.supportsPageFrameCursor()) {
+            if (executionContext.isParallelFilterEnabled() && adaptiveFactory.supportsPageFrameCursor() && filter.isStableWithinCursor()) {
                 final IntHashSet filterUsedColumnIndexes = new IntHashSet();
                 collectColumnIndexes(sqlNodeStack, queryMeta, filterExpr, filterUsedColumnIndexes);
                 final ExpressionNode filterExprCopy = deepClone(expressionNodePool, filterExpr);
@@ -16888,12 +16994,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         SqlHints.hasEnablePreTouchHint(model, model.getName())
                 );
             }
-            return new FilteredRecordCursorFactory(adaptiveFactory, filter);
+            isRowIdScanCopyRequired = isRowIdScanCopyRequired(adaptiveFactory, filter, model);
+            serialFilter = new FilteredRecordCursorFactory(adaptiveFactory, filter);
         } catch (Throwable th) {
             Misc.free(filter);
             Misc.free(adaptiveFactory);
             throw th;
         }
+        return isRowIdScanCopyRequired ? materialize(serialFilter, true) : serialFilter;
     }
 
     private RecordCursorFactory wrapCoveringWithFilter(
@@ -16909,8 +17017,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         // coveringFactory (which closes dfcFactory, the index cursors, and the key
         // functions), the filter, and the limit function we may create here.
         Function limitLoFunction = null;
+        final boolean isRowIdScanCopyRequired;
+        final RecordCursorFactory serialFilter;
         try {
-            if (executionContext.isParallelFilterEnabled() && coveringFactory.supportsPageFrameCursor()) {
+            if (executionContext.isParallelFilterEnabled() && coveringFactory.supportsPageFrameCursor() && filter.isStableWithinCursor()) {
                 limitLoFunction = getLimitLoFunctionOnly(model, executionContext);
                 // A pushed-down LIMIT lets the async filter stop early (positive limit)
                 // or scan the tail backward (negative limit). Both are correct only
@@ -16993,10 +17103,31 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 }
                 // Serial fallback owns no limit function; drop the one we created so
                 // it does not leak (generateLimit wraps the result in its own
-                // LimitRecordCursorFactory).
+                // LimitRecordCursorFactory). Its filter is stable within a cursor, so no
+                // row-id join copy applies to it.
+                limitLoFunction = Misc.free(limitLoFunction);
+                return new FilteredRecordCursorFactory(coveringFactory, filter);
+            }
+            isRowIdScanCopyRequired = isRowIdScanCopyRequired(coveringFactory, filter, model);
+            // as in generateFilter0(); the covering scan reads in the order of the query only without a sort above it
+            if (!isRowIdScanCopyRequired
+                    && coveringScanOrderMatchesQuery(model)
+                    && isNegativeLimitTailReadable(coveringFactory, filter)) {
+                limitLoFunction = getLimitLoFunctionOnly(model, executionContext);
+                if (limitLoFunction != null && mayBeNegativeLimit(limitLoFunction, executionContext)) {
+                    final FilteredLimitRecordCursorFactory limitedFilter = new FilteredLimitRecordCursorFactory(
+                            configuration,
+                            coveringFactory,
+                            filter,
+                            limitLoFunction
+                    );
+                    limitLoFunction = null;
+                    return limitedFilter;
+                }
+                // generateLimit() applies the LIMIT above the Filter
                 limitLoFunction = Misc.free(limitLoFunction);
             }
-            return new FilteredRecordCursorFactory(coveringFactory, filter);
+            serialFilter = new FilteredRecordCursorFactory(coveringFactory, filter);
         } catch (Throwable th) {
             // The factory constructors do not free their inputs on failure, and the
             // outer catch no longer owns dfcFactory, so release everything this
@@ -17009,6 +17140,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             Misc.free(coveringFactory, th);
             throw th;
         }
+        return isRowIdScanCopyRequired ? materialize(serialFilter, true) : serialFilter;
     }
 
     // used in tests

@@ -3035,121 +3035,129 @@ public class WindowJoinTest extends AbstractCairoTest {
         // instead. A VIRTUAL projection, a LIMIT or a set operation offers no page frames, so a filter above
         // one runs serially and the sort stays. The sort is decided before the WHERE above it compiles, so a
         // WHERE that folds to a constant or a runtime constant counts as a reader of the page frames too.
-        assertMemoryLeak(() -> {
-            createSpliceOverWindowJoinTables();
-            final String range = " RANGE BETWEEN 1 MINUTE PRECEDING AND CURRENT ROW EXCLUDE PREVAILING";
-            final String constantFalseOverCoveringIndex = "SELECT t.sym, avg(p.price) ap, t.ts FROM (SELECT ts, sym, price FROM ci WHERE sym = 'A') t " +
-                    "WINDOW JOIN prices p ON (t.sym = p.sym AND 1 = 0)" + range + " ORDER BY t.ts";
-            final String zCi = "(" + constantFalseOverCoveringIndex + ")";
-            execute("CREATE TABLE z_ref AS (" + constantFalseOverCoveringIndex + ") TIMESTAMP(ts) PARTITION BY DAY");
-            final String nullAggregateRows = spliceOfSymbolARows("null", "null", "null", false);
+        TestLatchedCounterFunctionFactory.reset(null);
+        try {
+            assertMemoryLeak(() -> {
+                createSpliceOverWindowJoinTables();
+                final String range = " RANGE BETWEEN 1 MINUTE PRECEDING AND CURRENT ROW EXCLUDE PREVAILING";
+                final String constantFalseOverCoveringIndex = "SELECT t.sym, avg(p.price) ap, t.ts FROM (SELECT ts, sym, price FROM ci WHERE sym = 'A') t " +
+                        "WINDOW JOIN prices p ON (t.sym = p.sym AND 1 = 0)" + range + " ORDER BY t.ts";
+                final String zCi = "(" + constantFalseOverCoveringIndex + ")";
+                execute("CREATE TABLE z_ref AS (" + constantFalseOverCoveringIndex + ") TIMESTAMP(ts) PARTITION BY DAY");
+                final String nullAggregateRows = spliceOfSymbolARows("null", "null", "null", false);
 
-            // No reader of the page frames sits above the ORDER BY.
-            final String[] sortedOperands = {
-                    zCi,
-                    // count() reports 0 for the empty window, so this splice offers no page frames
-                    "(SELECT t.sym, count() c, avg(p.price) ap, t.ts FROM (SELECT ts, sym, price FROM ci WHERE sym = 'A') t " +
-                            "WINDOW JOIN prices p ON (t.sym = p.sym AND 1 = 0)" + range + " ORDER BY t.ts)",
-                    // a VIRTUAL projection hides the page frames from the filter above it
-                    "(SELECT * FROM (SELECT sym, ap * 2 ap, ts FROM " + zCi + ") WHERE rnd_double() < 2)",
-                    // so does a LIMIT, also one with an upper bound alone
-                    "(SELECT * FROM (SELECT * FROM " + zCi + " LIMIT 10) WHERE rnd_double() < 2)",
-                    "(SELECT * FROM (SELECT * FROM " + zCi + " LIMIT ,10) WHERE rnd_double() < 2)"
-            };
-            for (String operand : sortedOperands) {
-                assertQuery(spliceOverOperand(operand))
+                // No reader of the page frames sits above the ORDER BY.
+                final String[] sortedOperands = {
+                        zCi,
+                        // count() reports 0 for the empty window, so this splice offers no page frames
+                        "(SELECT t.sym, count() c, avg(p.price) ap, t.ts FROM (SELECT ts, sym, price FROM ci WHERE sym = 'A') t " +
+                                "WINDOW JOIN prices p ON (t.sym = p.sym AND 1 = 0)" + range + " ORDER BY t.ts)",
+                        // a VIRTUAL projection hides the page frames from the filter above it
+                        "(SELECT * FROM (SELECT sym, ap * 2 ap, ts FROM " + zCi + ") WHERE rnd_double() < 2)",
+                        // so does a LIMIT, also one with an upper bound alone
+                        "(SELECT * FROM (SELECT * FROM " + zCi + " LIMIT 10) WHERE rnd_double() < 2)",
+                        "(SELECT * FROM (SELECT * FROM " + zCi + " LIMIT ,10) WHERE rnd_double() < 2)"
+                };
+                for (String operand : sortedOperands) {
+                    assertQuery(spliceOverOperand(operand))
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .withPlanContaining("Splice Join", "Encode sort\n", "keys: [ts]", "CoveringIndex")
+                            .returns(nullAggregateRows);
+                }
+                assertSqlCursors(spliceOverOperand("z_ref"), spliceOverOperand(zCi));
+
+                // The regular WINDOW JOIN over the same master offers no page frames.
+                assertQuery(spliceOverOperand("(SELECT t.sym, avg(p.price) ap, t.ts FROM (SELECT ts, sym, price FROM ci WHERE sym = 'A') t " +
+                        "WINDOW JOIN prices p ON (t.sym = p.sym)" + range + " ORDER BY t.ts)"))
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanContaining("Splice Join", "Encode sort\n", "keys: [ts]", "CoveringIndex")
+                        .returns(spliceOfSymbolARows("2.0", "3.0", "3.0", false));
+
+                // A set operation hides the page frames from the filter above it, and so does a LIMIT of the ORDER BY
+                // model itself, which the sort takes as its top-K bound. Both leave the trades of 09:00:00 and 09:00:10.
+                final String twoTradeRows = spliceOfSymbolARows("null", "null", "null", true);
+                final String laterTradeExcluded = "(SELECT sym, ap, ts FROM z_ref WHERE ts = '2024-01-02T09:00:00.000000Z')";
+                assertQuery(spliceOverOperand("(SELECT * FROM (" + zCi + " EXCEPT " + laterTradeExcluded + ") WHERE rnd_double() < 2)"))
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("Except", "Encode sort\n", "keys: [ts]")
+                        .returns(twoTradeRows);
+                assertSqlCursors(
+                        spliceOverOperand("(SELECT * FROM ((SELECT sym, ap, ts FROM z_ref) EXCEPT " + laterTradeExcluded + ") WHERE rnd_double() < 2)"),
+                        spliceOverOperand("(SELECT * FROM (" + zCi + " EXCEPT " + laterTradeExcluded + ") WHERE rnd_double() < 2)")
+                );
+                assertQuery(spliceOverOperand("(SELECT * FROM (" + constantFalseOverCoveringIndex + " LIMIT 2) WHERE rnd_double() < 2)"))
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("Encode sort lo: 2 partiallySorted: true\n", "keys: [ts]")
+                        .returns(twoTradeRows);
+
+                // Over a no-row-id master the splice reports neither random access nor its master's row ids.
+                final String constantFalseOverNoRowIdMaster = "SELECT t.sym, avg(p.price) ap, t.ts FROM '*!*trades' t " +
+                        "WINDOW JOIN prices p ON (t.sym = p.sym AND 1 = 0)" + range + " ORDER BY t.ts";
+                execute("CREATE TABLE z_no_row_id_ref AS (" + constantFalseOverNoRowIdMaster + ") TIMESTAMP(ts) PARTITION BY DAY");
+                final String noRowIdSplice = "SELECT * FROM (" + constantFalseOverNoRowIdMaster + ") w SPLICE JOIN quotes q";
+                assertQuery(noRowIdSplice)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("Splice Join", "Encode sort\n", "keys: [ts]")
+                        .returns(queryResult("SELECT * FROM z_no_row_id_ref w SPLICE JOIN quotes q"));
+
+                // A parallel filter above the ORDER BY reads the page frames and supplies the random access itself.
+                // A WHERE unstable within a cursor, such as rnd_double() < 2, runs serially and copies the rows it
+                // passes instead, which testSpliceJoinOverConstantFalseWindowJoinUnstableWhereCopiesPassingRows pins
+                // for this operand.
+                final String filteredOperand = "(SELECT * FROM " + zCi + " WHERE test_latched_counter())";
+                assertQuery(spliceOverOperand(filteredOperand))
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("Async Filter", "CoveringIndex")
+                        .withPlanNotContaining("keys: [ts]")
                         .returns(nullAggregateRows);
-            }
-            assertSqlCursors(spliceOverOperand("z_ref"), spliceOverOperand(zCi));
+                // With parallel filters off the filter runs serially over the sort.
+                sqlExecutionContext.setParallelFilterEnabled(false);
+                assertQuery(spliceOverOperand(filteredOperand))
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("Filter filter: test_latched_counter()", "Encode sort\n", "keys: [ts]")
+                        .withPlanNotContaining("Async Filter")
+                        .returns(nullAggregateRows);
+                sqlExecutionContext.setParallelFilterEnabled(true);
 
-            // The regular WINDOW JOIN over the same master offers no page frames.
-            assertQuery(spliceOverOperand("(SELECT t.sym, avg(p.price) ap, t.ts FROM (SELECT ts, sym, price FROM ci WHERE sym = 'A') t " +
-                    "WINDOW JOIN prices p ON (t.sym = p.sym)" + range + " ORDER BY t.ts)"))
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .withPlanContaining("Splice Join", "Encode sort\n", "keys: [ts]", "CoveringIndex")
-                    .returns(spliceOfSymbolARows("2.0", "3.0", "3.0", false));
-
-            // A set operation hides the page frames from the filter above it, and so does a LIMIT of the ORDER BY
-            // model itself, which the sort takes as its top-K bound. Both leave the trades of 09:00:00 and 09:00:10.
-            final String twoTradeRows = spliceOfSymbolARows("null", "null", "null", true);
-            final String laterTradeExcluded = "(SELECT sym, ap, ts FROM z_ref WHERE ts = '2024-01-02T09:00:00.000000Z')";
-            assertQuery(spliceOverOperand("(SELECT * FROM (" + zCi + " EXCEPT " + laterTradeExcluded + ") WHERE rnd_double() < 2)"))
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .withPlanContaining("Except", "Encode sort\n", "keys: [ts]")
-                    .returns(twoTradeRows);
-            assertSqlCursors(
-                    spliceOverOperand("(SELECT * FROM ((SELECT sym, ap, ts FROM z_ref) EXCEPT " + laterTradeExcluded + ") WHERE rnd_double() < 2)"),
-                    spliceOverOperand("(SELECT * FROM (" + zCi + " EXCEPT " + laterTradeExcluded + ") WHERE rnd_double() < 2)")
-            );
-            assertQuery(spliceOverOperand("(SELECT * FROM (" + constantFalseOverCoveringIndex + " LIMIT 2) WHERE rnd_double() < 2)"))
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .withPlanContaining("Encode sort lo: 2 partiallySorted: true\n", "keys: [ts]")
-                    .returns(twoTradeRows);
-
-            // Over a no-row-id master the splice reports neither random access nor its master's row ids.
-            final String constantFalseOverNoRowIdMaster = "SELECT t.sym, avg(p.price) ap, t.ts FROM '*!*trades' t " +
-                    "WINDOW JOIN prices p ON (t.sym = p.sym AND 1 = 0)" + range + " ORDER BY t.ts";
-            execute("CREATE TABLE z_no_row_id_ref AS (" + constantFalseOverNoRowIdMaster + ") TIMESTAMP(ts) PARTITION BY DAY");
-            final String noRowIdSplice = "SELECT * FROM (" + constantFalseOverNoRowIdMaster + ") w SPLICE JOIN quotes q";
-            assertQuery(noRowIdSplice)
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .withPlanContaining("Splice Join", "Encode sort\n", "keys: [ts]")
-                    .returns(queryResult("SELECT * FROM z_no_row_id_ref w SPLICE JOIN quotes q"));
-
-            // A parallel filter above the ORDER BY reads the page frames and supplies the random access itself.
-            final String filteredOperand = "(SELECT * FROM " + zCi + " WHERE rnd_double() < 2)";
-            assertQuery(spliceOverOperand(filteredOperand))
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .withPlanContaining("Async Filter", "CoveringIndex")
-                    .withPlanNotContaining("keys: [ts]")
-                    .returns(nullAggregateRows);
-            // With parallel filters off the filter runs serially over the sort.
-            sqlExecutionContext.setParallelFilterEnabled(false);
-            assertQuery(spliceOverOperand(filteredOperand))
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .withPlanContaining("Filter filter: rnd_double()<2", "Encode sort\n", "keys: [ts]")
-                    .withPlanNotContaining("Async Filter")
-                    .returns(nullAggregateRows);
-            sqlExecutionContext.setParallelFilterEnabled(true);
-
-            // The parallel HORIZON JOIN reads the page frames of its master, the single-threaded one reads the sort.
-            final String oneSecond = oneSecondOffset();
-            final String horizonRows = "offset\tsym\tc\tsap\tab\n" +
-                    "0\tA\t3\tnull\t102.0\n" +
-                    oneSecond + "\tA\t3\tnull\t103.0\n";
-            sqlExecutionContext.setParallelHorizonJoinEnabled(true);
-            assertQuery(horizonOverMaster(zCi))
-                    .noLeakCheck()
-                    .sizeMayVary()
-                    .withPlanContaining("Async Horizon Join", "CoveringIndex")
-                    .withPlanNotContaining("keys: [ts]")
-                    .returns(horizonRows);
-            sqlExecutionContext.setParallelHorizonJoinEnabled(false);
-            assertQuery(horizonOverMaster(zCi))
-                    .noLeakCheck()
-                    .sizeMayVary()
-                    .withPlanContaining("Horizon Join", "Encode sort\n", "keys: [ts]")
-                    .withPlanNotContaining("Async Horizon Join")
-                    .returns(horizonRows);
-            // approx_percentile() has no parallel form, so with parallel HORIZON JOIN off the join reads the sort.
-            final String percentile = "SELECT h.offset, w.sym, count() c, sum(w.ap) sap, approx_percentile(q.bid, 0.5) pq FROM %s w " +
-                    "HORIZON JOIN quotes q ON (w.sym = q.sym) LIST (0s, 1s) AS h ORDER BY 1, 2";
-            assertQuery(percentile.formatted(zCi))
-                    .noLeakCheck()
-                    .sizeMayVary()
-                    .withPlanContaining("Horizon Join", "Encode sort\n", "keys: [ts]")
-                    .withPlanNotContaining("Async Horizon Join")
-                    .returns(queryResult(percentile.formatted("z_ref")));
-        });
+                // The parallel HORIZON JOIN reads the page frames of its master, the single-threaded one reads the sort.
+                final String oneSecond = oneSecondOffset();
+                final String horizonRows = "offset\tsym\tc\tsap\tab\n" +
+                        "0\tA\t3\tnull\t102.0\n" +
+                        oneSecond + "\tA\t3\tnull\t103.0\n";
+                sqlExecutionContext.setParallelHorizonJoinEnabled(true);
+                assertQuery(horizonOverMaster(zCi))
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .withPlanContaining("Async Horizon Join", "CoveringIndex")
+                        .withPlanNotContaining("keys: [ts]")
+                        .returns(horizonRows);
+                sqlExecutionContext.setParallelHorizonJoinEnabled(false);
+                assertQuery(horizonOverMaster(zCi))
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .withPlanContaining("Horizon Join", "Encode sort\n", "keys: [ts]")
+                        .withPlanNotContaining("Async Horizon Join")
+                        .returns(horizonRows);
+                // approx_percentile() has no parallel form, so with parallel HORIZON JOIN off the join reads the sort.
+                final String percentile = "SELECT h.offset, w.sym, count() c, sum(w.ap) sap, approx_percentile(q.bid, 0.5) pq FROM %s w " +
+                        "HORIZON JOIN quotes q ON (w.sym = q.sym) LIST (0s, 1s) AS h ORDER BY 1, 2";
+                assertQuery(percentile.formatted(zCi))
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .withPlanContaining("Horizon Join", "Encode sort\n", "keys: [ts]")
+                        .withPlanNotContaining("Async Horizon Join")
+                        .returns(queryResult(percentile.formatted("z_ref")));
+            });
+        } finally {
+            TestLatchedCounterFunctionFactory.reset(null);
+        }
     }
 
     @Test
@@ -7679,6 +7687,41 @@ public class WindowJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSpliceJoinOverConstantFalseWindowJoinUnstableWhereCopiesPassingRows() throws Exception {
+        // A WINDOW JOIN whose ON clause folds to false splices NULL aggregates onto its covering-index master and passes
+        // the master's page frames on, without random access, so ORDER BY on its timestamp skips its sort for a WHERE
+        // above it. A WHERE that is unstable within a cursor runs serially, so it copies the rows it passes for SPLICE
+        // JOIN, which reads its sides by row id: Materialize sits directly above its Filter. Rows of the same SPLICE
+        // JOIN over a table of the WINDOW JOIN's rows are the reference.
+        assertMemoryLeak(() -> {
+            createSpliceOverWindowJoinTables();
+            final String constantFalseOverCoveringIndex = "SELECT t.sym, avg(p.price) ap, t.ts FROM (SELECT ts, sym, price FROM ci WHERE sym = 'A') t " +
+                    "WINDOW JOIN prices p ON (t.sym = p.sym AND 1 = 0) RANGE BETWEEN 1 MINUTE PRECEDING AND CURRENT ROW EXCLUDE PREVAILING ORDER BY t.ts";
+            execute("CREATE TABLE z_ref AS (" + constantFalseOverCoveringIndex + ") TIMESTAMP(ts) PARTITION BY DAY");
+            final String operand = "(SELECT * FROM %s WHERE rnd_double() < 2)";
+            assertQuery(spliceOverOperand(operand.formatted("(" + constantFalseOverCoveringIndex + ")")))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining(
+                            "Splice Join",
+                            """
+                                            Materialize
+                                                Filter filter: rnd_double()<2
+                                                    SelectedRecord
+                                                        ExtraNullColumnRecord
+                                                            CoveringIndex on: sym with: ts
+                                                              filter: sym='A'
+                                    """
+                    )
+                    .returns(spliceOfSymbolARows("null", "null", "null", false));
+            assertSqlCursors(
+                    spliceOverOperand(operand.formatted("z_ref")),
+                    spliceOverOperand(operand.formatted("(" + constantFalseOverCoveringIndex + ")"))
+            );
+        });
+    }
+
+    @Test
     public void testSpliceJoinOverWindowJoinSortedByTimestamp() throws Exception {
         // SPLICE JOIN reads both sides by row id, so ORDER BY on the designated timestamp of a WINDOW JOIN keeps its
         // sort on either side, although the rows already arrive in that order.
@@ -7729,64 +7772,95 @@ public class WindowJoinTest extends AbstractCairoTest {
         // outer rows, over a shared reference to the sub-query, so the sub-query is generated twice. Each
         // generation keeps the sort of a sorted WINDOW JOIN. A parallel filter above a sorted constant-false
         // WINDOW JOIN over a covering index reads its page frames in both generations, although the first one
-        // consumed the filter of the shared sub-query.
-        assertMemoryLeak(() -> {
-            createSpliceOverWindowJoinTables();
-            execute("CREATE TABLE w_ref AS (" + ROW_ID_JOIN_WINDOW_JOIN + " ORDER BY t.ts) TIMESTAMP(ts) PARTITION BY DAY");
-            final String leftType = leftTableTimestampType.getTypeName();
-            final String d1 = replaceTimestampSuffix("2024-01-01T09:00:00.000000Z", leftType);
-            final String d1Later = replaceTimestampSuffix("2024-01-01T09:00:10.000000Z", leftType);
-            final String d2 = replaceTimestampSuffix("2024-01-02T09:00:00.000000Z", leftType);
-            final String bothSides = "SELECT w.sym, w.ts, q.bid, l.c FROM %s w SPLICE JOIN quotes q ON (w.sym = q.sym) " +
-                    "JOIN LATERAL (SELECT count() c FROM quotes x WHERE x.sym = w.sym AND x.bid >= q.bid) l ON true";
-            // Each quote of A counts the quotes of A from its own bid up; the quotes of B pair with no trade.
-            final String bothSidesRows = "sym\tts\tbid\tc\n" +
-                    "\t\t200.0\t0\n" +
-                    "\t\t201.0\t0\n" +
-                    "\t\t202.0\t0\n" +
-                    "\t\t203.0\t0\n" +
-                    "A\t" + d1 + "\t100.0\t6\n" +
-                    "A\t" + d1 + "\t101.0\t5\n" +
-                    "A\t" + d1Later + "\t102.0\t4\n" +
-                    "A\t" + d1Later + "\t103.0\t3\n" +
-                    "A\t" + d2 + "\t104.0\t2\n" +
-                    "A\t" + d2 + "\t105.0\t1\n";
-            assertQuery(bothSides.formatted(SORTED_SYMBOL_A_WINDOW_JOIN))
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .withPlanContaining("Splice Join", "Encode sort\n", "keys: [ts]")
-                    .returns(bothSidesRows);
-            assertSqlCursors(bothSides.formatted("(SELECT * FROM w_ref WHERE sym = 'A')"), bothSides.formatted(SORTED_SYMBOL_A_WINDOW_JOIN));
-            // correlated with the left-hand side only
-            final String leftSide = "SELECT w.sym, w.ts, q.bid, l.c FROM %s w SPLICE JOIN quotes q ON (w.sym = q.sym) " +
-                    "JOIN LATERAL (SELECT count() c FROM quotes x WHERE x.sym = w.sym) l ON true";
-            assertQuery(leftSide.formatted(SORTED_SYMBOL_A_WINDOW_JOIN))
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .withPlanContaining("Splice Join", "Encode sort\n", "keys: [ts]")
-                    .returns("sym\tts\tbid\tc\n" +
-                            "\t\t200.0\t0\n" +
-                            "\t\t201.0\t0\n" +
-                            "\t\t202.0\t0\n" +
-                            "\t\t203.0\t0\n" +
-                            "A\t" + d1 + "\t100.0\t6\n" +
-                            "A\t" + d1 + "\t101.0\t6\n" +
-                            "A\t" + d1Later + "\t102.0\t6\n" +
-                            "A\t" + d1Later + "\t103.0\t6\n" +
-                            "A\t" + d2 + "\t104.0\t6\n" +
-                            "A\t" + d2 + "\t105.0\t6\n");
-            assertSqlCursors(leftSide.formatted("(SELECT * FROM w_ref WHERE sym = 'A')"), leftSide.formatted(SORTED_SYMBOL_A_WINDOW_JOIN));
+        // consumed the filter of the shared sub-query. A filter unstable within a cursor runs serially instead, and
+        // each generation copies the rows it passes. Without parallel filters each generation keeps the sort.
+        TestLatchedCounterFunctionFactory.reset(null);
+        try {
+            assertMemoryLeak(() -> {
+                createSpliceOverWindowJoinTables();
+                execute("CREATE TABLE w_ref AS (" + ROW_ID_JOIN_WINDOW_JOIN + " ORDER BY t.ts) TIMESTAMP(ts) PARTITION BY DAY");
+                final String leftType = leftTableTimestampType.getTypeName();
+                final String d1 = replaceTimestampSuffix("2024-01-01T09:00:00.000000Z", leftType);
+                final String d1Later = replaceTimestampSuffix("2024-01-01T09:00:10.000000Z", leftType);
+                final String d2 = replaceTimestampSuffix("2024-01-02T09:00:00.000000Z", leftType);
+                final String bothSides = "SELECT w.sym, w.ts, q.bid, l.c FROM %s w SPLICE JOIN quotes q ON (w.sym = q.sym) " +
+                        "JOIN LATERAL (SELECT count() c FROM quotes x WHERE x.sym = w.sym AND x.bid >= q.bid) l ON true";
+                // Each quote of A counts the quotes of A from its own bid up; the quotes of B pair with no trade.
+                final String bothSidesRows = "sym\tts\tbid\tc\n" +
+                        "\t\t200.0\t0\n" +
+                        "\t\t201.0\t0\n" +
+                        "\t\t202.0\t0\n" +
+                        "\t\t203.0\t0\n" +
+                        "A\t" + d1 + "\t100.0\t6\n" +
+                        "A\t" + d1 + "\t101.0\t5\n" +
+                        "A\t" + d1Later + "\t102.0\t4\n" +
+                        "A\t" + d1Later + "\t103.0\t3\n" +
+                        "A\t" + d2 + "\t104.0\t2\n" +
+                        "A\t" + d2 + "\t105.0\t1\n";
+                assertQuery(bothSides.formatted(SORTED_SYMBOL_A_WINDOW_JOIN))
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("Splice Join", "Encode sort\n", "keys: [ts]")
+                        .returns(bothSidesRows);
+                assertSqlCursors(bothSides.formatted("(SELECT * FROM w_ref WHERE sym = 'A')"), bothSides.formatted(SORTED_SYMBOL_A_WINDOW_JOIN));
+                // correlated with the left-hand side only
+                final String leftSide = "SELECT w.sym, w.ts, q.bid, l.c FROM %s w SPLICE JOIN quotes q ON (w.sym = q.sym) " +
+                        "JOIN LATERAL (SELECT count() c FROM quotes x WHERE x.sym = w.sym) l ON true";
+                assertQuery(leftSide.formatted(SORTED_SYMBOL_A_WINDOW_JOIN))
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("Splice Join", "Encode sort\n", "keys: [ts]")
+                        .returns("sym\tts\tbid\tc\n" +
+                                "\t\t200.0\t0\n" +
+                                "\t\t201.0\t0\n" +
+                                "\t\t202.0\t0\n" +
+                                "\t\t203.0\t0\n" +
+                                "A\t" + d1 + "\t100.0\t6\n" +
+                                "A\t" + d1 + "\t101.0\t6\n" +
+                                "A\t" + d1Later + "\t102.0\t6\n" +
+                                "A\t" + d1Later + "\t103.0\t6\n" +
+                                "A\t" + d2 + "\t104.0\t6\n" +
+                                "A\t" + d2 + "\t105.0\t6\n");
+                assertSqlCursors(leftSide.formatted("(SELECT * FROM w_ref WHERE sym = 'A')"), leftSide.formatted(SORTED_SYMBOL_A_WINDOW_JOIN));
 
-            final String constantFalseOverCoveringIndex = "(SELECT * FROM (SELECT t.sym, avg(p.price) ap, t.ts FROM (SELECT ts, sym, price FROM ci WHERE sym = 'A') t " +
-                    "WINDOW JOIN prices p ON (t.sym = p.sym AND 1 = 0) RANGE BETWEEN 1 MINUTE PRECEDING AND CURRENT ROW EXCLUDE PREVAILING ORDER BY t.ts) " +
-                    "WHERE rnd_double() < 2)";
-            assertQuery(bothSides.formatted(constantFalseOverCoveringIndex))
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .withPlanContaining("Splice Join", "Async Filter", "CoveringIndex")
-                    .withPlanNotContaining("keys: [ts]")
-                    .returns(bothSidesRows);
-        });
+                final String constantFalseOverCoveringIndex = "(SELECT * FROM (SELECT t.sym, avg(p.price) ap, t.ts FROM (SELECT ts, sym, price FROM ci WHERE sym = 'A') t " +
+                        "WINDOW JOIN prices p ON (t.sym = p.sym AND 1 = 0) RANGE BETWEEN 1 MINUTE PRECEDING AND CURRENT ROW EXCLUDE PREVAILING ORDER BY t.ts) " +
+                        "WHERE %s)";
+                assertQuery(bothSides.formatted(constantFalseOverCoveringIndex.formatted("test_latched_counter()")))
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("Splice Join", "Async Filter", "CoveringIndex")
+                        .withPlanNotContaining("keys: [ts]")
+                        .returns(bothSidesRows);
+                final String unstableFilter = bothSides.formatted(constantFalseOverCoveringIndex.formatted("rnd_double() < 2"));
+                assertQuery(unstableFilter)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("Splice Join", "CoveringIndex")
+                        .withPlanNotContaining("Async Filter", "keys: [ts]")
+                        .returns(bothSidesRows);
+                assertPlanCopiesAboveFilter(unstableFilter, "rnd_double()<2", "SelectedRecord", 2);
+                assertSqlCursors(bothSides.formatted("(SELECT * FROM w_ref WHERE sym = 'A')"), unstableFilter);
+
+                // Without parallel filters no WHERE reads the page frames, so each generation keeps the sort and
+                // copies nothing. Each pair holds the WHERE and its filter in the plan.
+                sqlExecutionContext.setParallelFilterEnabled(false);
+                final String[][] filters = {{"test_latched_counter()", "test_latched_counter()"}, {"rnd_double() < 2", "rnd_double()<2"}};
+                for (String[] filter : filters) {
+                    final String query = bothSides.formatted(constantFalseOverCoveringIndex.formatted(filter[0]));
+                    assertQuery(query)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .withPlanContaining("Splice Join", "Filter filter: " + filter[1], "CoveringIndex")
+                            .withPlanNotContaining("Async Filter", "Materialize")
+                            .returns(bothSidesRows);
+                    Assert.assertEquals(query, 2, countTimestampSorts(query));
+                }
+                sqlExecutionContext.setParallelFilterEnabled(true);
+            });
+        } finally {
+            TestLatchedCounterFunctionFactory.reset(null);
+        }
     }
 
     @Test

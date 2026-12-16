@@ -37,6 +37,42 @@ public class GeoDistanceMetersFunctionFactoryTest extends AbstractCairoTest {
     // At lat 40, 1 degree of longitude ≈ 85,280 meters (111320 * cos(40°))
 
     @Test
+    public void testSequenceArgumentHasNoRandomAccess() throws Exception {
+        // timestamp_sequence(0, 10)::DOUBLE is (x - 1) * 10 on its x-th call. In any argument, with the other point at
+        // (0, 0) on the equator, it puts the points (x - 1) * 10 degrees, (x - 1) * 1_113_200 meters, apart. The
+        // distance cannot be evaluated out of sequence, with a constant first point and with one computed per row, so
+        // the projection reports no random access and ORDER BY x DESC copies the distances in the order the projection
+        // computed them.
+        assertMemoryLeak(() -> {
+            final String[] arguments = {
+                    // a constant first point
+                    "0.0, 0.0, %s, 0.0",
+                    "0.0, 0.0, 0.0, %s",
+                    // a first point computed per row
+                    "%s, 0.0, (x - x)::DOUBLE, 0.0",
+                    "(x - x)::DOUBLE, %s, 0.0, 0.0",
+                    "(x - x)::DOUBLE, 0.0, %s, 0.0",
+                    "(x - x)::DOUBLE, 0.0, 0.0, %s",
+            };
+            for (String argument : arguments) {
+                final String sequence = "SELECT x, geo_distance_meters(" + argument.formatted("timestamp_sequence(0, 10)::DOUBLE") + ") d FROM long_sequence(5)";
+                final String reference = "SELECT x, geo_distance_meters(" + argument.formatted("((x - 1) * 10)::DOUBLE") + ") d FROM long_sequence(5)";
+                assertQuery(sequence)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("x\td\n1\t0.0\n2\t1113200.0\n3\t2226400.0\n4\t3339600.0\n5\t4452800.0\n");
+                assertQuery("SELECT * FROM (" + sequence + ") ORDER BY x DESC")
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("x\td\n5\t4452800.0\n4\t3339600.0\n3\t2226400.0\n2\t1113200.0\n1\t0.0\n");
+                assertSqlCursors("SELECT * FROM (" + reference + ") ORDER BY x DESC", "SELECT * FROM (" + sequence + ") ORDER BY x DESC");
+            }
+        });
+    }
+
+    @Test
     public void testSamePoint() throws Exception {
         assertQuery("select geo_distance_meters(40.0, -73.0, 40.0, -73.0)")
                 .noLeakCheck()

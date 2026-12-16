@@ -80,8 +80,16 @@ public abstract class AbstractDayIntervalWithTimezoneFunction extends AbstractDa
     }
 
     @Override
+    public boolean isStableWithinExecution() {
+        return UnaryFunction.super.isStableWithinExecution();
+    }
+
+    // calculateInterval() writes the shared interval on every call, so threads that read one instance of a
+    // subclass that calls it per row overwrite each other's result; every parallel worker needs its own copy.
+    // RuntimeConstFunc calls it once, in init(), and overrides this.
+    @Override
     public boolean isThreadSafe() {
-        return UnaryFunction.super.isThreadSafe();
+        return false;
     }
 
     /**

@@ -48,7 +48,8 @@ import io.questdb.std.ObjList;
  * <p>
  * {@code referenceSql}, when set, is an independent rewrite of the query that must return the same
  * rows, such as the UNION ALL of plain GROUP BYs that {@code GroupingSetsClause} writes for a
- * grouping sets query. QueryRunner compares the two when both compile and run.
+ * grouping sets query, or the query without the always-true {@code rnd_double()} conjunct that
+ * {@code SimpleClause} ANDs into a WHERE. QueryRunner compares the two when both compile and run.
  * <p>
  * {@code spellingSql}, when set, is the same query in plain spelling: the searched form
  * {@code CASE WHEN x = 1 ...} for a simple CASE, {@code extract('day', ts)} for

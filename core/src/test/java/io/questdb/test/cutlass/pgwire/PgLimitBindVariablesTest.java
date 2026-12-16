@@ -35,6 +35,7 @@ import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.std.Misc;
 import io.questdb.test.AbstractBootstrapTest;
 import io.questdb.test.TestServerMain;
+import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
@@ -43,6 +44,7 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Types;
 import java.util.Properties;
 
 import static io.questdb.test.cutlass.pgwire.BasePGTest.assertResultSet;
@@ -814,6 +816,78 @@ public class PgLimitBindVariablesTest extends AbstractBootstrapTest {
                 }
             }
         });
+    }
+
+    @Test
+    public void testUnstableFilterLimitBindVariable() throws Exception {
+        // One prepared statement with a WHERE on rnd_double() takes a LIMIT of each sign and NULL in turn: the last rows,
+        // the first rows and every row of the 20. A result set closed after one row leaves the statement to run again.
+        assertMemoryLeak(() -> {
+            try (final ServerMain serverMain = TestServerMain.createWithManualWalRun(getServerMainArgs())) {
+                serverMain.start();
+                final CairoEngine engine = serverMain.getEngine();
+                try (
+                        SqlExecutionContext executionContext = new SqlExecutionContextImpl(engine, 1)
+                                .with(AllowAllSecurityContext.INSTANCE, new BindVariableServiceImpl(engine.getConfiguration()))
+                ) {
+                    engine.execute(
+                            "CREATE TABLE t AS (SELECT x, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(20)) TIMESTAMP(ts) PARTITION BY DAY WAL",
+                            executionContext
+                    );
+                }
+                drainWalQueue(engine);
+                final String lastThree = "x[BIGINT]\n18\n19\n20\n";
+                final StringBuilder everyRow = new StringBuilder("x[BIGINT]\n");
+                for (int x = 1; x <= 20; x++) {
+                    everyRow.append(x).append('\n');
+                }
+                try (Connection connection = getConnection(serverMain)) {
+                    try (PreparedStatement explain = connection.prepareStatement("explain SELECT x FROM t WHERE rnd_double() < 2 LIMIT ?")) {
+                        explain.setLong(1, -3);
+                        try (ResultSet resultSet = explain.executeQuery()) {
+                            assertResultSet(
+                                    """
+                                            QUERY PLAN[VARCHAR]
+                                            Filter
+                                              limit: 3
+                                              filter: rnd_double()<2
+                                                PageFrame
+                                                    Row backward scan
+                                                    Frame backward scan on: t
+                                            """,
+                                    Misc.getThreadLocalSink(),
+                                    resultSet
+                            );
+                        }
+                    }
+                    try (PreparedStatement stmt = connection.prepareStatement("SELECT x FROM t WHERE rnd_double() < 2 LIMIT ?")) {
+                        assertLongLimit(stmt, -3L, lastThree);
+                        assertLongLimit(stmt, 3L, "x[BIGINT]\n1\n2\n3\n");
+                        assertLongLimit(stmt, null, everyRow.toString());
+                        assertLongLimit(stmt, -3L, lastThree);
+                        stmt.clearParameters();
+                        stmt.setLong(1, -3);
+                        try (ResultSet resultSet = stmt.executeQuery()) {
+                            Assert.assertTrue(resultSet.next());
+                            Assert.assertEquals(18, resultSet.getLong(1));
+                        }
+                        assertLongLimit(stmt, -3L, lastThree);
+                    }
+                }
+            }
+        });
+    }
+
+    private static void assertLongLimit(PreparedStatement stmt, Long limit, String expected) throws SQLException {
+        stmt.clearParameters();
+        if (limit == null) {
+            stmt.setNull(1, Types.BIGINT);
+        } else {
+            stmt.setLong(1, limit);
+        }
+        try (final ResultSet resultSet = stmt.executeQuery()) {
+            assertResultSet(expected, Misc.getThreadLocalSink(), resultSet);
+        }
     }
 
     private static void assertLo(PreparedStatement stmt, int limitLo, String expected) throws SQLException {

@@ -145,6 +145,14 @@ class WaitWalFunction extends BooleanFunction implements Function {
         return true;
     }
 
+    // getBool() returns true for every record or throws; the wait is a side effect, not part
+    // of the value. A filter on this function therefore keeps the parallel filter, which
+    // isNonDeterministic() alone would deny it through isStableWithinExecution().
+    @Override
+    public boolean isStableWithinCursor() {
+        return true;
+    }
+
     @Override
     public void toPlan(PlanSink sink) {
         sink.val("wait_wal_table(").val(tableName);

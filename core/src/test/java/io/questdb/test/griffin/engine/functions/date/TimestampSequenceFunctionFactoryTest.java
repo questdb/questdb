@@ -25,6 +25,7 @@
 package io.questdb.test.griffin.engine.functions.date;
 
 import io.questdb.std.datetime.nanotime.StationaryNanosClock;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.StationaryMicrosClock;
 import org.junit.BeforeClass;
@@ -110,6 +111,87 @@ public class TimestampSequenceFunctionFactoryTest extends AbstractCairoTest {
                 .noRandomAccess()
                 .expectSize()
                 .returns(expected);
+    }
+
+    @Test
+    public void testNestedInMultiArgFunctionJoinSides() throws Exception {
+        // A projection nesting timestamp_sequence() in a function of several arguments cannot be evaluated out of
+        // sequence either, so the joins treat it as they treat the bare sequence: SPLICE JOIN rejects it, and ASOF
+        // JOIN reads its rows in sequence and matches each row of m with the row of the same timestamp. The server
+        // memoizes the projection, so each row reads the sequence once.
+        allowFunctionMemoization();
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x, timestamp_sequence(0, 10) ts FROM long_sequence(5)) TIMESTAMP(ts) PARTITION BY DAY");
+            final String bare = "(SELECT * FROM (SELECT x, timestamp_sequence(0, 10) ts FROM long_sequence(5)) TIMESTAMP(ts))";
+            final String nested = "(SELECT * FROM (SELECT x, coalesce(timestamp_sequence(0, 10), 0::TIMESTAMP, 0::TIMESTAMP) ts FROM long_sequence(5)) TIMESTAMP(ts))";
+            assertExceptionNoLeakCheck("SELECT * FROM m SPLICE JOIN " + bare + " b", 16, "right side of splice join doesn't support random access");
+            assertExceptionNoLeakCheck("SELECT * FROM m SPLICE JOIN " + nested + " b", 16, "right side of splice join doesn't support random access");
+            assertQuery("SELECT * FROM m ASOF JOIN " + nested + " b")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .inferRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            x\tts\tx1\tts1
+                            1\t1970-01-01T00:00:00.000000Z\t1\t1970-01-01T00:00:00.000000Z
+                            2\t1970-01-01T00:00:00.000010Z\t2\t1970-01-01T00:00:00.000010Z
+                            3\t1970-01-01T00:00:00.000020Z\t3\t1970-01-01T00:00:00.000020Z
+                            4\t1970-01-01T00:00:00.000030Z\t4\t1970-01-01T00:00:00.000030Z
+                            5\t1970-01-01T00:00:00.000040Z\t5\t1970-01-01T00:00:00.000040Z
+                            """);
+            assertSqlCursors("SELECT * FROM m ASOF JOIN " + bare + " b", "SELECT * FROM m ASOF JOIN " + nested + " b");
+        });
+    }
+
+    @Test
+    public void testNestedInMultiArgFunctionKeepsSequence() throws Exception {
+        // timestamp_sequence(0, 10) returns (x - 1) * 10 us on its x-th call. Nested in coalesce(), CASE, concat() or
+        // an IN list, functions of several arguments, it still cannot be evaluated out of sequence, so the projection
+        // reports no random access and ORDER BY x DESC copies the values in the order the projection computed them.
+        // The server memoizes the projection, so each row reads the sequence once.
+        allowFunctionMemoization();
+        assertMemoryLeak(() -> {
+            final String timestamps = """
+                    x\tt
+                    5\t1970-01-01T00:00:00.000040Z
+                    4\t1970-01-01T00:00:00.000030Z
+                    3\t1970-01-01T00:00:00.000020Z
+                    2\t1970-01-01T00:00:00.000010Z
+                    1\t1970-01-01T00:00:00.000000Z
+                    """;
+            final String[][] projections = {
+                    {"coalesce(timestamp_sequence(0, 10), 0::TIMESTAMP, 0::TIMESTAMP)", timestamps},
+                    {"CASE WHEN x > 0 THEN timestamp_sequence(0, 10) END", timestamps},
+                    {"concat(timestamp_sequence(0, 10)::STRING, '', '')", timestamps},
+                    // 20 us is the value of the third call only
+                    {"20::TIMESTAMP IN (timestamp_sequence(0, 10), 0::TIMESTAMP)", "x\tt\n5\tfalse\n4\tfalse\n3\ttrue\n2\tfalse\n1\tfalse\n"},
+            };
+            for (String[] projection : projections) {
+                final String inner = "SELECT x, " + projection[0] + " t FROM long_sequence(5)";
+                final String descending = projection[1];
+                final StringSink ascending = new StringSink();
+                final String[] lines = descending.split("\n");
+                ascending.put(lines[0]).put('\n');
+                for (int i = lines.length - 1; i > 0; i--) {
+                    ascending.put(lines[i]).put('\n');
+                }
+                assertQuery(inner)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(ascending);
+                assertQuery("SELECT * FROM (" + inner + ") ORDER BY x DESC")
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns(descending);
+            }
+            // a function of several arguments over arguments that can be evaluated out of sequence still can
+            assertQuery("SELECT x, coalesce(x, 1, 2) c FROM long_sequence(3)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("x\tc\n1\t1\n2\t2\n3\t3\n");
+        });
     }
 
     @Test

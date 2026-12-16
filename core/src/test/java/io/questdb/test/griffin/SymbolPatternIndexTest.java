@@ -2077,8 +2077,8 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     .withPlanContaining("limit: 3", "Row backward scan")
                     .withPlanNotContaining("AdaptiveSymbolPattern")
                     .returns("sym\tv\nab\t3\nac\t6\nad\t8\n");
+            // a NULL LIMIT is no limit: it reads the pattern scan once, and its size is the scan's, unknown
             assertQuery("SELECT sym, v FROM t WHERE sym LIKE 'a%' LIMIT null::long")
-                    .expectSize()
                     .withPlanContaining("AdaptiveSymbolPattern")
                     .returns("sym\tv\naa\t1\nab\t3\nac\t6\nad\t8\n");
             assertQuery("SELECT sym, v FROM t WHERE sym LIKE 'a%' ORDER BY ts DESC LIMIT -2")

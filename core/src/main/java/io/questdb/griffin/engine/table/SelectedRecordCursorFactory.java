@@ -279,6 +279,12 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
         return base.supportsConcurrentTimeFrameCursor();
     }
 
+    // getPageFrameCursor() passes the order to the base and projects each frame
+    @Override
+    public boolean supportsNegativeLimitPageFrame() {
+        return base.supportsNegativeLimitPageFrame();
+    }
+
     @Override
     public boolean supportsPageFrameCursor() {
         return base.supportsPageFrameCursor();

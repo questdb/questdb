@@ -604,9 +604,11 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
      * computes last-N via size + skip over the ascending merge.
      * <p>
      * Delegates the backup test to {@link #supportsPageFrameCursor()} rather than repeating
-     * it. The one caller consults this only after that method has already answered true, so a
-     * separate {@code backup == null} term here could never decide anything on its own.
+     * it. Both callers, the parallel filter and the serial filter that takes a negative LIMIT
+     * itself, consult this only after that method has already answered true, so a separate
+     * {@code backup == null} term here could never decide anything on its own.
      */
+    @Override
     public boolean supportsNegativeLimitPageFrame() {
         return supportsPageFrameCursor() && singleKeyPageFrameCursor != null;
     }

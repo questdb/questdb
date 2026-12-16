@@ -24,13 +24,15 @@
 
 package io.questdb.test.griffin.engine.functions.geo;
 
+import io.questdb.PropertyKey;
 import io.questdb.mp.WorkerPool;
-import io.questdb.test.AbstractCairoTest;
+import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Test;
 
-public class WithinRadiusFunctionFactoryTest extends AbstractCairoTest {
+public class WithinRadiusFunctionFactoryTest extends AbstractSpatialFilterTest {
 
     @Test
     public void testConstantNegativeRadius() throws Exception {
@@ -486,5 +488,187 @@ public class WithinRadiusFunctionFactoryTest extends AbstractCairoTest {
                             d1\ts2
                             """);
         });
+    }
+
+    @Test
+    public void testBindVariableValueClasses() throws Exception {
+        // Each bound of within_radius() takes every class of value as a bind variable in a parallel filter, as a
+        // constant, which the factory folds into the function of a constant circle or into false, and as a column the
+        // function reads per row, and all three return the same points. The circle has center (0, 0) and radius 5
+        // unless a case says otherwise. A NaN or negative radius and a NaN center hold no point. A radius of 0.0, -0.0
+        // or the smallest positive DOUBLE, whose square underflows to 0.0, holds only the points at the center, +0.0
+        // and -0.0 alike. An infinite radius, which only a bind variable or a column passes on, and the largest finite
+        // one, whose square overflows, hold every point without a NULL, and an INT or LONG bind variable reaches the
+        // function as the DOUBLE it casts to, NULL as NaN.
+        runWithPool((compiler, ctx) -> {
+            execute(compiler, "CREATE TABLE pts (id INT, x DOUBLE, y DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", ctx);
+            execute(
+                    compiler,
+                    """
+                            INSERT INTO pts VALUES
+                                (1, 0.0, 0.0, 0), (2, -0.0, 0.0, 1), (3, 3.0, 4.0, 2), (4, -3.0, -4.0, 3), (5, 6.0, 8.0, 4),
+                                (6, NULL, 0.0, 5), (7, 0.0, NULL, 6), (8, 30.0, 40.0, 7)
+                            """,
+                    ctx
+            );
+            execute(compiler, "CREATE TABLE bnd (b0 DOUBLE, b1 DOUBLE, b2 DOUBLE)", ctx);
+            final String[] point = {"x", "y"};
+            final Bound zero = Bound.ofDouble(0.0, "0.0");
+            final Bound nan = Bound.ofDouble(Double.NaN, "NaN");
+            final Bound five = Bound.ofDouble(5.0, "5.0");
+            // the base circle, and a wider one whose boundary passes through (6, 8)
+            assertValueClass(compiler, ctx, "within_radius", point, new Bound[]{zero, zero, five}, 1, 2, 3, 4);
+            assertValueClass(compiler, ctx, "within_radius", point, new Bound[]{zero, zero, Bound.ofDouble(10.0, "10.0")}, 1, 2, 3, 4, 5);
+            // a NaN center or radius and a negative radius
+            assertValueClass(compiler, ctx, "within_radius", point, new Bound[]{nan, zero, five});
+            assertValueClass(compiler, ctx, "within_radius", point, new Bound[]{zero, nan, five});
+            assertValueClass(compiler, ctx, "within_radius", point, new Bound[]{zero, zero, nan});
+            assertValueClass(compiler, ctx, "within_radius", point, new Bound[]{zero, zero, Bound.ofDouble(-1.0, "-1.0")});
+            // zero radii
+            assertValueClass(compiler, ctx, "within_radius", point, new Bound[]{zero, zero, zero}, 1, 2);
+            assertValueClass(compiler, ctx, "within_radius", point, new Bound[]{zero, zero, Bound.ofDouble(-0.0, "-0.0")}, 1, 2);
+            assertValueClass(compiler, ctx, "within_radius", point, new Bound[]{zero, zero, Bound.ofDouble(Double.MIN_VALUE, "4.9E-324")}, 1, 2);
+            assertValueClass(
+                    compiler, ctx, "within_radius", point,
+                    new Bound[]{Bound.ofDouble(30.0, "30.0"), Bound.ofDouble(40.0, "40.0"), zero},
+                    8
+            );
+            // infinite and the largest finite radii; a constant infinite radius folds the call into false, as
+            // Numbers.isNull() takes an infinity for NULL, so only the bind variable and the column read it as a radius
+            assertRuntimeValueClass(
+                    compiler, ctx, "within_radius", point,
+                    new Bound[]{zero, zero, Bound.ofDouble(Double.POSITIVE_INFINITY, "'Infinity'::DOUBLE")},
+                    1, 2, 3, 4, 5, 8
+            );
+            assertValueClass(
+                    compiler, ctx, "within_radius", point,
+                    new Bound[]{zero, zero, Bound.ofDouble(Double.MAX_VALUE, "1.7976931348623157E308")},
+                    1, 2, 3, 4, 5, 8
+            );
+            // INT and LONG bind variables: NULL and the largest value
+            assertValueClass(compiler, ctx, "within_radius", point, new Bound[]{Bound.ofInt(Numbers.INT_NULL, "NULL::INT"), zero, five});
+            assertValueClass(compiler, ctx, "within_radius", point, new Bound[]{zero, zero, Bound.ofInt(Integer.MAX_VALUE, "2_147_483_647")}, 1, 2, 3, 4, 5, 8);
+            assertValueClass(compiler, ctx, "within_radius", point, new Bound[]{zero, zero, Bound.ofLong(Numbers.LONG_NULL, "NULL::LONG")});
+            assertValueClass(
+                    compiler, ctx, "within_radius", point,
+                    new Bound[]{zero, zero, Bound.ofLong(Long.MAX_VALUE, "9_223_372_036_854_775_807")},
+                    1, 2, 3, 4, 5, 8
+            );
+        });
+    }
+
+    @Test
+    public void testIsStableWithinCursor() throws Exception {
+        // within_radius() reads only its arguments and constants and hands the state of its arguments to the worker
+        // clones, so it is as stable within a cursor as its arguments. Bind variables, now(), an expression over them
+        // and a CASE over a sub-query keep it stable, and rnd_double(), sysdate(), systimestamp() and
+        // timestamp_shuffle() in any argument make it unstable, for the function of a constant circle and the general
+        // one. A bind variable and now() change between executions, and the function does not combine the stability
+        // of its arguments within an execution, so it is unstable within an execution as before.
+        assertMemoryLeak(() -> {
+            createStabilityTables();
+            final String subQuery = "CASE WHEN k IN (SELECT DISTINCT k FROM dim WHERE grp > 0) THEN 50.0 ELSE 0.0 END";
+            final String constRadius = "$ConstRadiusGeoWithinRadiusFunction";
+            final String generalRadius = "$GeoWithinRadiusFunction";
+            // the filter, the end of the name of the class at its root, then whether it is stable within a cursor and,
+            // unless null, within an execution
+            final ObjList<Object[]> cases = new ObjList<>();
+            cases.add(new Object[]{"within_radius(x, y, $1, $2, $3)", generalRadius, true, false});
+            cases.add(new Object[]{"within_radius($1, y, 0.0, 0.0, 50.0)", constRadius, true, false});
+            cases.add(new Object[]{"within_radius(x, $2, 0.0, 0.0, 50.0)", constRadius, true, false});
+            cases.add(new Object[]{"within_radius($1, y, x, 0.0, 50.0)", generalRadius, true, false});
+            cases.add(new Object[]{"within_radius(x, $2, x, 0.0, 50.0)", generalRadius, true, false});
+            cases.add(new Object[]{"within_radius(x, y, $1, 0.0, 50.0)", generalRadius, true, false});
+            cases.add(new Object[]{"within_radius(x, y, 0.0, $2, 50.0)", generalRadius, true, false});
+            cases.add(new Object[]{"within_radius(x, y, 0.0, 0.0, $3)", generalRadius, true, false});
+            cases.add(new Object[]{"within_radius(x, y, 0.0, 0.0, now()::LONG * 0.0 + 50.0)", generalRadius, true, false});
+            cases.add(new Object[]{"within_radius(now()::LONG * 0.0 + x, y, 0.0, 0.0, 50.0)", constRadius, true, false});
+            cases.add(new Object[]{"within_radius(x, y, $1 + 0.0, $2, $3)", generalRadius, true, false});
+            cases.add(new Object[]{"within_radius(x, y, 0.0, 0.0, " + subQuery + ')', generalRadius, true, null});
+            cases.add(new Object[]{"within_radius(" + subQuery + ", y, 0.0, 0.0, 50.0)", constRadius, true, null});
+            cases.add(new Object[]{"within_radius(x, y, 0.0, 0.0, 50.0)", constRadius, true, true});
+            cases.add(new Object[]{"within_radius(x, y, x, y, 50.0)", generalRadius, true, true});
+            cases.add(new Object[]{"within_radius(x, y, $1, $2, $3) AND k = 'A'", "$AndBooleanFunction", true, false});
+            // an unstable argument in each position
+            cases.add(new Object[]{"within_radius(rnd_double(), y, 0.0, 0.0, 50.0)", constRadius, false, false});
+            cases.add(new Object[]{"within_radius(x, rnd_double(), 0.0, 0.0, 50.0)", constRadius, false, false});
+            cases.add(new Object[]{"within_radius(rnd_double(), y, $1, $2, $3)", generalRadius, false, false});
+            cases.add(new Object[]{"within_radius(x, rnd_double(), $1, $2, $3)", generalRadius, false, false});
+            cases.add(new Object[]{"within_radius(x, y, rnd_double(), $2, $3)", generalRadius, false, false});
+            cases.add(new Object[]{"within_radius(x, y, $1, rnd_double(), $3)", generalRadius, false, false});
+            cases.add(new Object[]{"within_radius(x, y, $1, $2, rnd_double())", generalRadius, false, false});
+            cases.add(new Object[]{"within_radius(x, y, 0.0, 0.0, sysdate()::LONG * 0.0 + 50.0)", generalRadius, false, false});
+            cases.add(new Object[]{"within_radius(x, y, 0.0, 0.0, systimestamp()::LONG * 0.0 + 50.0)", generalRadius, false, false});
+            cases.add(new Object[]{
+                    "within_radius(x, y, 0.0, 0.0, timestamp_shuffle('2024-01-01', '2024-01-02')::LONG * 0.0 + 50.0)",
+                    generalRadius,
+                    false,
+                    false
+            });
+            cases.add(new Object[]{"within_radius(x, y, CASE WHEN rnd_double() < 0.5 THEN 0.0 ELSE 1.0 END, 0.0, 50.0)", generalRadius, false, false});
+            cases.add(new Object[]{"within_radius(x, y, $1, $2, $3) AND rnd_double() < 2", "$AndBooleanFunction", false, false});
+            bindVariableService.clear();
+            bindVariableService.setDouble(0, -10.0);
+            bindVariableService.setDouble(1, -20.0);
+            bindVariableService.setDouble(2, 30.0);
+            assertFilterStability(cases);
+            bindVariableService.clear();
+        });
+    }
+
+    @Test
+    public void testOfferStateToOtherClass() throws Exception {
+        // A worker clone is compiled from the expression of its owner, so it is an instance of the owner's class. A
+        // within_radius() of the other class, the function of a constant circle or the general one, takes no state
+        // from it and runs its own sub-query when it inits; one of the same class from another compile inherits the
+        // result.
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            createDonationTables();
+            bindVariableService.clear();
+            bindVariableService.setDouble(0, 0.0);
+            final String drifting = "CASE WHEN ts > (SELECT test_timestamp_drift(ts) FROM src2) THEN x ELSE 1000.0 END";
+            final String constRadius = "SELECT * FROM points WHERE within_radius(" + drifting + ", y, 0.0, 0.0, 50.0)";
+            final String generalRadius = "SELECT * FROM points WHERE within_radius(" + drifting + ", y, $1, 0.0, 50.0)";
+            final String constClass = "$ConstRadiusGeoWithinRadiusFunction";
+            final String generalClass = "$GeoWithinRadiusFunction";
+            assertOfferStateTo(generalRadius, generalClass, constRadius, constClass, 2);
+            assertOfferStateTo(constRadius, constClass, generalRadius, generalClass, 2);
+            assertOfferStateTo(constRadius, constClass, constRadius, constClass, 1);
+            assertOfferStateTo(generalRadius, generalClass, generalRadius, generalClass, 1);
+            bindVariableService.clear();
+        });
+    }
+
+    @Test
+    public void testWorkerClonesShareSubQueryArgument() throws Exception {
+        // A sub-query inside any argument of within_radius() runs once per execution, on the query thread, and every
+        // worker clone of the filter reads its result, as the function hands the state of each argument to the clone
+        // of that argument. test_worker_clone() makes the filter not thread-safe, so each of the four workers filters
+        // with a clone, and checks the answer of each clone against the plain comparisons. The drifting sub-query
+        // returns a later bound on every run, so a clone that ran it would disagree. A constant center and radius give
+        // the function of a constant circle, and a center bound to $2 the general one.
+        runWithPool((compiler, ctx) -> {
+            createPoints(compiler, ctx);
+            final ObjList<DriftingArgumentCase> cases = new ObjList<>();
+            // as x or y, rows up to the bound read 1000.0, outside the circle
+            cases.add(new DriftingArgumentCase(0.0, drifting("p.x", "1000.0"), "p.y", "0.0", "0.0", "50.0"));
+            cases.add(new DriftingArgumentCase(0.0, "p.x", drifting("p.y", "1000.0"), "0.0", "0.0", "50.0"));
+            cases.add(new DriftingArgumentCase(0.0, drifting("p.x", "1000.0"), "p.y", "0.0", "$2", "50.0"));
+            cases.add(new DriftingArgumentCase(0.0, "p.x", drifting("p.y", "1000.0"), "0.0", "$2", "50.0"));
+            // as the center, rows up to the bound read a center far from every point; as the radius, a negative one
+            cases.add(new DriftingArgumentCase(0.0, "p.x", "p.y", drifting("0.0", "1000.0"), "$2", "50.0"));
+            cases.add(new DriftingArgumentCase(0.0, "p.x", "p.y", "$2", drifting("0.0", "1000.0"), "50.0"));
+            cases.add(new DriftingArgumentCase(0.0, "p.x", "p.y", "0.0", "$2", drifting("50.0", "-1.0")));
+            assertWorkerClonesShareDriftingArgument(compiler, ctx, "within_radius", cases, WithinRadiusFunctionFactoryTest::circlePredicate);
+        });
+    }
+
+    // within_radius(x, y, centerX, centerY, radius) as plain comparisons: a radius that is not negative, and a squared
+    // distance from the center within its square
+    private static String circlePredicate(String[] args) {
+        final String dx = "((" + args[0] + ") - (" + args[2] + "))";
+        final String dy = "((" + args[1] + ") - (" + args[3] + "))";
+        return '(' + args[4] + ") >= 0 AND " + dx + " * " + dx + " + " + dy + " * " + dy + " <= (" + args[4] + ") * (" + args[4] + ')';
     }
 }

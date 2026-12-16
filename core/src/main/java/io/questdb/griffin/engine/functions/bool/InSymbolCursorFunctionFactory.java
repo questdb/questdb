@@ -176,6 +176,13 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
             }
         }
 
+        // init() runs the sub-query once per cursor and offerStateTo() hands its set to the per-worker clones,
+        // which never run it, so only the value argument decides
+        @Override
+        public boolean isStableWithinCursor() {
+            return valueArg.isStableWithinCursor();
+        }
+
         @Override
         public boolean isThreadSafe() {
             return valueArg.isThreadSafe();
@@ -274,6 +281,13 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
                     }
                 }
             }
+        }
+
+        // init() runs the sub-query once per cursor and offerStateTo() hands its keys to the per-worker clones,
+        // which never run it, so only the value argument decides
+        @Override
+        public boolean isStableWithinCursor() {
+            return valueArg.isStableWithinCursor();
         }
 
         @Override
