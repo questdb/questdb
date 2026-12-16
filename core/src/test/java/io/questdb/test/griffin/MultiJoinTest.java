@@ -1285,16 +1285,17 @@ public class MultiJoinTest extends AbstractCairoTest {
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: b
-                                        Filter filter: c.k=null
-                                            Hash Right Outer Join Light
-                                              condition: d.k=c.k
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: c
-                                                Hash
+                                        Materialize
+                                            Filter filter: c.k=null
+                                                Hash Right Outer Join Light
+                                                  condition: d.k=c.k
                                                     PageFrame
                                                         Row forward scan
-                                                        Frame forward scan on: d
+                                                        Frame forward scan on: c
+                                                    Hash
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: d
                             """,
                     """
                             ak	bk	ck	dk
