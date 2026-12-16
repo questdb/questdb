@@ -30,6 +30,7 @@ import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.pool.PoolListener;
@@ -63,6 +64,7 @@ import io.questdb.std.CharSequenceIntHashMap;
 import io.questdb.std.CharSequenceObjHashMap;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.Misc;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
@@ -349,6 +351,50 @@ public class LineTcpReceiverTest extends AbstractLineTcpReceiverTest {
                 truncateThread.interrupt();
             }
         });
+    }
+
+    @Test
+    public void testCreateTableBusyPastSpinLockTimeoutFailsLine() throws Exception {
+        // Another process holds the lock of the new table's directory. Once CREATE gives up, the line fails like
+        // any table that cannot be created, and the only IO worker moves on to the connection's next line. A new
+        // WAL table gets a directory of its own, so the test takes a non-WAL one, whose directory it can lock.
+        node1.setProperty(PropertyKey.CAIRO_WAL_ENABLED_DEFAULT, false);
+        spinLockTimeout = 100;
+        runInContext((_) -> {
+            final FilesFacade ff = configuration.getFilesFacade();
+            try (Path lockPath = new Path()) {
+                lockPath.of(configuration.getDbRoot()).concat(TableUtils.getTableDir(configuration.mangleTableDirNames(), "busy", 0, false));
+                final long lockFd = TableUtils.lock(ff, TableUtils.lockName(lockPath));
+                Assert.assertTrue(lockFd > -1);
+                try {
+                    send(WAIT_ENGINE_TABLE_RELEASE, () -> {
+                        try (Socket socket = newSocket()) {
+                            sendToSocket(socket, "busy x=1i\nother x=2i\n");
+                            socket.halfCloseAndAwaitServerClose(30_000);
+                        }
+                    }, "other");
+                } finally {
+                    ff.close(lockFd);
+                }
+            }
+            Assert.assertNull(engine.getTableTokenIfExists("busy"));
+            assertQuery("SELECT x FROM other")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x
+                            2
+                            """);
+
+            sendLinger("busy x=3i\n", "busy");
+            assertQuery("SELECT x FROM busy")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x
+                            3
+                            """);
+        }, false, 250);
     }
 
     @Test
