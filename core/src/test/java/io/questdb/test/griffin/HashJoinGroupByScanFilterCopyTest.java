@@ -326,7 +326,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .assertsPlan(OUTER_COUNT_PLAN.formatted(
                                 "(t0.ts>=$0::string and $1::int>=t0.v)",
-                                "((ts>=$0::string unless (null>=$0::string and $1::int>=null)) and ($1::int>=v unless (null>=$0::string and $1::int>=null)))"
+                                "((ts>=$0::string and $1::int>=v) unless (null>=$0::string and $1::int>=null))"
                         ));
                 assertQuery(residualSql)
                         .withContext(context)
@@ -410,7 +410,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .assertsPlan(OUTER_COUNT_PLAN.replace("t0", "t3").formatted(
                                 "(t3.ts>=$0::string and $1::string>=t3.ts)",
-                                "((ts>=$0::string unless (null>=$0::string and $1::string>=null)) and ($1::string>=ts unless (null>=$0::string and $1::string>=null)))"
+                                "((ts>=$0::string and $1::string>=ts) unless (null>=$0::string and $1::string>=null))"
                         ));
                 assertQuery(plainSql)
                         .withContext(context)

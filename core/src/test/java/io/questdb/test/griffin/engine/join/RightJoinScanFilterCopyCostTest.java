@@ -49,8 +49,11 @@ import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
+import io.questdb.test.tools.BindVariableTestSetter;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.Arrays;
 
 /**
  * Verifies where the WHERE clause over a RIGHT or FULL join runs. A conjunct that rejects the row of NULLs reduces the
@@ -4115,6 +4118,479 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testGuardedCopyBindsLinearlyInItsConjuncts() throws Exception {
+        assertMemoryLeak(() -> {
+            final StringBuilder ddl = new StringBuilder("CREATE TABLE t (k INT");
+            for (int i = 1; i <= 32; i++) {
+                ddl.append(", v").append(i).append(" INT");
+            }
+            execute(ddl.append(')').toString());
+            bindVariableService.clear();
+            for (int i = 1; i <= 32; i++) {
+                bindVariableService.setInt(i - 1, i);
+            }
+            final String[] froms = {
+                    "t a %s JOIN t b ON a.k = b.k",
+                    "t a %1$s JOIN t b ON a.k = b.k %1$s JOIN t c ON b.k = c.k",
+                    "(SELECT * FROM t) a %s JOIN t b ON a.k = b.k",
+            };
+            // the filter over the join, its copy into the input, the guard, the guard's evaluation and the filtered
+            // read each bind at most what the INNER spelling binds; the chain also copies the filter after the step
+            // that NULL-extends the input before the last step, and places it
+            final int[] innerShares = {5, 7, 5};
+            final int[] widths = {1, 2, 4, 8, 16, 32};
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                for (int f = 0; f < froms.length; f++) {
+                    final String from = froms[f];
+                    final int[] outer = new int[widths.length];
+                    final int[] inner = new int[widths.length];
+                    for (int i = 0; i < widths.length; i++) {
+                        outer[i] = boundFunctionCount(compiler, guardWidthSql(from.formatted("RIGHT"), widths[i]));
+                        inner[i] = boundFunctionCount(compiler, guardWidthSql(from.formatted("INNER"), widths[i]));
+                    }
+                    final String counts = from + " RIGHT " + Arrays.toString(outer) + " INNER " + Arrays.toString(inner);
+                    for (int i = 3; i < widths.length; i++) {
+                        Assert.assertEquals(counts, 2 * (outer[i - 1] - outer[i - 2]), outer[i] - outer[i - 1]);
+                    }
+                    for (int i = 0; i < widths.length; i++) {
+                        Assert.assertTrue(counts, outer[i] <= innerShares[f] * (inner[i] + 1));
+                    }
+                }
+            }
+
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            bindVariableService.setInt(1, 2);
+            assertQuery(guardWidthSql(froms[0].formatted("RIGHT"), 2))
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                Filter filter: (a.v1=$0::int and a.v2=$1::int)
+                                    Hash Right Outer Join Light
+                                      condition: b.k=a.k
+                                        Conditional Filter guard: (null=$0::int and null=$1::int)
+                                            %s workers: 1
+                                              filter: (v1=$0::int and v2=$1::int)
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
+                            """.formatted(EXPECTED_ASYNC_FILTER));
+
+            bindVariableService.clear();
+            for (int i = 1; i <= 32; i++) {
+                bindVariableService.setInt(i - 1, i);
+            }
+            final String widePlan = explainPlan(guardWidthSql(froms[0].formatted("RIGHT"), 32));
+            Assert.assertEquals(widePlan, 1, countOccurrences(widePlan, "Conditional Filter"));
+            Assert.assertEquals(widePlan, 0, countOccurrences(widePlan, " unless "));
+            for (int i = 1; i <= 32; i++) {
+                Assert.assertEquals(widePlan, 1, countOccurrences(widePlan, "null=$" + (i - 1) + "::int"));
+                Assert.assertEquals(widePlan, 2, countOccurrences(widePlan, "v" + i + "=$" + (i - 1) + "::int"));
+            }
+        });
+    }
+
+    @Test
+    public void testGuardedConjunctsHoistAndSubstituteApart() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, v1 INT)");
+            execute("INSERT INTO t VALUES (1, 1), (2, 2), (3, NULL), (4, 1)");
+            execute("CREATE TABLE u (k INT, w1 INT)");
+            execute("INSERT INTO u VALUES (1, 1), (2, 2), (3, NULL), (5, 1)");
+            execute("CREATE TABLE c (k INT, z1 INT)");
+            execute("INSERT INTO c VALUES (1, 1), (2, 0), (3, NULL), (4, 1)");
+            execute("CREATE TABLE b (k INT)");
+            execute("INSERT INTO b VALUES (1), (2), (3), (4), (5), (6)");
+            // now() makes the guard a value of the execution that reads no bind variable, so the inner join places the
+            // conjuncts under it: the one over the key of t moves into u in its substitute, the others go to the steps
+            // that join the last input they read
+            final String sql = "SELECT b.k bk, a.tk ak FROM (SELECT t.k tk, t.v1, u.w1, c.z1 FROM t JOIN u ON t.k = u.k JOIN c ON u.k = c.k) a"
+                    + " RIGHT JOIN b ON a.tk = b.k WHERE (a.v1 + a.z1 = 2 OR now() = 0::timestamp)"
+                    + " AND (a.v1 + a.w1 = 2 OR now() = 0::timestamp) AND (a.tk + a.w1 = 2 OR now() = 0::timestamp) ORDER BY bk, ak";
+            final String plan = explainPlan(sql);
+            final String epoch = "1970-01-01T00:00:00.000000Z=now()";
+            final String guard = "(" + epoch + " and " + epoch + " and " + epoch + ")";
+            final int stepC = plan.indexOf("condition: c.k=u.k");
+            final int stepU = plan.indexOf("condition: u.k=t.k");
+            Assert.assertTrue(plan, stepC >= 0 && stepU > stepC);
+            final String overC = "Filter filter: ((t.v1+c.z1=2 or " + epoch + ") unless " + guard + ")";
+            final String overU = "Filter filter: ((t.v1+u.w1=2 or " + epoch + ") unless " + guard + ")";
+            Assert.assertTrue(plan, plan.indexOf(overC) >= 0 && plan.indexOf(overC) < stepC);
+            Assert.assertTrue(plan, plan.indexOf(overU) > stepC && plan.indexOf(overU) < stepU);
+            Assert.assertEquals(plan, 1, countOccurrences(plan, "Conditional Filter guard: " + guard));
+            Assert.assertTrue(plan, plan.substring(stepU).contains("filter: (k+w1=2 or " + epoch + ")"));
+            Assert.assertEquals(plan, 3, countOccurrences(plan, " unless ") + countOccurrences(plan, "Conditional Filter"));
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .returns("""
+                            bk\tak
+                            1\t1
+                            """);
+            assertMatchesReference(sql, "SELECT bk, ak FROM (SELECT b.k bk, a.tk ak, a.tk, a.v1, a.w1, a.z1 FROM"
+                    + " (SELECT t.k tk, t.v1, u.w1, c.z1 FROM t JOIN u ON t.k = u.k JOIN c ON u.k = c.k) a RIGHT JOIN b ON a.tk = b.k"
+                    + " LIMIT 1_000_000_000) a WHERE (a.v1 + a.z1 = 2 OR now() = 0::timestamp)"
+                    + " AND (a.v1 + a.w1 = 2 OR now() = 0::timestamp) AND (a.tk + a.w1 = 2 OR now() = 0::timestamp) ORDER BY bk, ak");
+        });
+    }
+
+    @Test
+    public void testGuardedConjunctsMoveApartWhereTheirReadsDo() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, v1 INT, v2 INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    (1, 1, 10, '2024-01-01T00:00:00.000000Z'),
+                    (2, 2, 20, '2024-01-02T00:00:00.000000Z'),
+                    (3, NULL, NULL, '2024-01-03T00:00:00.000000Z'),
+                    (4, 1, 10, '2024-01-04T00:00:00.000000Z')
+                    """);
+            execute("CREATE TABLE u (k INT, w1 INT, w2 INT)");
+            execute("INSERT INTO u VALUES (1, 1, 10), (2, 2, 20), (3, NULL, NULL), (5, 1, 10)");
+            execute("CREATE TABLE b (k INT)");
+            execute("INSERT INTO b VALUES (1), (2), (3), (4), (5), (6)");
+            final BindVariableTestSetter[] intBinds = {
+                    s -> {
+                        s.setInt(0, 1);
+                        s.setInt(1, 10);
+                        s.setInt(2, 1);
+                    },
+                    s -> {
+                        s.setInt(0, Numbers.INT_NULL);
+                        s.setInt(1, Numbers.INT_NULL);
+                        s.setInt(2, Numbers.INT_NULL);
+                    },
+                    s -> {
+                        s.setInt(0, Numbers.INT_NULL);
+                        s.setInt(1, Numbers.INT_NULL);
+                        s.setInt(2, 3);
+                    },
+                    s -> {
+                        s.setInt(0, 2);
+                        s.setInt(1, 1);
+                        s.setInt(2, 2);
+                    },
+            };
+
+            // the projection lets the conjuncts over k and v1 through, not the one over the shifted timestamp
+            final String offsetSql = "SELECT b.k bk, a.k ak FROM (SELECT k, v1, dateadd('h', 1, ts) AS ts1 FROM t) a"
+                    + " RIGHT JOIN b ON a.k = b.k WHERE a.v1 = $1 AND a.ts1 = $4 AND a.k = $3 ORDER BY bk, ak";
+            final String offsetRef = "SELECT bk, ak FROM (SELECT b.k bk, a.k ak, a.k, a.v1, a.ts1 FROM"
+                    + " (SELECT k, v1, dateadd('h', 1, ts) AS ts1 FROM t) a RIGHT JOIN b ON a.k = b.k LIMIT 1_000_000_000) a"
+                    + " WHERE a.v1 = $1 AND a.ts1 = $4 AND a.k = $3 ORDER BY bk, ak";
+            final BindVariableTestSetter[] offsetBinds = {
+                    s -> {
+                        intBinds[0].assignBindVariables(s);
+                        s.setTimestamp(3, 1_704_070_800_000_000L);
+                    },
+                    s -> {
+                        intBinds[1].assignBindVariables(s);
+                        s.setTimestamp(3, Numbers.LONG_NULL);
+                    },
+                    s -> {
+                        intBinds[2].assignBindVariables(s);
+                        s.setTimestamp(3, Numbers.LONG_NULL);
+                    },
+            };
+            offsetBinds[0].assignBindVariables(bindVariableService);
+            final String offsetPlan = explainPlan(offsetSql);
+            final String offsetAbove = offsetPlan.substring(offsetPlan.indexOf("Hash Right Outer Join"), offsetPlan.indexOf("VirtualRecord"));
+            Assert.assertTrue(offsetPlan, offsetAbove.contains("ts1") && offsetAbove.contains(" unless "));
+            Assert.assertFalse(offsetPlan, offsetAbove.contains("v1="));
+            Assert.assertTrue(offsetPlan, planFrom(offsetSql, "VirtualRecord").contains("((v1=$0::int and k=$2::int) unless "));
+            Assert.assertEquals(offsetPlan, 2, countOccurrences(offsetPlan, " unless "));
+            assertMatchesReferenceForBinds(offsetSql, offsetRef, offsetBinds);
+
+            // the cast keeps the timestamp in the scope of the projection, which lets the other conjuncts through
+            final String castSql = "SELECT b.k bk, a.k ak FROM (SELECT k, v1, ts::timestamp AS tn FROM t) a"
+                    + " RIGHT JOIN b ON a.k = b.k WHERE a.v1 = $1 AND a.tn >= $4 AND a.k = $3 ORDER BY bk, ak";
+            final String castRef = "SELECT bk, ak FROM (SELECT b.k bk, a.k ak, a.k, a.v1, a.tn FROM"
+                    + " (SELECT k, v1, ts::timestamp AS tn FROM t) a RIGHT JOIN b ON a.k = b.k LIMIT 1_000_000_000) a"
+                    + " WHERE a.v1 = $1 AND a.tn >= $4 AND a.k = $3 ORDER BY bk, ak";
+            offsetBinds[0].assignBindVariables(bindVariableService);
+            final String castPlan = explainPlan(castSql);
+            final String castAbove = castPlan.substring(castPlan.indexOf("Hash Right Outer Join"), castPlan.indexOf("VirtualRecord"));
+            Assert.assertTrue(castPlan, castAbove.contains("(tn>=$3::timestamp unless "));
+            Assert.assertFalse(castPlan, castAbove.contains("v1="));
+            Assert.assertTrue(castPlan, planFrom(castSql, "VirtualRecord").contains("((v1=$0::int and k=$2::int) unless "));
+            Assert.assertEquals(castPlan, 2, countOccurrences(castPlan, " unless "));
+            assertMatchesReferenceForBinds(castSql, castRef, offsetBinds);
+
+            // a keyed fill lets the conjuncts over its key through to the aggregate
+            final String fillSql = "SELECT b.k bk, a.k ak FROM (SELECT ts, k, sum(v1) s FROM t SAMPLE BY 1d FILL(NULL)) a"
+                    + " RIGHT JOIN b ON a.k = b.k WHERE a.k = $1 AND a.s = $2 AND a.k <> $3 ORDER BY bk, ak";
+            final String fillRef = "SELECT bk, ak FROM (SELECT b.k bk, a.k ak, a.k, a.s FROM"
+                    + " (SELECT ts, k, sum(v1) s FROM t SAMPLE BY 1d FILL(NULL)) a RIGHT JOIN b ON a.k = b.k LIMIT 1_000_000_000) a"
+                    + " WHERE a.k = $1 AND a.s = $2 AND a.k <> $3 ORDER BY bk, ak";
+            final BindVariableTestSetter[] fillBinds = {
+                    s -> {
+                        s.setInt(0, 1);
+                        s.setInt(1, 1);
+                        s.setInt(2, 5);
+                    },
+                    intBinds[1],
+                    s -> {
+                        s.setInt(0, 2);
+                        s.setInt(1, 2);
+                        s.setInt(2, 1);
+                    },
+            };
+            fillBinds[0].assignBindVariables(bindVariableService);
+            final String fillPlan = explainPlan(fillSql);
+            final String fillAbove = fillPlan.substring(fillPlan.indexOf("Hash Right Outer Join"), fillPlan.indexOf("Sample By Fill"));
+            Assert.assertTrue(fillPlan, fillAbove.contains("(s=$1::int unless "));
+            Assert.assertFalse(fillPlan, fillAbove.contains("k=$0"));
+            Assert.assertTrue(fillPlan, planFrom(fillSql, "Sample By Fill").contains("((k=$0::int and k!=$2::int) unless "));
+            Assert.assertEquals(fillPlan, 2, countOccurrences(fillPlan, " unless "));
+            assertQuery(fillSql)
+                    .noLeakCheck()
+                    .returns("""
+                            bk\tak
+                            1\t1
+                            """);
+            assertMatchesReferenceForBinds(fillSql, fillRef, fillBinds);
+
+            // grouping keys let the conjuncts over them through the aggregate
+            final String aggregateSql = "SELECT b.k bk, a.k ak FROM (SELECT k, v1, count() c FROM t GROUP BY k, v1) a"
+                    + " RIGHT JOIN b ON a.k = b.k WHERE a.v1 = $1 AND a.c = $2 AND a.k = $3 ORDER BY bk, ak";
+            final String aggregateRef = "SELECT bk, ak FROM (SELECT b.k bk, a.k ak, a.k, a.v1, a.c FROM"
+                    + " (SELECT k, v1, count() c FROM t GROUP BY k, v1) a RIGHT JOIN b ON a.k = b.k LIMIT 1_000_000_000) a"
+                    + " WHERE a.v1 = $1 AND a.c = $2 AND a.k = $3 ORDER BY bk, ak";
+            intBinds[0].assignBindVariables(bindVariableService);
+            final String aggregatePlan = explainPlan(aggregateSql);
+            final String aggregateAbove = aggregatePlan.substring(aggregatePlan.indexOf("Hash Right Outer Join"), aggregatePlan.indexOf("Group By"));
+            Assert.assertTrue(aggregatePlan, aggregateAbove.contains("(c=$1::int unless "));
+            Assert.assertTrue(aggregatePlan, planFrom(aggregateSql, "Group By").contains("((v1=$0::int and k=$2::int) unless "));
+            Assert.assertEquals(aggregatePlan, 2, countOccurrences(aggregatePlan, " unless "));
+            assertMatchesReferenceForBinds(aggregateSql, aggregateRef, intBinds);
+
+            // the conjuncts over the partition key go below the window, the others stay over what it computes
+            final String windowSql = "SELECT b.k bk, a.k ak FROM (SELECT k, v1, row_number() OVER (PARTITION BY k) rn FROM t) a"
+                    + " RIGHT JOIN b ON a.k = b.k WHERE a.v1 = $1 AND a.rn = $2 AND a.k = $3 ORDER BY bk, ak";
+            final String windowRef = "SELECT bk, ak FROM (SELECT b.k bk, a.k ak, a.k, a.v1, a.rn FROM"
+                    + " (SELECT k, v1, row_number() OVER (PARTITION BY k) rn FROM t) a RIGHT JOIN b ON a.k = b.k LIMIT 1_000_000_000) a"
+                    + " WHERE a.v1 = $1 AND a.rn = $2 AND a.k = $3 ORDER BY bk, ak";
+            intBinds[0].assignBindVariables(bindVariableService);
+            final String windowPlan = explainPlan(windowSql);
+            final String windowAbove = windowPlan.substring(windowPlan.indexOf("Hash Right Outer Join"), windowPlan.indexOf("Window"));
+            Assert.assertTrue(windowPlan, windowAbove.contains("((v1=$0::int and rn=$1::int) unless "));
+            Assert.assertTrue(windowPlan, planFrom(windowSql, "Window").contains("(k=$2::int unless "));
+            Assert.assertEquals(windowPlan, 2, countOccurrences(windowPlan, " unless "));
+            final BindVariableTestSetter[] windowBinds = {
+                    s -> {
+                        s.setInt(0, 1);
+                        s.setInt(1, 1);
+                        s.setInt(2, 1);
+                    },
+                    intBinds[1],
+                    intBinds[2],
+            };
+            assertMatchesReferenceForBinds(windowSql, windowRef, windowBinds);
+
+            // each input of the inner join takes the conjuncts that read it, under a guard of its own
+            final String innerSql = "SELECT b.k bk, a.k ak FROM (SELECT t.k, t.v1, t.v2, u.w1, u.w2 FROM t JOIN u ON t.k = u.k) a"
+                    + " RIGHT JOIN b ON a.k = b.k WHERE a.v1 = $1 AND a.w1 = $3 AND a.v2 = $2 AND a.w2 = $2 ORDER BY bk, ak";
+            final String innerRef = "SELECT bk, ak FROM (SELECT b.k bk, a.k ak, a.v1, a.v2, a.w1, a.w2 FROM"
+                    + " (SELECT t.k, t.v1, t.v2, u.w1, u.w2 FROM t JOIN u ON t.k = u.k) a RIGHT JOIN b ON a.k = b.k LIMIT 1_000_000_000) a"
+                    + " WHERE a.v1 = $1 AND a.w1 = $3 AND a.v2 = $2 AND a.w2 = $2 ORDER BY bk, ak";
+            intBinds[0].assignBindVariables(bindVariableService);
+            final String innerPlan = explainPlan(innerSql);
+            Assert.assertEquals(innerPlan, 2, countOccurrences(innerPlan, "Conditional Filter"));
+            Assert.assertEquals(innerPlan, 0, countOccurrences(innerPlan, " unless "));
+            Assert.assertTrue(innerPlan, innerPlan.contains("filter: (v1=$0::int and v2=$1::int)"));
+            Assert.assertTrue(innerPlan, innerPlan.contains("filter: (w1=$2::int and w2=$1::int)"));
+            assertMatchesReferenceForBinds(innerSql, innerRef, intBinds);
+
+            // the LEFT join NULL-extends u, whose conjuncts stay over it under one guard, and its input takes their copy
+            // under the value of that filter on the NULL row; t takes the conjunct over it
+            final String leftSql = "SELECT b.k bk, a.k ak FROM (SELECT t.k, t.v1, u.w1, u.w2 FROM t LEFT JOIN u ON t.k = u.k) a"
+                    + " RIGHT JOIN b ON a.k = b.k WHERE a.w1 = $1 AND a.w2 = $2 AND a.v1 = $3 ORDER BY bk, ak";
+            final String leftRef = "SELECT bk, ak FROM (SELECT b.k bk, a.k ak, a.v1, a.w1, a.w2 FROM"
+                    + " (SELECT t.k, t.v1, u.w1, u.w2 FROM t LEFT JOIN u ON t.k = u.k) a RIGHT JOIN b ON a.k = b.k LIMIT 1_000_000_000) a"
+                    + " WHERE a.w1 = $1 AND a.w2 = $2 AND a.v1 = $3 ORDER BY bk, ak";
+            intBinds[0].assignBindVariables(bindVariableService);
+            final String leftPlan = explainPlan(leftSql);
+            final String guard = "(null=$0::int and null=$1::int and null=$2::int)";
+            final String leftAbove = leftPlan.substring(leftPlan.indexOf("SelectedRecord", leftPlan.indexOf("Hash Right Outer Join")), leftPlan.indexOf("Hash Left Outer Join"));
+            Assert.assertTrue(leftPlan, leftAbove.contains("((u.w1=$0::int and u.w2=$1::int) unless " + guard + ")"));
+            Assert.assertEquals(leftPlan, 2, countOccurrences(leftPlan, "Conditional Filter"));
+            Assert.assertTrue(leftPlan, leftPlan.contains("Conditional Filter guard: " + guard));
+            Assert.assertTrue(leftPlan, leftPlan.contains("Conditional Filter guard: ((null=$0::int and null=$1::int) unless " + guard + ")"));
+            Assert.assertEquals(leftPlan, 3, countOccurrences(leftPlan, " unless "));
+            Assert.assertTrue(leftPlan, leftPlan.contains("filter: v1=$2::int"));
+            assertMatchesReferenceForBinds(leftSql, leftRef, intBinds);
+
+            // the conjuncts over u alone keep their guard in the copy that u takes under the LEFT join
+            final String leftOnlySql = "SELECT b.k bk, a.k ak FROM (SELECT t.k, u.w1, u.w2 FROM t LEFT JOIN u ON t.k = u.k) a"
+                    + " RIGHT JOIN b ON a.k = b.k WHERE a.w1 = $1 AND a.w2 = $2 ORDER BY bk, ak";
+            final String leftOnlyRef = "SELECT bk, ak FROM (SELECT b.k bk, a.k ak, a.w1, a.w2 FROM"
+                    + " (SELECT t.k, u.w1, u.w2 FROM t LEFT JOIN u ON t.k = u.k) a RIGHT JOIN b ON a.k = b.k LIMIT 1_000_000_000) a"
+                    + " WHERE a.w1 = $1 AND a.w2 = $2 ORDER BY bk, ak";
+            intBinds[0].assignBindVariables(bindVariableService);
+            final String leftOnlyPlan = explainPlan(leftOnlySql);
+            Assert.assertEquals(leftOnlyPlan, 1, countOccurrences(leftOnlyPlan, "Conditional Filter"));
+            final String leftOnlyBelow = planFrom(leftOnlySql, "Hash Left Outer Join");
+            Assert.assertTrue(leftOnlyPlan, leftOnlyBelow.contains("Conditional Filter guard: (null=$0::int and null=$1::int)"));
+            Assert.assertTrue(leftOnlyPlan, leftOnlyBelow.contains("filter: (w1=$0::int and w2=$1::int)"));
+            assertMatchesReferenceForBinds(leftOnlySql, leftOnlyRef, intBinds);
+
+            // each branch of the set operation takes the conjuncts over the designated timestamp
+            final String unionSql = "SELECT b.k bk, a.k ak FROM (SELECT k, v1, ts FROM t UNION ALL SELECT k, w1, ts FROM t2) a"
+                    + " RIGHT JOIN b ON a.k = b.k WHERE a.ts = $4 AND a.v1 = $1 AND a.ts <> $5 ORDER BY bk, ak";
+            execute("CREATE TABLE t2 AS (SELECT k, v1 AS w1, ts FROM t WHERE k < 3) TIMESTAMP(ts) PARTITION BY DAY");
+            final String unionRef = "SELECT bk, ak FROM (SELECT b.k bk, a.k ak, a.v1, a.ts FROM"
+                    + " (SELECT k, v1, ts FROM t UNION ALL SELECT k, w1, ts FROM t2) a RIGHT JOIN b ON a.k = b.k LIMIT 1_000_000_000) a"
+                    + " WHERE a.ts = $4 AND a.v1 = $1 AND a.ts <> $5 ORDER BY bk, ak";
+            final BindVariableTestSetter[] unionBinds = {
+                    s -> {
+                        s.setInt(0, 1);
+                        s.setTimestamp(3, 1_704_067_200_000_000L);
+                        s.setTimestamp(4, 1_704_153_600_000_000L);
+                    },
+                    s -> {
+                        s.setInt(0, Numbers.INT_NULL);
+                        s.setTimestamp(3, Numbers.LONG_NULL);
+                        s.setTimestamp(4, 1_704_153_600_000_000L);
+                    },
+                    s -> {
+                        s.setInt(0, 2);
+                        s.setTimestamp(3, 1_704_153_600_000_000L);
+                        s.setTimestamp(4, Numbers.LONG_NULL);
+                    },
+            };
+            unionBinds[0].assignBindVariables(bindVariableService);
+            final String unionPlan = explainPlan(unionSql);
+            final String unionAbove = unionPlan.substring(unionPlan.indexOf("Hash Right Outer Join"), unionPlan.indexOf("Union All"));
+            Assert.assertTrue(unionPlan, unionAbove.contains("(v1=$0::int unless "));
+            Assert.assertEquals(unionPlan, 1, countOccurrences(unionAbove, " unless "));
+            final String unionBelow = planFrom(unionSql, "Union All");
+            Assert.assertEquals(unionPlan, 2, countOccurrences(unionBelow, " unless "));
+            Assert.assertEquals(unionPlan, 2, countOccurrences(unionBelow, "(($3::timestamp=ts and $4::timestamp!=ts) unless "));
+            assertMatchesReferenceForBinds(unionSql, unionRef, unionBinds);
+        });
+    }
+
+    @Test
+    public void testGuardedConjunctsPickTheReadPerBind() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE g (k INT, v1 INT, v2 INT, sym SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO g VALUES
+                    (1, 1, 10, 'a', '2024-01-01T00:00:00.000000Z'),
+                    (2, 2, 20, 'b', '2024-01-02T00:00:00.000000Z'),
+                    (3, NULL, NULL, 'a', '2024-01-03T00:00:00.000000Z'),
+                    (4, NULL, 20, 'b', '2024-01-04T00:00:00.000000Z'),
+                    (5, 1, 10, 'c', '2024-01-05T00:00:00.000000Z')
+                    """);
+            execute("CREATE TABLE r (k INT)");
+            execute("INSERT INTO r VALUES (1), (2), (3), (4), (5), (6)");
+
+            // NULL = NULL holds, so both binds NULL keep the NULL-extended row of r.k = 6 and read g unfiltered: a
+            // filtered read would drop rows 1, 2, 4 and 5 of g and NULL-extend their r rows too
+            final String valuesSql = "SELECT r.k rk, g.k gk FROM g RIGHT JOIN r ON g.k = r.k WHERE g.v1 = $1 AND g.v2 = $2 ORDER BY rk";
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            bindVariableService.setInt(1, 10);
+            assertQuery(valuesSql).noLeakCheck().assertsPlanContaining("Conditional Filter guard: (null=$0::int and null=$1::int)");
+            try (RecordCursorFactory factory = select(valuesSql)) {
+                assertGuardedRows(factory, "rk\tgk\n1\t1\n5\t5\n", s -> {
+                    s.setInt(0, 1);
+                    s.setInt(1, 10);
+                });
+                assertGuardedRows(factory, "rk\tgk\n4\t4\n", s -> {
+                    s.setInt(0, Numbers.INT_NULL);
+                    s.setInt(1, 20);
+                });
+                assertGuardedRows(factory, "rk\tgk\n3\t3\n6\tnull\n", s -> {
+                    s.setInt(0, Numbers.INT_NULL);
+                    s.setInt(1, Numbers.INT_NULL);
+                });
+                assertGuardedRows(factory, "rk\tgk\n2\t2\n", s -> {
+                    s.setInt(0, 2);
+                    s.setInt(1, 20);
+                });
+                assertGuardedRows(factory, "rk\tgk\n", s -> {
+                    s.setInt(0, 2);
+                    s.setInt(1, 10);
+                });
+                assertGuardedRows(factory, "rk\tgk\n3\t3\n6\tnull\n", s -> {
+                    s.setInt(0, Numbers.INT_NULL);
+                    s.setInt(1, Numbers.INT_NULL);
+                });
+            }
+
+            final String intervalSql = "SELECT r.k rk, g.k gk FROM g RIGHT JOIN r ON g.k = r.k WHERE g.ts >= $1 AND g.ts < $2 AND g.v2 = $3 ORDER BY rk";
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "2024-01-02");
+            bindVariableService.setStr(1, "2024-01-05");
+            bindVariableService.setInt(2, 20);
+            final String intervalPlan = planFrom(intervalSql, "Conditional Filter");
+            Assert.assertTrue(intervalPlan, intervalPlan.contains("Interval forward scan on: g"));
+            try (RecordCursorFactory factory = select(intervalSql)) {
+                assertGuardedRows(factory, "rk\tgk\n2\t2\n4\t4\n", s -> {
+                    s.setStr(0, "2024-01-02");
+                    s.setStr(1, "2024-01-05");
+                    s.setInt(2, 20);
+                });
+                assertGuardedRows(factory, "rk\tgk\n1\t1\n", s -> {
+                    s.setStr(0, "2024-01-01");
+                    s.setStr(1, "2024-01-03");
+                    s.setInt(2, 10);
+                });
+                assertGuardedRows(factory, "rk\tgk\n3\t3\n", s -> {
+                    s.setStr(0, "2024-01-01");
+                    s.setStr(1, "2024-01-06");
+                    s.setInt(2, Numbers.INT_NULL);
+                });
+                assertGuardedRows(factory, "rk\tgk\n", s -> {
+                    s.setStr(0, null);
+                    s.setStr(1, "2024-01-06");
+                    s.setInt(2, 20);
+                });
+            }
+
+            final String symbolSql = "SELECT r.k rk, g.k gk FROM g RIGHT JOIN r ON g.k = r.k WHERE g.sym = $1 AND g.v1 = $2 ORDER BY rk";
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "a");
+            bindVariableService.setInt(1, 1);
+            final String symbolPlan = planFrom(symbolSql, "Conditional Filter");
+            Assert.assertTrue(symbolPlan, symbolPlan.contains("Index forward scan on: sym"));
+            try (RecordCursorFactory factory = select(symbolSql)) {
+                assertGuardedRows(factory, "rk\tgk\n1\t1\n", s -> {
+                    s.setStr(0, "a");
+                    s.setInt(1, 1);
+                });
+                assertGuardedRows(factory, "rk\tgk\n3\t3\n", s -> {
+                    s.setStr(0, "a");
+                    s.setInt(1, Numbers.INT_NULL);
+                });
+                assertGuardedRows(factory, "rk\tgk\n6\tnull\n", s -> {
+                    s.setStr(0, null);
+                    s.setInt(1, Numbers.INT_NULL);
+                });
+                assertGuardedRows(factory, "rk\tgk\n5\t5\n", s -> {
+                    s.setStr(0, "c");
+                    s.setInt(1, 1);
+                });
+                assertGuardedRows(factory, "rk\tgk\n", s -> {
+                    s.setStr(0, null);
+                    s.setInt(1, 1);
+                });
+                assertGuardedRows(factory, "rk\tgk\n", s -> {
+                    s.setStr(0, "missing");
+                    s.setInt(1, 1);
+                });
+            }
+        });
+    }
+
+    @Test
     public void testScanFilterPreservesShortCircuitingForThrowingRightConjuncts() throws Exception {
         assertMemoryLeak(() -> {
             createShortCircuitTables();
@@ -4487,6 +4963,20 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
         }
     }
 
+    private static int boundFunctionCount(SqlCompilerImpl compiler, String sql) throws SqlException {
+        try (RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+            return compiler.getBoundFunctionCount();
+        }
+    }
+
+    private static String guardWidthSql(String from, int width) {
+        final StringBuilder sql = new StringBuilder("SELECT a.k FROM ").append(from).append(" WHERE a.v1 = $1");
+        for (int i = 2; i <= width; i++) {
+            sql.append(" AND a.v").append(i).append(" = $").append(i);
+        }
+        return sql.toString();
+    }
+
     private static void assertReferenceHasPostJoinLimit(String refSql) throws SqlException {
         final String refPlan = explainPlan(refSql);
         Assert.assertFalse("Reference query must not take Conditional Filter path: " + refSql + '\n' + refPlan,
@@ -4662,6 +5152,25 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
      * The WHERE clause reduces the outer join to INNER, whose inputs each take the conjuncts that read them, so the query
      * fails on a value that an earlier conjunct drops over the join or over another input, as the INNER JOIN does.
      */
+    private void assertMatchesReferenceForBinds(String sql, String refSql, BindVariableTestSetter... binds) throws Exception {
+        for (BindVariableTestSetter bind : binds) {
+            bindVariableService.clear();
+            bind.assignBindVariables(bindVariableService);
+            assertMatchesReference(sql, refSql);
+        }
+    }
+
+    private void assertGuardedRows(RecordCursorFactory factory, String expected, BindVariableTestSetter bind) throws Exception {
+        bindVariableService.clear();
+        bind.assignBindVariables(bindVariableService);
+        assertFactory(factory)
+                .withContext(sqlExecutionContext)
+                .inferRandomAccess()
+                .inferTimestamp()
+                .sizeMayVary()
+                .returns(expected);
+    }
+
     private void assertFailsAsInnerJoin(String sql, String message) throws Exception {
         final String innerSql = sql.replaceAll("(RIGHT|FULL OUTER|FULL) JOIN", "INNER JOIN");
         Assert.assertNotEquals(innerSql, sql);

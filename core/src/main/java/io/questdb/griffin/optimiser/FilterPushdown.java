@@ -28,6 +28,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SymbolKeyExtractor;
+import io.questdb.griffin.engine.functions.bool.GuardedFilterFunctionFactory;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -91,6 +92,8 @@ final class FilterPushdown implements OptimiserPass {
     private static final int OTHER_LEAVES = 4;
     private static final int PLAIN_LEAVES = 2;
     private static final int RUNTIME_LEAVES = 1;
+    // a conjunct under the guard of a guarded filter that a split has placed, see splitGuardedConjunctions()
+    private static final int SPLIT_CONJUNCT = Integer.MIN_VALUE;
     private static final int STATIC_LEAVES = 0;
     private static final int UNKNOWN_POSITION = -2;
     private final AggregateInputOrder aggregateInputOrder;
@@ -107,6 +110,10 @@ final class FilterPushdown implements OptimiserPass {
     private final IntList equivalentTargetIds = new IntList();
     private final ObjList<JoinInput> equivalentTargets = new ObjList<>();
     private final ObjectPool<FilterPlan> filters;
+    // the conjuncts under the guard of a guarded filter a split reads, and where each goes, see splitGuardedConjunctions()
+    private final IntList guardedConjunctTargets = new IntList();
+    private final ObjList<BoundExpression> guardedConjuncts = new ObjList<>();
+    private final ConjunctTarget hoistTargets = this::hoistTarget;
     private final IntList joinConjunctTargets;
     // the union-find parents of the key columns of a join, see keyClassRoot()
     private final IntIntHashMap keyClasses = new IntIntHashMap();
@@ -116,6 +123,10 @@ final class FilterPushdown implements OptimiserPass {
     private final IntList transitiveFactNullRejections;
     private final IntList transitiveFactOrigins;
     private final ObjList<BoundExpression> transitiveFacts;
+    private final ConjunctTarget joinInputTargets = conjunct -> singleSourceTarget(conjunct, this.splitJoin, this.splitLastInput, this.isSplitFallibleKept);
+    private final ConjunctTarget setTargets = conjunct -> isSetConjunctPushable(conjunct) ? 0 : -1;
+    private final ConjunctTarget substitutionTargets = this::keySubstitutionPosition;
+    private final ConjunctTarget testTargets = conjunct -> this.splitTest.test(conjunct) ? 0 : -1;
     private final ConjunctTest unhoistedJoinConjuncts = conjunct -> !hoistEarlierJoinConjunct(conjunct);
     private final ConjunctTest unkeyedStepConjuncts = conjunct -> !keyStepOnConjunct(conjunct);
     private final ConjunctTest unpushedSetConjuncts = conjunct -> !pushSetConjunct(conjunct);
@@ -126,6 +137,7 @@ final class FilterPushdown implements OptimiserPass {
     private int hoistPosition;
     private boolean isHoistFallibleKept;
     private boolean isLatestKeyScope;
+    private boolean isSplitFallibleKept;
     private int joinConjunctIndex;
     private JoinPlan keyedJoin;
     private int keyedPosition;
@@ -134,6 +146,9 @@ final class FilterPushdown implements OptimiserPass {
     private SetOperationPlan pushedSetOperation;
     private int pushedSetTimestampIndex;
     private int selectedJoinSource;
+    private JoinPlan splitJoin;
+    private int splitLastInput;
+    private ConjunctTest splitTest;
     private final ConjunctTest selectedJoinConjuncts = this::isSelectedJoinConjunct;
     private final PlanRewriter inputFilterPushdown = this::pushDownFilters0;
     private final PlanRewriter joinFilters = this::pushJoinFilters;
@@ -288,6 +303,10 @@ final class FilterPushdown implements OptimiserPass {
     public void clear() {
         conjunctScope = null;
         conjunctSplit.clear();
+        guardedConjuncts.clear();
+        guardedConjunctTargets.clear();
+        splitJoin = null;
+        splitTest = null;
         hoistJoin = null;
         isLatestKeyScope = false;
         keyedJoin = null;
@@ -515,6 +534,16 @@ final class FilterPushdown implements OptimiserPass {
             return (value.getFunctionFlags() & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT)) != 0;
         }
         return call.getPatternMatch() == FunctionFactory.PatternMatch.REGEX;
+    }
+
+    /**
+     * Whether the conjunct is a guarded filter over several conjuncts, as {@link NullExtendedFilterCopy} copies the
+     * conjuncts that read one input of a join under one guard.
+     */
+    private static boolean isGuardedConjunction(BoundExpression conjunct) {
+        return GuardedFilterFunctionFactory.isGuardedFilter(conjunct)
+                && GuardedFilterFunctionFactory.filterOf((FunctionExpression) conjunct) instanceof FunctionExpression filter
+                && filter.isAnd();
     }
 
     // Bind variables report non-determinism for plan caching, yet hold one value per execution.
@@ -1144,32 +1173,43 @@ final class FilterPushdown implements OptimiserPass {
      * written, a side it reads, see {@link #reducedDropPosition}. Returns whether the conjunct moved.
      */
     private boolean hoistEarlierJoinConjunct(BoundExpression conjunct) throws SqlException {
-        if (!LogicalPlans.isOrderIndependent(conjunct)) {
+        final int target = hoistTarget(conjunct);
+        if (target < 0) {
             return false;
+        }
+        final JoinInput step = hoistJoin.getOrderedInputs().getQuick(target);
+        step.setPostJoinFilter(context.getRewriter().combineConjunction(step.getPostJoinFilter(), conjunct, conjunct.getPosition()));
+        return true;
+    }
+
+    /**
+     * The step {@link #hoistEarlierJoinConjunct} moves the conjunct to, or -1 when it stays.
+     */
+    private int hoistTarget(BoundExpression conjunct) {
+        if (!LogicalPlans.isOrderIndependent(conjunct)) {
+            return -1;
         }
         final ObjList<JoinInput> ordered = hoistJoin.getOrderedInputs();
         int target = latestJoinPosition(conjunct, hoistJoin);
         if (target > 0 && target < hoistPosition && Fallibility.mayFailOnColumnValue(conjunct)) {
             if (isHoistFallibleKept) {
-                return false;
+                return -1;
             }
             target = Math.max(target, reducedDropPosition(conjunct, hoistJoin));
         }
         if (target < 1 || target >= hoistPosition) {
-            return false;
+            return -1;
         }
         for (int i = target; i < hoistPosition; i++) {
             switch (ordered.getQuick(i).getJoinType()) {
                 case INNER, CROSS, LEFT_OUTER -> {
                 }
                 default -> {
-                    return false;
+                    return -1;
                 }
             }
         }
-        final JoinInput step = ordered.getQuick(target);
-        step.setPostJoinFilter(context.getRewriter().combineConjunction(step.getPostJoinFilter(), conjunct, conjunct.getPosition()));
-        return true;
+        return target;
     }
 
     /**
@@ -1182,7 +1222,7 @@ final class FilterPushdown implements OptimiserPass {
         hoistPosition = position;
         isHoistFallibleKept = isFallibleKept;
         try {
-            return context.getRewriter().retainConjuncts(predicate, unhoistedJoinConjuncts);
+            return context.getRewriter().retainConjuncts(splitGuardedConjunctions(predicate, hoistTargets, false), unhoistedJoinConjuncts);
         } finally {
             hoistJoin = null;
         }
@@ -1562,7 +1602,7 @@ final class FilterPushdown implements OptimiserPass {
         if (!mapGroupingKeys(aggregate) || isUnstable(filter.getPredicate())) {
             return result;
         }
-        context.getRewriter().splitConjuncts(filter.getPredicate(), keyConjuncts, conjunctSplit);
+        context.getRewriter().splitConjuncts(splitGuardedConjunctionsOnTest(filter.getPredicate(), keyConjuncts), keyConjuncts, conjunctSplit);
         final BoundExpression movable = conjunctSplit.getMatched();
         if (movable == null) {
             return result;
@@ -1581,7 +1621,8 @@ final class FilterPushdown implements OptimiserPass {
     private LogicalPlan pushDownFilterBelowComputedProjection(LogicalPlan result, UnaryPlan parent, FilterPlan filter, ProjectPlan project) throws SqlException {
         conjunctScope = project;
         try {
-            context.getRewriter().splitConjuncts(filter.getPredicate(), computedProjectionConjuncts, conjunctSplit);
+            context.getRewriter().splitConjuncts(splitGuardedConjunctionsOnTest(filter.getPredicate(), computedProjectionConjuncts),
+                    computedProjectionConjuncts, conjunctSplit);
         } finally {
             conjunctScope = null;
         }
@@ -1609,7 +1650,7 @@ final class FilterPushdown implements OptimiserPass {
                 || !LogicalPlans.isOrderIndependent(filter.getPredicate())) {
             return result;
         }
-        context.getRewriter().splitConjuncts(filter.getPredicate(), keyConjuncts, conjunctSplit);
+        context.getRewriter().splitConjuncts(splitGuardedConjunctionsOnTest(filter.getPredicate(), keyConjuncts), keyConjuncts, conjunctSplit);
         final BoundExpression movable = conjunctSplit.getMatched();
         if (movable == null) {
             return result;
@@ -1660,7 +1701,8 @@ final class FilterPushdown implements OptimiserPass {
         }
         conjunctScope = project;
         try {
-            context.getRewriter().splitConjuncts(filter.getPredicate(), projectionConjuncts, conjunctSplit);
+            context.getRewriter().splitConjuncts(splitGuardedConjunctionsOnTest(filter.getPredicate(), projectionConjuncts),
+                    projectionConjuncts, conjunctSplit);
         } finally {
             conjunctScope = null;
         }
@@ -1698,7 +1740,7 @@ final class FilterPushdown implements OptimiserPass {
         if (!mapPartitionKeys(window) || isUnstable(filter.getPredicate())) {
             return result;
         }
-        context.getRewriter().splitConjuncts(filter.getPredicate(), keyConjuncts, conjunctSplit);
+        context.getRewriter().splitConjuncts(splitGuardedConjunctionsOnTest(filter.getPredicate(), keyConjuncts), keyConjuncts, conjunctSplit);
         final BoundExpression movable = conjunctSplit.getMatched();
         if (movable == null) {
             return result;
@@ -1850,12 +1892,20 @@ final class FilterPushdown implements OptimiserPass {
     private boolean pushSetConjunct(BoundExpression conjunct) throws SqlException {
         final SetOperationPlan operation = pushedSetOperation;
         final int timestampIndex = pushedSetTimestampIndex;
-        if (isUnstable(conjunct) || singleColumnId(conjunct) != operation.getOutput().getColumnId(timestampIndex)) {
+        if (!isSetConjunctPushable(conjunct)) {
             return false;
         }
         final boolean isLeftPushed = pushSetBranch(operation, 0, conjunct, timestampIndex);
         final boolean isRightPushed = pushSetBranch(operation, 1, conjunct, timestampIndex);
         return isLeftPushed && isRightPushed;
+    }
+
+    /**
+     * Whether {@link #pushSetConjunct} tries the conjunct on the branches of {@link #pushedSetOperation}: it reads only
+     * the designated timestamp and holds one value per execution.
+     */
+    private boolean isSetConjunctPushable(BoundExpression conjunct) {
+        return !isUnstable(conjunct) && singleColumnId(conjunct) == pushedSetOperation.getOutput().getColumnId(pushedSetTimestampIndex);
     }
 
     /**
@@ -1869,7 +1919,7 @@ final class FilterPushdown implements OptimiserPass {
         pushedSetOperation = operation;
         pushedSetTimestampIndex = timestampIndex;
         try {
-            return context.getRewriter().retainConjuncts(predicate, unpushedSetConjuncts);
+            return context.getRewriter().retainConjuncts(splitGuardedConjunctions(predicate, setTargets, true), unpushedSetConjuncts);
         } finally {
             pushedSetOperation = outerOperation;
             pushedSetTimestampIndex = outerTimestampIndex;
@@ -1887,16 +1937,20 @@ final class FilterPushdown implements OptimiserPass {
         if (predicate == null) {
             return null;
         }
+        splitJoin = join;
+        splitLastInput = lastInput;
+        isSplitFallibleKept = isFallibleKept;
+        try {
+            predicate = splitGuardedConjunctions(predicate, joinInputTargets, true);
+        } finally {
+            splitJoin = null;
+        }
         final int base = joinConjunctTargets.size();
         tmpExpressions.clear();
         LogicalPlans.collectConjuncts(predicate, tmpExpressions);
         for (int i = 0, n = tmpExpressions.size(); i < n; i++) {
             final BoundExpression conjunct = tmpExpressions.getQuick(i);
-            int target = joinConjunctTarget(conjunct, join, lastInput);
-            if (target >= 0 && Fallibility.mayFailOnColumnValue(conjunct)
-                    && (isFallibleKept || reducedDropPosition(conjunct, join) > 0)) {
-                target = -1;
-            }
+            final int target = singleSourceTarget(conjunct, join, lastInput, isFallibleKept);
             isFallibleKept |= target < 0 && isUnstable(conjunct);
             joinConjunctTargets.add(target);
         }
@@ -1976,20 +2030,37 @@ final class FilterPushdown implements OptimiserPass {
      * {@link LogicalPlans#canPushJoinFilter}. Returns whether the conjunct moved.
      */
     private boolean pushKeySubstitutedConjunct(BoundExpression conjunct) throws SqlException {
-        if (isUnstable(conjunct) || !LogicalPlans.isOrderIndependent(conjunct) || Fallibility.mayFailOnColumnValue(conjunct)) {
+        final int position = keySubstitutionPosition(conjunct);
+        if (position < 0) {
             return false;
+        }
+        final JoinInput step = substitutedJoin.getOrderedInputs().getQuick(position);
+        final BoundExpression substituted = context.getRewriter().copyRemappedColumns(conjunct, columnMap);
+        if (pushSourceJoinFilter(step, substituted) && step.isSubquery()) {
+            unqualifyFilteredKeys(step, substituted);
+        }
+        return true;
+    }
+
+    /**
+     * The position of the step whose input {@link #pushKeySubstitutedConjunct} moves the conjunct into, or -1 when it
+     * stays; fills {@link #columnMap} with the columns the conjunct reads in their substitutes there.
+     */
+    private int keySubstitutionPosition(BoundExpression conjunct) {
+        if (isUnstable(conjunct) || !LogicalPlans.isOrderIndependent(conjunct) || Fallibility.mayFailOnColumnValue(conjunct)) {
+            return -1;
         }
         final JoinPlan join = substitutedJoin;
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         final int position = latestJoinPosition(conjunct, join);
         if (position < 1 || position > substitutedPosition) {
-            return false;
+            return -1;
         }
         final JoinInput step = ordered.getQuick(position);
         final ObjList<JoinKey> keys = step.getKeys();
         if (step.getJoinType() != JoinKind.INNER || keys.size() == 0
                 || !LogicalPlans.canPushJoinFilter(ordered, position, substitutedPosition)) {
-            return false;
+            return -1;
         }
         final OutputSchema output = join.getOutput();
         columnMap.clear();
@@ -2001,14 +2072,7 @@ final class FilterPushdown implements OptimiserPass {
                 columnMap.put(key.getMasterColumnId(), key.getSlaveColumnId());
             }
         }
-        if (columnMap.size() == 0 || isKeyComparison(conjunct) || !readsOnlyKeyedInput(conjunct, step.getSourceOutput())) {
-            return false;
-        }
-        final BoundExpression substituted = context.getRewriter().copyRemappedColumns(conjunct, columnMap);
-        if (pushSourceJoinFilter(step, substituted) && step.isSubquery()) {
-            unqualifyFilteredKeys(step, substituted);
-        }
-        return true;
+        return columnMap.size() == 0 || isKeyComparison(conjunct) || !readsOnlyKeyedInput(conjunct, step.getSourceOutput()) ? -1 : position;
     }
 
     /**
@@ -2026,7 +2090,7 @@ final class FilterPushdown implements OptimiserPass {
         substitutedJoin = join;
         substitutedPosition = position;
         try {
-            return context.getRewriter().retainConjuncts(predicate, unsubstitutedJoinConjuncts);
+            return context.getRewriter().retainConjuncts(splitGuardedConjunctions(predicate, substitutionTargets, false), unsubstitutedJoinConjuncts);
         } finally {
             substitutedJoin = previousJoin;
             substitutedPosition = previousPosition;
@@ -2252,10 +2316,88 @@ final class FilterPushdown implements OptimiserPass {
         }
     }
 
+    /**
+     * The input of the join {@link #pushSingleSourceJoinFilter} moves the conjunct into, or -1 when it stays: one that
+     * may fail on a column value stays when {@code isFallibleKept}, and when it reads rows that a step a filter reduced
+     * dropped, see {@link #reducedDropPosition}.
+     */
+    private int singleSourceTarget(BoundExpression conjunct, JoinPlan join, int lastInput, boolean isFallibleKept) {
+        final int target = joinConjunctTarget(conjunct, join, lastInput);
+        return target >= 0 && Fallibility.mayFailOnColumnValue(conjunct)
+                && (isFallibleKept || reducedDropPosition(conjunct, join) > 0) ? -1 : target;
+    }
+
     private BoundExpression selectJoinConjuncts(BoundExpression predicate, int base, int source) throws SqlException {
         joinConjunctIndex = base;
         selectedJoinSource = source;
         return context.getRewriter().retainConjuncts(predicate, selectedJoinConjuncts);
+    }
+
+    /**
+     * The predicate with each guarded filter over several conjuncts, see {@link #isGuardedConjunction}, that stays while
+     * the conjuncts under its guard would not all stay or all go to one place split into a guarded filter per place they
+     * go, over the conjuncts that go there in their order: the caller moves and keeps the parts as it would move and keep
+     * the guarded conjuncts one by one. The targets give the place of a conjunct, -1 where it stays, and must not move
+     * what they see; {@code isWholeTargetShared} when each conjunct under the guard of a guarded filter that goes
+     * somewhere whole goes to the same place. The first part keeps the guard and the others take copies of it. The
+     * predicate itself when none splits.
+     */
+    private BoundExpression splitGuardedConjunctions(BoundExpression predicate, ConjunctTarget targets, boolean isWholeTargetShared) throws SqlException {
+        if (predicate instanceof FunctionExpression call && call.isAnd()) {
+            final BoundExpression left = splitGuardedConjunctions(call.argumentAt(0), targets, isWholeTargetShared);
+            return context.getRewriter().replaceConjunction(call, left, splitGuardedConjunctions(call.argumentAt(1), targets, isWholeTargetShared));
+        }
+        if (predicate == null || !isGuardedConjunction(predicate) || isWholeTargetShared && targets.targetOf(predicate) >= 0) {
+            return predicate;
+        }
+        final BoundExpressionRewriter rewriter = context.getRewriter();
+        final BoundExpression guard = GuardedFilterFunctionFactory.guardOf((FunctionExpression) predicate);
+        try {
+            LogicalPlans.collectConjuncts(GuardedFilterFunctionFactory.filterOf((FunctionExpression) predicate), guardedConjuncts);
+            boolean isSplit = false;
+            for (int i = 0, n = guardedConjuncts.size(); i < n; i++) {
+                final int target = targets.targetOf(rewriter.newGuardedFilter(guard, guardedConjuncts.getQuick(i)));
+                guardedConjunctTargets.add(target);
+                isSplit |= target != guardedConjunctTargets.getQuick(0);
+            }
+            if (!isSplit) {
+                return predicate;
+            }
+            BoundExpression split = null;
+            for (int i = 0, n = guardedConjuncts.size(); i < n; i++) {
+                final int target = guardedConjunctTargets.getQuick(i);
+                if (target == SPLIT_CONJUNCT) {
+                    continue;
+                }
+                BoundExpression part = guardedConjuncts.getQuick(i);
+                for (int j = i + 1; j < n; j++) {
+                    if (guardedConjunctTargets.getQuick(j) == target) {
+                        final BoundExpression conjunct = guardedConjuncts.getQuick(j);
+                        part = rewriter.combineConjunction(part, conjunct, conjunct.getPosition());
+                        guardedConjunctTargets.setQuick(j, SPLIT_CONJUNCT);
+                    }
+                }
+                split = rewriter.combineConjunction(split, rewriter.newGuardedFilter(split == null ? guard : rewriter.copy(guard), part),
+                        part.getPosition());
+            }
+            return split;
+        } finally {
+            guardedConjuncts.clear();
+            guardedConjunctTargets.clear();
+        }
+    }
+
+    /**
+     * {@link #splitGuardedConjunctions(BoundExpression, ConjunctTarget, boolean)} with the conjuncts the test passes going below
+     * the boundary and the others staying.
+     */
+    private BoundExpression splitGuardedConjunctionsOnTest(BoundExpression predicate, ConjunctTest test) throws SqlException {
+        splitTest = test;
+        try {
+            return splitGuardedConjunctions(predicate, testTargets, true);
+        } finally {
+            splitTest = null;
+        }
     }
 
     private int singleColumnId(BoundExpression expression) {
@@ -2264,5 +2406,8 @@ final class FilterPushdown implements OptimiserPass {
         return singleColumnId;
     }
 
-
+    @FunctionalInterface
+    private interface ConjunctTarget {
+        int targetOf(BoundExpression conjunct) throws SqlException;
+    }
 }

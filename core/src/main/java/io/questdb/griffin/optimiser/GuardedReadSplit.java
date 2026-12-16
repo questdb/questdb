@@ -109,6 +109,27 @@ final class GuardedReadSplit implements OptimiserPass {
     }
 
     /**
+     * Whether the conjunct is a guarded filter whose guard is {@code guard}, or equal to it.
+     */
+    private static boolean isGuardedBy(BoundExpression conjunct, BoundExpression guard) {
+        if (!GuardedFilterFunctionFactory.isGuardedFilter(conjunct)) {
+            return false;
+        }
+        final BoundExpression conjunctGuard = GuardedFilterFunctionFactory.guardOf((FunctionExpression) conjunct);
+        return conjunctGuard == guard || LogicalPlans.isSameExpression(guard, conjunctGuard);
+    }
+
+    /**
+     * The conjunction of {@code left} with each conjunct of {@code right} in turn.
+     */
+    private BoundExpression combineConjuncts(BoundExpression left, BoundExpression right) throws SqlException {
+        if (right instanceof FunctionExpression call && call.isAnd()) {
+            return combineConjuncts(combineConjuncts(left, call.argumentAt(0)), call.argumentAt(1));
+        }
+        return context.getRewriter().combineConjunction(left, right, right.getPosition());
+    }
+
+    /**
      * True when the intervals of the designated timestamp of the scan implement the whole predicate, as access path
      * planning extracts them, and may select rows: the scan then reads whole page frames. The predicate reads no
      * sub-query, so the depth of the query level bounds no speculation, and the extraction raises the error access path
@@ -171,14 +192,14 @@ final class GuardedReadSplit implements OptimiserPass {
             BoundExpression filteredPredicate = null;
             BoundExpression openPredicate = null;
             for (int i = 0, n = conjuncts.size(); i < n; i++) {
-                BoundExpression conjunct = conjuncts.getQuick(i);
-                if (GuardedFilterFunctionFactory.isGuardedFilter(conjunct)
-                        && LogicalPlans.isSameExpression(guard, GuardedFilterFunctionFactory.guardOf((FunctionExpression) conjunct))) {
-                    conjunct = GuardedFilterFunctionFactory.filterOf((FunctionExpression) conjunct);
+                final BoundExpression conjunct = conjuncts.getQuick(i);
+                if (isGuardedBy(conjunct, guard)) {
+                    final BoundExpression guarded = GuardedFilterFunctionFactory.filterOf((FunctionExpression) conjunct);
+                    filteredPredicate = filteredPredicate == null ? guarded : combineConjuncts(filteredPredicate, guarded);
                 } else {
                     openPredicate = rewriter.combineConjunction(openPredicate, conjunct, conjunct.getPosition());
+                    filteredPredicate = rewriter.combineConjunction(filteredPredicate, conjunct, conjunct.getPosition());
                 }
-                filteredPredicate = rewriter.combineConjunction(filteredPredicate, conjunct, conjunct.getPosition());
             }
             if (isFrameReadRequired && (openPredicate != null || !isIntervalRead(scan, filteredPredicate))) {
                 return plan;

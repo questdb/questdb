@@ -211,6 +211,18 @@ final class NullExtendedFilterCopy implements OptimiserPass {
     }
 
     /**
+     * The conjunction of {@code copy} with a copy of each conjunct of {@code predicate} in turn, so that a copy over the
+     * filters of several guarded filters chains their conjuncts as one.
+     */
+    private BoundExpression combineCopies(BoundExpression copy, BoundExpression predicate) throws SqlException {
+        if (predicate instanceof FunctionExpression call && call.isAnd()) {
+            return combineCopies(combineCopies(copy, call.argumentAt(0)), call.argumentAt(1));
+        }
+        final BoundExpression conjunctCopy = context.getRewriter().copy(predicate);
+        return context.getRewriter().combineConjunction(copy, conjunctCopy, conjunctCopy.getPosition());
+    }
+
+    /**
      * Copies the filters over the joined rows of every join of the plan into the inputs of the join, from the top, so
      * that a copy that reaches another join in its turn reaches the inputs of that join.
      */
@@ -296,9 +308,10 @@ final class NullExtendedFilterCopy implements OptimiserPass {
     }
 
     /**
-     * The conjuncts from the one at {@code first} on that read the same input, each guarded by the value all of them
-     * have together on the NULL row; null when no execution may make that value false. Conjuncts a pass over an outer
-     * join has guarded by that value already keep their guard.
+     * The conjuncts from the one at {@code first} on that read the same input, in their order, as one filter guarded by
+     * the value all of them have together on the NULL row; null when no execution may make that value false. Conjuncts
+     * a pass over an outer join has guarded by that value already keep it, as the guard of one filter over theirs. One
+     * guard serves all the conjuncts, so the copy grows with them alone.
      */
     private BoundExpression guardedCopy(int first) throws SqlException {
         final BoundExpressionRewriter rewriter = context.getRewriter();
@@ -307,20 +320,21 @@ final class NullExtendedFilterCopy implements OptimiserPass {
         final boolean isGuarded = guard != null;
         if (!isGuarded) {
             guard = guard(first, false);
-        }
-        BoundExpression copy = null;
-        if (guard != null) {
-            for (int i = first, n = conjuncts.size(); i < n; i++) {
-                if (sources.getQuick(i) == source) {
-                    final BoundExpression conjunct = rewriter.copy(conjuncts.getQuick(i));
-                    copy = rewriter.combineConjunction(copy,
-                            isGuarded || guard instanceof ConstantExpression ? conjunct
-                                    : rewriter.newGuardedFilter(i == first ? guard : rewriter.copy(guard), conjunct),
-                            conjunct.getPosition());
-                }
+            if (guard == null) {
+                return null;
             }
         }
-        return copy;
+        BoundExpression copy = null;
+        for (int i = first, n = conjuncts.size(); i < n; i++) {
+            if (sources.getQuick(i) == source) {
+                copy = combineCopies(copy, isGuarded
+                        ? GuardedFilterFunctionFactory.filterOf((FunctionExpression) conjuncts.getQuick(i)) : conjuncts.getQuick(i));
+            }
+        }
+        if (isGuarded) {
+            return rewriter.newGuardedFilter(rewriter.copy(guard), copy);
+        }
+        return guard instanceof ConstantExpression ? copy : rewriter.newGuardedFilter(guard, copy);
     }
 
     /**

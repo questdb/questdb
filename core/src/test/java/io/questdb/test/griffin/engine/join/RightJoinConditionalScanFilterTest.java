@@ -1158,7 +1158,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setStr(1, "2024-01-05T02:00:00.000000Z");
             final String rangeMultiPlan = explainPlan(rangeMultiSql);
             Assert.assertEquals(rangeMultiPlan, 1, countOccurrences(rangeMultiPlan, "Conditional Filter"));
-            Assert.assertTrue(rangeMultiPlan, rangeMultiPlan.contains("((t0.ts>=$0::string unless (null>=$0::string and $1::string>=null)) and ($1::string>=t0.ts unless (null>=$0::string and $1::string>=null)))"));
+            Assert.assertTrue(rangeMultiPlan, rangeMultiPlan.contains("((t0.ts>=$0::string and $1::string>=t0.ts) unless (null>=$0::string and $1::string>=null))"));
             assertMatchesReferenceForBinds(rangeMultiSql, rangeMultiRefSql,
                     s -> {
                         s.setStr(0, "2024-01-05");
