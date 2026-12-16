@@ -953,10 +953,43 @@ public final class PlanToFactoryRules {
 
     /**
      * True when the unkeyed step may cache its slave rows: a nested loop other than a RIGHT or FULL join, which rewinds
-     * the slave for every master row, over a slave join, whose rewind repeats the join.
+     * the slave for every master row, over a slave whose rewind computes its rows again, see
+     * {@link #isRewindRecomputingRows}.
      */
     public static boolean isSlaveMaterializable(JoinInput step) {
-        return step.isSlaveRewound() && step.getJoinType() != JoinKind.FULL_OUTER && step.getInput() instanceof JoinPlan;
+        return step.isSlaveRewound() && step.getJoinType() != JoinKind.FULL_OUTER && isRewindRecomputingRows(step.getInput());
+    }
+
+    /**
+     * True when rewinding the plan computes its rows again rather than only reading them again: the plan passes on,
+     * see {@link PhysicalProperties#isRowPassedThrough}, rows a filter selects, which evaluates its predicate over every
+     * row of its input again, or the rows of a join, which joins its inputs again. A scan reads its rows again, and an
+     * operator that holds its rows, such as a sort or a hash GROUP BY, replays them.
+     */
+    public static boolean isRewindRecomputingRows(LogicalPlan plan) {
+        while (!(plan instanceof JoinPlan)) {
+            if (plan instanceof FilterPlan filter && isRowFiltering(filter)) {
+                return true;
+            }
+            if (!PhysicalProperties.isRowPassedThrough(plan)) {
+                return false;
+            }
+            plan = plan.inputAt(0);
+        }
+        return true;
+    }
+
+    /**
+     * True when the factory of the filter evaluates its predicate on each row it reads: a filter over the factory of
+     * its input that runs it, see {@link FilterPlan.Algorithm#isFiltering}, and a filter fused into the scan under it
+     * with a residual the scan neither folds nor gates; a fused filter whose access path consumes the whole predicate
+     * leaves the scan without a residual.
+     */
+    public static boolean isRowFiltering(FilterPlan filter) {
+        final ScanPlan scan = fusedScan(filter);
+        final FilterPlan.Algorithm algorithm = scan != null ? scan.getResidualAlgorithm() : filter.getAlgorithm();
+        return scan != null ? scan.getResidual() != null && (algorithm == null || algorithm.isFiltering())
+                : algorithm != null && algorithm.isFiltering();
     }
 
     /**

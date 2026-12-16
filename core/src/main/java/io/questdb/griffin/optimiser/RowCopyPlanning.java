@@ -247,8 +247,9 @@ final class RowCopyPlanning {
      * replay them, see {@link #copyRowsForReread}, falling back to computing them once more at the memory limit, unless
      * it passes their row ids on to its own consumer, see {@link PlanToFactoryRules#isInputRowIdPassedOn}. It reads
      * them again for each row of another input from strict copies, which fail at the memory limit, as the map of a hash
-     * GROUP BY would, instead of computing them again for each row, and a nested loop also caches a slave join it may
-     * materialize within the join budget, see {@link #isSlaveMaterialized}.
+     * GROUP BY would, instead of computing them again for each row, and a nested loop also caches, within the join
+     * budget, a slave whose rewind computes its rows again, such as a join or a filtered scan, see
+     * {@link #isSlaveMaterialized}.
      */
     void copyInput(LogicalPlan consumer, int index) {
         final LogicalPlan input = PlanToFactoryRules.accessedInput(consumer, index);
@@ -269,7 +270,7 @@ final class RowCopyPlanning {
                     PlanToFactoryRules.isInputRowIdPassedOn(consumer) ? RowCopy.RANDOM_ACCESS : RowCopy.REPLAY, PlanToFactoryRules.InputAccess.REREAD);
             case REWOUND -> {
                 copyRowsForReread(input, RowCopy.RANDOM_ACCESS, PlanToFactoryRules.InputAccess.REWOUND);
-                if (step != null && input.getOutputCopy() == null && isSlaveMaterialized(step)) {
+                if (step != null && input.getOutputCopy() == null && isSlaveMaterialized((JoinPlan) consumer, index, step)) {
                     input.setOutputCopy(RowCopy.JOIN_CACHE);
                 }
             }
@@ -328,11 +329,18 @@ final class RowCopyPlanning {
     }
 
     /**
-     * True when the step {@link PlanToFactoryRules#isSlaveMaterializable may cache its slave rows} and the slave join
-     * {@link LogicalPlans#isResultStable yields the same rows on every evaluation}, so every rewind replays its rows.
+     * True when the step at ordered position {@code index} of the join {@link PlanToFactoryRules#isSlaveMaterializable
+     * may cache its slave rows}, a copy carries every column of the slave, see
+     * {@link PlanToFactoryRules#copyRejectedColumn}, and the slave {@link LogicalPlans#isResultStable yields the same
+     * rows on every evaluation}, so every rewind replays its rows. A step that memoizes its match filter, see
+     * {@link PlanToFactoryRules#isMatchMemoized}, keeps its slave uncached: the memo reads slave rows back by row id,
+     * which the cache does not give, and evaluates the filter over the slave once per master key rather than once per
+     * master row.
      */
-    private boolean isSlaveMaterialized(JoinInput step) {
-        return PlanToFactoryRules.isSlaveMaterializable(step) && PlanToFactoryRules.copyRejectedColumn(step.getInput()) < 0
-                && LogicalPlans.isResultStable(step.getInput(), context.isParallelGroupByEnabled(), null);
+    private boolean isSlaveMaterialized(JoinPlan join, int index, JoinInput step) {
+        final LogicalPlan slave = step.getInput();
+        return PlanToFactoryRules.isSlaveMaterializable(step) && PlanToFactoryRules.copyRejectedColumn(slave) < 0
+                && LogicalPlans.isResultStable(slave, context.isParallelGroupByEnabled(), null)
+                && !PlanToFactoryRules.isMatchMemoized(join, index, context.isParallelGroupByEnabled());
     }
 }

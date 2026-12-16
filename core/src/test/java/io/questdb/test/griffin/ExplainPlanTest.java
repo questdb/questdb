@@ -225,11 +225,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: table_1
-                                            Async JIT Filter workers: 1
-                                              filter: age=10
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: table_2
+                                            Materialize
+                                                Async JIT Filter workers: 1
+                                                  filter: age=10
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: table_2
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: table_2
@@ -350,11 +351,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: table_1
-                                    Async JIT Filter workers: 1
-                                      filter: age=10
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: table_2
+                                    Materialize
+                                        Async JIT Filter workers: 1
+                                          filter: age=10
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: table_2
                         """);
     }
 
@@ -7470,11 +7472,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: r1
-                                        Async JIT Filter workers: 1
-                                          filter: 15<x
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: m
+                                        Materialize
+                                            Async JIT Filter workers: 1
+                                              filter: 15<x
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: m
                             """)
                     .returns("""
                             ak\tr1k\tmk

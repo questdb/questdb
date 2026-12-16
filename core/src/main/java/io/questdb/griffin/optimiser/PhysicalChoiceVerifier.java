@@ -552,9 +552,10 @@ final class PhysicalChoiceVerifier {
      * every column of the node and gives what the node lacks. A copy outside the join budget stands in for the map of a
      * hash GROUP BY: it gives row ids to a node that lacks random access because a stream GROUP BY under it does, or
      * replays the rows of a node whose rewind computes them again, with row ids for a consumer that reads them again
-     * for each row of another input or passes their row ids on; one within it caches the rows of a slave join a
-     * nested loop reads again, or gives row ids to a node without random access. A shared copy serves shared cursors
-     * to the source reads of a node that serves none, see {@link #sourceRead}.
+     * for each row of another input or passes their row ids on; one within it caches the rows of a slave a nested
+     * loop reads again whose rewind computes them again, such as a join or a filter, see
+     * {@link PlanToFactoryRules#isRewindRecomputingRows}, or gives row ids to a node without random access. A shared
+     * copy serves shared cursors to the source reads of a node that serves none, see {@link #sourceRead}.
      */
     private static String outputCopy(LogicalPlan plan) {
         final RowCopy copy = plan.getOutputCopy();
@@ -569,7 +570,7 @@ final class PhysicalChoiceVerifier {
                             || PhysicalProperties.rewindRecomputesWithoutCopy(plan) == PhysicalProperties.Capability.YES;
             case RANDOM_ACCESS_IN_BATCHES ->
                     PhysicalProperties.isRandomAccessLostToStreamWithoutCopy(plan) == PhysicalProperties.Capability.YES;
-            case JOIN_CACHE -> plan instanceof JoinPlan;
+            case JOIN_CACHE -> PlanToFactoryRules.isRewindRecomputingRows(plan);
             case JOIN_RANDOM_ACCESS ->
                     PhysicalProperties.supportsRandomAccessWithoutCopy(plan) == PhysicalProperties.Capability.NO;
             case SHARED ->

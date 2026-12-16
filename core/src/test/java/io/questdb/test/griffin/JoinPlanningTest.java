@@ -2002,11 +2002,12 @@ public class JoinPlanningTest extends AbstractCairoTest {
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: lp_kl_d
-                                            Async JIT Filter workers: 1
-                                              filter: 1<id
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: lp_kl_c
+                                            Materialize
+                                                Async JIT Filter workers: 1
+                                                  filter: 1<id
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: lp_kl_c
                             """)
                     .returns("""
                             k	id	dk

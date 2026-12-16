@@ -455,6 +455,12 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
             }
         }
 
+        // The copy holds the rows of the base, so the base's answer stands for it.
+        @Override
+        public boolean isKnownEmpty() {
+            return baseCursor.isKnownEmpty();
+        }
+
         @Override
         public void recordAt(Record record, long atRowId) {
             throw new UnsupportedOperationException();

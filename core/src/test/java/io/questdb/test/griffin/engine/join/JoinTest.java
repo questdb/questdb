@@ -3101,11 +3101,12 @@ public class JoinTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: c
-                                    Async JIT Filter workers: 1
-                                      filter: k=1
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: l
+                                    Materialize
+                                        Async JIT Filter workers: 1
+                                          filter: k=1
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: l
                             """)
                     .returns("""
                             k\ty\tdk\tok
@@ -12956,14 +12957,15 @@ public class JoinTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: b
-                                    SelectedRecord
-                                        Hash Join Light
-                                          condition: c.y=a.k
-                                            Empty table
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: c
+                                    Materialize
+                                        SelectedRecord
+                                            Hash Join Light
+                                              condition: c.y=a.k
+                                                Empty table
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: c
                             """);
             assertJoinFilterEvaluationCount(query, 0, 0);
             // the empty a empties a CROSS join, which the projection passes to the LEFT join
@@ -12996,11 +12998,12 @@ public class JoinTest extends AbstractCairoTest {
                             Count
                                 Cross Join
                                     Empty table
-                                    Async Filter workers: 1
-                                      filter: test_latched_counter()
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: b
+                                    Materialize
+                                        Async Filter workers: 1
+                                          filter: test_latched_counter()
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: b
                             """);
             assertJoinFilterEvaluationCount(query, 1, 0);
             // the first LEFT join filters its rows

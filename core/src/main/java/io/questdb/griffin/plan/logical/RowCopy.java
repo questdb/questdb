@@ -49,8 +49,9 @@ public enum RowCopy {
      */
     RANDOM_ACCESS_IN_BATCHES(true, false, true, false),
     /**
-     * Replays the rows of a slave join a nested loop reads again for each master row; past the join budget the copy
-     * releases the rows and reads the join again.
+     * Replays the rows of a slave a nested loop reads again for each master row, whose rewind would compute them
+     * again, see {@link PlanToFactoryRules#isRewindRecomputingRows}; past the join budget the copy releases the rows and
+     * reads the slave again.
      */
     JOIN_CACHE(false, true, false, false),
     /**

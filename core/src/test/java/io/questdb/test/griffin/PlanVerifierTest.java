@@ -1307,6 +1307,26 @@ public class PlanVerifierTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJoinCacheOfFilteredSlave() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE jc_b (k INT)");
+            execute("CREATE TABLE jc_c (k INT)");
+            // a FULL step reads its slave once per master row it cannot skip, and a scan reads its rows again cheaply
+            assertAlgorithmContradicts("SELECT * FROM jc_b CROSS JOIN (SELECT * FROM jc_c WHERE k > 1)", JoinPlan.class, join -> {
+                final JoinInput step = join.getOrderedInputs().getQuick(1);
+                Assert.assertEquals(RowCopy.JOIN_CACHE, step.getInput().getOutputCopy());
+                Assert.assertTrue(PlanToFactoryRules.isRewindRecomputingRows(step.getInput()));
+                step.setJoinType(JoinKind.FULL_OUTER);
+            }, PlanVerifier.OUTPUT_COPY);
+            assertAlgorithmContradicts("SELECT * FROM jc_b CROSS JOIN jc_c", ScanPlan.class, scan -> {
+                Assert.assertNull(scan.getOutputCopy());
+                Assert.assertFalse(PlanToFactoryRules.isRewindRecomputingRows(scan));
+                scan.setOutputCopy(RowCopy.JOIN_CACHE);
+            }, PlanVerifier.OUTPUT_COPY);
+        });
+    }
+
+    @Test
     public void testJoinMaterializedNestedLoopFullOuter() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE m (ts TIMESTAMP) TIMESTAMP(ts)");

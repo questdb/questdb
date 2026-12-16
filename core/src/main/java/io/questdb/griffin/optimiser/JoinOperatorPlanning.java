@@ -710,6 +710,8 @@ final class JoinOperatorPlanning implements Mutable {
             if (step.getAlgorithm() == JoinInput.Algorithm.FULL_FAT_TEMPORAL) {
                 SymbolTablePropagation.applyFullFatTemporalKeys(masterOutput, step);
             }
+            // The slave copy depends on whether the step memoizes its match filter.
+            step.setMatchFilter(PlanToFactoryRules.isOnResidualFiltered(step) ? null : step.getOnResidual());
             rowCopyPlanning.copyStepInputs(join, i);
             // The random access SPLICE needs and the tables the time-frame scan maps symbol keys by include the copies.
             planKeyMappings(join, i, step);
@@ -731,7 +733,6 @@ final class JoinOperatorPlanning implements Mutable {
             if (step.getKeys().size() > 0) {
                 keyTranslations.plan(step.getKeys(), masterOutput, slave.getOutput());
             }
-            step.setMatchFilter(PlanToFactoryRules.isOnResidualFiltered(step) ? null : step.getOnResidual());
             step.setNullKeyMatch(PlanToFactoryRules.nullKeyMatch(step));
             step.setMatchFilterScope(PlanToFactoryRules.matchFilterScope(join, i));
             step.setMemoKeys(PlanToFactoryRules.isMatchMemoized(join, i, context.isParallelGroupByEnabled()) ? step.getMatchFilter() : null,

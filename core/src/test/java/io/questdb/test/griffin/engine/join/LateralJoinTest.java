@@ -17273,11 +17273,12 @@ public class LateralJoinTest extends AbstractCairoTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: a
-                                            Async JIT Filter workers: 1
-                                              filter: 5<v
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: x
+                                            Materialize
+                                                Async JIT Filter workers: 1
+                                                  filter: 5<v
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: x
                                         Hash
                                             SelectedRecord
                                                 GroupBy vectorized: false
