@@ -3711,9 +3711,10 @@ public class LateralJoinTest extends AbstractCairoTest {
     }
 
     // WHERE t.ts <= systimestamp() reads the clock in every row, and t.id >= $1 keeps the refunds that
-    // match no trade for a NULL $1, so the plan keeps the RIGHT join and runs both conjuncts after
-    // it: for $1 = 5, order 1 returns 10 100. For a NULL $1, t.id >= NULL holds for the refunds that
-    // match no trade, and t.ts <= systimestamp() drops them, as their t.ts is NULL, so no row remains.
+    // match no trade for a NULL $1: for $1 = 5, order 1 returns 10 100. For a NULL $1, t.id >= NULL
+    // holds for the refunds that match no trade, and t.ts <= systimestamp() drops them, as their t.ts
+    // is NULL and the clock never is, so no row remains. That conjunct drops every row the RIGHT join
+    // NULL-extends, so the plan runs it as an INNER join and runs both conjuncts in the scan of trades.
     @Test
     public void testLateralCorrelatedRightJoinOnWithBindVariableAfterRowVaryingFilter() throws Exception {
         assertMemoryLeak(() -> {
@@ -3727,7 +3728,10 @@ public class LateralJoinTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 5);
             assertQuery(sql)
                     .noLeakCheck()
-                    .assertsPlanContaining("Filter filter: (systimestamp()>=t.ts and t.id>=$0::int)", "Hash Right Outer Join");
+                    .expectSize()
+                    .withPlanContaining("Hash Join Light", "Async JIT Filter workers: 1", "filter: (systimestamp()>=ts and id>=$0::int)")
+                    .withPlanNotContaining("Outer Join")
+                    .returns("id\ttid\trid\n1\t10\t100\n");
         });
     }
 
@@ -11479,14 +11483,15 @@ public class LateralJoinTest extends AbstractCairoTest {
                 }
             }
             // a conjunct that drops the NULL-extended rows and reads b and the outer row: b.k = o.x lets it read
-            // b.k in place of o.x, so it runs in the body, and the lateral join knows its size
+            // b.k in place of o.x, so it runs in the body, and the lateral join knows its size; the INNER join it
+            // reduces the RIGHT join to lets it read b.k in place of its key a.x too, so it filters the scan of b
             final String bodyConjunct = "SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM a JOIN c ON c.sid = a.id + 11"
                     + " AND o.id > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k = o.x AND a.x < b.k + o.x) l ORDER BY 1, 2, 3";
             for (int i = 0; i < 2; i++) {
                 assertQuery(bodyConjunct)
                         .noLeakCheck()
                         .expectSize()
-                        .withPlanContaining("filter: b.k<b.k+b.k")
+                        .withPlanContaining("filter: k<k+k")
                         .returns(itemRows);
             }
             assertLateralMatchesPerOuterRow("a JOIN c ON c.sid = a.id + 11 AND {I} > 1 RIGHT JOIN b ON a.x = b.k WHERE b.k = {X} AND a.id IS NOT NULL");

@@ -463,19 +463,18 @@ public class MultiJoinTest extends AbstractCairoTest {
                             SelectedRecord
                                 Cross Join
                                     Cross Join
+                                        Hash Join Light
+                                          condition: c.id=b.id
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: b
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: c
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: a
-                                        Materialize
-                                            Hash Join Light
-                                              condition: c.id=b.id
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: b
-                                                Hash
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: c
                                     RecordAsAField
                                         Empty table
                             """)

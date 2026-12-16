@@ -1456,7 +1456,10 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                 Assert.assertEquals(RowCopy.REPLAY, join.getOrderedInputs().getQuick(0).getInput().getOutputCopy());
             });
             assertQuery(last).noLeakCheck().noRandomAccess().withPlanContaining("Materialize").returns("s\tr\n");
-            final String cached = "SELECT m.ts, b.x, information_schema._pg_expandarray(ARRAY[1.0]) r FROM t m CROSS JOIN u b JOIN u c ON b.x = c.y";
+            // a non-deterministic m stays the master the CROSS join reads once, so the join copies the rows of b and c,
+            // which it reads again for every row of m
+            final String cached = "SELECT m.ts, b.x, information_schema._pg_expandarray(ARRAY[1.0]) r FROM (SELECT * FROM t WHERE rnd_int(1, 2, 0) > 0) m"
+                    + " CROSS JOIN u b JOIN u c ON b.x = c.y";
             assertPlanned(engine, sqlExecutionContext, cached, JoinPlan.class, join -> {
                 Assert.assertTrue(PhysicalProperties.isKnownEmpty(join));
                 Assert.assertFalse(join.walkTopDown(plan -> plan instanceof JoinPlan && plan.getOutputCopy() == RowCopy.JOIN_CACHE ? TreeWalk.STOP : TreeWalk.CONTINUE));
