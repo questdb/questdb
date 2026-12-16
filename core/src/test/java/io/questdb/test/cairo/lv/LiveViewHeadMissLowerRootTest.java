@@ -496,6 +496,48 @@ public class LiveViewHeadMissLowerRootTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testCrashAfterTheLowerRootsMetadata() throws Exception {
+        // As above, with the root, the timeline, the segment directory and the retirement queue of the generation that
+        // never came on disk as well.
+        final JobCode stop = job -> job.setCheckpointTimelineTestFailureStage(LiveViewCheckpointTimelineStoreWriter.TEST_FAIL_AFTER_METADATA_PUBLISH);
+        assertRestartRestoresTheHeadAlone(stop);
+        // The late row that follows there retires the timeline that came through. Here a row in stream order follows, which
+        // publishes the next generation onto it.
+        assertMemoryLeak(() -> {
+            restartBetweenTheTwoRoots(stop);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                // The next cadence root is due five minutes after the head.
+                setCurrentMicros(currentMicros + 5 * MINUTE);
+                commit(job, row("00:10", "a", "11.0"));
+                assertNoRefreshFaults("v");
+            }
+            // The lower root that never came has used up no id.
+            final String roots = """
+                    2026-01-01T00:09:00.000000Z id=0 position=11
+                    2026-01-01T00:10:00.000000Z id=1 position=12
+                    """;
+            assertCheckpointRoots(view(), roots);
+            Assert.assertEquals("[]", unknownSegments(view()).toString());
+            assertCatalogueMatchesDisk(view());
+            assertView(STDDEV_QUERY);
+            restartLiveViewsAndRecover();
+            assertRestoredFromTimeline("v");
+            Assert.assertEquals(1, view().getCheckpointRestoreCheckpointId());
+            assertCheckpointRoots(view(), roots);
+            assertView(STDDEV_QUERY);
+            assertNoRefreshFaults("v");
+            dropViewAndBase();
+        });
+    }
+
+    @Test
+    public void testCrashAfterTheLowerRootsSuperblock() throws Exception {
+        // The process stops once the superblock names the lower root, before the refresh takes note of it: the restart
+        // finds both roots, as after a publication that went through.
+        assertRestartKeepsBothRoots(LiveViewCheckpointTimelineStoreWriter.TEST_FAIL_AFTER_SUPERBLOCK_PUBLISH);
+    }
+
+    @Test
     public void testCutKeepsAWholeTimestampGroup() throws Exception {
         // Three keys tie at 00:05, right below the late row: the lower root holds all three.
         withView(STDDEV_QUERY, tenRows() + ", " + row("00:05", "b", "20.5") + ", " + row("00:05", "c", "30.5"), job -> {
@@ -1756,28 +1798,7 @@ public class LiveViewHeadMissLowerRootTest extends AbstractLiveViewTest {
 
     @Test
     public void testRestartAfterBothRootsResumesTheNextLateRow() throws Exception {
-        assertMemoryLeak(() -> {
-            createBase("");
-            execute("INSERT INTO base VALUES " + tenRows());
-            drainWalQueue();
-            createView(STDDEV_QUERY);
-            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
-                seed(job);
-                commit(job, LATE_ROW);
-                assertCheckpointRoots(view(), FIXTURE_ROOTS);
-            }
-            restartLiveViewsAndRecover();
-            assertRestoredFromTimeline("v");
-            Assert.assertEquals("the newest root is the one to restore", 0, view().getCheckpointRestoreCheckpointId());
-            assertCheckpointRoots(view(), FIXTURE_ROOTS);
-            assertView(STDDEV_QUERY);
-            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
-                assertResumesFrom(job, 1, 7, row("00:08:30", "a", "0.25") + ", " + row("00:10", "a", "11.0"));
-                assertLowerRoots(job, 0, 0);
-            }
-            assertView(STDDEV_QUERY);
-            assertNoRefreshFaults("v");
-        });
+        assertRestartKeepsBothRoots(0);
     }
 
     @Test
@@ -1930,6 +1951,101 @@ public class LiveViewHeadMissLowerRootTest extends AbstractLiveViewTest {
                     """);
             assertView(STDDEV_QUERY);
         });
+    }
+
+    @Test
+    public void testStartFromAboveOlderRows() throws Exception {
+        // The base holds three rows below the view's START FROM of 00:03, which no position counts: the view's rows 03, 04
+        // and 05 are below the first late row.
+        // Left out: a commit whose rows all lie below START FROM. It rebuilds the view, though the view takes none of them.
+        // LiveViewRepairRouteFuzzTest#testLowerRoot compares the view's rows after such commits.
+        final String oracle = STDDEV_QUERY.replace("FROM base", "FROM (base WHERE ts >= '2026-01-01T00:03')");
+        for (String startFrom : new String[]{"'2026-01-01T00:03:00.000000Z'", "NOW"}) {
+            assertMemoryLeak(() -> {
+                createBase("");
+                execute("INSERT INTO base VALUES " + tenRows());
+                drainWalQueue();
+                setCurrentMicros(DAY1_MICROS + 3 * MINUTE);
+                execute("CREATE LIVE VIEW v FLUSH EVERY 100ms START FROM " + startFrom + " AS " + STDDEV_QUERY);
+                setCurrentMicros(CLOCK_START);
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    seed(job);
+                    assertCheckpointRoots(view(), "2026-01-01T00:09:00.000000Z id=0 position=7\n");
+                    commit(job, LATE_ROW);
+                    assertLowerRoots(job, 1, 0);
+                    assertCheckpointRoots(view(), """
+                            2026-01-01T00:05:00.000000Z id=1 position=3
+                            2026-01-01T00:09:00.000000Z id=0 position=8
+                            """);
+                    assertView(oracle);
+                    // 05:30, 06, 07, 08, 08:30 and 09 are above the lower root.
+                    assertResumesFrom(job, 1, 6, row("00:08:30", "a", "0.25"));
+                    assertView(oracle);
+                }
+                restartLiveViewsAndRecover();
+                assertRestoredFromTimeline("v");
+                assertCheckpointRoots(view(), """
+                        2026-01-01T00:05:00.000000Z id=1 position=3
+                        2026-01-01T00:09:00.000000Z id=0 position=9
+                        """);
+                assertView(oracle);
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    // With 07:30, seven rows are above the lower root.
+                    assertResumesFrom(job, 1, 7, row("00:07:30", "a", "0.125"));
+                    assertView(oracle);
+                    // The view takes the second row of this commit alone, which makes eleven.
+                    commit(job, row("00:01:45", "a", "78.0") + ", " + row("00:08:45", "a", "3.75"));
+                    final LongList ladder = snapshotCheckpointLadder(view());
+                    Assert.assertEquals(DAY1_MICROS + 9 * MINUTE, ladder.getQuick(ladder.size() - 2));
+                    Assert.assertEquals("position of the newest root", 11, ladder.getQuick(ladder.size() - 1));
+                    assertView(oracle);
+                    // Below a late row at START FROM itself the base has rows and the view has none.
+                    final long rebuilds = countHeadMissRepairs(job);
+                    commit(job, row("00:03", "b", "5.5"));
+                    Assert.assertEquals(rebuilds + 1, countHeadMissRepairs(job));
+                    assertLowerRoots(job, 0, 0);
+                    assertCheckpointRoots(view(), "2026-01-01T00:09:00.000000Z id=0 position=12\n");
+                    assertView(oracle);
+                    // The two rows at 00:03 are below this one.
+                    commit(job, row("00:03:30", "b", "6.5"));
+                    assertLowerRoots(job, 1, 0);
+                    assertCheckpointRoots(view(), """
+                            2026-01-01T00:03:00.000000Z id=1 position=2
+                            2026-01-01T00:09:00.000000Z id=0 position=13
+                            """);
+                    assertView(oracle);
+                    assertNoRefreshFaults("v");
+                }
+                dropViewAndBase();
+            });
+        }
+    }
+
+    @Test
+    public void testTimestampIsNotTheFirstColumn() throws Exception {
+        // The replay looks for its cut in the rows of the view's own scan, whose timestamp stands where the SELECT list has
+        // it: second, third or last, while the base has it first.
+        final String range = "SELECT sym, ts, x, stddev(x)" + RANGE_3M + " v FROM base";
+        final String rows = "SELECT x, sym, ts, stddev(x)" + ROWS_2 + " v FROM base";
+        final String anchored = "SELECT sym, sum(x) OVER w v, x, ts FROM base";
+        final String[][] queries = {
+                {range, range},
+                {rows, rows},
+                {anchored + " WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION date_trunc('day', ts))", anchored.replace(" OVER w", DAILY_ORACLE)},
+        };
+        for (String[] query : queries) {
+            withView(query[0], tenRows(), job -> {
+                commit(job, LATE_ROW);
+                Assert.assertEquals(1, countHeadMissRepairs(job));
+                assertLowerRoots(job, 1, 0);
+                assertCheckpointRoots(view(), FIXTURE_ROOTS);
+                assertView(query[1]);
+                // 05:30, 06, 07, 08, 08:30 and 09 are above the lower root.
+                assertResumesFrom(job, 1, 6, row("00:08:30", "a", "0.25"));
+                assertView(query[1]);
+                assertNoRefreshFaults("v");
+            });
+        }
     }
 
     @Test
@@ -2115,18 +2231,26 @@ public class LiveViewHeadMissLowerRootTest extends AbstractLiveViewTest {
         return minuteRows(0, 9);
     }
 
-    // The data segments on disk the published generation does not name.
-    private static ObjList<String> uncataloguedDataSegments(LiveViewInstance instance) {
+    // The segment files on disk the published generation does not know: what a publication that failed left behind.
+    private static ObjList<String> unknownSegments(LiveViewInstance instance) {
         final ObjList<String> names = new ObjList<>();
-        final Set<Long> catalogue = catalogue(instance);
-        try (Path dir = checkpointsPath(instance); Path path = new Path()) {
+        final Set<Long> known = catalogue(instance);
+        try (Path dir = checkpointsPath(instance); Path path = new Path(); LiveViewCheckpointMetaStore store = new LiveViewCheckpointMetaStore(configuration)) {
+            // The superblock alone names the newest directory segment. The next publication catalogues it.
+            store.of(dir);
+            known.add(store.getSuperblock().pendingDirectorySegmentId);
             final String[] files = new File(LiveViewCheckpointLayout.dataDirPath(path, dir).toString()).list();
             if (files != null) {
                 for (String file : files) {
-                    if (!catalogue.contains(Long.parseLong(file.substring(LiveViewCheckpointLayout.DATA_SEGMENT_PREFIX.length())))) {
+                    if (!known.contains(Long.parseLong(file.substring(LiveViewCheckpointLayout.DATA_SEGMENT_PREFIX.length())))) {
                         names.add(file);
                     }
                 }
+            }
+        }
+        for (long id : metaSegmentIds(instance)) {
+            if (!known.contains(id)) {
+                names.add(LiveViewCheckpointLayout.META_SEGMENT_PREFIX + id);
             }
         }
         return names;
@@ -2226,10 +2350,11 @@ public class LiveViewHeadMissLowerRootTest extends AbstractLiveViewTest {
     }
 
     /**
-     * Stops the process, with {@code stop} run between the publications of the two roots, and asserts the restart
-     * restores the head, that nothing of the lower root stays on disk, and that the next late row keeps its lower root.
+     * Stops the process once the publication of the lower root has reached {@code failureStage}, which is past its
+     * superblock, or once it has ended when that is 0, and asserts the restart restores the head, keeps both roots, and
+     * resumes the next late row from the lower one.
      */
-    private void assertRestartRestoresTheHeadAlone(JobCode stop) throws Exception {
+    private void assertRestartKeepsBothRoots(int failureStage) throws Exception {
         assertMemoryLeak(() -> {
             createBase("");
             execute("INSERT INTO base VALUES " + tenRows());
@@ -2237,23 +2362,42 @@ public class LiveViewHeadMissLowerRootTest extends AbstractLiveViewTest {
             createView(STDDEV_QUERY);
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 seed(job);
-                hooks(job).setSimulateHeadMissLowerRootPublicationStart(() -> {
-                    try {
-                        stop.run(job);
-                    } catch (RuntimeException e) {
-                        throw e;
-                    } catch (Exception e) {
-                        throw new RuntimeException(e);
-                    }
-                });
+                hooks(job).setSimulateHeadMissLowerRootPublicationStart(() -> job.setCheckpointTimelineTestFailureStage(failureStage));
                 commit(job, LATE_ROW);
-                assertHeadStandsAlone(job, 1);
+                assertLowerRoots(job, failureStage == 0 ? 1 : 0, failureStage == 0 ? 0 : 1);
+                assertCheckpointRoots(view(), FIXTURE_ROOTS);
             }
             restartLiveViewsAndRecover();
             assertRestoredFromTimeline("v");
-            Assert.assertEquals(0, view().getCheckpointRestoreCheckpointId());
-            assertCheckpointRoots(view(), HEAD_ONLY_ROOT);
+            Assert.assertEquals("the newest root is the one to restore", 0, view().getCheckpointRestoreCheckpointId());
+            assertCheckpointRoots(view(), FIXTURE_ROOTS);
+            assertCatalogueMatchesDisk(view());
             assertView(STDDEV_QUERY);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                // 05:30, 06, 07, 08, 08:30, 09 and 10 are above the lower root.
+                assertResumesFrom(job, 1, 7, row("00:08:30", "a", "0.25") + ", " + row("00:10", "a", "11.0"));
+                assertLowerRoots(job, 0, 0);
+            }
+            // The new root takes the id after the lower root's.
+            assertCheckpointRoots(view(), """
+                    2026-01-01T00:05:00.000000Z id=1 position=6
+                    2026-01-01T00:09:00.000000Z id=0 position=12
+                    2026-01-01T00:10:00.000000Z id=2 position=13
+                    """);
+            Assert.assertEquals("[]", unknownSegments(view()).toString());
+            assertCatalogueMatchesDisk(view());
+            assertView(STDDEV_QUERY);
+            assertNoRefreshFaults("v");
+        });
+    }
+
+    /**
+     * Stops the process, with {@code stop} run between the publications of the two roots, and asserts the restart
+     * restores the head, that nothing of the lower root stays on disk, and that the next late row keeps its lower root.
+     */
+    private void assertRestartRestoresTheHeadAlone(JobCode stop) throws Exception {
+        assertMemoryLeak(() -> {
+            restartBetweenTheTwoRoots(stop);
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 commit(job, row("00:06:30", "a", "0.375"));
                 assertLowerRoots(job, 1, 0);
@@ -2261,7 +2405,7 @@ public class LiveViewHeadMissLowerRootTest extends AbstractLiveViewTest {
                         2026-01-01T00:06:00.000000Z id=1 position=8
                         2026-01-01T00:09:00.000000Z id=0 position=12
                         """);
-                Assert.assertEquals("[]", uncataloguedDataSegments(view()).toString());
+                Assert.assertEquals("[]", unknownSegments(view()).toString());
                 assertCatalogueMatchesDisk(view());
                 assertView(STDDEV_QUERY);
                 assertNoRefreshFaults("v");
@@ -2440,6 +2584,36 @@ public class LiveViewHeadMissLowerRootTest extends AbstractLiveViewTest {
             }
         });
         return bytes[1];
+    }
+
+    // The fixture and its late row, with the process stopped by what runs between the publications of the two roots: the
+    // restart restores the head and removes what there is of the lower root.
+    private void restartBetweenTheTwoRoots(JobCode stop) throws Exception {
+        createBase("");
+        execute("INSERT INTO base VALUES " + tenRows());
+        drainWalQueue();
+        createView(STDDEV_QUERY);
+        try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+            seed(job);
+            hooks(job).setSimulateHeadMissLowerRootPublicationStart(() -> {
+                try {
+                    stop.run(job);
+                } catch (RuntimeException e) {
+                    throw e;
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            commit(job, LATE_ROW);
+            assertHeadStandsAlone(job, 1);
+        }
+        restartLiveViewsAndRecover();
+        assertRestoredFromTimeline("v");
+        Assert.assertEquals(0, view().getCheckpointRestoreCheckpointId());
+        assertCheckpointRoots(view(), HEAD_ONLY_ROOT);
+        Assert.assertEquals("[]", unknownSegments(view()).toString());
+        assertCatalogueMatchesDisk(view());
+        assertView(STDDEV_QUERY);
     }
 
     private void seed(LiveViewRefreshJob job) {
