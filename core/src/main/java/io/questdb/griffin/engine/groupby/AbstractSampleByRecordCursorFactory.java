@@ -68,6 +68,18 @@ public abstract class AbstractSampleByRecordCursorFactory extends AbstractRecord
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        final AbstractNoRecordSampleByCursor rawCursor = getRawCursor();
+        return RecordCursorFactory.isFunctionStableWithinExecution(timezoneNameFunc)
+                && RecordCursorFactory.isFunctionStableWithinExecution(offsetFunc)
+                && RecordCursorFactory.isFunctionStableWithinExecution(sampleFromFunc)
+                && RecordCursorFactory.isFunctionStableWithinExecution(sampleToFunc)
+                && RecordCursorFactory.areFunctionsStableWithinExecution(recordFunctions)
+                && (rawCursor == null || RecordCursorFactory.areFunctionsStableWithinExecution(rawCursor.groupByFunctions))
+                && base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return false;
     }

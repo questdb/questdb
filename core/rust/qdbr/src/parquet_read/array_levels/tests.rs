@@ -453,3 +453,31 @@ fn array_count_two_bit_rows_skips_padding() {
     let err = LevelRuns::count_rows(&[3, 0x30, 0], 2, 3).unwrap_err();
     assert_eq!(err.to_string(), "array level exceeds maximum");
 }
+
+#[test]
+fn array_duckdb_padded_final_block() {
+    // DuckDB 1.3.2 packs 256 levels even when only three remain. The
+    // unused lanes can still contain values from the previous block.
+    for max in [1, 2, 4, 33] {
+        let width = get_bit_width(max) as usize;
+        let mut bytes = vec![65];
+        bytes.resize(1 + 32 * width, 0xff);
+        // Repetition levels [0, 1, 1], followed by arbitrary padding.
+        let bits = (1u32 << width) | (1 << (2 * width));
+        bytes[1..5].copy_from_slice(&bits.to_le_bytes());
+        assert_eq!(LevelRuns::count_rows(&bytes, max, 3).unwrap(), 1);
+        let mut runs = LevelRuns::new(&bytes, max, 3).unwrap();
+        assert_eq!(runs.take_row_len().unwrap(), 3);
+        assert_eq!(runs.remaining(), 0);
+
+        bytes.pop();
+        let err = LevelRuns::count_rows(&bytes, max, 3).unwrap_err();
+        assert_eq!(err.to_string(), "invalid array level run length");
+    }
+}
+
+#[test]
+fn array_rejects_missing_definition_depth() {
+    let err = ArrayLevels::try_new(1, 1, 0, &[2, 0], &[]).err().unwrap();
+    assert_eq!(err.to_string(), "invalid array level metadata");
+}

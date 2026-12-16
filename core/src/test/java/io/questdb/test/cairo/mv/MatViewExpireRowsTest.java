@@ -54,6 +54,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.model.ExecutionModel;
+import io.questdb.log.LogFactory;
 import io.questdb.mp.Job;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
@@ -795,7 +796,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
     public void testExpireScalarCleanupNanoTimestampLogsPartitionsInNanos() throws Exception {
         // Cleanup logs each partition it compacts or wipes by its floor, which a TIMESTAMP_NS table holds in
         // nanos. The log line formats the floor with the table's timestamp driver, so it names the partition's
-        // actual day.
+        // actual day. A guaranteed logger keeps a full log ring from dropping these INFO lines.
         assertMemoryLeak(() -> {
             execute("create table base (sym symbol, v double, ts timestamp_ns) timestamp(ts) partition by day wal");
             execute("insert into base values " +
@@ -813,6 +814,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                 predicate = m.getExpiryPredicate();
             }
             final LogCapture capture = new LogCapture();
+            LogFactory.enableGuaranteedLogging(RowExpiryCleanupJob.class);
             capture.start();
             try {
                 try (RowExpiryCleanupJob job = new RowExpiryCleanupJob(engine)) {
@@ -823,6 +825,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                 capture.assertLoggedRE("reclaimed fully-expired partition \\[table=mv, partitionTs=2024-01-02T00:00:00\\.000000000Z]");
             } finally {
                 capture.stop();
+                LogFactory.disableGuaranteedLogging(RowExpiryCleanupJob.class);
             }
             drainWalAndMatViewQueues();
         });

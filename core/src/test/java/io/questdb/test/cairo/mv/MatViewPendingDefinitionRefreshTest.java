@@ -43,6 +43,7 @@ import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.log.LogFactory;
 import io.questdb.mp.Job;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolConfiguration;
@@ -60,7 +61,9 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
+import org.junit.After;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.io.Closeable;
@@ -97,6 +100,24 @@ public class MatViewPendingDefinitionRefreshTest extends AbstractCairoTest {
     // the error of a user REFRESH ... RANGE that meets a pending definition in the refresh job
     private static final String RANGE_ERROR = "an earlier ALTER MATERIALIZED VIEW ... AS is not applied yet, run the REFRESH ... RANGE again";
     private static final String SUM_SQL = "SELECT ts, sum(x) AS s FROM base SAMPLE BY 1h";
+
+    @Override
+    @Before
+    public void setUp() {
+        // The tests assert INFO and ERROR lines of these classes, which the async log drops while its ring is full.
+        LogFactory.enableGuaranteedLogging(ApplyWal2TableJob.class, MatViewRefreshJob.class, MatViewStateStoreImpl.class);
+        super.setUp();
+    }
+
+    @Override
+    @After
+    public void tearDown() throws Exception {
+        try {
+            super.tearDown();
+        } finally {
+            LogFactory.disableGuaranteedLogging(ApplyWal2TableJob.class, MatViewRefreshJob.class, MatViewStateStoreImpl.class);
+        }
+    }
 
     @Test
     public void testAlterAndRowsBetweenLockAndReaderDefer() throws Exception {

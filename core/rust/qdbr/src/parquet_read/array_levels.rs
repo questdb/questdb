@@ -283,6 +283,27 @@ impl<'a> LevelRuns<'a> {
         Ok((level, len))
     }
 
+    // A row that starts with empty lists may still contain elements. Merge
+    // the leading markers into one span, leaving the first leaf unread.
+    pub(super) fn take_list_markers(
+        &mut self,
+        mut deepest: u32,
+        mut len: usize,
+        count: usize,
+    ) -> ParquetResult<(u32, usize)> {
+        while len < count {
+            let level = self.required()?;
+            if level + 1 >= self.max {
+                break;
+            }
+            deepest = deepest.max(level);
+            let take = self.len.min(count - len);
+            len += take;
+            self.len -= take;
+        }
+        Ok((deepest, len))
+    }
+
     // A partial group followed by another run is typical of sparse
     // nulls. Keep copying spans unless we can batch a group or finish the row.
     #[inline]
@@ -601,15 +622,13 @@ impl<'a> LevelRuns<'a> {
         if self.input.is_empty() {
             return Err(fmt_err!(Layout, "truncated array level run"));
         }
-        let limit = if header & 1 == 0 {
-            self.remaining
-        } else {
-            self.remaining.div_ceil(8)
-        };
-        if count == 0 || count > limit {
+        if count == 0 {
             return Err(fmt_err!(Layout, "invalid array level run length"));
         }
         if header & 1 == 0 {
+            if count > self.remaining {
+                return Err(fmt_err!(Layout, "invalid array level run length"));
+            }
             let (value, rest) = self
                 .input
                 .split_at_checked(self.width.div_ceil(8))
@@ -622,6 +641,15 @@ impl<'a> LevelRuns<'a> {
             self.len = count;
             self.remaining -= self.len;
             return Ok(());
+        }
+        // DuckDB 1.3 writes a full 256-level block even for the final
+        // partial run. Accept the extra groups only for a complete block
+        // at the end of the stream. Never count its padding as levels.
+        const DUCKDB_GROUPS: usize = 256 / 8;
+        if count > self.remaining.div_ceil(8)
+            && (count != DUCKDB_GROUPS || self.input.len() != DUCKDB_GROUPS * self.width)
+        {
+            return Err(fmt_err!(Layout, "invalid array level run length"));
         }
         // Older QuestDB writers omitted whole padding bytes from the final
         // group. Require every logical level, including its last partial byte.

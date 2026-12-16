@@ -6,12 +6,18 @@ use crate::parquet_read::column_sink::var::ARRAY_AUX_SIZE;
 use crate::parquet_read::page::{split_buffer, DataPage};
 use crate::parquet_read::slicer::{ByteSink, DataPageSlicer};
 use crate::parquet_read::ColumnChunkBuffers;
-use crate::parquet_write::array::{append_array_null, append_array_nulls};
+use crate::parquet_write::array::{append_array_null, append_array_nulls, append_raw_array};
 use std::ops::Range;
 
 fn page_levels<'a>(page: &DataPage<'a>) -> ParquetResult<ArrayLevels<'a>> {
     let (rep_levels, def_levels, _) = split_buffer(page)?;
     let dims = page.descriptor.max_rep_level;
+    if dims < 1 {
+        return Err(fmt_err!(
+            InvalidLayout,
+            "invalid array max repetition level {dims}"
+        ));
+    }
     if dims > ARRAY_NDIMS_LIMIT as i16 {
         return Err(fmt_err!(
             Unsupported,
@@ -187,10 +193,43 @@ fn read_shape_3d(reps: &mut LevelRuns) -> ParquetResult<([u32; 3], usize)> {
         count += n;
     }
     let shape = [planes, max_rows.max(rows), max_cols.max(cols)];
-    if shape.into_iter().try_fold(1, u32::checked_mul) != Some(count) {
-        return Err(fmt_err!(InvalidLayout, "incomplete array structure"));
-    }
     Ok((shape, count as usize))
+}
+
+fn append_empty_array(
+    buffers: &mut ColumnChunkBuffers,
+    shape: &[u32],
+    count: usize,
+    deepest: u32,
+    max_def: u32,
+) -> ParquetResult<usize> {
+    let dims = shape.len();
+    let prefix = if count == 1 && deepest == 1 {
+        0
+    } else {
+        // Repetitions reveal dimensions with multiple items. Definitions
+        // also reveal singleton lists before the first empty dimension.
+        let repeated = shape.iter().rposition(|&n| n > 1).map_or(0, |i| i + 1);
+        let defined = if max_def as usize == dims + 2 {
+            deepest as usize - 1
+        } else if max_def as usize == 2 * dims + 1 {
+            deepest as usize / 2
+        } else {
+            1
+        };
+        defined.max(repeated).min(dims - 1)
+    };
+    let mut header = [[0; 4]; ARRAY_NDIMS_LIMIT];
+    for (dst, dim) in header.iter_mut().zip(&shape[..prefix]) {
+        *dst = dim.to_le_bytes();
+    }
+    let size = align8b(dims * 4);
+    append_raw_array(
+        &mut buffers.aux_vec,
+        &mut buffers.data_vec,
+        &header.as_flattened()[..size],
+    )?;
+    Ok(size)
 }
 
 #[inline]
@@ -236,12 +275,6 @@ fn read_and_append_one_row<T: DataPageSlicer, const D: usize>(
             indices[k..dims].fill(1);
             count += len;
         }
-        let expected = shape[..dims]
-            .iter()
-            .try_fold(1usize, |n, &d| n.checked_mul(d as usize));
-        if expected != Some(count) {
-            return Err(fmt_err!(InvalidLayout, "incomplete array structure"));
-        }
     }
 
     let defs = &mut levels.defs;
@@ -252,6 +285,25 @@ fn read_and_append_one_row<T: DataPageSlicer, const D: usize>(
         }
         append_array_null(&mut buffers.aux_vec, &buffers.data_vec)?;
         return Ok(0);
+    }
+
+    // A null leaf counts as an element. Lower levels can mark empty
+    // lists when the schema has at least two optional nodes.
+    if def + 1 < max_def && max_def as usize >= dims + 2 {
+        (def, len) = defs.take_list_markers(def, len, count)?;
+        if len == count {
+            return append_empty_array(buffers, &shape[..dims], count, def, max_def);
+        }
+    }
+
+    // Empty prefixes need no rectangular element grid.
+    if D == 0 {
+        let expected = shape[..dims]
+            .iter()
+            .try_fold(1usize, |n, &d| n.checked_mul(d as usize));
+        if expected != Some(count) {
+            return Err(fmt_err!(InvalidLayout, "incomplete array structure"));
+        }
     }
 
     let data = &mut buffers.data_vec;

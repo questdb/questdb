@@ -209,6 +209,7 @@ public enum PropertyKey implements ConfigPropertyKey {
     CAIRO_SQL_DISTINCT_TIMESTAMP_LOAD_FACTOR("cairo.sql.distinct.timestamp.load.factor"),
     CAIRO_SQL_PAGE_FRAME_MIN_ROWS("cairo.sql.page.frame.min.rows"),
     CAIRO_SQL_PAGE_FRAME_MAX_ROWS("cairo.sql.page.frame.max.rows"),
+    CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS("cairo.sql.page.frame.ramp.start.rows"),
     CAIRO_SMALL_SQL_PAGE_FRAME_MIN_ROWS("cairo.sql.small.page.frame.min.rows"),
     CAIRO_SMALL_SQL_PAGE_FRAME_MAX_ROWS("cairo.sql.small.page.frame.max.rows"),
     CAIRO_SQL_JIT_IR_MEMORY_PAGE_SIZE("cairo.sql.jit.ir.memory.page.size"),
@@ -398,6 +399,7 @@ public enum PropertyKey implements ConfigPropertyKey {
     HTTP_NET_CONNECTION_RCVBUF("http.net.connection.rcvbuf"),
     HTTP_RECEIVE_BUFFER_SIZE("http.receive.buffer.size"), // deprecated
     HTTP_RECV_BUFFER_SIZE("http.recv.buffer.size"),
+    HTTP_RECV_TIME_SLICE("http.recv.time.slice"),
     HTTP_SEND_BUFFER_SIZE("http.send.buffer.size"),
     HTTP_TEXT_JSON_CACHE_LIMIT("http.text.json.cache.limit"),
     HTTP_TEXT_JSON_CACHE_SIZE("http.text.json.cache.size"),

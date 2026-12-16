@@ -33,7 +33,9 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.DoubleFunction;
+import io.questdb.griffin.engine.functions.QuaternaryFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -155,7 +157,7 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
      * Optimized function for the common case where lat1/lon1 are constant.
      * Precomputes cosLat and metersPerDegLon to eliminate Math.cos() from hot path.
      */
-    private static class ConstPoint1GeoDistanceFunction extends DoubleFunction {
+    private static class ConstPoint1GeoDistanceFunction extends DoubleFunction implements BinaryFunction {
         private final double lat1;
         private final Function lat2Func;
         private final int lat2Pos;
@@ -195,8 +197,18 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public int getComplexity() {
+        public Function getLeft() {
+            return lat2Func;
+        }
+
+        @Override
+        public int getOwnComplexity() {
             return COMPLEXITY_GEO;
+        }
+
+        @Override
+        public Function getRight() {
+            return lon2Func;
         }
 
         @Override
@@ -276,7 +288,7 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
      * General function for when lat1/lon1 are not constant.
      * Uses midpoint latitude for the cosLat calculation.
      */
-    private static class GeoDistanceFunction extends DoubleFunction {
+    private static class GeoDistanceFunction extends DoubleFunction implements QuaternaryFunction {
         private final Function lat1Func;
         private final int lat1Pos;
         private final Function lat2Func;
@@ -323,7 +335,27 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public int getComplexity() {
+        public Function getFunc0() {
+            return lat1Func;
+        }
+
+        @Override
+        public Function getFunc1() {
+            return lon1Func;
+        }
+
+        @Override
+        public Function getFunc2() {
+            return lat2Func;
+        }
+
+        @Override
+        public Function getFunc3() {
+            return lon2Func;
+        }
+
+        @Override
+        public int getOwnComplexity() {
             return COMPLEXITY_GEO;
         }
 

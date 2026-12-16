@@ -14,6 +14,8 @@ use parquet2::read::levels::get_bit_width;
 use parquet2::schema::types::{PhysicalType, PrimitiveType};
 use qdb_core::col_type::{encode_array_type, ColumnTypeTag};
 
+mod empty;
+
 fn with_page<R>(
     dims: i16,
     count: i32,
@@ -65,9 +67,9 @@ fn with_encoded_page<R>(
     test(&page)
 }
 
-fn double_array_column() -> QdbMetaCol {
+fn double_array_column(dims: i32) -> QdbMetaCol {
     QdbMetaCol {
-        column_type: encode_array_type(ColumnTypeTag::Double, 1).unwrap(),
+        column_type: encode_array_type(ColumnTypeTag::Double, dims).unwrap(),
         column_top: 0,
         format: None,
         ascii: None,
@@ -217,7 +219,7 @@ fn array_rejects_bad_metadata_and_lengths() {
             &[6, 6],
             "incomplete array structure",
         ),
-        (0, 1, &[], &[2, 2], "invalid array level metadata"),
+        (0, 1, &[], &[2, 2], "invalid array max repetition level 0"),
         (1, -1, &[2, 0], &[2, 3], "invalid array level metadata"),
         (
             33,
@@ -337,8 +339,7 @@ fn array_empty_page_and_filters() {
 #[test]
 fn array_jagged_inner_lists_and_filtered_page_offsets() {
     // Rows: NULL, [[-0, 2], [], [3]], empty outer list, [[4]], NULL.
-    // Preserve the existing LIST layout: each empty marker occupies a NaN
-    // slot. The 2D header stores the maximum inner width without padding.
+    // The jagged row has leaves, so its empty inner list occupies a NaN slot.
     let rep = encoded(&[0, 0, 2, 1, 1, 0, 0, 0], 2);
     let def = encoded(&[0, 4, 4, 2, 4, 1, 4, 0], 4);
     let values = [-0.0, 2.0, 3.0, 4.0].map(f64::to_le_bytes).concat();
@@ -351,7 +352,7 @@ fn array_jagged_inner_lists_and_filtered_page_offsets() {
         f64::NAN.to_bits(),
         3.0f64.to_bits(),
     ];
-    let empty = [1u64 | (1 << 32), f64::NAN.to_bits()];
+    let empty = [0u64];
     let single = [1u64 | (1 << 32), 4.0f64.to_bits()];
     let mut expected = Vec::new();
     let mut aux = Vec::new();
@@ -645,7 +646,7 @@ fn array_packed_null_word_without_values() {
                 page,
                 Some(&dict),
                 &mut buffers,
-                double_array_column(),
+                double_array_column(1),
                 0,
                 1,
                 None,
@@ -720,7 +721,7 @@ fn array_packed_definitions_with_dictionary() {
                 page,
                 Some(&dict),
                 &mut buffers,
-                double_array_column(),
+                double_array_column(1),
                 0,
                 1,
                 None,
@@ -755,7 +756,7 @@ fn array_filtered_dictionary_skips_elements_in_previous_row() {
                 page,
                 Some(&dict),
                 &mut buffers,
-                double_array_column(),
+                double_array_column(1),
                 0,
                 2,
                 0,
@@ -892,4 +893,42 @@ fn array_null_elements_allocation_failure_returns_error() {
     check_null_elements::<2, false>(4096, true);
     check_null_elements::<1, true>(4096, true);
     check_null_elements::<2, true>(4096, true);
+}
+
+#[test]
+fn array_rejects_zero_max_rep_level_v2() {
+    use parquet2::page::DataPageHeaderV2;
+    let tas = TestAllocatorState::new();
+    let header = DataPageHeader::V2(DataPageHeaderV2 {
+        num_values: 1,
+        encoding: Encoding::Plain.into(),
+        num_nulls: 0,
+        num_rows: 1,
+        definition_levels_byte_length: 0,
+        repetition_levels_byte_length: 0,
+        is_compressed: Some(false),
+        statistics: None,
+    });
+    let descriptor = Descriptor {
+        primitive_type: PrimitiveType::from_physical("a".into(), PhysicalType::Double),
+        max_def_level: 4,
+        max_rep_level: 0,
+    };
+    let page = DataPage {
+        header: &header,
+        descriptor: &descriptor,
+        buffer: &[],
+    };
+    for mode in [
+        DecodeModeContext::unfiltered(0, 1),
+        filtered(0..1, 0, 0..1, &[0]),
+    ] {
+        let mut buffers = ColumnChunkBuffers::new(tas.allocator());
+        let mut slicer = DataPageFixedSlicer::<8>::new(&[], 0);
+        let err =
+            decode_array_page::<_, false>(&page, mode, &mut slicer, &mut buffers).unwrap_err();
+        assert!(matches!(err.reason(), ParquetErrorReason::InvalidLayout));
+        assert_eq!(err.to_string(), "invalid array max repetition level 0");
+    }
+    assert_eq!(tas.rss_mem_used(), 0);
 }

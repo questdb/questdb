@@ -99,6 +99,61 @@ public class QueryModelWrapper implements IQueryModel {
     }
 
     @Override
+    public void addFullJoinCoalescedTag(CharSequence name, ExpressionNode masterExpr, ExpressionNode slaveExpr) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void clearFullJoinCoalescedTags() {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public int getFullJoinCoalescedTagCount() {
+        return delegate.getFullJoinCoalescedTagCount();
+    }
+
+    @Override
+    public int getFullJoinCoalescedTagIndex(CharSequence name) {
+        return delegate.getFullJoinCoalescedTagIndex(name);
+    }
+
+    @Override
+    public ExpressionNode getFullJoinTagMasterExpr(int index) {
+        return delegate.getFullJoinTagMasterExpr(index);
+    }
+
+    @Override
+    public CharSequence getFullJoinTagName(int index) {
+        return delegate.getFullJoinTagName(index);
+    }
+
+    @Override
+    public ExpressionNode getFullJoinTagSlaveExpr(int index) {
+        return delegate.getFullJoinTagSlaveExpr(index);
+    }
+
+    @Override
+    public boolean hasFullJoinCoalescedTags() {
+        return delegate.hasFullJoinCoalescedTags();
+    }
+
+    @Override
+    public boolean isFullJoinCoalescedTag(CharSequence name) {
+        return delegate.isFullJoinCoalescedTag(name);
+    }
+
+    @Override
+    public void moveFullJoinCoalescedTagsFrom(IQueryModel source) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setFullJoinTagSlaveExpr(int index, ExpressionNode slaveExpr) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
     public void addGroupBy(ExpressionNode node) {
         throw new UnsupportedOperationException();
     }
@@ -312,6 +367,21 @@ public class QueryModelWrapper implements IQueryModel {
     @Override
     public ObjList<QueryColumn> getColumns() {
         return delegate.getColumns();
+    }
+
+    @Override
+    public ExpressionNode getConditionalScanFilter() {
+        return delegate.getConditionalScanFilter();
+    }
+
+    @Override
+    public int getConditionalScanMaxWhereOrder() {
+        return delegate.getConditionalScanMaxWhereOrder();
+    }
+
+    @Override
+    public int getConditionalScanMinWhereOrder() {
+        return delegate.getConditionalScanMinWhereOrder();
     }
 
     @Override
@@ -879,8 +949,14 @@ public class QueryModelWrapper implements IQueryModel {
     }
 
     @Override
+    public boolean isConditionalNullExtensionMatched() {
+        return delegate.isConditionalNullExtensionMatched();
+    }
+
+    // A shared wrapper is read-only; LateralJoinRewriter decorrelates its delegate at the owning site.
+    @Override
     public boolean isCorrelatedAtDepth(int depth) {
-        return delegate.isCorrelatedAtDepth(depth);
+        return false;
     }
 
     @Override
@@ -919,6 +995,11 @@ public class QueryModelWrapper implements IQueryModel {
     }
 
     @Override
+    public boolean isImpliedKeyOuterJoin() {
+        return delegate.isImpliedKeyOuterJoin();
+    }
+
+    @Override
     public ExpressionNode getLateralCountCoalesceGuard() {
         return delegate.getLateralCountCoalesceGuard();
     }
@@ -926,6 +1007,16 @@ public class QueryModelWrapper implements IQueryModel {
     @Override
     public boolean isLateralCountCoalesceRequired() {
         return delegate.isLateralCountCoalesceRequired();
+    }
+
+    @Override
+    public boolean isMasterNullRejected() {
+        return delegate.isMasterNullRejected();
+    }
+
+    @Override
+    public boolean isMovableAfterOuterJoins() {
+        return delegate.isMovableAfterOuterJoins();
     }
 
     @Override
@@ -941,6 +1032,11 @@ public class QueryModelWrapper implements IQueryModel {
     @Override
     public boolean isOrderDescendingByDesignatedTimestampOnly() {
         return delegate.isOrderDescendingByDesignatedTimestampOnly();
+    }
+
+    @Override
+    public boolean isOuterRefJoinChecked() {
+        return delegate.isOuterRefJoinChecked();
     }
 
     @Override
@@ -1140,6 +1236,21 @@ public class QueryModelWrapper implements IQueryModel {
     }
 
     @Override
+    public void setConditionalNullExtensionMatched(boolean conditionalNullExtensionMatched) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setConditionalScanFilter(ExpressionNode conditionalScanFilter) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setConditionalScanWhereOrder(int minWhereOrder, int maxWhereOrder) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
     public void setConstWhereClause(ExpressionNode constWhereClause) {
         throw new UnsupportedOperationException();
     }
@@ -1284,6 +1395,11 @@ public class QueryModelWrapper implements IQueryModel {
     }
 
     @Override
+    public void setImpliedKeyOuterJoin(boolean impliedKeyOuterJoin) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
     public void setMetadataVersion(long metadataVersion) {
         throw new UnsupportedOperationException();
     }
@@ -1295,6 +1411,16 @@ public class QueryModelWrapper implements IQueryModel {
 
     @Override
     public void setModelType(int modelType) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setMasterNullRejected(boolean masterNullRejected) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setMovableAfterOuterJoins(boolean movableAfterOuterJoins) {
         throw new UnsupportedOperationException();
     }
 
@@ -1335,6 +1461,11 @@ public class QueryModelWrapper implements IQueryModel {
 
     @Override
     public void setOuterJoinExpressionClause(ExpressionNode outerJoinExpressionClause) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setOuterRefJoinChecked(boolean isOuterRefJoinChecked) {
         throw new UnsupportedOperationException();
     }
 

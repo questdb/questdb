@@ -2463,8 +2463,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
 
                 // Build column-ID mapping between table schema and parquet file.
                 // This allows O3 merge to work after ADD/DROP COLUMN: columns are
-                // matched by their writer index (stored as field_id in parquet),
-                // not by position.
+                // matched by their writer index (stored in QdbMeta, with legacy
+                // field_id fallback), not by position.
                 final int columnCount = tableWriterMetadata.getColumnCount();
                 final IntIntHashMap parquetColIdToIdx = ctx.getParquetColIdToIdx();
                 for (int i = 0; i < parquetColumnCount; i++) {
@@ -2511,7 +2511,17 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 // carries any such column, force a full rewrite that re-encodes every row group through
                 // the conversion path under the migrated Optional schema, so no Required page survives.
                 // New (already Optional) files report a positive max def level and keep the raw-copy path.
-                final boolean forceFullReencode = hasLegacyRequiredNoSentinelColumn(partitionDecoder.metadata(), parquetColumnCount);
+                // Similarly, when a schema change installs a new target schema whose array encoding
+                // (raw BYTE_ARRAY vs nested Parquet LIST) disagrees with an existing array column in
+                // the source file, raw-copying untouched row groups would place raw chunks under a
+                // LIST footer (or vice versa); force a full re-encode in that case too.
+                final boolean forceFullReencode = hasLegacyRequiredNoSentinelColumn(partitionDecoder.metadata(), parquetColumnCount)
+                        || (hasSchemaChange && hasMismatchedArrayEncoding(
+                        parquetMeta,
+                        tableWriterMetadata,
+                        tableToParquetIdx,
+                        cairoConfiguration.isPartitionEncoderParquetRawArrayEncoding()
+                ));
                 // QuestDB 9.3.4 - 10.0.1 merged O3 rows in place without resetting the column tops in _cv. The
                 // rewrite path heals such a partition: its commit zeroes every column top and the indexes are
                 // rebuilt from row 0 in the new directory.
@@ -3441,7 +3451,9 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 }
             }
             final boolean hasSchemaChange = hasMissingColumns || mappedParquetColumns < parquetColumnCount || hasTypeConvertedColumns;
-            final boolean forceFullReencode = hasLegacyRequiredNoSentinelColumn(parquetMeta, parquetColumnCount);
+            final boolean rawArrayEncoding = configuration.isPartitionEncoderParquetRawArrayEncoding();
+            final boolean forceFullReencode = hasLegacyRequiredNoSentinelColumn(parquetMeta, parquetColumnCount)
+                    || (hasSchemaChange && hasMismatchedArrayEncoding(parquetMeta, metadata, tableToParquetIdx, rawArrayEncoding));
             final boolean isFullyMaterialized = hasSchemaChange || forceFullReencode;
 
             final int timestampIndex = metadata.getTimestampIndex();
@@ -3450,7 +3462,6 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             final int rowGroupSize = configuration.getPartitionEncoderParquetRowGroupSize();
             final int dataPageSize = configuration.getPartitionEncoderParquetDataPageSize();
             final boolean statisticsEnabled = configuration.isPartitionEncoderParquetStatisticsEnabled();
-            final boolean rawArrayEncoding = configuration.isPartitionEncoderParquetRawArrayEncoding();
             final double bloomFilterFpp = configuration.getPartitionEncoderParquetBloomFilterFpp();
             final double minCompressionRatio = configuration.getPartitionEncoderParquetMinCompressionRatio();
             final int opts = configuration.getWriterFileOpenOpts();
@@ -4839,7 +4850,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
     ) {
         // Count missing columns (present in table but absent from parquet).
         // This may be zero in a DROP-only scenario - the function still
-        // handles column remapping via field_id, dropping extra parquet
+        // handles column remapping via column id, dropping extra parquet
         // columns that no longer exist in the table schema.
         int nullColCount = 0;
         final int columnCount = tableWriterMetadata.getColumnCount();
@@ -4851,7 +4862,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
 
         if (nullColCount == 0) {
             // DROP-only: no null columns needed, but the Rust function
-            // still remaps existing columns by field_id, skipping dropped ones.
+            // still remaps existing columns by column id, skipping dropped ones.
             partitionUpdater.copyRowGroupWithNullColumns(rowGroupIndex, 0, 0);
             return;
         }
@@ -5300,6 +5311,33 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                         || srcTag == ColumnType.SYMBOL) {
                     return true;
                 }
+            }
+        }
+        return false;
+    }
+
+    // Detects a surviving array column whose on-disk encoding (raw BYTE_ARRAY: max def level 1,
+    // or nested Parquet LIST: max def level dim + 2) disagrees with the target rawArrayEncoding
+    // setting. When a schema change installs a new target schema built with rawArrayEncoding,
+    // raw-copying untouched row groups would place raw chunks under a LIST footer (or vice versa).
+    private static boolean hasMismatchedArrayEncoding(
+            ParquetMetaFileReader meta,
+            TableRecordMetadata tableMetadata,
+            IntList tableToParquetIdx,
+            boolean rawArrayEncoding
+    ) {
+        for (int i = 0, n = tableMetadata.getColumnCount(); i < n; i++) {
+            final int colType = tableMetadata.getColumnType(i);
+            if (colType < 0 || !ColumnType.isArray(colType)) {
+                continue;
+            }
+            final int parquetIdx = tableToParquetIdx.getQuick(i);
+            if (parquetIdx < 0) {
+                continue;
+            }
+            final int expectedMaxDefLevel = rawArrayEncoding ? 1 : ColumnType.decodeArrayDimensionality(colType) + 2;
+            if (meta.getColumnMaxDefLevel(parquetIdx) != expectedMaxDefLevel) {
+                return true;
             }
         }
         return false;
