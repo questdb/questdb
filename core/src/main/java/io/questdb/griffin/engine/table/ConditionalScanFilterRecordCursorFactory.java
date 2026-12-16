@@ -58,9 +58,10 @@ import java.io.Closeable;
  *     <li>If the probe returns {@code false}, the kept post-join filter drops every NULL-extended
  *     row for this execution, so the factory delegates directly to the filtered scan (JIT, async
  *     filter, interval scan, symbol index, or Parquet row-group pruning).</li>
- *     <li>If the probe returns {@code true} (or throws a non-fatal cast/SQL error), the factory
- *     delegates directly to the unfiltered scan so the kept post-join filter produces exact results
- *     and reports any error on real rows at its original position.</li>
+ *     <li>If the probe returns {@code true}, or throws any error other than an interruption,
+ *     including running out of query memory, the factory delegates directly to the unfiltered scan
+ *     so the kept post-join filter produces exact results and reports any error on real rows at its
+ *     original position.</li>
  * </ul>
  * <p>
  * Both branches always open the underlying base scan, preserving {@link io.questdb.griffin.engine.join.SharedPrimary}
@@ -155,8 +156,7 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
     public static byte evaluateProbe(
             @NotNull Function probeFilter,
             @NotNull Record nullRecord,
-            SqlExecutionContext executionContext,
-            boolean deferOutOfMemory
+            SqlExecutionContext executionContext
     ) {
         final SqlExecutionResources resources = executionContext.getExecutionResources();
         final int resourceMark = resources != null ? resources.resourceCount() : 0;
@@ -164,7 +164,7 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
             probeFilter.init(NULL_SYMBOL_TABLE_SOURCE, executionContext);
             return probeFilter.getBool(nullRecord) ? PROBE_PASS : PROBE_FILTER;
         } catch (CairoException e) {
-            if (e.isInterruption() || (!deferOutOfMemory && e.isOutOfMemory())) {
+            if (e.isInterruption()) {
                 throw e;
             }
             return PROBE_THREW;
@@ -193,14 +193,10 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
     }
 
     public byte evaluateAndCacheProbe(SqlExecutionContext executionContext) {
-        return evaluateAndCacheProbe(executionContext, false);
-    }
-
-    public byte evaluateAndCacheProbe(SqlExecutionContext executionContext, boolean deferOutOfMemory) {
         if (cachedProbeState != PROBE_UNSET) {
             return cachedProbeState;
         }
-        final byte state = evaluateProbe(probeFilter, nullRecord, executionContext, deferOutOfMemory);
+        final byte state = evaluateProbe(probeFilter, nullRecord, executionContext);
         cachedProbeState = state;
         return state;
     }
@@ -339,7 +335,7 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
         if (cachedProbeState != PROBE_UNSET) {
             return cachedProbeState == PROBE_FILTER;
         }
-        return evaluateProbe(probeFilter, nullRecord, executionContext, true) == PROBE_FILTER;
+        return evaluateProbe(probeFilter, nullRecord, executionContext) == PROBE_FILTER;
     }
 
     @Override

@@ -50,6 +50,7 @@ import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.OrderByMnemonic;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -3065,7 +3066,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testBailoutDeepNestedSubQueryCompilesInBoundedTime() throws Exception {
+    public void testBailoutDeepNestedSubQueryCompilesWithinLinearBudget() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE nest_idx (id INT, sym SYMBOL INDEX, tag SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO nest_idx " +
@@ -3073,22 +3074,27 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     "  timestamp_sequence('2024-01-01T00:00:00.000000Z', 1_000_000L) " +
                     "FROM long_sequence(50)");
 
+            final int depth = 16;
             final StringBuilder sql = new StringBuilder("SELECT count() FROM nest_idx WHERE sym LIKE 'S%' AND tag IN ");
             final StringBuilder tail = new StringBuilder();
-            for (int d = 0; d < 16; d++) {
+            for (int d = 0; d < depth; d++) {
                 sql.append("(SELECT sym FROM nest_idx WHERE sym LIKE 'S%' AND tag IN ");
                 tail.append(')');
             }
             sql.append("(SELECT sym FROM nest_idx WHERE v > 10)").append(tail);
 
-            final long start = System.nanoTime();
-            assertQuery(sql.toString())
-                    .noRandomAccess()
-                    .expectSize()
-                    .noLeakCheck()
-                    .returns("count\n5\n");
-            final long elapsedMs = (System.nanoTime() - start) / 1_000_000;
-            Assert.assertTrue("depth-16 nested symbol-pattern sub-query compile took " + elapsedMs + "ms", elapsedMs < 5_000);
+            // A speculative level compiles its sub-query twice, so without the depth cap the compiles double per
+            // level. Past the cap's 4 levels, each deeper sub-query compiles 16 times, so the budget grows linearly.
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                compiler.setMaxSubQueryCompilesForTesting(16 * (depth + 2));
+                try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                    assertFactory(factory)
+                            .withContext(sqlExecutionContext)
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("count\n5\n");
+                }
+            }
         });
     }
 

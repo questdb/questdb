@@ -6808,7 +6808,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testProbeCairoExceptionDeferralOomAndInterruption() throws Exception {
+    public void testProbeCairoExceptionDeferralAndInterruption() throws Exception {
         assertMemoryLeak(() -> {
             // 1) Non-fatal CairoException in probeFilter on empty tables:
             //    dateadd($1, $2, ce0.ts) references column ce0.ts (so it evaluates per row, not in init())
@@ -6855,43 +6855,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                             })
                     ));
 
-            // 2) Probe OOM CairoException (e.isOutOfMemory() == true) MUST propagate even on empty tables:
-            //    when $1 is NULL, eo0.c = $1 evaluates to true on NullRecord and evaluates json_extract($2, '$.a'),
-            //    which exceeds the per-query memory limit during probe evaluation.
-            execute("CREATE TABLE eo0 (c INT, k INT, s VARCHAR)");
-            execute("CREATE TABLE eo2 (k INT)");
-            final String oomSql = "SELECT eo0.k, eo2.k FROM eo0 RIGHT JOIN eo2 ON eo2.k = eo0.k"
-                    + " WHERE eo0.c = $1 AND json_extract($2, '$.a') = eo0.s";
-            final String largeJson = "{\"a\":\"" + "x".repeat(4096) + "\"}";
-            bindVariableService.clear();
-            bindVariableService.setInt(0, 1);
-            bindVariableService.setStr(1, largeJson);
-            assertQuery(oomSql)
-                    .noLeakCheck()
-                    .assertsPlanContaining("Conditional Filter");
-
-            try (RecordCursorFactory factory = select(oomSql)) {
-                bindVariableService.clear();
-                bindVariableService.setInt(0, Numbers.INT_NULL);
-                bindVariableService.setStr(1, largeJson);
-                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1024L);
-                try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
-                    Assert.fail("expected OOM CairoException from probe evaluation");
-                } catch (CairoException e) {
-                    Assert.assertTrue("expected isOutOfMemory(), got: " + e.getMessage(), e.isOutOfMemory());
-                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
-                } finally {
-                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
-                }
-
-                // After lifting the limit, the same compiled factory succeeds cleanly.
-                assertFactory(factory)
-                        .withContext(sqlExecutionContext)
-                        .noRandomAccess()
-                        .returns("k\tk1\n");
-            }
-
-            // 3) Probe interruption CairoException (e.isInterruption() == true) MUST propagate and close probe state.
+            // 2) Probe interruption CairoException (e.isInterruption() == true) MUST propagate and close probe state.
             final AtomicBoolean probeClosed = new AtomicBoolean(false);
             final BooleanFunction cancellingProbe = new BooleanFunction() {
                 @Override

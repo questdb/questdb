@@ -474,13 +474,12 @@ public final class NullExtensionProbeState {
         // a constant-false sibling, an ON clause, or an earlier short-circuiting WHERE conjunct.
         final byte state;
         if (guard != null) {
-            final byte guardState = guard.evaluateAndCacheProbe(executionContext, true);
+            final byte guardState = guard.evaluateAndCacheProbe(executionContext);
             if (guardState == ConditionalScanFilterRecordCursorFactory.PROBE_FILTER && ownedProbe != null) {
                 state = ConditionalScanFilterRecordCursorFactory.evaluateProbe(
                         ownedProbe,
                         entryOwnedNullRecords.getQuick(idx),
-                        executionContext,
-                        true
+                        executionContext
                 );
             } else {
                 state = guardState;
@@ -490,8 +489,7 @@ public final class NullExtensionProbeState {
             state = ConditionalScanFilterRecordCursorFactory.evaluateProbe(
                     ownedProbe,
                     entryOwnedNullRecords.getQuick(idx),
-                    executionContext,
-                    true
+                    executionContext
             );
         }
         entryStates.setQuick(idx, state);
