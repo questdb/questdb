@@ -39,6 +39,7 @@ import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.TxWriter;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.wal.WalWriter;
@@ -1460,6 +1461,55 @@ public class O3SquashPartitionTest extends AbstractCairoTest {
                     .expectSize()
                     .noRandomAccess()
                     .returns("count\n101\n");
+        });
+    }
+
+    @Test
+    public void testSquashIntoConvertedPartitionBehindParquetLastThenO3Merge() throws Exception {
+        // 2020-02-04 turns parquet and back to native while parquet 2020-02-05 is the last partition. An O3 insert
+        // then splits 2020-02-04 and the same commit squashes the split back in, and a later O3 merge rewrites
+        // 2020-02-04 while a reader still holds the version from before the merge. The reader must read that
+        // version to its end, and the merge must not suspend the table.
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+        assertMemoryLeak(() -> {
+            Overrides overrides = node1.getConfigurationOverrides();
+            overrides.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 1);
+            overrides.setProperty(PropertyKey.CAIRO_O3_PARTITION_MAX_SPLITS, 1);
+            overrides.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_HOT_COMMITS, 0);
+            execute("CREATE TABLE x (s STRING, v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO x SELECT rpad('s', 64, 's'), rpad('v', 48, 'v'), timestamp_sequence('2020-02-04', 60_000_000L) FROM long_sequence(1440)");
+            drainWalQueue();
+            execute("ALTER TABLE x CONVERT PARTITION TO PARQUET LIST '2020-02-04'");
+            execute("ALTER TABLE x SET FORMAT PARQUET");
+            execute("INSERT INTO x SELECT rpad('s', 64, 's'), rpad('v', 48, 'v'), timestamp_sequence('2020-02-05', 60_000_000L) FROM long_sequence(720)");
+            drainWalQueue();
+            execute("ALTER TABLE x CONVERT PARTITION TO NATIVE LIST '2020-02-04'");
+            // splits 2020-02-04, and the same commit squashes the split back in
+            execute("INSERT INTO x SELECT rpad('s', 64, 's'), rpad('v', 48, 'v'), timestamp_sequence('2020-02-04T20:01', 1_000_000L) FROM long_sequence(200)");
+            drainWalQueue();
+
+            try (
+                    RecordCursorFactory factory = select("SELECT s, v FROM x");
+                    RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+            ) {
+                // merges into 2020-02-04 while the cursor holds the version before the merge
+                execute("INSERT INTO x SELECT rpad('s', 64, 's'), rpad('v', 48, 'v'), timestamp_sequence('2020-02-04T05:00:30', 60_000_000L) FROM long_sequence(10)");
+                drainWalQueue();
+                Assert.assertFalse("the merge suspended the table", engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("x")));
+
+                long length = 0;
+                final Record record = cursor.getRecord();
+                while (cursor.hasNext()) {
+                    length += record.getStrLen(0) + record.getVarcharSize(1);
+                }
+                Assert.assertEquals(2_360L * (64 + 48), length);
+            }
+
+            assertQuery("SELECT count() FROM x")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n2370\n");
         });
     }
 
