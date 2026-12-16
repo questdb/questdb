@@ -580,6 +580,10 @@ final class BindScope implements Mutable {
          */
         final IntList columnEnds = new IntList();
         /**
+         * Per join input, the number of columns of the join's output before the comma group of the input.
+         */
+        final IntList columnStarts = new IntList();
+        /**
          * The equalities between two columns of one join input that the join graph derived, pending binding as filters.
          */
         final ObjList<JoinEquality> derivedEqualities = new ObjList<>();
@@ -607,6 +611,7 @@ final class BindScope implements Mutable {
         @Override
         public void clear() {
             columnEnds.clear();
+            columnStarts.clear();
             derivedEqualities.clear();
             hintAliasModels.clear();
             hintAliases.clear();
@@ -620,6 +625,7 @@ final class BindScope implements Mutable {
 
         void measure(Meter meter) {
             meter.of(columnEnds);
+            meter.of(columnStarts);
             meter.of(derivedEqualities);
             meter.of(hintAliasModels);
             meter.of(hintAliases);

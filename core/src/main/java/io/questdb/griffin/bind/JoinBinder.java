@@ -602,7 +602,7 @@ final class JoinBinder implements Mutable {
         }
         final JoinGraph graph = ctx.planNodes.joinGraphs.next();
         final int onKeyBase = onKeyEqualities.size();
-        collectColumnEnds(join);
+        collectColumnEnds(join, source, modelBase);
         try {
             final ExpressionNode whereConstants = collectJoinGraph(join, graph, source, where, latestOnInputBase, dependencyBase, modelBase, hasBarriers);
             joinScope.derivedEqualities.addAll(joinGraphBuilder.getSourceFilters());
@@ -897,7 +897,7 @@ final class JoinBinder implements Mutable {
         try {
             bindJoinInputs(join, source, 0, hi, hasTemporalJoin(sources, 0, hi), null, executionContext);
             if (binder.isLatestOverLeadingInput(source)) {
-                collectColumnEnds(join);
+                collectColumnEnds(join, source, modelBase);
                 where = bindLatestInput(join, source, where, conjuncts, modelBase, executionContext);
             }
             bindJoinConditions(join, source, where, conjuncts, latestConjunctBase, latestOnInputBase, dependencyBase, modelBase, executionContext);
@@ -1046,21 +1046,30 @@ final class JoinBinder implements Mutable {
     }
 
     /**
-     * Records for each input of the join how many columns of the join's output come from it and the inputs before it.
+     * Records for each input of the join how many columns of the join's output come from it and the inputs before it,
+     * and how many come from the inputs before its comma group.
      */
-    private void collectColumnEnds(JoinPlan join) {
-        final IntList columnEnds = ctx.scope().join().columnEnds;
+    private void collectColumnEnds(JoinPlan join, QueryModel source, int modelBase) {
+        final BindScope.JoinScope joinScope = ctx.scope().join();
+        final IntList columnEnds = joinScope.columnEnds;
+        final IntList columnStarts = joinScope.columnStarts;
         final ObjList<JoinInput> inputs = join.getInputs();
         columnEnds.clear();
-        for (int i = 0, columnCount = 0, n = inputs.size(); i < n; i++) {
+        columnStarts.clear();
+        for (int i = 0, columnCount = 0, groupStart = 0, n = inputs.size(); i < n; i++) {
             final JoinInput input = inputs.getQuick(i);
             if (input.getUnnest() != null && input.getUnnest().isStandalone()) {
                 // it hides the one-row source before it
                 columnEnds.setAll(i, 0);
+                columnStarts.setAll(i, 0);
                 columnCount = 0;
+                groupStart = 0;
+            } else if (i > 0 && joinModel(source, modelBase, i).isCommaJoin()) {
+                groupStart = columnCount;
             }
             columnCount += input.getSourceOutput().getColumnCount();
             columnEnds.add(columnCount);
+            columnStarts.add(groupStart);
         }
         assert columnEnds.getLast() == join.getOutput().getColumnCount();
     }
@@ -1711,13 +1720,18 @@ final class JoinBinder implements Mutable {
     }
 
     /**
-     * Resolves the names read from here on as the ON clause of the input {@code input} does, or WHERE for -1: a column
-     * of an input up to that one hides the columns of later inputs that share its name.
+     * Resolves the names read from here on as the ON clause of the input {@code input} does, or WHERE for -1: as a
+     * comma binds looser than JOIN, a column of an input of the comma group of that input, up to that input, hides the
+     * columns of the inputs before the group that share its name, which hide those of later inputs.
      */
     private void setOnScope(JoinPlan join, int input) {
         final BindScope.JoinScope joinScope = ctx.scope().join();
         joinScope.nameClause = input;
-        join.getOutput().setNameScope(input < 0 ? 0 : joinScope.columnEnds.getQuick(input));
+        if (input < 0) {
+            join.getOutput().setNameScope(0, 0);
+        } else {
+            join.getOutput().setNameScope(joinScope.columnStarts.getQuick(input), joinScope.columnEnds.getQuick(input));
+        }
     }
 
     /**

@@ -69,7 +69,8 @@ public final class OutputSchema implements Mutable {
     private final NameIndex nameIndex = new NameIndex(false);
     private int idIndexedCount;
     private int idScanCount;
-    private int nameScope;
+    private int nameScopeHi;
+    private int nameScopeLo;
     // created by the first qualified lookup that needs it, as most schemas never serve one
     private NameIndex qualifiedNameIndex;
     private int timestampIndex = -1;
@@ -223,7 +224,8 @@ public final class OutputSchema implements Mutable {
         if (qualifiedNameIndex != null) {
             qualifiedNameIndex.clear();
         }
-        nameScope = 0;
+        nameScopeHi = 0;
+        nameScopeLo = 0;
         timestampIndex = -1;
     }
 
@@ -313,8 +315,8 @@ public final class OutputSchema implements Mutable {
 
     /**
      * Resolves a visible source reference, returning -1 when absent or {@link #COLUMN_AMBIGUOUS}
-     * when several columns match. A null qualifier searches the whole current scope, and a column of the
-     * {@link #setNameScope name scope} hides the later columns that share its name.
+     * when several columns of the same {@link #setNameScope name scope} rank match and no column of a higher rank
+     * does. A null qualifier searches the whole current scope.
      * The ordinary name lookup above intentionally retains projection-alias precedence.
      */
     public int getColumnIndexQuiet(CharSequence qualifier, CharSequence name, int lo, int hi) {
@@ -327,29 +329,37 @@ public final class OutputSchema implements Mutable {
      */
     public int getColumnIndexQuiet(CharSequence qualifier, int qualifierLo, int qualifierHi, CharSequence name, int lo, int hi) {
         int index = -1;
+        int indexRank = Integer.MAX_VALUE;
+        boolean isAmbiguous = false;
         final NameIndex names = qualifier == null ? nameIndex : qualifiedNameIndex();
         if (names.isWorthwhile()) {
-            boolean isAmbiguous = false;
-            for (int i = names.find(qualifier, qualifierLo, qualifierHi, name, lo, hi); i > -1; i = names.getPrevious(i)) {
-                // the chain leads from the last column of the name to the first
-                isAmbiguous = index != -1 && (index < nameScope || i >= nameScope);
-                index = i;
-                if (isAmbiguous && i < nameScope) {
-                    break;
+            // the chain leads from the last column of the name to the first
+            for (int i = names.find(qualifier, qualifierLo, qualifierHi, name, lo, hi); i > -1 && !(isAmbiguous && indexRank == 0); i = names.getPrevious(i)) {
+                final int rank = nameRank(i);
+                if (rank < indexRank) {
+                    index = i;
+                    indexRank = rank;
+                    isAmbiguous = false;
+                } else if (rank == indexRank) {
+                    isAmbiguous = true;
                 }
             }
             return isAmbiguous ? COLUMN_AMBIGUOUS : index;
         }
-        for (int i = 0, n = columnNames.size(); i < n; i++) {
+        for (int i = 0, n = columnNames.size(); i < n && !(isAmbiguous && indexRank == 0); i++) {
             if (isReferenceable(i) && (qualifier == null || equalsIgnoreCase(columnQualifiers.getQuick(i), qualifier, qualifierLo, qualifierHi))
                     && equalsIgnoreCase(columnNames.getQuick(i), name, lo, hi)) {
-                if (index != -1) {
-                    return index < nameScope && i >= nameScope ? index : COLUMN_AMBIGUOUS;
+                final int rank = nameRank(i);
+                if (rank < indexRank) {
+                    index = i;
+                    indexRank = rank;
+                    isAmbiguous = false;
+                } else if (rank == indexRank) {
+                    isAmbiguous = true;
                 }
-                index = i;
             }
         }
-        return index;
+        return isAmbiguous ? COLUMN_AMBIGUOUS : index;
     }
 
     public CharSequence getColumnName(int index) {
@@ -541,12 +551,15 @@ public final class OutputSchema implements Mutable {
     }
 
     /**
-     * Makes the first {@code columnCount} columns hide the later ones that share their names from
-     * {@link #getColumnIndexQuiet(CharSequence, CharSequence, int, int)}, as an ON clause sees the inputs up to its own
-     * join; 0 gives every column the same standing.
+     * Ranks the columns for {@link #getColumnIndexQuiet(CharSequence, CharSequence, int, int)}: the columns from
+     * {@code lo} to {@code hi} hide the other columns that share their names, and the columns before {@code lo} hide
+     * the columns from {@code hi} on, as an ON clause sees the inputs of its comma group, then the inputs before the
+     * group, then the later inputs; an {@code hi} of 0 gives every column the same standing.
      */
-    public void setNameScope(int columnCount) {
-        nameScope = columnCount;
+    public void setNameScope(int lo, int hi) {
+        assert lo <= hi;
+        nameScopeLo = lo;
+        nameScopeHi = hi;
     }
 
     public void setSymbolTableStatic(int index, boolean isStatic) {
@@ -618,6 +631,13 @@ public final class OutputSchema implements Mutable {
 
     private boolean isReferenceable(int index) {
         return (columnFlags.getQuick(index) & (VISIBLE | NAME_PROTECTED)) == VISIBLE;
+    }
+
+    /**
+     * The rank of the column in name lookups, 0 the highest, see {@link #setNameScope}.
+     */
+    private int nameRank(int index) {
+        return index < nameScopeLo ? 1 : index < nameScopeHi || nameScopeHi == 0 ? 0 : 2;
     }
 
     private NameIndex qualifiedNameIndex() {
