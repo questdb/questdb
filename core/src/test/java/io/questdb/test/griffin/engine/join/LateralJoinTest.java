@@ -17528,6 +17528,49 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
+    // A correlated body with LIMIT moves its ORDER BY into a row_number() window, which cannot place NULLs. The
+    // types are not known there, so a placement that repeats the default is rejected too.
+    @Test
+    public void testOrderByNullsWithLimitIsRejected() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t1 (k INT)");
+            execute("INSERT INTO t1 VALUES (1), (2), (3)");
+            execute("CREATE TABLE t2 (k INT)");
+            execute("INSERT INTO t2 VALUES (1), (1), (2), (NULL)");
+
+            for (String placement : new String[]{"NULLS LAST", "NULLS FIRST"}) {
+                final String query = "SELECT t1.k, l.x FROM t1 LEFT JOIN LATERAL "
+                        + "(SELECT t2.k x FROM t2 WHERE t2.k = t1.k ORDER BY x " + placement + " LIMIT 1) l ON true";
+                assertException(
+                        query,
+                        query.indexOf("ORDER BY x") + 9,
+                        "NULLS FIRST and NULLS LAST are not supported with LIMIT in a correlated lateral sub-query"
+                );
+            }
+            // without LIMIT the order of the body is dropped
+            assertQuery("SELECT t1.k, l.x FROM t1 LEFT JOIN LATERAL "
+                    + "(SELECT t2.k x FROM t2 WHERE t2.k = t1.k ORDER BY x NULLS LAST) l ON true ORDER BY t1.k")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tx
+                            1\t1
+                            1\t1
+                            2\t2
+                            3\tnull
+                            """);
+            // an uncorrelated body is not decorrelated: its sort keeps the placement, and the NULL comes last
+            assertQuery("SELECT t1.k, l.x FROM t1 LEFT JOIN LATERAL "
+                    + "(SELECT t2.k x FROM t2 ORDER BY x NULLS LAST LIMIT 1) l ON true ORDER BY t1.k")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tx
+                            1\t1
+                            2\t1
+                            3\t1
+                            """);
+        });
+    }
+
     @Test
     public void testOuterRefWildcardExcludedModelLifecycle() {
         QueryModel model = QueryModel.FACTORY.newInstance();

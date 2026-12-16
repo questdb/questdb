@@ -17209,6 +17209,24 @@ public class WindowFunctionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOrderByNullsIsRejected() throws Exception {
+        // the ORDER BY of a window takes no NULL placement
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab (x INT)");
+            assertException(
+                    "SELECT row_number() OVER (ORDER BY x NULLS FIRST) FROM tab",
+                    37,
+                    "'rows', 'range', 'groups', 'cumulative' or ')' expected"
+            );
+            assertException(
+                    "SELECT row_number() OVER (ORDER BY x DESC NULLS LAST) FROM tab",
+                    42,
+                    "'rows', 'range', 'groups', 'cumulative' or ')' expected"
+            );
+        });
+    }
+
+    @Test
     public void testPartitionByAndOrderByColumnPushdown() throws Exception {
         assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, i long, j long, d double, s symbol, c VARCHAR) timestamp(ts)", timestampType.getTypeName());

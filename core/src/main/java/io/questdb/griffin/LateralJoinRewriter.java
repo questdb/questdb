@@ -27,6 +27,7 @@ package io.questdb.griffin;
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.IQueryModel;
+import io.questdb.griffin.model.OrderDirection;
 import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.QueryModelWrapper;
@@ -2536,6 +2537,11 @@ class LateralJoinRewriter implements Mutable {
             if (cur.getOrderBy().size() > 0) {
                 orderByModel = cur;
                 for (int i = 0, n = cur.getOrderBy().size(); i < n; i++) {
+                    // the order moves into a row_number() window, and a window cannot place NULLs
+                    if (OrderDirection.hasNullOrder(cur.getOrderByDirection().getQuick(i))) {
+                        throw SqlException.$(cur.getOrderBy().getQuick(i).position,
+                                "NULLS FIRST and NULLS LAST are not supported with LIMIT in a correlated lateral sub-query");
+                    }
                     orderBySave.add(cur.getOrderBy().getQuick(i));
                     orderByDirSave.add(cur.getOrderByDirection().getQuick(i));
                 }
