@@ -23,11 +23,10 @@
  ******************************************************************************/
 
 use crate::parquet::util::{align8b, ARRAY_NDIMS_LIMIT};
+use crate::parquet_read::array_levels::LevelRuns;
 use parquet2::compression::CompressionOptions;
-use parquet2::encoding::hybrid_rle::HybridRleDecoder;
 use parquet2::metadata::Descriptor;
 use parquet2::page::{DataPage, DataPageHeader, DataPageHeaderV1, DataPageHeaderV2};
-use parquet2::read::levels::get_bit_width;
 use parquet2::statistics::ParquetStatistics;
 use parquet2::write::Version;
 use qdb_core::col_driver::ArrayAuxEntry;
@@ -526,15 +525,14 @@ fn encode_raw_delta_streaming(
     }
 }
 
-// iterates through the given encoded rep and def levels;
-// does not implement Iterator since levels iterator returns an owned struct
+/// Paired repetition and definition streams. Page decoders consume runs
+/// directly. The row iterator only materializes levels for callers of next_levels.
 pub struct LevelsIterator<'a> {
-    rep_levels_iter: HybridRleDecoder<'a>,
-    def_levels_iter: HybridRleDecoder<'a>,
+    pub(crate) rep_levels_iter: LevelRuns<'a>,
+    def_levels_iter: LevelRuns<'a>,
     levels: Levels,
     last_rep_level: i64,
     last_def_level: i64,
-    clear_pending: bool,
 }
 
 impl<'a> LevelsIterator<'a> {
@@ -545,27 +543,12 @@ impl<'a> LevelsIterator<'a> {
         rep_levels: &'a [u8],
         def_levels: &'a [u8],
     ) -> ParquetResult<Self> {
-        let rep_levels_iter: HybridRleDecoder<'_> =
-            HybridRleDecoder::try_new(rep_levels, get_bit_width(max_rep_level), num_values)?;
-        let def_levels_iter =
-            HybridRleDecoder::try_new(def_levels, get_bit_width(max_def_level), num_values)?;
-
-        let rep_levels_len = rep_levels_iter.size_hint().0;
-        let def_levels_len = def_levels_iter.size_hint().0;
-        if rep_levels_len != def_levels_len {
-            return Err(fmt_err!(
-                Unsupported,
-                "repetition and definition levels sizes don't match for array column: {rep_levels_len}, {def_levels_len}"
-            ));
-        }
-
         Ok(LevelsIterator {
-            rep_levels_iter,
-            def_levels_iter,
+            rep_levels_iter: LevelRuns::new(rep_levels, max_rep_level, num_values)?,
+            def_levels_iter: LevelRuns::new(def_levels, max_def_level, num_values)?,
             levels: Levels { rep_levels: vec![], def_levels: vec![] },
             last_rep_level: -1,
             last_def_level: -1,
-            clear_pending: false,
         })
     }
 
@@ -582,7 +565,6 @@ impl<'a> LevelsIterator<'a> {
         self.last_rep_level = -1;
         self.last_def_level = -1;
         self.levels.clear();
-        self.clear_pending = false;
         (rep, def)
     }
 
@@ -594,104 +576,61 @@ impl<'a> LevelsIterator<'a> {
 
     #[inline]
     pub fn next_rep_def(&mut self) -> Option<ParquetResult<(u32, u32)>> {
-        let rep = self.rep_levels_iter.next();
-        let def = self.def_levels_iter.next();
-        if rep.is_none() || def.is_none() {
-            return None;
-        }
-        let rep = match rep.unwrap() {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e.into())),
-        };
-        let def = match def.unwrap() {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e.into())),
-        };
-        Some(Ok((rep, def)))
+        let rep = self.rep_levels_iter.next()?;
+        let def = self.def_levels_iter.next()?;
+        Some(rep.and_then(|r| def.map(|d| (r, d))))
     }
 
     pub fn skip_rows(&mut self, n: usize, max_def_level: u32) -> ParquetResult<usize> {
-        if n == 0 {
-            return Ok(0);
-        }
-
-        let mut rows_skipped = 0usize;
-        let mut non_null_count = 0usize;
-        let mut has_elements = false;
-
-        if self.last_rep_level > -1 {
-            if self.last_def_level as u32 == max_def_level {
-                non_null_count += 1;
-            }
-            self.last_rep_level = -1;
-            self.last_def_level = -1;
-            has_elements = true;
-        }
-        self.levels.clear();
-        self.clear_pending = false;
-
-        loop {
-            match self.next_rep_def() {
-                None => {
-                    break;
-                }
-                Some(Err(e)) => return Err(e),
-                Some(Ok((rep, def))) => {
-                    if rep == 0 && has_elements {
-                        rows_skipped += 1;
-                        if rows_skipped >= n {
-                            self.last_rep_level = rep as i64;
-                            self.last_def_level = def as i64;
-                            break;
-                        }
-                    }
-                    has_elements = true;
-                    if def == max_def_level {
-                        non_null_count += 1;
-                    }
-                }
+        if !self.has_lookahead() && n > 1 {
+            if let Some(count) = self.rep_levels_iter.try_skip_packed_rows(n) {
+                return self.def_levels_iter.count_present(count, max_def_level);
             }
         }
+        let mut present = 0;
+        let mut count = 0;
+        for _ in 0..n {
+            if self.has_lookahead() {
+                let (_, def) = self.take_lookahead();
+                present += usize::from(def == max_def_level);
+                count += self.rep_levels_iter.take_continuations()?;
+            } else {
+                count += self.rep_levels_iter.skip_row()?;
+            }
+        }
+        Ok(present + self.def_levels_iter.count_present(count, max_def_level)?)
+    }
 
-        Ok(non_null_count)
+    #[inline(always)]
+    pub(crate) fn take_definitions(&mut self, limit: usize) -> ParquetResult<(u32, usize)> {
+        let defs = &mut self.def_levels_iter;
+        let level = defs.required()?;
+        let len = defs.len.min(limit);
+        defs.len -= len;
+        Ok((level, len))
     }
 
     pub fn next_levels(&mut self) -> Option<ParquetResult<&Levels>> {
-        if self.clear_pending {
-            self.levels.clear();
-            self.clear_pending = false;
-        }
+        self.read_levels().transpose()
+    }
 
+    fn read_levels(&mut self) -> ParquetResult<Option<&Levels>> {
+        self.levels.clear();
         loop {
-            if self.last_rep_level > -1 {
+            if self.has_lookahead() {
+                self.levels.rep_levels.try_reserve(1)?;
+                self.levels.def_levels.try_reserve(1)?;
                 self.levels.rep_levels.push(self.last_rep_level as u32);
-                self.last_rep_level = -1;
                 self.levels.def_levels.push(self.last_def_level as u32);
+                self.last_rep_level = -1;
                 self.last_def_level = -1;
             }
-
-            let rep_level = self.rep_levels_iter.next();
-            let def_level = self.def_levels_iter.next();
-            if rep_level.is_none() || def_level.is_none() {
-                if !self.levels.is_empty() {
-                    self.clear_pending = true;
-                    return Some(Ok(&self.levels));
-                }
-                return None;
-            }
-
-            self.last_rep_level = match rep_level.unwrap() {
-                Ok(level) => level as i64,
-                Err(e) => return Some(Err(e.into())),
+            let Some((rep, def)) = self.next_rep_def().transpose()? else {
+                return Ok((!self.levels.is_empty()).then_some(&self.levels));
             };
-            self.last_def_level = match def_level.unwrap() {
-                Ok(level) => level as i64,
-                Err(e) => return Some(Err(e.into())),
-            };
-
-            if self.last_rep_level == 0 && !self.levels.is_empty() {
-                self.clear_pending = true;
-                return Some(Ok(&self.levels));
+            self.set_lookahead(rep, def);
+            if rep == 0 && !self.levels.is_empty() {
+                return Ok(Some(&self.levels));
             }
         }
     }

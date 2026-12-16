@@ -1,6 +1,7 @@
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet::qdb_metadata::{QdbMetaCol, QdbMetaColFormat};
+use crate::parquet_read::array_levels::LevelRuns;
 use crate::parquet_read::column_sink::var::{
     BinaryColumnSink, RawArrayColumnSink, StringColumnSink, VarcharColumnSink,
     VarcharSliceColumnSink, VarcharSliceSpillSink,
@@ -29,10 +30,8 @@ use crate::parquet_read::slicer::{
 use crate::parquet_read::{ColumnChunkBuffers, ExternalColumnView, PageBufferPool};
 use parquet2::deserialize::{HybridDecoderBitmapIter, HybridEncoded};
 
-use parquet2::encoding::hybrid_rle::HybridRleDecoder;
 use parquet2::encoding::{hybrid_rle, Encoding};
 use parquet2::page::DataPageHeader;
-use parquet2::read::levels::get_bit_width;
 use parquet2::read::{SlicedDataPage, SlicedDictPage};
 use parquet2::schema::types::{PhysicalType, PrimitiveConvertedType, PrimitiveLogicalType};
 use qdb_core::col_type::{nulls, ColumnType, ColumnTypeTag, Long128, Long256};
@@ -3465,28 +3464,12 @@ pub(super) fn page_row_count(page: &DataPage, column_type: ColumnType) -> Parque
                         // It's native array encoding, so we can just use the number of values.
                         Ok(header.num_values as usize)
                     } else {
-                        // Slow path: array as LIST encoding + V1 format.
-                        // We have to calculate the number of rows based on the repetition levels.
                         let (rep_levels, _, _) = split_buffer(page)?;
-
-                        let num_rows = HybridRleDecoder::try_new(
+                        LevelRuns::count_rows(
                             rep_levels,
-                            get_bit_width(page.descriptor.max_rep_level),
+                            page.descriptor.max_rep_level,
                             header.num_values as usize,
-                        )?
-                        .fold(
-                            Ok(0usize) as ParquetResult<_>,
-                            |acc, rep_level| {
-                                acc.and_then(|count| {
-                                    if rep_level? == 0 {
-                                        Ok(count + 1)
-                                    } else {
-                                        Ok(count)
-                                    }
-                                })
-                            },
-                        )?;
-                        Ok(num_rows)
+                        )
                     }
                 }
                 // For primitive types number of rows matches the number of values.
