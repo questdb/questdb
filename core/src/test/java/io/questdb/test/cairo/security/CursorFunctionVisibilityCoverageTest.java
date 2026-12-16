@@ -24,18 +24,29 @@
 
 package io.questdb.test.cairo.security;
 
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
+import io.questdb.griffin.engine.functions.CursorFunction;
+import io.questdb.std.IntList;
+import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
+import java.lang.classfile.ClassFile;
+import java.lang.classfile.ClassModel;
+import java.lang.classfile.constantpool.InterfaceMethodRefEntry;
+import java.lang.classfile.constantpool.MethodRefEntry;
+import java.lang.classfile.constantpool.PoolEntry;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -65,7 +76,9 @@ public class CursorFunctionVisibilityCoverageTest extends AbstractCairoTest {
             "io.questdb.griffin.engine.functions.table.ReaderPoolFunctionFactory",
             "io.questdb.griffin.engine.functions.table.WriterPoolFunctionFactory"
     );
-    private static final byte[] CURSOR_FUNCTION_CLASS = "io/questdb/griffin/engine/functions/CursorFunction".getBytes(StandardCharsets.UTF_8);
+    private static final ClassFile CLASS_FILE = ClassFile.of();
+    private static final String CURSOR_FUNCTION_INTERNAL_NAME = "io/questdb/griffin/engine/functions/CursorFunction";
+    private static final String CURSOR_FUNCTION_RETURN_DESC = ")L" + CURSOR_FUNCTION_INTERNAL_NAME + ";";
     // exposes no database objects
     private static final Set<String> EXPOSES_NO_OBJECTS = Set.of(
             "io.questdb.griffin.engine.functions.catalogue.CheckpointStatusFunctionFactory",
@@ -171,7 +184,7 @@ public class CursorFunctionVisibilityCoverageTest extends AbstractCairoTest {
                     + (exposesNoObjects.contains(factoryClass) ? 1 : 0);
             if (kinds > 1) {
                 ambiguous.add(factoryClass);
-            } else if (kinds == 0 && mayReturnCursor(entry.getValue().getClass())) {
+            } else if (kinds == 0 && mayReturnCursor(entry.getValue())) {
                 unclassified.add(factoryClass);
             }
         }
@@ -214,6 +227,24 @@ public class CursorFunctionVisibilityCoverageTest extends AbstractCairoTest {
         assertCursorFunctionsClassified(engine, "io.questdb.", FILTERS_BY_VISIBILITY, ADMIN_ONLY, EXPOSES_NO_OBJECTS);
     }
 
+    @Test
+    public void testMayReturnCursorDetectsCreationOnly() {
+        // Cursor-consuming factories that merely reference CursorFunction (for example via
+        // instanceof or a non-returning method call) must not look like cursor-producing factories.
+        Assert.assertFalse(mayReturnCursor(new NonCursorFactory()));
+        Assert.assertFalse(mayReturnCursor(new CursorConsumerReferencingCursorFunctionFactory()));
+
+        // Factories that construct, subclass, obtain via a CursorFunction-returning method,
+        // inherit, or declare isCursor() must be detected.
+        Assert.assertTrue(mayReturnCursor(new DirectCursorFactory()));
+        Assert.assertTrue(mayReturnCursor(new AnonymousCursorSubclassFactory()));
+        Assert.assertTrue(mayReturnCursor(new NamedCursorSubclassFactory()));
+        Assert.assertTrue(mayReturnCursor(new StaticMethodCursorFactory()));
+        Assert.assertTrue(mayReturnCursor(new InterfaceMethodCursorFactory()));
+        Assert.assertTrue(mayReturnCursor(new InheritedCursorFactory()));
+        Assert.assertTrue(mayReturnCursor(new DeclaredIsCursorFactory()));
+    }
+
     private static byte[] classBytes(String className) {
         final String resource = className.replace('.', '/') + ".class";
         try (InputStream in = CursorFunctionVisibilityCoverageTest.class.getClassLoader().getResourceAsStream(resource)) {
@@ -223,49 +254,173 @@ public class CursorFunctionVisibilityCoverageTest extends AbstractCairoTest {
         }
     }
 
-    private static boolean contains(byte[] haystack, byte[] needle) {
-        outer:
-        for (int i = 0, n = haystack.length - needle.length; i <= n; i++) {
-            for (int j = 0; j < needle.length; j++) {
-                if (haystack[i + j] != needle[j]) {
-                    continue outer;
-                }
-            }
+    // Functions return a cursor as a CursorFunction, which the factory, a superclass, or a nested
+    // or anonymous class of either constructs, subclasses, or obtains from a method returning
+    // CursorFunction. Parsing the class file structure avoids false positives when a
+    // cursor-consuming factory references CursorFunction without producing one.
+    private static boolean mayReturnCursor(FunctionFactory factory) {
+        if (factory.isCursor()) {
             return true;
         }
-        return false;
-    }
-
-    // Functions return a cursor as a CursorFunction, which the class that creates it, the factory, a
-    // superclass of the factory or a class nested in either, references in its constant pool.
-    private static boolean mayReturnCursor(Class<?> factoryClass) {
-        for (Class<?> c = factoryClass; c != null && c != Object.class; c = c.getSuperclass()) {
-            if (referencesCursorFunction(c)) {
+        for (Class<?> c = factory.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            if (producesCursorFunction(c)) {
                 return true;
             }
         }
         return false;
     }
 
-    private static boolean referencesCursorFunction(Class<?> clazz) {
+    private static boolean producesCursorFunction(Class<?> clazz) {
         final byte[] bytes = classBytes(clazz.getName());
-        if (bytes != null && contains(bytes, CURSOR_FUNCTION_CLASS)) {
+        if (bytes != null && producesCursorFunction(clazz.getName(), bytes)) {
             return true;
         }
         for (Class<?> nested : clazz.getDeclaredClasses()) {
-            if (referencesCursorFunction(nested)) {
+            if (producesCursorFunction(nested)) {
                 return true;
             }
         }
+        return false;
+    }
+
+    private static boolean producesCursorFunction(String className, byte[] bytes) {
+        if (producesCursorFunction(bytes)) {
+            return true;
+        }
         // anonymous classes are numbered from 1, without gaps
         for (int i = 1; ; i++) {
-            final byte[] anonymous = classBytes(clazz.getName() + '$' + i);
-            if (anonymous == null) {
+            final String anonymousName = className + '$' + i;
+            final byte[] anonymousBytes = classBytes(anonymousName);
+            if (anonymousBytes == null) {
                 return false;
             }
-            if (contains(anonymous, CURSOR_FUNCTION_CLASS)) {
+            if (producesCursorFunction(anonymousName, anonymousBytes)) {
                 return true;
             }
+        }
+    }
+
+    private static boolean producesCursorFunction(byte[] bytes) {
+        final ClassModel model = CLASS_FILE.parse(bytes);
+        if (model.superclass().isPresent()
+                && CURSOR_FUNCTION_INTERNAL_NAME.equals(model.superclass().get().asInternalName())) {
+            return true;
+        }
+        for (PoolEntry entry : model.constantPool()) {
+            if (entry instanceof MethodRefEntry ref) {
+                if (CURSOR_FUNCTION_INTERNAL_NAME.equals(ref.owner().asInternalName())
+                        && ref.name().equalsString("<init>")) {
+                    return true;
+                }
+                if (ref.type().stringValue().endsWith(CURSOR_FUNCTION_RETURN_DESC)) {
+                    return true;
+                }
+            } else if (entry instanceof InterfaceMethodRefEntry ref
+                    && ref.type().stringValue().endsWith(CURSOR_FUNCTION_RETURN_DESC)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private interface CursorProvider {
+        CursorFunction create(RecordCursorFactory factory);
+    }
+
+    private abstract static class AbstractStubFactory implements FunctionFactory {
+        @Override
+        public String getSignature() {
+            return "stub()";
+        }
+
+        @Override
+        public Function newInstance(
+                int position,
+                ObjList<Function> args,
+                IntList argPositions,
+                CairoConfiguration configuration,
+                SqlExecutionContext sqlExecutionContext
+        ) {
+            return null;
+        }
+    }
+
+    private static final class AnonymousCursorSubclassFactory extends AbstractStubFactory {
+        @Override
+        public Function newInstance(
+                int position,
+                ObjList<Function> args,
+                IntList argPositions,
+                CairoConfiguration configuration,
+                SqlExecutionContext sqlExecutionContext
+        ) {
+            return new CursorFunction(null) {
+                @Override
+                public boolean isRuntimeConstant() {
+                    return true;
+                }
+            };
+        }
+    }
+
+    private static final class CursorConsumerReferencingCursorFunctionFactory extends AbstractStubFactory {
+        @SuppressWarnings("unused")
+        private static boolean inspect(Function arg) {
+            return arg instanceof CursorFunction cursorFunction && cursorFunction.isShareableWithWorkers();
+        }
+    }
+
+    private static final class DeclaredIsCursorFactory extends AbstractStubFactory {
+        @Override
+        public boolean isCursor() {
+            return true;
+        }
+    }
+
+    private static class DirectCursorFactory extends AbstractStubFactory {
+        @Override
+        public Function newInstance(
+                int position,
+                ObjList<Function> args,
+                IntList argPositions,
+                CairoConfiguration configuration,
+                SqlExecutionContext sqlExecutionContext
+        ) {
+            return new CursorFunction(null);
+        }
+    }
+
+    private static final class InheritedCursorFactory extends DirectCursorFactory {
+    }
+
+    private static final class InterfaceMethodCursorFactory extends AbstractStubFactory {
+        @SuppressWarnings("unused")
+        private static Function create(CursorProvider provider) {
+            return provider.create(null);
+        }
+    }
+
+    private static final class NamedCursorSubclassFactory extends AbstractStubFactory {
+        private static final class SubCursor extends CursorFunction {
+            private SubCursor() {
+                super(null);
+            }
+        }
+    }
+
+    private static final class NonCursorFactory extends AbstractStubFactory {
+    }
+
+    private static final class StaticMethodCursorFactory extends AbstractStubFactory {
+        @Override
+        public Function newInstance(
+                int position,
+                ObjList<Function> args,
+                IntList argPositions,
+                CairoConfiguration configuration,
+                SqlExecutionContext sqlExecutionContext
+        ) {
+            return CursorFunction.borrowed(null, null);
         }
     }
 }

@@ -80,6 +80,9 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
     private long filterBufEnd = -1;
     // Track the highest partition index that has not been released yet
     private int highestOpenPartitionIndex = -1;
+    // When true, cap the leading Parquet row group's first frame to the remaining rampFirstFrameRowCount
+    // prefix budget so lazy local-prefix reads do not serialize an entire large row group on one thread.
+    private boolean isParquetPrefixCapped;
     private int pageFrameMaxRows;
     private int pageFrameMinRows;
     // Row cap that a consumer set on native frames since the cursor opened; see
@@ -87,6 +90,10 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
     private long pageFrameRowCap = Long.MAX_VALUE;
     private PartitionFrameCursor partitionFrameCursor;
     private int preparedNativeBaseWindow = -1;
+    // The rows of the first frame of a ramp-up, 0 when every frame takes its regular size.
+    private int rampFirstFrameRowCount;
+    // The rows of the readable frames walked since the top, which size the frames of a ramp-up.
+    private long rampRowCount;
     private TableReader reader;
     private long reenterPageFrameRowLimit;
     private ParquetPartitionDecoder reenterParquetDecoder;
@@ -266,6 +273,8 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
         this.pageFrameMinRows = executionContext.getPageFrameMinRows();
         this.pageFrameMaxRows = executionContext.getPageFrameMaxRows();
         this.pageFrameRowCap = Long.MAX_VALUE;
+        this.rampFirstFrameRowCount = 0;
+        this.isParquetPrefixCapped = false;
         if (pushdownFilterConditions != null) {
             for (int i = 0, n = pushdownFilterConditions.size(); i < n; i++) {
                 pushdownFilterConditions.getQuick(i).init(executionContext);
@@ -273,6 +282,18 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
         }
         toTop();
         return this;
+    }
+
+    @Override
+    public void rampUpFrameSizes(int firstFrameRowCount) {
+        rampUpFrameSizes(firstFrameRowCount, false);
+    }
+
+    @Override
+    public void rampUpFrameSizes(int firstFrameRowCount, boolean isParquetPrefixCapped) {
+        assert firstFrameRowCount > 0;
+        this.rampFirstFrameRowCount = firstFrameRowCount;
+        this.isParquetPrefixCapped = isParquetPrefixCapped;
     }
 
     @Override
@@ -319,6 +340,7 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
     @Override
     public void toTop() {
         partitionFrameCursor.toTop();
+        rampRowCount = 0;
         reenterPartitionFrame = false;
         reenterParquetDecoder = null;
         clearReenterPartitionFrameState();
@@ -391,9 +413,10 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
                     adjustedLo = Math.max(partitionLo, Math.addExact(windowStartRow, canonicalLo));
                 } else {
                     preparedNativeBaseWindow = -1;
-                    final long frameLimit = reenterPageFrameRowLimit > 0
-                            ? partitionHi - reenterPageFrameRowLimit
-                            : Long.MIN_VALUE;
+                    // nextSlow() gives every native partition a frame limit of one row or more
+                    final long frameRowLimit = getNativeFrameRowLimit();
+                    assert frameRowLimit > 0 : frameRowLimit;
+                    final long frameLimit = partitionHi - frameRowLimit;
                     final long requestedLo = Math.max(Math.max(partitionLo, windowStartRow), frameLimit);
                     final long physicalHi = Math.addExact(baseStartRow, partitionHi - windowStartRow);
                     final long requestedPhysicalLo = physicalHi - (partitionHi - requestedLo);
@@ -413,6 +436,7 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
                 }
 
                 remainingRowsInInterval = adjustedLo - partitionLo;
+                rampRowCount += partitionHi - adjustedLo;
                 frame.pieceShift = 0;
                 frame.skipSkeleton = false;
                 frame.format = PartitionFormat.NATIVE;
@@ -442,7 +466,7 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
 
         // we may need to split this partition frame either along "top" lines, or along
         // max page frame sizes; to do this, we calculate min top value from given position
-        long adjustedLo = Math.max(partitionLo, partitionHi - reenterPageFrameRowLimit);
+        long adjustedLo = Math.max(partitionLo, partitionHi - getNativeFrameRowLimit());
 
         // A COMPOSITE partition is several PIECES over one set of column files, each sitting at its own place in them,
         // so a frame is cut at piece boundaries and carries that piece's SHIFT - the term that turns a partition row.
@@ -530,6 +554,7 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
 
         // remaining rows in the partition = max row number in the frame - min row number of the partition
         remainingRowsInInterval = adjustedLo - partitionLo;
+        rampRowCount += partitionHi - adjustedLo;
 
         frame.partitionLo = adjustedLo;
         frame.partitionHi = partitionHi;
@@ -546,7 +571,7 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
     }
 
     private TableReaderPageFrame computeNativeSkipFrame(long partitionLo, long partitionHi, long skipTarget) {
-        final long skipLo = Math.max(partitionLo, partitionHi - skipTarget);
+        final long skipLo = skipTarget >= partitionHi - partitionLo ? partitionLo : partitionHi - skipTarget;
         // Publish no addresses at all rather than the previous frame's: a skip-only frame still reaches
         // PageFrameAddressCache, and a stale-but-plausible address there would read the wrong rows if anything
         // ever navigated to it, whereas a zero address cannot be mistaken for a live one.
@@ -686,8 +711,16 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
                 );
                 adjustedLo = Math.max(partitionLo, Math.addExact(targetGroupStart, canonicalLo));
             } else {
-                final long frameLimitedLo = reenterPageFrameRowLimit > 0
-                        ? partitionHi - reenterPageFrameRowLimit
+                long rowLimit = reenterPageFrameRowLimit;
+                if (isParquetPrefixCapped && rampFirstFrameRowCount > 0 && rampRowCount < rampFirstFrameRowCount) {
+                    final long localBudget = rampFirstFrameRowCount - rampRowCount;
+                    final long availableRows = partitionHi - Math.max(partitionLo, targetGroupStart);
+                    if (availableRows > localBudget * 2L) {
+                        rowLimit = rowLimit > 0 ? Math.min(rowLimit, localBudget) : localBudget;
+                    }
+                }
+                final long frameLimitedLo = rowLimit > 0
+                        ? partitionHi - rowLimit
                         : Long.MIN_VALUE;
                 adjustedLo = Math.max(Math.max(partitionLo, targetGroupStart), frameLimitedLo);
             }
@@ -702,6 +735,7 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
             }
 
             remainingRowsInInterval = adjustedLo - partitionLo;
+            rampRowCount += partitionHi - adjustedLo;
 
             frame.partitionLo = adjustedLo;
             frame.partitionHi = partitionHi;
@@ -774,6 +808,18 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
                 pageSizes.setQuick(2 * i + 1, 0);
             }
         }
+    }
+
+    // The rows that the next native frame may hold: its regular size, and while frames ramp up, the
+    // rows of the frames before it divided by min(workers, MAX_RAMP_WORKER_DIVISOR), but no fewer
+    // than the first frame holds.
+    private long getNativeFrameRowLimit() {
+        if (rampFirstFrameRowCount > 0) {
+            final int rampDivisor = Math.min(Math.max(sharedQueryWorkerCount, 1), NativeFrameBoundaries.MAX_RAMP_WORKER_DIVISOR);
+            final long rampRowLimit = Math.max(rampFirstFrameRowCount, rampRowCount / rampDivisor);
+            return Math.min(reenterPageFrameRowLimit, rampRowLimit);
+        }
+        return reenterPageFrameRowLimit;
     }
 
     private @Nullable TableReaderPageFrame nextSlow(PartitionFrame partitionFrame, long lo, long hi, long skipTarget) {

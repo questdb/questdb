@@ -42,10 +42,12 @@ import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.RecordToRowCopierUtils;
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.ops.AlterOperation;
+import io.questdb.log.LogFactory;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
@@ -58,7 +60,9 @@ import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
+import org.junit.After;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.time.LocalDateTime;
@@ -90,6 +94,24 @@ public class MatViewColumnDdlTest extends AbstractCairoTest {
             amount\tDOUBLE
             """;
     private static final String VIEW_SQL = "SELECT ts, sym, last(price) AS price, last(amount) AS amount FROM base SAMPLE BY 1h";
+
+    @Override
+    @Before
+    public void setUp() {
+        // The tests assert INFO lines of these classes, which the async log drops while its ring is full.
+        LogFactory.enableGuaranteedLogging(MatViewRefreshJob.class, SqlCompilerImpl.class);
+        super.setUp();
+    }
+
+    @Override
+    @After
+    public void tearDown() throws Exception {
+        try {
+            super.tearDown();
+        } finally {
+            LogFactory.disableGuaranteedLogging(MatViewRefreshJob.class, SqlCompilerImpl.class);
+        }
+    }
 
     @Test
     public void testAddColumnAuthorizationErrorFailsStatement() throws Exception {

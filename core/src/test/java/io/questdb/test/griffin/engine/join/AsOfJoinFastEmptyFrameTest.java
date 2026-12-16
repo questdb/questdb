@@ -24,8 +24,11 @@
 
 package io.questdb.test.griffin.engine.join;
 
+import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -33,9 +36,14 @@ import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.TimeFrame;
 import io.questdb.cairo.sql.TimeFrameCursor;
+import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.join.AbstractAsOfJoinFastRecordCursor;
+import io.questdb.griffin.engine.join.FilteredAsOfJoinNoKeyFastRecordCursorFactory;
 import io.questdb.std.Numbers;
 import io.questdb.std.Rows;
+import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import org.junit.Assert;
 import org.junit.Test;
@@ -44,7 +52,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-public class AsOfJoinFastEmptyFrameTest {
+public class AsOfJoinFastEmptyFrameTest extends AbstractCairoTest {
 
     @Test
     public void testAllEmptyFramesReturnNoMatch() {
@@ -169,6 +177,54 @@ public class AsOfJoinFastEmptyFrameTest {
     }
 
     @Test
+    public void testFilteredSearchReusesGapAcrossEmptyFrame() throws Exception {
+        // The first master row records the gap from row 100 to row 250, across empty frame 1; the second
+        // master row and the second pass find row 100 through that gap.
+        assertFilteredAsOf(
+                List.of(
+                        frame(new long[]{100}, 100, 200),
+                        emptyFrame(200, 300),
+                        frame(new long[]{250, 255}, 200, 300)
+                ),
+                new long[]{252, 260},
+                Numbers.LONG_NULL,
+                new long[]{100, 100}
+        );
+    }
+
+    @Test
+    public void testFilteredSearchSkipsEmptyFramesToEarlierMatch() throws Exception {
+        // The filter rejects row 250, the row the unfiltered search finds, so the search moves back past
+        // empty frames 1 and 2 to row 100.
+        assertFilteredAsOf(
+                List.of(
+                        frame(new long[]{100}, 100, 200),
+                        emptyFrame(200, 300),
+                        emptyFrame(200, 300),
+                        frame(new long[]{250}, 200, 300)
+                ),
+                new long[]{260},
+                Numbers.LONG_NULL,
+                new long[]{100}
+        );
+    }
+
+    @Test
+    public void testFilteredSearchStopsAtToleranceAfterEmptyFrame() throws Exception {
+        // Past empty frame 1 the search reaches row 100, which lies before 260 - 100.
+        assertFilteredAsOf(
+                List.of(
+                        frame(new long[]{100}, 100, 200),
+                        emptyFrame(200, 300),
+                        frame(new long[]{250}, 200, 300)
+                ),
+                new long[]{260},
+                100,
+                new long[]{Numbers.LONG_NULL}
+        );
+    }
+
+    @Test
     public void testMaxValueMasterNanosWithUnboundedMicrosSlaveDoesNotLoop() {
         // PARTITION BY NONE / lead frames use estimateHi = Long.MAX_VALUE.
         // With master nanos = Long.MAX_VALUE and slave micros (scale = 1000),
@@ -196,6 +252,51 @@ public class AsOfJoinFastEmptyFrameTest {
 
     private static FrameData frame(long[] timestamps, long estimateLo, long estimateHi) {
         return new FrameData(timestamps, estimateLo, estimateHi, timestamps[0], timestamps[timestamps.length - 1] + 1);
+    }
+
+    private static GenericRecordMetadata timestampMetadata(String... names) {
+        final GenericRecordMetadata metadata = new GenericRecordMetadata();
+        for (String name : names) {
+            metadata.add(new TableColumnMetadata(name, ColumnType.TIMESTAMP));
+        }
+        metadata.setTimestampIndex(0);
+        return metadata;
+    }
+
+    // Joins the master timestamps to the slave rows before 200, and checks the slave timestamp of each row
+    // in two passes over the cursor.
+    private void assertFilteredAsOf(
+            List<FrameData> frames,
+            long[] masterTimestamps,
+            long toleranceInterval,
+            long[] expectedSlaveTimestamps
+    ) throws Exception {
+        assertMemoryLeak(() -> {
+            try (
+                    FilteredAsOfJoinNoKeyFastRecordCursorFactory factory = new FilteredAsOfJoinNoKeyFastRecordCursorFactory(
+                            configuration,
+                            timestampMetadata("ts", "ts1"),
+                            new MockMasterFactory(masterTimestamps),
+                            new MockSlaveFactory(frames),
+                            new TimestampBeforeFilter(200),
+                            1,
+                            TestAsOfCursor.NULL_RECORD,
+                            null,
+                            0,
+                            toleranceInterval
+                    );
+                    RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+            ) {
+                for (int pass = 0; pass < 2; pass++) {
+                    for (long expected : expectedSlaveTimestamps) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(expected, cursor.getRecord().getTimestamp(1));
+                    }
+                    Assert.assertFalse(cursor.hasNext());
+                    cursor.toTop();
+                }
+            }
+        });
     }
 
     private record FrameData(long[] timestamps, long estimateLo, long estimateHi, long actualLo, long actualHi) {
@@ -252,6 +353,60 @@ public class AsOfJoinFastEmptyFrameTest {
         @Override
         public void toTop() {
             index = -1;
+        }
+    }
+
+    private static final class MockMasterFactory extends AbstractRecordCursorFactory {
+        private final MockMasterCursor cursor;
+
+        MockMasterFactory(long[] timestamps) {
+            super(timestampMetadata("ts"));
+            this.cursor = new MockMasterCursor(timestamps);
+        }
+
+        @Override
+        public RecordCursor getCursor(SqlExecutionContext executionContext) {
+            cursor.toTop();
+            return cursor;
+        }
+
+        @Override
+        public boolean recordCursorSupportsRandomAccess() {
+            return false;
+        }
+
+        @Override
+        public void toPlan(PlanSink sink) {
+            sink.type("mock master");
+        }
+    }
+
+    private static final class MockSlaveFactory extends AbstractRecordCursorFactory {
+        private final List<FrameData> frames;
+
+        MockSlaveFactory(List<FrameData> frames) {
+            super(timestampMetadata("ts1"));
+            this.frames = frames;
+        }
+
+        @Override
+        public TimeFrameCursor getTimeFrameCursor(SqlExecutionContext executionContext) {
+            return new MockTimeFrameCursor(frames);
+        }
+
+        @Override
+        public boolean recordCursorSupportsRandomAccess() {
+            return true;
+        }
+
+        @Override
+        public boolean supportsTimeFrameCursor() {
+            return true;
+        }
+
+        @Override
+        public void toPlan(PlanSink sink) {
+            sink.type("mock slave");
         }
     }
 
@@ -432,6 +587,19 @@ public class AsOfJoinFastEmptyFrameTest {
         private void loadEstimate(int frameIndex) {
             FrameData data = frames.get(frameIndex);
             timeFrame.ofEstimate(frameIndex, data.estimateLo, data.estimateHi);
+        }
+    }
+
+    private static final class TimestampBeforeFilter extends BooleanFunction {
+        private final long limit;
+
+        TimestampBeforeFilter(long limit) {
+            this.limit = limit;
+        }
+
+        @Override
+        public boolean getBool(Record rec) {
+            return rec.getTimestamp(0) < limit;
         }
     }
 

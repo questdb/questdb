@@ -35,9 +35,9 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
+import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.DoubleFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
-import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.groupby.GroupByAllocator;
 import io.questdb.griffin.engine.groupby.GroupByDoubleList;
 import io.questdb.std.Misc;
@@ -46,7 +46,7 @@ import org.jetbrains.annotations.NotNull;
 
 import static io.questdb.std.Numbers.LONG_NULL;
 
-public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implements UnaryFunction, GroupByFunction {
+public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implements BinaryFunction, GroupByFunction {
     protected final Function arg;
     protected final GroupByDoubleList listA;
     protected final GroupByDoubleList listB;
@@ -76,12 +76,6 @@ public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implemen
     }
 
     @Override
-    public void cursorClosed() {
-        UnaryFunction.super.cursorClosed();
-        percentileFunc.cursorClosed();
-    }
-
-    @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
         double value = arg.getDouble(record);
         if (Numbers.isFinite(value)) {
@@ -103,8 +97,14 @@ public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implemen
     }
 
     @Override
-    public Function getArg() {
-        return arg;
+    public void cursorClosed() {
+        arg.cursorClosed();
+        percentileFunc.cursorClosed();
+    }
+
+    @Override
+    public void cursorClosedShared() {
+        percentileFunc.cursorClosed();
     }
 
     @Override
@@ -126,8 +126,18 @@ public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implemen
     }
 
     @Override
+    public Function getLeft() {
+        return arg;
+    }
+
+    @Override
     public String getName() {
         return "percentile_disc";
+    }
+
+    @Override
+    public Function getRight() {
+        return percentileFunc;
     }
 
     @Override
@@ -143,6 +153,16 @@ public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implemen
     }
 
     @Override
+    public void initShared(
+            GroupByFunction primary,
+            SymbolTableSource symbolTableSource,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        ((PercentileDiscDoubleGroupByFunction) primary).percentileFunc.offerStateTo(percentileFunc);
+        percentileFunc.init(symbolTableSource, executionContext);
+    }
+
+    @Override
     public void initValueIndex(int valueIndex) {
         this.valueIndex = valueIndex;
     }
@@ -155,6 +175,11 @@ public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implemen
 
     @Override
     public boolean isConstant() {
+        return false;
+    }
+
+    @Override
+    public boolean isRuntimeConstant() {
         return false;
     }
 
@@ -184,6 +209,14 @@ public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implemen
     }
 
     @Override
+    public void offerStateTo(Function that) {
+        if (that instanceof PercentileDiscDoubleGroupByFunction other) {
+            arg.offerStateTo(other.arg);
+            percentileFunc.offerStateTo(other.percentileFunc);
+        }
+    }
+
+    @Override
     public void setAllocator(GroupByAllocator allocator) {
         listA.setAllocator(allocator);
         listB.setAllocator(allocator);
@@ -201,7 +234,7 @@ public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implemen
 
     @Override
     public boolean supportsParallelism() {
-        return UnaryFunction.super.supportsParallelism();
+        return BinaryFunction.super.supportsParallelism();
     }
 
     @Override
@@ -211,6 +244,11 @@ public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implemen
 
     @Override
     public void toTop() {
-        UnaryFunction.super.toTop();
+        BinaryFunction.super.toTop();
+    }
+
+    @Override
+    public void toTopShared() {
+        percentileFunc.toTop();
     }
 }

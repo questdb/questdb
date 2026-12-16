@@ -37,6 +37,8 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.RowCursorFactory;
 import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.cairo.sql.TailWindowCursor;
+import io.questdb.cairo.sql.TailWindowSource;
 import io.questdb.cairo.sql.TimeFrameCursor;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -48,10 +50,11 @@ import io.questdb.std.Transient;
 import io.questdb.std.str.CharSink;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.*;
 
-public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorFactory {
+public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorFactory implements TailWindowSource {
     private final CairoConfiguration configuration;
     private final boolean followsOrderByAdvice;
     private final boolean framingSupported;
@@ -70,7 +73,10 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
     private int fwdIndexedColumnIndex = -1;
     private HeapRowCursorFactory fwdIndexedHeapRowCursorFactory;
     private PageFrameRecordCursor fwdIndexedRecordCursor;
+    private boolean isTailWindowArmed;
+    private PageFrameTailWindowRecordCursor openedTailWindowCursor;
     private RowCursorFactory rowCursorFactory;
+    private PageFrameTailWindowRecordCursor tailWindowCursor;
     private TimeFrameCursorImpl timeFrameCursor;
 
     public PageFrameRecordCursorFactory(
@@ -106,8 +112,49 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
     }
 
     @Override
+    public void armTailWindow(long need) {
+        this.isTailWindowArmed = true;
+        this.openedTailWindowCursor = null;
+    }
+
+    @Override
+    public @Nullable TailWindowCursor consumeOpenedTailWindowCursor() {
+        final TailWindowCursor opened = this.openedTailWindowCursor;
+        this.openedTailWindowCursor = null;
+        return opened;
+    }
+
+    @Override
+    public void disarmTailWindow() {
+        this.isTailWindowArmed = false;
+    }
+
+    @Override
     public boolean followedOrderByAdvice() {
         return followsOrderByAdvice;
+    }
+
+    @Override
+    public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
+        if (isTailWindowArmed) {
+            final PageFrameTailWindowRecordCursor twCursor = getTailWindowCursor();
+            final int baseOrder = getScanDirection() == SCAN_DIRECTION_BACKWARD ? ORDER_DESC : ORDER_ASC;
+            final PageFrameCursor frameCursor = getPageFrameCursor(executionContext, reverse(baseOrder));
+            try {
+                twCursor.of(frameCursor, executionContext);
+                openedTailWindowCursor = twCursor;
+                return twCursor;
+            } catch (Throwable th) {
+                twCursor.close();
+                throw th;
+            }
+        }
+        return super.getCursor(executionContext);
+    }
+
+    @TestOnly
+    public int getTailWindowFrameCount() {
+        return tailWindowCursor != null ? tailWindowCursor.frameCount : 0;
     }
 
     // Provably deterministic only for a plain (entity, non-indexed) scan of a deterministic frame
@@ -593,6 +640,15 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
     }
 
     @Override
+    public boolean supportsReversePageFrameCursor() {
+        return framingSupported
+                && !singleRowFactory
+                && rowCursorFactory.isEntity()
+                && !rowCursorFactory.isUsingIndex()
+                && filter == null;
+    }
+
+    @Override
     public boolean supportsReversePageFrameScan() {
         final int order = partitionFrameCursorFactory.getOrder();
         return framingSupported
@@ -602,6 +658,11 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
                 && !rowCursorFactory.isUsingIndex()
                 && (order == ORDER_ASC || order == ORDER_DESC)
                 && rowCursorFactory.isForwardScan() == (order == ORDER_ASC);
+    }
+
+    @Override
+    public boolean supportsTailWindow() {
+        return supportsReversePageFrameCursor();
     }
 
     @Override
@@ -656,6 +717,9 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
         this.fwdPageFrameCursor = null;
         final RowCursorFactory rowCursorFactory = this.rowCursorFactory;
         this.rowCursorFactory = null;
+        final PageFrameTailWindowRecordCursor tailWindowCursor = this.tailWindowCursor;
+        this.tailWindowCursor = null;
+        this.openedTailWindowCursor = null;
         final TimeFrameCursorImpl timeFrameCursor = this.timeFrameCursor;
         this.timeFrameCursor = null;
 
@@ -669,6 +733,7 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
         failure = Misc.freeBestEffort(failure, bwdIndexedRowCursorFactory);
         failure = Misc.freeBestEffort(failure, bwdRecordCursor);
         failure = Misc.freeBestEffort(failure, cursor);
+        failure = Misc.freeBestEffort(failure, tailWindowCursor);
         failure = Misc.freeBestEffort(failure, fwdIndexedRecordCursor);
         // the cursors release the filter's cursor state on close, so they close before the filter
         failure = Misc.freeBestEffort(failure, filter);
@@ -694,6 +759,18 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
         failure = Misc.freeBestEffort(failure, timeFrameCursor);
         failure = Misc.freeBestEffort(failure, rowCursorFactory);
         CairoException.rethrowCleanupFailure(failure);
+    }
+
+    void cancelOpenedTailWindow() {
+        this.isTailWindowArmed = false;
+        this.openedTailWindowCursor = null;
+    }
+
+    private PageFrameTailWindowRecordCursor getTailWindowCursor() {
+        if (tailWindowCursor == null) {
+            tailWindowCursor = new PageFrameTailWindowRecordCursor(configuration, getMetadata(), getScanDirection(), this);
+        }
+        return tailWindowCursor;
     }
 
     protected PageFrameCursor initBwdPageFrameCursor(

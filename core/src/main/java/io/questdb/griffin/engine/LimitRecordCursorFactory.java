@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PageFrameMemory;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
@@ -41,6 +42,8 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.cairo.sql.TailWindowCursor;
+import io.questdb.cairo.sql.TailWindowSource;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -58,8 +61,8 @@ import org.jetbrains.annotations.Nullable;
 public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
     private final RecordCursorFactory base;
     private final LimitRecordCursor cursor;
-    @Nullable
-    private final ObjList<AsyncHashJoinRecordCursorFactory> limitBoundJoins;
+    private final @Nullable ObjList<AsyncHashJoinRecordCursorFactory> limitBoundJoins;
+    private final @Nullable TailWindowDriver tailWindowDriver;
     private ReverseLimitPageFrameRecordCursor reverseCursor;
 
     public LimitRecordCursorFactory(
@@ -68,7 +71,7 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             @Nullable Function hiFunction,
             int argPos
     ) {
-        this(base, loFunction, hiFunction, argPos, null);
+        this(base, loFunction, hiFunction, argPos, null, null, 0);
     }
 
     public LimitRecordCursorFactory(
@@ -76,12 +79,17 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             Function loFunction,
             @Nullable Function hiFunction,
             int argPos,
-            @Nullable ObjList<AsyncHashJoinRecordCursorFactory> limitBoundJoins
+            @Nullable ObjList<AsyncHashJoinRecordCursorFactory> limitBoundJoins,
+            @Nullable TailWindowSource tailWindowSource,
+            int maxNegativeLimit
     ) {
         super(base.getMetadata());
         this.base = base;
         this.cursor = new LimitRecordCursor(loFunction, hiFunction, argPos);
         this.limitBoundJoins = limitBoundJoins;
+        this.tailWindowDriver = tailWindowSource != null && maxNegativeLimit > 0
+                ? new TailWindowDriver(tailWindowSource, maxNegativeLimit)
+                : null;
     }
 
     public static long resolveLo(long lo, long hi, int position) throws SqlException {
@@ -101,54 +109,74 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-        final boolean boundsEvaluated = limitBoundJoins != null;
-        if (boundsEvaluated) {
-            // Evaluate the LIMIT expressions once before opening base so every reachable
-            // parallel hash join receives the bound without re-parsing or re-evaluating the AST.
-            cursor.evalBounds(null, executionContext);
+        final boolean supportsReverseScan = base.supportsReversePageFrameScan() && executionContext.getCairoEngine() != null;
+        final boolean hasLimitBoundJoins = limitBoundJoins != null;
+        if (tailWindowDriver == null) {
+            if (hasLimitBoundJoins) {
+                // Evaluate the LIMIT expressions once before opening base so every reachable
+                // parallel hash join receives the bound without re-parsing or re-evaluating the AST.
+                cursor.initLimitFunctions(null, executionContext);
+                final long boundRows = cursor.getBoundRows();
+                for (int i = 0, n = limitBoundJoins.size(); i < n; i++) {
+                    limitBoundJoins.getQuick(i).setLimitRows(boundRows);
+                }
+            }
+            final RecordCursor baseCursor = base.getCursor(executionContext);
+            try {
+                if (hasLimitBoundJoins) {
+                    cursor.ofResolved(baseCursor, executionContext, null, supportsReverseScan);
+                } else {
+                    cursor.of(baseCursor, executionContext, supportsReverseScan);
+                }
+                return maybeUseReverseScan(executionContext, supportsReverseScan);
+            } catch (Throwable th) {
+                cursor.close();
+                throw th;
+            }
+        }
+
+        // LIMIT expressions are parsed against EmptyRecordMetadata, so evaluate them before
+        // opening base to decide whether to arm the underlying TailWindowSource.
+        cursor.initLimitFunctions(null, executionContext);
+        if (hasLimitBoundJoins) {
             final long boundRows = cursor.getBoundRows();
             for (int i = 0, n = limitBoundJoins.size(); i < n; i++) {
                 limitBoundJoins.getQuick(i).setLimitRows(boundRows);
             }
         }
-        final RecordCursor baseCursor = base.getCursor(executionContext);
+        final boolean useTailWindow = tailWindowDriver.shouldUseTailWindow(cursor.lo, cursor.hi);
+        final long need = useTailWindow ? -cursor.lo : 0;
+
+        RecordCursor baseCursor = null;
+        boolean adopted = false;
         try {
-            final boolean supportsReverseScan = base.supportsReversePageFrameScan() && executionContext.getCairoEngine() != null;
-            cursor.of(baseCursor, executionContext, supportsReverseScan, boundsEvaluated);
-            if (cursor.canUseReversePageFrameScan(supportsReverseScan)) {
-                final long tailSkip = -cursor.hi;
-                final long take = cursor.hi - cursor.lo;
-                final boolean baseDescending = base.getScanDirection() == SCAN_DIRECTION_BACKWARD;
-                final int reverseOrder = baseDescending
-                        ? PartitionFrameCursorFactory.ORDER_ASC
-                        : PartitionFrameCursorFactory.ORDER_DESC;
-                cursor.close();
-                final PageFrameCursor reverseFrameCursor = base.getPageFrameCursor(executionContext, reverseOrder);
-                if (reverseFrameCursor != null) {
-                    try {
-                        if (reverseCursor == null) {
-                            reverseCursor = new ReverseLimitPageFrameRecordCursor(
-                                    executionContext.getCairoEngine().getConfiguration(),
-                                    getMetadata()
-                            );
-                        }
-                        reverseCursor.of(reverseFrameCursor, executionContext, tailSkip, take, baseDescending);
-                        return reverseCursor;
-                    } catch (Throwable th) {
-                        if (reverseCursor != null && reverseCursor.getPageFrameCursor() == reverseFrameCursor) {
-                            reverseCursor.close();
-                        } else {
-                            Misc.free(reverseFrameCursor);
-                        }
-                        throw th;
-                    }
+            TailWindowCursor anchorCursor = null;
+            if (useTailWindow) {
+                tailWindowDriver.armSource(need);
+                try {
+                    baseCursor = base.getCursor(executionContext);
+                } finally {
+                    tailWindowDriver.disarmSource();
                 }
-                final RecordCursor reopenedBase = base.getCursor(executionContext);
-                cursor.of(reopenedBase, executionContext, false, true);
+                anchorCursor = tailWindowDriver.consumeOpenedAnchor();
+                if (anchorCursor == null) {
+                    // A false gate above the anchor returned an empty cursor without opening it,
+                    // or HashJoinLight swapped sides and cancelled tail-windowing.
+                    tailWindowDriver.reset();
+                }
+            } else {
+                baseCursor = base.getCursor(executionContext);
             }
-            return cursor;
+            adopted = true;
+            cursor.ofResolved(baseCursor, executionContext, anchorCursor != null ? tailWindowDriver : null, supportsReverseScan);
+            return maybeUseReverseScan(executionContext, supportsReverseScan);
         } catch (Throwable th) {
-            cursor.close();
+            if (adopted) {
+                Misc.free(cursor, th);
+            } else {
+                Misc.free(baseCursor, th);
+                tailWindowDriver.reset();
+            }
             throw th;
         }
     }
@@ -180,6 +208,13 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             return true;
         }
         return base.isNonDeterministic();
+    }
+
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return RecordCursorFactory.isFunctionStableWithinExecution(cursor.leftFunction)
+                && RecordCursorFactory.isFunctionStableWithinExecution(cursor.rightFunction)
+                && base.isStableAcrossRewinds();
     }
 
     @Override
@@ -246,6 +281,9 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
                 }
             }
         }
+        if (isCursorOpen && cursor.isTailWindowActive()) {
+            sink.attr("tail-window").val(true);
+        }
         sink.child(base);
     }
 
@@ -259,12 +297,50 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         return base.usesIndex();
     }
 
+    private RecordCursor maybeUseReverseScan(SqlExecutionContext executionContext, boolean supportsReverseScan) throws SqlException {
+        if (cursor.canUseReversePageFrameScan(supportsReverseScan)) {
+            final long tailSkip = -cursor.hi;
+            final long take = cursor.hi - cursor.lo;
+            final boolean baseDescending = base.getScanDirection() == SCAN_DIRECTION_BACKWARD;
+            final int reverseOrder = baseDescending
+                    ? PartitionFrameCursorFactory.ORDER_ASC
+                    : PartitionFrameCursorFactory.ORDER_DESC;
+            cursor.close();
+            final PageFrameCursor reverseFrameCursor = base.getPageFrameCursor(executionContext, reverseOrder);
+            if (reverseFrameCursor != null) {
+                try {
+                    if (reverseCursor == null) {
+                        reverseCursor = new ReverseLimitPageFrameRecordCursor(
+                                executionContext.getCairoEngine().getConfiguration(),
+                                getMetadata()
+                        );
+                    }
+                    reverseCursor.of(reverseFrameCursor, executionContext, tailSkip, take, baseDescending);
+                    return reverseCursor;
+                } catch (Throwable th) {
+                    if (reverseCursor != null && reverseCursor.getPageFrameCursor() == reverseFrameCursor) {
+                        reverseCursor.close();
+                    } else {
+                        Misc.free(reverseFrameCursor);
+                    }
+                    throw th;
+                }
+            }
+            final RecordCursor reopenedBase = base.getCursor(executionContext);
+            cursor.ofResolved(reopenedBase, executionContext, null, false);
+        }
+        return cursor;
+    }
+
     @Override
     protected void _close() {
+        // The factory adopts the LIMIT functions, see SqlCodeGenerator.generateLimit(), and a LIMIT
+        // expression can own native memory, as an ARRAY constant does.
         final ReverseLimitPageFrameRecordCursor reverse = this.reverseCursor;
         this.reverseCursor = null;
         Throwable failure = Misc.freeBestEffort(null, reverse);
         failure = Misc.freeBestEffort(failure, base);
+        failure = Misc.freeBestEffort(failure, tailWindowDriver);
         failure = Misc.freeBestEffort(failure, cursor.leftFunction);
         failure = Misc.freeBestEffort(failure, cursor.rightFunction);
         CairoException.rethrowCleanupFailure(failure);
@@ -275,6 +351,7 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         private final RecordCursor.Counter counter = new Counter();
         private final Function leftFunction;
         private final Function rightFunction;
+        private @Nullable TailWindowDriver activeTailWindowDriver;
         private RecordCursor base;
         private long baseRowsToSkip;
         private long baseRowsToTake;
@@ -299,7 +376,7 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             ensureReadyToConsume();
             if (isBaseSizeKnown()) {
                 sizeCounter.add(remaining);
-            } else {
+            } else if (remaining > 0) {
                 counter.set(remaining);
                 // No further reads after the skip -- max=0 lets the base
                 // skip the landing-frame decode altogether.
@@ -312,7 +389,24 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
 
         @Override
         public void close() {
-            base = Misc.free(base);
+            final RecordCursor baseToClose = this.base;
+            this.base = null;
+            final TailWindowDriver driver = this.activeTailWindowDriver;
+            this.activeTailWindowDriver = null;
+            try {
+                Misc.free(baseToClose);
+            } finally {
+                if (driver != null) {
+                    driver.reset();
+                }
+            }
+        }
+
+        @Override
+        public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+            if (base != null) {
+                base.collectFrameMemoryPools(out);
+            }
         }
 
         @Override
@@ -357,6 +451,11 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         @Override
         public void recordAt(Record record, long atRowId) {
             base.recordAt(record, atRowId);
+        }
+
+        @Override
+        public long resolveBaseRowId(long rowId) {
+            return base != null ? base.resolveBaseRowId(rowId) : rowId;
         }
 
         @Override
@@ -422,6 +521,7 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
 
         private boolean canUseReversePageFrameScan(boolean supportsReverseScan) {
             return supportsReverseScan
+                    && activeTailWindowDriver == null
                     && !isBaseSizeKnown()
                     && !areBoundsResolved()
                     && hasReverseScanBounds();
@@ -436,12 +536,16 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
 
         private void ensureBoundsResolved() {
             if (!areBoundsResolved()) {
-                // If baseSize was cheap to get, bounds would already have been sorted out in of().
-                // Now it's time to use the heavy-handed approach to getting baseSize.
-                base.toTop();
-                base.calculateSize(circuitBreaker, counter);
-                baseSize = counter.get();
-                counter.clear();
+                if (activeTailWindowDriver != null) {
+                    baseSize = activeTailWindowDriver.discoverTail(base, circuitBreaker);
+                } else {
+                    // If baseSize was cheap to get, bounds would already have been sorted out in of().
+                    // Now it's time to use the heavy-handed approach to getting baseSize.
+                    base.toTop();
+                    base.calculateSize(circuitBreaker, counter);
+                    baseSize = counter.get();
+                    counter.clear();
+                }
                 // If both LIMIT args were non-negative, we would have resolved the bounds without
                 // needing to know baseSize. Since we're here, one of the args must be negative.
                 resolveBoundsFromNegativeArgs();
@@ -521,8 +625,8 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             }
         }
 
-        void evalBounds(@Nullable SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-            // Reads the limit functions once per execution and keeps their values, so it
+        void initLimitFunctions(@Nullable SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            // initLimitFunctions() reads the limit functions once per execution and keeps their values, so it
             // releases their cursor state as soon as it has the values.
             try {
                 leftFunction.init(symbolTableSource, executionContext);
@@ -555,7 +659,6 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
                 }
             }
         }
-
         long getBoundRows() {
             final long limitRows = rightFunction != null
                     ? (leftArg < 0 || rightArg < 0 ? -1 : Math.max(leftArg, rightArg))
@@ -563,20 +666,41 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             return limitRows > 0 ? limitRows : Long.MAX_VALUE;
         }
 
-        void of(RecordCursor base, SqlExecutionContext executionContext, boolean supportsReverseScan, boolean boundsEvaluated) throws SqlException {
+        boolean isTailWindowActive() {
+            return activeTailWindowDriver != null;
+        }
+
+        void of(RecordCursor base, SqlExecutionContext executionContext, boolean supportsReverseScan) throws SqlException {
+            this.base = base;
+            initLimitFunctions(base, executionContext);
+            ofResolved(base, executionContext, null, supportsReverseScan);
+        }
+
+        void ofResolved(
+                RecordCursor base,
+                SqlExecutionContext executionContext,
+                @Nullable TailWindowDriver activeTailWindowDriver,
+                boolean supportsReverseScan
+        ) {
             this.base = base;
             this.circuitBreaker = executionContext.getCircuitBreaker();
-            if (!boundsEvaluated) {
-                evalBounds(base, executionContext);
-            }
-
+            this.activeTailWindowDriver = activeTailWindowDriver;
             baseSize = -1;
             size = -1;
             baseRowsToSkip = -1;
             baseRowsToTake = -1;
             remaining = -1;
             counter.clear();
-            resolveBoundsCheap(supportsReverseScan);
+            if (activeTailWindowDriver == null) {
+                resolveBoundsCheap(supportsReverseScan);
+                // A LIMIT that reads the first rows of the base lets the parallel cursors below, such as
+                // the async filter that a join reads its master through, size the page frame tasks that
+                // they dispatch ahead of the reader to the rows it reads: toTop() announces them with
+                // skipRows(). A negative bound reads the base to its end, and LIMIT 0 reads nothing.
+                if (lo >= 0 && hi > lo) {
+                    base.expectLimitedIteration();
+                }
+            }
         }
     }
 
@@ -596,6 +720,7 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         private long currentRow;
         private int currentSlice = -1;
         private long currentSliceEnd;
+        private boolean isCountOnly;
         private boolean isFetched;
         private boolean isOpen;
         private long remaining;
@@ -626,6 +751,7 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         @Override
         public void close() {
             slices.clear();
+            isCountOnly = false;
             isFetched = false;
             isOpen = false;
             totalRows = -1;
@@ -643,6 +769,17 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             }
             if (remaining <= 0) {
                 return false;
+            }
+            if (isCountOnly) {
+                // Count-only fetch left frameAddressCache and slices empty; materialize slices
+                // now that the caller rewound and is reading rows.
+                final long skipFromTop = totalRows - remaining;
+                frameCursor.toTop();
+                fetchFrames(false);
+                if (skipFromTop > 0) {
+                    remaining -= skipFromTop;
+                    advancePosition(skipFromTop);
+                }
             }
             while (currentRow == currentSliceEnd) {
                 currentSlice--;
@@ -713,7 +850,26 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             final long actualSkip = Math.min(toSkip, remaining);
             skipCounter.dec(actualSkip);
             remaining -= actualSkip;
-            long left = actualSkip;
+            if (!isCountOnly) {
+                advancePosition(actualSkip);
+            }
+        }
+
+        @Override
+        public void toPlan(PlanSink sink) {
+            sink.type("Reverse limit page frame scan");
+        }
+
+        @Override
+        public void toTop() {
+            if (!isFetched) {
+                return;
+            }
+            resetPosition();
+        }
+
+        private void advancePosition(long count) {
+            long left = count;
             while (left > 0) {
                 final long inSlice = baseDescending
                         ? currentRow - currentSliceEnd
@@ -735,30 +891,27 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             }
         }
 
-        @Override
-        public void toPlan(PlanSink sink) {
-            sink.type("Reverse limit page frame scan");
-        }
-
-        @Override
-        public void toTop() {
-            if (!isFetched) {
-                return;
-            }
-            resetPosition();
-        }
-
         private void fetchFrames(boolean countOnly) {
+            slices.clear();
+            frameCount = 0;
+            isCountOnly = countOnly;
             long skipLeft = tailSkip;
             long takeLeft = takeLimit;
             long total = 0;
             PageFrame frame;
-            while (takeLeft > 0 && (frame = frameCursor.next(skipLeft)) != null) {
+            while (takeLeft > 0 && (frame = frameCursor.next(countOnly ? Long.MAX_VALUE : skipLeft)) != null) {
                 circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
                 final long frameSize = frame.getPartitionHi() - frame.getPartitionLo();
                 if (frame.isSkipSkeleton()) {
-                    assert frameSize <= skipLeft;
-                    skipLeft -= frameSize;
+                    assert countOnly || frameSize <= skipLeft;
+                    if (frameSize <= skipLeft) {
+                        skipLeft -= frameSize;
+                        continue;
+                    }
+                    final long takeFromFrame = Math.min(frameSize - skipLeft, takeLeft);
+                    total += takeFromFrame;
+                    skipLeft = 0;
+                    takeLeft -= takeFromFrame;
                     continue;
                 }
                 final long frameRowCount;
@@ -769,7 +922,9 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
                         continue;
                     }
                     frameRowCount = frameSize;
-                    frameAddressCache.add(frameCount, frame);
+                    if (!countOnly) {
+                        frameAddressCache.add(frameCount, frame);
+                    }
                 } else {
                     final long resolved = frame.getResolvedRowCount();
                     if (resolved > -1) {
@@ -777,50 +932,43 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
                             skipLeft -= resolved;
                             continue;
                         }
-                        frameAddressCache.add(frameCount, frame);
-                        final boolean bounded = takeLeft < resolved - skipLeft && skipLeft + takeLeft <= Integer.MAX_VALUE;
+                        if (countOnly) {
+                            frameRowCount = resolved;
+                        } else {
+                            frameAddressCache.add(frameCount, frame);
+                            final boolean bounded = takeLeft < resolved - skipLeft && skipLeft + takeLeft <= Integer.MAX_VALUE;
+                            if (bounded) {
+                                final int needed = (int) (skipLeft + takeLeft);
+                                if (baseDescending) {
+                                    frameRowCount = frameMemoryPool.navigateToLeadingRows(frameCount, needed).getRowCount();
+                                } else {
+                                    frameRowCount = frameMemoryPool.navigateToTrailingRows(frameCount, needed).getRowCount();
+                                    if (frameMemoryPool.isTrailingPartial(frameCount)) {
+                                        sliceTrailingMaxRows = needed;
+                                    }
+                                }
+                            } else {
+                                frameRowCount = resolved;
+                            }
+                        }
+                    } else if (skipLeft >= frameSize) {
+                        frameRowCount = frameMemoryPool.countRows(frame);
+                        skipLeft -= frameRowCount;
+                        continue;
+                    } else if (countOnly) {
+                        final boolean bounded = takeLeft < frameSize - skipLeft && skipLeft + takeLeft <= Integer.MAX_VALUE;
                         if (bounded) {
                             final int needed = (int) (skipLeft + takeLeft);
-                            if (countOnly) {
-                                if (baseDescending) {
-                                    frameRowCount = resolved;
-                                } else {
-                                    frameRowCount = needed;
-                                    sliceTrailingMaxRows = needed;
-                                }
-                            } else if (baseDescending) {
-                                frameRowCount = frameMemoryPool.navigateToLeadingRows(frameCount, needed).getRowCount();
-                            } else {
-                                frameRowCount = frameMemoryPool.navigateToTrailingRows(frameCount, needed).getRowCount();
-                                if (frameMemoryPool.isTrailingPartial(frameCount)) {
-                                    sliceTrailingMaxRows = needed;
-                                }
-                            }
+                            frameRowCount = baseDescending
+                                    ? frameMemoryPool.countRows(frame, needed)
+                                    : frameMemoryPool.countRowsTrailing(frame, needed);
                         } else {
-                            frameRowCount = resolved;
+                            frameRowCount = frameMemoryPool.countRows(frame);
                         }
                     } else {
                         frameAddressCache.add(frameCount, frame);
-                        if (skipLeft >= frameSize) {
-                            frameRowCount = frameMemoryPool.countRows(frameCount);
-                            frameCount++;
-                            skipLeft -= frameRowCount;
-                            continue;
-                        }
                         final boolean bounded = takeLeft < frameSize - skipLeft && skipLeft + takeLeft <= Integer.MAX_VALUE;
-                        if (countOnly) {
-                            if (bounded) {
-                                final int needed = (int) (skipLeft + takeLeft);
-                                frameRowCount = baseDescending
-                                        ? frameMemoryPool.countRows(frameCount, needed)
-                                        : frameMemoryPool.countRowsTrailing(frameCount, needed);
-                                if (!baseDescending && frameRowCount >= needed) {
-                                    sliceTrailingMaxRows = needed;
-                                }
-                            } else {
-                                frameRowCount = frameMemoryPool.countRows(frameCount);
-                            }
-                        } else if (bounded) {
+                        if (bounded) {
                             final int needed = (int) (skipLeft + takeLeft);
                             if (baseDescending) {
                                 frameRowCount = frameMemoryPool.navigateToLeadingRows(frameCount, needed).getRowCount();
@@ -834,6 +982,17 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
                             frameRowCount = frameMemoryPool.navigateTo(frameCount).getRowCount();
                         }
                     }
+                }
+                if (countOnly) {
+                    if (skipLeft >= frameRowCount) {
+                        skipLeft -= frameRowCount;
+                        continue;
+                    }
+                    final long takeFromFrame = Math.min(frameRowCount - skipLeft, takeLeft);
+                    total += takeFromFrame;
+                    skipLeft = 0;
+                    takeLeft -= takeFromFrame;
+                    continue;
                 }
                 final int frameIndex = frameCount++;
                 if (skipLeft >= frameRowCount) {
@@ -923,15 +1082,14 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         }
 
         private void resetPosition() {
-            final int sliceCount = slices.size() / SLICE_LONGS;
             remaining = totalRows;
             currentFrameIndex = -1;
-            if (sliceCount == 0) {
+            if (isCountOnly || slices.size() == 0) {
                 currentSlice = -1;
                 currentRow = 0;
                 currentSliceEnd = 0;
             } else {
-                loadSlice(sliceCount - 1);
+                loadSlice(slices.size() / SLICE_LONGS - 1);
             }
         }
 
@@ -955,6 +1113,7 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             this.takeLimit = takeLimit;
             this.baseDescending = baseDescending;
             this.slices.clear();
+            this.isCountOnly = false;
             this.isFetched = false;
             this.totalRows = -1;
             this.remaining = 0;

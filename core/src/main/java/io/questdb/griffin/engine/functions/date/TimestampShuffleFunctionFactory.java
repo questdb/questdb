@@ -100,6 +100,11 @@ public class TimestampShuffleFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isStableWithinExecution() {
+            return false;
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val("timestamp_shuffle(").val(start).val(',').val(end).val(')');
         }
