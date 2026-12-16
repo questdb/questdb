@@ -159,7 +159,10 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
     @Test
     public void testBindVariableLimitOnOneFactory() throws Exception {
         // the same factory runs with a positive, a negative and a positive LIMIT again, as a
-        // prepared statement does: only the reads of the first rows stay on the lazy ramped prefix
+        // prepared statement does: the reads of the first rows stay on the lazy ramped prefix, and
+        // the negative LIMIT, over the INNER join that the WHERE makes of the RIGHT join, reads the
+        // newest rows backwards in ramped frames and filters only the newest frame, whose rows 991
+        // to 1000 hold the last three matches
         assertMemoryLeak(() -> {
             createTables();
             bindVariableService.clear();
@@ -167,7 +170,7 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = select(RIGHT_JOIN + " LIMIT $1")) {
                 assertReads(factory, "1\t1\n2\t2\n6\t1\n", FIRST_RAMPED_FRAME, 1);
                 bindVariableService.setLong(0, -3);
-                assertReads(factory, "992\t2\n996\t1\n997\t2\n", REGULAR_FRAMES, 1);
+                assertReads(factory, "992\t2\n996\t1\n997\t2\n", RAMPED_FRAMES, 1);
                 bindVariableService.setLong(0, 3);
                 assertReads(factory, "1\t1\n2\t2\n6\t1\n", FIRST_RAMPED_FRAME, 1);
                 bindVariableService.setLong(0, 5);
@@ -1339,9 +1342,10 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = select("SELECT * FROM (" + RIGHT_JOIN + ") WHERE id > 990")) {
                 assertReads(factory, "991\t1\n992\t2\n996\t1\n997\t2\n", REGULAR_FRAMES, 1);
             }
-            // LIMIT -3 reads every row to find the last ones
-            try (RecordCursorFactory factory = select(RIGHT_JOIN + " LIMIT -3")) {
-                assertReads(factory, "992\t2\n996\t1\n997\t2\n", REGULAR_FRAMES, 1);
+            // LIMIT -3 over a RIGHT join that no WHERE turns INNER reads every row of t, as the w row no
+            // t row matches comes last
+            try (RecordCursorFactory factory = select("SELECT t.id, w.k FROM (SELECT * FROM t WHERE x > 0) t RIGHT JOIN w ON t.k = w.k LIMIT -3")) {
+                assertReads(factory, "996\t1\n997\t2\nnull\t7\n", REGULAR_FRAMES, 1);
             }
             // the sort reads every row before the LIMIT
             try (RecordCursorFactory factory = select(RIGHT_JOIN + " ORDER BY t.id DESC LIMIT 3")) {
