@@ -982,14 +982,21 @@ public final class PlanToFactoryRules {
     /**
      * True when the factory of the filter evaluates its predicate on each row it reads: a filter over the factory of
      * its input that runs it, see {@link FilterPlan.Algorithm#isFiltering}, and a filter fused into the scan under it
-     * with a residual the scan neither folds nor gates; a fused filter whose access path consumes the whole predicate
-     * leaves the scan without a residual.
+     * with a residual the scan neither folds nor gates, or that an index or pattern read applies without a choice; a
+     * fused filter whose access path consumes the whole predicate leaves the scan without a residual. The filter is
+     * planned: operator planning reads it only for a join it plans after the join's inputs.
      */
     public static boolean isRowFiltering(FilterPlan filter) {
         final ScanPlan scan = fusedScan(filter);
-        final FilterPlan.Algorithm algorithm = scan != null ? scan.getResidualAlgorithm() : filter.getAlgorithm();
-        return scan != null ? scan.getResidual() != null && (algorithm == null || algorithm.isFiltering())
-                : algorithm != null && algorithm.isFiltering();
+        if (scan != null) {
+            final FilterPlan.Algorithm residual = scan.getResidualAlgorithm();
+            return scan.getResidual() != null && (residual == null || residual.isFiltering());
+        }
+        final FilterPlan.Algorithm algorithm = filter.getAlgorithm();
+        // AccessPathPlanning.walk() plans the operators of a join's inputs before the join's own, and
+        // OperatorPlanning.planFilter() gives every filter it does not fuse an algorithm, which the verifier requires
+        assert algorithm != null : "filter read before operator planning";
+        return algorithm.isFiltering();
     }
 
     /**

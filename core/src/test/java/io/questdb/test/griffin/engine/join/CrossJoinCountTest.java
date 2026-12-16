@@ -266,6 +266,17 @@ public class CrossJoinCountTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFilterOverLimitedSlave() throws Exception {
+        assertWithCounted(() -> {
+            // the filter cannot go under the LIMIT, so it filters the rows the LIMIT passes on, once per execution
+            final String query = "SELECT * FROM t1 CROSS JOIN (SELECT * FROM (SELECT * FROM t0 LIMIT 500) WHERE counted(c) = 1)";
+            assertQuery(query).noLeakCheck().assertsPlanContaining("Materialize", "Filter filter: counted(c)=1", "Limit value: 500");
+            // x = 1, 101, 201, 301 and 401 of the first 500 rows of t0 have c = 1, and each joins the 10 rows of t1
+            assertEvaluations(query, 10 * 5, 500);
+        });
+    }
+
+    @Test
     public void testFilteredSlaveJitModes() throws Exception {
         assertWithCounted(() -> {
             final String query = "SELECT t1.k, t0.ts FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t1.k WHERE t0.c = 1";
@@ -428,6 +439,27 @@ public class CrossJoinCountTest extends AbstractCairoTest {
             final String query = "SELECT * FROM t1 CROSS JOIN (SELECT * FROM t0 WHERE counted(c) = 1 AND ts <> now())";
             assertQuery(query).noLeakCheck().assertsPlanContaining("Materialize");
             assertEvaluations(query, 10 * 100, T0_ROWS);
+        });
+    }
+
+    @Test
+    public void testUncopyableSlaveStaysUncached() throws Exception {
+        assertWithCounted(() -> {
+            // no copy holds the STRING array current_schemas() returns, so each master row reads the filtered t0 again
+            final String query = "SELECT t1.k, s.ts, s.r FROM t1 CROSS JOIN (SELECT ts, current_schemas(true) r FROM t0 WHERE c = 1 LIMIT 2) s "
+                    + "WHERE t1.k < 2";
+            assertQuery(query).noLeakCheck().assertsPlanContaining("Cross Join", "functions: [ts,current_schemas()]");
+            assertQuery(query).noLeakCheck().assertsPlanNotContaining("Materialize");
+            // t1.k = 0 and 1 each join the first two rows of t0 with c = 1, x = 1 and 101
+            assertQuery(query).noLeakCheck().noRandomAccess().returns(
+                    """
+                            k\tts\tr
+                            0\t2024-01-01T00:00:00.000000Z\t{public}
+                            0\t2024-01-01T01:40:00.000000Z\t{public}
+                            1\t2024-01-01T00:00:00.000000Z\t{public}
+                            1\t2024-01-01T01:40:00.000000Z\t{public}
+                            """
+            );
         });
     }
 
