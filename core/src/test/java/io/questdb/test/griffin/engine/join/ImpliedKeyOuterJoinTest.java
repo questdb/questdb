@@ -8199,6 +8199,37 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRandomMasterMatchesOneDrawOfItsRows() throws Exception {
+        // The FULL JOIN takes its key a.w = b.k from the later INNER JOIN and reads a master whose rnd_int() draws differ
+        // on every read. Its rows must be those of one read: a table that stores the draws of the same seed replays it.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a AS (SELECT (x % 6)::INT x, CASE WHEN x % 7 = 0 THEN NULL ELSE x::INT END w FROM long_sequence(30))");
+            execute("""
+                    CREATE TABLE b AS (
+                        SELECT ((x - 1) % 6)::INT u, CASE WHEN x % 11 = 0 THEN NULL ELSE ((x - 1) / 6 + 1)::INT END k
+                        FROM long_sequence(180)
+                    )""");
+            execute("CREATE TABLE c AS (SELECT CASE WHEN x = 31 THEN NULL ELSE x::INT END k FROM long_sequence(31))");
+            final String master = "SELECT x, w FROM a UNION ALL SELECT rnd_int(0, 5, 0) x, w FROM a";
+            final String join = " a FULL JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY a.x, a.w, b.u, b.k, ck";
+            final String randomMasterSql = "SELECT a.x, a.w, b.u, b.k, c.k ck FROM (" + master + ")" + join;
+            assertQuery(randomMasterSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Hash Full Outer Join Light", "impliedKey: true", "memoize(rnd_int(0,5,0))");
+            final StringSink expected = new StringSink();
+            for (long seed = 1; seed <= 20; seed++) {
+                sqlExecutionContext.setRandom(new Rnd(seed, seed * 1_000_003));
+                execute("CREATE TABLE m AS (" + master + ")");
+                printSql("SELECT a.x, a.w, b.u, b.k, c.k ck FROM m" + join, expected);
+                execute("DROP TABLE m");
+                sqlExecutionContext.setRandom(new Rnd(seed, seed * 1_000_003));
+                printSql(randomMasterSql);
+                TestUtils.assertEquals("seed " + seed, expected, sink);
+            }
+        });
+    }
+
+    @Test
     public void testVolatileOnFilterRndNoDroppedRows() throws Exception {
         // Implied-key LEFT/RIGHT/FULL joins with volatile rnd_*() ON predicates must never
         // double-evaluate NULL-sentinel pairs or drop preserved rows across WHERE promotion,

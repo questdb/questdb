@@ -134,6 +134,8 @@ public class JitFilterTest extends AbstractCairoTest {
                         (false, true, false, false, true, 3), (false, true, false, true, false, 4), (false, false, true, false, false, 5)""");
                 execute("CREATE TABLE g (\"<>\" BOOLEAN, \">\" BOOLEAN, x INT)");
                 execute("INSERT INTO g VALUES (true, true, 1), (false, false, 2)");
+                execute("CREATE TABLE le (\"<=\" BOOLEAN, \">\" BOOLEAN, x INT)");
+                execute("INSERT INTO le VALUES (true, true, 1), (false, true, 2), (true, false, 3)");
             }
             final int oldMode = sqlExecutionContext.getJitMode();
             try {
@@ -154,6 +156,12 @@ public class JitFilterTest extends AbstractCairoTest {
                         assertRows("SELECT x FROM k WHERE NOT (\"!=\" OR x > 10)", 1, 2, 5);
                         assertRows("SELECT x FROM g WHERE NOT (\"<>\" AND x > 0)", 2);
                         assertRows("SELECT x FROM g WHERE NOT (\">\" AND x > 0)", 2);
+                        assertRows("SELECT x FROM k WHERE NOT \"<>\"", 2, 3, 4);
+                        assertRows("SELECT x FROM k WHERE k.\"<>\"", 1, 5);
+                        assertRows("SELECT x FROM le WHERE NOT (\"<=\" OR x > 10)", 2);
+                        assertRows("SELECT x FROM le WHERE NOT \"<=\"", 2);
+                        assertRows("SELECT x FROM le WHERE NOT \">\"", 3);
+                        assertRows("SELECT x FROM le WHERE NOT le.\"<=\"", 2);
                     }
                 }
             } finally {
