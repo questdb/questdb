@@ -5098,18 +5098,17 @@ public class PivotTest extends AbstractSqlParserTest {
                                 GroupBy vectorized: false
                                   keys: [s]
                                   values: [sum(q.px)]
-                                    Filter filter: t.s in [a,b]
-                                        Hash Right Outer Join Light
-                                          condition: q.sym=t.s
-                                          symbolKeyJoin: true
-                                            Filter filter: s in [a,b]
-                                                LatestByAllFiltered
-                                                    Row backward scan
-                                                    Frame backward scan on: t
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: q
+                                    Hash Join Light
+                                      condition: q.sym=t.s
+                                      symbolKeyJoin: true
+                                        Filter filter: s in [a,b]
+                                            LatestByAllFiltered
+                                                Row backward scan
+                                                Frame backward scan on: t
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: q
                             """)
                     .returns("""
                             a\tb
