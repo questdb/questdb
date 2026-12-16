@@ -113,6 +113,12 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     private final IntList argumentPositions;
     private final IntList argumentTypes;
     private final ObjList<BoundExpression> arguments = new ObjList<>();
+    /**
+     * The sub-queries {@link #bindSubquery} bound for the expressions of the queries that bind now, those of the
+     * innermost last, and in {@link #boundSubqueryModels} their models, see {@link #reuseSubqueries}.
+     */
+    private final ObjList<Subquery> boundSubqueries = new ObjList<>();
+    private final ObjList<QueryModel> boundSubqueryModels = new ObjList<>();
     private final ObjList<BoundExpression> callArguments = new ObjList<>();
     private final IntList callPositions;
     private final MonotonicTimestampFunctionFactory.ConstantArguments constantArguments = new MonotonicTimestampFunctionFactory.ConstantArguments();
@@ -152,6 +158,9 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     private boolean isCallResolving;
     private boolean isPolicyBinding;
     private int peakFrameCount;
+    // the sub-queries bindSubquery() returns next, in order, see reuseSubqueries()
+    private int reusableSubqueryHi;
+    private int reusableSubqueryLo;
 
     /**
      * Allocates descriptions from the context's pools.
@@ -511,6 +520,10 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         foldedReferences.clear();
         resolution.clear();
         isPolicyBinding = false;
+        boundSubqueries.clear();
+        boundSubqueryModels.clear();
+        reusableSubqueryLo = 0;
+        reusableSubqueryHi = 0;
     }
 
     @TestOnly
@@ -2261,21 +2274,33 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
      * {@link SqlExecutionRequirements#checkViewMetadataSubquery}.
      */
     Subquery bindSubquery(ExpressionNode node, SqlExecutionContext executionContext) throws SqlException {
+        final QueryModel model = node.queryModel;
+        if (reusableSubqueryLo < reusableSubqueryHi) {
+            assert boundSubqueryModels.getQuick(reusableSubqueryLo) == model : "a join binds the sub-queries of its conditions again in another order";
+            return boundSubqueries.getQuick(reusableSubqueryLo++);
+        }
+        final int mark = boundSubqueries.size();
         final boolean wasViewMetadataSubquery = executionContext.isViewMetadataSubquery();
         final SqlExecutionContext.TableFunctionView previousTableFunctionView = executionContext.getTableFunctionView();
-        final ExpressionNode previousActiveView = enterSubqueryView(node.queryModel, executionContext);
+        final ExpressionNode previousActiveView = enterSubqueryView(model, executionContext);
         if (wasViewMetadataSubquery) {
             executionContext.setViewMetadataSubquery(false);
         }
+        final Subquery subquery;
         try {
-            return subqueryCompiler.bindSubquery(node.queryModel, node.position, executionContext);
+            subquery = subqueryCompiler.bindSubquery(model, node.position, executionContext);
         } finally {
             if (wasViewMetadataSubquery) {
                 executionContext.setViewMetadataSubquery(true);
             }
             ctx.activeViewExpr = previousActiveView;
             executionContext.setTableFunctionView(previousTableFunctionView);
+            boundSubqueries.setPos(mark);
+            boundSubqueryModels.setPos(mark);
         }
+        boundSubqueries.add(subquery);
+        boundSubqueryModels.add(model);
+        return subquery;
     }
 
     /**
@@ -2338,6 +2363,17 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             conversion.markPolicyPredicate();
         }
         arguments.setQuick(index, conversion);
+    }
+
+    /**
+     * Ends the reuse that {@link #reuseSubqueries} began from {@code mark}, and forgets the sub-queries bound from
+     * {@code mark} on.
+     */
+    void endSubqueryReuse(int mark) {
+        reusableSubqueryLo = 0;
+        reusableSubqueryHi = 0;
+        boundSubqueries.setPos(mark);
+        boundSubqueryModels.setPos(mark);
     }
 
     /**
@@ -2449,6 +2485,27 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
 
     void recordFoldedReferences(BoundExpression expression) {
         expression.walk(foldedReferenceRecorder);
+    }
+
+    /**
+     * Makes {@link #bindSubquery} return the sub-queries it bound from {@code mark} on, in the order it bound them,
+     * rather than bind their models again, until {@link #endSubqueryReuse}. A join binds its conditions again for
+     * reduced join types, see {@code JoinBinder#bindJoinConditions}: their sub-queries come from WHERE alone, as the
+     * parser rejects one in ON, and read no column of the join, and binding the conditions again binds the WHERE
+     * conjuncts in the same order. Binding the sub-queries again would bind and optimise a sub-query twice for each
+     * enclosing join that binds its conditions again: 2^k times under k such joins.
+     */
+    void reuseSubqueries(int mark) {
+        assert reusableSubqueryLo == reusableSubqueryHi : "a join binds its conditions again while another one does";
+        reusableSubqueryLo = mark;
+        reusableSubqueryHi = boundSubqueries.size();
+    }
+
+    /**
+     * The mark from which {@link #reuseSubqueries} reuses the sub-queries that {@link #bindSubquery} binds next.
+     */
+    int subqueryMark() {
+        return boundSubqueries.size();
     }
 
     BoundExpression toBooleanSubquery(BoundExpression expression) {

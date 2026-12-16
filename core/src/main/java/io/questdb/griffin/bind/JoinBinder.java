@@ -558,13 +558,15 @@ final class JoinBinder implements Mutable {
      * as the join types of the spelling that states the reduced joins, so that the graph keys and filters the join as
      * it does that spelling. A RIGHT or FULL input that no longer NULL-extends its master rows still drops its master's
      * designated timestamp, see {@link JoinInput#isMasterTimestampDropped}: which query has one follows from its text.
-     * A join that {@link #hasReducibleInput} rejects binds once.
+     * Binding them again binds no sub-query of the conditions again, see {@link FunctionBinder#reuseSubqueries}. A join
+     * that {@link #hasReducibleInput} rejects binds once.
      */
     private void bindJoinConditions(JoinPlan join, QueryModel source, ExpressionNode where, @Nullable WhereConjuncts conjuncts,
                                     int latestConjunctBase, int latestOnInputBase, int dependencyBase, int modelBase,
                                     SqlExecutionContext executionContext) throws SqlException {
         final ObjList<JoinInput> inputs = join.getInputs();
         final int filteredTemporalBase = filteredTemporalSteps.size();
+        final int subqueryMark = ctx.functionBinder.subqueryMark();
         try {
             JoinGraph graph = bindJoinGraph(join, source, where, conjuncts, latestConjunctBase, latestOnInputBase, dependencyBase, modelBase, executionContext);
             if (outerJoinReduction != null && hasReducibleInput(join, graph)) {
@@ -581,7 +583,13 @@ final class JoinBinder implements Mutable {
                             input.reduceJoinType(reducedType);
                         }
                         reducedTypes.setPos(typeBase);
-                        graph = bindJoinGraph(join, source, where, conjuncts, latestConjunctBase, latestOnInputBase, dependencyBase, modelBase, executionContext);
+                        ctx.functionBinder.reuseSubqueries(subqueryMark);
+                        try {
+                            graph = bindJoinGraph(join, source, where, conjuncts, latestConjunctBase, latestOnInputBase, dependencyBase, modelBase,
+                                    executionContext);
+                        } finally {
+                            ctx.functionBinder.endSubqueryReuse(subqueryMark);
+                        }
                     }
                 } finally {
                     reducedTypes.setPos(typeBase);

@@ -24,8 +24,14 @@
 
 package io.questdb.test.griffin.engine.join;
 
+import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.test.AbstractCairoTest;
+import org.junit.Assert;
 import org.junit.Test;
 
 /**
@@ -423,6 +429,84 @@ public class OuterJoinWhereReductionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNestedReducedJoinsOptimiseEachSubqueryOnce() throws Exception {
+        // each level reduces its outer join to INNER as it binds, and binding the join's conditions again for INNER
+        // reuses the sub-query the first binding bound, so the query optimises its levels as often as the INNER
+        // spelling does: the root and one sub-query per level. Level 1 keeps the rows of v1 > 0 and v2 > 5, whose
+        // largest k is 4; level 2 those of v2 > 4, whose largest k is 5, and so on.
+        final String[][] spellings = {
+                {
+                        "SELECT max(a.k) FROM t a RIGHT JOIN t b ON a.k = b.k WHERE a.v1 > 0 AND b.v2 > (%s)",
+                        "SELECT max(a.k) FROM t a JOIN t b ON a.k = b.k WHERE a.v1 > 0 AND b.v2 > (%s)"
+                },
+                {
+                        "SELECT max(a.k) FROM t a LEFT JOIN t b ON a.k = b.k WHERE b.v1 > 0 AND b.v2 > (%s)",
+                        "SELECT max(a.k) FROM t a JOIN t b ON a.k = b.k WHERE b.v1 > 0 AND b.v2 > (%s)"
+                },
+                {
+                        "SELECT max(a.k) FROM t a FULL JOIN t b ON a.k = b.k WHERE a.v1 > 0 AND b.v2 > (%s)",
+                        "SELECT max(a.k) FROM t a JOIN t b ON a.k = b.k WHERE a.v1 > 0 AND b.v2 > (%s)"
+                }
+        };
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, v1 INT, v2 INT)");
+            execute("INSERT INTO t VALUES (5, 1, 5), (4, 1, 6), (3, 0, 100), (NULL, 1, 100), (1, 1, NULL), (2, NULL, 9)");
+            try (OptimisedLevelCountingCompiler compiler = new OptimisedLevelCountingCompiler(engine)) {
+                for (String[] spelling : spellings) {
+                    String written = "SELECT max(k) FROM t";
+                    String reduced = written;
+                    for (int depth = 1; depth <= 4; depth++) {
+                        written = String.format(spelling[0], written);
+                        reduced = String.format(spelling[1], reduced);
+                        assertQuery(written)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .withPlanOf(reduced)
+                                .returns("max\n" + (depth % 2 == 1 ? 4 : 5) + "\n");
+                        Assert.assertEquals(written, depth + 1, compiler.countOptimisedLevels(reduced, sqlExecutionContext));
+                        Assert.assertEquals(written, depth + 1, compiler.countOptimisedLevels(written, sqlExecutionContext));
+                        Assert.assertEquals(written, depth, compiler.getSubqueryGenerationCount());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testReducedJoinsOptimiseEachSubqueryOfWhereOnce() throws Exception {
+        // a.v1 > -1 and b.v2 > 5 reduce FULL JOIN b and RIGHT JOIN c to INNER, and binding the conditions again
+        // reuses each of the three sub-queries. a.v1 > -1 keeps k 5, 4, 3 and 1, b.v2 > 5 keeps k 4, 3 and 2, and
+        // c.k < 5 keeps k 4, 3, 2 and 1.
+        final String written = """
+                SELECT a.k, b.v2, c.v1 FROM t a FULL JOIN t b ON a.k = b.k RIGHT JOIN t c ON c.k = b.k
+                WHERE a.v1 > (SELECT min(v1) - 1 FROM t) AND b.v2 > (SELECT min(v2) FROM t) AND c.k < (SELECT max(k) FROM t WHERE k <= $1)
+                ORDER BY 1
+                """;
+        final String reduced = written.replace("FULL JOIN", "JOIN").replace("RIGHT JOIN", "JOIN");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, v1 INT, v2 INT)");
+            execute("INSERT INTO t VALUES (5, 1, 5), (4, 1, 6), (3, 0, 100), (NULL, 1, 100), (1, 1, NULL), (2, NULL, 9)");
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 5);
+            assertQuery(written)
+                    .noLeakCheck()
+                    .withPlanOf(reduced)
+                    .returns("""
+                            k\tv2\tv1
+                            3\t100\t0
+                            4\t6\t1
+                            """);
+            try (OptimisedLevelCountingCompiler compiler = new OptimisedLevelCountingCompiler(engine)) {
+                Assert.assertEquals(4, compiler.countOptimisedLevels(reduced, sqlExecutionContext));
+                Assert.assertEquals(4, compiler.countOptimisedLevels(written, sqlExecutionContext));
+                Assert.assertEquals(3, compiler.getSubqueryGenerationCount());
+            }
+            bindVariableService.clear();
+        });
+    }
+
+    @Test
     public void testRightJoinReducesToInner() throws Exception {
         assertReduced("a RIGHT JOIN b ON a.k = b.k", "a.x > 0", "a JOIN b ON a.k = b.k");
     }
@@ -531,5 +615,27 @@ public class OuterJoinWhereReductionTest extends AbstractCairoTest {
             assertSqlCursors(spelling, query);
             assertQuery(query).noLeakCheck().assertsPlanOf(spelling);
         });
+    }
+
+    // counts the levels the planner optimises, the statement and each of its sub-queries, see authorizeColumnAccess()
+    private static final class OptimisedLevelCountingCompiler extends SqlCompilerImpl {
+        private int optimisedLevelCount;
+
+        private OptimisedLevelCountingCompiler(CairoEngine engine) {
+            super(engine);
+        }
+
+        @Override
+        protected void authorizeColumnAccess(SqlExecutionContext executionContext, LogicalPlan root) throws SqlException {
+            optimisedLevelCount++;
+            super.authorizeColumnAccess(executionContext, root);
+        }
+
+        private int countOptimisedLevels(String query, SqlExecutionContext executionContext) throws SqlException {
+            optimisedLevelCount = 0;
+            try (RecordCursorFactory ignore = compile(query, executionContext).getRecordCursorFactory()) {
+                return optimisedLevelCount;
+            }
+        }
     }
 }
