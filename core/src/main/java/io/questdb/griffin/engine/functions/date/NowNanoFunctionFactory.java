@@ -33,8 +33,11 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.TimestampFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 
 public class NowNanoFunctionFactory implements FunctionFactory {
     private static final String SIGNATURE = "now_ns()";
@@ -42,6 +45,11 @@ public class NowNanoFunctionFactory implements FunctionFactory {
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.TIMESTAMP_NANO;
+    }
+
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.NOT_NULL;
     }
 
     @Override

@@ -135,6 +135,72 @@ public class NullArgumentValueTest extends AbstractCairoTest {
     ));
 
     @Test
+    public void testArgumentlessOverloadsDeclareTheValueTheyReturn() throws Exception {
+        assertMemoryLeak(() -> {
+            final StringBuilder failures = new StringBuilder();
+            final TreeSet<String> declaring = new TreeSet<>();
+            final ObjList<BoundExpression> args = new ObjList<>();
+            final IntList values = new IntList();
+            final ObjList<Function> functions = new ObjList<>();
+            final IntList positions = new IntList();
+            final ObjList<FunctionFactoryDescriptor> overloads = overloads();
+            for (int i = 0, n = overloads.size(); i < n; i++) {
+                final FunctionFactoryDescriptor overload = overloads.getQuick(i);
+                final FunctionFactory factory = overload.getFactory();
+                if (overload.getSigArgCount() != 0 || factory.isGroupBy() || factory.isWindow() || factory.isCursor()) {
+                    continue;
+                }
+                final int declared = factory.getNullArgumentValue(args, values);
+                if (declared == NullValue.UNKNOWN) {
+                    continue;
+                }
+                declaring.add(factory.getSignature());
+                Function function = null;
+                try {
+                    function = factory.newInstance(0, functions, positions, configuration, sqlExecutionContext);
+                    function.init(null, sqlExecutionContext);
+                    final int built = valueOf(function, factory.isBoolean());
+                    if (built != declared) {
+                        failures.append(factory.getSignature()).append(": declares ").append(declared)
+                                .append(", returns ").append(built).append('\n');
+                    }
+                } finally {
+                    Misc.free(function);
+                }
+            }
+            Assert.assertEquals("", failures.toString());
+            Assert.assertEquals("[now(), now_ns(), sysdate(), systimestamp(), systimestamp_ns()]", declaring.toString());
+        });
+    }
+
+    @Test
+    public void testClockComparisonDropsNullExtendedRows() throws Exception {
+        assertMemoryLeak(() -> {
+            setCurrentMicros(1_704_067_200_000_000L);
+            execute("CREATE TABLE cl (k INT, ts TIMESTAMP, tn TIMESTAMP_NS, d DATE)");
+            execute("""
+                    INSERT INTO cl VALUES
+                        (1, '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000000Z', '2024-01-01T00:00:00.000Z'),
+                        (2, '2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000000Z', '2024-01-02T00:00:00.000Z')
+                    """);
+            execute("CREATE TABLE cr (k INT)");
+            execute("INSERT INTO cr VALUES (1), (2), (3)");
+            final String[] predicates = {
+                    "cl.ts IN (now(), now())", "cl.ts = now()", "cl.ts = systimestamp()", "cl.tn = now_ns()",
+                    "cl.tn = systimestamp_ns()", "cl.d = sysdate()"
+            };
+            for (String predicate : predicates) {
+                assertQuery("SELECT cr.k, cl.k lk FROM cl RIGHT JOIN cr ON cl.k = cr.k WHERE " + predicate)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("Hash Join Light")
+                        .withPlanNotContaining("Outer", "guard")
+                        .returns("k\tlk\n1\t1\n");
+            }
+        });
+    }
+
+    @Test
     public void testEveryScalarOverloadDeclaresTheValueItReturns() throws Exception {
         assertMemoryLeak(() -> {
             final StringBuilder failures = new StringBuilder();

@@ -32,8 +32,11 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.DateFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 
 public class SysdateFunctionFactory implements FunctionFactory {
@@ -47,6 +50,11 @@ public class SysdateFunctionFactory implements FunctionFactory {
     @Override
     public Constness getConstness() {
         return Constness.ROW;
+    }
+
+    @Override
+    public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
+        return NullValue.NOT_NULL;
     }
 
     @Override

@@ -5427,22 +5427,23 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             Count
-                                Filter filter: T2.created in [now(),now()]
-                                    Hash Full Outer Join Light
-                                      condition: T3.created=T2.created
-                                        Nested Loop Full Join
-                                          filter: T1.created<T2.created
-                                            Limit value: 0 skip-rows-max: 0 take-rows-max: 0
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: tab
+                                Hash Left Outer Join Light
+                                  condition: T3.created=T2.created
+                                    Nested Loop Right Join
+                                      filter: T1.created<T2.created
+                                        Limit value: 0 skip-rows-max: 0 take-rows-max: 0
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: tab
-                                        Hash
+                                        Async Filter workers: 1
+                                          filter: created in [now(),now()]
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: tab
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: tab
                             """);
 
             assertQuery(query)
@@ -7407,22 +7408,23 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             Count
-                                Hash Left Outer Join Light
-                                  condition: T3.created=T2.created
-                                    Filter filter: T2.created in [now(),now()]
-                                        Nested Loop Left Join
-                                          filter: T1.created<T2.created
-                                            Limit value: 0 skip-rows-max: 0 take-rows-max: 0
+                                Filter filter: T1.created<T2.created
+                                    Cross Join
+                                        Hash Left Outer Join Light
+                                          condition: T3.created=T2.created
+                                            Async Filter workers: 1
+                                              filter: created in [now(),now()]
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: tab
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: tab
+                                        Limit value: 0 skip-rows-max: 0 take-rows-max: 0
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: tab
-                                    Hash
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: tab
                             """);
 
             assertQuery(query)
@@ -8102,22 +8104,23 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             Count
-                                Filter filter: T2.created in [now(),now()]
-                                    Hash Right Outer Join Light
-                                      condition: T3.created=T2.created
-                                        Nested Loop Right Join
-                                          filter: T1.created<T2.created
-                                            Limit value: 0 skip-rows-max: 0 take-rows-max: 0
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: tab
+                                Hash Join Light
+                                  condition: T3.created=T2.created
+                                    Nested Loop Right Join
+                                      filter: T1.created<T2.created
+                                        Limit value: 0 skip-rows-max: 0 take-rows-max: 0
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: tab
-                                        Hash
+                                        Async Filter workers: 1
+                                          filter: created in [now(),now()]
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: tab
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: tab
                             """);
 
             assertQuery(query)
