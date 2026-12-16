@@ -34,11 +34,26 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
+import io.questdb.std.Decimals;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 
 public class AddDecimalFunctionFactory implements FunctionFactory {
+
+    /**
+     * Whether a sum or a difference of the arguments may overflow: its digits, one more than the operands have, exceed
+     * the maximum precision, which then caps the precision of its type, see {@link ResultTypes#decimalAddition}.
+     */
+    static boolean isSumFallible(ObjList<BoundExpression> args) {
+        // a NULL argument, which has no decimal type, reads as no digits
+        final int leftType = DecimalUtil.getImplicitCastType(args.getQuick(0).getDataType());
+        final int rightType = DecimalUtil.getImplicitCastType(args.getQuick(1).getDataType());
+        final int leftScale = ColumnType.getDecimalScale(leftType);
+        final int rightScale = ColumnType.getDecimalScale(rightType);
+        final int integerDigits = Math.max(ColumnType.getDecimalPrecision(leftType) - leftScale, ColumnType.getDecimalPrecision(rightType) - rightScale);
+        return integerDigits + Math.max(leftScale, rightScale) + 1 > Decimals.MAX_PRECISION;
+    }
 
     @Override
     public int getResultType(IntList argTypes) {
@@ -51,11 +66,11 @@ public class AddDecimalFunctionFactory implements FunctionFactory {
     }
 
     /**
-     * The sum fails when it overflows the precision of its type.
+     * The sum fails when it overflows the maximum precision, which caps the precision of its type.
      */
     @Override
     public boolean isFallible(@Transient ObjList<BoundExpression> args) {
-        return true;
+        return isSumFallible(args);
     }
 
     @Override

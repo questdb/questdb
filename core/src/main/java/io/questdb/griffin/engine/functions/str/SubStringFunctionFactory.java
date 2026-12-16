@@ -43,6 +43,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 
@@ -83,6 +84,14 @@ public class SubStringFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "substring(SII)";
+    }
+
+    /**
+     * A length that is not constant fails when it is negative; binding rejects a negative constant.
+     */
+    @Override
+    public boolean isFallible(@Transient ObjList<BoundExpression> args) {
+        return !(args.getQuick(2) instanceof ConstantExpression);
     }
 
     @Override

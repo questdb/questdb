@@ -49,6 +49,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.Interval;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 import io.questdb.std.datetime.DateLocaleFactory;
 import io.questdb.std.datetime.FixedTimeZoneRule;
 import io.questdb.std.datetime.TimeZoneRules;
@@ -113,6 +114,17 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory,
         final char period = arguments.constant(call.argumentAt(0)).getChar(null);
         return TimestampAddConstConstVarConst.invert(io, period, driver.getAddMethod(period), arguments.constant(call.argumentAt(1)).getInt(null),
                 arguments.getTimezoneRules(driver, arguments.constant(call.argumentAt(3)).getStrA(null)), driver);
+    }
+
+    /**
+     * The call fails on a NULL stride and on an invalid unit or time zone that are not constant, and adding months
+     * fails when the month index overflows, see {@link TimestampAddFunctionFactory#mayOverflowMonths}.
+     */
+    @Override
+    public boolean isFallible(@Transient ObjList<BoundExpression> args) {
+        return !(args.getQuick(0) instanceof ConstantExpression unit) || !(args.getQuick(1) instanceof ConstantExpression)
+                || !(args.getQuick(3) instanceof ConstantExpression)
+                || unit.getChar() == 'M' && TimestampAddFunctionFactory.mayOverflowMonths(args.getQuick(1));
     }
 
     @Override

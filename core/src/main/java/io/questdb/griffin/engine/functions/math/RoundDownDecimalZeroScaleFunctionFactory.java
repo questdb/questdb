@@ -61,6 +61,14 @@ public class RoundDownDecimalZeroScaleFunctionFactory implements FunctionFactory
         return "round_down(Ξ)";
     }
 
+    /**
+     * Rounding fails when the rounded value overflows, see {@link RoundDecimalFunctionFactory#isRoundingFallible}.
+     */
+    @Override
+    public boolean isFallible(@Transient ObjList<BoundExpression> args) {
+        return RoundDecimalFunctionFactory.isRoundingFallible(args, RoundingMode.DOWN);
+    }
+
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         return RoundDecimalFunctionFactory.newInstance(position, args.getQuick(0), IntConstant.ZERO, RoundingMode.DOWN);

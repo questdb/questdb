@@ -96,6 +96,14 @@ public class ArrayDimLengthFunctionFactory implements FunctionFactory {
         return FUNCTION_NAME + "(D[]I)";
     }
 
+    /**
+     * A dimension that is not constant fails when the array has no such dimension; init checks a runtime constant.
+     */
+    @Override
+    public boolean isFallible(@Transient ObjList<BoundExpression> args) {
+        return !args.getQuick(1).isConstantOrRuntimeConstant();
+    }
+
     @Override
     public Function newInstance(
             int position,

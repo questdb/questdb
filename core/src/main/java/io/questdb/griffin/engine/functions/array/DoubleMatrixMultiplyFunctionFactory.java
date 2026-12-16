@@ -36,7 +36,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.vm.api.MemoryA;
 import io.questdb.griffin.BindCallContext;
-import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.FallibleFunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -48,7 +48,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
-public class DoubleMatrixMultiplyFunctionFactory implements FunctionFactory {
+public class DoubleMatrixMultiplyFunctionFactory implements FallibleFunctionFactory {
 
     @Override
     public @Nullable BoundExpression bindCall(

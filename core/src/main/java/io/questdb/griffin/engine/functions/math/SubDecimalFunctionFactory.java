@@ -51,11 +51,11 @@ public class SubDecimalFunctionFactory implements FunctionFactory {
     }
 
     /**
-     * The difference fails when it overflows the precision of its type.
+     * The difference fails when it overflows the maximum precision, which caps the precision of its type.
      */
     @Override
     public boolean isFallible(@Transient ObjList<BoundExpression> args) {
-        return true;
+        return AddDecimalFunctionFactory.isSumFallible(args);
     }
 
     @Override

@@ -54,6 +54,14 @@ public class RoundHalfEvenDecimalFunctionFactory implements FunctionFactory {
         return "round_half_even(ΞI)";
     }
 
+    /**
+     * Rounding fails when the rounded value overflows, see {@link RoundDecimalFunctionFactory#isRoundingFallible}.
+     */
+    @Override
+    public boolean isFallible(@Transient ObjList<BoundExpression> args) {
+        return RoundDecimalFunctionFactory.isRoundingFallible(args, RoundingMode.HALF_EVEN);
+    }
+
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         return RoundDecimalFunctionFactory.newInstance(position, args.getQuick(0), args.getQuick(1), RoundingMode.HALF_EVEN);

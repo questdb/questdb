@@ -33,9 +33,11 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.LongFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 
 /**
  * A LIMIT bound of a correlated LATERAL body: the first argument, or the constant second one when the first is NULL.
@@ -49,6 +51,14 @@ public class LateralLimitFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "__lateral_limit(Ll)";
+    }
+
+    /**
+     * The limit fails when it is negative; binding folds a call over a constant limit, as the second is constant.
+     */
+    @Override
+    public boolean isFallible(@Transient ObjList<BoundExpression> args) {
+        return true;
     }
 
     @Override

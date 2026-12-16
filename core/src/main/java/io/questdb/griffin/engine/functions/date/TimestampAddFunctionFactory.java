@@ -137,6 +137,16 @@ public class TimestampAddFunctionFactory implements FunctionFactory, MonotonicTi
                 arguments.constant(call.argumentAt(1)).getInt(null), MonotonicTimestampFunction.shiftInputCeiling(isTimestampArgMonotonic, timestampType));
     }
 
+    /**
+     * Adding months fails when the month index overflows, see {@link #mayOverflowMonths}, and a unit that is not
+     * constant may be months.
+     */
+    @Override
+    public boolean isFallible(@Transient ObjList<BoundExpression> args) {
+        return !(args.getQuick(0) instanceof ConstantExpression unit)
+                || unit.getChar() == 'M' && mayOverflowMonths(args.getQuick(1));
+    }
+
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) throws SqlException {
         Function periodFunc = args.getQuick(0);
@@ -189,6 +199,15 @@ public class TimestampAddFunctionFactory implements FunctionFactory, MonotonicTi
             throw SqlException.$(position, "`null` is not a valid stride");
         }
         return stride;
+    }
+
+    /**
+     * Whether adding the stride in months may overflow the month index, see
+     * {@link io.questdb.std.datetime.microtime.Micros#addMonths}: a stride within eleven of the INT maximum overflows
+     * it for one month of the year.
+     */
+    static boolean mayOverflowMonths(BoundExpression stride) {
+        return !(stride instanceof ConstantExpression strideConst) || strideConst.getInt() >= Integer.MAX_VALUE - 10;
     }
 
     /**
@@ -388,7 +407,9 @@ public class TimestampAddFunctionFactory implements FunctionFactory, MonotonicTi
             if (timestamp == Numbers.LONG_NULL) {
                 return Numbers.LONG_NULL;
             }
-            return timestampDriver.add(timestamp, period, stride);
+            // the units binding accepts for a constant unit, which TimestampDriver.add() lacks 'H' and 'U' of
+            final TimestampDriver.TimestampAddMethod addMethod = timestampDriver.getAddMethod(period);
+            return addMethod != null ? addMethod.add(timestamp, stride) : Numbers.LONG_NULL;
         }
 
         @Override
