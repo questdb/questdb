@@ -45,7 +45,7 @@ public class LogConsoleWriter extends SynchronizedJob implements Closeable, LogW
     private final LogHistory logHistory;
     private final RingQueue<LogRecordUtf8Sink> ring;
     private final SCSequence subSeq;
-    private LogInterceptor interceptor;
+    private volatile LogInterceptor interceptor;
     private final QueueConsumer<LogRecordUtf8Sink> myConsumer = this::toStdOut;
 
     public LogConsoleWriter(RingQueue<LogRecordUtf8Sink> ring, SCSequence subSeq, int level) {
@@ -83,6 +83,7 @@ public class LogConsoleWriter extends SynchronizedJob implements Closeable, LogW
     private void toStdOut(LogRecordUtf8Sink sink) {
         try {
             if ((sink.getLevel() & this.level) != 0) {
+                final LogInterceptor interceptor = this.interceptor;
                 if (interceptor != null) {
                     interceptor.onLog(sink);
                 }

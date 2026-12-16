@@ -40,12 +40,15 @@ public class LogCapture {
     private LongSupplier clockMillis = System::currentTimeMillis;
     private LongConsumer sleeper = Os::sleep;
     // The sentinel start() logged, until the logging worker delivers it. The records the worker
-    // delivers ahead of it were logged before start(), and onLog() drops them.
-    private volatile String startSentinel;
+    // delivers ahead of it were logged before start(), and onLog() drops them. start() sets it and
+    // clears the sink, and onLog() reads it and appends, under the sink's monitor: a record the
+    // worker is appending when start() runs is cleared with the rest, nothing reaches the sink
+    // until the sentinel arrives, and an earlier start()'s sentinel cannot unset a later one.
+    private String startSentinel;
 
     public LogCapture() {
         consoleWriter = getFirstConsoleWriter();
-        consoleWriter.setInterceptor(logRecordSink -> logRecordSink.toSink(sink));
+        consoleWriter.setInterceptor(interceptor);
         installedCapture = this;
     }
 
@@ -180,11 +183,15 @@ public class LogCapture {
 
     public void start() {
         final String sentinel = "log-capture-start-" + SENTINEL_SEQ.incrementAndGet();
-        startSentinel = sentinel;
+        synchronized (sink) {
+            startSentinel = sentinel;
+            sink.clear();
+        }
         consoleWriter.setInterceptor(interceptor);
         installedCapture = this;
         isCapturing = true;
-        sink.clear();
+        // Outside the sink's monitor: advisory() waits for a ring slot, and a worker blocked on
+        // that monitor would never free one.
         LOG.advisory().$(sentinel).$();
     }
 
@@ -297,12 +304,12 @@ public class LogCapture {
     }
 
     private void onLog(LogRecordUtf8Sink record) {
-        final String startSentinel = this.startSentinel;
-        if (startSentinel == null) {
-            record.toSink(sink);
-        } else if (Utf8s.containsAscii(record, startSentinel)) {
-            sink.clear();
-            this.startSentinel = null;
+        synchronized (sink) {
+            if (startSentinel == null) {
+                record.toSink(sink);
+            } else if (Utf8s.containsAscii(record, startSentinel)) {
+                startSentinel = null;
+            }
         }
     }
 

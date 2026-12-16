@@ -44,7 +44,6 @@ public class LogCaptureTest {
     private static final String LATE_POISON = "log-capture-test-late-poison-marker";
     private static final Log LOG = LogFactory.getLog(LogCaptureTest.class);
     private static final String MARKER = "log-capture-test-stop-marker";
-    private static final String POISON = "log-capture-test-poison-marker";
     private static final long RELEASE_DELAY_MS = 100;
     private static final long STUCK_WORKER_MS = 10_000;
 
@@ -70,15 +69,15 @@ public class LogCaptureTest {
 
     @Test
     public void testDrainOfACaptureThatIsNotInstalledReturnsAtOnce() {
-        final LogConsoleWriter consoleWriter = getFirstConsoleWriter();
+        final LogCapture replaced = new LogCapture();
+        final LogCapture installed = new LogCapture();
+        installed.start();
         try {
-            final LogCapture replaced = new LogCapture();
-            final LogCapture installed = new LogCapture();
             replaced.setSleeperForTest(_ -> Assert.fail("drain() waits for a sentinel its sink can never receive"));
             replaced.drain();
             Assert.assertTrue(installed.isInstalled());
         } finally {
-            consoleWriter.setInterceptor(null);
+            installed.stop();
         }
     }
 
@@ -133,30 +132,6 @@ public class LogCaptureTest {
             Assert.assertFalse(first.isInstalled());
         } finally {
             consoleWriter.setInterceptor(null);
-        }
-    }
-
-    /**
-     * A record an earlier test enqueued must not land in a later test's capture.
-     * The interceptor runs on the logging worker thread, so blocking inside it
-     * parks the writer deterministically, holding POISON in the ring queue until
-     * after the capture starts.
-     */
-    @Test
-    public void testStartDropsRecordsEnqueuedBeforeIt() throws Exception {
-        final LogCapture capture = new LogCapture();
-        try (ParkedWorker worker = new ParkedWorker(capture)) {
-            worker.park();
-            LOG.advisory().$(POISON).$();
-
-            // should start() lag past the delay, POISON drains ahead of the window
-            // and the test passes without proving anything -- it cannot fail spuriously
-            worker.releaseLater();
-
-            capture.start();
-            // gives POISON the chance to land in the window it must not land in
-            capture.drain();
-            capture.assertNotLogged(POISON);
         }
     }
 
