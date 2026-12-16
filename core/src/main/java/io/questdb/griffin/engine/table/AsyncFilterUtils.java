@@ -37,6 +37,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.bind.CompiledFilterSymbolBindVariable;
 import io.questdb.jit.CompiledFilter;
 import io.questdb.std.DirectLongList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -144,6 +145,26 @@ public class AsyncFilterUtils {
                 writeBindVarFunction(bindVarMemory, function, symbolTableSource, executionContext);
             }
         }
+    }
+
+    static Throwable cursorClosedBestEffort(@Nullable Throwable failure, @Nullable Function function) {
+        if (function != null) {
+            try {
+                function.cursorClosed();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+        }
+        return failure;
+    }
+
+    static Throwable cursorClosedBestEffort(@Nullable Throwable failure, @Nullable ObjList<? extends Function> functions) {
+        if (functions != null) {
+            for (int i = 0, n = functions.size(); i < n; i++) {
+                failure = cursorClosedBestEffort(failure, functions.getQuick(i));
+            }
+        }
+        return failure;
     }
 
     private static void writeBindVarFunction(

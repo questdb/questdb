@@ -26,8 +26,10 @@ package io.questdb.cairo.frm;
 
 import io.questdb.cairo.frm.file.RecycleBin;
 import io.questdb.cairo.idx.PostingSealPurgeSink;
+import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
+import java.util.function.BooleanSupplier;
 
 public interface FrameColumn extends Closeable {
     /**
@@ -136,12 +138,50 @@ public interface FrameColumn extends Closeable {
     }
 
     /**
-     * Posting-index hook: has the column's index writer address the seal purges it records to the partition directory
-     * of {@code partitionTimestamp} and {@code partitionNameTxn}, and hand them to {@code sink} at each commit. A null
-     * sink leaves them to be dropped as the writer closes. Scoped to the open that set it: {@link #close()} drops it.
-     * No-op for column types that do not own an index writer.
+     * Posting-index hook: returns true when this column owns an open posting index writer whose sparse
+     * generation count exceeds {@code threshold} and therefore needs {@link #sealPostingIndex}.
      */
-    default void setPostingSealPurgeSink(PostingSealPurgeSink sink, long partitionTimestamp, long partitionNameTxn) {
+    default boolean needsPostingSeal(int threshold) {
+        return false;
+    }
+
+    /**
+     * Posting-index hook: compacts sparse generations in place when the column's index writer has accumulated more
+     * than {@code threshold} generations, tagging any sealed entry with {@code upcomingTableTxn}, flushing at
+     * {@code commitMode}, and handing off any deferred purges. No-op for column types without a posting index writer.
+     */
+    default void sealPostingIndex(int threshold, long upcomingTableTxn, int commitMode) {
+    }
+
+    /**
+     * Writable file columns only, a no-op for every other kind. Supplies the partition's committed physical row count
+     * at open time so the column derives its initial used byte floor from committed rows rather than from a potentially
+     * preallocated on-disk file length. A negative value (the default) floors used bytes to the existing file length.
+     */
+    default void setCommittedRowCount(long rowCount) {
+    }
+
+    /**
+     * Writable file columns only, a no-op for every other kind. Sets the upper bound for geometric preallocation
+     * when this column grows across consecutive commits in a cached frame. Zero (the default) disables preallocation
+     * and allocates only the page-aligned length each plan asks for.
+     */
+    default void setMaxPreallocSize(long maxPreallocSize) {
+    }
+
+    /**
+     * Posting-index hook: has the column's index writer address the seal purges it records to the partition directory
+     * of {@code partitionTimestamp} and {@code partitionNameTxn}, hand them to {@code sink} at each commit, and
+     * consult {@code isCoveredBySavePoint} for adaptive durability seals. A null sink leaves purges to be dropped as
+     * the writer closes. Scoped to the open that set it: {@link #close()} drops it. No-op for column types that do
+     * not own an index writer.
+     */
+    default void setPostingSealPurgeSink(
+            PostingSealPurgeSink sink,
+            long partitionTimestamp,
+            long partitionNameTxn,
+            @Nullable BooleanSupplier isCoveredBySavePoint
+    ) {
     }
 
     /**
@@ -181,10 +221,38 @@ public interface FrameColumn extends Closeable {
     }
 
     /**
+     * Writable file columns only. Returns true when this column currently holds reserved bytes past
+     * {@code Files.ceilPageSize(usedBytes)} that {@link #trimUnusedReservation()} would truncate.
+     */
+    default boolean hasUnusedReservation() {
+        return false;
+    }
+
+    /**
+     * Writable file columns only, a no-op for every other kind. Trims bytes this open reserved above {@code usedBytes}
+     * without discarding the known file length, so the next commit on a cached column still avoids an {@code fstat}.
+     */
+    default void trimUnusedReservation() {
+    }
+
+    /**
      * Fsyncs each file of this column that a write under {@link io.questdb.cairo.CommitMode#SYNC} touched since the
      * last call, so a frame that runs several appends and merges against the same files flushes each file once, after
      * the last.
      */
     default void sync() {
+    }
+
+    /**
+     * Synchronously flushes this column's open index writer, if any, for durable epoch checkpoints.
+     */
+    default void syncIndexWriter() {
+    }
+
+    /**
+     * Synchronously flushes dirty writable data-file mappings held open by this column (data before aux for
+     * variable-width columns) so non-syncfs platforms write live mapped pages out before a file-by-file fsync.
+     */
+    default void syncMapped() {
     }
 }

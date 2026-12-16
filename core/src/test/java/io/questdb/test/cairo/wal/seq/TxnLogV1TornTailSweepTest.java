@@ -988,17 +988,25 @@ public class TxnLogV1TornTailSweepTest extends AbstractCairoTest {
 
         @Override
         public long openRW(LPSZ name, int opts) {
-            final long fd = super.openRW(name, opts);
-            if (fd > -1) {
-                fdPaths.put(fd, Paths.get(Utf8s.stringFromUtf8Bytes(name)).normalize().toString());
-            }
-            return fd;
+            return trackPath(name, super.openRW(name, opts));
+        }
+
+        @Override
+        public long openRWExisting(LPSZ name) {
+            return trackPath(name, super.openRWExisting(name));
         }
 
         private void onSync(String path, long from, long to) {
             if (sweep != null && path != null) {
                 sweep.onSync(path, from, to);
             }
+        }
+
+        private long trackPath(LPSZ name, long fd) {
+            if (fd > -1) {
+                fdPaths.put(fd, Paths.get(Utf8s.stringFromUtf8Bytes(name)).normalize().toString());
+            }
+            return fd;
         }
     }
 }

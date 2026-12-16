@@ -71,6 +71,11 @@ public class SHA1VarcharFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_HASH;
+        }
+
+        @Override
         public Utf8Sequence getVarcharA(final Record rec) {
             final Utf8Sequence sequence = getArg().getVarcharA(rec);
             if (sequence == null) {
