@@ -44,8 +44,8 @@ import java.util.ArrayList;
  * boundary. Symbol K is quoted at x = 500 and at x = tieHi, the last row of the tie group, so a
  * cursor that misses the next frame returns x = 500 (keyed) or x = 1,000 (non-keyed). The first
  * trade (A at 10 s) positions the slave cursor in the first frame, which is what the defect needs.
- * HORIZON JOIN (an ASOF lookup per offset) and WINDOW JOIN with the prevailing row find their rows
- * another way; they are checked on the same data.
+ * HORIZON JOIN (an ASOF lookup per offset) finds its rows another way; it is checked on the same
+ * data. {@link WindowJoinFrameBoundaryTest} checks WINDOW JOIN on the same data.
  */
 public class AsOfJoinTieFrameStraddleTest extends AbstractCairoTest {
     private static final String COLUMNS = "t.ts, t.sym, q.ts qts, q.sym qsym, q.bid";
@@ -221,24 +221,16 @@ public class AsOfJoinTieFrameStraddleTest extends AbstractCairoTest {
             assertJoin("", "trades_lt t LT JOIN quotes q TOLERANCE 1m", "Lt Join Fast", false, expectedLtNoKey);
             assertJoin("", "trades_lt t LT JOIN quotes q ON (sym) TOLERANCE 1m", "Lt Join Light", true, expectedLtKeyed);
 
-            // HORIZON JOIN at offset 0 is an ASOF lookup per master row; WINDOW JOIN with a zero-width
-            // window and the prevailing row sees the whole tie group, its last row last
+            // HORIZON JOIN at offset 0 is an ASOF lookup per master row
             final String expectedBids = "ts\tsym\tbid\n" +
                     "2024-01-01T00:00:10.000000Z\tA\t10.0\n" +
                     "2024-01-01T00:15:00.000000Z\tK\t" + tieHi + ".0\n";
             assertAggregate("SELECT t.ts, t.sym, sum(q.bid) bid FROM trades t HORIZON JOIN quotes q ON (sym) LIST (0) AS h ORDER BY t.ts", expectedBids);
             assertAggregate("SELECT t.ts, t.sym, sum(q.bid) bid FROM trades t HORIZON JOIN quotes q LIST (0) AS h ORDER BY t.ts", expectedBids);
-            assertAggregate("SELECT t.ts, t.sym, last(q.bid) bid FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) " +
-                    "RANGE BETWEEN 0 seconds PRECEDING AND 0 seconds PRECEDING INCLUDE PREVAILING ORDER BY t.ts", expectedBids);
-            assertAggregate("SELECT t.ts, t.sym, last(q.bid) bid FROM trades t WINDOW JOIN quotes q " +
-                    "RANGE BETWEEN 0 seconds PRECEDING AND 0 seconds PRECEDING INCLUDE PREVAILING ORDER BY t.ts", expectedBids);
 
             // Master rows after the tie group: when the group ends at the last row of a frame, the
             // lookup peeks at the next frame and steps back. Later master rows must still get the
             // tie's last row, scan back from it to other keys, and move on to later frames.
-            // WINDOW JOIN above resets the context's page frame sizes to the defaults, which makes the
-            // native partition a single frame, so the block sets the 1000-row frames again.
-            sqlExecutionContext.changePageFrameSizes(1000, 1000);
             execute("CREATE TABLE trades_next (ts TIMESTAMP, sym SYMBOL, s VARCHAR, px DOUBLE) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
             execute("""
                     INSERT INTO trades_next VALUES
