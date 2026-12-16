@@ -618,10 +618,6 @@ public class TableDiskSizeCacheTest extends AbstractCairoTest {
             // Second commit crosses a page boundary and enables geometric preallocation on P1.
             execute("INSERT INTO x VALUES ('2024-01-02T01:00:00.000000Z', 2)");
             drainWalQueue();
-            // Two growths leave P1 with slack on every page size: the first preallocation step is one page on 64 KiB
-            // pages (Windows), which leaves no slack above the page-rounded size, and the second step doubles it.
-            execute("INSERT INTO x SELECT timestamp_sequence('2024-01-02T01:30:00.000000Z', 1_000L), x FROM long_sequence(" + pageRows + ")");
-            drainWalQueue();
             // Straddling commit keeps P1 cached and preallocated while P2 becomes the last partition.
             execute("INSERT INTO x SELECT timestamp_sequence('2024-01-02T02:00:00.000000Z', 1_000L), x FROM long_sequence(" + pageRows + ") "
                     + "UNION ALL SELECT '2024-01-03T00:00:00.000000Z'::TIMESTAMP, 3L");

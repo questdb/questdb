@@ -2078,17 +2078,13 @@ public class CompositePreallocationTest extends AbstractCairoTest {
             TestUtils.assertSqlCursors(engine, sqlExecutionContext, "ref", "t", LOG);
 
             // Repeat with a real append after a refused close: must reuse the stranded slack and then trim cleanly on rollover.
-            // Append until a.d holds slack again: the reopened writer starts over at the first preallocation step, which
-            // is one page on 64 KiB pages (Windows) and leaves no slack above the page-rounded size.
-            int appends = 0;
-            while (appends < 10 || (appends < 60 && columnFileLength(token, 0, "a.d") <= Files.ceilPageSize(rows * ARRAY_20_BYTES))) {
-                final String sql = "SELECT dateadd('u', x::int, '2026-01-01T10:45:" + String.format("%02d", appends)
-                        + "'::TIMESTAMP), " + ((45 + appends) * 1000L) + " + x, " + ARRAY_20
+            for (int i = 45; i < 55; i++) {
+                final String sql = "SELECT dateadd('u', x::int, '2026-01-01T10:" + String.format("%02d", i)
+                        + ":00'::TIMESTAMP), " + (i * 1000L) + " + x, " + ARRAY_20
                         + ", ('varchar-payload-long-' || x)::VARCHAR, 'string-payload-' || x FROM long_sequence(40)";
                 execute("INSERT INTO t " + sql);
                 execute("INSERT INTO ref " + sql);
                 drainWalQueue();
-                appends++;
                 rows += 40;
             }
             try (TableReader pinned = engine.getReader(token)) {
@@ -2872,26 +2868,22 @@ public class CompositePreallocationTest extends AbstractCairoTest {
 
             execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY HOUR WAL");
             final TableToken token = engine.verifyTableName("t");
-            // Each commit fills at least a page. The first preallocation step is one page on 64 KiB pages (Windows),
-            // which leaves no slack above the page-rounded size, so slack waits for the doubled second step there.
-            final long commitRows = Math.max(1_000L, Files.PAGE_SIZE / Long.BYTES);
 
-            // 1. Normal close: commit 1 creates the partition, commit 2 caches it, later commits preallocate slack.
-            long rows = 0;
-            int commits = 0;
-            do {
-                insertSequentialRows(rows, commitRows);
-                rows += commitRows;
-                commits++;
-            } while (commits < 3 || (commits < 8 && columnFileLength(token, 0, "v.d") <= Files.ceilPageSize(rows * Long.BYTES)));
+            // 1. Normal close: commit 1 creates the partition, commit 2 caches it, commit 3 preallocates slack.
+            execute("INSERT INTO t SELECT dateadd('u', x::INT, '2026-01-01T10:00:00'::TIMESTAMP), x FROM long_sequence(1_000)");
+            drainWalQueue();
+            execute("INSERT INTO t SELECT dateadd('u', x::INT, '2026-01-01T10:10:00'::TIMESTAMP), 1_000 + x FROM long_sequence(1_000)");
+            drainWalQueue();
+            execute("INSERT INTO t SELECT dateadd('u', x::INT, '2026-01-01T10:15:00'::TIMESTAMP), 2_000 + x FROM long_sequence(1_000)");
+            drainWalQueue();
 
             try (TableWriter writer = engine.getWriter(token, "verify cache populated")) {
                 Assert.assertNotNull(writer.getCompositeFrameCache());
                 Assert.assertEquals(1, writer.getCompositeFrameCache().getReusableCount(writer.getTxn()));
             }
             Assert.assertTrue(
-                    "expected preallocated slack before normal close [commits=" + commits + ", rows=" + rows + ']',
-                    columnFileLength(token, 0, "v.d") > Files.ceilPageSize(rows * Long.BYTES)
+                    "expected preallocated slack before normal close",
+                    columnFileLength(token, 0, "v.d") > Files.ceilPageSize(3_000L * Long.BYTES)
             );
             failNextColumnClose.set(true);
             try {
@@ -2902,19 +2894,16 @@ public class CompositePreallocationTest extends AbstractCairoTest {
             Assert.assertEquals("expected failure during evictAll(true)", 1, injectedFailures.get());
             assertPartitionHasNoExcessSlack(token, 0);
 
-            // 2. Non-truncate close via destroy(): skips trim and must still finish teardown. The reopened writer
-            // caches the partition on its first commit and preallocates from its second.
-            commits = 0;
-            do {
-                insertSequentialRows(rows, commitRows);
-                rows += commitRows;
-                commits++;
-            } while (commits < 2 || (commits < 8 && columnFileLength(token, 0, "v.d") <= Files.ceilPageSize(rows * Long.BYTES)));
+            // 2. Non-truncate close via destroy(): skips trim and must still finish teardown.
+            execute("INSERT INTO t SELECT dateadd('u', x::INT, '2026-01-01T10:20:00'::TIMESTAMP), 3_000 + x FROM long_sequence(1_000)");
+            drainWalQueue();
+            execute("INSERT INTO t SELECT dateadd('u', x::INT, '2026-01-01T10:30:00'::TIMESTAMP), 4_000 + x FROM long_sequence(1_000)");
+            drainWalQueue();
 
             final long preDestroyLen = columnFileLength(token, 0, "v.d");
             Assert.assertTrue(
-                    "expected preallocated slack before destroy [commits=" + commits + ", rows=" + rows + ']',
-                    preDestroyLen > Files.ceilPageSize(rows * Long.BYTES)
+                    "expected preallocated slack before destroy",
+                    preDestroyLen > Files.ceilPageSize(5_000L * Long.BYTES)
             );
             try (TableWriter writer = engine.getWriter(token, "destroy with cached frame")) {
                 Assert.assertNotNull(writer.getCompositeFrameCache());
@@ -2929,13 +2918,13 @@ public class CompositePreallocationTest extends AbstractCairoTest {
             Assert.assertEquals("expected failure during Misc.free(compositeFrameCache)", 2, injectedFailures.get());
             Assert.assertEquals("destroy() must not trim preallocated slack", preDestroyLen, columnFileLength(token, 0, "v.d"));
 
-            insertSequentialRows(rows, commitRows);
-            rows += commitRows;
+            execute("INSERT INTO t SELECT dateadd('u', x::INT, '2026-01-01T10:40:00'::TIMESTAMP), 5_000 + x FROM long_sequence(1_000)");
+            drainWalQueue();
 
             assertQuery("SELECT count() c, min(v) mn, max(v) mx FROM t")
                     .noRandomAccess()
                     .expectSize()
-                    .returns("c\tmn\tmx\n" + rows + "\t1\t" + rows + "\n");
+                    .returns("c\tmn\tmx\n6000\t1\t6000\n");
         });
     }
 
@@ -3030,14 +3019,6 @@ public class CompositePreallocationTest extends AbstractCairoTest {
                 + "'::TIMESTAMP), " + (batch * 1000L) + " + x, "
                 + ARRAY_20 + ", " + ARRAY_20 + ", " + ARRAY_20 + ", " + ARRAY_20
                 + ", x::DOUBLE, x::DOUBLE FROM long_sequence(40)";
-    }
-
-    // Appends rows firstRow + 1 .. firstRow + rowCount to t (ts TIMESTAMP, v LONG), one microsecond apart from
-    // 2026-01-01T10:00, with v equal to the row number, and applies the commit.
-    private void insertSequentialRows(long firstRow, long rowCount) throws Exception {
-        execute("INSERT INTO t SELECT dateadd('u', (" + firstRow + " + x)::INT, '2026-01-01T10:00:00'::TIMESTAMP), "
-                + firstRow + " + x FROM long_sequence(" + rowCount + ")");
-        drainWalQueue();
     }
 
     private void insertArrayBatch(String baseTs, int batchId, int rows) throws Exception {
