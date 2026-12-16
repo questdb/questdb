@@ -51,8 +51,8 @@ public final class OrderDirection {
 
     /**
      * Returns the direction that yields the reverse row order: the DESC bit flips and, for a
-     * written placement, FIRST and LAST swap. A reversed ASC NULLS FIRST is DESC NULLS LAST, so
-     * the NULLs stay at the same end of the reversed order.
+     * written placement, FIRST and LAST swap, because reversing the rows moves the NULLs to the
+     * opposite end. A reversed ASC NULLS FIRST is DESC NULLS LAST.
      */
     public static int reverse(int direction) {
         return hasNullOrder(direction) ? direction ^ 7 : direction ^ 1;

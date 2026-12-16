@@ -87,7 +87,7 @@ public class SortColumnTest {
                 Assert.assertEquals(index, SortColumn.columnIndex(e));
                 Assert.assertEquals(desc, SortColumn.isDesc(e));
                 Assert.assertFalse(SortColumn.hasNullOrder(e));
-                Assert.assertEquals(e, SortColumn.encode(index, desc));
+                Assert.assertEquals(desc ? -(index + 1) : index + 1, e);
             }
             // placement
             for (boolean desc : new boolean[]{false, true}) {
