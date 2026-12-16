@@ -49,6 +49,7 @@ import io.questdb.griffin.engine.join.SpliceJoinLightRecordCursorFactory;
 import io.questdb.std.Chars;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -1013,6 +1014,36 @@ public class JoinMemoryTrackerTest extends AbstractCairoTest {
             final String sql = "SELECT count(*) FROM (SELECT m.k mk, s.k sk FROM m FULL OUTER JOIN s ON m.k <> s.k)";
             assertUsesFactory(sql, NestedLoopFullJoinRecordCursorFactory.class);
             assertQuery(sql).noLeakCheck().noRandomAccess().expectSize().returns("count\n7\n");
+        });
+    }
+
+    @Test
+    public void testOuterJoinConditionalScanProbeDefersOutOfMemory() throws Exception {
+        // The conditional scan probes the WHERE on the NULL row of t0, where coalesce() reads the 1 MB $1. A probe
+        // that breaches the limit must leave the scan unfiltered: every row joins, so the WHERE never reads $1.
+        assertMemoryLeak(() -> {
+            executeWithoutQueryMemoryLimit("CREATE TABLE t0 (k INT, v VARCHAR)");
+            executeWithoutQueryMemoryLimit("INSERT INTO t0 VALUES (1, 'zz'), (2, 'aa')");
+            executeWithoutQueryMemoryLimit("CREATE TABLE t1 (k INT)");
+            executeWithoutQueryMemoryLimit("INSERT INTO t1 VALUES (1), (2)");
+            final Utf8String largeValue = new Utf8String("x".repeat(1_000_000));
+            for (long limit : new long[]{512 * 1024L, 2 * 1024 * 1024L}) {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
+                for (String joinType : new String[]{"RIGHT", "FULL"}) {
+                    bindVariableService.clear();
+                    bindVariableService.setVarchar(0, largeValue);
+                    bindVariableService.setBoolean(1, true);
+                    assertQuery("SELECT t0.k, t0.v, t1.k k1 FROM t0 " + joinType + " JOIN t1 ON t1.k = t0.k "
+                            + "WHERE coalesce(t0.v, $1)::SYMBOL = 'zz' AND $2")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .withPlanContaining("Conditional Filter")
+                            .returns("""
+                                    k\tv\tk1
+                                    1\tzz\t1
+                                    """);
+                }
+            }
         });
     }
 

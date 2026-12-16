@@ -1912,6 +1912,144 @@ public class LateralFullJoinTagTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOuterWhereBeforeRightAndFullJoinAfterLateral() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE r1_orders (id INT, desk SYMBOL, status SYMBOL)");
+            execute("INSERT INTO r1_orders VALUES (1, 'd1', 'open'), (2, 'd2', 'cancelled'), (3, 'd3', 'open')");
+            execute("CREATE TABLE r1_fills (order_id INT, qty INT)");
+            execute("INSERT INTO r1_fills VALUES (1, 10), (1, 20), (3, 5)");
+            execute("CREATE TABLE r1_desks (desk SYMBOL)");
+            execute("INSERT INTO r1_desks VALUES ('d1'), ('d2'), ('d4')");
+
+            // The cancelled order 2 matches desk d2, so the WHERE drops d2. NULL != 'cancelled' is true,
+            // so the WHERE keeps the row that the RIGHT JOIN NULL-extends for desk d4.
+            final String rightJoinNotCancelled = """
+                    SELECT o.id, t.n, r.desk
+                    FROM r1_orders o
+                    JOIN LATERAL (SELECT count(*) n FROM r1_fills f WHERE f.order_id = o.id) t ON true
+                    RIGHT JOIN r1_desks r ON r.desk = o.desk
+                    WHERE o.status != %s
+                    ORDER BY r.desk
+                    """;
+            assertQuery(rightJoinNotCancelled.formatted("'cancelled'"))
+                    .returns("""
+                            id\tn\tdesk
+                            1\t2\td1
+                            null\tnull\td4
+                            """);
+
+            bindVariableService.clear();
+            bindVariableService.setStr("s", "cancelled");
+            assertQuery(rightJoinNotCancelled.formatted(":s"))
+                    .returns("""
+                            id\tn\tdesk
+                            1\t2\td1
+                            null\tnull\td4
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, t.n, r.desk
+                    FROM r1_orders o
+                    JOIN LATERAL (SELECT count(*) n FROM r1_fills f WHERE f.order_id = o.id) t ON true
+                    RIGHT JOIN r1_desks r ON r.desk = o.desk
+                    WHERE o.id IS NULL
+                    ORDER BY r.desk
+                    """)
+                    .returns("""
+                            id\tn\tdesk
+                            null\tnull\td4
+                            """);
+
+            assertQuery("""
+                    SELECT count(*)
+                    FROM r1_orders o
+                    JOIN LATERAL (SELECT count(*) n FROM r1_fills f WHERE f.order_id = o.id) t ON true
+                    RIGHT JOIN r1_desks r ON r.desk = o.desk
+                    WHERE o.id IS NULL
+                    """)
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            1
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, t.n, r.desk
+                    FROM r1_orders o
+                    JOIN LATERAL (SELECT count(*) n FROM r1_fills f WHERE f.order_id = o.id) t ON true
+                    FULL JOIN r1_desks r ON r.desk = o.desk
+                    WHERE o.status != 'cancelled'
+                    ORDER BY o.id, r.desk
+                    """)
+                    .returns("""
+                            id\tn\tdesk
+                            null\tnull\td4
+                            1\t2\td1
+                            3\t1\t
+                            """);
+
+            // The RIGHT JOIN reads the count of the cancelled order 2, which is 0 and matches desk d2
+            assertQuery("""
+                    SELECT o.id, t.n, r.desk
+                    FROM r1_orders o
+                    LEFT JOIN LATERAL (SELECT count(*) n FROM r1_fills f WHERE f.order_id = o.id) t ON true
+                    RIGHT JOIN r1_desks r ON r.desk = o.desk AND t.n = 0
+                    WHERE o.status != 'cancelled'
+                    ORDER BY r.desk
+                    """)
+                    .returns("""
+                            id\tn\tdesk
+                            null\tnull\td1
+                            null\tnull\td4
+                            """);
+
+            // A NULL-rejecting filter drops the NULL-extended rows, so it still filters the outer rows early
+            assertQuery("""
+                    SELECT o.id, t.n, r.desk
+                    FROM r1_orders o
+                    JOIN LATERAL (SELECT count(*) n FROM r1_fills f WHERE f.order_id = o.id) t ON true
+                    RIGHT JOIN r1_desks r ON r.desk = o.desk
+                    WHERE o.status = 'open'
+                    ORDER BY r.desk
+                    """)
+                    .returns("""
+                            id\tn\tdesk
+                            1\t2\td1
+                            """);
+
+            assertQuery("""
+                    SELECT o.id, t.n
+                    FROM r1_orders o
+                    JOIN LATERAL (SELECT count(*) n FROM r1_fills f WHERE f.order_id = o.id) t ON true
+                    WHERE o.status != 'cancelled'
+                    ORDER BY o.id
+                    """)
+                    .returns("""
+                            id\tn
+                            1\t2
+                            3\t1
+                            """);
+
+            execute("INSERT INTO r1_fills VALUES (2, 7)");
+            assertQuery("""
+                    SELECT o.id, t.qty, r.desk
+                    FROM r1_orders o
+                    JOIN LATERAL (SELECT qty FROM r1_fills f WHERE f.order_id = o.id) t ON true
+                    RIGHT JOIN r1_desks r ON r.desk = o.desk
+                    WHERE o.status != 'cancelled'
+                    ORDER BY r.desk, t.qty
+                    """)
+                    .returns("""
+                            id\tqty\tdesk
+                            1\t10\td1
+                            1\t20\td1
+                            null\tnull\td4
+                            """);
+        });
+    }
+
+    @Test
     public void testScalarCountBranchBeforeRightAndFullJoin() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE o (k INT)");
