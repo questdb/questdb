@@ -639,7 +639,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                   aggregation: scalar
                                   countStrategy: per key
                                   values: [count(*)]
-                                  buildFilter: (15<v and geo_distance_meters(lat,lon,0.0,0.0)<500000)
+                                  buildJitFilter: (15<v and geo_distance_meters(lat,lon,0.0,0.0)<500000)
                                     Probe
                                         PageFrame
                                             Row forward scan
@@ -1021,12 +1021,12 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                 assertFusedPlanCount(context, "SELECT count(*) FROM (SELECT * FROM t0 WHERE v > 15 AND k > 0) t0 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.sym = 'a'",
                         "buildJitFilter: (15<v and 0<k and sym='a')", 1);
                 assertFusedPlanCount(context, "SELECT count(*) FROM (SELECT * FROM t0 WHERE starts_with(sym, 'a')) t0 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.sym = 'a'",
-                        "buildFilter: (starts_with(sym,'a') and sym='a')", 3);
+                        "buildJitFilter: (starts_with(sym,'a') and sym='a')", 3);
                 assertFusedPlanCount(context, "SELECT count(*) FROM (SELECT * FROM t0 WHERE sym = 'a') t0 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.sym = 'a'", "buildJitFilter: (sym='a' and sym='a')", 3);
                 assertFusedPlanCount(context, "SELECT count(*) FROM (SELECT * FROM t0 WHERE sym = 'a') t0 RIGHT JOIN t2 ON t2.k = t0.k WHERE t0.v > 15",
                         "buildJitFilter: (sym='a' and 15<v)", 1);
                 assertFusedPlanCount(context, "SELECT count(*) FROM t0 JOIN t2 ON t2.k = t0.k WHERE t0.sym = 'a' AND starts_with(t0.sym, 'a')",
-                        "buildFilter: (sym='a' and starts_with(sym,'a'))", 3);
+                        "buildJitFilter: (sym='a' and starts_with(sym,'a'))", 3);
             }
         });
     }

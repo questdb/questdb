@@ -350,11 +350,33 @@ public class LateralJoinSharedColumnNameTest extends AbstractCairoTest {
         // the condition reads b.id, which the wildcard of the body names id1, while id is a.id
         assertMemoryLeak(() -> {
             createClaimTables();
-            // b.id > o.k holds for every joined row
+            // b.id > o.k holds for every joined row, and a.x = o.k carries it to wb as b.x < b.id
             assertQuery("SELECT o.id oid, l.* FROM wo o JOIN LATERAL"
                     + " (SELECT * FROM wa a JOIN wb b ON b.x = a.x WHERE a.x = o.k AND b.id > o.k) l ORDER BY 1, 2")
                     .noLeakCheck()
-                    .withPlanContaining("Hash Join Light\n", "filter: b.x<b.id")
+                    .withPlan("""
+                            Encode sort
+                              keys: [oid, id]
+                                SelectedRecord
+                                    Hash Join
+                                      condition: l.__qdb_outer_ref__0_k=o.k
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: wo
+                                        Hash
+                                            SelectedRecord
+                                                Hash Join Light
+                                                  condition: b.x=a.x
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: wa
+                                                    Hash
+                                                        Async JIT Filter workers: 1
+                                                          filter: x<id
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: wb
+                            """)
                     .expectSize()
                     .returns("""
                             oid\tid\tx\tid1\tx1
