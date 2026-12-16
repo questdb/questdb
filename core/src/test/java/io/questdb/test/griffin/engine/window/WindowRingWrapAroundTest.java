@@ -50,12 +50,12 @@ import java.math.RoundingMode;
 public class WindowRingWrapAroundTest extends AbstractCairoTest {
 
     private static final String[] FRAME_SPECS = {
-            "ORDER BY ts RANGE BETWEEN 4000000 PRECEDING AND CURRENT ROW",
-            "PARTITION BY k ORDER BY ts RANGE BETWEEN 4000000 PRECEDING AND CURRENT ROW",
-            "ORDER BY ts RANGE BETWEEN 5000000 PRECEDING AND 2000000 PRECEDING",
-            "PARTITION BY k ORDER BY ts RANGE BETWEEN 5000000 PRECEDING AND 2000000 PRECEDING",
-            "ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND 2000000 PRECEDING",
-            "PARTITION BY k ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND 2000000 PRECEDING",
+            "ORDER BY ts RANGE BETWEEN 4_000_000 PRECEDING AND CURRENT ROW",
+            "PARTITION BY k ORDER BY ts RANGE BETWEEN 4_000_000 PRECEDING AND CURRENT ROW",
+            "ORDER BY ts RANGE BETWEEN 5_000_000 PRECEDING AND 2_000_000 PRECEDING",
+            "PARTITION BY k ORDER BY ts RANGE BETWEEN 5_000_000 PRECEDING AND 2_000_000 PRECEDING",
+            "ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND 2_000_000 PRECEDING",
+            "PARTITION BY k ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND 2_000_000 PRECEDING",
             "ORDER BY ts ROWS BETWEEN 3 PRECEDING AND CURRENT ROW",
             "PARTITION BY k ORDER BY ts ROWS BETWEEN 3 PRECEDING AND CURRENT ROW",
             "ORDER BY ts ROWS BETWEEN 5 PRECEDING AND 2 PRECEDING",
@@ -113,31 +113,37 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
                         "lag(dec256, 3) OVER (" + part + "ORDER BY ts), " +
                         "lead(dec256, 3) OVER (" + part + "ORDER BY ts) " +
                         "FROM tab";
-                final boolean partitioned = !part.isEmpty();
+                final boolean isPartitioned = !part.isEmpty();
                 final Decimal128 d128 = new Decimal128();
                 final Decimal256 d256 = new Decimal256();
                 try (RecordCursorFactory factory = select(sql);
                      RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     final Record rec = cursor.getRecord();
-                    int rowIdx = 0;
-                    while (cursor.hasNext()) {
-                        final Row lagRow = findOffsetRow(rows, rowIdx, -3, partitioned);
-                        final Row leadRow = findOffsetRow(rows, rowIdx, 3, partitioned);
-                        assertDoubleEq(lagRow == null ? Double.NaN : lagRow.d, rec.getDouble(0), "lag(d) row " + rowIdx);
-                        assertDoubleEq(leadRow == null ? Double.NaN : leadRow.d, rec.getDouble(1), "lead(d) row " + rowIdx);
-                        Assert.assertEquals(lagRow == null ? null : lagRow.sym, toStr(rec.getSymA(2)));
-                        Assert.assertEquals(leadRow == null ? null : leadRow.sym, toStr(rec.getSymA(3)));
-                        rec.getDecimal128(4, d128);
-                        assertDecimalEq(lagRow == null ? null : lagRow.decScaled(2), toBigDecimal(d128, 2), "lag(dec128) row " + rowIdx);
-                        rec.getDecimal128(5, d128);
-                        assertDecimalEq(leadRow == null ? null : leadRow.decScaled(2), toBigDecimal(d128, 2), "lead(dec128) row " + rowIdx);
-                        rec.getDecimal256(6, d256);
-                        assertDecimalEq(lagRow == null ? null : lagRow.decScaled(2), toBigDecimal(d256, 2), "lag(dec256) row " + rowIdx);
-                        rec.getDecimal256(7, d256);
-                        assertDecimalEq(leadRow == null ? null : leadRow.decScaled(2), toBigDecimal(d256, 2), "lead(dec256) row " + rowIdx);
-                        rowIdx++;
+                    for (int pass = 0; pass < 2; pass++) {
+                        if (pass > 0) {
+                            cursor.toTop();
+                        }
+                        int rowIdx = 0;
+                        while (cursor.hasNext()) {
+                            final Row lagRow = findOffsetRow(rows, rowIdx, -3, isPartitioned);
+                            final Row leadRow = findOffsetRow(rows, rowIdx, 3, isPartitioned);
+                            final String ctx = "pass=" + pass + " row=" + rowIdx;
+                            assertDoubleEq(lagRow == null ? Double.NaN : lagRow.d, rec.getDouble(0), "lag(d) " + ctx);
+                            assertDoubleEq(leadRow == null ? Double.NaN : leadRow.d, rec.getDouble(1), "lead(d) " + ctx);
+                            Assert.assertEquals("lag(sym) " + ctx, lagRow == null ? null : lagRow.sym, toStr(rec.getSymA(2)));
+                            Assert.assertEquals("lead(sym) " + ctx, leadRow == null ? null : leadRow.sym, toStr(rec.getSymA(3)));
+                            rec.getDecimal128(4, d128);
+                            assertDecimalEq(lagRow == null ? null : lagRow.decScaled(2), toBigDecimal(d128, 2), "lag(dec128) " + ctx);
+                            rec.getDecimal128(5, d128);
+                            assertDecimalEq(leadRow == null ? null : leadRow.decScaled(2), toBigDecimal(d128, 2), "lead(dec128) " + ctx);
+                            rec.getDecimal256(6, d256);
+                            assertDecimalEq(lagRow == null ? null : lagRow.decScaled(2), toBigDecimal(d256, 2), "lag(dec256) " + ctx);
+                            rec.getDecimal256(7, d256);
+                            assertDecimalEq(leadRow == null ? null : leadRow.decScaled(2), toBigDecimal(d256, 2), "lead(dec256) " + ctx);
+                            rowIdx++;
+                        }
+                        Assert.assertEquals("pass=" + pass, rows.size(), rowIdx);
                     }
-                    Assert.assertEquals(rows.size(), rowIdx);
                 }
             }
         });
@@ -212,6 +218,9 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
             };
 
             final String[][] invalidFrames = {
+                    {"ROWS BETWEEN 4_294_967_297 PRECEDING AND 3_294_967_297 PRECEDING", "frame start exceeds maximum supported size"},
+                    {"ROWS BETWEEN 4_294_967_297 PRECEDING AND 2 PRECEDING", "frame start exceeds maximum supported size"},
+                    {"ROWS BETWEEN 4_294_967_306 PRECEDING AND 11 PRECEDING", "frame start exceeds maximum supported size"},
                     {"ROWS BETWEEN 4_294_967_300 PRECEDING AND 3_000_000_000 PRECEDING", "frame start exceeds maximum supported size"},
                     {"ROWS BETWEEN 4_294_967_300 PRECEDING AND 1_000_000_000 PRECEDING", "frame start exceeds maximum supported size"},
                     {"ROWS BETWEEN 2_147_483_648 PRECEDING AND CURRENT ROW", "frame start exceeds maximum supported size"},
@@ -252,8 +261,8 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
         }
     }
 
-    private static Row findOffsetRow(ObjList<Row> rows, int curIdx, int delta, boolean partitioned) {
-        if (!partitioned) {
+    private static Row findOffsetRow(ObjList<Row> rows, int curIdx, int delta, boolean isPartitioned) {
+        if (!isPartitioned) {
             int target = curIdx + delta;
             return target >= 0 && target < rows.size() ? rows.getQuick(target) : null;
         }
@@ -271,12 +280,12 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
     }
 
     private static ObjList<Row> frameRows(ObjList<Row> rows, int curIdx, String spec) {
-        final boolean partitioned = spec.contains("PARTITION BY k");
+        final boolean isPartitioned = spec.contains("PARTITION BY k");
         final int curK = rows.getQuick(curIdx).k;
         final ObjList<Row> partRows = new ObjList<>();
         for (int i = 0; i <= curIdx; i++) {
             final Row r = rows.getQuick(i);
-            if (!partitioned || r.k == curK) {
+            if (!isPartitioned || r.k == curK) {
                 partRows.add(r);
             }
         }
@@ -285,10 +294,10 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
             final long curTs = rows.getQuick(curIdx).ts;
             final long maxDiff;
             final long minDiff;
-            if (spec.contains("4000000 PRECEDING AND CURRENT ROW")) {
+            if (spec.contains("4_000_000 PRECEDING AND CURRENT ROW")) {
                 maxDiff = 4_000_000L;
                 minDiff = 0L;
-            } else if (spec.contains("5000000 PRECEDING AND 2000000 PRECEDING")) {
+            } else if (spec.contains("5_000_000 PRECEDING AND 2_000_000 PRECEDING")) {
                 maxDiff = 5_000_000L;
                 minDiff = 2_000_000L;
             } else {
@@ -369,6 +378,10 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
         }
         d.setScale(scale);
         return d.toBigDecimal();
+    }
+
+    private static long toDate(int v) {
+        return v == Numbers.INT_NULL ? Numbers.LONG_NULL : v;
     }
 
     private static String toStr(CharSequence cs) {
@@ -519,55 +532,61 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
             for (int c = 0; c < 10; c++) {
                 types[c] = factory.getMetadata().getColumnType(c);
             }
+            final int sumScale = ColumnType.getDecimalScale(types[0]);
+            final int avgScale = ColumnType.getDecimalScale(types[1]);
             final int avgRescaleScale = ColumnType.getDecimalScale(types[2]);
             Assert.assertEquals(scale + 1, avgRescaleScale);
-            int rowIdx = 0;
-            while (cursor.hasNext()) {
-                final ObjList<Row> frame = frameRows(rows, rowIdx, spec);
-                BigDecimal sum = null;
-                BigDecimal max = null;
-                BigDecimal min = null;
-                int nonNullCount = 0;
-                BigDecimal firstAll = frame.size() == 0 ? null : frame.getQuick(0).decScaled(scale);
-                BigDecimal firstNonNull = null;
-                BigDecimal lastAll = frame.size() == 0 ? null : frame.getQuick(frame.size() - 1).decScaled(scale);
-                BigDecimal lastNonNull = null;
-                BigDecimal nthAll = frame.size() >= 2 ? frame.getQuick(1).decScaled(scale) : null;
-                for (int i = 0, n = frame.size(); i < n; i++) {
-                    BigDecimal v = frame.getQuick(i).decScaled(scale);
-                    if (v != null) {
-                        sum = sum == null ? v : sum.add(v);
-                        max = max == null || v.compareTo(max) > 0 ? v : max;
-                        min = min == null || v.compareTo(min) < 0 ? v : min;
-                        nonNullCount++;
-                        if (firstNonNull == null) {
-                            firstNonNull = v;
-                        }
-                        lastNonNull = v;
-                    }
+            for (int pass = 0; pass < 2; pass++) {
+                if (pass > 0) {
+                    cursor.toTop();
                 }
-                final int avgScale = ColumnType.getDecimalScale(types[1]);
-                final BigDecimal avg = nonNullCount == 0
-                        ? null
-                        : sum.divide(BigDecimal.valueOf(nonNullCount), avgScale, RoundingMode.HALF_EVEN);
-                final BigDecimal avgRescale = nonNullCount == 0
-                        ? null
-                        : sum.divide(BigDecimal.valueOf(nonNullCount), avgRescaleScale, RoundingMode.HALF_EVEN);
+                int rowIdx = 0;
+                while (cursor.hasNext()) {
+                    final ObjList<Row> frame = frameRows(rows, rowIdx, spec);
+                    BigDecimal sum = null;
+                    BigDecimal max = null;
+                    BigDecimal min = null;
+                    int nonNullCount = 0;
+                    BigDecimal firstAll = frame.size() == 0 ? null : frame.getQuick(0).decScaled(scale);
+                    BigDecimal firstNonNull = null;
+                    BigDecimal lastAll = frame.size() == 0 ? null : frame.getQuick(frame.size() - 1).decScaled(scale);
+                    BigDecimal lastNonNull = null;
+                    BigDecimal nthAll = frame.size() >= 2 ? frame.getQuick(1).decScaled(scale) : null;
+                    for (int i = 0, n = frame.size(); i < n; i++) {
+                        BigDecimal v = frame.getQuick(i).decScaled(scale);
+                        if (v != null) {
+                            sum = sum == null ? v : sum.add(v);
+                            max = max == null || v.compareTo(max) > 0 ? v : max;
+                            min = min == null || v.compareTo(min) < 0 ? v : min;
+                            nonNullCount++;
+                            if (firstNonNull == null) {
+                                firstNonNull = v;
+                            }
+                            lastNonNull = v;
+                        }
+                    }
+                    final BigDecimal avg = nonNullCount == 0
+                            ? null
+                            : sum.divide(BigDecimal.valueOf(nonNullCount), avgScale, RoundingMode.HALF_EVEN);
+                    final BigDecimal avgRescale = nonNullCount == 0
+                            ? null
+                            : sum.divide(BigDecimal.valueOf(nonNullCount), avgRescaleScale, RoundingMode.HALF_EVEN);
 
-                final String ctx = sql + " @ row=" + rowIdx;
-                assertDecimalEq(sum, readDecimal(rec, 0, types[0], ColumnType.getDecimalScale(types[0]), d128, d256), "sum " + ctx);
-                assertDecimalEq(avg, readDecimal(rec, 1, types[1], avgScale, d128, d256), "avg " + ctx);
-                assertDecimalEq(avgRescale, readDecimal(rec, 2, types[2], avgRescaleScale, d128, d256), "avg_rescale " + ctx);
-                assertDecimalEq(max, readDecimal(rec, 3, types[3], scale, d128, d256), "max " + ctx);
-                assertDecimalEq(min, readDecimal(rec, 4, types[4], scale, d128, d256), "min " + ctx);
-                assertDecimalEq(firstAll, readDecimal(rec, 5, types[5], scale, d128, d256), "first " + ctx);
-                assertDecimalEq(firstNonNull, readDecimal(rec, 6, types[6], scale, d128, d256), "first_nn " + ctx);
-                assertDecimalEq(lastAll, readDecimal(rec, 7, types[7], scale, d128, d256), "last " + ctx);
-                assertDecimalEq(lastNonNull, readDecimal(rec, 8, types[8], scale, d128, d256), "last_nn " + ctx);
-                assertDecimalEq(nthAll, readDecimal(rec, 9, types[9], scale, d128, d256), "nth " + ctx);
-                rowIdx++;
+                    final String ctx = sql + " @ pass=" + pass + " row=" + rowIdx;
+                    assertDecimalEq(sum, readDecimal(rec, 0, types[0], sumScale, d128, d256), "sum " + ctx);
+                    assertDecimalEq(avg, readDecimal(rec, 1, types[1], avgScale, d128, d256), "avg " + ctx);
+                    assertDecimalEq(avgRescale, readDecimal(rec, 2, types[2], avgRescaleScale, d128, d256), "avg_rescale " + ctx);
+                    assertDecimalEq(max, readDecimal(rec, 3, types[3], scale, d128, d256), "max " + ctx);
+                    assertDecimalEq(min, readDecimal(rec, 4, types[4], scale, d128, d256), "min " + ctx);
+                    assertDecimalEq(firstAll, readDecimal(rec, 5, types[5], scale, d128, d256), "first " + ctx);
+                    assertDecimalEq(firstNonNull, readDecimal(rec, 6, types[6], scale, d128, d256), "first_nn " + ctx);
+                    assertDecimalEq(lastAll, readDecimal(rec, 7, types[7], scale, d128, d256), "last " + ctx);
+                    assertDecimalEq(lastNonNull, readDecimal(rec, 8, types[8], scale, d128, d256), "last_nn " + ctx);
+                    assertDecimalEq(nthAll, readDecimal(rec, 9, types[9], scale, d128, d256), "nth " + ctx);
+                    rowIdx++;
+                }
+                Assert.assertEquals("pass=" + pass, rows.size(), rowIdx);
             }
-            Assert.assertEquals(rows.size(), rowIdx);
         }
     }
 
@@ -575,23 +594,28 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
         try (RecordCursorFactory factory = select(sql);
              RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
             final Record rec = cursor.getRecord();
-            int rowIdx = 0;
-            while (cursor.hasNext()) {
-                final ObjList<Row> frame = frameRows(rows, rowIdx, spec);
-                double sumD = 0.0;
-                int countD = 0;
-                for (int i = 0, n = frame.size(); i < n; i++) {
-                    final Row r = frame.getQuick(i);
-                    if (Numbers.isFinite(r.d)) {
-                        sumD += r.d;
-                        countD++;
-                    }
+            for (int pass = 0; pass < 2; pass++) {
+                if (pass > 0) {
+                    cursor.toTop();
                 }
-                final double expected = countD == 0 ? Double.NaN : sumD;
-                assertDoubleEq(expected, rec.getDouble(0), "ksum(d) " + spec + " @ row=" + rowIdx);
-                rowIdx++;
+                int rowIdx = 0;
+                while (cursor.hasNext()) {
+                    final ObjList<Row> frame = frameRows(rows, rowIdx, spec);
+                    double sumD = 0.0;
+                    int countD = 0;
+                    for (int i = 0, n = frame.size(); i < n; i++) {
+                        final Row r = frame.getQuick(i);
+                        if (Numbers.isFinite(r.d)) {
+                            sumD += r.d;
+                            countD++;
+                        }
+                    }
+                    final double expected = countD == 0 ? Double.NaN : sumD;
+                    assertDoubleEq(expected, rec.getDouble(0), "ksum(d) " + spec + " @ pass=" + pass + " row=" + rowIdx);
+                    rowIdx++;
+                }
+                Assert.assertEquals("pass=" + pass, rows.size(), rowIdx);
             }
-            Assert.assertEquals(rows.size(), rowIdx);
         }
     }
 
@@ -603,134 +627,139 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
         try (RecordCursorFactory factory = select(sql);
              RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
             final Record rec = cursor.getRecord();
-            int rowIdx = 0;
-            while (cursor.hasNext()) {
-                final ObjList<Row> frame = frameRows(rows, rowIdx, spec);
-                double sumD = 0.0;
-                int countD = 0;
-                double maxD = Double.NaN;
-                double minD = Double.NaN;
-                double firstD = frame.size() == 0 ? Double.NaN : frame.getQuick(0).d;
-                double firstNonNullD = Double.NaN;
-                double lastD = frame.size() == 0 ? Double.NaN : frame.getQuick(frame.size() - 1).d;
-                double lastNonNullD = Double.NaN;
-                double nthD = frame.size() >= 2 ? frame.getQuick(1).d : Double.NaN;
-
-                long maxL = Numbers.LONG_NULL;
-                long minL = Numbers.LONG_NULL;
-                long firstL = frame.size() == 0 ? Numbers.LONG_NULL : frame.getQuick(0).l;
-                long firstNonNullL = Numbers.LONG_NULL;
-                long lastL = frame.size() == 0 ? Numbers.LONG_NULL : frame.getQuick(frame.size() - 1).l;
-                long lastNonNullL = Numbers.LONG_NULL;
-                long nthL = frame.size() >= 2 ? frame.getQuick(1).l : Numbers.LONG_NULL;
-
-                int maxI = Numbers.INT_NULL;
-                int minI = Numbers.INT_NULL;
-                int firstI = frame.size() == 0 ? Numbers.INT_NULL : frame.getQuick(0).i;
-                int firstNonNullI = Numbers.INT_NULL;
-                int lastI = frame.size() == 0 ? Numbers.INT_NULL : frame.getQuick(frame.size() - 1).i;
-                int lastNonNullI = Numbers.INT_NULL;
-                int nthI = frame.size() >= 2 ? frame.getQuick(1).i : Numbers.INT_NULL;
-
-                double sumD2 = 0.0;
-                for (int i = 0, n = frame.size(); i < n; i++) {
-                    final Row r = frame.getQuick(i);
-                    if (Numbers.isFinite(r.d)) {
-                        sumD += r.d;
-                        sumD2 += r.d2;
-                        countD++;
-                        if (Double.isNaN(maxD) || r.d > maxD) {
-                            maxD = r.d;
-                        }
-                        if (Double.isNaN(minD) || r.d < minD) {
-                            minD = r.d;
-                        }
-                        if (Double.isNaN(firstNonNullD)) {
-                            firstNonNullD = r.d;
-                        }
-                        lastNonNullD = r.d;
-                    }
-                    if (r.l != Numbers.LONG_NULL) {
-                        if (maxL == Numbers.LONG_NULL || r.l > maxL) {
-                            maxL = r.l;
-                        }
-                        if (minL == Numbers.LONG_NULL || r.l < minL) {
-                            minL = r.l;
-                        }
-                        if (firstNonNullL == Numbers.LONG_NULL) {
-                            firstNonNullL = r.l;
-                        }
-                        lastNonNullL = r.l;
-                    }
-                    if (r.i != Numbers.INT_NULL) {
-                        if (maxI == Numbers.INT_NULL || r.i > maxI) {
-                            maxI = r.i;
-                        }
-                        if (minI == Numbers.INT_NULL || r.i < minI) {
-                            minI = r.i;
-                        }
-                        if (firstNonNullI == Numbers.INT_NULL) {
-                            firstNonNullI = r.i;
-                        }
-                        lastNonNullI = r.i;
-                    }
+            for (int pass = 0; pass < 2; pass++) {
+                if (pass > 0) {
+                    cursor.toTop();
                 }
-                double avgD = countD == 0 ? Double.NaN : sumD / countD;
-                double stddevD = Double.NaN;
-                double covarD = Double.NaN;
-                if (countD >= 2) {
-                    double meanD = sumD / countD;
-                    double meanD2 = sumD2 / countD;
-                    double sxx = 0.0;
-                    double sxy = 0.0;
+                int rowIdx = 0;
+                while (cursor.hasNext()) {
+                    final ObjList<Row> frame = frameRows(rows, rowIdx, spec);
+                    double sumD = 0.0;
+                    int countD = 0;
+                    double maxD = Double.NaN;
+                    double minD = Double.NaN;
+                    double firstD = frame.size() == 0 ? Double.NaN : frame.getQuick(0).d;
+                    double firstNonNullD = Double.NaN;
+                    double lastD = frame.size() == 0 ? Double.NaN : frame.getQuick(frame.size() - 1).d;
+                    double lastNonNullD = Double.NaN;
+                    double nthD = frame.size() >= 2 ? frame.getQuick(1).d : Double.NaN;
+
+                    long maxL = Numbers.LONG_NULL;
+                    long minL = Numbers.LONG_NULL;
+                    long firstL = frame.size() == 0 ? Numbers.LONG_NULL : frame.getQuick(0).l;
+                    long firstNonNullL = Numbers.LONG_NULL;
+                    long lastL = frame.size() == 0 ? Numbers.LONG_NULL : frame.getQuick(frame.size() - 1).l;
+                    long lastNonNullL = Numbers.LONG_NULL;
+                    long nthL = frame.size() >= 2 ? frame.getQuick(1).l : Numbers.LONG_NULL;
+
+                    int maxI = Numbers.INT_NULL;
+                    int minI = Numbers.INT_NULL;
+                    int firstI = frame.size() == 0 ? Numbers.INT_NULL : frame.getQuick(0).i;
+                    int firstNonNullI = Numbers.INT_NULL;
+                    int lastI = frame.size() == 0 ? Numbers.INT_NULL : frame.getQuick(frame.size() - 1).i;
+                    int lastNonNullI = Numbers.INT_NULL;
+                    int nthI = frame.size() >= 2 ? frame.getQuick(1).i : Numbers.INT_NULL;
+
+                    double sumD2 = 0.0;
                     for (int i = 0, n = frame.size(); i < n; i++) {
                         final Row r = frame.getQuick(i);
                         if (Numbers.isFinite(r.d)) {
-                            double dx = r.d - meanD;
-                            double dy = r.d2 - meanD2;
-                            sxx += dx * dx;
-                            sxy += dx * dy;
+                            sumD += r.d;
+                            sumD2 += r.d2;
+                            countD++;
+                            if (Double.isNaN(maxD) || r.d > maxD) {
+                                maxD = r.d;
+                            }
+                            if (Double.isNaN(minD) || r.d < minD) {
+                                minD = r.d;
+                            }
+                            if (Double.isNaN(firstNonNullD)) {
+                                firstNonNullD = r.d;
+                            }
+                            lastNonNullD = r.d;
+                        }
+                        if (r.l != Numbers.LONG_NULL) {
+                            if (maxL == Numbers.LONG_NULL || r.l > maxL) {
+                                maxL = r.l;
+                            }
+                            if (minL == Numbers.LONG_NULL || r.l < minL) {
+                                minL = r.l;
+                            }
+                            if (firstNonNullL == Numbers.LONG_NULL) {
+                                firstNonNullL = r.l;
+                            }
+                            lastNonNullL = r.l;
+                        }
+                        if (r.i != Numbers.INT_NULL) {
+                            if (maxI == Numbers.INT_NULL || r.i > maxI) {
+                                maxI = r.i;
+                            }
+                            if (minI == Numbers.INT_NULL || r.i < minI) {
+                                minI = r.i;
+                            }
+                            if (firstNonNullI == Numbers.INT_NULL) {
+                                firstNonNullI = r.i;
+                            }
+                            lastNonNullI = r.i;
                         }
                     }
-                    stddevD = Math.sqrt(sxx / (countD - 1));
-                    covarD = sxy / (countD - 1);
-                }
+                    double avgD = countD == 0 ? Double.NaN : sumD / countD;
+                    double stddevD = Double.NaN;
+                    double covarD = Double.NaN;
+                    if (countD >= 2) {
+                        double meanD = sumD / countD;
+                        double meanD2 = sumD2 / countD;
+                        double sxx = 0.0;
+                        double sxy = 0.0;
+                        for (int i = 0, n = frame.size(); i < n; i++) {
+                            final Row r = frame.getQuick(i);
+                            if (Numbers.isFinite(r.d)) {
+                                double dx = r.d - meanD;
+                                double dy = r.d2 - meanD2;
+                                sxx += dx * dx;
+                                sxy += dx * dy;
+                            }
+                        }
+                        stddevD = Math.sqrt(sxx / (countD - 1));
+                        covarD = sxy / (countD - 1);
+                    }
 
-                final String ctx = spec + " @ row=" + rowIdx;
-                assertDoubleEq(avgD, rec.getDouble(0), "avg(d) " + ctx);
-                assertDoubleEq(maxD, rec.getDouble(1), "max(d) " + ctx);
-                assertDoubleEq(minD, rec.getDouble(2), "min(d) " + ctx);
-                if (!isUnpartitionedUnboundedRows) {
-                    assertDoubleEq(firstD, rec.getDouble(3), "first(d) " + ctx);
+                    final String ctx = spec + " @ pass=" + pass + " row=" + rowIdx;
+                    assertDoubleEq(avgD, rec.getDouble(0), "avg(d) " + ctx);
+                    assertDoubleEq(maxD, rec.getDouble(1), "max(d) " + ctx);
+                    assertDoubleEq(minD, rec.getDouble(2), "min(d) " + ctx);
+                    if (rowIdx >= 3 || !isUnpartitionedUnboundedRows) {
+                        assertDoubleEq(firstD, rec.getDouble(3), "first(d) " + ctx);
+                    }
+                    assertDoubleEq(firstNonNullD, rec.getDouble(4), "first_nn(d) " + ctx);
+                    assertDoubleEq(lastD, rec.getDouble(5), "last(d) " + ctx);
+                    assertDoubleEq(lastNonNullD, rec.getDouble(6), "last_nn(d) " + ctx);
+                    assertDoubleEq(nthD, rec.getDouble(7), "nth(d) " + ctx);
+                    Assert.assertEquals("count(d) " + ctx, countD, rec.getLong(8));
+                    assertDoubleEq(stddevD, rec.getDouble(9), "stddev(d) " + ctx);
+                    assertDoubleEq(covarD, rec.getDouble(10), "covar(d,d2) " + ctx);
+                    Assert.assertEquals("max(l) " + ctx, maxL, rec.getLong(11));
+                    Assert.assertEquals("min(l) " + ctx, minL, rec.getLong(12));
+                    if (rowIdx >= 3 || !isUnpartitionedUnboundedRows) {
+                        Assert.assertEquals("first(l) " + ctx, firstL, rec.getLong(13));
+                    }
+                    Assert.assertEquals("first_nn(l) " + ctx, firstNonNullL, rec.getLong(14));
+                    Assert.assertEquals("last(l) " + ctx, lastL, rec.getLong(15));
+                    Assert.assertEquals("last_nn(l) " + ctx, lastNonNullL, rec.getLong(16));
+                    Assert.assertEquals("nth(l) " + ctx, nthL, rec.getLong(17));
+                    Assert.assertEquals("max(dt) " + ctx, toDate(maxI), rec.getDate(18));
+                    Assert.assertEquals("min(dt) " + ctx, toDate(minI), rec.getDate(19));
+                    if (rowIdx >= 3 || !isUnpartitionedUnboundedRows) {
+                        Assert.assertEquals("first(dt) " + ctx, toDate(firstI), rec.getDate(20));
+                    }
+                    Assert.assertEquals("first_nn(dt) " + ctx, toDate(firstNonNullI), rec.getDate(21));
+                    Assert.assertEquals("last(dt) " + ctx, toDate(lastI), rec.getDate(22));
+                    Assert.assertEquals("last_nn(dt) " + ctx, toDate(lastNonNullI), rec.getDate(23));
+                    Assert.assertEquals("nth(dt) " + ctx, toDate(nthI), rec.getDate(24));
+                    rowIdx++;
                 }
-                assertDoubleEq(firstNonNullD, rec.getDouble(4), "first_nn(d) " + ctx);
-                assertDoubleEq(lastD, rec.getDouble(5), "last(d) " + ctx);
-                assertDoubleEq(lastNonNullD, rec.getDouble(6), "last_nn(d) " + ctx);
-                assertDoubleEq(nthD, rec.getDouble(7), "nth(d) " + ctx);
-                Assert.assertEquals("count(d) " + ctx, countD, rec.getLong(8));
-                assertDoubleEq(stddevD, rec.getDouble(9), "stddev(d) " + ctx);
-                assertDoubleEq(covarD, rec.getDouble(10), "covar(d,d2) " + ctx);
-                Assert.assertEquals("max(l) " + ctx, maxL, rec.getLong(11));
-                Assert.assertEquals("min(l) " + ctx, minL, rec.getLong(12));
-                if (rowIdx >= 3 || !isUnpartitionedUnboundedRows) {
-                    Assert.assertEquals("first(l) " + ctx, firstL, rec.getLong(13));
-                }
-                Assert.assertEquals("first_nn(l) " + ctx, firstNonNullL, rec.getLong(14));
-                Assert.assertEquals("last(l) " + ctx, lastL, rec.getLong(15));
-                Assert.assertEquals("last_nn(l) " + ctx, lastNonNullL, rec.getLong(16));
-                Assert.assertEquals("nth(l) " + ctx, nthL, rec.getLong(17));
-                Assert.assertEquals("max(dt) " + ctx, maxI == Numbers.INT_NULL ? Numbers.LONG_NULL : (long) maxI, rec.getDate(18));
-                Assert.assertEquals("min(dt) " + ctx, minI == Numbers.INT_NULL ? Numbers.LONG_NULL : (long) minI, rec.getDate(19));
-                if (rowIdx >= 3 || !isUnpartitionedUnboundedRows) {
-                    Assert.assertEquals("first(dt) " + ctx, firstI == Numbers.INT_NULL ? Numbers.LONG_NULL : (long) firstI, rec.getDate(20));
-                }
-                Assert.assertEquals("first_nn(dt) " + ctx, firstNonNullI == Numbers.INT_NULL ? Numbers.LONG_NULL : (long) firstNonNullI, rec.getDate(21));
-                Assert.assertEquals("last(dt) " + ctx, lastI == Numbers.INT_NULL ? Numbers.LONG_NULL : (long) lastI, rec.getDate(22));
-                Assert.assertEquals("last_nn(dt) " + ctx, lastNonNullI == Numbers.INT_NULL ? Numbers.LONG_NULL : (long) lastNonNullI, rec.getDate(23));
-                Assert.assertEquals("nth(dt) " + ctx, nthI == Numbers.INT_NULL ? Numbers.LONG_NULL : (long) nthI, rec.getDate(24));
-                rowIdx++;
+                Assert.assertEquals("pass=" + pass, rows.size(), rowIdx);
             }
-            Assert.assertEquals(rows.size(), rowIdx);
         }
     }
 
