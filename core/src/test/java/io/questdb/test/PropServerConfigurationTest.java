@@ -1410,7 +1410,9 @@ public class PropServerConfigurationTest {
         final String key = PropertyKey.CAIRO_SQL_ANALYTIC_INITIAL_RANGE_BUFFER_SIZE.getPropertyPath();
         final String envKey = PropertyKey.CAIRO_SQL_ANALYTIC_INITIAL_RANGE_BUFFER_SIZE.getEnvVarName();
 
-        for (String invalid : new String[]{"0", "-1", Integer.toString(Integer.MIN_VALUE)}) {
+        final ObjList<String> invalidValues = new ObjList<>("0", "-1", Integer.toString(Integer.MIN_VALUE));
+        for (int i = 0, n = invalidValues.size(); i < n; i++) {
+            final String invalid = invalidValues.getQuick(i);
             final String expectedMessage = "invalid configuration value [key=" + key + ", value=" + invalid + ", expected 1 or more]";
 
             final Properties properties = new Properties();
@@ -1431,7 +1433,6 @@ public class PropServerConfigurationTest {
             }
         }
 
-        // Exact minimum (1) must be accepted via properties and env.
         final Properties minProps = new Properties();
         minProps.setProperty(key, "1");
         Assert.assertEquals(1, newPropServerConfiguration(minProps).getCairoConfiguration().getSqlWindowInitialRangeBufferSize());

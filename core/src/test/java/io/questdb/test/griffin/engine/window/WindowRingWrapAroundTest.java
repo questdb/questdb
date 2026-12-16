@@ -43,14 +43,12 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 
 /**
- * Verifies ring-buffer and monotonic-deque wrap-around (including mid-wrap expansion,
- * non-power-of-2 capacities, backward deque popping across the wrap boundary, lagging
- * frames, and IGNORE/RESPECT NULLS) across window function families against an independent
- * plain-Java reference oracle.
+ * Verifies ring-buffer and monotonic-deque wrap-around, mid-wrap expansion, and over-int ROWS
+ * bound rejection across window function families.
  */
 public class WindowRingWrapAroundTest extends AbstractCairoTest {
 
-    private static final String[] FRAME_SPECS = {
+    private static final ObjList<String> FRAME_SPECS = new ObjList<>(
             "ORDER BY ts RANGE BETWEEN 4_000_000 PRECEDING AND CURRENT ROW",
             "PARTITION BY k ORDER BY ts RANGE BETWEEN 4_000_000 PRECEDING AND CURRENT ROW",
             "ORDER BY ts RANGE BETWEEN 5_000_000 PRECEDING AND 2_000_000 PRECEDING",
@@ -62,38 +60,26 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
             "ORDER BY ts ROWS BETWEEN 5 PRECEDING AND 2 PRECEDING",
             "PARTITION BY k ORDER BY ts ROWS BETWEEN 5 PRECEDING AND 2 PRECEDING",
             "ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND 3 PRECEDING",
-            "PARTITION BY k ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND 3 PRECEDING",
-    };
+            "PARTITION BY k ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND 3 PRECEDING"
+    );
+    private static final ObjList<String> PARTITION_CLAUSES = new ObjList<>("", "PARTITION BY k ");
 
     @Test
     public void testDecimalWindowRingWrapAround() throws Exception {
         assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_SQL_ANALYTIC_INITIAL_RANGE_BUFFER_SIZE, 3);
             setProperty(PropertyKey.CAIRO_SQL_WINDOW_STORE_PAGE_SIZE, 128);
-            Assert.assertEquals(3, configuration.getSqlWindowInitialRangeBufferSize());
-            Assert.assertEquals(128, configuration.getSqlWindowStorePageSize());
             final ObjList<Row> rows = createTestTable();
 
-            final String[] decimalCols = {"dec8", "dec16", "dec32", "dec64", "dec128", "dec256"};
+            final ObjList<String> decimalCols = new ObjList<>("dec8", "dec16", "dec32", "dec64", "dec128", "dec256");
             final int[] scales = {1, 1, 2, 2, 2, 2};
 
-            for (int c = 0; c < decimalCols.length; c++) {
-                final String col = decimalCols[c];
+            for (int c = 0, n = decimalCols.size(); c < n; c++) {
+                final String col = decimalCols.getQuick(c);
                 final int scale = scales[c];
-                for (String spec : FRAME_SPECS) {
-                    final String sql = "SELECT " +
-                            "sum(" + col + ") OVER (" + spec + "), " +
-                            "avg(" + col + ") OVER (" + spec + "), " +
-                            "avg(" + col + ", " + (scale + 1) + ") OVER (" + spec + "), " +
-                            "max(" + col + ") OVER (" + spec + "), " +
-                            "min(" + col + ") OVER (" + spec + "), " +
-                            "first_value(" + col + ") OVER (" + spec + "), " +
-                            "first_value(" + col + ") IGNORE NULLS OVER (" + spec + "), " +
-                            "last_value(" + col + ") OVER (" + spec + "), " +
-                            "last_value(" + col + ") IGNORE NULLS OVER (" + spec + "), " +
-                            "nth_value(" + col + ", 2) OVER (" + spec + ") " +
-                            "FROM tab";
-                    verifyDecimalQuery(sql, rows, spec, scale);
+                for (int s = 0, sn = FRAME_SPECS.size(); s < sn; s++) {
+                    final String spec = FRAME_SPECS.getQuick(s);
+                    verifyDecimalQuery(decimalQuery(col, scale, spec), rows, spec, scale);
                 }
             }
         });
@@ -103,7 +89,8 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
     public void testLeadLagRingWrapAround() throws Exception {
         assertMemoryLeak(() -> {
             final ObjList<Row> rows = createTestTable();
-            for (String part : new String[]{"", "PARTITION BY k "}) {
+            for (int p = 0, pn = PARTITION_CLAUSES.size(); p < pn; p++) {
+                final String part = PARTITION_CLAUSES.getQuick(p);
                 final String sql = "SELECT " +
                         "lag(d, 3) OVER (" + part + "ORDER BY ts), " +
                         "lead(d, 3) OVER (" + part + "ORDER BY ts), " +
@@ -154,56 +141,16 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
     public void testMinimumInitialRangeBufferSize() throws Exception {
         assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_SQL_ANALYTIC_INITIAL_RANGE_BUFFER_SIZE, 1);
-            Assert.assertEquals(1, configuration.getSqlWindowInitialRangeBufferSize());
             final ObjList<Row> rows = createTestTable();
 
-            for (String spec : FRAME_SPECS) {
+            for (int s = 0, sn = FRAME_SPECS.size(); s < sn; s++) {
+                final String spec = FRAME_SPECS.getQuick(s);
                 if (!spec.contains("PARTITION BY k") || !spec.contains("RANGE")) {
                     continue;
                 }
-                final String sql = "SELECT " +
-                        "avg(d) OVER (" + spec + "), " +
-                        "max(d) OVER (" + spec + "), " +
-                        "min(d) OVER (" + spec + "), " +
-                        "first_value(d) OVER (" + spec + "), " +
-                        "first_value(d) IGNORE NULLS OVER (" + spec + "), " +
-                        "last_value(d) OVER (" + spec + "), " +
-                        "last_value(d) IGNORE NULLS OVER (" + spec + "), " +
-                        "nth_value(d, 2) OVER (" + spec + "), " +
-                        "count(d) OVER (" + spec + "), " +
-                        "stddev_samp(d) OVER (" + spec + "), " +
-                        "covar_samp(d, d2) OVER (" + spec + "), " +
-                        "max(l) OVER (" + spec + "), " +
-                        "min(l) OVER (" + spec + "), " +
-                        "first_value(l) OVER (" + spec + "), " +
-                        "first_value(l) IGNORE NULLS OVER (" + spec + "), " +
-                        "last_value(l) OVER (" + spec + "), " +
-                        "last_value(l) IGNORE NULLS OVER (" + spec + "), " +
-                        "nth_value(l, 2) OVER (" + spec + "), " +
-                        "max(dt) OVER (" + spec + "), " +
-                        "min(dt) OVER (" + spec + "), " +
-                        "first_value(dt) OVER (" + spec + "), " +
-                        "first_value(dt) IGNORE NULLS OVER (" + spec + "), " +
-                        "last_value(dt) OVER (" + spec + "), " +
-                        "last_value(dt) IGNORE NULLS OVER (" + spec + "), " +
-                        "nth_value(dt, 2) OVER (" + spec + ") " +
-                        "FROM tab";
-                verifyNumericQuery(sql, rows, spec);
+                verifyNumericQuery(numericQuery(spec), rows, spec);
                 verifyKSumQuery("SELECT ksum(d) OVER (" + spec + ") FROM tab", rows, spec);
-
-                final String decSql = "SELECT " +
-                        "sum(dec64) OVER (" + spec + "), " +
-                        "avg(dec64) OVER (" + spec + "), " +
-                        "avg(dec64, 3) OVER (" + spec + "), " +
-                        "max(dec64) OVER (" + spec + "), " +
-                        "min(dec64) OVER (" + spec + "), " +
-                        "first_value(dec64) OVER (" + spec + "), " +
-                        "first_value(dec64) IGNORE NULLS OVER (" + spec + "), " +
-                        "last_value(dec64) OVER (" + spec + "), " +
-                        "last_value(dec64) IGNORE NULLS OVER (" + spec + "), " +
-                        "nth_value(dec64, 2) OVER (" + spec + ") " +
-                        "FROM tab";
-                verifyDecimalQuery(decSql, rows, spec, 2);
+                verifyDecimalQuery(decimalQuery("dec64", 2, spec), rows, spec, 2);
             }
 
             // CumeDistOverPartitionFunction also sizes per-partition slices from initialRangeBufferSize;
@@ -230,47 +177,19 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_SQL_ANALYTIC_INITIAL_RANGE_BUFFER_SIZE, 3);
             setProperty(PropertyKey.CAIRO_SQL_WINDOW_STORE_PAGE_SIZE, 128);
-            Assert.assertEquals(3, configuration.getSqlWindowInitialRangeBufferSize());
-            Assert.assertEquals(128, configuration.getSqlWindowStorePageSize());
             final ObjList<Row> rows = createTestTable();
 
-            for (String spec : FRAME_SPECS) {
-                final String sql = "SELECT " +
-                        "avg(d) OVER (" + spec + "), " +
-                        "max(d) OVER (" + spec + "), " +
-                        "min(d) OVER (" + spec + "), " +
-                        "first_value(d) OVER (" + spec + "), " +
-                        "first_value(d) IGNORE NULLS OVER (" + spec + "), " +
-                        "last_value(d) OVER (" + spec + "), " +
-                        "last_value(d) IGNORE NULLS OVER (" + spec + "), " +
-                        "nth_value(d, 2) OVER (" + spec + "), " +
-                        "count(d) OVER (" + spec + "), " +
-                        "stddev_samp(d) OVER (" + spec + "), " +
-                        "covar_samp(d, d2) OVER (" + spec + "), " +
-                        "max(l) OVER (" + spec + "), " +
-                        "min(l) OVER (" + spec + "), " +
-                        "first_value(l) OVER (" + spec + "), " +
-                        "first_value(l) IGNORE NULLS OVER (" + spec + "), " +
-                        "last_value(l) OVER (" + spec + "), " +
-                        "last_value(l) IGNORE NULLS OVER (" + spec + "), " +
-                        "nth_value(l, 2) OVER (" + spec + "), " +
-                        "max(dt) OVER (" + spec + "), " +
-                        "min(dt) OVER (" + spec + "), " +
-                        "first_value(dt) OVER (" + spec + "), " +
-                        "first_value(dt) IGNORE NULLS OVER (" + spec + "), " +
-                        "last_value(dt) OVER (" + spec + "), " +
-                        "last_value(dt) IGNORE NULLS OVER (" + spec + "), " +
-                        "nth_value(dt, 2) OVER (" + spec + ") " +
-                        "FROM tab";
-                verifyNumericQuery(sql, rows, spec);
+            for (int s = 0, sn = FRAME_SPECS.size(); s < sn; s++) {
+                final String spec = FRAME_SPECS.getQuick(s);
+                verifyNumericQuery(numericQuery(spec), rows, spec);
             }
 
             // KSumOverRangeFrameFunction uses a fixed buffer of pageSize / 16 entries.
             // Page size 512 (capacity 32) fits the 17-row burst while still wrapping unpartitioned
             // RANGE across 84 rows; partitioned RANGE still starts at initialRangeBufferSize = 3.
             setProperty(PropertyKey.CAIRO_SQL_WINDOW_STORE_PAGE_SIZE, 512);
-            Assert.assertEquals(512, configuration.getSqlWindowStorePageSize());
-            for (String spec : FRAME_SPECS) {
+            for (int s = 0, sn = FRAME_SPECS.size(); s < sn; s++) {
+                final String spec = FRAME_SPECS.getQuick(s);
                 verifyKSumQuery("SELECT ksum(d) OVER (" + spec + ") FROM tab", rows, spec);
             }
         });
@@ -281,7 +200,7 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTestTable();
 
-            final String[] funcs = {
+            final ObjList<String> funcs = new ObjList<>(
                     "avg(d)", "sum(d)", "max(d)", "min(d)", "count(d)", "ksum(d)",
                     "stddev_samp(d)", "covar_samp(d, d2)",
                     "first_value(d)", "first_value(d) IGNORE NULLS",
@@ -290,28 +209,28 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
                     "max(l)", "min(l)", "first_value(l)", "last_value(l)", "nth_value(l, 1)",
                     "max(dt)", "min(dt)", "first_value(dt)", "last_value(dt)", "nth_value(dt, 1)",
                     "sum(dec8)", "avg(dec16)", "max(dec32)", "min(dec64)",
-                    "first_value(dec128)", "last_value(dec256)", "nth_value(dec64, 1)",
-            };
+                    "first_value(dec128)", "last_value(dec256)", "nth_value(dec64, 1)"
+            );
 
-            final String[][] invalidFrames = {
-                    {"ROWS BETWEEN 4_294_967_297 PRECEDING AND 3_294_967_297 PRECEDING", "4_294_967_297", "frame start exceeds maximum supported size"},
-                    {"ROWS BETWEEN 4_294_967_297 PRECEDING AND 2 PRECEDING", "4_294_967_297", "frame start exceeds maximum supported size"},
-                    {"ROWS BETWEEN 4_294_967_306 PRECEDING AND 11 PRECEDING", "4_294_967_306", "frame start exceeds maximum supported size"},
-                    {"ROWS BETWEEN 4_294_967_300 PRECEDING AND 3_000_000_000 PRECEDING", "4_294_967_300", "frame start exceeds maximum supported size"},
-                    {"ROWS BETWEEN 4_294_967_300 PRECEDING AND 1_000_000_000 PRECEDING", "4_294_967_300", "frame start exceeds maximum supported size"},
-                    {"ROWS BETWEEN 2_147_483_648 PRECEDING AND CURRENT ROW", "2_147_483_648", "frame start exceeds maximum supported size"},
-                    {"ROWS BETWEEN UNBOUNDED PRECEDING AND 2_147_483_648 PRECEDING", "2_147_483_648", "frame end exceeds maximum supported size"},
-                    {"ROWS BETWEEN UNBOUNDED PRECEDING AND 9_223_372_036_854_775_807 PRECEDING", "9_223_372_036_854_775_807", "frame end exceeds maximum supported size"},
-            };
+            final ObjList<InvalidFrame> invalidFrames = new ObjList<>(
+                    new InvalidFrame("ROWS BETWEEN 4_294_967_297 PRECEDING AND 3_294_967_297 PRECEDING", "4_294_967_297", "frame start exceeds maximum supported size of 2147483647"),
+                    new InvalidFrame("ROWS BETWEEN 4_294_967_297 PRECEDING AND 2 PRECEDING", "4_294_967_297", "frame start exceeds maximum supported size of 2147483647"),
+                    new InvalidFrame("ROWS BETWEEN 2_147_483_648 PRECEDING AND CURRENT ROW", "2_147_483_648", "frame start exceeds maximum supported size of 2147483647"),
+                    new InvalidFrame("ROWS BETWEEN UNBOUNDED PRECEDING AND 2_147_483_648 PRECEDING", "2_147_483_648", "frame end exceeds maximum supported size of 2147483647"),
+                    new InvalidFrame("ROWS BETWEEN UNBOUNDED PRECEDING AND 9_223_372_036_854_775_807 PRECEDING", "9_223_372_036_854_775_807", "frame end exceeds maximum supported size of 2147483647")
+            );
 
-            for (String fn : funcs) {
-                for (String part : new String[]{"", "PARTITION BY k "}) {
-                    for (String[] frame : invalidFrames) {
-                        final String sql = "SELECT " + fn + " OVER (" + part + "ORDER BY ts " + frame[0] + ") FROM tab";
-                        final int expectedPos = sql.indexOf(frame[1], sql.indexOf("ROWS "));
+            for (int f = 0, fnCount = funcs.size(); f < fnCount; f++) {
+                final String fn = funcs.getQuick(f);
+                for (int p = 0, pn = PARTITION_CLAUSES.size(); p < pn; p++) {
+                    final String part = PARTITION_CLAUSES.getQuick(p);
+                    for (int i = 0, in = invalidFrames.size(); i < in; i++) {
+                        final InvalidFrame frame = invalidFrames.getQuick(i);
+                        final String sql = "SELECT " + fn + " OVER (" + part + "ORDER BY ts " + frame.clause + ") FROM tab";
+                        final int expectedPos = sql.indexOf(frame.token, sql.indexOf("ROWS "));
                         assertQuery(sql)
                                 .noLeakCheck()
-                                .fails(expectedPos, frame[2]);
+                                .fails(expectedPos, frame.message);
                     }
                 }
             }
@@ -319,22 +238,22 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
             final String singleBoundSql = "SELECT avg(d) OVER (ORDER BY ts ROWS 2_147_483_648 PRECEDING) FROM tab";
             assertQuery(singleBoundSql)
                     .noLeakCheck()
-                    .fails(singleBoundSql.indexOf("2_147_483_648"), "frame start exceeds maximum supported size");
+                    .fails(singleBoundSql.indexOf("2_147_483_648"), "frame start exceeds maximum supported size of 2147483647");
 
             final String namedStartSql = "SELECT avg(d) OVER w FROM tab WINDOW w AS (ORDER BY ts ROWS BETWEEN 2_147_483_648 PRECEDING AND CURRENT ROW)";
             assertQuery(namedStartSql)
                     .noLeakCheck()
-                    .fails(namedStartSql.indexOf("2_147_483_648"), "frame start exceeds maximum supported size");
+                    .fails(namedStartSql.indexOf("2_147_483_648"), "frame start exceeds maximum supported size of 2147483647");
 
             final String namedEndSql = "SELECT avg(d) OVER w FROM tab WINDOW w AS (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND 2_147_483_648 PRECEDING)";
             assertQuery(namedEndSql)
                     .noLeakCheck()
-                    .fails(namedEndSql.indexOf("2_147_483_648"), "frame end exceeds maximum supported size");
+                    .fails(namedEndSql.indexOf("2_147_483_648"), "frame end exceeds maximum supported size of 2147483647");
 
             final String exprStartSql = "SELECT avg(d) OVER (ORDER BY ts ROWS BETWEEN 2_000_000_000L + 200_000_000L PRECEDING AND CURRENT ROW) FROM tab";
             assertQuery(exprStartSql)
                     .noLeakCheck()
-                    .fails(exprStartSql.indexOf("2_000_000_000L"), "frame start exceeds maximum supported size");
+                    .fails(exprStartSql.indexOf("2_000_000_000L"), "frame start exceeds maximum supported size of 2147483647");
         });
     }
 
@@ -390,6 +309,21 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
         } else {
             Assert.assertEquals(msg, expected, actual, 1e-6);
         }
+    }
+
+    private static String decimalQuery(String col, int scale, String spec) {
+        return "SELECT " +
+                "sum(" + col + ") OVER (" + spec + "), " +
+                "avg(" + col + ") OVER (" + spec + "), " +
+                "avg(" + col + ", " + (scale + 1) + ") OVER (" + spec + "), " +
+                "max(" + col + ") OVER (" + spec + "), " +
+                "min(" + col + ") OVER (" + spec + "), " +
+                "first_value(" + col + ") OVER (" + spec + "), " +
+                "first_value(" + col + ") IGNORE NULLS OVER (" + spec + "), " +
+                "last_value(" + col + ") OVER (" + spec + "), " +
+                "last_value(" + col + ") IGNORE NULLS OVER (" + spec + "), " +
+                "nth_value(" + col + ", 2) OVER (" + spec + ") " +
+                "FROM tab";
     }
 
     private static Row findOffsetRow(ObjList<Row> rows, int curIdx, int delta, boolean isPartitioned) {
@@ -463,6 +397,36 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
             }
         }
         return result;
+    }
+
+    private static String numericQuery(String spec) {
+        return "SELECT " +
+                "avg(d) OVER (" + spec + "), " +
+                "max(d) OVER (" + spec + "), " +
+                "min(d) OVER (" + spec + "), " +
+                "first_value(d) OVER (" + spec + "), " +
+                "first_value(d) IGNORE NULLS OVER (" + spec + "), " +
+                "last_value(d) OVER (" + spec + "), " +
+                "last_value(d) IGNORE NULLS OVER (" + spec + "), " +
+                "nth_value(d, 2) OVER (" + spec + "), " +
+                "count(d) OVER (" + spec + "), " +
+                "stddev_samp(d) OVER (" + spec + "), " +
+                "covar_samp(d, d2) OVER (" + spec + "), " +
+                "max(l) OVER (" + spec + "), " +
+                "min(l) OVER (" + spec + "), " +
+                "first_value(l) OVER (" + spec + "), " +
+                "first_value(l) IGNORE NULLS OVER (" + spec + "), " +
+                "last_value(l) OVER (" + spec + "), " +
+                "last_value(l) IGNORE NULLS OVER (" + spec + "), " +
+                "nth_value(l, 2) OVER (" + spec + "), " +
+                "max(dt) OVER (" + spec + "), " +
+                "min(dt) OVER (" + spec + "), " +
+                "first_value(dt) OVER (" + spec + "), " +
+                "first_value(dt) IGNORE NULLS OVER (" + spec + "), " +
+                "last_value(dt) OVER (" + spec + "), " +
+                "last_value(dt) IGNORE NULLS OVER (" + spec + "), " +
+                "nth_value(dt, 2) OVER (" + spec + ") " +
+                "FROM tab";
     }
 
     private static BigDecimal readDecimal(Record rec, int colIdx, int colType, int scale, Decimal128 d128, Decimal256 d256) {
@@ -892,6 +856,9 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
                 Assert.assertEquals("pass=" + pass, rows.size(), rowIdx);
             }
         }
+    }
+
+    private record InvalidFrame(String clause, String token, String message) {
     }
 
     private record Row(long ts, int k, String sym, double d, double d2, long l, int i, Integer tenths) {

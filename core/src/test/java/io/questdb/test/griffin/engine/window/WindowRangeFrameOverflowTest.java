@@ -51,10 +51,10 @@ import org.junit.Test;
  * confines a designated timestamp to 1970..9999 - but {@code generate_series} is a designated
  * timestamp source that bounds-checks nothing, so an ordinary SELECT can.
  * <p>
- * One test here is about a ROWS frame rather than a RANGE one:
- * {@code testTheWidestFrameEndOnARowsFrameFailsExactlyAsItAlwaysHas} pins the older, unrelated
- * way a ROWS frame end fails at the same width, because what keeps that failure where it is
- * happens to be how narrowly the RANGE frame-end fix is scoped.
+ * One test here covers a ROWS frame rather than a RANGE one:
+ * {@code testTheWidestFrameEndOnARowsFrameIsRejectedAtCompileTime} verifies that ring-buffered
+ * ROWS functions reject the same width at compile time while buffer-free {@code count(*)},
+ * empty frames, and an unbounded-equivalent start bound keep working.
  */
 public class WindowRangeFrameOverflowTest extends AbstractCairoTest {
 
@@ -89,8 +89,7 @@ public class WindowRangeFrameOverflowTest extends AbstractCairoTest {
     // to collide with the sentinel, so the two must answer alike.
     private static final String WIDEST_LAGGING_END_NEIGHBOUR =
             " RANGE BETWEEN UNBOUNDED PRECEDING AND 9_223_372_036_854_775_806 PRECEDING)";
-    // The same width on a ROWS frame, which counts rows instead of measuring time and so lands on
-    // a different, older defect. The test that uses it pins that defect rather than fixing it.
+    // The same width on a ROWS frame.
     private static final String WIDEST_LAGGING_END_ROWS =
             " ROWS BETWEEN UNBOUNDED PRECEDING AND 9_223_372_036_854_775_807 PRECEDING)";
 
@@ -444,16 +443,16 @@ public class WindowRangeFrameOverflowTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testTheWidestFrameEndOnARowsFrameFailsExactlyAsItAlwaysHas() throws Exception {
+    public void testTheWidestFrameEndOnARowsFrameIsRejectedAtCompileTime() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tab (ts TIMESTAMP, j LONG) TIMESTAMP(ts) PARTITION BY YEAR");
             execute(THREE_ROWS);
 
             // Ring-buffered ROWS functions narrow bounds to int sizes, so widths above
-            // Integer.MAX_VALUE fail at compile time (questdb#7522) before allocating a ring.
+            // Integer.MAX_VALUE fail at compile time before allocating a ring.
             assertQuery("SELECT ts, avg(j) OVER (ORDER BY ts" + WIDEST_LAGGING_END_ROWS + " FROM tab")
                     .noLeakCheck()
-                    .fails(73, "frame end exceeds maximum supported size");
+                    .fails(73, "frame end exceeds maximum supported size of 2147483647");
 
             // count(*) reaches the same bound without a ring buffer at all, so it answers the
             // empty frame the way SQL requires - and must keep doing so.

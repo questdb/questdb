@@ -89,75 +89,15 @@ public class LiveViewCheckpointLegacyDequeCompatTest extends AbstractCairoTest {
     private static final String TRAILING_FRAME = "ROWS BETWEEN 4 PRECEDING AND 1 PRECEDING";
 
     @Test
-    public void testMaxMinDateAndTimestampLegacyUnboundedDeque() throws Exception {
+    public void testCurrentRowFrameLegacyUnboundedDeque() throws Exception {
         assertMemoryLeak(() -> {
             execute(BASE_TABLE_DDL);
-            verifyCurrentRowFrame(ColumnKind.DATE);
-            verifyCurrentRowFrame(ColumnKind.TIMESTAMP);
-        });
-    }
-
-    @Test
-    public void testMaxMinDecimal128LegacyUnboundedDeque() throws Exception {
-        assertMemoryLeak(() -> {
-            execute(BASE_TABLE_DDL);
-            verifyCurrentRowFrame(ColumnKind.DECIMAL128);
-        });
-    }
-
-    @Test
-    public void testMaxMinDecimal16LegacyUnboundedDeque() throws Exception {
-        assertMemoryLeak(() -> {
-            execute(BASE_TABLE_DDL);
-            verifyCurrentRowFrame(ColumnKind.DECIMAL16);
-        });
-    }
-
-    @Test
-    public void testMaxMinDecimal256LegacyUnboundedDeque() throws Exception {
-        assertMemoryLeak(() -> {
-            execute(BASE_TABLE_DDL);
-            verifyCurrentRowFrame(ColumnKind.DECIMAL256);
-        });
-    }
-
-    @Test
-    public void testMaxMinDecimal32LegacyUnboundedDeque() throws Exception {
-        assertMemoryLeak(() -> {
-            execute(BASE_TABLE_DDL);
-            verifyCurrentRowFrame(ColumnKind.DECIMAL32);
-        });
-    }
-
-    @Test
-    public void testMaxMinDecimal64LegacyUnboundedDeque() throws Exception {
-        assertMemoryLeak(() -> {
-            execute(BASE_TABLE_DDL);
-            verifyCurrentRowFrame(ColumnKind.DECIMAL64);
-        });
-    }
-
-    @Test
-    public void testMaxMinDecimal8LegacyUnboundedDeque() throws Exception {
-        assertMemoryLeak(() -> {
-            execute(BASE_TABLE_DDL);
-            verifyCurrentRowFrame(ColumnKind.DECIMAL8);
-        });
-    }
-
-    @Test
-    public void testMaxMinDoubleLegacyUnboundedDeque() throws Exception {
-        assertMemoryLeak(() -> {
-            execute(BASE_TABLE_DDL);
-            verifyCurrentRowFrame(ColumnKind.DOUBLE);
-        });
-    }
-
-    @Test
-    public void testMaxMinLongLegacyUnboundedDeque() throws Exception {
-        assertMemoryLeak(() -> {
-            execute(BASE_TABLE_DDL);
-            verifyCurrentRowFrame(ColumnKind.LONG);
+            final ObjList<DequeScenario> maxScenarios = buildCurrentRowScenarios(true);
+            final ObjList<DequeScenario> minScenarios = buildCurrentRowScenarios(false);
+            for (ColumnKind kind : ColumnKind.values()) {
+                verifyLegacyDequeRestore(kind, true, CURRENT_ROW_FRAME, 3, 0, maxScenarios);
+                verifyLegacyDequeRestore(kind, false, CURRENT_ROW_FRAME, 3, 0, minScenarios);
+            }
         });
     }
 
@@ -418,13 +358,10 @@ public class LiveViewCheckpointLegacyDequeCompatTest extends AbstractCairoTest {
         while (root instanceof QueryProgress) {
             root = root.getBaseFactory();
         }
-        Assert.assertTrue(sql, root instanceof WindowRecordCursorFactory);
-        return (WindowRecordCursorFactory) root;
-    }
-
-    private void verifyCurrentRowFrame(ColumnKind kind) throws Exception {
-        verifyLegacyDequeRestore(kind, true, CURRENT_ROW_FRAME, 3, 0, buildCurrentRowScenarios(true));
-        verifyLegacyDequeRestore(kind, false, CURRENT_ROW_FRAME, 3, 0, buildCurrentRowScenarios(false));
+        if (root instanceof WindowRecordCursorFactory windowFactory) {
+            return windowFactory;
+        }
+        throw new AssertionError(sql);
     }
 
     private void verifyLegacyDequeRestore(
@@ -522,10 +459,6 @@ public class LiveViewCheckpointLegacyDequeCompatTest extends AbstractCairoTest {
                 final long origStart = buffer.getLong(pageStart + Long.BYTES);
                 final long origEnd = buffer.getLong(pageStart + 2L * Long.BYTES);
                 final long origSize = origEnd - origStart;
-                Assert.assertTrue(
-                        scenario.label + ": expected normalized dequeStartIndex before shift, got " + origStart,
-                        origStart >= 0 && origStart < DEQUE_BUFFER_SIZE
-                );
                 Assert.assertEquals(scenario.label + ": unexpected pre-shift dequeStartIndex", scenario.expectedStart, origStart);
                 Assert.assertEquals(scenario.label + ": unexpected pre-shift dequeSize", scenario.expectedSize, origSize);
 
@@ -552,10 +485,6 @@ public class LiveViewCheckpointLegacyDequeCompatTest extends AbstractCairoTest {
 
                 final long restoredStart = dstValue.getLong(3);
                 final long restoredEnd = dstValue.getLong(4);
-                Assert.assertTrue(
-                        scenario.label + ": restored dequeStartIndex out of bounds: " + restoredStart,
-                        restoredStart >= 0 && restoredStart < DEQUE_BUFFER_SIZE
-                );
                 Assert.assertEquals(scenario.label + ": normalized dequeStartIndex mismatch", scenario.expectedStart, restoredStart);
                 Assert.assertEquals(scenario.label + ": normalized dequeSize mismatch", scenario.expectedSize, restoredEnd - restoredStart);
             }

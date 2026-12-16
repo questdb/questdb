@@ -277,10 +277,10 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
             final long rowsLo = windowContext.getRowsLo();
             final long rowsHi = windowContext.getRowsHi();
             if (rowsLo != Long.MIN_VALUE && rowsLo < -Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsLoExprPos(), "frame start exceeds maximum supported size");
+                throw SqlException.$(windowContext.getRowsLoExprPos(), "frame start exceeds maximum supported size of ").put(Integer.MAX_VALUE);
             }
             if (rowsHi != Long.MAX_VALUE && rowsHi < -Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsHiExprPos(), "frame end exceeds maximum supported size");
+                throw SqlException.$(windowContext.getRowsHiExprPos(), "frame end exceeds maximum supported size of ").put(Integer.MAX_VALUE);
             }
         }
     }
