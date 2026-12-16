@@ -369,6 +369,7 @@ public final class HashJoinGroupByMetadata implements Closeable {
             collectReferencedBuildColumns(node.args.getQuick(i), candidate, resolved, out);
         }
     }
+
     private static TableColumnMetadata copyColumn(RecordMetadata metadata, int column, boolean isSymbolTableStatic) {
         final TableColumnMetadata copy = new TableColumnMetadata(metadata.getColumnName(column), metadata.getColumnType(column),
                 IndexType.NONE, 0, isSymbolTableStatic, null);

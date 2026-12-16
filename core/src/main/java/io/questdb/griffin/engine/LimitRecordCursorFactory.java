@@ -659,6 +659,7 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
                 }
             }
         }
+
         long getBoundRows() {
             final long limitRows = rightFunction != null
                     ? (leftArg < 0 || rightArg < 0 ? -1 : Math.max(leftArg, rightArg))
