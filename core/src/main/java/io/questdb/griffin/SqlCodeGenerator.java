@@ -751,6 +751,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private IQueryModel rowIdOrderByModel;
     private int symbolPatternSubQueryDepth;
     private boolean symbolPatternSubQuerySpeculated;
+    // While the models under a LIMIT generate: the model of that LIMIT, as long as every model between the two hands
+    // its rows on one for one, in their order, and null otherwise; see enterTailReadModel(). A join that generates
+    // meanwhile is one whose last rows the LIMIT reads if it is negative, see isTailWindowJoin().
+    private IQueryModel tailReadLimitModel;
+    // The column of the one ORDER BY between the LIMIT of tailReadLimitModel and the model that generates, under the
+    // name that model gives it, or null without an ORDER BY.
+    private CharSequence tailReadOrderByColumn;
+    private int tailReadOrderByDirection;
     private int whereClauseParserDepth;
     // Positive while compilePerWorkerInnerProjectionFunctions() or compileWorkerFiltersConditionally()
     // compiles per-worker clones of thread-unsafe functions or filters. Each clone takes sub-query
@@ -1204,6 +1212,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         final int sharedPrimaryMark = sharedPrimaries.size();
         final int sharedPlaceMark = sharedPlaces.getPlaceCount();
         final int sharedPlaceGateMark = sharedPlaces.getGateCount();
+        final IQueryModel prevTailReadLimitModel = tailReadLimitModel;
         try {
             symbolPatternSubQueryDepth = parserIndex == 0
                     ? 0
@@ -1216,6 +1225,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             } else {
                 hasEntered = generationState.enterRegion(model, expressionNodePool);
             }
+            // a sub-query of an expression hands its rows to the expression, not to a LIMIT around it
+            tailReadLimitModel = null;
             final RecordCursorFactory factory = generateQuery(model, executionContext, true);
             handOverSharedPrimaries(sharedPrimaryMark, sharedPlaceMark, sharedPlaceGateMark);
             return factory;
@@ -1226,6 +1237,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         } finally {
             symbolPatternSubQueryDepth = prevSymbolPatternSubQueryDepth;
             symbolPatternSubQuerySpeculated = prevSymbolPatternSubQuerySpeculated;
+            tailReadLimitModel = prevTailReadLimitModel;
             generationState.exitRegion(hasEntered);
             whereClauseParserDepth--;
             try {
@@ -2494,10 +2506,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     // - a CROSS join returns each row with every row of its table, or no row at all when its table is empty.
     // An INNER join drops the rows that match nothing, as UNNEST drops the rows of an empty or NULL array.
     private static @Nullable TailWindowSource findTailWindowSource(RecordCursorFactory root) {
+        return findTailWindowSource(root, false);
+    }
+
+    // isJoinMaster tells that the root is the master of a hash join yet to be built, which the walk then starts at.
+    private static @Nullable TailWindowSource findTailWindowSource(RecordCursorFactory root, boolean isJoinMaster) {
         RecordCursorFactory current = root;
-        boolean seenJoin = false;
-        boolean seenBlockingOp = false;
-        boolean belowFilterOrJoin = false;
+        boolean seenJoin = isJoinMaster;
+        boolean seenBlockingOp = isJoinMaster;
+        boolean belowFilterOrJoin = isJoinMaster;
         while (current != null) {
             if (current instanceof AbstractRecordCursorFactory arf && arf.isSharedPrimary()) {
                 return null;
@@ -3094,6 +3111,26 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
             default -> false;
         };
+    }
+
+    /**
+     * True for a join that returns its rows in the order of its master's, over the tail of the master
+     * alone as over all of it, so that a negative LIMIT over the join can read the master's tail; see
+     * {@link RecordCursorFactory#getTailWindowBase()}. Of the LT joins, only one without keys does so.
+     */
+    private static boolean isTailWindowJoinModel(IQueryModel joinModel) {
+        return switch (joinModel.getJoinType()) {
+            case IQueryModel.JOIN_INNER, IQueryModel.JOIN_LEFT_OUTER, IQueryModel.JOIN_CROSS,
+                 IQueryModel.JOIN_CROSS_LEFT, IQueryModel.JOIN_ASOF, IQueryModel.JOIN_UNNEST -> true;
+            case IQueryModel.JOIN_LT -> joinModel.getJoinContext() == null || joinModel.getJoinContext().isEmpty();
+            default -> false;
+        };
+    }
+
+    // True for a literal, or operators over literals, such as the -10 that parses as a minus over 10.
+    private static boolean isLiteralArithmetic(@Nullable ExpressionNode node) {
+        return node == null || node.type == ExpressionNode.CONSTANT
+                || (node.type == OPERATION && node.paramCount < 3 && isLiteralArithmetic(node.lhs) && isLiteralArithmetic(node.rhs));
     }
 
     private static boolean isOnNestedChain(IQueryModel chain, IQueryModel model) {
@@ -5452,6 +5489,47 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             return rawResult == PRUNED_SCAN_FILTER_EXPR ? null : rawResult;
         } finally {
             clearScanFilterRewriteStacks();
+        }
+    }
+
+    /**
+     * Follows the rows of a model that starts to generate up to the LIMIT that reads them, if one does: the model's
+     * own, or the one around it, see {@link #tailReadLimitModel}. Projections, filters and joins hand their rows on in
+     * their order, so the LIMIT stays in reach of the models under them. Any other model ends the walk: a GROUP BY, a
+     * window function or a LATEST ON reads every row of its input. An ORDER BY does so too unless the rows already
+     * arrive in its order, which a join can tell once it knows its master, see {@link #isTailWindowJoin}; the walk
+     * carries its column down to there.
+     */
+    private void enterTailReadModel(IQueryModel model) {
+        if (model.getLimitLo() != null) {
+            tailReadLimitModel = model;
+            tailReadOrderByColumn = null;
+        }
+        if (tailReadLimitModel == null) {
+            return;
+        }
+        final int selectModelType = model.getSelectModelType();
+        final boolean isProjection = selectModelType == IQueryModel.SELECT_MODEL_CHOOSE || selectModelType == IQueryModel.SELECT_MODEL_VIRTUAL;
+        if ((!isProjection && selectModelType != IQueryModel.SELECT_MODEL_NONE)
+                || model.getLatestBy().size() > 0
+                || model.getSampleBy() != null
+                || model.getOrderBy().size() > 1
+                || (model.getOrderBy().size() == 1 && tailReadOrderByColumn != null)) {
+            tailReadLimitModel = null;
+            return;
+        }
+        if (model.getOrderBy().size() == 1) {
+            tailReadOrderByColumn = model.getOrderBy().getQuick(0).token;
+            tailReadOrderByDirection = model.getOrderByDirection().getQuick(0);
+        }
+        if (isProjection && tailReadOrderByColumn != null) {
+            // the name that the model under the projection gives the column
+            final QueryColumn column = model.getAliasToColumnMap().get(tailReadOrderByColumn);
+            if (column == null || column.getAst().type != LITERAL) {
+                tailReadLimitModel = null;
+                return;
+            }
+            tailReadOrderByColumn = column.getAst().token;
         }
     }
 
@@ -11305,6 +11383,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             final boolean isHorizonJoinLevel = IQueryModel.isHorizonJoin(model);
             final boolean isMasterReadByRowId = isHorizonJoinLevel
                     || joinModels.getQuick(ordered.getQuick(1)).getJoinType() == IQueryModel.JOIN_SPLICE;
+            // a LIMIT reads the last rows of the level alone, which a hash join of it may take from the tail of its
+            // master, see isTailWindowJoin(); only the choice of the parallel hash join asks
+            final boolean isTailWindowLevel = tailReadLimitModel != null
+                    && executionContext.isParallelHashJoinEnabled()
+                    && isTailWindowLimit(tailReadLimitModel, executionContext);
             int lastNonDowngradedNullingExecPos = -1;
             // Upstream conditional scan filters on operands 0..i-1 tracked across the join level.
             // Surviving guards live in `nullExtProbeState` (owned by `master`). Pruned conditional
@@ -11433,6 +11516,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     final int slaveSharedPlaceMark = sharedPlaces.getPlaceCount();
                     final IQueryModel previousRowIdOrderByModel = rowIdOrderByModel;
                     final boolean previousRowIdOrderByFrameReaderAbove = isRowIdOrderByFrameReaderAbove;
+                    final IQueryModel previousTailReadLimitModel = tailReadLimitModel;
                     if (slaveModel.getJoinType() == IQueryModel.JOIN_HORIZON) {
                         horizonJoinSlaveModel = slaveModel;
                         while (horizonJoinSlaveModel.getNestedModel() != null) {
@@ -11470,6 +11554,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         lastCondScanPlanFactory = null;
                         lastCondScanNeedsNullExtPrune = false;
                         lastCondScanThrowingOnly = false;
+                        if (i > 0) {
+                            // a join reads its slave whole, whichever of its rows a LIMIT reads
+                            tailReadLimitModel = null;
+                        }
                         try {
                             slaveToFree = generateQuery(slaveModel, executionContext, index > 0);
                             slaveCondScanOutcome = lastCondScanOutcome;
@@ -11556,6 +11644,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         horizonJoinSlaveModel = previousHorizonSlaveModel;
                         rowIdOrderByModel = previousRowIdOrderByModel;
                         isRowIdOrderByFrameReaderAbove = previousRowIdOrderByFrameReaderAbove;
+                        tailReadLimitModel = previousTailReadLimitModel;
                     }
 
                     // The const where clause of the first model filters the whole level, see below. That of a later
@@ -12854,8 +12943,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 }
 
                                 // An implied-key outer join drops unmatched non-null-key rows; the parallel hash
-                                // join applies ordinary outer-join NULL extension, so keep the ordinary plan.
-                                HashJoinGroupByKeys parallelHashJoinKeys = physicalImpliedKey ? null : getParallelHashJoinKeys(
+                                // join applies ordinary outer-join NULL extension, so keep the ordinary plan. A
+                                // negative LIMIT reads the tail of the first table alone through the ordinary
+                                // plan, where the parallel hash join would join every row of it.
+                                final boolean isOrdinaryJoinKept = physicalImpliedKey
+                                        || (isTailWindowLevel && pendingParallelJoinSpec == null && isTailWindowJoin(joinModels, ordered, i, master, joinMetadata));
+                                HashJoinGroupByKeys parallelHashJoinKeys = isOrdinaryJoinKept ? null : getParallelHashJoinKeys(
                                         model,
                                         master,
                                         pendingParallelJoinSpec,
@@ -15658,11 +15751,18 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     private RecordCursorFactory generateQuery(IQueryModel model, SqlExecutionContext executionContext, boolean processJoins) throws SqlException {
-        final RecordCursorFactory factory = generateQuery0(model, executionContext, processJoins);
-        if (model.getUnionModel() != null) {
-            return generateSetFactory(model, factory, executionContext, null);
+        if (model.getUnionModel() == null) {
+            return generateQuery0(model, executionContext, processJoins);
         }
-        return factory;
+        // the last rows of a set operation are not the last rows of each of its branches
+        final IQueryModel previousTailReadLimitModel = tailReadLimitModel;
+        tailReadLimitModel = null;
+        try {
+            final RecordCursorFactory factory = generateQuery0(model, executionContext, processJoins);
+            return generateSetFactory(model, factory, executionContext, null);
+        } finally {
+            tailReadLimitModel = previousTailReadLimitModel;
+        }
     }
 
     // Builds a place that reads a shared model: a QueryModelWrapper, or the model itself, which holds the primary as
@@ -15708,9 +15808,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
     private RecordCursorFactory generateSharedSource(IQueryModel model, SqlExecutionContext executionContext, boolean processJoins) throws SqlException {
         final boolean hasEntered = generationState.enterRegion(model, expressionNodePool);
+        // every place that reads the shared model reads its rows, not only the place under the LIMIT
+        final IQueryModel previousTailReadLimitModel = tailReadLimitModel;
+        tailReadLimitModel = null;
         try {
             return generateQuery0Inner(model, executionContext, processJoins);
         } finally {
+            tailReadLimitModel = previousTailReadLimitModel;
             generationState.exitRegion(hasEntered);
         }
     }
@@ -15727,7 +15831,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 : -1;
         final IQueryModel savedOrderByModel = lastSeenOrderByModel;
         final boolean wasLatestByInput = isLatestByInput;
+        final IQueryModel previousTailReadLimitModel = tailReadLimitModel;
+        final CharSequence previousTailReadOrderByColumn = tailReadOrderByColumn;
+        final int previousTailReadOrderByDirection = tailReadOrderByDirection;
         try {
+            enterTailReadModel(model);
             final ObjList<ExpressionNode> orderBy = model.getOrderBy();
             if (orderBy != null && orderBy.size() > 0) {
                 lastSeenOrderByModel = model;
@@ -15757,6 +15865,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
             lastSeenOrderByModel = savedOrderByModel;
             isLatestByInput = wasLatestByInput;
+            tailReadLimitModel = previousTailReadLimitModel;
+            tailReadOrderByColumn = previousTailReadOrderByColumn;
+            tailReadOrderByDirection = previousTailReadOrderByDirection;
             if (pushed) {
                 executionContext.popTimestampRequiredFlag();
             }
@@ -21835,6 +21946,55 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 && writeSymbolAsStringA.get(slaveColIndex);
     }
 
+    /**
+     * True when a negative LIMIT over the hash join about to be built, the i-th of its level, reads the tail of the
+     * join's master alone through the ordinary plan: {@link LimitRecordCursorFactory} then steps back through the
+     * frames of the first table and joins those that hold the LIMIT's rows, however large the table is. The caller
+     * checked the LIMIT and the models under it, see {@link #isTailWindowLimit(IQueryModel, SqlExecutionContext)}. What
+     * is left to check is the master, as {@link #findTailWindowSource(RecordCursorFactory)} does, the joins of the level
+     * after this one, and an ORDER BY under the LIMIT, which must ask for the order that the master's scan gives.
+     */
+    private boolean isTailWindowJoin(
+            ObjList<IQueryModel> joinModels,
+            IntList ordered,
+            int i,
+            RecordCursorFactory master,
+            RecordMetadata joinMetadata
+    ) {
+        if (findTailWindowSource(master, true) == null) {
+            return false;
+        }
+        for (int k = i + 1, n = ordered.size(); k < n; k++) {
+            if (!isTailWindowJoinModel(joinModels.getQuick(ordered.getQuick(k)))) {
+                return false;
+            }
+        }
+        if (tailReadOrderByColumn == null) {
+            return true;
+        }
+        // the master's columns lead the join's
+        final int timestampIndex = master.getMetadata().getTimestampIndex();
+        return timestampIndex > -1
+                && SqlUtil.getColumnIndexQuiet(joinMetadata, tailReadOrderByColumn) == timestampIndex
+                && directionMatchesScan(tailReadOrderByDirection, master.getScanDirection());
+    }
+
+    /**
+     * True for a model whose LIMIT every execution reads the tail of its input for, if the input allows it, see
+     * {@link LimitRecordCursorFactory#isTailWindowLimit(long, long, long)}. False for a LIMIT that may change between
+     * executions, such as a bind variable's, and for one that does not compile, which generateLimit() reports.
+     */
+    private boolean isTailWindowLimit(IQueryModel model, SqlExecutionContext executionContext) {
+        final long lo = toConstantLimit(model.getLimitLo(), executionContext);
+        if (lo >= 0 || lo == Numbers.LONG_NULL) {
+            return false;
+        }
+        final long hi = model.getLimitHi() != null ? toConstantLimit(model.getLimitHi(), executionContext) : 0;
+        // the factory puts two negative bounds in order, so LIMIT -3, -10 reads as LIMIT -10, -3
+        return hi != Numbers.LONG_NULL
+                && LimitRecordCursorFactory.isTailWindowLimit(Math.min(lo, hi), Math.max(lo, hi), configuration.getSqlMaxNegativeLimit());
+    }
+
     private int lookupColumnIndex(ExpressionNode colNode, RecordMetadata metadata) throws SqlException {
         final CharSequence columnName = colNode.token;
         int columnIndex = SqlUtil.getColumnIndexQuiet(metadata, columnName);
@@ -22850,6 +23010,20 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             Misc.free(buildInput, th);
             Misc.free(stage, th);
             throw th;
+        }
+    }
+
+    // The value of a LIMIT expression of literals alone, such as -10, else NULL. Unlike toLimitFunction(), leaves the
+    // expression to generateLimit(), which compiles it and reports its errors. Any other expression stays uncompiled
+    // here: compiling a bind variable without a type gives it one, and generateLimit() has to give it the LIMIT's.
+    private long toConstantLimit(ExpressionNode limit, SqlExecutionContext executionContext) {
+        if (!isLiteralArithmetic(limit)) {
+            return Numbers.LONG_NULL;
+        }
+        try (Function function = functionParser.parseFunction(limit, EmptyRecordMetadata.INSTANCE, executionContext)) {
+            return function.isConstant() && !limitTypes.excludes(function.getType()) ? function.getLong(null) : Numbers.LONG_NULL;
+        } catch (SqlException | ImplicitCastException e) {
+            return Numbers.LONG_NULL;
         }
     }
 

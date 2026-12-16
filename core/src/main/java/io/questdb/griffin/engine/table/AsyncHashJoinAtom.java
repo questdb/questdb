@@ -988,6 +988,19 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
     }
 
     /**
+     * True when the build scan of an INNER join knows that it has no rows, see
+     * {@link PageFrameCursor#isKnownEmpty()}, so that the join returns none. Reads no frame.
+     */
+    boolean isInnerBuildKnownEmpty() {
+        for (int k = 0, n = executionStages.size(); k < n; k++) {
+            if (!specs.getQuick(k).isOuter() && executionStages.getQuick(k).isBuildKnownEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Copies each stage's payload columns when the probe is large enough to repay the copy, which
      * the consumer then reads for the joined rows, and the workers for the stages' filters and, in a
      * swapped execution, for the later stages' keys. A count-only build skips non-enumerated stages

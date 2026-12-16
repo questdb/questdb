@@ -724,6 +724,11 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
         }
 
         @Override
+        public boolean isKnownEmpty() {
+            return baseCursor.isKnownEmpty();
+        }
+
+        @Override
         public SymbolTable newSymbolTable(int columnIndex) {
             return baseCursor.newSymbolTable(columnCrossIndex.getQuick(columnIndex));
         }

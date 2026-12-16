@@ -32,7 +32,6 @@ import io.questdb.cairo.sql.TailWindowSource;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
-import io.questdb.std.Numbers;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -224,11 +223,7 @@ final class TailWindowDriver implements QuietCloseable {
     }
 
     boolean shouldUseTailWindow(long lo, long hi) {
-        return lo < 0
-                && lo != Numbers.LONG_NULL
-                && hi <= 0
-                && lo < hi
-                && -lo <= maxNegativeLimit;
+        return LimitRecordCursorFactory.isTailWindowLimit(lo, hi, maxNegativeLimit);
     }
 
     /**

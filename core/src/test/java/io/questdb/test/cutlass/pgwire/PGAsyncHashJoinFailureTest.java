@@ -168,6 +168,9 @@ public class PGAsyncHashJoinFailureTest extends BasePGTest {
     @Override
     @Before
     public void setUp() {
+        // A negative LIMIT that can read the tail of the first table alone keeps the serial join. These
+        // tests run negative LIMITs over the parallel join, as a bind variable's does, so rule that out.
+        setProperty(PropertyKey.CAIRO_SQL_MAX_NEGATIVE_LIMIT, 0);
         // Frames of 16 to 64 rows, so that a latch leaves frames, and breaker checks, after it, and a
         // capped task leaves the rest of a frame of duplicate matches to a continuation; builds of
         // 500 rows or more build in rounds of partitions of 64 rows.

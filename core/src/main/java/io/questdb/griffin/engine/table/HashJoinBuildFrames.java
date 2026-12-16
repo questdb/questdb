@@ -566,6 +566,13 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
     }
 
     /**
+     * True when the open build scan knows that it has no rows, see {@link PageFrameCursor#isKnownEmpty()}.
+     */
+    public boolean isKnownEmpty() {
+        return frameCursor.isKnownEmpty();
+    }
+
+    /**
      * True when a frame that {@link #loadFrames()} walked for the open execution is a Parquet
      * frame. Each probe reader decodes the Parquet row groups that its matches land on into its own
      * share of the decode cache, while a payload copy decodes each row group once.

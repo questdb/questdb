@@ -398,6 +398,11 @@ public class RuntimeConstGateRecordCursorFactory extends AbstractRecordCursorFac
         }
 
         @Override
+        public boolean isKnownEmpty() {
+            return true;
+        }
+
+        @Override
         public SymbolTable newSymbolTable(int columnIndex) {
             return baseCursor.newSymbolTable(columnIndex);
         }

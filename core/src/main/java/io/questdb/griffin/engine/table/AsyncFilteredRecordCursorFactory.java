@@ -457,7 +457,7 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
 
     @Override
     public boolean supportsFilterStealing() {
-        return limitLoFunction == null;
+        return limitLoFunction == null && fanOutLimitFunction == null;
     }
 
     @Override

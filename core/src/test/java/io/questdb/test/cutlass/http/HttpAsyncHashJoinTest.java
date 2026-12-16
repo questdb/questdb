@@ -417,6 +417,13 @@ public class HttpAsyncHashJoinTest extends AbstractTest {
     // given cap of tuples per probe task, 0 for the default.
     private static DefaultTestCairoConfiguration newConfiguration(boolean isParallel, int taskOutputMaxRows) {
         return new DefaultTestCairoConfiguration(root) {
+            // A negative LIMIT that can read the tail of the first table alone keeps the serial join. These
+            // tests run negative LIMITs over the parallel join, as a bind variable's does, so rule that out.
+            @Override
+            public int getSqlMaxNegativeLimit() {
+                return 0;
+            }
+
             @Override
             public int getSqlPageFrameMaxRows() {
                 return 64;

@@ -1,0 +1,364 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.test.griffin;
+
+import io.questdb.PropertyKey;
+import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlException;
+import io.questdb.std.str.StringSink;
+import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
+import org.junit.Before;
+import org.junit.Test;
+
+import static io.questdb.test.griffin.ParallelHashJoinTestUtils.*;
+
+/**
+ * The choice between the ordinary hash join and the parallel one under a negative LIMIT. The ordinary
+ * plan reads the tail of the first table alone, its tail window, where the parallel hash join would
+ * join every row of the table, so a constant negative LIMIT that the tail serves keeps the ordinary
+ * plan. Every other LIMIT keeps the parallel hash join. The expected rows are the last lines of the
+ * same query without its LIMIT.
+ */
+public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
+    private static final String INNER = "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k";
+    private static final String LEFT = "SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k";
+
+    @Override
+    @Before
+    public void setUp() {
+        super.setUp();
+        sqlExecutionContext.setParallelHashJoinEnabled(true);
+    }
+
+    @Test
+    public void testBindVariableLimitKeepsTheParallelJoin() throws Exception {
+        // One compiled query serves every value of the variable, and a positive LIMIT reads no tail.
+        assertMemoryLeak(() -> {
+            createTables();
+            final String[] all = lines(INNER);
+            bindVariableService.clear();
+            bindVariableService.setLong(0, -3);
+            try (RecordCursorFactory factory = select(INNER + " LIMIT $1")) {
+                Assert.assertNotNull(find(factory));
+                for (int lo : new int[]{-3, 4, -10, 0, -3}) {
+                    bindVariableService.setLong(0, lo);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        final String expected = lo < 0 ? slice(all, all.length + lo, all.length) : slice(all, 0, lo);
+                        TestUtils.assertEquals(expected, print(cursor, factory));
+                    }
+                }
+            }
+            // an expression over the variable, whose value the compilation knows no better
+            bindVariableService.clear();
+            bindVariableService.setLong(0, 3);
+            for (String limit : new String[]{"-$1", "-6 + $1", "-3, $1 - 3"}) {
+                try (RecordCursorFactory factory = select(INNER + " LIMIT " + limit); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertNotNull(limit, find(factory));
+                    TestUtils.assertEquals(limit, slice(all, all.length - 3, all.length), print(cursor, factory));
+                }
+            }
+            bindVariableService.clear();
+        });
+    }
+
+    @Test
+    public void testFanOutLimitOfAScanBelowTheJoin() throws Exception {
+        // The LIMIT counts the rows that UNNEST makes of each row of the filtered scan, which reads back from
+        // its end until it has enough of them. A parallel join would take the filter over and drop that LIMIT,
+        // so a join over such a scan keeps the ordinary plan.
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("CREATE TABLE ta (id INT, k INT, x INT, s STRING, arr DOUBLE[], ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO ta SELECT x::INT, (x % 13)::INT, (x % 7)::INT, 'n' || x, ARRAY[x::DOUBLE, (x + 1)::DOUBLE], (x * 3_600_000_000)::TIMESTAMP FROM long_sequence(100)");
+            try {
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    for (String filter : new String[]{"ta.x > 1", "ta.x > 1 AND ta.s ~ '^n'"}) {
+                        final String sql = "SELECT ta.id, a.v, w.k FROM ta LEFT JOIN w ON w.k = ta.id CROSS JOIN UNNEST(ta.arr) a(v) WHERE " + filter;
+                        final String[] all = lines(sql);
+                        assertOrdinaryPlan(sql + " LIMIT -3", sqlExecutionContext);
+                        assertQuery(sql + " LIMIT -3").noLeakCheck().assertsPlanContaining("fan-out limit: 3");
+                        TestUtils.assertEquals(sql, slice(all, all.length - 3, all.length), read(sql + " LIMIT -3"));
+                        bindVariableService.clear();
+                        bindVariableService.setLong(0, -5);
+                        TestUtils.assertEquals(sql, slice(all, all.length - 5, all.length), read(sql + " LIMIT $1"));
+                        bindVariableService.clear();
+                        // no LIMIT, no fan-out limit
+                        assertParallelHashJoin(sql, sqlExecutionContext);
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+            }
+        });
+    }
+
+    @Test
+    public void testLimitAtTheMaximumNegativeLimit() throws Exception {
+        // A tail window collects at most cairo.sql.max.negative.limit rows.
+        setProperty(PropertyKey.CAIRO_SQL_MAX_NEGATIVE_LIMIT, 5);
+        assertMemoryLeak(() -> {
+            createTables();
+            for (String sql : new String[]{INNER, LEFT}) {
+                assertReadsTail(sql, -4, 0);
+                assertReadsTail(sql, -5, 0);
+                assertReadsTail(sql, -5, -4);
+                assertKeepsParallel(sql, -6, 0);
+                assertKeepsParallel(sql, -6, -4);
+            }
+        });
+    }
+
+    @Test
+    public void testMalformedLimitsFailAsWithTheOrdinaryPlan() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            for (String limit : new String[]{"'abc'", "x", "true", "NULL", "NULL, -3", "-3, 5", "-3, 'abc'", "-", "-'abc'", "-3, -'abc'"}) {
+                final String sql = INNER + " LIMIT " + limit;
+                sqlExecutionContext.setParallelHashJoinEnabled(false);
+                final String expected = failure(sql);
+                sqlExecutionContext.setParallelHashJoinEnabled(true);
+                Assert.assertEquals(sql, expected, failure(sql));
+            }
+        });
+    }
+
+    @Test
+    public void testNegativeLimitPlans() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            assertQuery(INNER + " LIMIT -3")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
+                              tail-window: true
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: w.k=t.k
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: w
+                            """);
+            assertQuery(LEFT + " LIMIT 3")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Async Hash Join workers:", "Frame forward scan on: t");
+        });
+    }
+
+    @Test
+    public void testNegativeLimitsThatNeedEveryRow() throws Exception {
+        // A sort, an aggregate, a window function or a join that loses the first table's order reads every
+        // row before the LIMIT does, and an ORDER BY in the scan's order alone does not.
+        assertMemoryLeak(() -> {
+            createTables();
+            for (String sql : new String[]{
+                    INNER + " ORDER BY t.id DESC, w.k",
+                    INNER + " ORDER BY t.ts, t.id",
+                    INNER + " ORDER BY w.ts, t.ts",
+                    "SELECT DISTINCT t.id, w.k FROM t JOIN w ON t.k = w.k ORDER BY t.id, w.k",
+                    "SELECT t.id, row_number() OVER () r FROM t JOIN w ON t.k = w.k",
+                    "SELECT t.x, w.k, count() n FROM t JOIN w ON t.k = w.k AND t.id + w.k > 0 ORDER BY t.x, w.k",
+                    "SELECT t.id, w.k, u.k uk FROM t LEFT JOIN w ON t.k = w.k RIGHT JOIN u ON t.k = u.k",
+                    "SELECT t.id, w.k, u.k uk FROM t LEFT JOIN w ON t.k = w.k FULL JOIN u ON t.k = u.k",
+                    "SELECT t.id, w.k, w2.k k2 FROM t LEFT JOIN w ON t.k = w.k LT JOIN w w2 ON t.k = w2.k",
+                    INNER + " UNION ALL SELECT id, k FROM t",
+                    "SELECT id, k FROM t UNION ALL " + INNER,
+                    "SELECT * FROM (" + INNER + " LIMIT 100)",
+                    INNER + " ORDER BY t.id",
+                    "SELECT t.id + 1 y, w.k FROM t JOIN w ON t.k = w.k ORDER BY y, k",
+                    "SELECT -t.id y FROM t JOIN w ON t.k = w.k ORDER BY y",
+                    // the first table has no order of its own
+                    "SELECT n.id, w.k FROM n JOIN w ON n.k = w.k ORDER BY n.id",
+                    "SELECT t.ts, sum(w.k) s FROM t JOIN w ON t.k = w.k AND t.id + w.k > 0 SAMPLE BY 1d FILL(LINEAR)",
+                    // the lateral join reads the sub-query a second time, for the keys of its rows
+                    "SELECT j.id, j.k, l.n FROM (" + INNER + ") j LEFT JOIN LATERAL (SELECT count() n FROM u WHERE u.k = j.k) l",
+                    "SELECT u.k, j.id FROM u LEFT JOIN (" + LEFT + ") j ON j.k = u.k",
+                    "WITH j AS (" + INNER + ") SELECT a.id, b.k FROM j a JOIN j b ON a.id = b.id",
+            }) {
+                assertKeepsParallel(sql, -3, 0);
+                assertKeepsParallel(sql, -7, -2);
+            }
+        });
+    }
+
+    @Test
+    public void testNegativeLimitsThatReadTheTail() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("CREATE VIEW v AS (" + INNER + ")");
+            for (String sql : new String[]{
+                    INNER,
+                    LEFT,
+                    INNER + " WHERE t.x > 1",
+                    "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k AND t.x + w.k > 5",
+                    "SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k AND w.k > t.x",
+                    LEFT + " WHERE t.x > 1 AND w.k > 5",
+                    "SELECT t.id, w.k FROM t JOIN (SELECT * FROM w WHERE k > 3) w ON t.k = w.k",
+                    "SELECT t.id, w.k FROM (SELECT * FROM t WHERE ts > '1970-01-05') t JOIN w ON t.k = w.k",
+                    "SELECT t.id + 1 y, w.k FROM t JOIN w ON t.k = w.k",
+                    INNER + " ORDER BY t.ts",
+                    INNER + " ORDER BY t.ts DESC",
+                    INNER + " WHERE t.x > 1 ORDER BY t.ts DESC",
+                    "SELECT * FROM (SELECT t.ts, t.id, w.k FROM t JOIN w ON t.k = w.k ORDER BY t.ts) ORDER BY ts",
+                    "SELECT n.id, w.k FROM n JOIN w ON n.k = w.k",
+                    "SELECT t.ts z, t.id + 1 y, w.k FROM t LEFT JOIN w ON t.k = w.k ORDER BY z",
+                    "SELECT * FROM (SELECT t.ts, t.id, w.k FROM t JOIN w ON t.k = w.k) ORDER BY ts",
+                    "SELECT * FROM (" + INNER + ") WHERE id > 2",
+                    "WITH j AS (" + INNER + ") SELECT * FROM j",
+                    "SELECT * FROM v",
+                    "SELECT t.id, w.k, u.k uk FROM t JOIN w ON t.k = w.k JOIN u ON t.k = u.k",
+                    "SELECT t.id, w.k, u.k uk FROM t LEFT JOIN w ON t.k = w.k LEFT JOIN u ON t.k = u.k",
+                    "SELECT t.id, w.k, q.v FROM t LEFT JOIN w ON t.k = w.k ASOF JOIN q",
+                    "SELECT t.id, w.k, q.v FROM t LEFT JOIN w ON t.k = w.k LT JOIN q",
+                    "SELECT t.id, w.k, u.k uk FROM t LEFT JOIN w ON t.k = w.k CROSS JOIN u",
+                    "SELECT t.id, w.k, q.v FROM t ASOF JOIN q JOIN w ON t.k = w.k",
+                    "SELECT a.id, a.k, u.k uk FROM (" + INNER + ") a JOIN u ON a.k = u.k",
+            }) {
+                assertReadsTail(sql, -1, 0);
+                assertReadsTail(sql, -3, 0);
+                assertReadsTail(sql, -7, -2);
+            }
+        });
+    }
+
+    @Test
+    public void testNegativeLimitsWithOtherBounds() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // The factory puts two negative bounds in order, and folds the literals of a bound.
+            for (String limit : new String[]{"-7, -2", "-2, -7", "-(5 + 2), 1 - 3"}) {
+                final String[] all = lines(INNER);
+                assertReadsTail(INNER + " LIMIT " + limit, slice(all, all.length - 7, all.length - 2));
+            }
+            // These skip a number of rows from the first one, or take no row from the last one.
+            for (String limit : new String[]{"3", "2, -3", "0, -1", "-3, -3", "-20_000"}) {
+                assertParallelHashJoin(INNER + " LIMIT " + limit, sqlExecutionContext);
+            }
+        });
+    }
+
+    private void assertKeepsParallel(String sql, int lo, int hi) throws Exception {
+        final String limited = sql + limit(lo, hi);
+        assertParallelHashJoin(limited, sqlExecutionContext);
+        final String[] all = lines(sql);
+        TestUtils.assertEquals(limited, slice(all, all.length + lo, all.length + hi), read(limited));
+    }
+
+    private void assertReadsTail(String sql, int lo, int hi) throws Exception {
+        final String[] all = lines(sql);
+        assertReadsTail(sql + limit(lo, hi), slice(all, all.length + lo, all.length + hi));
+    }
+
+    private void assertReadsTail(String limited, String expected) throws Exception {
+        assertOrdinaryPlan(limited, sqlExecutionContext);
+        try (RecordCursorFactory factory = select(limited)) {
+            // A second execution reads the same tail.
+            for (int i = 0; i < 2; i++) {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    TestUtils.assertContains(plan(factory, sqlExecutionContext), "tail-window: true");
+                    TestUtils.assertEquals(limited, expected, print(cursor, factory));
+                }
+            }
+        }
+    }
+
+    // t has 500 rows, more than w and u, so that no INNER join swaps its inputs.
+    private void createTables() throws SqlException {
+        execute("CREATE TABLE t (id INT, k INT, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE w (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE q (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE u (k INT)");
+        execute("CREATE TABLE n (id INT, k INT)");
+        execute("INSERT INTO n SELECT x::INT, (x % 13)::INT FROM long_sequence(100)");
+        // k is NULL in every 11th row, and has no match in w where it is 0
+        execute("INSERT INTO t SELECT x::INT, CASE WHEN x % 11 = 0 THEN NULL ELSE (x % 13)::INT END, (x % 7)::INT, (x * 3_600_000_000)::TIMESTAMP FROM long_sequence(500)");
+        // two rows of each of ten keys, and a NULL key
+        execute("INSERT INTO w SELECT (1 + x % 10)::INT, x::TIMESTAMP FROM long_sequence(20)");
+        execute("INSERT INTO w VALUES (NULL, 21::TIMESTAMP)");
+        execute("INSERT INTO q SELECT (x % 3)::INT, (x * 7_200_000_000)::TIMESTAMP FROM long_sequence(250)");
+        execute("INSERT INTO u SELECT x::INT FROM long_sequence(12)");
+    }
+
+    // The position and message of the error that the query fails with, in its compilation or execution.
+    private String failure(String sql) {
+        try {
+            read(sql);
+        } catch (SqlException e) {
+            return e.getPosition() + ": " + e.getFlyweightMessage();
+        } catch (ImplicitCastException e) {
+            return e.getPosition() + ": " + e.getFlyweightMessage();
+        }
+        Assert.fail("expected the query to fail: " + sql);
+        return null;
+    }
+
+    private String limit(int lo, int hi) {
+        return " LIMIT " + lo + (hi == 0 ? "" : ", " + hi);
+    }
+
+    // The rows of the ordinary plan.
+    private String[] lines(String sql) throws SqlException {
+        sqlExecutionContext.setParallelHashJoinEnabled(false);
+        try {
+            final String[] lines = read(sql).split("\n");
+            Assert.assertTrue(sql, lines.length > 10);
+            return lines;
+        } finally {
+            sqlExecutionContext.setParallelHashJoinEnabled(true);
+        }
+    }
+
+    private String print(RecordCursor cursor, RecordCursorFactory factory) {
+        final StringSink rows = new StringSink();
+        while (cursor.hasNext()) {
+            CursorPrinter.println(cursor.getRecord(), factory.getMetadata(), rows);
+        }
+        return rows.toString();
+    }
+
+    private String read(String sql) throws SqlException {
+        try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            return print(cursor, factory);
+        }
+    }
+
+    private String slice(String[] lines, int lo, int hi) {
+        final StringSink rows = new StringSink();
+        for (int i = lo; i < hi; i++) {
+            rows.put(lines[i]).put('\n');
+        }
+        return rows.toString();
+    }
+}

@@ -113,6 +113,9 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
     @Override
     @Before
     public void setUp() {
+        // A negative LIMIT that can read the tail of the first table alone keeps the serial join. These
+        // tests run negative LIMITs over the parallel join, as a bind variable's does, so rule that out.
+        setProperty(PropertyKey.CAIRO_SQL_MAX_NEGATIVE_LIMIT, 0);
         super.setUp();
         sqlExecutionContext.setParallelHashJoinEnabled(true);
         // The default dispatch limit follows the host's query workers, two on a two-core host, so

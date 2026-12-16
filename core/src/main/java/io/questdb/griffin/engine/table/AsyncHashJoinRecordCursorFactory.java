@@ -84,7 +84,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * of a cached factory decides again, from the sizes of its own open scans.
  * <p>
  * A LIMIT that bounds the rows that its query reads of the join gives the join that LIMIT, see
- * {@link #ofLimit}: the LIMIT of the join's own query, and one that reaches the join through
+ * {@link #setLimitRows}: the LIMIT of the join's own query, and one that reaches the join through
  * projections, sub-queries and CTEs, the master side of ASOF and LT joins, the branches of a UNION
  * ALL and runtime-constant filters. An execution under a LIMIT that reads at most so many rows, a
  * positive {@code LIMIT n} or a {@code LIMIT lo, hi} of no negative bound, first joins only the
@@ -281,9 +281,12 @@ public final class AsyncHashJoinRecordCursorFactory extends AbstractRecordCursor
                     && isLeftInputSmaller(leftInput.getSerialSize(leftCursor), rightInput.getSerialSize(rightCursor));
             final HashJoinInput probeInput = isSwapped ? rightInput : leftInput;
             final PageFrameCursor probeCursor = atom.ofOrientation(isSwapped);
+            final boolean isProbeKnownEmpty = probeCursor.isKnownEmpty();
             // The sequence owns the probe scan from here on, whether this returns or throws.
             frameSequence.of(probeCursor, probeInput.getMetadata(), executionContext, null);
-            cursor.of(frameSequence, buildRounds, circuitBreaker, limitRows, isFirstReadLimited);
+            // Without a probe row, or a build row of an INNER join, the join returns no row.
+            final boolean isKnownEmpty = isProbeKnownEmpty || atom.isInnerBuildKnownEmpty();
+            cursor.of(frameSequence, buildRounds, circuitBreaker, limitRows, isFirstReadLimited, isKnownEmpty);
             return cursor;
         } catch (Throwable th) {
             Misc.free(cursor, th);

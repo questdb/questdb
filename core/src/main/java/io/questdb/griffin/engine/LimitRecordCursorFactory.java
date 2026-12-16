@@ -92,6 +92,20 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
                 : null;
     }
 
+    /**
+     * True for a LIMIT whose rows {@link TailWindowDriver} finds by reading the tail of the base alone.
+     *
+     * @param hi               the upper bound, 0 for a LIMIT without one
+     * @param maxNegativeLimit the most rows that the driver collects
+     */
+    public static boolean isTailWindowLimit(long lo, long hi, long maxNegativeLimit) {
+        return lo < 0
+                && lo != Numbers.LONG_NULL
+                && hi <= 0
+                && lo < hi
+                && -lo <= maxNegativeLimit;
+    }
+
     public static long resolveLo(long lo, long hi, int position) throws SqlException {
         if (lo == Numbers.LONG_NULL && hi != Numbers.LONG_NULL) {
             return 0;

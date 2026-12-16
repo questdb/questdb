@@ -147,6 +147,16 @@ public interface PageFrameCursor extends QuietCloseable, SymbolTableSource {
     boolean isExternal();
 
     /**
+     * Returns whether the cursor knows, without opening a frame, that it has no rows in this
+     * execution, such as the cursor of a gate whose runtime constant is false. A parent can then skip
+     * work for the rows, such as building a hash table; see {@link RecordCursor#isKnownEmpty()}. The
+     * answer stays the same for the execution. False does not mean that the cursor has rows.
+     */
+    default boolean isKnownEmpty() {
+        return false;
+    }
+
+    /**
      * Fetches the next page frame without skipping any rows.
      * <p>
      * This is a convenience method equivalent to calling {@link #next(long)} with a skip target of 0.

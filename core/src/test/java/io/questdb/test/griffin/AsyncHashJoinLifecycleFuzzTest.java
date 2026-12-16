@@ -52,6 +52,7 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.griffin.fuzz.CancelAfterChecksCircuitBreaker;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.util.Arrays;
@@ -166,6 +167,15 @@ public class AsyncHashJoinLifecycleFuzzTest extends AbstractCairoTest {
     // The most rows that the run adds to t's seed rows, past which an insert starts t over.
     private static final int T_MAX_ADDED_ROWS = 900;
     private static final int WORKER_COUNT = 4;
+
+    @Override
+    @Before
+    public void setUp() {
+        // A negative LIMIT that can read the tail of the first table alone keeps the serial join. These
+        // tests run negative LIMITs over the parallel join, as a bind variable's does, so rule that out.
+        setProperty(PropertyKey.CAIRO_SQL_MAX_NEGATIVE_LIMIT, 0);
+        super.setUp();
+    }
 
     @Test
     public void testLifecycleOnFiberWorkers() throws Exception {

@@ -51,6 +51,7 @@ import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -80,6 +81,15 @@ public class AsyncHashJoinConcurrentTest extends AbstractCairoTest {
     private static final String STAGE = HashJoinBuildStage.class.getName();
     private static final StackWalker STACK_WALKER = StackWalker.getInstance();
     private static final int WORKER_COUNT = 4;
+
+    @Override
+    @Before
+    public void setUp() {
+        // A negative LIMIT that can read the tail of the first table alone keeps the serial join. These
+        // tests run negative LIMITs over the parallel join, as a bind variable's does, so rule that out.
+        setProperty(PropertyKey.CAIRO_SQL_MAX_NEGATIVE_LIMIT, 0);
+        super.setUp();
+    }
 
     @After
     public void resetLatchedCounter() {

@@ -829,12 +829,17 @@ public class JoinReorderCompileTimeTest extends AbstractCairoTest {
                                           condition: t0.a=t4.a
                                             Hash Join Light
                                               condition: t4.c=t2.c
-                                                Hash Join Light
-                                                  condition: t2.k=t1.k
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: t1
-                                                    Hash
+                                                Async Hash Join workers: 1
+                                                  stages: 1
+                                                    Probe
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: t1
+                                                    Build
+                                                      joinType: inner
+                                                      condition: t2.k=t1.k
+                                                      inputSwap: when the left input is smaller
+                                                      buildPayload: copied when the probe is large enough
                                                         PageFrame
                                                             Row forward scan
                                                             Frame forward scan on: t2

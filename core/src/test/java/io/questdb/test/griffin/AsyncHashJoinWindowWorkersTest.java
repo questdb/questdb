@@ -48,6 +48,7 @@ import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.util.concurrent.TimeUnit;
@@ -83,6 +84,15 @@ public class AsyncHashJoinWindowWorkersTest extends AbstractCairoTest {
     // partition's frame f.
     private static final String WALK_T = "SELECT t.v, d.w FROM t LEFT JOIN d ON t.k = d.k AND d.w > t.v";
     private static final int WORKER_COUNT = 4;
+
+    @Override
+    @Before
+    public void setUp() {
+        // A negative LIMIT that can read the tail of the first table alone keeps the serial join. These
+        // tests run negative LIMITs over the parallel join, as a bind variable's does, so rule that out.
+        setProperty(PropertyKey.CAIRO_SQL_MAX_NEGATIVE_LIMIT, 0);
+        super.setUp();
+    }
 
     @Test
     public void testCancelledWithFramesAheadOnFiberWorkers() throws Exception {

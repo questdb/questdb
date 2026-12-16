@@ -103,7 +103,7 @@ import io.questdb.std.Os;
  * a frame's whole task before it reads the frame's first row, and the window holds whole frames.
  * <p>
  * Under a LIMIT that bounds the rows that the cursor's reader reads, which the join takes from its
- * own query or from one over it, see {@link AsyncHashJoinRecordCursorFactory#ofLimit}, the
+ * own query or from one over it, see {@link AsyncHashJoinRecordCursorFactory#setLimitRows}, the
  * cursor first dispatches only the leading frames whose rows reach the LIMIT, if they fit the
  * window, and the task of the last of them joins only as many of its rows as the LIMIT needs; the
  * consumer, if it reads further, continues that frame itself, in chunks that double, before the
@@ -185,6 +185,9 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
     // False once a frame the cursor collected came from a cancelled or failed execution.
     private boolean isAllFramesActive;
     private boolean isBuilt;
+    // True when an input's scan knows that it has no rows, which empties the join: the builds then do
+    // not run, and the cursor reads no frame of any input, as the serial join's does not.
+    private boolean isKnownEmpty;
     private boolean isOpen;
     // True when client first-read pagination (rather than a SQL LIMIT) narrowed limitRows.
     private boolean isFirstReadLimited;
@@ -387,6 +390,11 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
     }
 
     @Override
+    public boolean isKnownEmpty() {
+        return isKnownEmpty;
+    }
+
+    @Override
     public SymbolTable newSymbolTable(int columnIndex) {
         return atom.getJoinedSymbols().newSymbolTable(columnIndex);
     }
@@ -430,8 +438,9 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
             // The builds complete on this thread before the first probe task is published, which is
             // what publishes them to the workers.
             // An INNER join whose build has no row returns none, so the execution dispatches no probe
-            // task: with no frame to read, the cursor ends at once.
-            if (atom.build(circuitBreaker, buildRounds)) {
+            // task: with no frame to read, the cursor ends at once. So does a join known to be empty,
+            // which needs no build either.
+            if (!isKnownEmpty && atom.build(circuitBreaker, buildRounds)) {
                 // The builds tell how many matches a probe row meets, which the frames' rows follow,
                 // within the join's own maximum of a probe frame's rows.
                 final long fanOutFrameRowCap = atom.getProbeFrameRowCap();
@@ -866,7 +875,8 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
             UnorderedPageFrameSequence<HashJoinBuildRoundAtom> buildRounds,
             SqlExecutionCircuitBreaker circuitBreaker,
             long limitRows,
-            boolean isFirstReadLimited
+            boolean isFirstReadLimited,
+            boolean isKnownEmpty
     ) {
         this.frameSequence = frameSequence;
         this.buildRounds = buildRounds;
@@ -874,6 +884,7 @@ class AsyncHashJoinRecordCursor implements NoRandomAccessRecordCursor {
         this.circuitBreaker = circuitBreaker;
         this.limitRows = limitRows;
         this.isFirstReadLimited = isFirstReadLimited;
+        this.isKnownEmpty = isKnownEmpty;
         this.firstWindowEnd = -1;
         this.isPayloadCopyDeferred = false;
         // The build binds the translation.

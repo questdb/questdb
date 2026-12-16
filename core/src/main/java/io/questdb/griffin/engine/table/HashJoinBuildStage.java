@@ -729,6 +729,13 @@ public final class HashJoinBuildStage implements Mutable, QuietCloseable {
     }
 
     /**
+     * True when the open build scan knows that it has no rows, see {@link PageFrameCursor#isKnownEmpty()}.
+     */
+    public boolean isBuildKnownEmpty() {
+        return buildFrames.isKnownEmpty();
+    }
+
+    /**
      * The passes that indexed the chain lengths of the stage's builds since it was constructed, at
      * most one per execution, for a count of a parallel hash join's rows; see
      * {@link #indexChainLengths(SqlExecutionCircuitBreaker)}. A test reads it before and after
