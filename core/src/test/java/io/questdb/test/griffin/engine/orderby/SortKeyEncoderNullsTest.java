@@ -104,13 +104,9 @@ public class SortKeyEncoderNullsTest extends AbstractCairoTest {
     public void testDefaultNullOrderMatchesPlainSort() throws Exception {
         assertMemoryLeak(() -> {
             // isDefaultNullOrder() is true exactly when the plain sort in that direction already gives the order of
-            // the placement. DOUBLE and FLOAT are left out: their placements always take the placement byte,
-            // whatever the plain order.
+            // the placement.
             for (int i = 0; i < TYPE_VALUES.length; i++) {
                 final String type = TYPE_VALUES[i][0];
-                if (type.equals("DOUBLE") || type.equals("FLOAT")) {
-                    continue;
-                }
                 final String query = "SELECT id, v FROM " + createTypeTable(i);
                 final int columnType;
                 try (RecordCursorFactory factory = select(query)) {
@@ -213,7 +209,7 @@ public class SortKeyEncoderNullsTest extends AbstractCairoTest {
         // DECIMAL, GEOHASH and TIMESTAMP_NS carry more than the tag in the type.
         final int[] nullLowest = {
                 ColumnType.INT, ColumnType.SYMBOL, ColumnType.VARCHAR, ColumnType.getDecimalType(76, 1),
-                ColumnType.getGeoHashTypeWithBits(5), ColumnType.TIMESTAMP_NANO
+                ColumnType.getGeoHashTypeWithBits(5), ColumnType.TIMESTAMP_NANO, ColumnType.DOUBLE, ColumnType.FLOAT
         };
         for (boolean isDesc : BOOLEANS) {
             for (boolean isNullsFirst : BOOLEANS) {
@@ -224,7 +220,7 @@ public class SortKeyEncoderNullsTest extends AbstractCairoTest {
                             SortKeyEncoder.isDefaultNullOrder(type, isDesc, isNullsFirst)
                     );
                 }
-                for (int type : new int[]{ColumnType.DOUBLE, ColumnType.FLOAT, ColumnType.LONG128}) {
+                for (int type : new int[]{ColumnType.LONG128}) {
                     Assert.assertFalse(
                             ColumnType.nameOf(type) + ' ' + form,
                             SortKeyEncoder.isDefaultNullOrder(type, isDesc, isNullsFirst)

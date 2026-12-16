@@ -322,14 +322,13 @@ public class SortKeyEncoder implements QuietCloseable {
      * gives the order that the plain direction already gives. A placement has no effect
      * on a type that holds no NULL (BOOLEAN, BYTE, SHORT) or only NULL (the NULL type).
      * In the other types NULL sorts as the lowest value, so ASC NULLS FIRST and DESC
-     * NULLS LAST are the default, with two exceptions: the NULL of LONG128 is not its
-     * lowest value, and a placement on DOUBLE or FLOAT always goes through the
-     * placement byte.
+     * NULLS LAST are the default, with one exception: the NULL of LONG128 is not its
+     * lowest value.
      */
     public static boolean isDefaultNullOrder(int columnType, boolean isDesc, boolean isNullsFirst) {
         return switch (ColumnType.tagOf(columnType)) {
             case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.NULL -> true;
-            case ColumnType.DOUBLE, ColumnType.FLOAT, ColumnType.LONG128 -> false;
+            case ColumnType.LONG128 -> false;
             default -> isNullsFirst != isDesc;
         };
     }

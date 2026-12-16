@@ -122,6 +122,14 @@ public class OrderByNullsTest extends AbstractCairoTest {
             execute("CREATE TABLE sh (id INT, v SHORT)");
             assertSamePlan("SELECT * FROM t ORDER BY v NULLS FIRST", "SELECT * FROM t ORDER BY v");
             assertSamePlan("SELECT * FROM t ORDER BY v DESC NULLS LAST LIMIT 3", "SELECT * FROM t ORDER BY v DESC LIMIT 3");
+            execute("CREATE TABLE fl (id INT, d DOUBLE, f FLOAT)");
+            for (String c : new String[]{"d", "f"}) {
+                assertSamePlan("SELECT * FROM fl ORDER BY " + c + " NULLS FIRST", "SELECT * FROM fl ORDER BY " + c);
+                assertSamePlan(
+                        "SELECT * FROM fl ORDER BY " + c + " DESC NULLS LAST LIMIT 3",
+                        "SELECT * FROM fl ORDER BY " + c + " DESC LIMIT 3"
+                );
+            }
             assertSamePlan("SELECT * FROM t ORDER BY ts DESC NULLS LAST LIMIT 2", "SELECT * FROM t ORDER BY ts DESC LIMIT 2");
             assertSamePlan("SELECT * FROM t ORDER BY ts NULLS LAST", "SELECT * FROM t ORDER BY ts");
             assertSamePlan(
@@ -164,12 +172,35 @@ public class OrderByNullsTest extends AbstractCairoTest {
 
     @Test
     public void testFloatPlacementInPlan() throws Exception {
-        // NULL in a DOUBLE is not where any placement puts it without the placement byte, so the plan shows it
+        // A placement that is not the default of the type stays in the plan; a repeated default does not
         assertMemoryLeak(() -> {
             execute("CREATE TABLE dbl (id INT, v DOUBLE)");
             assertQuery("SELECT * FROM dbl ORDER BY v DESC NULLS LAST")
                     .noLeakCheck()
-                    .assertsPlanContaining("keys: [v desc nulls last]");
+                    .assertsPlanContaining("keys: [v desc]");
+            assertQuery("SELECT * FROM dbl ORDER BY v NULLS LAST")
+                    .noLeakCheck()
+                    .assertsPlanContaining("keys: [v nulls last]");
+        });
+    }
+
+    @Test
+    public void testFloatDefaultEqualsWrittenPlacement() throws Exception {
+        // The default and the written placement that repeats it give one order, with stored infinities
+        assertMemoryLeak(() -> {
+            for (String type : new String[]{"DOUBLE", "FLOAT"}) {
+                final String table = "same_" + type;
+                execute("CREATE TABLE " + table + " (id INT, v " + type + ")");
+                execute("INSERT INTO " + table + " VALUES (1, 'Infinity'), (2, NULL), (3, '-Infinity'), (4, 1.5), (5, -1.5)");
+                for (String limit : new String[]{"", " LIMIT 4"}) {
+                    final int n = limit.isEmpty() ? 5 : 4;
+                    final String from = "SELECT id FROM " + table + " ORDER BY ";
+                    assertIds(from + "v, id" + limit, Arrays.copyOf(new int[]{1, 2, 3, 5, 4}, n));
+                    assertIds(from + "v NULLS FIRST, id" + limit, Arrays.copyOf(new int[]{1, 2, 3, 5, 4}, n));
+                    assertIds(from + "v DESC, id" + limit, Arrays.copyOf(new int[]{4, 5, 1, 2, 3}, n));
+                    assertIds(from + "v DESC NULLS LAST, id" + limit, Arrays.copyOf(new int[]{4, 5, 1, 2, 3}, n));
+                }
+            }
         });
     }
 
@@ -209,6 +240,8 @@ public class OrderByNullsTest extends AbstractCairoTest {
                 execute("CREATE TABLE " + table + " (id INT, v " + type + ")");
                 execute("INSERT INTO " + table + " VALUES (1, 'Infinity'), (2, NULL), (3, '-Infinity'), (4, 1.5), (5, -1.5)");
                 assertIds("SELECT id FROM " + table + " ORDER BY v DESC NULLS LAST, id LIMIT 3", 4, 5, 1);
+                assertIds("SELECT id FROM " + table + " ORDER BY v NULLS LAST, id LIMIT 3", 5, 4, 1);
+                assertIds("SELECT id FROM " + table + " ORDER BY v DESC NULLS FIRST, id LIMIT 4", 1, 2, 3, 4);
             }
         });
     }
