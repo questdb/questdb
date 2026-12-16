@@ -756,7 +756,9 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
             // compiles the other conjunct alone, and over a binary arithmetic subtree the round-1
             // rule already declines.
             assertPredicateDeclines("(-c > d) = (c < d)", 7);
-            assertPredicateDeclinesBehindAnd("-c > d AND id > 5", "-c > d", 24);
+            // -c fails on a CHAR that is not a digit, so the JIT compiles no conjunct written after it
+            assertPredicateDeclinesBehindAnd("id > 5 AND -c > d", "-c > d", 24);
+            assertPredicateDeclines("-c > d AND id > 5", 24);
             assertPredicateDeclinesOnEmptyResult("-(c - d) > d");
 
             // A CHAR ordering with no arithmetic keeps compiling.
@@ -791,7 +793,9 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
             assertJitMatchesJava("SELECT id FROM y WHERE -c >= d", false, "id\n0\n1\n2\n3\n5\n");
             assertJitMatchesJava("SELECT id FROM y WHERE -c = -d", false, "id\n2\n5\n");
             assertJitMatchesJava("SELECT id FROM y WHERE (-c > d) = (c < d)", false, "id\n0\n");
-            assertJitDeclinesConjunctOfAnd("SELECT id FROM y WHERE -c > d", "SELECT id FROM y WHERE -c > d AND id > 1", "id\n2\n3\n5\n");
+            assertJitDeclinesConjunctOfAnd("SELECT id FROM y WHERE -c > d", "SELECT id FROM y WHERE id > 1 AND -c > d", "id\n2\n3\n5\n");
+            // -c fails on a CHAR that is not a digit, so the JIT compiles no conjunct written after it
+            assertJitMatchesJava("SELECT id FROM y WHERE -c > d AND id > 1", false, "id\n2\n3\n5\n");
             // The same rows through the fluent battery, with the JIT enabled.
             assertQuery("SELECT id FROM y WHERE c - d < 0")
                     .noLeakCheck()

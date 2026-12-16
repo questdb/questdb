@@ -29,6 +29,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.bind.OuterJoinReduction;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.JoinGraph;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinKind;
@@ -66,13 +67,13 @@ final class WrittenOrderReduction implements OuterJoinReduction {
         final ObjList<BoundExpression> residuals = graph.getResiduals();
         final int last = inputs.size() - 1;
         for (int r = 0, n = residuals.size(); r < n; r++) {
-            if (NullRowEvaluator.mayFailOnColumnValue(residuals.getQuick(r))) {
+            if (Fallibility.mayFailOnColumnValue(residuals.getQuick(r))) {
                 return false;
             }
         }
         for (int i = 1; i <= last; i++) {
             final BoundExpression onResidual = inputs.getQuick(i).getOnResidual();
-            if (onResidual != null && NullRowEvaluator.mayFailOnColumnValue(onResidual)) {
+            if (onResidual != null && Fallibility.mayFailOnColumnValue(onResidual)) {
                 return false;
             }
         }

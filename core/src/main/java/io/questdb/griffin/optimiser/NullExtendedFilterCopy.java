@@ -34,6 +34,7 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.JoinInput;
@@ -146,7 +147,7 @@ final class NullExtendedFilterCopy implements OptimiserPass {
         for (int i = 0, n = call.getArgumentCount(); i < n && result != NOT_COPIED; i++) {
             final BoundExpression argument = call.argumentAt(i);
             int argumentResult = classify(argument);
-            if (argumentResult == INFALLIBLE && !NullRowEvaluator.isArgumentInfallible(call, i)) {
+            if (argumentResult == INFALLIBLE && !Fallibility.isArgumentInfallible(call, i)) {
                 argumentResult = LogicalPlans.readsColumn(argument) ? NOT_COPIED : FAILS_PER_EXECUTION;
             }
             if (argumentResult == FAILS_PER_EXECUTION && isConnective && !call.isNot()) {

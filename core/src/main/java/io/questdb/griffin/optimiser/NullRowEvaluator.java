@@ -27,13 +27,13 @@ package io.questdb.griffin.optimiser;
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
-import io.questdb.griffin.engine.functions.OrderingFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.AndFunctionFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
+import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.NullValue;
@@ -62,12 +62,9 @@ final class NullRowEvaluator implements Mutable {
         case ConstantExpression _, TypeExpression _ -> TreeWalk.CONTINUE;
         case FunctionExpression call ->
                 (call.getFunctionFlags() & (BoundExpression.NON_DETERMINISTIC | BoundExpression.RUNTIME_CONSTANT)) == 0
-                        && call.getAdministrativeFact() == null && areArgumentsInfallible(call) ? TreeWalk.CONTINUE : TreeWalk.STOP;
+                        && call.getAdministrativeFact() == null && Fallibility.areArgumentsInfallible(call) ? TreeWalk.CONTINUE : TreeWalk.STOP;
         default -> TreeWalk.STOP;
     };
-    private static final ExpressionVisitor INFALLIBLE_OVER_COLUMNS = expression ->
-            !(expression instanceof FunctionExpression call) || isCallInfallible(call) || !LogicalPlans.readsColumn(call)
-                    ? TreeWalk.CONTINUE : TreeWalk.STOP;
     private final ObjList<ArgumentValues> argumentValues = new ObjList<>();
     private final OptimiserContext context;
     private final RetainedCapacity depthRoom = new RetainedCapacity(0);
@@ -157,42 +154,6 @@ final class NullRowEvaluator implements Mutable {
     }
 
     /**
-     * Whether the call reads every value of its argument at {@code index} without failing, as the type its parameter
-     * reads it as.
-     */
-    static boolean isArgumentInfallible(FunctionExpression call, int index) {
-        final BoundExpression argument = call.argumentAt(index);
-        final int type = argument.getDataType();
-        if (NullValue.ofArgument(argument, NullValue.NOT_NULL, parameterType(call.getOverload(), index, argument)) == NullValue.MAY_FAIL
-                || call.isCast() && index == 0 && NullValue.ofCast(NullValue.UNKNOWN, NullValue.NOT_NULL, type, call.getDataType()) == NullValue.MAY_FAIL) {
-            return false;
-        }
-        if (argument instanceof ConstantExpression) {
-            return true;
-        }
-        if (call.getOverload().getFactory() instanceof OrderingFunctionFactory factory && factory.getComparedType() != ColumnType.UNDEFINED
-                && NullValue.ofArgument(argument, NullValue.NOT_NULL, factory.getComparedType()) == NullValue.MAY_FAIL) {
-            return false;
-        }
-        if (isCoarseTime(type)) {
-            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-                if (ColumnType.isTimestampNano(call.argumentAt(i).getDataType())) {
-                    return false;
-                }
-            }
-        }
-        return true;
-    }
-
-    /**
-     * Whether a call of the expression may fail on a value of a column it reads: on the conversion of an argument, see
-     * {@link #isArgumentInfallible}, or on a value its factory declares fallible, see {@link FunctionFactory#isFallible}.
-     */
-    static boolean mayFailOnColumnValue(BoundExpression expression) {
-        return !expression.walk(INFALLIBLE_OVER_COLUMNS);
-    }
-
-    /**
      * The predicate over the row whose every column it reads is NULL, see
      * {@link BoundExpressionRewriter#overNullRow(BoundExpression)}, folded as binding folds constants: each call over
      * constants whose value a constant reads as the call does in place of that value, see
@@ -213,41 +174,6 @@ final class NullRowEvaluator implements Mutable {
         return !ColumnType.isArray(type) && !ColumnType.isCursor(type) && !ColumnType.isBinary(type);
     }
 
-    private static boolean areArgumentsInfallible(FunctionExpression call) {
-        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-            if (!isArgumentInfallible(call, i)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
-     * Whether the call fails on no value of its arguments, see {@link #isArgumentInfallible} and
-     * {@link FunctionFactory#isFallible}.
-     */
-    private static boolean isCallInfallible(FunctionExpression call) {
-        return areArgumentsInfallible(call) && !call.getOverload().getFactory().isFallible(call.getArguments());
-    }
-
-    private static boolean isCoarseTime(int type) {
-        return type == ColumnType.DATE || ColumnType.isTimestamp(type) && !ColumnType.isTimestampNano(type);
-    }
-
-    /**
-     * The type the parameter of the overload at {@code index} reads, or the type of the argument for a parameter of
-     * any type.
-     */
-    private static int parameterType(FunctionFactoryDescriptor overload, int index, BoundExpression argument) {
-        final int count = overload.getSigArgCount();
-        if (count == 0) {
-            return argument.getDataType();
-        }
-        final int typeWithFlags = overload.getArgTypeWithFlags(Math.min(index, count - 1));
-        final short tag = FunctionFactoryDescriptor.toTypeTag(typeWithFlags);
-        return FunctionFactoryDescriptor.isArray(typeWithFlags) || tag == ColumnType.VAR_ARG ? argument.getDataType() : tag;
-    }
-
     /**
      * The {@link NullValue} of the call on the row whose every column it reads is NULL: the value its factory declares
      * over the values of its arguments, unless reading an argument may fail, which the call may then too: a call over
@@ -259,7 +185,7 @@ final class NullRowEvaluator implements Mutable {
         final FunctionFactoryDescriptor overload = call.getOverload();
         for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
             final BoundExpression argument = call.argumentAt(i);
-            final int value = NullValue.ofArgument(argument, nullValueOf(argument, depth + 1), parameterType(overload, i, argument));
+            final int value = NullValue.ofArgument(argument, nullValueOf(argument, depth + 1), Fallibility.parameterType(overload, i, argument));
             if (value == NullValue.MAY_FAIL) {
                 return NullValue.MAY_FAIL;
             }
@@ -280,7 +206,7 @@ final class NullRowEvaluator implements Mutable {
             if (ColumnType.isTimestampNano(type)) {
                 hasNanoTime = true;
             } else if (values.getQuick(i) != NullValue.NULL && !(argument instanceof ConstantExpression)) {
-                hasCoarseTime |= isCoarseTime(type);
+                hasCoarseTime |= Fallibility.isCoarseTime(type);
             }
         }
         if (hasCoarseTime && hasNanoTime) {
@@ -323,7 +249,7 @@ final class NullRowEvaluator implements Mutable {
                     return null;
                 }
                 arguments.add(folded);
-                final int value = NullValue.ofArgument(argument, foldedValue, parameterType(overload, i, argument));
+                final int value = NullValue.ofArgument(argument, foldedValue, Fallibility.parameterType(overload, i, argument));
                 isFallible |= value == NullValue.MAY_FAIL;
                 values.add(value);
             }

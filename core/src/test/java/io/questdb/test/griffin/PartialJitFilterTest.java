@@ -299,6 +299,48 @@ public class PartialJitFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJitConjunctsStayBehindFallibleOrRandomJavaConjuncts() throws Exception {
+        // The JIT runs its conjuncts before the Java filter, so it takes none written after a conjunct it declines that
+        // may fail on a value or draws random values: s > 0 fails on 'bad', which v = 1 drops only when it runs first,
+        // as the Java filter runs it with the JIT off. A conjunct whose value varies with time alone, such as
+        // systimestamp(), takes the same value whichever rows the JIT drops before it.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE inputs (s VARCHAR, v INT)");
+            execute("INSERT INTO inputs VALUES ('bad', 0), ('7', 1)");
+            final String error = "inconvertible value: `bad` [VARCHAR -> INT]";
+            for (int jitMode : JIT_MODES) {
+                sqlExecutionContext.setJitMode(jitMode);
+                final String jitFilter = jitMode == SqlJitMode.JIT_MODE_DISABLED ? "Async Filter" : "Async JIT Filter";
+                final String[][] cases = {
+                        {"s > 0 AND v = 1", "Async Filter"},
+                        {"s > 0 AND (v + 1) * (v + 2) > 3", "Async Filter"},
+                        {"v >= 0 AND s > 0 AND v = 1", jitFilter},
+                        {"concat(s, 'x') != 'x' AND s > 0 AND v = 1", "Async Filter"}
+                };
+                for (String[] c : cases) {
+                    assertQuery("SELECT v FROM inputs WHERE " + c[0]).noLeakCheck().assertsPlanContaining(c[1]);
+                    assertQuery("SELECT v FROM inputs WHERE " + c[0]).noLeakCheck().failsWith(error);
+                }
+                final String[][] kept = {
+                        {"v = 1 AND s > 0", jitFilter},
+                        {"(v + 1) * (v + 2) > 3 AND s > 0", jitFilter},
+                        {"concat(s, 'x') != 'x' AND v = 1 AND s > 0", jitFilter},
+                        {"rnd_int(0, 1, 0) >= 0 AND v = 1", "Async Filter"},
+                        {"v = 1 AND rnd_int(0, 1, 0) >= 0", jitFilter},
+                        {"systimestamp() >= 0::TIMESTAMP AND v = 1", jitFilter}
+                };
+                for (String[] c : kept) {
+                    assertQuery("SELECT v FROM inputs WHERE " + c[0])
+                            .noLeakCheck()
+                            .withPlanContaining(c[1])
+                            .returns("v\n1\n");
+                }
+            }
+            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+        });
+    }
+
+    @Test
     public void testOuterJoinKeepsJitOfPreservedSide() throws Exception {
         // WHERE reduces the FULL JOIN to a LEFT JOIN and pushes both conjuncts into the scan of l, whose JIT filter
         // keeps v = 3, as it would without the conjunct the JIT cannot compile.

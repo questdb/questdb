@@ -122,14 +122,47 @@ public class OuterJoinWhereReductionTest extends AbstractCairoTest {
 
     @Test
     public void testFallibleConjunctOfFullJoinReadsEveryRow() throws Exception {
-        // a FULL JOIN keeps the l row 'bad' that no r row matches, so WHERE reads its s and fails, whether it reduces
-        // the join to LEFT or, with r.v > 0, to INNER
+        // a FULL JOIN keeps the l row 'bad' that no r row matches, so WHERE reads its s and fails once l.s > 0
+        // reduces the join to LEFT
         assertMemoryLeak(() -> {
             createFallibleTables();
-            for (String where : new String[]{"l.s > 0", "l.s > 0 AND r.v > 0"}) {
-                assertQuery("SELECT l.k, r.k FROM l FULL JOIN r ON l.k = r.k WHERE " + where)
+            final String query = "SELECT l.k, r.k FROM l FULL JOIN r ON l.k = r.k WHERE l.s > 0";
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Filter filter: 0<l.s\n");
+            assertQuery(query)
+                    .noLeakCheck()
+                    .failsWith("inconvertible value: `bad` [VARCHAR -> INT]");
+        });
+    }
+
+    @Test
+    public void testFallibleConjunctStaysAboveReducedFullJoin() throws Exception {
+        // the FULL JOIN as written filters both sides only after it joins them, in written order, so a conjunct that
+        // may fail reads no row an earlier conjunct drops: l 'bad' of k 3 joins no r row, and r 'zz' of k 6 no l row
+        assertMemoryLeak(() -> {
+            createFallibleTables();
+            final String expected = """
+                    lk\trk
+                    2\t2
+                    5\t5
+                    """;
+            final String[][] cases = {
+                    // r.v > 0 and l.s > 0 reduce the join to INNER, and r.v > 0, which cannot fail, filters the scan of r,
+                    // so in either order the join drops 'bad' before l.s > 0 reads it
+                    {"r.v > 0 AND l.s > 0", "Filter filter: 0<l.s\n"},
+                    {"l.s > 0 AND r.v > 0", "Filter filter: 0<l.s\n"},
+                    // l.s > 0 reduces it to LEFT
+                    {"(r.v > 0 OR l.x < 5) AND l.s > 0", "Filter filter: ((0<r.v or l.x<5) and 0<l.s)\n"},
+                    // r.s > 0 reduces it to RIGHT
+                    {"(l.x > 1 OR r.v < 3) AND r.s > 0", "Filter filter: ((1<l.x or r.v<3) and 0<r.s)\n"},
+            };
+            for (String[] c : cases) {
+                assertQuery("SELECT l.k lk, r.k rk FROM l FULL JOIN r ON l.k = r.k WHERE " + c[0] + " ORDER BY rk")
                         .noLeakCheck()
-                        .failsWith("inconvertible value: `bad` [VARCHAR -> INT]");
+                        .withPlanContaining(c[1])
+                        .withPlanNotContaining("Full Outer Join")
+                        .returns(expected);
             }
         });
     }

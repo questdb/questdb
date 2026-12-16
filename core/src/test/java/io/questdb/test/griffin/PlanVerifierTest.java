@@ -537,6 +537,46 @@ public class PlanVerifierTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCopyJoinStepFact() {
+        // A copy of a join step that loses its decorrelation mark or a physical choice fails, and so does one whose
+        // choice names a step other than the copy of the step the source's choice names
+        final JoinPlan original = join(source(), source());
+        final JoinPlan copy = join(source(), source());
+        final JoinInput master = original.getInputs().getQuick(0);
+        final JoinInput masterCopy = copy.getInputs().getQuick(0);
+        final JoinInput step = original.getInputs().getQuick(1);
+        final JoinInput stepCopy = copy.getInputs().getQuick(1);
+        final PlanFactRecorder sourceFacts = new PlanFactRecorder();
+        final PlanFactRecorder copiedFacts = new PlanFactRecorder();
+        sourceFacts.pair(master, masterCopy);
+        sourceFacts.pair(step, stepCopy);
+        PlanVerifier.verifyCopy(original, copy, sourceFacts, copiedFacts);
+
+        step.setDecorrelated(true);
+        assertCopyFails(original, copy, sourceFacts, copiedFacts, "isDecorrelated", "JoinPlan");
+        stepCopy.setDecorrelated(true);
+        PlanVerifier.verifyCopy(original, copy, sourceFacts, copiedFacts);
+
+        step.setKeyTableStep(master);
+        assertCopyFails(original, copy, sourceFacts, copiedFacts, "keyTableStep", "JoinPlan");
+        stepCopy.setKeyTableStep(master);
+        assertCopyFails(original, copy, sourceFacts, copiedFacts, "keyTableStep", "JoinPlan");
+        stepCopy.setKeyTableStep(masterCopy);
+        PlanVerifier.verifyCopy(original, copy, sourceFacts, copiedFacts);
+
+        final BoundExpression gate = column(1, ColumnType.BOOLEAN);
+        step.setNullKeyGate(master, gate, FilterPlan.Algorithm.PARALLEL, true);
+        stepCopy.setNullKeyGate(masterCopy, gate, FilterPlan.Algorithm.PARALLEL, false);
+        assertCopyFails(original, copy, sourceFacts, copiedFacts, "isNullKeyGateJitEligible", "JoinPlan");
+        stepCopy.setNullKeyGate(masterCopy, gate, FilterPlan.Algorithm.SERIAL, true);
+        assertCopyFails(original, copy, sourceFacts, copiedFacts, "nullKeyGateAlgorithm", "JoinPlan");
+        stepCopy.setNullKeyGate(master, gate, FilterPlan.Algorithm.PARALLEL, true);
+        assertCopyFails(original, copy, sourceFacts, copiedFacts, "nullKeyGateStep", "JoinPlan");
+        stepCopy.setNullKeyGate(masterCopy, gate, FilterPlan.Algorithm.PARALLEL, true);
+        PlanVerifier.verifyCopy(original, copy, sourceFacts, copiedFacts);
+    }
+
+    @Test
     public void testCopyPushdownFact() {
         final FunctionSourcePlan original = source();
         final FunctionSourcePlan copy = source();

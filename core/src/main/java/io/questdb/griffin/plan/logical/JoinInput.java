@@ -412,10 +412,11 @@ public final class JoinInput implements PlanFactSource {
 
     /**
      * The outer type the step was written with when a filter first reduced it, at binding, see {@link #reduceJoinType},
-     * or in the optimiser, see {@link #dropMasterNullExtension} and {@link #dropSlaveNullExtension}; or null. A RIGHT
-     * step dropped the rows of its master that it matched no row with, and a LEFT step those of its own input, so the
-     * query never evaluated a filter after the step on them, while a FULL step dropped no row. The step evaluated its ON
-     * residual on the rows it joined, whatever its type.
+     * or in the optimiser, see {@link #dropMasterNullExtension} and {@link #dropSlaveNullExtension}; or null. As
+     * written, a RIGHT step dropped the rows of its master that it matched no row with and a LEFT step those of its own
+     * input, so the query never evaluated a filter after the step on them; a FULL step dropped no row, and the query
+     * evaluated a conjunct of such a filter on the rows of either side only after the conjuncts written before it. The
+     * step evaluated its ON residual on the rows it joined, whatever its type.
      */
     public JoinKind getReducedJoinType() {
         return reducedJoinType;
@@ -808,13 +809,18 @@ public final class JoinInput implements PlanFactSource {
         visitor.fact("deferredNullKeyBatchRows", deferredNullKeyBatchRows);
         visitor.fact("filterAlgorithm", filterAlgorithm);
         visitor.fact("hints", hints);
+        visitor.fact("isDecorrelated", isDecorrelated);
         visitor.fact("isDependent", isDependent);
         visitor.fact("isMasterNullingReduced", isMasterNullingReduced);
+        visitor.fact("isNullKeyGateJitEligible", isNullKeyGateJitEligible);
         visitor.fact("isSubquery", isSubquery);
         visitor.fact("joinType", joinType);
+        visitor.reference("keyTableStep", keyTableStep);
         visitor.fact("masterCopy", masterCopy);
         visitor.fact("matchFilterScope", matchFilterScope);
         visitor.fact("nullExtension", nullExtension);
+        visitor.fact("nullKeyGateAlgorithm", nullKeyGateAlgorithm);
+        visitor.reference("nullKeyGateStep", nullKeyGateStep);
         visitor.fact("reducedJoinType", reducedJoinType);
         visitor.fact("position", position);
         visitor.fact("timeFrameKey", timeFrameKey);

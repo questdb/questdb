@@ -275,10 +275,9 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
     @Test
     public void testReducedOuterJoinKeepsGuardsBeforeTheirCondition() throws Exception {
         // The guards keep a.s > 100 from reading 'bad', the text of a row 2, which b row 2 joins. a.s > 100 is false
-        // on the rows that the join NULL-extends, so the join is an INNER JOIN. Under FULL JOIN, which drops no row
-        // of a, the guards and the condition filter a in their written order. Under RIGHT JOIN, which drops the rows
-        // of a that match no row of b, the guards filter a, and a.s > 100, which may fail on a row the RIGHT JOIN
-        // drops, filters the joined rows.
+        // on the rows that the join NULL-extends, so the join is an INNER JOIN. The guards filter a, and a.s > 100,
+        // which may fail, filters the joined rows: the RIGHT JOIN drops the rows of a that match no row of b, and the
+        // FULL JOIN as written evaluates a.s > 100 on the rows that the conjuncts written before it keep over the join.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE ga (id INT, s STRING)");
             execute("INSERT INTO ga VALUES (1, '200'), (2, 'bad'), (3, NULL)");
@@ -286,24 +285,18 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
             execute("INSERT INTO gb VALUES (1, 10), (2, 20), (9, 90)");
             final String query = "SELECT a.id, b.id bid FROM ga a %s JOIN gb b ON a.id = b.id WHERE %s ORDER BY bid";
             final String guard = "(a.s ~ '^[0-9]+$' OR a.id = $1)";
-            final String pushedGuard = "filter: ((s ~ ^[0-9]+$ or id=$0::int) and ";
-            for (String join : new String[]{"RIGHT", "FULL"}) {
-                final boolean isRight = "RIGHT".equals(join);
+                for (String join : new String[]{"RIGHT", "FULL"}) {
                 for (int bindValue : new int[]{999, Numbers.INT_NULL}) {
                     bindVariableService.clear();
                     bindVariableService.setInt(0, bindValue);
                     assertQuery(query.formatted(join, guard + " AND a.s > 100"))
                             .noLeakCheck()
-                            .withPlanContaining(isRight
-                                    ? new String[]{"Filter filter: 100<a.s\n", "filter: (s ~ ^[0-9]+$ or id=$0::int)\n"}
-                                    : new String[]{pushedGuard + "100<s"})
+                            .withPlanContaining("Filter filter: 100<a.s\n", "filter: (s ~ ^[0-9]+$ or id=$0::int)\n")
                             .returns("id\tbid\n1\t1\n");
                     // the conjunct of b filters b, whichever side the join preserved
                     assertQuery(query.formatted(join, guard + " AND b.val > 5 AND a.s > 100"))
                             .noLeakCheck()
-                            .withPlanContaining(isRight
-                                    ? new String[]{"Filter filter: 100<a.s\n", "filter: (s ~ ^[0-9]+$ or id=$0::int)\n", "filter: 5<val\n"}
-                                    : new String[]{pushedGuard + "100<s", "filter: 5<val\n"})
+                            .withPlanContaining("Filter filter: 100<a.s\n", "filter: (s ~ ^[0-9]+$ or id=$0::int)\n", "filter: 5<val\n")
                             .withPlanNotContaining("Outer Join")
                             .returns("id\tbid\n1\t1\n");
                 }
@@ -312,9 +305,7 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
                 bindVariableService.setInt(0, 2);
                 assertQuery(query.formatted(join, guard + " AND (a.id < 2 OR a.s IS NULL) AND a.s > 100"))
                         .noLeakCheck()
-                        .withPlanContaining(isRight
-                                ? new String[]{"Filter filter: 100<a.s\n", "filter: ((s ~ ^[0-9]+$ or id=$0::int) and (id<2 or s is null))\n"}
-                                : new String[]{pushedGuard + "(id<2 or "})
+                        .withPlanContaining("Filter filter: 100<a.s\n", "filter: ((s ~ ^[0-9]+$ or id=$0::int) and (id<2 or s is null))\n")
                         .returns("id\tbid\n1\t1\n");
             }
             // neither conjunct is false on the row that the join NULL-extends, so the join stays RIGHT, and the

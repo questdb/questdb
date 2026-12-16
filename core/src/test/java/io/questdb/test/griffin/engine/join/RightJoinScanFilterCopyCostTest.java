@@ -3320,13 +3320,13 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                             1\t10
                             """);
 
-            assertFailsAsInnerJoin("""
+            assertReturnsWhereOuterJoinReduces("""
                     SELECT a.id, b.val
                     FROM a_sc a
                     FULL OUTER JOIN b_eq b ON a.id = b.id
                     WHERE b.val = b.id AND a.s > 100
                     ORDER BY a.id
-                    """, "inconvertible value: `bad` [STRING -> INT]");
+                    """, "id\tval\n1\t1\n", "inconvertible value: `bad` [STRING -> INT]");
             assertReturnsWhereOuterJoinReduces("""
                     SELECT a.id, b.val
                     FROM a_sc a

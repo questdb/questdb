@@ -38,6 +38,7 @@ import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
+import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
@@ -84,8 +85,8 @@ final class FilterPushdown implements OptimiserPass {
     private static final int NO_POSITION = -1;
     private static final int NULL_REJECTION_UNDECIDED = -1;
     private static final int OFFSET_LEAVES = 3;
-    private static final ConjunctTest FALLIBLE_CONJUNCTS = NullRowEvaluator::mayFailOnColumnValue;
-    private static final ConjunctTest INFALLIBLE_CONJUNCTS = conjunct -> !NullRowEvaluator.mayFailOnColumnValue(conjunct);
+    private static final ConjunctTest FALLIBLE_CONJUNCTS = Fallibility::mayFailOnColumnValue;
+    private static final ConjunctTest INFALLIBLE_CONJUNCTS = conjunct -> !Fallibility.mayFailOnColumnValue(conjunct);
     private static final ConjunctTest ORDER_INDEPENDENT_CONJUNCTS = LogicalPlans::isOrderIndependent;
     private static final int OTHER_LEAVES = 4;
     private static final int PLAIN_LEAVES = 2;
@@ -1082,7 +1083,7 @@ final class FilterPushdown implements OptimiserPass {
 
     /**
      * Filters the rows a step joins with its ON residual once the step NULL-extends neither input. The conjuncts that
-     * may fail on a column value, see {@link NullRowEvaluator#mayFailOnColumnValue}, stay in the ON residual, which
+     * may fail on a column value, see {@link Fallibility#mayFailOnColumnValue}, stay in the ON residual, which
      * {@link #pushStepFilters} leaves them in: the outer step evaluated them on the rows it joined, and not on the rows
      * of either input that it matched no row with.
      */
@@ -1139,8 +1140,8 @@ final class FilterPushdown implements OptimiserPass {
      * Moves the conjunct, which the step at {@link #hoistPosition} of {@link #hoistJoin} filters with, or a filter over
      * the join when that is the number of steps, to the INNER, CROSS or LEFT step before it that joins the last input
      * the conjunct reads, when only such steps lie between them; a conjunct that may fail on a column value stays when
-     * {@link #isHoistFallibleKept}, and otherwise goes no earlier than a step a filter reduced that dropped rows it
-     * reads, see {@link #reducedDropPosition}. Returns whether the conjunct moved.
+     * {@link #isHoistFallibleKept}, and otherwise goes no earlier than a step a filter reduced that NULL-extended, as
+     * written, a side it reads, see {@link #reducedDropPosition}. Returns whether the conjunct moved.
      */
     private boolean hoistEarlierJoinConjunct(BoundExpression conjunct) throws SqlException {
         if (!LogicalPlans.isOrderIndependent(conjunct)) {
@@ -1148,7 +1149,7 @@ final class FilterPushdown implements OptimiserPass {
         }
         final ObjList<JoinInput> ordered = hoistJoin.getOrderedInputs();
         int target = latestJoinPosition(conjunct, hoistJoin);
-        if (target > 0 && target < hoistPosition && NullRowEvaluator.mayFailOnColumnValue(conjunct)) {
+        if (target > 0 && target < hoistPosition && Fallibility.mayFailOnColumnValue(conjunct)) {
             if (isHoistFallibleKept) {
                 return false;
             }
@@ -1879,8 +1880,8 @@ final class FilterPushdown implements OptimiserPass {
      * Pushes each conjunct of the predicate, which filters the rows of the step at ordered position {@code lastInput},
      * that reads one input of the join into that input when {@link #joinConjunctTarget} lets it, and returns the
      * conjuncts that stay. A conjunct that may fail on a column value stays when {@code isFallibleKept}, behind an
-     * unstable one that stays, as {@link #mergeInnerFilter} keeps it, and when it reads rows that a step a filter
-     * reduced dropped, see {@link #reducedDropPosition}.
+     * unstable one that stays, as {@link #mergeInnerFilter} keeps it, and when it reads a side that a step a filter
+     * reduced NULL-extended as written, see {@link #reducedDropPosition}.
      */
     private BoundExpression pushSingleSourceJoinFilter(JoinPlan join, BoundExpression predicate, int lastInput, boolean isFallibleKept) throws SqlException {
         if (predicate == null) {
@@ -1892,7 +1893,7 @@ final class FilterPushdown implements OptimiserPass {
         for (int i = 0, n = tmpExpressions.size(); i < n; i++) {
             final BoundExpression conjunct = tmpExpressions.getQuick(i);
             int target = joinConjunctTarget(conjunct, join, lastInput);
-            if (target >= 0 && NullRowEvaluator.mayFailOnColumnValue(conjunct)
+            if (target >= 0 && Fallibility.mayFailOnColumnValue(conjunct)
                     && (isFallibleKept || reducedDropPosition(conjunct, join) > 0)) {
                 target = -1;
             }
@@ -1975,7 +1976,7 @@ final class FilterPushdown implements OptimiserPass {
      * {@link LogicalPlans#canPushJoinFilter}. Returns whether the conjunct moved.
      */
     private boolean pushKeySubstitutedConjunct(BoundExpression conjunct) throws SqlException {
-        if (isUnstable(conjunct) || !LogicalPlans.isOrderIndependent(conjunct) || NullRowEvaluator.mayFailOnColumnValue(conjunct)) {
+        if (isUnstable(conjunct) || !LogicalPlans.isOrderIndependent(conjunct) || Fallibility.mayFailOnColumnValue(conjunct)) {
             return false;
         }
         final JoinPlan join = substitutedJoin;
@@ -2131,11 +2132,14 @@ final class FilterPushdown implements OptimiserPass {
 
     /**
      * The ordered position from which a conjunct that may fail on a column value, see
-     * {@link NullRowEvaluator#mayFailOnColumnValue}, filters the rows of the join, or 0 when any position does. A step
-     * that a filter reduced from RIGHT, see {@link JoinInput#getReducedJoinType}, dropped the rows of its master that it
-     * matched no row with, and one reduced from LEFT those of its own input, so the query never evaluated a filter after
-     * the step on them. A conjunct that reads such rows therefore filters no rows before the step joins them with every
-     * input written up to it, wherever the join orders those inputs: the step joins the inputs written before it as its
+     * {@link Fallibility#mayFailOnColumnValue}, filters the rows of the join, or 0 when any position does. A filter
+     * after a step that a filter reduced, see {@link JoinInput#getReducedJoinType}, read as written only the rows the
+     * step joined, in the order its conjuncts are written: a step written RIGHT dropped the rows of its master that it
+     * matched no row with, one written LEFT those of its own input, and one written FULL dropped none, but the
+     * conjuncts written before the conjunct, which the join may evaluate elsewhere, filtered the rows of both sides
+     * before it. A conjunct that reads the master of a step reduced from RIGHT, the input of one reduced from LEFT or
+     * either side of one reduced from FULL therefore filters no rows before the step joins them with every input
+     * written up to it, wherever the join orders those inputs: the step joins the inputs written before it as its
      * master.
      */
     private int reducedDropPosition(BoundExpression conjunct, JoinPlan join) {
@@ -2166,7 +2170,8 @@ final class FilterPushdown implements OptimiserPass {
             joinedPosition = Math.max(joinedPosition, ordered.indexOf(input));
             final JoinKind reducedType = input.getReducedJoinType();
             if (reducedType == JoinKind.RIGHT_OUTER && firstReadSource < i
-                    || reducedType == JoinKind.LEFT_OUTER && firstReadSource <= i && i <= lastReadSource) {
+                    || reducedType == JoinKind.LEFT_OUTER && firstReadSource <= i && i <= lastReadSource
+                    || reducedType == JoinKind.FULL_OUTER && firstReadSource <= i) {
                 dropPosition = joinedPosition;
             }
         }

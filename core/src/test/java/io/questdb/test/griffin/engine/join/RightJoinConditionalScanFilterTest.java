@@ -2721,8 +2721,10 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             bindVariableService.setChar(0, 'd');
             bindVariableService.setInt(1, Numbers.INT_NULL);
             bindVariableService.setInt(2, 1);
-            assertQuery(nonConstFoldedProbeSql).noLeakCheck().failsWith("`null` is not a valid stride");
-            assertQuery(nonConstFoldedProbeSql.replace("RIGHT JOIN", "INNER JOIN")).noLeakCheck().failsWith("`null` is not a valid stride");
+            // the joins keep no row, so the query as written evaluates the WHERE on none, and the FULL JOIN that the
+            // WHERE reduces keeps dateadd(), which may fail, above the join
+            assertQuery(nonConstFoldedProbeSql).noLeakCheck().noRandomAccess().returns("id\tid1\tid2\tid3\n");
+            assertQuery(nonConstFoldedProbeSql.replace("RIGHT JOIN", "INNER JOIN")).noLeakCheck().noRandomAccess().returns("id\tid1\tid2\tid3\n");
             final String nonConstFoldedProbeEmptySql = nonConstFoldedProbeSql.replace("v2_p0", "v2_p0_empty");
             bindVariableService.clear();
             bindVariableService.setChar(0, 'd');
@@ -2733,13 +2735,10 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                 bindVariableService.setChar(0, 'd');
                 bindVariableService.setInt(1, Numbers.INT_NULL);
                 bindVariableService.setInt(2, 1);
+                // v2_p0.c = $3 drops the row that v2_p1 joins with the NULL of v2_p0, so the WHERE reduces the RIGHT
+                // JOIN to INNER, which joins no row, and dateadd(), which may fail, stays above the FULL JOIN
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    while (cursor.hasNext()) {
-                        // drain
-                    }
-                    Assert.fail("Expected CairoException");
-                } catch (CairoException e) {
-                    TestUtils.assertContains(e.getFlyweightMessage(), "not a valid stride");
+                    Assert.assertFalse(cursor.hasNext());
                 }
             }
 

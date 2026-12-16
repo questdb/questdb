@@ -61,6 +61,7 @@ import io.questdb.griffin.engine.table.RuntimeConstGateRecordCursorFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.Fallibility;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.JoinInput;
@@ -101,6 +102,8 @@ final class FilterFactoryGenerator implements Mutable {
     private final CompiledFilterIRSerializer jitIRSerializer;
     private final IntHashSet latestByColumns = new IntHashSet();
     private final PageFrameReduceTaskFactory reduceTaskFactory;
+    // Whether a conjunct the JIT declined keeps every later conjunct in the Java filter, see isJitConjunct().
+    private boolean isJitConjunctOrderFixed;
     private boolean isJitNullChecksEnabled = true;
     // The context, input and metadata of the filter whose conjuncts isJitConjunct() tries, see tryCompilePartialJit().
     private SqlExecutionContext jitConjunctContext;
@@ -336,9 +339,17 @@ final class FilterFactoryGenerator implements Mutable {
 
     /**
      * Whether the JIT serializes the conjunct over the input of the filter {@link #tryCompilePartialJit} splits, which
-     * it records in {@link #jitConjunctVerdicts}. Frees the bind variables the serialization took.
+     * it records in {@link #jitConjunctVerdicts}. Frees the bind variables the serialization took. The JIT runs its
+     * conjuncts before the Java filter runs those it declines, so once it declines a conjunct that may fail on a column
+     * value, see {@link Fallibility#mayFailOnColumnValue}, or that draws random values, see {@link BoundExpression#RANDOM},
+     * which it would draw for other rows, it takes no later conjunct: the Java filter evaluates the conjunct on the rows
+     * the conjuncts written before it keep, as it does with the JIT off.
      */
     private boolean isJitConjunct(BoundExpression conjunct) {
+        if (isJitConjunctOrderFixed) {
+            jitConjunctVerdicts.add(false);
+            return false;
+        }
         Throwable failure = null;
         try {
             jitIRSerializer.of(jitIRMem, jitConjunctContext, jitConjunctMetadata, jitConjunctInput, jitConjunctBindVars);
@@ -347,6 +358,7 @@ final class FilterFactoryGenerator implements Mutable {
             return true;
         } catch (SqlException | LimitOverflowException decline) {
             jitConjunctVerdicts.add(false);
+            isJitConjunctOrderFixed = Fallibility.mayFailOnColumnValue(conjunct) || (conjunct.getFunctionFlags() & BoundExpression.RANDOM) != 0;
             return false;
         } catch (Throwable th) {
             failure = th;
@@ -479,8 +491,8 @@ final class FilterFactoryGenerator implements Mutable {
     }
 
     /**
-     * Compiles the conjuncts of the predicate, an AND, that the JIT accepts each on its own, when there are some and
-     * not all, marks the compiled filter partial, see {@link CompiledFilter#markPartial}, and records in the prepared
+     * Compiles the conjuncts of the predicate, an AND, that the JIT accepts each on its own and that may run before the
+     * conjuncts it declines, see {@link #isJitConjunct}, when there are some and not all, marks the compiled filter partial, see {@link CompiledFilter#markPartial}, and records in the prepared
      * filter which conjuncts the JIT declined, see {@link PreparedFilter#setResidualConjuncts}, for
      * {@link #shareResidual}. Returns whether it compiled them; frees what it compiled when the JIT declines them
      * together.
@@ -502,6 +514,7 @@ final class FilterFactoryGenerator implements Mutable {
             jitConjunctInput = null;
             jitConjunctMetadata = null;
             jitConjunctVerdicts.clear();
+            isJitConjunctOrderFixed = false;
         }
         try {
             compileJit(frame, target, false, jitPredicate, input, metadata, executionContext);
