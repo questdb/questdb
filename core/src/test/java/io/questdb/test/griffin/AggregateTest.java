@@ -31,6 +31,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -1911,6 +1912,51 @@ public class AggregateTest extends AbstractCairoTest {
                             }
                         }
                         Assert.assertEquals(6, allocCount.get());
+                    }
+                    Assert.assertEquals(rostiBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI));
+                }
+        );
+    }
+
+    @Test
+    public void testRostiShrunkWhenFirstOpenFailsAfterAllocation() throws Exception {
+        final LongList tables = new LongList();
+        final RostiAllocFacade rostiAllocFacade = new RostiAllocFacadeImpl() {
+            @Override
+            public long alloc(ColumnTypes types, long capacity) {
+                final long pRosti = super.alloc(types, capacity);
+                tables.add(pRosti);
+                return pRosti;
+            }
+        };
+
+        executeWithPool(
+                4, 16, rostiAllocFacade, (CairoEngine engine, SqlCompiler _, SqlExecutionContext sqlExecutionContext, String _) -> {
+                    engine.execute(VECT_SUM_DDL, sqlExecutionContext);
+                    final TableToken tableToken = engine.verifyTableName("tab");
+                    final long rostiBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI);
+                    try (RecordCursorFactory factory = engine.select(VECT_SUM_QUERY, sqlExecutionContext)) {
+                        assertVectorized(factory);
+                        Assert.assertTrue(engine.lockReaders(tableToken));
+                        try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
+                            Assert.fail("page frame cursor must fail while readers are locked");
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "table busy [reason=unknown]");
+                        } finally {
+                            engine.unlockReaders(tableToken);
+                        }
+                        Assert.assertEquals(4, tables.size());
+                        assertRostiCapacity(tables, GroupByRecordCursorFactory.ROSTI_MINIMIZED_SIZE);
+                        assertRostiMemory(tables, rostiBefore);
+
+                        for (int i = 0; i < 2; i++) {
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                assertVectSums(cursor);
+                            }
+                            Assert.assertEquals(4, tables.size());
+                            assertRostiCapacity(tables, GroupByRecordCursorFactory.ROSTI_MINIMIZED_SIZE);
+                            assertRostiMemory(tables, rostiBefore);
+                        }
                     }
                     Assert.assertEquals(rostiBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI));
                 }

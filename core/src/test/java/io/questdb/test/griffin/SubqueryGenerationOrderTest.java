@@ -230,7 +230,7 @@ public class SubqueryGenerationOrderTest extends AbstractCairoTest {
             final String subquery = """
                     SELECT concat(m, test_close_counter('g'))::SYMBOL FROM (
                         SELECT v, max(c1) m FROM tb2
-                        WHERE rts > (SELECT m FROM (SELECT v, min(cts) m FROM tc2 GROUP BY v) ORDER BY m LIMIT 1)
+                        WHERE rts > (SELECT m FROM (SELECT v, min(cts) m FROM tc2 GROUP BY v) WHERE test_close_counter('h') = 'h' ORDER BY m LIMIT 1)
                         GROUP BY v
                     )""";
             final String keyQuery = "SELECT s IN (" + subquery + ") k, count() c, sum(v) sv FROM tsym GROUP BY k ORDER BY k";
@@ -241,13 +241,15 @@ public class SubqueryGenerationOrderTest extends AbstractCairoTest {
                     TestCloseCounterFunctionFactory.reset();
                     final long rosti = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI);
                     final int subqueryCreated;
-                    final long subqueryRosti;
+                    final int innerCreated;
                     try (RecordCursorFactory ignore = engine.select(subquery, executionContext)) {
                         subqueryCreated = TestCloseCounterFunctionFactory.created("g");
-                        subqueryRosti = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI) - rosti;
+                        innerCreated = TestCloseCounterFunctionFactory.created("h");
+                        Assert.assertEquals(rosti, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI));
                     }
-                    Assert.assertEquals(0, subqueryRosti);
-                    assertSubqueryGeneratedOnce(keyQuery, executionContext, subqueryCreated, subqueryRosti);
+                    Assert.assertTrue(subqueryCreated > 0);
+                    Assert.assertTrue(innerCreated > 0);
+                    assertSubqueryGeneratedOnce(keyQuery, executionContext, subqueryCreated, innerCreated);
                     assertQuery(keyQuery)
                             .withContext(executionContext)
                             .expectSize()
@@ -256,7 +258,7 @@ public class SubqueryGenerationOrderTest extends AbstractCairoTest {
                                     false\t1\t10
                                     true\t2\t50
                                     """);
-                    assertSubqueryGeneratedOnce(aggregateQuery, executionContext, subqueryCreated, subqueryRosti);
+                    assertSubqueryGeneratedOnce(aggregateQuery, executionContext, subqueryCreated, innerCreated);
                     assertQuery(aggregateQuery)
                             .withContext(executionContext)
                             .noRandomAccess()
@@ -265,7 +267,7 @@ public class SubqueryGenerationOrderTest extends AbstractCairoTest {
                                     c\tsv
                                     3\t50
                                     """);
-                    assertSubqueryGeneratedOnce(filterQuery, executionContext, subqueryCreated, subqueryRosti);
+                    assertSubqueryGeneratedOnce(filterQuery, executionContext, subqueryCreated, innerCreated);
                     assertQuery(filterQuery)
                             .withContext(executionContext)
                             .noRandomAccess()
@@ -349,15 +351,17 @@ public class SubqueryGenerationOrderTest extends AbstractCairoTest {
     }
 
     /**
-     * Compiling the query creates the sub-query's counter as often as compiling the sub-query alone does, and
-     * allocates no vectorized GROUP BY maps, which only an opened cursor allocates.
+     * Compiling the query creates the counters of the sub-query and of its nested scalar sub-query as often as
+     * compiling the sub-query alone does, and allocates no vectorized GROUP BY maps, which only an opened cursor
+     * allocates.
      */
-    private static void assertSubqueryGeneratedOnce(String query, SqlExecutionContext executionContext, int subqueryCreated, long subqueryRosti) throws SqlException {
+    private static void assertSubqueryGeneratedOnce(String query, SqlExecutionContext executionContext, int subqueryCreated, int innerCreated) throws SqlException {
         TestCloseCounterFunctionFactory.reset();
         final long rosti = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI);
         try (RecordCursorFactory ignore = engine.select(query, executionContext)) {
             Assert.assertEquals(subqueryCreated, TestCloseCounterFunctionFactory.created("g"));
-            Assert.assertEquals(subqueryRosti, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI) - rosti);
+            Assert.assertEquals(innerCreated, TestCloseCounterFunctionFactory.created("h"));
+            Assert.assertEquals(rosti, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI));
         }
     }
 

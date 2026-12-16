@@ -383,34 +383,6 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
         return reclaimed;
     }
 
-    private RecordCursor openCursor(SqlExecutionContext executionContext) throws SqlException {
-        aggregateError.clear();
-        oomCounter.set(0);
-        if (!isRostiAllocated) {
-            allocateRosti();
-        }
-        for (int i = 0, n = pRosti.length; i < n; i++) {
-            raf.clear(pRosti[i]);
-        }
-        // clear state of aggregate functions
-        for (int i = 0, n = vafList.size(); i < n; i++) {
-            vafList.getQuick(i).clear();
-        }
-        final PageFrameCursor pageFrameCursor = base.getPageFrameCursor(executionContext, ORDER_ASC);
-        try {
-            return cursor.of(
-                    base.getMetadata(),
-                    pageFrameCursor,
-                    executionContext.getMessageBus(),
-                    executionContext.getCircuitBreaker(),
-                    executionContext.getMemoryTracker()
-            );
-        } catch (Throwable th) {
-            cursor.closeUnderlyingBestEffort(th);
-            throw th;
-        }
-    }
-
     private void allocateRosti() {
         final int keyType = ColumnType.tagOf(rostiColumnTypes.getColumnType(0));
         final int vafCount = vafList.size();
@@ -464,12 +436,58 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
         isRostiAllocated = true;
     }
 
+    private RecordCursor openCursor(SqlExecutionContext executionContext) throws SqlException {
+        aggregateError.clear();
+        oomCounter.set(0);
+        if (!isRostiAllocated) {
+            allocateRosti();
+        }
+        try {
+            for (int i = 0, n = pRosti.length; i < n; i++) {
+                raf.clear(pRosti[i]);
+            }
+            // clear state of aggregate functions
+            for (int i = 0, n = vafList.size(); i < n; i++) {
+                vafList.getQuick(i).clear();
+            }
+            final PageFrameCursor pageFrameCursor = base.getPageFrameCursor(executionContext, ORDER_ASC);
+            return cursor.of(
+                    base.getMetadata(),
+                    pageFrameCursor,
+                    executionContext.getMessageBus(),
+                    executionContext.getCircuitBreaker(),
+                    executionContext.getMemoryTracker()
+            );
+        } catch (Throwable th) {
+            if (cursor.isOpen) {
+                cursor.closeUnderlyingBestEffort(th);
+            } else {
+                shrinkRostiBestEffort(th);
+            }
+            throw th;
+        }
+    }
+
     private void resetRostiMemorySize() {
         for (int i = 0, n = pRosti.length; i < n; i++) {
             if (!raf.reset(pRosti[i], ROSTI_MINIMIZED_SIZE)) {
                 LOG.debug().$("could not minimize rosti memory [i=").$(i).$(", currentSize=").$(Rosti.getSize(pRosti[i])).I$();
             }
         }
+    }
+
+    private @Nullable Throwable shrinkRostiBestEffort(@Nullable Throwable failure) {
+        final long[] pRosti = this.pRosti;
+        if (pRosti != null) {
+            for (int i = 0, n = pRosti.length; i < n; i++) {
+                try {
+                    raf.reset(pRosti[i], ROSTI_MINIMIZED_SIZE);
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailure(failure, th);
+                }
+            }
+        }
+        return failure;
     }
 
     @Override
@@ -568,16 +586,7 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
                 final PageFrameCursor fc = this.frameCursor;
                 this.frameCursor = null;
                 failure = Misc.freeBestEffort(failure, fc);
-                final long[] pRosti = GroupByRecordCursorFactory.this.pRosti;
-                if (pRosti != null) {
-                    for (int i = 0, n = pRosti.length; i < n; i++) {
-                        try {
-                            raf.reset(pRosti[i], ROSTI_MINIMIZED_SIZE);
-                        } catch (Throwable th) {
-                            failure = Misc.foldCleanupFailure(failure, th);
-                        }
-                    }
-                }
+                failure = shrinkRostiBestEffort(failure);
             }
             return failure;
         }
