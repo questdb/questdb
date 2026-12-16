@@ -77,7 +77,7 @@ import java.util.function.Supplier;
  * a LIMIT between the joins and the filter, which keeps the filter above the joins, whatever values it binds.
  */
 public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
-    private static final String[] EXECUTION_STOP_MESSAGES = {"cancelled by user", "guard read failed", "guard out of memory", "guard denied"};
+    private static final String[] EXECUTION_STOP_MESSAGES = {"cancelled by user", "guard read failed", "guard denied"};
     private static final String EXPECTED_ASYNC_FILTER = JitUtil.isJitSupported() ? "Async JIT Filter" : "Async Filter";
 
     @Test
@@ -5334,7 +5334,6 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
         final ObjList<Supplier<RuntimeException>> stops = new ObjList<>();
         stops.add(CairoException::queryCancelled);
         stops.add(() -> CairoException.critical(5).put("guard read failed"));
-        stops.add(() -> CairoException.nonCritical().setOutOfMemory(true).put("guard out of memory"));
         stops.add(() -> CairoException.authorization().put("guard denied"));
         return stops;
     }
@@ -5365,6 +5364,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
         failures.add(() -> CairoException.nonCritical().put("`null` is not a valid stride"));
         failures.add(() -> ImplicitCastException.inconvertibleValue(0, "x", ColumnType.STRING, ColumnType.TIMESTAMP));
         failures.add(UnsupportedOperationException::new);
+        failures.add(() -> CairoException.nonCritical().setOutOfMemory(true).put("guard out of memory"));
         return failures;
     }
 
