@@ -1201,6 +1201,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         return planner;
     }
 
+    /**
+     * The sub-queries the planner generated for the statement this compiler compiled last, each generation counted.
+     */
+    @TestOnly
+    public long getSubqueryGenerationCount() {
+        return planner.getSubqueryGenerationCount();
+    }
+
     @TestOnly
     public int getSubqueryPoolCapacity() {
         return planner.getSubqueryPoolCapacity();

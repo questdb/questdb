@@ -114,6 +114,8 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     // columns take the names of the SELECT's columns, see validateSelectColumnNames().
     private boolean isCreateTableSelectCompile;
     private LogicalPlan root;
+    // The sub-queries generateSubquery() generated since the last clear(), see getSubqueryGenerationCount().
+    private long subqueryGenerationCount;
     // The dependency map of the view whose SELECT the statement records, which optimise() fills, or null when the
     // statement records no view definition. Set through setViewDefinitionDependencies(), which keeps the binder's flag
     // in step with it.
@@ -212,6 +214,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
      */
     @Override
     public void clear() {
+        subqueryGenerationCount = 0;
         Throwable failure = clearPlan(null, true);
         expressionScope.clearAndTrim();
         nonDeterministicCalls.clear();
@@ -247,6 +250,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
 
     @Override
     public RecordCursorFactory generateSubquery(Subquery subquery, SqlExecutionContext executionContext) throws SqlException {
+        subqueryGenerationCount++;
         final int depth = scopes.depth();
         executionContext.pushTimestampRequiredFlag(false);
         boolean isWindowContextPushed = false;
@@ -572,6 +576,14 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     @TestOnly
     long getViewDependencyVisitCount() {
         return viewDefinitionReads.getVisitCount();
+    }
+
+    /**
+     * The sub-queries the planner generated for the statement it compiled last, each generation counted.
+     */
+    @TestOnly
+    long getSubqueryGenerationCount() {
+        return subqueryGenerationCount;
     }
 
     @TestOnly

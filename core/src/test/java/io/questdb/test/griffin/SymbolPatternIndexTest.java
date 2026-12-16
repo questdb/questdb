@@ -55,6 +55,7 @@ import io.questdb.cairo.sql.async.WorkStealingStrategy;
 import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -3319,7 +3320,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testBailoutDeepNestedSubQueryCompilesInBoundedTime() throws Exception {
+    public void testBailoutDeepNestedSubQueryGeneratesEachSubQueryOnce() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE nest_idx (id INT, sym SYMBOL INDEX, tag SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO nest_idx " +
@@ -3335,14 +3336,23 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             }
             sql.append("(SELECT sym FROM nest_idx WHERE v > 10)").append(tail);
 
-            final long start = System.nanoTime();
             assertQuery(sql.toString())
                     .noRandomAccess()
                     .expectSize()
                     .noLeakCheck()
                     .returns("count\n5\n");
-            final long elapsedMs = (System.nanoTime() - start) / 1_000_000;
-            Assert.assertTrue("depth-16 nested symbol-pattern sub-query compile took " + elapsedMs + "ms", elapsedMs < 5_000);
+            // Each of the 17 sub-queries generates once, also where the filter clones itself for each worker.
+            for (int workerCount : new int[]{1, 4}) {
+                try (
+                        SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                        SqlExecutionContext context = new SqlExecutionContextImpl(engine, workerCount)
+                                .with(securityContext, bindVariableService, null, -1, circuitBreaker);
+                        RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()
+                ) {
+                    Assert.assertEquals("worker count " + workerCount, 17, compiler.getSubqueryGenerationCount());
+                    assertFactory(factory).withContext(context).noRandomAccess().expectSize().returns("count\n5\n");
+                }
+            }
         });
     }
 
