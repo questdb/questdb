@@ -48,8 +48,11 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 
 public class MatViewStateStoreImpl implements MatViewStateStore {
-    private static final Log LOG = LogFactory.getLog(MatViewStateStoreImpl.class);
     private static final FiberLocal<MatViewTimerTask> tlTimerTask = new FiberLocal<>(MatViewTimerTask::new);
+    // Not final: LogFactory.enableGuaranteedLogging() swaps in a logger that never drops a line, so a
+    // test can assert a line the async log would drop when its ring is full.
+    @SuppressWarnings("FieldMayBeFinal")
+    private static Log LOG = LogFactory.getLog(MatViewStateStoreImpl.class);
     private final Function<CharSequence, AtomicLong> createLastNotifiedTxn;
     private final Function<CharSequence, AtomicLong> createLastTruncateTxn;
     private final CairoEngine engine;

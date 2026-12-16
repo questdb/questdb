@@ -554,6 +554,20 @@ public class TableReader implements Closeable, SymbolTableSource {
         return createIndexReaderAt(index, columnBase, columnIndex, columnNameTxn, direction, partitionTxn);
     }
 
+    /**
+     * Returns the exact logical row count of a Delta partition without Java {@link #openPartition}
+     * or Delta window binding (and without opening base column files for native or remote Parquet
+     * bases), or {@code -1} when the partition has inexact (uncompacted dedup) windows or no Delta
+     * state.
+     */
+    public long getExactDeltaPartitionRowCount(int partitionIndex) {
+        final long state = getOrOpenPartitionState(partitionIndex);
+        if (state == 0 || partitionFrameStateFactory.hasInexactRowCount(state)) {
+            return -1;
+        }
+        return partitionFrameStateFactory.getLogicalRowCount(state);
+    }
+
     public long getLogicalPartitionRowCount(int partitionIndex, long baseRows) {
         final long state = getOrOpenPartitionState(partitionIndex);
         return state == 0 ? baseRows : partitionFrameStateFactory.getLogicalRowCount(state);

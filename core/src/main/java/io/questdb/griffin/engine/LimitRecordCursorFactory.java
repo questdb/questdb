@@ -273,7 +273,7 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             ensureReadyToConsume();
             if (isBaseSizeKnown()) {
                 sizeCounter.add(remaining);
-            } else {
+            } else if (remaining > 0) {
                 counter.set(remaining);
                 // No further reads after the skip -- max=0 lets the base
                 // skip the landing-frame decode altogether.
@@ -558,6 +558,7 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         private long currentRow;
         private int currentSlice = -1;
         private long currentSliceEnd;
+        private boolean isCountOnly;
         private boolean isFetched;
         private boolean isOpen;
         private long remaining;
@@ -588,6 +589,7 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         @Override
         public void close() {
             slices.clear();
+            isCountOnly = false;
             isFetched = false;
             isOpen = false;
             totalRows = -1;
@@ -605,6 +607,17 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             }
             if (remaining <= 0) {
                 return false;
+            }
+            if (isCountOnly) {
+                // Count-only fetch left frameAddressCache and slices empty; materialize slices
+                // now that the caller rewound and is reading rows.
+                final long skipFromTop = totalRows - remaining;
+                frameCursor.toTop();
+                fetchFrames(false);
+                if (skipFromTop > 0) {
+                    remaining -= skipFromTop;
+                    advancePosition(skipFromTop);
+                }
             }
             while (currentRow == currentSliceEnd) {
                 currentSlice--;
@@ -675,7 +688,26 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             final long actualSkip = Math.min(toSkip, remaining);
             skipCounter.dec(actualSkip);
             remaining -= actualSkip;
-            long left = actualSkip;
+            if (!isCountOnly) {
+                advancePosition(actualSkip);
+            }
+        }
+
+        @Override
+        public void toPlan(PlanSink sink) {
+            sink.type("Reverse limit page frame scan");
+        }
+
+        @Override
+        public void toTop() {
+            if (!isFetched) {
+                return;
+            }
+            resetPosition();
+        }
+
+        private void advancePosition(long count) {
+            long left = count;
             while (left > 0) {
                 final long inSlice = baseDescending
                         ? currentRow - currentSliceEnd
@@ -697,30 +729,27 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             }
         }
 
-        @Override
-        public void toPlan(PlanSink sink) {
-            sink.type("Reverse limit page frame scan");
-        }
-
-        @Override
-        public void toTop() {
-            if (!isFetched) {
-                return;
-            }
-            resetPosition();
-        }
-
         private void fetchFrames(boolean countOnly) {
+            slices.clear();
+            frameCount = 0;
+            isCountOnly = countOnly;
             long skipLeft = tailSkip;
             long takeLeft = takeLimit;
             long total = 0;
             PageFrame frame;
-            while (takeLeft > 0 && (frame = frameCursor.next(skipLeft)) != null) {
+            while (takeLeft > 0 && (frame = frameCursor.next(countOnly ? Long.MAX_VALUE : skipLeft)) != null) {
                 circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
                 final long frameSize = frame.getPartitionHi() - frame.getPartitionLo();
                 if (frame.isSkipSkeleton()) {
-                    assert frameSize <= skipLeft;
-                    skipLeft -= frameSize;
+                    assert countOnly || frameSize <= skipLeft;
+                    if (frameSize <= skipLeft) {
+                        skipLeft -= frameSize;
+                        continue;
+                    }
+                    final long takeFromFrame = Math.min(frameSize - skipLeft, takeLeft);
+                    total += takeFromFrame;
+                    skipLeft = 0;
+                    takeLeft -= takeFromFrame;
                     continue;
                 }
                 final long frameRowCount;
@@ -731,7 +760,9 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
                         continue;
                     }
                     frameRowCount = frameSize;
-                    frameAddressCache.add(frameCount, frame);
+                    if (!countOnly) {
+                        frameAddressCache.add(frameCount, frame);
+                    }
                 } else {
                     final long resolved = frame.getResolvedRowCount();
                     if (resolved > -1) {
@@ -739,50 +770,43 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
                             skipLeft -= resolved;
                             continue;
                         }
-                        frameAddressCache.add(frameCount, frame);
-                        final boolean bounded = takeLeft < resolved - skipLeft && skipLeft + takeLeft <= Integer.MAX_VALUE;
+                        if (countOnly) {
+                            frameRowCount = resolved;
+                        } else {
+                            frameAddressCache.add(frameCount, frame);
+                            final boolean bounded = takeLeft < resolved - skipLeft && skipLeft + takeLeft <= Integer.MAX_VALUE;
+                            if (bounded) {
+                                final int needed = (int) (skipLeft + takeLeft);
+                                if (baseDescending) {
+                                    frameRowCount = frameMemoryPool.navigateToLeadingRows(frameCount, needed).getRowCount();
+                                } else {
+                                    frameRowCount = frameMemoryPool.navigateToTrailingRows(frameCount, needed).getRowCount();
+                                    if (frameMemoryPool.isTrailingPartial(frameCount)) {
+                                        sliceTrailingMaxRows = needed;
+                                    }
+                                }
+                            } else {
+                                frameRowCount = resolved;
+                            }
+                        }
+                    } else if (skipLeft >= frameSize) {
+                        frameRowCount = frameMemoryPool.countRows(frame);
+                        skipLeft -= frameRowCount;
+                        continue;
+                    } else if (countOnly) {
+                        final boolean bounded = takeLeft < frameSize - skipLeft && skipLeft + takeLeft <= Integer.MAX_VALUE;
                         if (bounded) {
                             final int needed = (int) (skipLeft + takeLeft);
-                            if (countOnly) {
-                                if (baseDescending) {
-                                    frameRowCount = resolved;
-                                } else {
-                                    frameRowCount = needed;
-                                    sliceTrailingMaxRows = needed;
-                                }
-                            } else if (baseDescending) {
-                                frameRowCount = frameMemoryPool.navigateToLeadingRows(frameCount, needed).getRowCount();
-                            } else {
-                                frameRowCount = frameMemoryPool.navigateToTrailingRows(frameCount, needed).getRowCount();
-                                if (frameMemoryPool.isTrailingPartial(frameCount)) {
-                                    sliceTrailingMaxRows = needed;
-                                }
-                            }
+                            frameRowCount = baseDescending
+                                    ? frameMemoryPool.countRows(frame, needed)
+                                    : frameMemoryPool.countRowsTrailing(frame, needed);
                         } else {
-                            frameRowCount = resolved;
+                            frameRowCount = frameMemoryPool.countRows(frame);
                         }
                     } else {
                         frameAddressCache.add(frameCount, frame);
-                        if (skipLeft >= frameSize) {
-                            frameRowCount = frameMemoryPool.countRows(frameCount);
-                            frameCount++;
-                            skipLeft -= frameRowCount;
-                            continue;
-                        }
                         final boolean bounded = takeLeft < frameSize - skipLeft && skipLeft + takeLeft <= Integer.MAX_VALUE;
-                        if (countOnly) {
-                            if (bounded) {
-                                final int needed = (int) (skipLeft + takeLeft);
-                                frameRowCount = baseDescending
-                                        ? frameMemoryPool.countRows(frameCount, needed)
-                                        : frameMemoryPool.countRowsTrailing(frameCount, needed);
-                                if (!baseDescending && frameRowCount >= needed) {
-                                    sliceTrailingMaxRows = needed;
-                                }
-                            } else {
-                                frameRowCount = frameMemoryPool.countRows(frameCount);
-                            }
-                        } else if (bounded) {
+                        if (bounded) {
                             final int needed = (int) (skipLeft + takeLeft);
                             if (baseDescending) {
                                 frameRowCount = frameMemoryPool.navigateToLeadingRows(frameCount, needed).getRowCount();
@@ -796,6 +820,17 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
                             frameRowCount = frameMemoryPool.navigateTo(frameCount).getRowCount();
                         }
                     }
+                }
+                if (countOnly) {
+                    if (skipLeft >= frameRowCount) {
+                        skipLeft -= frameRowCount;
+                        continue;
+                    }
+                    final long takeFromFrame = Math.min(frameRowCount - skipLeft, takeLeft);
+                    total += takeFromFrame;
+                    skipLeft = 0;
+                    takeLeft -= takeFromFrame;
+                    continue;
                 }
                 final int frameIndex = frameCount++;
                 if (skipLeft >= frameRowCount) {
@@ -885,15 +920,14 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         }
 
         private void resetPosition() {
-            final int sliceCount = slices.size() / SLICE_LONGS;
             remaining = totalRows;
             currentFrameIndex = -1;
-            if (sliceCount == 0) {
+            if (isCountOnly || slices.size() == 0) {
                 currentSlice = -1;
                 currentRow = 0;
                 currentSliceEnd = 0;
             } else {
-                loadSlice(sliceCount - 1);
+                loadSlice(slices.size() / SLICE_LONGS - 1);
             }
         }
 
@@ -917,6 +951,7 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             this.takeLimit = takeLimit;
             this.baseDescending = baseDescending;
             this.slices.clear();
+            this.isCountOnly = false;
             this.isFetched = false;
             this.totalRows = -1;
             this.remaining = 0;

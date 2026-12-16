@@ -353,6 +353,125 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCountRowsTrailingTransientFrameAndFaultCleanup() throws Exception {
+        assertMemoryLeak(() -> {
+            final int rows = 10;
+            final long state = allocCustomFrameState(
+                    rows,
+                    PartitionFrameState.WINDOW_HAS_DELTA | PartitionFrameState.WINDOW_ROW_COUNT_INEXACT
+            );
+            final long baseBuf = Unsafe.malloc((long) rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            final SyntheticCustomDecoder decoder = new SyntheticCustomDecoder(rows);
+            try {
+                final CairoConfiguration customConfig = new DefaultTestCairoConfiguration(root) {
+                    @Override
+                    public PartitionFrameDecoder newPartitionFrameDecoder() {
+                        return decoder;
+                    }
+                };
+                final GenericRecordMetadata metadata = new GenericRecordMetadata();
+                metadata.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+                metadata.add(new TableColumnMetadata("v1", ColumnType.LONG));
+                metadata.setTimestampIndex(0);
+                decoder.survivorsPerFrame = new int[]{6};
+                decoder.columnCount = 2;
+
+                final PageFrame exactFrame = new SyntheticCustomFrame(0, 0, rows, rows, baseBuf, (long) rows * Long.BYTES, 2);
+                final PageFrame resolvedFrame = new SyntheticCustomFrame(state, 0, rows, 0, baseBuf, (long) rows * Long.BYTES, 2) {
+                    @Override
+                    public long getResolvedRowCount() {
+                        return 6;
+                    }
+                };
+                final PageFrame wholeUnresolvedFrame = new SyntheticCustomFrame(state, 0, rows, 0, baseBuf, (long) rows * Long.BYTES, 2);
+                final PageFrame subWindowUnresolvedFrame = new SyntheticCustomFrame(state, 0, 8, 0, baseBuf, (long) rows * Long.BYTES, 2);
+
+                try (PageFrameAddressCache addressCache = new PageFrameAddressCache();
+                     PageFrameMemoryPool pool = new PageFrameMemoryPool(customConfig)) {
+                    final SyntheticCustomFrameCursor cursor = new SyntheticCustomFrameCursor(2, wholeUnresolvedFrame);
+                    addressCache.of(metadata, cursor);
+                    pool.of(addressCache);
+
+                    // 1. maxRows <= 0 returns 0 without decoding.
+                    Assert.assertEquals(0, pool.countRowsTrailing(wholeUnresolvedFrame, 0));
+                    Assert.assertEquals(0, pool.countRowsTrailing(wholeUnresolvedFrame, -1));
+                    Assert.assertEquals(0, pool.countRowsTrailing(wholeUnresolvedFrame, Integer.MIN_VALUE));
+                    Assert.assertEquals(0, decoder.decodeSubframeCalls + decoder.decodeTrailingCalls);
+
+                    // 2. Exact frame returns min(frameSize, maxRows) without decoding.
+                    Assert.assertEquals(4, pool.countRowsTrailing(exactFrame, 4));
+                    Assert.assertEquals(10, pool.countRowsTrailing(exactFrame, 20));
+                    Assert.assertEquals(0, decoder.decodeSubframeCalls + decoder.decodeTrailingCalls);
+
+                    // 3. Resolved inexact frame returns min(resolved, maxRows) without decoding.
+                    Assert.assertEquals(4, pool.countRowsTrailing(resolvedFrame, 4));
+                    Assert.assertEquals(6, pool.countRowsTrailing(resolvedFrame, 9));
+                    Assert.assertEquals(0, decoder.decodeSubframeCalls + decoder.decodeTrailingCalls);
+
+                    // 4. Bounded whole-window unresolved frame: uses prepareWindowTrailing + decodeTrailingSubframe,
+                    //    leaves addressCache and byFrameIndex untouched.
+                    Assert.assertEquals(4, pool.countRowsTrailing(wholeUnresolvedFrame, 4));
+                    Assert.assertEquals(1, decoder.decodeTrailingCalls);
+                    Assert.assertEquals(0, decoder.decodeSubframeCalls);
+                    Assert.assertEquals(0, decoder.lastProjectionPairCount);
+                    Assert.assertEquals(0, addressCache.getFrameCount());
+                    Assert.assertEquals(0, pool.getCachedFrameCount());
+
+                    // 5. Unbounded (maxRows >= requestedRows): falls back to prepareWindow + 3-arg decodeSubframe.
+                    Assert.assertEquals(6, pool.countRowsTrailing(wholeUnresolvedFrame, rows));
+                    Assert.assertEquals(1, decoder.decodeSubframeCalls);
+                    Assert.assertEquals(0, decoder.lastProjectionPairCount);
+
+                    // 6. Sub-window (rowGroupHi < logicalRowCount): falls back to prepareWindow + decodeTrailingSubframe.
+                    Assert.assertEquals(3, pool.countRowsTrailing(subWindowUnresolvedFrame, 3));
+                    Assert.assertEquals(2, decoder.decodeTrailingCalls);
+                    Assert.assertEquals(0, decoder.lastProjectionPairCount);
+
+                    // 7. Fault cleanup in catch (Throwable): prepareWindow and decodeTrailingSubframe failures
+                    //    release the partition frame window, leak zero resources, and leave the pool reusable.
+                    pool.releasePartitionFrameWindow();
+                    decoder.throwOnPrepareWindow = true;
+                    final int relBeforePrep = decoder.releaseWindowCalls;
+                    try {
+                        pool.countRowsTrailing(wholeUnresolvedFrame, 4);
+                        Assert.fail("expected prepareWindow failure");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "synthetic prepareWindow failure");
+                    } finally {
+                        decoder.throwOnPrepareWindow = false;
+                    }
+                    Assert.assertTrue(decoder.releaseWindowCalls > relBeforePrep);
+                    Assert.assertFalse(pool.isPartitionFrameWindowPrepared());
+
+                    decoder.throwOnTrailing = true;
+                    final int relBeforeTrail = decoder.releaseWindowCalls;
+                    try {
+                        pool.countRowsTrailing(wholeUnresolvedFrame, 4);
+                        Assert.fail("expected trailing decode failure");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "synthetic trailing decode failure");
+                    } finally {
+                        decoder.throwOnTrailing = false;
+                    }
+                    Assert.assertTrue(decoder.releaseWindowCalls > relBeforeTrail);
+                    Assert.assertFalse(pool.isPartitionFrameWindowPrepared());
+                    Assert.assertEquals(decoder.allocatedResources, decoder.releasedResources);
+
+                    // Pool remains usable after fault cleanup.
+                    Assert.assertEquals(4, pool.countRowsTrailing(wholeUnresolvedFrame, 4));
+                    Assert.assertEquals(0, addressCache.getFrameCount());
+                    Assert.assertEquals(0, pool.getCachedFrameCount());
+                }
+                Assert.assertEquals(decoder.allocatedResources, decoder.releasedResources);
+            } finally {
+                decoder.freeData();
+                Unsafe.free(baseBuf, (long) rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(state, customFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
     public void testCountRowsCustomInexactAndCachePaths() throws Exception {
         assertMemoryLeak(() -> {
             final int rows = 10;
@@ -1674,6 +1793,7 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
         boolean throwOnLeading;
         boolean throwOnPrepareWindow;
         boolean throwOnSubframe;
+        boolean throwOnTrailing;
         boolean useDefaultLeading;
         private long chargedWindowTrackerAddr;
         private long dataAddr;
@@ -1761,6 +1881,9 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
 
         @Override
         public long decodeTrailingSubframe(RowGroupBuffers buffers, int rowLo, int rowHi, int maxRows, boolean retainRuns) {
+            if (throwOnTrailing) {
+                throw CairoException.nonCritical().put("synthetic trailing decode failure");
+            }
             decodeTrailingCalls++;
             final int requested = rowHi - rowLo;
             final int survivors = survivorsPerFrame != null ? survivorsPerFrame[activeFrame] : totalRows;
