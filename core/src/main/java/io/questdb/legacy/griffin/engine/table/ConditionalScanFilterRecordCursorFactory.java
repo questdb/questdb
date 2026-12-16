@@ -66,7 +66,8 @@ import java.io.Closeable;
  * <p>
  * Both branches always open the underlying base scan, preserving {@link io.questdb.legacy.griffin.engine.join.SharedPrimary}
  * and {@link io.questdb.legacy.griffin.engine.join.OuterJoinNullCheck} invariants. The factory never
- * advertises {@link #supportsFilterStealing()} or {@link #supportsTimeFrameCursor()}, because
+ * advertises {@link io.questdb.legacy.cairo.sql.LegacyRecordCursorFactory#supportsFilterStealing()} or
+ * {@link #supportsTimeFrameCursor()}, because
  * stealing would evaluate the filter unconditionally and {@link #newTimeFrameCursor()} carries no
  * {@link SqlExecutionContext}.
  */
