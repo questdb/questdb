@@ -246,9 +246,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         if (keyTableRead != null) {
             sink.attr("keyTable").val(keyTableRead.table());
         }
-        if (deferredNullKeyBatchRows > 0) {
-            sink.attr("nullKeyMatchBatch").val(deferredNullKeyBatchRows);
-        }
+        HashOuterJoinNullKeys.toPlan(sink, deferredNullKeyBatchRows);
         if (symbolTranslatingRecord != null) {
             sink.attr("symbolKeyJoin").val(true);
         }
@@ -597,7 +595,10 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
                 return false;
             }
             if (nullKeys.isMatchDeferred()) {
-                return hasNextDeferred();
+                hasMaster(true);
+                final boolean hasRow = nullKeys.hasNextDeferred(masterCursor, record, slaveRecord, matchIdsMap);
+                hasMaster(false);
+                return hasRow;
             }
             // Take the cursor only now: the probe's withKey() can grow the map and move its memory.
             if (mapCursor == null) {
@@ -833,30 +834,6 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             // A key has at least one row.
             slaveCursor.recordAt(slaveRecord, slaveChainCursor.next());
             hasSlave(true);
-            return true;
-        }
-
-        /**
-         * Moves to the next row of the NULL key chain no probed row passes the ON residual with, once the probe ended,
-         * for a join that defers matching them, see {@link HashOuterJoinNullKeys#isMatchDeferred}: reads the probed rows
-         * once, from the first, for each batch of the chain's rows until each row of the batch is matched or the probed
-         * rows end, and returns the rows of the batch left unmatched. False past the last row of the chain.
-         */
-        private boolean hasNextDeferred() {
-            while (!nullKeys.nextDeferredRow()) {
-                if (!nullKeys.loadDeferredRows(slaveRecord, matchIdsMap)) {
-                    return false;
-                }
-                hasMaster(true);
-                masterCursor.toTop();
-                while (masterCursor.hasNext()) {
-                    circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-                    if (!nullKeys.matchDeferredRows(record, slaveRecord, matchIdsMap)) {
-                        break;
-                    }
-                }
-                hasMaster(false);
-            }
             return true;
         }
 

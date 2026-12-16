@@ -734,6 +734,7 @@ final class JoinOperatorPlanning implements Mutable {
             step.setMatchFilterScope(PlanToFactoryRules.matchFilterScope(join, i));
             planJoinedRowFilter(step, masterOutput);
             step.setFilterAlgorithm(joinFilterAlgorithm(step));
+            step.setDeferredNullKeyBatchRows(PlanToFactoryRules.deferredNullKeyBatchRows(join, i));
         }
         final OutputSchema lastOutput = ordered.getLast().getOutput();
         final OutputSchema joinOutput = join.getOutput();
@@ -997,19 +998,16 @@ final class JoinOperatorPlanning implements Mutable {
     }
 
     /**
-     * Lets the light RIGHT or FULL hash join under the LIMIT match the rows of its NULL key chain to its probed rows
-     * only once the probe ends, see {@link PlanToFactoryRules#deferredNullKeyStep}, a batch of as many rows as the
-     * LIMIT reads per pass over the probed rows, see {@link PlanToFactoryRules#deferredNullKeyBatchRows}. Matched as
-     * the join probes, those rows cost an evaluation of the ON residual per probed row each, and come out only after
-     * the last probed row; deferred, the first rows of the chain no probed row matches come out after a pass that
-     * evaluates the ON residual of a probed row with the rows of one batch, so that the LIMIT stops the join before it
-     * matches the rest. A LIMIT that reads the last rows reads every row, and one whose count only execution knows
-     * may, so the join matches the rows as it probes under either.
+     * Bounds the batches of the NULL key chain the RIGHT or FULL hash join under the LIMIT matches per pass over its
+     * probed rows once the probe ends, see {@link PlanToFactoryRules#deferredNullKeyStep}, by the rows the LIMIT
+     * reads, see {@link PlanToFactoryRules#limitedNullKeyBatchRows}: the batches grow with the work of the passes, and
+     * a batch larger than the rows the LIMIT reads would only match rows the LIMIT never reads. A LIMIT that reads the
+     * last rows reads every row, which the join then matches as it probes, without passes.
      */
     static void planDeferredNullKeyMatch(LimitPlan limit) {
         final JoinInput step = PlanToFactoryRules.deferredNullKeyStep(limit);
         if (step != null) {
-            step.setDeferredNullKeyBatchRows(PlanToFactoryRules.deferredNullKeyBatchRows(limit));
+            step.setDeferredNullKeyBatchRows(PlanToFactoryRules.limitedNullKeyBatchRows(limit, step.getDeferredNullKeyBatchRows()));
         }
     }
 

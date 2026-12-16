@@ -1067,7 +1067,7 @@ final class OperatorPlanning implements Mutable {
 
     /**
      * Decides which operator applies the LIMIT and, over a sort, how the sort implements it, the copy a LIMIT
-     * operator that counts its rows reads them again from, see {@link RowCopyPlanning#copyInput}, and how many rows of
+     * operator that counts its rows reads them again from, see {@link RowCopyPlanning#copyInput}, and the most rows of
      * its NULL key chain a RIGHT or FULL join under it matches per pass over its probed rows, see
      * {@link JoinOperatorPlanning#planDeferredNullKeyMatch}.
      */

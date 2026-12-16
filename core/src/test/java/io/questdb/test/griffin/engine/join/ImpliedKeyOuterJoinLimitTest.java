@@ -34,9 +34,10 @@ import org.junit.Assert;
 import org.junit.Test;
 
 /**
- * A RIGHT or FULL join whose ON residual NULL-extends it, with a key a later WHERE implies, under a LIMIT that reads
- * its first rows: the join matches the rows of the NULL key chain it hashes to its probed rows only once the probe
- * ends, a batch of as many rows as the LIMIT reads per pass over the probed rows, so that the LIMIT stops it early.
+ * A RIGHT or FULL join whose ON residual NULL-extends it, with a key a later WHERE implies: the join matches the rows
+ * of the NULL key chain it hashes to its probed rows only once the probe ends, in batches that grow with the
+ * evaluations of the passes over the probed rows before them, up to the rows a LIMIT that reads the first rows reads,
+ * so that a consumer that stops early stops it early.
  * <p>
  * Tables {@code a} and {@code b} hold, as (id, k, v): a1 (1, 1, 10), a2 (2, 2, 1), a3 (3, NULL, 10), a4 (4, NULL, 1),
  * a5 (5, 1, 1), a6 (6, 2, 30), a7 (7, NULL, -5); b10 (10, 1, 5), b11 (11, 1, 20), b12 (12, NULL, 5),
@@ -69,12 +70,13 @@ public class ImpliedKeyOuterJoinLimitTest extends AbstractCairoTest {
             """;
 
     @Test
-    public void testBindLimitMatchesAsItProbes() throws Exception {
+    public void testBindLimitDefersNullKeyMatch() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
             final String sql = "SELECT * FROM (" + join("a_big", "FULL") + " LIMIT $1) ORDER BY a_id, b_id";
             bindVariableService.setLong(0, 3);
-            assertQuery(sql).noLeakCheck().assertsPlanNotContaining("nullKeyMatchBatch");
+            // only execution knows the rows the LIMIT reads, which leaves the batches the bound of a join without one
+            assertQuery(sql).noLeakCheck().assertsPlanContaining("nullKeyMatchBatch: 4096");
             // a1 comes first, a3 with its two pairs next, then a7; the hashed b13 and b17 come last
             final ObjList<BindVarTuple> cases = new ObjList<>();
             cases.add(BindVarTuple.ok("first row", """
@@ -117,18 +119,19 @@ public class ImpliedKeyOuterJoinLimitTest extends AbstractCairoTest {
                             + " Outer Join Light", "impliedKey: true", "nullKeyMatchBatch: 3");
                     assertQuery(sql + " LIMIT 2, 5").noLeakCheck().assertsPlanContaining("nullKeyMatchBatch: 5");
                     assertQuery(sql + " LIMIT 5, 2").noLeakCheck().assertsPlanContaining("nullKeyMatchBatch: 5");
-                    assertQuery(sql + " LIMIT 1_000_000").noLeakCheck().assertsPlanContaining("nullKeyMatchBatch: 1000000");
-                    // no LIMIT, one that reads the last rows, one that reads none, and one only execution knows
-                    assertQuery(sql).noLeakCheck().assertsPlanNotContaining("nullKeyMatchBatch");
+                    // no LIMIT, and one that reads more rows than a batch holds
+                    assertQuery(sql + " LIMIT 1_000_000").noLeakCheck().assertsPlanContaining("nullKeyMatchBatch: 4096");
+                    assertQuery(sql).noLeakCheck().assertsPlanContaining("nullKeyMatchBatch: 4096");
+                    // a LIMIT that reads the last rows, and one that reads none
                     assertQuery(sql + " LIMIT -3").noLeakCheck().assertsPlanNotContaining("nullKeyMatchBatch");
                     assertQuery(sql + " LIMIT 2, -1").noLeakCheck().assertsPlanNotContaining("nullKeyMatchBatch");
                     assertQuery(sql + " LIMIT -3, -1").noLeakCheck().assertsPlanNotContaining("nullKeyMatchBatch");
                     assertQuery(sql + " LIMIT 0").noLeakCheck().assertsPlanNotContaining("nullKeyMatchBatch");
                     // an ON residual that may change its answer for a pair it evaluates again
                     assertQuery(onRandom(sql) + " LIMIT 3").noLeakCheck().assertsPlanNotContaining("nullKeyMatchBatch");
-                    // a NULL bound
+                    // a NULL bound, which only execution resolves
                     for (String limit : new String[]{" LIMIT NULL::LONG", " LIMIT NULL::INT", " LIMIT NULL::LONG, 3", " LIMIT 2, NULL::LONG"}) {
-                        assertQuery(sql + limit).noLeakCheck().assertsPlanNotContaining("nullKeyMatchBatch");
+                        assertQuery(sql + limit).noLeakCheck().assertsPlanContaining("nullKeyMatchBatch: 4096");
                         assertSqlCursors(onRandom(sql) + limit, sql + limit);
                     }
                     assertQuery("SELECT * FROM (" + sql + " LIMIT NULL::LONG) ORDER BY a_id, b_id").noLeakCheck().expectSize()
@@ -165,7 +168,7 @@ public class ImpliedKeyOuterJoinLimitTest extends AbstractCairoTest {
             // a LIMIT over no join, and an upper bound only execution knows
             assertQuery("SELECT * FROM a_big LIMIT 3").noLeakCheck().assertsPlanNotContaining("nullKeyMatchBatch");
             bindVariableService.setLong(0, 3);
-            assertQuery(join("a_big", "FULL") + " LIMIT 1, $1").noLeakCheck().assertsPlanNotContaining("nullKeyMatchBatch");
+            assertQuery(join("a_big", "FULL") + " LIMIT 1, $1").noLeakCheck().assertsPlanContaining("nullKeyMatchBatch: 4096");
         });
     }
 
@@ -233,9 +236,11 @@ public class ImpliedKeyOuterJoinLimitTest extends AbstractCairoTest {
             execute("CREATE TABLE pb AS (SELECT NULL::INT k, 100::INT v FROM long_sequence(50))");
             final String sql = "SELECT a.v, b.v FROM pa a FULL JOIN pb b ON test_latched_counter() AND a.v >= b.v WHERE a.k = b.k";
             assertQuery(sql + " LIMIT 3").noLeakCheck().assertsPlanContaining("nullKeyMatchBatch: 3", "filter: (test_latched_counter() and a.v>=b.v)");
-            // matched as it probes, each hashed row costs an evaluation per probed row: 200 * 50
+            assertQuery(sql).noLeakCheck().assertsPlanContaining("nullKeyMatchBatch: 4096");
+            // a hashed row no probed row passes with costs an evaluation per probed row, in any batch: 200 * 50
             assertEvaluations(sql, 50, 10_000);
-            // deferred, a pass over the 200 probed rows evaluates the rows of one batch each
+            // a pass over the 200 probed rows evaluates the rows of one batch each: one row first, then one more than
+            // the evaluations of the passes before pay for at one per probed row, up to the rows the LIMIT reads
             assertEvaluations(sql + " LIMIT 1", 1, 200);
             assertEvaluations(sql + " LIMIT 3", 3, 600);
             assertEvaluations(sql + " LIMIT 1, 3", 2, 600);
@@ -248,13 +253,14 @@ public class ImpliedKeyOuterJoinLimitTest extends AbstractCairoTest {
             // with none
             execute("CREATE TABLE pc AS (SELECT NULL::INT k, (CASE WHEN x > 48 THEN 5 ELSE 100 END)::INT v FROM long_sequence(50))");
             final String matched = sql.replace("JOIN pb b", "JOIN pc b");
-            // as it probes: 50 rows for the first probed row, then 48 for each of the other 199
-            assertEvaluations(matched, 48, 50 + 199 * 48);
+            // rows 50 and 49 pass with the first probed row, and the 48 others meet all 200, as matching them as the
+            // join probes costs: 50 rows for the first probed row, then 48 for each of the other 199
+            assertEvaluations(matched, 48, 1 + 1 + 48 * 200);
             // batches of one: rows 50 and 49 pass with the first probed row, row 48 meets all 200
             assertEvaluations(matched + " LIMIT 1", 1, 1 + 1 + 200);
-            // batches of three: rows 50 and 49 pass with the first probed row, row 48 meets the other 199, rows 47, 46
-            // and 45 meet all 200
-            assertEvaluations(matched + " LIMIT 3", 3, 3 + 199 + 3 * 200);
+            // rows 50, 49 and 48 one at a time, as their 202 evaluations pay for a batch of two rows, 47 and 46, which
+            // meet all 200
+            assertEvaluations(matched + " LIMIT 3", 3, 1 + 1 + 200 + 2 * 200);
         });
     }
 

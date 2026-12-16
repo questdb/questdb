@@ -56,6 +56,7 @@ import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.MutationStep;
 import io.questdb.test.tools.TestUtils;
+import io.questdb.test.tools.TripAtCheckCircuitBreaker;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -4107,7 +4108,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 Assert.assertEquals(1L, prefixStats[0]);
                 // Per slave row read: one check for each of the 500 rows that match at once, 500 for the first that does not.
                 Assert.assertTrue("expected one slave row resolved at a time (< 5_000 checks), got "
-                        + prefixStats[1] + " (fullFat=" + isFullFat + ")", isFullFat || prefixStats[1] < 5_000L);
+                        + prefixStats[1] + " (fullFat=" + isFullFat + ")", prefixStats[1] < 5_000L);
 
                 final boolean isPrevPar = sqlExecutionContext.isParallelFilterEnabled();
                 ((SqlExecutionContextImpl) sqlExecutionContext).setParallelFilterEnabled(false);
@@ -5593,6 +5594,97 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUnmatchedNullKeyRowsComeOutOnePassAtATime() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a1_m (k INT, v INT)");
+            execute("INSERT INTO a1_m SELECT (1 + (x % 50))::INT, 10 FROM long_sequence(2_000)");
+            execute("CREATE TABLE a1_m5 (k INT, v INT)");
+            execute("INSERT INTO a1_m5 SELECT (1 + (x % 50))::INT, 10 FROM long_sequence(500)");
+            execute("CREATE TABLE a1_b (id INT, k INT, u INT)");
+            execute("INSERT INTO a1_b SELECT x::INT, NULL::INT, 100 FROM long_sequence(1_000)");
+            final String on = " JOIN %s b ON test_latched_counter() AND m.v > b.u WHERE m.k = b.k";
+            final String plainJoin = "SELECT m.v, b.id FROM a1_m m %s" + on.formatted("a1_b");
+            // the SQL with the join kind left out, and the rows the join probes
+            final Object[][] shapes = {
+                    {plainJoin, 2_000},
+                    {"SELECT m.v, b.id FROM a1_m5 m %s" + on.formatted("(SELECT * FROM a1_b UNION ALL SELECT * FROM a1_b WHERE 1 = 0)"), 500},
+                    {"SELECT m.v, b.id FROM a1_m5 m %s" + on.formatted("(SELECT id, k, first(u) u FROM a1_b GROUP BY id, k)"), 500},
+                    {"SELECT m.v, b.id FROM (SELECT * FROM a1_m5 UNION ALL SELECT * FROM a1_m5 WHERE 1 = 0) m %s" + on.formatted("a1_b"), 500},
+            };
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                // the light join reads the rows of a key from the last it hashed, the full-fat one from the first
+                final int firstId = isFullFat ? 1 : 1_000;
+                for (String kind : new String[]{"RIGHT", "FULL"}) {
+                    for (Object[] shape : shapes) {
+                        assertUnmatchedNullKeyRowsStream(((String) shape[0]).formatted(kind), isFullFat, (int) shape[1]);
+                    }
+
+                    final String wrappedSql = "SELECT * FROM ((" + plainJoin.formatted(kind) + ") UNION (SELECT 1, 1 FROM long_sequence(0))) LIMIT 1";
+                    TestLatchedCounterFunctionFactory.reset(null);
+                    try (RecordCursorFactory factory = compile(wrappedSql, isFullFat);
+                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(Numbers.INT_NULL, cursor.getRecord().getInt(0));
+                        Assert.assertEquals(firstId, cursor.getRecord().getInt(1));
+                        Assert.assertFalse(cursor.hasNext());
+                        Assert.assertEquals(2_000, TestLatchedCounterFunctionFactory.getCount());
+                    } finally {
+                        TestLatchedCounterFunctionFactory.reset(null);
+                    }
+
+                    final int step = isFullFat ? 1 : -1;
+                    assertQuery(plainJoin.formatted(kind) + " LIMIT 3")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .fullFatJoins(isFullFat)
+                            .withPlanContaining("nullKeyMatchBatch: 3")
+                            .returns("v\tid\nnull\t" + firstId + "\nnull\t" + (firstId + step) + "\nnull\t" + (firstId + 2 * step) + "\n");
+
+                    final SqlExecutionCircuitBreaker prev = sqlExecutionContext.getCircuitBreaker();
+                    final TripAtCheckCircuitBreaker breaker = new TripAtCheckCircuitBreaker(prev, Long.MAX_VALUE);
+                    ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
+                    try (RecordCursorFactory factory = compile(plainJoin.formatted(kind), isFullFat)) {
+                        long firstRowChecks;
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            Assert.assertTrue(cursor.hasNext());
+                            firstRowChecks = breaker.getCheckCount();
+                        }
+                        breaker.arm(Long.MAX_VALUE);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            while (cursor.hasNext()) {
+                            }
+                        }
+                        // cancel half way between the first row and the last
+                        breaker.arm((firstRowChecks + breaker.getCheckCount()) / 2);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            int rows = 0;
+                            try {
+                                while (cursor.hasNext()) {
+                                    rows++;
+                                }
+                                Assert.fail("expected the query to be cancelled");
+                            } catch (CairoException e) {
+                                Assert.assertTrue(e.isInterruption());
+                            }
+                            Assert.assertTrue("expected the cancellation after the first row and before the last, got " + rows, rows > 0 && rows < 1_000);
+                        }
+                        breaker.arm(Long.MAX_VALUE);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            int rows = 0;
+                            while (cursor.hasNext()) {
+                                rows++;
+                            }
+                            Assert.assertEquals(1_000, rows);
+                        }
+                    } finally {
+                        ((SqlExecutionContextImpl) sqlExecutionContext).with(prev);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testUnmatchedSlaveRowsUnderSetOperationsAndEarlyStop() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE p3u_m (k INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -5700,7 +5792,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     final long[] stats = countRowsAndBreakerChecks(sql, isFullFat);
                     Assert.assertEquals("expected 1 row for " + sql, 1L, stats[0]);
                     Assert.assertTrue("expected O(M) checks (< 50_000) for limited wrapper " + sql
-                            + ", got " + stats[1] + " (fullFat=" + isFullFat + ")", isFullFat || stats[1] < 50_000L);
+                            + ", got " + stats[1] + " (fullFat=" + isFullFat + ")", stats[1] < 50_000L);
                 }
 
                 final String[] multiRowScalarSqls = {
@@ -5726,7 +5818,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         }
                         Assert.assertTrue("expected O(M) checks (< 50_000) for scalar subquery " + scalarSql
                                         + ", got " + counting.getCheckCount() + " (fullFat=" + isFullFat + ")",
-                                isFullFat || counting.getCheckCount() < 50_000L);
+                                counting.getCheckCount() < 50_000L);
                     } finally {
                         ((SqlExecutionContextImpl) sqlExecutionContext).with(prev);
                     }
@@ -5741,7 +5833,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         Assert.assertEquals(1, cursor.getRecord().getInt(1));
                     }
                     Assert.assertTrue("expected unannounced 1-row fetch checks < 50_000, got "
-                            + counting.getCheckCount() + " (fullFat=" + isFullFat + ")", isFullFat || counting.getCheckCount() < 50_000L);
+                            + counting.getCheckCount() + " (fullFat=" + isFullFat + ")", counting.getCheckCount() < 50_000L);
                 } finally {
                     ((SqlExecutionContextImpl) sqlExecutionContext).with(prev);
                 }
@@ -5758,7 +5850,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 final long[] sparseStats = countRowsAndBreakerChecks(sparseWhereLimSql, isFullFat);
                 Assert.assertEquals(7L, sparseStats[0]);
                 Assert.assertTrue("expected bounded sparse WHERE+LIMIT checks (< 150_000), got " + sparseStats[1]
-                        + " (fullFat=" + isFullFat + ")", isFullFat || sparseStats[1] < 150_000L);
+                        + " (fullFat=" + isFullFat + ")", sparseStats[1] < 150_000L);
             }
         });
     }
@@ -5809,7 +5901,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     }
                     final int lim1Evals = TestLatchedCounterFunctionFactory.getCount();
                     Assert.assertTrue("expected <= 11_000 ON evals for P=4_096 LIMIT 1, got " + lim1Evals
-                            + " (fullFat=" + isFullFat + ")", isFullFat || lim1Evals <= 11_000);
+                            + " (fullFat=" + isFullFat + ")", lim1Evals <= 11_000);
 
                     TestLatchedCounterFunctionFactory.reset(null);
                     try (RecordCursorFactory factory = compile(lim5Sql4096, isFullFat);
@@ -5824,7 +5916,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     }
                     final int lim5Evals = TestLatchedCounterFunctionFactory.getCount();
                     Assert.assertTrue("expected <= 20_000 ON evals for P=4_096 LIMIT 5, got " + lim5Evals
-                            + " (fullFat=" + isFullFat + ")", isFullFat || lim5Evals <= 20_000);
+                            + " (fullFat=" + isFullFat + ")", lim5Evals <= 20_000);
 
                     TestLatchedCounterFunctionFactory.reset(null);
                     try (RecordCursorFactory factory = compile(lim1Sql5000, isFullFat);
@@ -5835,7 +5927,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     }
                     final int lim5000Evals = TestLatchedCounterFunctionFactory.getCount();
                     Assert.assertTrue("expected <= 12_500 ON evals for P=5_000 LIMIT 1, got " + lim5000Evals
-                            + " (fullFat=" + isFullFat + ")", isFullFat || lim5000Evals <= 12_500);
+                            + " (fullFat=" + isFullFat + ")", lim5000Evals <= 12_500);
 
                     TestLatchedCounterFunctionFactory.reset(null);
                     try (RecordCursorFactory factory = compile(unannouncedSql, isFullFat);
@@ -5845,7 +5937,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     }
                     final int early1Evals = TestLatchedCounterFunctionFactory.getCount();
                     Assert.assertTrue("expected <= 11_000 ON evals for unannounced 1-row stop, got " + early1Evals
-                            + " (fullFat=" + isFullFat + ")", isFullFat || early1Evals <= 11_000);
+                            + " (fullFat=" + isFullFat + ")", early1Evals <= 11_000);
 
                     TestLatchedCounterFunctionFactory.reset(null);
                     try (RecordCursorFactory factory = compile(scalarSql, isFullFat);
@@ -5856,7 +5948,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     }
                     final int scalarEvals = TestLatchedCounterFunctionFactory.getCount();
                     Assert.assertTrue("expected <= 11_000 ON evals for scalar subquery LIMIT 1, got " + scalarEvals
-                            + " (fullFat=" + isFullFat + ")", isFullFat || scalarEvals <= 11_000);
+                            + " (fullFat=" + isFullFat + ")", scalarEvals <= 11_000);
                 } finally {
                     TestLatchedCounterFunctionFactory.reset(null);
                 }
@@ -5941,7 +6033,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     }
                     final int shiftEvals = TestLatchedCounterFunctionFactory.getCount();
                     Assert.assertTrue("expected <= 105_000 ON evals on k=1 -> k=100 regime shift, got " + shiftEvals
-                            + " (fullFat=" + isFullFat + ")", isFullFat || shiftEvals <= 105_000);
+                            + " (fullFat=" + isFullFat + ")", shiftEvals <= 105_000);
                 } finally {
                     TestLatchedCounterFunctionFactory.reset(null);
                 }
@@ -6066,7 +6158,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         final long baseEvals = 4_096L * 20L + stopAt * 100L;
                         Assert.assertTrue("expected < 2x BASE ON evals at unannounced stop E=" + stopAt
                                         + " (evals=" + earlyEvals + ", base=" + baseEvals + ", fullFat=" + isFullFat + ")",
-                                isFullFat || earlyEvals < baseEvals * 2L);
+                                earlyEvals < baseEvals * 2L);
                     } finally {
                         TestLatchedCounterFunctionFactory.reset(null);
                     }
@@ -6109,7 +6201,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         final long baseEvals = 1_064L + 1_065L;
                         Assert.assertTrue("expected < 2x BASE ON evals on dyadic staircase (evals="
                                 + harmEvals + ", base=" + baseEvals + ", fullFat=" + isFullFat
-                                + ", suffix='" + suffix + "')", isFullFat || harmEvals < baseEvals * 2L);
+                                + ", suffix='" + suffix + "')", harmEvals < baseEvals * 2L);
                     } finally {
                         TestLatchedCounterFunctionFactory.reset(null);
                     }
@@ -8901,6 +8993,35 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     private static void assertPlanContains(RecordCursorFactory factory, String expectedSubstring) {
         planSink.of(factory, sqlExecutionContext);
         TestUtils.assertContains(planSink.getSink(), expectedSubstring);
+    }
+
+    /**
+     * Asserts that the join, which pairs the 1_000 rows of {@code a1_b} with {@code probedRows} rows that never pass
+     * its ON residual, emits its first row after one pass of one row over the probed rows, and all 1_000 rows, each
+     * NULL-extended once, after the evaluations matching them as it probes would take.
+     */
+    private void assertUnmatchedNullKeyRowsStream(String sql, boolean isFullFat, int probedRows) throws SqlException {
+        TestLatchedCounterFunctionFactory.reset(null);
+        try (RecordCursorFactory factory = compile(sql, isFullFat)) {
+            assertPlanContains(factory, "nullKeyMatchBatch: 4096");
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                final boolean[] isSeen = new boolean[1_001];
+                int rows = 0;
+                while (cursor.hasNext()) {
+                    if (rows++ == 0) {
+                        Assert.assertEquals(sql, probedRows, TestLatchedCounterFunctionFactory.getCount());
+                    }
+                    Assert.assertEquals(Numbers.INT_NULL, cursor.getRecord().getInt(0));
+                    final int id = cursor.getRecord().getInt(1);
+                    Assert.assertFalse("id " + id + " twice in " + sql, isSeen[id]);
+                    isSeen[id] = true;
+                }
+                Assert.assertEquals(sql, 1_000, rows);
+                Assert.assertEquals(sql, probedRows * 1_000L, TestLatchedCounterFunctionFactory.getCount());
+            }
+        } finally {
+            TestLatchedCounterFunctionFactory.reset(null);
+        }
     }
 
     private void assertQueryWithEvalCount(

@@ -94,7 +94,7 @@ public class JoinOwnershipTest {
                         keyTypes, valueTypes, null, null, 1, filter, null, JoinKind.LEFT_OUTER, null, null, JoinNullExtension.BY_ON_RESIDUAL, null, null, null, MatchFilterScope.PER_PAIR, nullKeyGate, null, null, 0);
             } else {
                 new HashOuterJoinFilteredRecordCursorFactory(configuration, metadata, master, slave,
-                        keyTypes, valueTypes, null, null, null, 1, filter, null, JoinKind.LEFT_OUTER, null, null, JoinNullExtension.BY_ON_RESIDUAL, null, null, MatchFilterScope.PER_PAIR, nullKeyGate, null);
+                        keyTypes, valueTypes, null, null, null, 1, filter, null, JoinKind.LEFT_OUTER, null, null, JoinNullExtension.BY_ON_RESIDUAL, null, null, MatchFilterScope.PER_PAIR, nullKeyGate, null, 0);
             }
         });
         Assert.assertSame(failure, actual);

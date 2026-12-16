@@ -897,7 +897,8 @@ final class JoinFactoryGenerator implements Mutable {
                         nullKeyMatch,
                         step.getMatchFilterScope(),
                         nullKeyGate,
-                        keyTableRead
+                        keyTableRead,
+                        step.getDeferredNullKeyBatchRows()
                 );
             }
 

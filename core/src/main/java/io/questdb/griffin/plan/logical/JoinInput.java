@@ -231,9 +231,10 @@ public final class JoinInput implements PlanFactSource {
     }
 
     /**
-     * The most rows of the NULL key chain the light RIGHT or FULL hash join step matches in one pass over its probed
-     * rows once the probe ends, which operator planning records from the LIMIT over the join, see
-     * {@link PlanToFactoryRules#deferredNullKeyBatchRows}; 0 for a step that matches them as it probes.
+     * The most rows of the NULL key chain the RIGHT or FULL hash join step matches in one pass over its probed rows once
+     * the probe ends, which operator planning records as it plans the join, see
+     * {@link PlanToFactoryRules#deferredNullKeyBatchRows}, and bounds by the LIMIT over the join, see
+     * {@link PlanToFactoryRules#limitedNullKeyBatchRows}; 0 for a step that matches them as it probes.
      */
     public long getDeferredNullKeyBatchRows() {
         PlanFacts.checkDecided(isAlgorithmDecided(), "JoinInput.deferredNullKeyBatchRows");
