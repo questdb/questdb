@@ -506,7 +506,9 @@ public class FilterShapeCoverageTest {
 
     @Test
     public void testNotInPredicate() {
-        assertCorpusMatches("NOT IN predicate", Pattern.compile("NOT IN \\("));
+        // a list of values, which reaches the NOT IN branch of the JIT filter serializer; the optimiser folds
+        // NOT IN (ALL) to FALSE before any of it runs
+        assertCorpusMatches("NOT IN value list", Pattern.compile("NOT IN \\((?!ALL\\))"));
     }
 
     @Test

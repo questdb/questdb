@@ -841,6 +841,11 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             final String subQuerySql = "SELECT ts, k FROM x WHERE a < (SELECT max(u.a) FROM x u WHERE u.b IN @b)";
             assertReads("DECLARE OVERRIDABLE @b := (2, 4) " + subQuerySql, "{x=[a, b, k, ts]}", reads);
             assertReads(false, "DECLARE OVERRIDABLE @b := ALL " + subQuerySql, "{x=[a, b, k, ts]}", reads);
+            // and a filter of a LATERAL body on a column of the outer query, which a read that sets a list correlates
+            // the body on, while the plan of the view's own SELECT does not
+            final String lateralSql = "SELECT t.ts, t.a, l.c FROM x t CROSS JOIN LATERAL (SELECT c FROM y u WHERE t.b IN @b LIMIT 1) l";
+            assertReads("DECLARE OVERRIDABLE @b := (2, 4) " + lateralSql, "{x=[a, b, ts], y=[c]}", reads);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL " + lateralSql, "{x=[a, b, ts], y=[c]}", reads);
             // Without the filter, the SELECT names no column of the sub-query, whose every column the plan then keeps,
             // while the plan with the filter, which stays above the LIMIT, keeps b alone. The view lends the columns of
             // both.

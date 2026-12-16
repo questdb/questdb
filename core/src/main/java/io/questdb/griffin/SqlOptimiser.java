@@ -160,7 +160,10 @@ public class SqlOptimiser implements Mutable {
     private static final byte FORWARD_REF_FALSE = 1;
     private static final byte FORWARD_REF_TRUE = 2;
     private static final byte FORWARD_REF_UNCHECKED = 0;
-    // What foldInAll() folds a filter to: the constant FALSE, the constant TRUE, or a filter that still tests rows
+    // What foldInAll() folds a filter to: the constant FALSE, the constant TRUE, or a filter that still tests rows,
+    // and what foldInAllFilter() returns for a filter of a LATERAL body that it leaves to the fold after the LATERAL
+    // rewrite, see foldLateralInAllPredicates()
+    private static final int IN_ALL_DEFERRED = -1;
     private static final int IN_ALL_FALSE = 0;
     private static final int IN_ALL_KEPT = 1;
     private static final int IN_ALL_TRUE = 2;
@@ -10350,8 +10353,24 @@ public class SqlOptimiser implements Mutable {
      * The fold drops predicates from the filter, and with them the column references the passes after this one
      * would check. So this checks the column references of the whole filter first, against the model, as those
      * passes check the ones it keeps: a filter that names a column the model does not have fails whatever folds.
+     * <p>
+     * Ahead of the LATERAL rewrite, lateralOuterModel is the model that joins the LATERAL body the filter sits in, at
+     * lateralJoinIndex, see foldLateralInAllPredicates(). The models resolve only some of the names then, so the
+     * filter folds only when each of its names provably reads a column, see
+     * {@code LateralJoinRewriter.isInAllFilterResolved()}, and is otherwise left to the fold after the rewrite, which
+     * checks it as above: this returns {@link #IN_ALL_DEFERRED} for it.
      */
-    private int foldInAllFilter(IQueryModel model, ExpressionNode filter) throws SqlException {
+    private int foldInAllFilter(
+            IQueryModel model,
+            ExpressionNode filter,
+            @Nullable IQueryModel lateralOuterModel,
+            int lateralJoinIndex
+    ) throws SqlException {
+        if (lateralOuterModel != null) {
+            return lateralJoinRewriter.isInAllFilterResolved(model, filter, lateralOuterModel, lateralJoinIndex)
+                    ? foldInAll(filter)
+                    : IN_ALL_DEFERRED;
+        }
         literalCollector.withModel(model);
         literalCollector.resetCounts();
         tempIntHashSet.clear();
@@ -10380,8 +10399,15 @@ public class SqlOptimiser implements Mutable {
      * the rows that match nothing. A JOIN condition that folds to FALSE becomes the constant {@code false} for an inner
      * or outer join, and stays as it is for a join whose condition only names keys, which reports it as one it does
      * not support.
+     * <p>
+     * With lateralOuterModel, the model sits in the LATERAL body that lateralOuterModel joins at lateralJoinIndex,
+     * and this folds the filters of the body ahead of the LATERAL rewrite, see foldLateralInAllPredicates().
      */
-    private void foldInAllPredicates(IQueryModel model) throws SqlException {
+    private void foldInAllPredicates(
+            IQueryModel model,
+            @Nullable IQueryModel lateralOuterModel,
+            int lateralJoinIndex
+    ) throws SqlException {
         if (model == null || !model.isOptimisable()) {
             return;
         }
@@ -10391,12 +10417,15 @@ public class SqlOptimiser implements Mutable {
                 && selectModelType != SELECT_MODEL_HORIZON_JOIN) {
             final ExpressionNode where = model.getWhereClause();
             if (where != null && hasInAllPredicate(where)) {
-                model.setWhereClause(switch (foldInAllFilter(model, where)) {
-                    case IN_ALL_TRUE -> null;
-                    case IN_ALL_FALSE -> expressionNodePool.next().of(CONSTANT, "false", 0, where.position);
-                    default -> inAllKeptFilter;
-                });
-                isInAllFolded = true;
+                final int folded = foldInAllFilter(model, where, lateralOuterModel, lateralJoinIndex);
+                if (folded != IN_ALL_DEFERRED) {
+                    model.setWhereClause(switch (folded) {
+                        case IN_ALL_TRUE -> null;
+                        case IN_ALL_FALSE -> expressionNodePool.next().of(CONSTANT, "false", 0, where.position);
+                        default -> inAllKeptFilter;
+                    });
+                    isInAllFolded = true;
+                }
             }
         }
         final ObjList<IQueryModel> joinModels = model.getJoinModels();
@@ -10410,7 +10439,7 @@ public class SqlOptimiser implements Mutable {
                         || joinType == JOIN_SPLICE
                         || joinType == JOIN_WINDOW
                         || joinType == JOIN_HORIZON;
-                switch (foldInAllFilter(model, criteria)) {
+                switch (foldInAllFilter(model, criteria, lateralOuterModel, lateralJoinIndex)) {
                     case IN_ALL_TRUE -> {
                         joinModel.setJoinCriteria(
                                 joinType == JOIN_INNER || isKeysOnlyJoin
@@ -10425,16 +10454,49 @@ public class SqlOptimiser implements Mutable {
                             isInAllFolded = true;
                         }
                     }
-                    default -> {
+                    case IN_ALL_KEPT -> {
                         joinModel.setJoinCriteria(inAllKeptFilter);
                         isInAllFolded = true;
                     }
+                    default -> {
+                        // IN_ALL_DEFERRED, the fold after the LATERAL rewrite folds it
+                    }
                 }
             }
-            foldInAllPredicates(joinModel);
+            if (lateralOuterModel != null && IQueryModel.isLateralJoin(joinModel.getJoinType())) {
+                // a LATERAL body in this one reads the relations of this model as its outer query
+                foldInAllPredicates(joinModel, model, i);
+            } else {
+                foldInAllPredicates(joinModel, lateralOuterModel, lateralJoinIndex);
+            }
         }
-        foldInAllPredicates(model.getNestedModel());
-        foldInAllPredicates(model.getUnionModel());
+        foldInAllPredicates(model.getNestedModel(), lateralOuterModel, lateralJoinIndex);
+        foldInAllPredicates(model.getUnionModel(), lateralOuterModel, lateralJoinIndex);
+    }
+
+    /**
+     * Folds the {@code x IN ALL} predicates of the filters of every LATERAL body that the model reads ahead of the
+     * LATERAL rewrite, which foldInAllPredicates() otherwise folds once rewriteSelectClause() has run. The rewrite reads
+     * a name of an outer column in a body as a correlation, and plans the body for every value of the column the outer
+     * query has. A predicate that holds for every row, which the fold drops later, would leave the body that work, as
+     * would any predicate it decides, such as the other side of {@code o.x > y OR o.s IN ALL}. A filter whose names do
+     * not resolve yet stays for the fold after the rewrite, see foldInAllFilter().
+     */
+    private void foldLateralInAllPredicates(IQueryModel model) throws SqlException {
+        if (model == null || !model.isOptimisable()) {
+            return;
+        }
+        final ObjList<IQueryModel> joinModels = model.getJoinModels();
+        for (int i = 1, n = joinModels.size(); i < n; i++) {
+            final IQueryModel joinModel = joinModels.getQuick(i);
+            if (IQueryModel.isLateralJoin(joinModel.getJoinType())) {
+                foldInAllPredicates(joinModel, model, i);
+            } else {
+                foldLateralInAllPredicates(joinModel);
+            }
+        }
+        foldLateralInAllPredicates(model.getNestedModel());
+        foldLateralInAllPredicates(model.getUnionModel());
     }
 
     // Resolves the type of a computed column (VIRTUAL, GROUP_BY/SAMPLE BY, WINDOW, WINDOW_JOIN,
@@ -25222,13 +25284,16 @@ public class SqlOptimiser implements Mutable {
             validateNoWindowFunctionsInWhereClauses(rewrittenModel);
             resolveWindowInheritance(rewrittenModel);
             resolveNamedWindows(rewrittenModel);
+            if (!isInAllKept) {
+                foldLateralInAllPredicates(rewrittenModel);
+            }
             lateralJoinRewriter.rewrite(rewrittenModel, sqlExecutionContext);
             rewrittenModel = rewriteDistinct(rewrittenModel);
             rewrittenModel = rewriteSelectClause(rewrittenModel, true, sqlExecutionContext, sqlParserCallback);
             lateralJoinRewriter.bindLiftedJoinCriteria();
             verifyNoResidualSubsample(rewrittenModel, true);
             if (!isInAllKept) {
-                foldInAllPredicates(rewrittenModel);
+                foldInAllPredicates(rewrittenModel, null, -1);
             }
 
             detectTimestampOffsetsRecursive(rewrittenModel);

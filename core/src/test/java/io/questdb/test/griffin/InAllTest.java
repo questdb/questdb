@@ -407,6 +407,140 @@ public class InAllTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testInAllInLateralBodyOnOuterColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            createT();
+            createB();
+            // A LATERAL body that names a column of the outer query only in IN ALL reads nothing of the outer row:
+            // the body plans as it does without the predicate, not as one correlated on that column.
+            assertFoldsTo(
+                    "SELECT o.ts, o.x, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b LIMIT 1) l",
+                    "SELECT o.ts, o.x, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b WHERE o.s IN ALL LIMIT 1) l"
+            );
+            assertFoldsTo(
+                    "SELECT o.ts, o.x, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b) l",
+                    "SELECT o.ts, o.x, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b WHERE o.s IN (ALL)) l"
+            );
+            assertFoldsTo(
+                    "SELECT o.ts, o.x, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b ORDER BY y DESC LIMIT 1) l",
+                    "DECLARE @v := ALL SELECT o.ts, o.x, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b WHERE o.s IN @v ORDER BY y DESC LIMIT 1) l"
+            );
+            assertFoldsTo(
+                    "SELECT o.ts, o.x, l.y FROM t o LEFT JOIN LATERAL (SELECT y FROM b WHERE b.y > 15) l ON true",
+                    "SELECT o.ts, o.x, l.y FROM t o LEFT JOIN LATERAL (SELECT y FROM b WHERE b.y > 15 AND o.s IN ALL) l ON true"
+            );
+            // an unqualified name of a column the outer query has, and an outer table without an alias
+            assertFoldsTo(
+                    "SELECT o.ts, l.c FROM t o CROSS JOIN LATERAL (SELECT count() c FROM b) l",
+                    "SELECT o.ts, l.c FROM t o CROSS JOIN LATERAL (SELECT count() c FROM b WHERE x IN ALL) l"
+            );
+            assertFoldsTo(
+                    "SELECT t.ts, l.y FROM t CROSS JOIN LATERAL (SELECT y FROM b LIMIT 1) l",
+                    "SELECT t.ts, l.y FROM t CROSS JOIN LATERAL (SELECT y FROM b WHERE t.s IN ALL LIMIT 1) l"
+            );
+            // a body that reads a sub-query, a list and a sub-query in the filter, and the joins and the set
+            // operations of a body
+            assertFoldsTo(
+                    "SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM (SELECT y FROM b) LIMIT 1) l",
+                    "SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM (SELECT y FROM b) WHERE o.s IN ALL LIMIT 1) l"
+            );
+            assertFoldsTo(
+                    "SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM (SELECT y FROM b) LIMIT 1) l",
+                    "SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM (SELECT y FROM b) WHERE y IN ALL LIMIT 1) l"
+            );
+            assertFoldsTo(
+                    "SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b WHERE b.y IN (10, 20, 30) LIMIT 1) l",
+                    "SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b WHERE b.y IN (10, 20, 30) AND o.s IN ALL LIMIT 1) l"
+            );
+            assertFoldsTo(
+                    "SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b LIMIT 1) l",
+                    "SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b WHERE (SELECT max(y) FROM b) IN ALL LIMIT 1) l"
+            );
+            assertFoldsTo(
+                    "SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT b.y FROM b JOIN b c ON b.s = c.s LIMIT 1) l",
+                    "SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT b.y FROM b JOIN b c ON b.s = c.s AND o.s IN ALL LIMIT 1) l"
+            );
+            assertFoldsTo(
+                    "SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT b.y FROM b LEFT JOIN b c ON b.s = c.s LIMIT 1) l",
+                    "SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT b.y FROM b LEFT JOIN b c ON b.s = c.s AND o.s IN ALL LIMIT 1) l"
+            );
+            assertFoldsTo(
+                    "SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT b.y FROM b CROSS JOIN b c LIMIT 1) l",
+                    "SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT b.y FROM b JOIN b c ON o.s IN ALL LIMIT 1) l"
+            );
+            assertFoldsTo(
+                    "SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b UNION ALL SELECT y FROM b) l",
+                    "SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b WHERE o.s IN ALL UNION ALL SELECT y FROM b WHERE o.x IN ALL) l"
+            );
+            // A correlated predicate that the IN ALL decides goes with it, and one that it leaves correlates the
+            // body on its columns alone.
+            assertFoldsTo(
+                    "SELECT o.ts, o.x, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b) l",
+                    "SELECT o.ts, o.x, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b WHERE b.y > o.x OR o.s IN ALL) l"
+            );
+            assertFoldsTo(
+                    "SELECT o.ts, o.x, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b WHERE b.y > o.x) l ORDER BY o.ts, l.y",
+                    "SELECT o.ts, o.x, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b WHERE b.y > o.x AND o.s IN ALL) l ORDER BY o.ts, l.y"
+            );
+            assertFoldsTo(
+                    "SELECT o.ts, o.x, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b WHERE false) l",
+                    "SELECT o.ts, o.x, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b WHERE o.s NOT IN ALL) l"
+            );
+            // a LATERAL body inside another one
+            assertFoldsTo(
+                    "SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT i.y FROM b i CROSS JOIN LATERAL (SELECT y FROM b LIMIT 1) j) l",
+                    "SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT i.y FROM b i CROSS JOIN LATERAL (SELECT y FROM b WHERE i.s IN ALL LIMIT 1) j) l"
+            );
+            // and a view that defaults its parameter to ALL
+            execute("CREATE VIEW v_lateral AS (DECLARE OVERRIDABLE @v := ALL SELECT o.ts, o.x, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b WHERE o.s IN @v LIMIT 1) l)");
+            drainWalAndViewQueues();
+            assertFoldsTo(
+                    "SELECT o.ts, o.x, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b LIMIT 1) l",
+                    "SELECT * FROM v_lateral"
+            );
+            assertSqlCursors(
+                    "SELECT o.ts, o.x, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b WHERE o.s IN ('a') LIMIT 1) l",
+                    "DECLARE @v := ('a',) SELECT * FROM v_lateral"
+            );
+            // The names are checked whatever folds, as anywhere else.
+            assertQuery("SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b WHERE o.nosuch IN ALL LIMIT 1) l")
+                    .noLeakCheck()
+                    .fails(68, "Invalid column: o.nosuch");
+            assertQuery("SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b WHERE b.nosuch IN ALL LIMIT 1) l")
+                    .noLeakCheck()
+                    .fails(68, "Invalid column: b.nosuch");
+            assertQuery("SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b WHERE nosuch IN ALL LIMIT 1) l")
+                    .noLeakCheck()
+                    .fails(68, "Invalid column: nosuch");
+            assertQuery("SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b WHERE q.s IN ALL LIMIT 1) l")
+                    .noLeakCheck()
+                    .fails(68, "Invalid table name or alias");
+            assertQuery("SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b WHERE o.s.x IN ALL LIMIT 1) l")
+                    .noLeakCheck()
+                    .fails(68, "Invalid table name or alias");
+            // the outer query joins z after the body
+            assertQuery("SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b WHERE z.s IN ALL LIMIT 1) l CROSS JOIN b z")
+                    .noLeakCheck()
+                    .fails(68, "Invalid table name or alias");
+            assertQuery("SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b WHERE b.nosuch IN (1, 2, 3) AND o.s IN ALL LIMIT 1) l")
+                    .noLeakCheck()
+                    .fails(68, "Invalid column: b.nosuch");
+            assertQuery("SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT b.y FROM b JOIN b c ON b.s = c.s AND c.nosuch IN ALL LIMIT 1) l")
+                    .noLeakCheck()
+                    .fails(90, "Invalid column: c.nosuch");
+            assertQuery("SELECT o.ts, l.z FROM t o CROSS JOIN LATERAL (SELECT y + 1 AS z FROM b WHERE z IN ALL LIMIT 1) l")
+                    .noLeakCheck()
+                    .fails(77, "Invalid column: z");
+            assertQuery("SELECT o.x AS xx, l.y FROM t o CROSS JOIN LATERAL (SELECT y FROM b WHERE xx IN ALL LIMIT 1) l")
+                    .noLeakCheck()
+                    .fails(73, "Invalid column: xx");
+            assertQuery("SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT b.y FROM b JOIN b c ON b.s = c.s WHERE y IN ALL LIMIT 1) l")
+                    .noLeakCheck()
+                    .fails(92, "Ambiguous column [name=y]");
+        });
+    }
+
+    @Test
     public void testInAllInMaterializedView() throws Exception {
         assertMemoryLeak(() -> {
             createT();
