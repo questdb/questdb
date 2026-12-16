@@ -453,7 +453,7 @@ public class WindowRangeFrameOverflowTest extends AbstractCairoTest {
             // Integer.MAX_VALUE fail at compile time (questdb#7522) before allocating a ring.
             assertQuery("SELECT ts, avg(j) OVER (ORDER BY ts" + WIDEST_LAGGING_END_ROWS + " FROM tab")
                     .noLeakCheck()
-                    .fails(99, "frame end exceeds maximum supported size");
+                    .fails(73, "frame end exceeds maximum supported size");
 
             // count(*) reaches the same bound without a ring buffer at all, so it answers the
             // empty frame the way SQL requires - and must keep doing so.

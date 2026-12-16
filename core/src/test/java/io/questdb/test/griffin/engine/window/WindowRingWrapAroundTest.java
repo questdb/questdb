@@ -294,29 +294,47 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
             };
 
             final String[][] invalidFrames = {
-                    {"ROWS BETWEEN 4_294_967_297 PRECEDING AND 3_294_967_297 PRECEDING", "frame start exceeds maximum supported size"},
-                    {"ROWS BETWEEN 4_294_967_297 PRECEDING AND 2 PRECEDING", "frame start exceeds maximum supported size"},
-                    {"ROWS BETWEEN 4_294_967_306 PRECEDING AND 11 PRECEDING", "frame start exceeds maximum supported size"},
-                    {"ROWS BETWEEN 4_294_967_300 PRECEDING AND 3_000_000_000 PRECEDING", "frame start exceeds maximum supported size"},
-                    {"ROWS BETWEEN 4_294_967_300 PRECEDING AND 1_000_000_000 PRECEDING", "frame start exceeds maximum supported size"},
-                    {"ROWS BETWEEN 2_147_483_648 PRECEDING AND CURRENT ROW", "frame start exceeds maximum supported size"},
-                    {"ROWS BETWEEN UNBOUNDED PRECEDING AND 2_147_483_648 PRECEDING", "frame end exceeds maximum supported size"},
-                    {"ROWS BETWEEN UNBOUNDED PRECEDING AND 9_223_372_036_854_775_807 PRECEDING", "frame end exceeds maximum supported size"},
+                    {"ROWS BETWEEN 4_294_967_297 PRECEDING AND 3_294_967_297 PRECEDING", "4_294_967_297", "frame start exceeds maximum supported size"},
+                    {"ROWS BETWEEN 4_294_967_297 PRECEDING AND 2 PRECEDING", "4_294_967_297", "frame start exceeds maximum supported size"},
+                    {"ROWS BETWEEN 4_294_967_306 PRECEDING AND 11 PRECEDING", "4_294_967_306", "frame start exceeds maximum supported size"},
+                    {"ROWS BETWEEN 4_294_967_300 PRECEDING AND 3_000_000_000 PRECEDING", "4_294_967_300", "frame start exceeds maximum supported size"},
+                    {"ROWS BETWEEN 4_294_967_300 PRECEDING AND 1_000_000_000 PRECEDING", "4_294_967_300", "frame start exceeds maximum supported size"},
+                    {"ROWS BETWEEN 2_147_483_648 PRECEDING AND CURRENT ROW", "2_147_483_648", "frame start exceeds maximum supported size"},
+                    {"ROWS BETWEEN UNBOUNDED PRECEDING AND 2_147_483_648 PRECEDING", "2_147_483_648", "frame end exceeds maximum supported size"},
+                    {"ROWS BETWEEN UNBOUNDED PRECEDING AND 9_223_372_036_854_775_807 PRECEDING", "9_223_372_036_854_775_807", "frame end exceeds maximum supported size"},
             };
 
             for (String fn : funcs) {
                 for (String part : new String[]{"", "PARTITION BY k "}) {
                     for (String[] frame : invalidFrames) {
                         final String sql = "SELECT " + fn + " OVER (" + part + "ORDER BY ts " + frame[0] + ") FROM tab";
-                        final int expectedPos = frame[1].startsWith("frame start")
-                                ? sql.indexOf("PRECEDING")
-                                : sql.lastIndexOf("PRECEDING");
+                        final int expectedPos = sql.indexOf(frame[1], sql.indexOf("ROWS "));
                         assertQuery(sql)
                                 .noLeakCheck()
-                                .fails(expectedPos, frame[1]);
+                                .fails(expectedPos, frame[2]);
                     }
                 }
             }
+
+            final String singleBoundSql = "SELECT avg(d) OVER (ORDER BY ts ROWS 2_147_483_648 PRECEDING) FROM tab";
+            assertQuery(singleBoundSql)
+                    .noLeakCheck()
+                    .fails(singleBoundSql.indexOf("2_147_483_648"), "frame start exceeds maximum supported size");
+
+            final String namedStartSql = "SELECT avg(d) OVER w FROM tab WINDOW w AS (ORDER BY ts ROWS BETWEEN 2_147_483_648 PRECEDING AND CURRENT ROW)";
+            assertQuery(namedStartSql)
+                    .noLeakCheck()
+                    .fails(namedStartSql.indexOf("2_147_483_648"), "frame start exceeds maximum supported size");
+
+            final String namedEndSql = "SELECT avg(d) OVER w FROM tab WINDOW w AS (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND 2_147_483_648 PRECEDING)";
+            assertQuery(namedEndSql)
+                    .noLeakCheck()
+                    .fails(namedEndSql.indexOf("2_147_483_648"), "frame end exceeds maximum supported size");
+
+            final String exprStartSql = "SELECT avg(d) OVER (ORDER BY ts ROWS BETWEEN 2_000_000_000L + 200_000_000L PRECEDING AND CURRENT ROW) FROM tab";
+            assertQuery(exprStartSql)
+                    .noLeakCheck()
+                    .fails(exprStartSql.indexOf("2_000_000_000L"), "frame start exceeds maximum supported size");
         });
     }
 
