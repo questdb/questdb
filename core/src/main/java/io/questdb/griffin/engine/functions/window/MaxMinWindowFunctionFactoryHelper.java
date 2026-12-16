@@ -1514,12 +1514,8 @@ public class MaxMinWindowFunctionFactoryHelper {
 
         @Override
         public boolean hasFrameLocalCheckpointState() {
-            // The ring holds the frame's own N values and the monotonic deque holds their
-            // decreasing suffix, so a warm-up of N predecessors reconstructs both. The deque's
-            // absolute indexes count every row the partition ever saw and a warm-up starts them
-            // at zero, which the contract allows: they are only ever read modulo the deque's
-            // capacity, and the values they frame - hence the max/min emitted from the front -
-            // are the frame's own.
+            // The ring and the monotonic deque hold only values from the frame's N rows,
+            // so a warm-up of N predecessors rebuilds both.
             return true;
         }
 

@@ -2082,11 +2082,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public boolean hasFrameLocalCheckpointState() {
-            // The ring holds the frame's own N values and the monotonic deque holds their
-            // decreasing suffix, so a warm-up of N predecessors rebuilds both. The deque's
-            // indexes count every row the partition saw and a warm-up restarts them at zero,
-            // which the contract allows: they are read modulo the deque capacity, and the value
-            // they frame - the max/min at the front - is one of the frame's own rows.
+            // The ring and the monotonic deque hold only values from the frame's N rows,
+            // so a warm-up of N predecessors rebuilds both.
             return true;
         }
 
@@ -4067,11 +4064,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public boolean hasFrameLocalCheckpointState() {
-            // The ring holds the frame's own N values and the monotonic deque holds their
-            // decreasing suffix, so a warm-up of N predecessors rebuilds both. The deque's
-            // indexes count every row the partition saw and a warm-up restarts them at zero,
-            // which the contract allows: they are read modulo the deque capacity, and the value
-            // they frame - the max/min at the front - is one of the frame's own rows.
+            // The ring and the monotonic deque hold only values from the frame's N rows,
+            // so a warm-up of N predecessors rebuilds both.
             return true;
         }
 
@@ -6044,11 +6038,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public boolean hasFrameLocalCheckpointState() {
-            // The ring holds the frame's own N values and the monotonic deque holds their
-            // decreasing suffix, so a warm-up of N predecessors rebuilds both. The deque's
-            // indexes count every row the partition saw and a warm-up restarts them at zero,
-            // which the contract allows: they are read modulo the deque capacity, and the value
-            // they frame - the max/min at the front - is one of the frame's own rows.
+            // The ring and the monotonic deque hold only values from the frame's N rows,
+            // so a warm-up of N predecessors rebuilds both.
             return true;
         }
 
@@ -8034,11 +8025,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public boolean hasFrameLocalCheckpointState() {
-            // The ring holds the frame's own N values and the monotonic deque holds their
-            // decreasing suffix, so a warm-up of N predecessors rebuilds both. The deque's
-            // indexes count every row the partition saw and a warm-up restarts them at zero,
-            // which the contract allows: they are read modulo the deque capacity, and the value
-            // they frame - the max/min at the front - is one of the frame's own rows.
+            // The ring and the monotonic deque hold only values from the frame's N rows,
+            // so a warm-up of N predecessors rebuilds both.
             return true;
         }
 
@@ -9935,11 +9923,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public boolean hasFrameLocalCheckpointState() {
-            // The ring holds the frame's own N values and the monotonic deque holds their
-            // decreasing suffix, so a warm-up of N predecessors rebuilds both. The deque's
-            // indexes count every row the partition saw and a warm-up restarts them at zero,
-            // which the contract allows: they are read modulo the deque capacity, and the value
-            // they frame - the max/min at the front - is one of the frame's own rows.
+            // The ring and the monotonic deque hold only values from the frame's N rows,
+            // so a warm-up of N predecessors rebuilds both.
             return true;
         }
 
@@ -11840,11 +11825,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public boolean hasFrameLocalCheckpointState() {
-            // The ring holds the frame's own N values and the monotonic deque holds their
-            // decreasing suffix, so a warm-up of N predecessors rebuilds both. The deque's
-            // indexes count every row the partition saw and a warm-up restarts them at zero,
-            // which the contract allows: they are read modulo the deque capacity, and the value
-            // they frame - the max/min at the front - is one of the frame's own rows.
+            // The ring and the monotonic deque hold only values from the frame's N rows,
+            // so a warm-up of N predecessors rebuilds both.
             return true;
         }
 
