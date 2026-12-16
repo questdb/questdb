@@ -83,7 +83,7 @@ import java.util.function.Consumer;
  *     <li>{@link MaterializedRecordCursorFactory}</li>
  * </ul>
  * Covers reference-counted multi-consumer close orders, double-close idempotency, mid-list
- * {@link Function#init} failures, {@link Function#cursorClosed} failures during close,
+ * {@link GroupByFunction#initShared} failures, {@link GroupByFunction#cursorClosedShared} failures during close,
  * base open failures, and factory teardown when shared/primary cursors are leaked.
  */
 public class SharedCursorHandoverTest extends AbstractCairoTest {
@@ -105,8 +105,9 @@ public class SharedCursorHandoverTest extends AbstractCairoTest {
                 Assert.assertEquals(0, base.closeCount);
             }
             Assert.assertEquals(1, base.closeCount);
-            Assert.assertEquals(1, fixture.sharedFn0(0).cursorClosedCount);
-            Assert.assertEquals(1, fixture.sharedFn1(0).cursorClosedCount);
+            assertSharedFunctionOpenCloseCounts(fixture, 0, 1);
+            assertSharedFunctionOpenCloseCounts(fixture, 1, 0);
+            fixture.assertSharedLifecycleOnly();
             Assert.assertEquals(mapBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_UNORDERED_MAP));
             Assert.assertEquals(gbBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_GROUP_BY_FUNCTION));
 
@@ -122,6 +123,8 @@ public class SharedCursorHandoverTest extends AbstractCairoTest {
                 Assert.assertEquals(0, base2.closeCount);
             }
             Assert.assertEquals(1, base2.closeCount);
+            assertSharedFunctionOpenCloseCounts(fixture2, 0, 1);
+            fixture2.assertSharedLifecycleOnly();
             Assert.assertEquals(mapBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_UNORDERED_MAP));
             Assert.assertEquals(gbBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_GROUP_BY_FUNCTION));
         });
@@ -136,6 +139,9 @@ public class SharedCursorHandoverTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = fixture.factory) {
                 assertMultiConsumerLifecycle(factory, base, SharedCursorHandoverTest::assertKeyedGroups);
             }
+            assertSharedFunctionOpenCloseCounts(fixture, 0, 5);
+            assertSharedFunctionOpenCloseCounts(fixture, 1, 1);
+            fixture.assertSharedLifecycleOnly();
         });
     }
 
@@ -154,8 +160,9 @@ public class SharedCursorHandoverTest extends AbstractCairoTest {
                 Assert.assertEquals(0, base.closeCount);
             }
             Assert.assertEquals(1, base.closeCount);
-            Assert.assertEquals(1, fixture.sharedFn0(0).cursorClosedCount);
-            Assert.assertEquals(1, fixture.sharedFn1(0).cursorClosedCount);
+            assertSharedFunctionOpenCloseCounts(fixture, 0, 1);
+            assertSharedFunctionOpenCloseCounts(fixture, 1, 0);
+            fixture.assertSharedLifecycleOnly();
             Assert.assertEquals(gbBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_GROUP_BY_FUNCTION));
 
             final TrackingBaseFactory base2 = new TrackingBaseFactory(select("tab"));
@@ -169,6 +176,8 @@ public class SharedCursorHandoverTest extends AbstractCairoTest {
                 Assert.assertEquals(0, base2.closeCount);
             }
             Assert.assertEquals(1, base2.closeCount);
+            assertSharedFunctionOpenCloseCounts(fixture2, 0, 1);
+            fixture2.assertSharedLifecycleOnly();
             Assert.assertEquals(gbBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_GROUP_BY_FUNCTION));
         });
     }
@@ -182,6 +191,9 @@ public class SharedCursorHandoverTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = fixture.factory) {
                 assertMultiConsumerLifecycle(factory, base, SharedCursorHandoverTest::assertNotKeyedGroups);
             }
+            assertSharedFunctionOpenCloseCounts(fixture, 0, 5);
+            assertSharedFunctionOpenCloseCounts(fixture, 1, 1);
+            fixture.assertSharedLifecycleOnly();
         });
     }
 
@@ -286,8 +298,9 @@ public class SharedCursorHandoverTest extends AbstractCairoTest {
                 Assert.assertEquals(0, base.closeCount);
             }
             Assert.assertEquals(1, base.closeCount);
-            Assert.assertEquals(1, fixture.sharedFn0(0).cursorClosedCount);
-            Assert.assertEquals(1, fixture.sharedFn1(0).cursorClosedCount);
+            assertSharedFunctionOpenCloseCounts(fixture, 0, 1);
+            assertSharedFunctionOpenCloseCounts(fixture, 1, 0);
+            fixture.assertSharedLifecycleOnly();
             Assert.assertEquals(mapBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_UNORDERED_MAP));
             Assert.assertEquals(gbBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_GROUP_BY_FUNCTION));
 
@@ -302,6 +315,8 @@ public class SharedCursorHandoverTest extends AbstractCairoTest {
                 Assert.assertEquals(0, base2.closeCount);
             }
             Assert.assertEquals(1, base2.closeCount);
+            assertSharedFunctionOpenCloseCounts(fixture2, 0, 1);
+            fixture2.assertSharedLifecycleOnly();
             Assert.assertEquals(mapBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_UNORDERED_MAP));
             Assert.assertEquals(gbBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_GROUP_BY_FUNCTION));
         });
@@ -316,6 +331,9 @@ public class SharedCursorHandoverTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = fixture.factory) {
                 assertMultiConsumerLifecycle(factory, base, SharedCursorHandoverTest::assertKeyedGroups);
             }
+            assertSharedFunctionOpenCloseCounts(fixture, 0, 5);
+            assertSharedFunctionOpenCloseCounts(fixture, 1, 1);
+            fixture.assertSharedLifecycleOnly();
         });
     }
 
@@ -334,8 +352,9 @@ public class SharedCursorHandoverTest extends AbstractCairoTest {
                 Assert.assertEquals(0, base.closeCount);
             }
             Assert.assertEquals(1, base.closeCount);
-            Assert.assertEquals(1, fixture.sharedFn0(0).cursorClosedCount);
-            Assert.assertEquals(1, fixture.sharedFn1(0).cursorClosedCount);
+            assertSharedFunctionOpenCloseCounts(fixture, 0, 1);
+            assertSharedFunctionOpenCloseCounts(fixture, 1, 0);
+            fixture.assertSharedLifecycleOnly();
             Assert.assertEquals(gbBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_GROUP_BY_FUNCTION));
 
             final TrackingBaseFactory base2 = new TrackingBaseFactory(select("tab"));
@@ -349,6 +368,8 @@ public class SharedCursorHandoverTest extends AbstractCairoTest {
                 Assert.assertEquals(0, base2.closeCount);
             }
             Assert.assertEquals(1, base2.closeCount);
+            assertSharedFunctionOpenCloseCounts(fixture2, 0, 1);
+            fixture2.assertSharedLifecycleOnly();
             Assert.assertEquals(gbBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_GROUP_BY_FUNCTION));
         });
     }
@@ -362,6 +383,9 @@ public class SharedCursorHandoverTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = fixture.factory) {
                 assertMultiConsumerLifecycle(factory, base, SharedCursorHandoverTest::assertNotKeyedGroups);
             }
+            assertSharedFunctionOpenCloseCounts(fixture, 0, 5);
+            assertSharedFunctionOpenCloseCounts(fixture, 1, 1);
+            fixture.assertSharedLifecycleOnly();
         });
     }
 
@@ -743,25 +767,25 @@ public class SharedCursorHandoverTest extends AbstractCairoTest {
         final LifecycleTrackingCountGroupByFunction fn0 = fixture.sharedFn0(0);
         final LifecycleTrackingCountGroupByFunction fn1 = fixture.sharedFn1(0);
 
-        // Case 1: sole consumer's shared.close() throws on fn0.cursorClosed() ->
-        // fn1 still gets cursorClosed, handover is released, underlying primary closes, exception propagates.
+        // Case 1: sole consumer's shared.close() throws on fn0.cursorClosedShared() ->
+        // fn1 still gets cursorClosedShared, handover is released, underlying primary closes, exception propagates.
         final RecordCursor s1 = factory.getSharedCursor(sqlExecutionContext, 1);
         rowVerifier.accept(s1);
         Assert.assertEquals(1, base.openCount);
         Assert.assertEquals(0, base.closeCount);
 
         final IllegalStateException closeBoom = new IllegalStateException("shared cursorClosed boom");
-        fn0.cursorClosedFailure = closeBoom;
+        fn0.cursorClosedSharedFailure = closeBoom;
         Assert.assertSame(closeBoom, Assert.assertThrows(IllegalStateException.class, s1::close));
-        fn0.cursorClosedFailure = null;
-        Assert.assertEquals(1, fn0.cursorClosedCount);
-        Assert.assertEquals(1, fn1.cursorClosedCount);
+        fn0.cursorClosedSharedFailure = null;
+        Assert.assertEquals(1, fn0.cursorClosedSharedCount);
+        Assert.assertEquals(1, fn1.cursorClosedSharedCount);
         Assert.assertEquals(1, base.closeCount);
 
         // Second close on S1 after throwing close must be an idempotent no-op.
         s1.close();
-        Assert.assertEquals(1, fn0.cursorClosedCount);
-        Assert.assertEquals(1, fn1.cursorClosedCount);
+        Assert.assertEquals(1, fn0.cursorClosedSharedCount);
+        Assert.assertEquals(1, fn1.cursorClosedSharedCount);
         Assert.assertEquals(1, base.closeCount);
 
         // Factory remains usable after the close failure.
@@ -771,23 +795,32 @@ public class SharedCursorHandoverTest extends AbstractCairoTest {
         Assert.assertEquals(2, base.openCount);
         Assert.assertEquals(2, base.closeCount);
 
-        // Case 2: S1 and S2 both open; S1.close() throws on fn0.cursorClosed() ->
+        // Case 2: S1 and S2 both open; S1.close() throws on fn0.cursorClosedShared() ->
         // handover decrements for S1 while leaving primary open for S2; closing S2 then closes underlying.
         final RecordCursor s1b = factory.getSharedCursor(sqlExecutionContext, 1);
         final RecordCursor s2 = factory.getSharedCursor(sqlExecutionContext, 2);
         Assert.assertEquals(3, base.openCount);
         Assert.assertEquals(2, base.closeCount);
-        fn0.cursorClosedFailure = closeBoom;
+        fn0.cursorClosedSharedFailure = closeBoom;
         Assert.assertSame(closeBoom, Assert.assertThrows(IllegalStateException.class, s1b::close));
-        fn0.cursorClosedFailure = null;
-        Assert.assertEquals(2, fn0.cursorClosedCount);
-        Assert.assertEquals(2, fn1.cursorClosedCount);
+        fn0.cursorClosedSharedFailure = null;
+        Assert.assertEquals(2, fn0.cursorClosedSharedCount);
+        Assert.assertEquals(2, fn1.cursorClosedSharedCount);
         Assert.assertEquals(2, base.closeCount);
 
         // S2 still reads valid rows, and closing S2 closes the underlying cursor.
         rowVerifier.accept(s2);
         s2.close();
         Assert.assertEquals(3, base.closeCount);
+        assertSharedFunctionOpenCloseCounts(fixture, 1, 1);
+        fixture.assertSharedLifecycleOnly();
+    }
+
+    private static void assertSharedFunctionOpenCloseCounts(SharedFixture fixture, int consumerIdx, int expectedCount) {
+        Assert.assertEquals(expectedCount, fixture.sharedFn0(consumerIdx).initSharedCount);
+        Assert.assertEquals(expectedCount, fixture.sharedFn1(consumerIdx).initSharedCount);
+        Assert.assertEquals(expectedCount, fixture.sharedFn0(consumerIdx).cursorClosedSharedCount);
+        Assert.assertEquals(expectedCount, fixture.sharedFn1(consumerIdx).cursorClosedSharedCount);
     }
 
     private static void assertSharedInitFailureHandling(
@@ -799,39 +832,39 @@ public class SharedCursorHandoverTest extends AbstractCairoTest {
         final LifecycleTrackingCountGroupByFunction fn0 = fixture.sharedFn0(0);
         final LifecycleTrackingCountGroupByFunction fn1 = fixture.sharedFn1(0);
 
-        // Case 1: sole consumer fails mid-list in Function.init with a checked SqlException ->
-        // earlier fn0 gets cursorClosed, underlying primary closes, SqlException propagates unmasked.
+        // Case 1: sole consumer fails mid-list in GroupByFunction.initShared with a checked SqlException ->
+        // earlier fn0 gets cursorClosedShared, underlying primary closes, SqlException propagates unmasked.
         final SqlException initBoom = SqlException.$(0, "shared init boom");
-        fn1.initSqlFailure = initBoom;
+        fn1.initSharedSqlFailure = initBoom;
         final SqlException thrownSql = Assert.assertThrows(
                 SqlException.class,
                 () -> factory.getSharedCursor(sqlExecutionContext, 1)
         );
-        fn1.initSqlFailure = null;
+        fn1.initSharedSqlFailure = null;
         Assert.assertSame(initBoom, thrownSql);
-        Assert.assertEquals(1, fn0.initCount);
-        Assert.assertEquals(1, fn0.cursorClosedCount);
+        Assert.assertEquals(1, fn0.initSharedCount);
+        Assert.assertEquals(1, fn0.cursorClosedSharedCount);
         Assert.assertEquals(1, base.openCount);
         Assert.assertEquals(1, base.closeCount);
 
-        // Case 2: sole consumer fails mid-list in Function.init and earlier fn0.cursorClosed also throws ->
+        // Case 2: sole consumer fails mid-list in GroupByFunction.initShared and earlier fn0.cursorClosedShared also throws ->
         // original exception propagates unmasked with cleanup failure attached as suppressed, primary still closes.
         final IllegalStateException initRuntimeBoom = new IllegalStateException("shared init runtime boom");
         final IllegalStateException cleanupBoom = new IllegalStateException("shared init cleanup boom");
-        fn0.cursorClosedFailure = cleanupBoom;
-        fn1.initRuntimeFailure = initRuntimeBoom;
+        fn0.cursorClosedSharedFailure = cleanupBoom;
+        fn1.initSharedRuntimeFailure = initRuntimeBoom;
         final IllegalStateException thrownRuntime = Assert.assertThrows(
                 IllegalStateException.class,
                 () -> factory.getSharedCursor(sqlExecutionContext, 1)
         );
-        fn0.cursorClosedFailure = null;
-        fn1.initRuntimeFailure = null;
+        fn0.cursorClosedSharedFailure = null;
+        fn1.initSharedRuntimeFailure = null;
 
         Assert.assertSame(initRuntimeBoom, thrownRuntime);
         Assert.assertEquals(1, thrownRuntime.getSuppressed().length);
         Assert.assertSame(cleanupBoom, thrownRuntime.getSuppressed()[0]);
-        Assert.assertEquals(2, fn0.initCount);
-        Assert.assertEquals(2, fn0.cursorClosedCount);
+        Assert.assertEquals(2, fn0.initSharedCount);
+        Assert.assertEquals(2, fn0.cursorClosedSharedCount);
         Assert.assertEquals(2, base.openCount);
         Assert.assertEquals(2, base.closeCount);
 
@@ -842,25 +875,26 @@ public class SharedCursorHandoverTest extends AbstractCairoTest {
         Assert.assertEquals(3, base.openCount);
         Assert.assertEquals(3, base.closeCount);
 
-        // Case 3: primary is already open when S1 fails mid-list in Function.init ->
-        // fn0 gets cursorClosed, primary stays open and reads valid rows, then closes cleanly.
+        // Case 3: primary is already open when S1 fails mid-list in GroupByFunction.initShared ->
+        // fn0 gets cursorClosedShared, primary stays open and reads valid rows, then closes cleanly.
         try (RecordCursor primary = factory.getCursor(sqlExecutionContext)) {
             Assert.assertEquals(4, base.openCount);
             Assert.assertEquals(3, base.closeCount);
-            final int closedBefore = fn0.cursorClosedCount;
+            final int closedBefore = fn0.cursorClosedSharedCount;
             final SqlException initBoom2 = SqlException.$(0, "shared init boom with open primary");
-            fn1.initSqlFailure = initBoom2;
+            fn1.initSharedSqlFailure = initBoom2;
             Assert.assertSame(
                     initBoom2,
                     Assert.assertThrows(SqlException.class, () -> factory.getSharedCursor(sqlExecutionContext, 1))
             );
-            fn1.initSqlFailure = null;
-            Assert.assertEquals(closedBefore + 1, fn0.cursorClosedCount);
+            fn1.initSharedSqlFailure = null;
+            Assert.assertEquals(closedBefore + 1, fn0.cursorClosedSharedCount);
             // Underlying must stay open because primary is still open.
             Assert.assertEquals(3, base.closeCount);
             rowVerifier.accept(primary);
         }
         Assert.assertEquals(4, base.closeCount);
+        fixture.assertSharedLifecycleOnly();
     }
 
     private static void assertVectorisedGroups(RecordCursor cursor) {
@@ -945,7 +979,7 @@ public class SharedCursorHandoverTest extends AbstractCairoTest {
                 1,
                 sharedRecordFunctions
         );
-        return new SharedFixture(factory, trackedFn0, trackedFn1);
+        return new SharedFixture(factory, count0, count1, trackedFn0, trackedFn1);
     }
 
     private static SharedFixture newAsyncGroupByNotKeyedFactory(TrackingBaseFactory base, int sharedConsumerCount) {
@@ -989,7 +1023,7 @@ public class SharedCursorHandoverTest extends AbstractCairoTest {
                 1,
                 sharedRecordFunctions
         );
-        return new SharedFixture(factory, trackedFn0, trackedFn1);
+        return new SharedFixture(factory, count0, count1, trackedFn0, trackedFn1);
     }
 
     private static SharedFixture newGroupByFactory(TrackingBaseFactory base, int sharedConsumerCount) {
@@ -1043,7 +1077,7 @@ public class SharedCursorHandoverTest extends AbstractCairoTest {
                 recordFunctions,
                 sharedRecordFunctions
         );
-        return new SharedFixture(factory, trackedFn0, trackedFn1);
+        return new SharedFixture(factory, count0, count1, trackedFn0, trackedFn1);
     }
 
     private static SharedFixture newGroupByNotKeyedFactory(TrackingBaseFactory base, int sharedConsumerCount) {
@@ -1082,7 +1116,7 @@ public class SharedCursorHandoverTest extends AbstractCairoTest {
                 valueTypes.getColumnCount(),
                 sharedRecordFunctions
         );
-        return new SharedFixture(factory, trackedFn0, trackedFn1);
+        return new SharedFixture(factory, count0, count1, trackedFn0, trackedFn1);
     }
 
     private static MaterializedRecordCursorFactory newMaterializedFactory(TrackingBaseFactory base, boolean isShared) {
@@ -1132,11 +1166,13 @@ public class SharedCursorHandoverTest extends AbstractCairoTest {
 
     private static final class LifecycleTrackingCountGroupByFunction extends CountLongConstGroupByFunction {
         int clearCount;
-        int cursorClosedCount;
-        RuntimeException cursorClosedFailure;
-        int initCount;
-        RuntimeException initRuntimeFailure;
-        SqlException initSqlFailure;
+        int cursorClosedSharedCount;
+        RuntimeException cursorClosedSharedFailure;
+        int initSharedCount;
+        GroupByFunction initSharedPrimary;
+        RuntimeException initSharedRuntimeFailure;
+        SqlException initSharedSqlFailure;
+        int unsharedLifecycleCallCount;
 
         @Override
         public void clear() {
@@ -1146,37 +1182,67 @@ public class SharedCursorHandoverTest extends AbstractCairoTest {
 
         @Override
         public void cursorClosed() {
-            cursorClosedCount++;
-            if (cursorClosedFailure != null) {
-                throw cursorClosedFailure;
+            unsharedLifecycleCallCount++;
+        }
+
+        @Override
+        public void cursorClosedShared() {
+            cursorClosedSharedCount++;
+            if (cursorClosedSharedFailure != null) {
+                throw cursorClosedSharedFailure;
             }
         }
 
         @Override
-        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-            initCount++;
-            if (initSqlFailure != null) {
-                throw initSqlFailure;
+        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+            unsharedLifecycleCallCount++;
+        }
+
+        @Override
+        public void initShared(
+                GroupByFunction primary,
+                SymbolTableSource symbolTableSource,
+                SqlExecutionContext executionContext
+        ) throws SqlException {
+            initSharedCount++;
+            initSharedPrimary = primary;
+            if (initSharedSqlFailure != null) {
+                throw initSharedSqlFailure;
             }
-            if (initRuntimeFailure != null) {
-                throw initRuntimeFailure;
+            if (initSharedRuntimeFailure != null) {
+                throw initSharedRuntimeFailure;
             }
         }
     }
 
     private static final class SharedFixture {
         final RecordCursorFactory factory;
+        final GroupByFunction owner0;
+        final GroupByFunction owner1;
         final ObjList<LifecycleTrackingCountGroupByFunction> trackedFn0;
         final ObjList<LifecycleTrackingCountGroupByFunction> trackedFn1;
 
         SharedFixture(
                 RecordCursorFactory factory,
+                GroupByFunction owner0,
+                GroupByFunction owner1,
                 ObjList<LifecycleTrackingCountGroupByFunction> trackedFn0,
                 ObjList<LifecycleTrackingCountGroupByFunction> trackedFn1
         ) {
             this.factory = factory;
+            this.owner0 = owner0;
+            this.owner1 = owner1;
             this.trackedFn0 = trackedFn0;
             this.trackedFn1 = trackedFn1;
+        }
+
+        // Shared clones read the owner's map value, so they bind through initShared() to their owner and never
+        // run init() or cursorClosed(), which would initialize input arguments the clone never evaluates.
+        void assertSharedLifecycleOnly() {
+            for (int i = 0, n = trackedFn0.size(); i < n; i++) {
+                assertSharedLifecycleOnly(trackedFn0.getQuick(i), owner0);
+                assertSharedLifecycleOnly(trackedFn1.getQuick(i), owner1);
+            }
         }
 
         LifecycleTrackingCountGroupByFunction sharedFn0(int consumerIdx) {
@@ -1185,6 +1251,13 @@ public class SharedCursorHandoverTest extends AbstractCairoTest {
 
         LifecycleTrackingCountGroupByFunction sharedFn1(int consumerIdx) {
             return trackedFn1.getQuick(consumerIdx);
+        }
+
+        private static void assertSharedLifecycleOnly(LifecycleTrackingCountGroupByFunction fn, GroupByFunction owner) {
+            Assert.assertEquals(0, fn.unsharedLifecycleCallCount);
+            if (fn.initSharedCount > 0) {
+                Assert.assertSame(owner, fn.initSharedPrimary);
+            }
         }
     }
 

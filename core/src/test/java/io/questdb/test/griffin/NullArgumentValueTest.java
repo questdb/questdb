@@ -385,6 +385,30 @@ public class NullArgumentValueTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNullPropagatingFunctionsReturnNullOverNullColumns() throws Exception {
+        // testEveryScalarOverloadDeclaresTheValueItReturns checks these declarations over constants only, and no
+        // constant holds an array
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (id INT, arr DOUBLE[], b BINARY, v VARCHAR, s STRING)");
+            execute("INSERT INTO t VALUES (1, NULL, NULL, NULL, NULL), (2, ARRAY[2.0, 1.0], rnd_bin(4, 4, 0), '{\"a\":1}', 'abc')");
+            assertQuery("""
+                    SELECT id, array_sort(arr) a1, array_sort(arr, true) a2, array_sort(arr, false, true) a3,
+                        base64(b, 10) IS NULL b64, md5(b) IS NULL md5, sha1(b) IS NULL sha1, sha256(b) IS NULL sha256,
+                        to_char(b) IS NULL hex, json_extract(v, '.a') IS NULL j, regexp_replace(s, 'a', 'b') IS NULL rs,
+                        regexp_replace(v, 'a', 'b') IS NULL rv, regexp_replace(v, '^(.*)$', '$1') IS NULL rg
+                    FROM t
+                    ORDER BY id
+                    """)
+                    .expectSize()
+                    .returns("""
+                            id\ta1\ta2\ta3\tb64\tmd5\tsha1\tsha256\thex\tj\trs\trv\trg
+                            1\tnull\tnull\tnull\ttrue\ttrue\ttrue\ttrue\ttrue\ttrue\ttrue\ttrue\ttrue
+                            2\t[1.0,2.0]\t[2.0,1.0]\t[1.0,2.0]\tfalse\tfalse\tfalse\tfalse\tfalse\tfalse\tfalse\tfalse\tfalse
+                            """);
+        });
+    }
+
+    @Test
     public void testNullExtendedRowsRejectedAsTheFunctionRejectsThem() throws Exception {
         assertMemoryLeak(() -> {
             final StringBuilder unsound = new StringBuilder();
