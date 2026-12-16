@@ -25,11 +25,13 @@
 package io.questdb.test.cairo.parquet;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.PartitionCompactionScanJob;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.datetime.Clock;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.Path;
@@ -144,6 +146,36 @@ public class ParquetArrayEncodingSwitchTest extends AbstractCairoTest {
         drainWalQueue();
     }
 
+    private boolean partitionChunkHasNullCount(String table, int rowGroupIndex, int columnIndex) {
+        final TableToken token = engine.verifyTableName(table);
+        final long partitionTs;
+        final long nameTxn;
+        final int timestampType;
+        try (TableReader reader = engine.getReader(token)) {
+            partitionTs = reader.getPartitionTimestampByIndex(0);
+            nameTxn = reader.getTxFile().getPartitionNameTxn(0);
+            timestampType = reader.getMetadata().getTimestampType();
+        }
+        final ParquetMetaFileReader pmReader = new ParquetMetaFileReader();
+        try (Path path = new Path()) {
+            path.of(configuration.getDbRoot()).concat(token);
+            final int dirLen = path.size();
+            TableUtils.setPathForParquetPartition(path, timestampType, PartitionBy.DAY, partitionTs, nameTxn);
+            final long parquetSize = configuration.getFilesFacade().length(path.$());
+            TableUtils.setPathForParquetPartitionMetadata(path.trimTo(dirLen), timestampType, PartitionBy.DAY, partitionTs, nameTxn);
+            final long addr = ParquetMetaFileReader.openAndMapRO(configuration.getFilesFacade(), path.$(), pmReader);
+            Assert.assertTrue("failed to map _pm", addr != 0);
+            try {
+                Assert.assertTrue("failed to resolve _pm footer", pmReader.resolveFooter(parquetSize));
+                return pmReader.hasChunkNullCount(rowGroupIndex, columnIndex);
+            } finally {
+                final long size = pmReader.getFileSize();
+                pmReader.clear();
+                configuration.getFilesFacade().munmap(addr, size, MemoryTag.MMAP_PARQUET_METADATA_READER);
+            }
+        }
+    }
+
     private long partitionNameTxn(String table) {
         try (TableReader reader = engine.getReader(engine.verifyTableName(table))) {
             return reader.getTxFile().getPartitionNameTxn(0);
@@ -197,13 +229,19 @@ public class ParquetArrayEncodingSwitchTest extends AbstractCairoTest {
 
     private void testO3RewriteAfterAddColumn(boolean initialRaw, boolean afterRaw) throws Exception {
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_RAW_ARRAY_ENCODING_ENABLED, String.valueOf(initialRaw));
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_STATISTICS_ENABLED, "true");
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4);
         assertMemoryLeak(() -> {
             final String table = "t_o3_" + initialRaw + "_" + afterRaw;
             createMultiRowGroupPartition(table);
             assertPartitionArrayMaxDefLevels(table, 2, 3, initialRaw);
+            Assert.assertTrue(partitionChunkHasNullCount(table, 0, 0));
 
             setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_RAW_ARRAY_ENCODING_ENABLED, String.valueOf(afterRaw));
+            // Disable statistics before the rewrite: raw-copied row groups (matching encoding)
+            // preserve their existing chunk stats, while re-encoded row groups (flipped encoding)
+            // are written without stats.
+            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_STATISTICS_ENABLED, "false");
             execute("ALTER TABLE " + table + " ADD COLUMN k INT");
             execute("ALTER TABLE " + table + " ADD COLUMN arr_new DOUBLE[]");
             drainWalQueue();
@@ -212,6 +250,12 @@ public class ParquetArrayEncodingSwitchTest extends AbstractCairoTest {
             execute("INSERT INTO " + table + " (v, extra, arr, arr2, ts) VALUES " + rowValues(50, "2020-01-01T09:30:00.000000Z"));
             drainWalQueue();
 
+            Assert.assertEquals(
+                    "untouched row group 0 must be raw-copied iff array encoding matches",
+                    initialRaw == afterRaw,
+                    partitionChunkHasNullCount(table, 0, 0)
+            );
+            Assert.assertFalse("merged row group 2 must be re-encoded without stats", partitionChunkHasNullCount(table, 2, 0));
             assertArraysMatch(table, 1, 2, 3, 4, 5, 6, 7, 8, 9, 50, 10, 11, 12);
             assertPartitionArrayMaxDefLevels(table, 2, 3, afterRaw);
             engine.releaseAllReaders();

@@ -10699,7 +10699,7 @@ mod tests {
     }
 
     /// The updater seeds its per-column state of the old file from the QDB metadata
-    /// of the source footer, keyed by parquet field_id.
+    /// of the source footer, keyed by column id.
     #[test]
     fn new_seeds_old_column_state_from_source_qdb_meta() -> Result<(), Box<dyn Error>> {
         use crate::parquet::qdb_metadata::{QdbMeta, QdbMetaCol};
@@ -11510,6 +11510,319 @@ mod tests {
         updater.set_target_schema(&target_partition)?;
         updater.copy_row_group_with_null_columns(0, &[(2, ColumnTypeTag::Int.into_type())])?;
         updater.end(None)?;
+
+        // Read back the rewritten file and verify the copied IPv4 values decoded intact.
+        use crate::parquet_read::{DecodeContext, ParquetDecoder, RowGroupBuffers};
+        let dst_bytes = std::fs::read(dst.path())?;
+        let mut cursor = Cursor::new(dst_bytes.as_slice());
+        let decoder = ParquetDecoder::read(alloc.allocator(), &mut cursor, dst_bytes.len() as u64)?;
+        let mut ctx = DecodeContext::new(dst_bytes.as_ptr(), dst_bytes.len() as u64);
+        let mut bufs = RowGroupBuffers::new(alloc.allocator());
+        decoder.decode_row_group(
+            &mut ctx,
+            &mut bufs,
+            &[(1, ColumnTypeTag::IPv4.into_type())],
+            0,
+            0,
+            2,
+        )?;
+        let decoded_ips: Vec<i32> = bufs.column_buffers()[0]
+            .data_vec
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(i32::from_le_bytes)
+            .collect();
+        assert_eq!(decoded_ips, vec![0x0A00_0001, 0x0A00_0002]);
+        Ok(())
+    }
+
+    #[test]
+    fn copy_row_group_with_null_columns_rejects_def_and_rep_level_mismatch(
+    ) -> Result<(), Box<dyn Error>> {
+        use super::{ParquetErrorReason, ParquetUpdater};
+        use qdb_core::col_type::encode_array_type;
+
+        let alloc = crate::allocator::TestAllocatorState::new();
+
+        // Case 1: same physical_type (BOOLEAN), different max_def_level (Required=0 vs Optional=1).
+        {
+            let ts: [i64; 2] = [1_000_000, 2_000_000];
+            let flag: [u8; 2] = [1, 0];
+            let src_partition = Partition {
+                table: "t".to_string(),
+                columns: vec![
+                    Column::from_raw_data(
+                        0,
+                        "ts",
+                        ColumnTypeTag::Timestamp.into_type().code(),
+                        0,
+                        2,
+                        ts.as_ptr() as *const u8,
+                        std::mem::size_of_val(&ts),
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        0,
+                        true,
+                        false,
+                        0,
+                    )?,
+                    Column::from_raw_data(
+                        1,
+                        "flag",
+                        ColumnTypeTag::Boolean.into_type().code(),
+                        0,
+                        2,
+                        flag.as_ptr(),
+                        flag.len(),
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        0,
+                        false,
+                        false,
+                        0,
+                    )?,
+                ],
+            };
+            let raw_src = NamedTempFile::new()?;
+            ParquetWriter::new(raw_src.reopen()?).finish(src_partition)?;
+            let bytes = std::fs::read(raw_src.path())?;
+            let len = bytes.len();
+            let meta_len = i32::from_le_bytes(bytes[len - 8..len - 4].try_into()?) as usize;
+            let mut thrift =
+                read_metadata_with_size(&mut Cursor::new(&bytes), len as u64)?.into_thrift();
+            let flag_elem = thrift
+                .schema
+                .iter_mut()
+                .find(|e| e.name == "flag")
+                .expect("flag column");
+            flag_elem.repetition_type = Some(parquet_format_safe::FieldRepetitionType::REQUIRED);
+            let mut patched = bytes[..len - 8 - meta_len].to_vec();
+            parquet2::write::end_file(&mut patched, &thrift)?;
+            let src = NamedTempFile::new()?;
+            std::fs::write(src.path(), &patched)?;
+
+            let dst = NamedTempFile::new()?;
+            let mut updater = ParquetUpdater::new(
+                alloc.allocator(),
+                src.reopen()?,
+                patched.len() as u64,
+                dst.reopen()?,
+                0,
+                None,
+                true,
+                false,
+                CompressionOptions::Uncompressed,
+                None,
+                None,
+                0.01,
+                0.0,
+                None,
+                0,
+                0,
+                -1,
+                SeqTxn::UNSET,
+            )?;
+            let target_partition = Partition {
+                table: "t".to_string(),
+                columns: vec![
+                    Column::from_raw_data(
+                        0,
+                        "ts",
+                        ColumnTypeTag::Timestamp.into_type().code(),
+                        0,
+                        0,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        0,
+                        true,
+                        false,
+                        0,
+                    )?,
+                    Column::from_raw_data(
+                        1,
+                        "flag",
+                        ColumnTypeTag::Boolean.into_type().code(),
+                        0,
+                        0,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        0,
+                        false,
+                        false,
+                        0,
+                    )?,
+                    Column::from_raw_data(
+                        2,
+                        "extra",
+                        ColumnTypeTag::Int.into_type().code(),
+                        0,
+                        0,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        0,
+                        false,
+                        false,
+                        0,
+                    )?,
+                ],
+            };
+            updater.set_target_schema(&target_partition)?;
+            let err = updater
+                .copy_row_group_with_null_columns(0, &[(2, ColumnTypeTag::Int.into_type())])
+                .expect_err("Required BOOLEAN copied under Optional BOOLEAN must fail");
+            assert!(matches!(err.reason(), ParquetErrorReason::InvalidLayout));
+        }
+
+        // Case 2: same physical_type (DOUBLE), different max_rep_level (1D LIST vs 2D LIST).
+        {
+            let arr_1d = encode_array_type(ColumnTypeTag::Double, 1)?;
+            let arr_2d = encode_array_type(ColumnTypeTag::Double, 2)?;
+            let ts: [i64; 1] = [1_000_000];
+            let mut arr_data = Vec::new();
+            arr_data.extend_from_slice(&1u32.to_le_bytes());
+            arr_data.extend_from_slice(&0u32.to_le_bytes());
+            arr_data.extend_from_slice(&1.5f64.to_le_bytes());
+            let mut aux_bytes = [0u8; 16];
+            aux_bytes[0..8].copy_from_slice(&0u64.to_le_bytes());
+            aux_bytes[8..16].copy_from_slice(&(arr_data.len() as u64).to_le_bytes());
+
+            let src_partition = Partition {
+                table: "t".to_string(),
+                columns: vec![
+                    Column::from_raw_data(
+                        0,
+                        "ts",
+                        ColumnTypeTag::Timestamp.into_type().code(),
+                        0,
+                        1,
+                        ts.as_ptr() as *const u8,
+                        std::mem::size_of_val(&ts),
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        0,
+                        true,
+                        false,
+                        0,
+                    )?,
+                    Column::from_raw_data(
+                        1,
+                        "arr",
+                        arr_1d.code(),
+                        0,
+                        1,
+                        arr_data.as_ptr(),
+                        arr_data.len(),
+                        aux_bytes.as_ptr(),
+                        aux_bytes.len(),
+                        std::ptr::null(),
+                        0,
+                        false,
+                        false,
+                        0,
+                    )?,
+                ],
+            };
+            let src = NamedTempFile::new()?;
+            ParquetWriter::new(src.reopen()?)
+                .with_raw_array_encoding(false)
+                .finish(src_partition)?;
+            let src_len = src.as_file().metadata()?.len();
+
+            let dst = NamedTempFile::new()?;
+            let mut updater = ParquetUpdater::new(
+                alloc.allocator(),
+                src.reopen()?,
+                src_len,
+                dst.reopen()?,
+                0,
+                None,
+                true,
+                false,
+                CompressionOptions::Uncompressed,
+                None,
+                None,
+                0.01,
+                0.0,
+                None,
+                0,
+                0,
+                -1,
+                SeqTxn::UNSET,
+            )?;
+            let target_partition = Partition {
+                table: "t".to_string(),
+                columns: vec![
+                    Column::from_raw_data(
+                        0,
+                        "ts",
+                        ColumnTypeTag::Timestamp.into_type().code(),
+                        0,
+                        0,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        0,
+                        true,
+                        false,
+                        0,
+                    )?,
+                    Column::from_raw_data(
+                        1,
+                        "arr",
+                        arr_2d.code(),
+                        0,
+                        0,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        0,
+                        false,
+                        false,
+                        0,
+                    )?,
+                    Column::from_raw_data(
+                        2,
+                        "extra",
+                        ColumnTypeTag::Int.into_type().code(),
+                        0,
+                        0,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        0,
+                        false,
+                        false,
+                        0,
+                    )?,
+                ],
+            };
+            updater.set_target_schema(&target_partition)?;
+            let err = updater
+                .copy_row_group_with_null_columns(0, &[(2, ColumnTypeTag::Int.into_type())])
+                .expect_err("1D DOUBLE LIST copied under 2D DOUBLE LIST must fail");
+            assert!(matches!(err.reason(), ParquetErrorReason::InvalidLayout));
+        }
+
         Ok(())
     }
 }

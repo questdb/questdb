@@ -1440,6 +1440,10 @@ mod tests {
             })
             .collect();
         types.push(encode_array_type(ColumnTypeTag::Double, 2).expect("2d array"));
+        types.push(ColumnType::new(
+            ColumnTypeTag::Timestamp,
+            QDB_TIMESTAMP_NS_COLUMN_TYPE_FLAG,
+        ));
         let names: Vec<String> = (0..types.len()).map(|i| format!("c{i}")).collect();
         let columns: Vec<Column> = types
             .iter()
