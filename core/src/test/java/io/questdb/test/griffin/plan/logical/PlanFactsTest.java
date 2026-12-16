@@ -462,6 +462,9 @@ public class PlanFactsTest extends AbstractCairoTest {
         assertUndecided(step::getNullKeyGateAlgorithm, "JoinInput.nullKeyGateAlgorithm");
         assertUndecided(step::getNullKeyGateStep, "JoinInput.nullKeyGateStep");
         assertUndecided(step::isNullKeyGateJitEligible, "JoinInput.isNullKeyGateJitEligible");
+        assertUndecided(step::getNullKeyMatch, "JoinInput.nullKeyMatch");
+        assertUndecided(step::getKeyTableStep, "JoinInput.keyTableStep");
+        assertUndecided(step::getKeyTableReads, "JoinInput.keyTableReads");
         assertUndecided(step::getTimeFrameScan, "JoinInput.timeFrameScan");
         assertUndecided(step::getBuildSide, "JoinInput.buildSide");
         assertUndecided(step::getBuildSideRule, "JoinInput.buildSideRule");
@@ -478,6 +481,9 @@ public class PlanFactsTest extends AbstractCairoTest {
         Assert.assertNull(step.getTimeFrameKey());
         Assert.assertNull(step.getFilterAlgorithm());
         Assert.assertNull(step.getTimeFrameScan());
+        Assert.assertNull(step.getNullKeyMatch());
+        Assert.assertNull(step.getKeyTableStep());
+        Assert.assertEquals(0, step.getKeyTableReads());
         Assert.assertNull(step.getBuildSide());
         Assert.assertNull(step.getBuildSideRule());
         step.setAlgorithm(JoinInput.Algorithm.LIGHT_HASH);

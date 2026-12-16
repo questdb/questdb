@@ -799,6 +799,8 @@ public final class LogicalPlans {
 
     /**
      * True when every step of the join emits rows in its master's order: inner, cross and left outer joins, and UNNEST.
+     * An OUTER CROSS or OUTER LEFT step, see {@link JoinKind#isMasterNullExtensionRead}, follows a RIGHT or FULL step,
+     * which NULL-extends master rows and fails this rule, so a join that holds one preserves no order either way.
      */
     public static boolean isMasterOrderPreserved(JoinPlan join) {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();

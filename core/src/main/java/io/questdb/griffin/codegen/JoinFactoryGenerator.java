@@ -331,15 +331,15 @@ final class JoinFactoryGenerator implements Mutable {
     }
 
     /**
-     * How the outer step at {@code position} of the join's ordered inputs reads the key table of the later INNER step
-     * {@link JoinInput#getKeyTableStep} names, see {@link PlanToFactoryRules#keyTableReads}; null when it reads none.
+     * How the outer step reads the key table of the later INNER step {@link JoinInput#getKeyTableStep} names, as
+     * {@link JoinInput#getKeyTableReads} records; null when it reads none.
      */
-    private @Nullable JoinKeyTableRead createKeyTableRead(GenerationFrame frame, JoinPlan join, int position, JoinInput step) {
+    private @Nullable JoinKeyTableRead createKeyTableRead(GenerationFrame frame, JoinInput step) {
         final JoinInput keyTableStep = step.getKeyTableStep();
         if (keyTableStep == null) {
             return null;
         }
-        final int reads = PlanToFactoryRules.keyTableReads(join, position, keyTableStep);
+        final int reads = step.getKeyTableReads();
         return new JoinKeyTableRead(
                 frame.keyTable(keyTableStep, createCondition(keyTableStep)),
                 (reads & PlanToFactoryRules.KEY_TABLE_PER_MASTER_ROW) != 0,
@@ -796,7 +796,7 @@ final class JoinFactoryGenerator implements Mutable {
                     valueTypes.add(filter != null && step.getMatchFilterScope() != MatchFilterScope.PER_PAIR ? LONG : BOOLEAN);
                 }
                 if (filter != null) {
-                    final NullKeyMatch nullKeyMatch = PlanToFactoryRules.nullKeyMatch(step);
+                    final NullKeyMatch nullKeyMatch = step.getNullKeyMatch();
                     frame.commitResources(mark);
                     return new HashOuterJoinFilteredLightRecordCursorFactory(
                             configuration,
@@ -879,7 +879,7 @@ final class JoinFactoryGenerator implements Mutable {
             }
 
             if (filter != null) {
-                final NullKeyMatch nullKeyMatch = PlanToFactoryRules.nullKeyMatch(step);
+                final NullKeyMatch nullKeyMatch = step.getNullKeyMatch();
                 frame.commitResources(mark);
                 return new HashOuterJoinFilteredRecordCursorFactory(
                         configuration,
@@ -1176,7 +1176,7 @@ final class JoinFactoryGenerator implements Mutable {
                     master = frame.own(frame.emptied(placementLo, slavePlacementLo, master));
                 }
                 final RecordCursorFactory nullKeyGate = step.getNullKeyGate() != null ? frame.own(generateNullKeyGate(frame, step, executionContext)) : null;
-                final JoinKeyTableRead keyTableRead = createKeyTableRead(frame, join, position, step);
+                final JoinKeyTableRead keyTableRead = createKeyTableRead(frame, step);
                 final JoinKeyTable keyTable = joinType == JoinKind.INNER ? frame.claimKeyTable(step) : null;
                 final Plannable condition = createCondition(step);
                 frame.commitResources(mark);

@@ -557,11 +557,21 @@ public class PlanVerifierTest extends AbstractCairoTest {
         stepCopy.setDecorrelated(true);
         PlanVerifier.verifyCopy(original, copy, sourceFacts, copiedFacts);
 
-        step.setKeyTableStep(master);
+        final int reads = PlanToFactoryRules.KEY_TABLE_PER_MASTER_ROW | PlanToFactoryRules.KEY_TABLE_PER_NULL_EXTENDED_ROW;
+        step.setKeyTable(master, reads);
+        assertCopyFails(original, copy, sourceFacts, copiedFacts, "keyTableReads", "JoinPlan");
+        stepCopy.setKeyTable(master, reads);
         assertCopyFails(original, copy, sourceFacts, copiedFacts, "keyTableStep", "JoinPlan");
-        stepCopy.setKeyTableStep(master);
-        assertCopyFails(original, copy, sourceFacts, copiedFacts, "keyTableStep", "JoinPlan");
-        stepCopy.setKeyTableStep(masterCopy);
+        stepCopy.setKeyTable(masterCopy, PlanToFactoryRules.KEY_TABLE_PER_NULL_EXTENDED_ROW);
+        assertCopyFails(original, copy, sourceFacts, copiedFacts, "keyTableReads", "JoinPlan");
+        stepCopy.setKeyTable(masterCopy, reads);
+        PlanVerifier.verifyCopy(original, copy, sourceFacts, copiedFacts);
+
+        step.setNullKeyMatch(NullKeyMatch.PER_SLAVE_ROW);
+        assertCopyFails(original, copy, sourceFacts, copiedFacts, "nullKeyMatch", "JoinPlan");
+        stepCopy.setNullKeyMatch(NullKeyMatch.PER_MASTER_ROW);
+        assertCopyFails(original, copy, sourceFacts, copiedFacts, "nullKeyMatch", "JoinPlan");
+        stepCopy.setNullKeyMatch(NullKeyMatch.PER_SLAVE_ROW);
         PlanVerifier.verifyCopy(original, copy, sourceFacts, copiedFacts);
 
         final BoundExpression gate = column(1, ColumnType.BOOLEAN);
@@ -1736,16 +1746,37 @@ public class PlanVerifierTest extends AbstractCairoTest {
             execute("CREATE TABLE kt_b (id INT, x INT, k INT)");
             execute("CREATE TABLE kt_c (id INT, k INT)");
             final String query = "SELECT a.id, b.id, c.id FROM kt_a a LEFT JOIN kt_b b ON b.x > 1 JOIN kt_c c ON a.w = c.k AND b.k = c.k";
+            // c keys on a.w and b.k, the two INT key columns of the LEFT step, which hold one value per key chain
+            final int keyColumnReads = PlanToFactoryRules.KEY_TABLE_PER_MASTER_ROW | PlanToFactoryRules.KEY_TABLE_PER_SLAVE_ROW
+                    | PlanToFactoryRules.KEY_TABLE_PER_NULL_EXTENDED_ROW;
             assertAlgorithmContradicts(query, JoinPlan.class, join -> {
                 final JoinInput step = nullExtendedStep(join);
                 Assert.assertSame(join.getOrderedInputs().getLast(), step.getKeyTableStep());
+                Assert.assertEquals(keyColumnReads, step.getKeyTableReads());
                 Assert.assertNull(step.getNullKeyGateStep());
-                step.setKeyTableStep(null);
+                step.setKeyTable(null, 0);
             }, PlanVerifier.JOIN_KEY_TABLE);
             assertAlgorithmContradicts(query, JoinPlan.class, join -> {
                 final JoinInput step = nullExtendedStep(join);
-                step.setKeyTableStep(join.getOrderedInputs().getQuick(0));
+                step.setKeyTable(join.getOrderedInputs().getQuick(0), step.getKeyTableReads());
             }, PlanVerifier.JOIN_KEY_TABLE);
+            assertAlgorithmContradicts(query, JoinPlan.class, join -> {
+                final JoinInput step = nullExtendedStep(join);
+                step.setKeyTable(step.getKeyTableStep(), PlanToFactoryRules.KEY_TABLE_PER_NULL_EXTENDED_ROW);
+            }, PlanVerifier.JOIN_KEY_TABLE_READS);
+            assertAlgorithmContradicts(query, JoinPlan.class, join -> {
+                final JoinInput step = nullExtendedStep(join);
+                step.setKeyTable(step.getKeyTableStep(), PlanToFactoryRules.KEY_TABLE_PER_MASTER_ROW | PlanToFactoryRules.KEY_TABLE_PER_NULL_EXTENDED_ROW);
+            }, PlanVerifier.JOIN_KEY_TABLE_READS);
+            // c also keys on a.id, a column of the master of the LEFT step alone, which holds one value per master row
+            final String masterRead = query.replace("b.k = c.k", "b.k = c.k AND a.id = c.id");
+            assertAlgorithmContradicts(masterRead, JoinPlan.class, join -> {
+                final JoinInput step = nullExtendedStep(join);
+                Assert.assertSame(join.getOrderedInputs().getLast(), step.getKeyTableStep());
+                Assert.assertEquals(PlanToFactoryRules.KEY_TABLE_PER_MASTER_ROW | PlanToFactoryRules.KEY_TABLE_PER_NULL_EXTENDED_ROW,
+                        step.getKeyTableReads());
+                step.setKeyTable(step.getKeyTableStep(), keyColumnReads);
+            }, PlanVerifier.JOIN_KEY_TABLE_READS);
         });
     }
 
@@ -1812,6 +1843,21 @@ public class PlanVerifierTest extends AbstractCairoTest {
             assertNullKeyMatch(query.formatted("LEFT", "a.x > 1 AND b.x > 1"), NullKeyMatch.PER_PAIR);
             assertNullKeyMatch(query.formatted("RIGHT", "b.x > a.x"), NullKeyMatch.PER_PAIR);
             assertNullKeyMatch(query.formatted("FULL", "b.x > rnd_int()"), NullKeyMatch.PER_PAIR);
+            assertAlgorithmContradicts(query.formatted("LEFT", "b.x > 1"), JoinPlan.class, join -> {
+                final JoinInput step = nullExtendedStep(join);
+                Assert.assertEquals(NullKeyMatch.PER_SLAVE_ROW, step.getNullKeyMatch());
+                step.setNullKeyMatch(NullKeyMatch.PER_PAIR);
+            }, PlanVerifier.JOIN_NULL_KEY_MATCH);
+            assertAlgorithmContradicts(query.formatted("LEFT", "b.x > 1"), JoinPlan.class, join -> {
+                final JoinInput step = nullExtendedStep(join);
+                step.setNullKeyMatch(null);
+            }, PlanVerifier.JOIN_NULL_KEY_MATCH);
+            assertAlgorithmContradicts(query.formatted("LEFT", "b.x > 1"), JoinPlan.class, join -> {
+                final JoinInput step = join.getOrderedInputs().getLast();
+                Assert.assertEquals(JoinNullExtension.BY_KEYS, step.getNullExtension());
+                Assert.assertNull(step.getNullKeyMatch());
+                step.setNullKeyMatch(NullKeyMatch.PER_MASTER_ROW);
+            }, PlanVerifier.JOIN_NULL_KEY_MATCH);
             try (
                     SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
                     RecordCursorFactory ignored = compiler.compile(query.formatted("LEFT", "b.x > 1"), sqlExecutionContext).getRecordCursorFactory()
@@ -1819,6 +1865,7 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 final JoinInput step = find(compiler.getPlanForTesting(), JoinPlan.class).getOrderedInputs().getLast();
                 Assert.assertEquals(JoinNullExtension.BY_KEYS, step.getNullExtension());
                 Assert.assertNull(PlanToFactoryRules.nullKeyMatch(step));
+                Assert.assertNull(step.getNullKeyMatch());
             }
         });
     }
@@ -3579,7 +3626,9 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
                 RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
         ) {
-            Assert.assertEquals(expected, PlanToFactoryRules.nullKeyMatch(nullExtendedStep(find(compiler.getPlanForTesting(), JoinPlan.class))));
+            final JoinInput step = nullExtendedStep(find(compiler.getPlanForTesting(), JoinPlan.class));
+            Assert.assertEquals(expected, PlanToFactoryRules.nullKeyMatch(step));
+            Assert.assertEquals(expected, step.getNullKeyMatch());
         }
     }
 

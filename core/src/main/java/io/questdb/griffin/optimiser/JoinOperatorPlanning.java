@@ -593,14 +593,15 @@ final class JoinOperatorPlanning implements Mutable {
 
     /**
      * Records the NULL key gate of the step at {@code inputIndex}, see {@link JoinInput#getNullKeyGate}, over the input of
-     * the later step {@link PlanToFactoryRules#nullKeyGateStep} finds, if any: the conjunction of the checks that each column of
+     * the later step {@link PlanToFactoryRules#nullKeyGateStep} finds from the key table reads the step recorded, see
+     * {@link JoinInput#getKeyTableReads}, if any: the conjunction of the checks that each column of
      * that input its gate keys read, see {@link PlanToFactoryRules#isNullKeyGateKey}, holds the value a NULL record
      * reads for it. The generator filters the input as a filter over it runs: folded when the conjunction is constant,
      * else in parallel over its page frames when the parallel filter is enabled and the input offers them, which the JIT
      * may compile, else serially.
      */
     private void planNullKeyGate(JoinPlan join, int inputIndex, JoinInput step) throws SqlException {
-        final JoinInput gateStep = PlanToFactoryRules.nullKeyGateStep(join, inputIndex, context.isParallelGroupByEnabled());
+        final JoinInput gateStep = PlanToFactoryRules.nullKeyGateStep(join, inputIndex, step.getKeyTableReads(), context.isParallelGroupByEnabled());
         if (gateStep == null) {
             return;
         }
@@ -731,6 +732,7 @@ final class JoinOperatorPlanning implements Mutable {
                 keyTranslations.plan(step.getKeys(), masterOutput, slave.getOutput());
             }
             step.setMatchFilter(PlanToFactoryRules.isOnResidualFiltered(step) ? null : step.getOnResidual());
+            step.setNullKeyMatch(PlanToFactoryRules.nullKeyMatch(step));
             step.setMatchFilterScope(PlanToFactoryRules.matchFilterScope(join, i));
             step.setMemoKeys(PlanToFactoryRules.isMatchMemoized(join, i, context.isParallelGroupByEnabled()) ? step.getMatchFilter() : null,
                     masterOutput);
@@ -912,7 +914,7 @@ final class JoinOperatorPlanning implements Mutable {
             }
         }
         step.setSlaveNullKeyCheck(PlanToFactoryRules.isSlaveNullKeyChecked(step) ? nullKeyCheck(step, slave.getOutput()) : null);
-        step.setKeyTableStep(null);
+        step.setKeyTable(null, 0);
         step.setNullKeyGate(null, null, null, false);
         if (step.getNullExtension() == JoinNullExtension.BY_ON_RESIDUAL
                 && (step.getAlgorithm() == JoinInput.Algorithm.HASH || step.getAlgorithm() == JoinInput.Algorithm.LIGHT_HASH)) {
@@ -1019,7 +1021,7 @@ final class JoinOperatorPlanning implements Mutable {
      * a decision that acted on an order the step's master gave pinned it to {@link BuildSide#FIXED_MASTER}, see
      * {@link OrderProof#pin}. Then records the key table and the NULL key gate of each outer hash join step
      * NULL-extended by its ON residual, which read the build sides of the later steps, see
-     * {@link PlanToFactoryRules#keyTableStep}.
+     * {@link PlanToFactoryRules#keyTableStepPosition}; the gate reads the key table reads the step records.
      */
     void settleJoinSteps() throws SqlException {
         for (int i = 0, n = undecidedSteps.size(); i < n; i++) {
@@ -1035,7 +1037,13 @@ final class JoinOperatorPlanning implements Mutable {
             final JoinPlan join = residualJoins.getQuick(i);
             final int inputIndex = residualInputIndexes.getQuick(i);
             final JoinInput step = residualSteps.getQuick(i);
-            step.setKeyTableStep(PlanToFactoryRules.keyTableStep(join, inputIndex));
+            final int keyTablePosition = PlanToFactoryRules.keyTableStepPosition(join, inputIndex);
+            if (keyTablePosition < 0) {
+                step.setKeyTable(null, 0);
+            } else {
+                step.setKeyTable(join.getOrderedInputs().getQuick(keyTablePosition),
+                        PlanToFactoryRules.keyTableReads(join, inputIndex, keyTablePosition));
+            }
             planNullKeyGate(join, inputIndex, step);
         }
         residualInputIndexes.clear();

@@ -72,6 +72,16 @@ public enum JoinKind {
     }
 
     /**
+     * True when the step joins each master row it does not read as NULL-extended as a LEFT join does: pairs it with
+     * every slave row that passes its ON clause, and NULL-extends it when none does. A LEFT step reads no master row as
+     * NULL-extended; an {@link #OUTER_LEFT} step reads so the rows its RIGHT or FULL step NULL-extended on its master
+     * side, see {@link #isMasterNullExtensionRead}, and joins each of them once.
+     */
+    public boolean isLeft() {
+        return this == LEFT_OUTER || this == OUTER_LEFT;
+    }
+
+    /**
      * True when the step reads off the RIGHT or FULL step it follows which rows that step NULL-extended on its master
      * side, see {@link LogicalPlans#masterNullingPosition}.
      */
@@ -80,7 +90,11 @@ public enum JoinKind {
     }
 
     /**
-     * True when the step is a LEFT, RIGHT or FULL outer join.
+     * True when the step is a LEFT, RIGHT or FULL outer join, as the query writes it or a filter after it reduces it.
+     * An {@link #OUTER_LEFT} step, a LEFT step that join ordering moved past a RIGHT or FULL step, is not: a filter
+     * reduces it through that step, see {@link #isMasterNullExtensionRead}, and it holds no key, so it gains none from
+     * a filter, NULL-extends by no ON residual and joins by no hash join. A rule about how a step joins the master rows
+     * it does not read as NULL-extended asks {@link #isLeft} instead.
      */
     public boolean isOuter() {
         return this == LEFT_OUTER || this == RIGHT_OUTER || this == FULL_OUTER;

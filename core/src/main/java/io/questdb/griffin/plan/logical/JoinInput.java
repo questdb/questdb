@@ -71,6 +71,7 @@ public final class JoinInput implements PlanFactSource {
     private JoinKind joinType;
     private BoundExpression keyCheck;
     private BoundExpression keyFilter;
+    private int keyTableReads;
     private JoinInput keyTableStep;
     private int markoutSequenceColumnId = -1;
     private int markoutTimestampColumnId = -1;
@@ -82,6 +83,7 @@ public final class JoinInput implements PlanFactSource {
     private BoundExpression nullKeyGate;
     private FilterPlan.Algorithm nullKeyGateAlgorithm;
     private JoinInput nullKeyGateStep;
+    private NullKeyMatch nullKeyMatch;
     private BoundExpression onResidual;
     private int position = -1;
     private BoundExpression postJoinFilter;
@@ -173,6 +175,7 @@ public final class JoinInput implements PlanFactSource {
         joinedRowFilter = null;
         keyCheck = null;
         keyFilter = null;
+        keyTableReads = 0;
         keyTableStep = null;
         joinType = null;
         markoutSequenceColumnId = -1;
@@ -185,6 +188,7 @@ public final class JoinInput implements PlanFactSource {
         nullKeyGate = null;
         nullKeyGateAlgorithm = null;
         nullKeyGateStep = null;
+        nullKeyMatch = null;
         onResidual = null;
         position = -1;
         postJoinFilter = null;
@@ -360,10 +364,20 @@ public final class JoinInput implements PlanFactSource {
     }
 
     /**
+     * What the keys of the key table step, see {@link #getKeyTableStep}, read of this step, which operator planning
+     * records with it, see {@link PlanToFactoryRules#keyTableReads}: the factory asks the key table once per master row,
+     * once per slave row, or for the rows it NULL-extends alone, as the flags say; 0 when the step reads no key table.
+     */
+    public int getKeyTableReads() {
+        PlanFacts.checkDecided(algorithm != null, "JoinInput.keyTableReads");
+        return keyTableReads;
+    }
+
+    /**
      * The later INNER hash join step of the join whose key table this step reads, which operator planning records for a
-     * step NULL-extended by its ON residual, see {@link PlanToFactoryRules#keyTableStep}: the step evaluates its ON
-     * residual on no pair of rows that the later step drops for its key, and seeks no row that passes it with a row the
-     * later step drops NULL-extended; null when the step reads none.
+     * step NULL-extended by its ON residual, see {@link PlanToFactoryRules#keyTableStepPosition}: the step evaluates its
+     * ON residual on no pair of rows that the later step drops for its key, and seeks no row that passes it with a row
+     * the later step drops NULL-extended; null when the step reads none.
      */
     public JoinInput getKeyTableStep() {
         PlanFacts.checkDecided(algorithm != null, "JoinInput.keyTableStep");
@@ -409,6 +423,16 @@ public final class JoinInput implements PlanFactSource {
     public JoinInput getNullKeyGateStep() {
         PlanFacts.checkDecided(algorithm != null, "JoinInput.nullKeyGateStep");
         return nullKeyGateStep;
+    }
+
+    /**
+     * How the factory of the step finds the rows that pass its match filter with a row whose keys are all NULL, which
+     * operator planning records once it recorded the match filter, see {@link PlanToFactoryRules#nullKeyMatch}; null
+     * for a step its keys NULL-extend.
+     */
+    public NullKeyMatch getNullKeyMatch() {
+        PlanFacts.checkDecided(algorithm != null, "JoinInput.nullKeyMatch");
+        return nullKeyMatch;
     }
 
     public BoundExpression getOnResidual() {
@@ -738,10 +762,13 @@ public final class JoinInput implements PlanFactSource {
     }
 
     /**
-     * Records the later step whose key table this step reads, see {@link #getKeyTableStep}.
+     * Records the later step whose key table this step reads, see {@link #getKeyTableStep}, and what its keys read of
+     * this step, see {@link #getKeyTableReads}; null and 0 for a step that reads none.
      */
-    public void setKeyTableStep(JoinInput keyTableStep) {
+    public void setKeyTable(JoinInput keyTableStep, int keyTableReads) {
+        assert (keyTableStep == null) == (keyTableReads == 0) : "key table is partially recorded";
         this.keyTableStep = keyTableStep;
+        this.keyTableReads = keyTableReads;
     }
 
     public void setMasterCopy(RowCopy masterCopy) {
@@ -787,6 +814,10 @@ public final class JoinInput implements PlanFactSource {
         nullKeyGate = gate;
         nullKeyGateAlgorithm = gateAlgorithm;
         isNullKeyGateJitEligible = isGateJitEligible;
+    }
+
+    public void setNullKeyMatch(NullKeyMatch nullKeyMatch) {
+        this.nullKeyMatch = nullKeyMatch;
     }
 
     public void setOnResidual(BoundExpression onResidual) {
@@ -844,6 +875,7 @@ public final class JoinInput implements PlanFactSource {
         visitor.fact("isNullKeyGateJitEligible", isNullKeyGateJitEligible);
         visitor.fact("isSubquery", isSubquery);
         visitor.fact("joinType", joinType);
+        visitor.fact("keyTableReads", keyTableReads);
         visitor.reference("keyTableStep", keyTableStep);
         visitor.fact("masterCopy", masterCopy);
         visitor.fact("matchFilterScope", matchFilterScope);
@@ -851,6 +883,7 @@ public final class JoinInput implements PlanFactSource {
         visitor.fact("nullExtension", nullExtension);
         visitor.fact("nullKeyGateAlgorithm", nullKeyGateAlgorithm);
         visitor.reference("nullKeyGateStep", nullKeyGateStep);
+        visitor.fact("nullKeyMatch", nullKeyMatch);
         visitor.fact("reducedJoinType", reducedJoinType);
         visitor.fact("position", position);
         visitor.fact("timeFrameKey", timeFrameKey);
