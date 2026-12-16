@@ -2022,6 +2022,25 @@ public class PlanVerifierTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJoinMasterCopyOnlyForSpliceOverJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE mc_a (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE mc_b (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final String spliceOverJoin = "SELECT * FROM mc_a CROSS JOIN mc_b SPLICE JOIN mc_b c";
+            assertAlgorithmContradicts(spliceOverJoin, JoinPlan.class, join -> {
+                final JoinInput step = join.getOrderedInputs().getQuick(2);
+                Assert.assertEquals(RowCopy.JOIN_RANDOM_ACCESS, step.getMasterCopy());
+                Assert.assertNull(join.getOrderedInputs().getQuick(1).getMasterCopy());
+                step.setMasterCopy(RowCopy.REPLAY);
+            }, PlanVerifier.OUTPUT_COPY);
+            assertAlgorithmContradicts(spliceOverJoin, JoinPlan.class,
+                    join -> join.getOrderedInputs().getQuick(1).setMasterCopy(RowCopy.JOIN_RANDOM_ACCESS), PlanVerifier.OUTPUT_COPY);
+            assertAlgorithmContradicts("SELECT * FROM mc_a SPLICE JOIN mc_b", JoinPlan.class,
+                    join -> join.getOrderedInputs().getQuick(1).setMasterCopy(RowCopy.JOIN_RANDOM_ACCESS), PlanVerifier.OUTPUT_COPY);
+        });
+    }
+
+    @Test
     public void testOutputCopyGivesWhatTheNodeLacks() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE oc_t (ts TIMESTAMP, s STRING, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");

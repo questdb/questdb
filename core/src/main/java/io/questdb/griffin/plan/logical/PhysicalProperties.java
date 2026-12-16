@@ -394,11 +394,15 @@ public final class PhysicalProperties {
     }
 
     /**
-     * Whether the cursor of the factory of the first {@code inputCount} ordered inputs of the join supports random
-     * access.
+     * Whether the cursor of the factory the join step at ordered position {@code inputCount} reads as its master, the
+     * first {@code inputCount} ordered inputs of the join, supports random access: that of the copy of the master the
+     * step reads, see {@link JoinInput#getMasterCopy()}, or else that of the master's own factory.
      */
     public static Capability masterSupportsRandomAccess(JoinPlan join, int inputCount) {
-        return capability(join(join, inputCount), RANDOM_ACCESS);
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        assert inputCount < ordered.size() : "no step reads the whole join as its master";
+        final RowCopy copy = ordered.getQuick(inputCount).getMasterCopy();
+        return copy != null ? Capability.of(copy.isRandomAccess()) : capability(join(join, inputCount), RANDOM_ACCESS);
     }
 
     /**
@@ -1280,6 +1284,9 @@ public final class PhysicalProperties {
         int properties = derive(ordered.getQuick(0).getInput(), null);
         for (int i = 1; i < inputCount; i++) {
             final JoinInput step = ordered.getQuick(i);
+            if (step.getMasterCopy() != null) {
+                properties = copied(step.getMasterCopy(), properties);
+            }
             final JoinKind joinType = step.getJoinType();
             final Capability isFollowingAdvice = capability(properties, ORDER_ADVICE);
             final ScanDirection direction = direction(properties);

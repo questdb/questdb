@@ -168,12 +168,13 @@ public class MultiJoinTest extends AbstractCairoTest {
             execute("CREATE TABLE ta (k INT, ts TIMESTAMP) TIMESTAMP(ts)");
             execute("CREATE TABLE tb (k INT, ts TIMESTAMP) TIMESTAMP(ts)");
             execute("CREATE TABLE tc (k INT, ts TIMESTAMP) TIMESTAMP(ts)");
-            assertQuery("SELECT * FROM ta, tb SPLICE JOIN tc ON tc.k = ta.k")
-                    .noLeakCheck()
-                    .fails(21, "left side of splice join doesn't support random access");
-            assertQuery("SELECT * FROM ta CROSS JOIN tb SPLICE JOIN tc ON tc.k = ta.k")
-                    .noLeakCheck()
-                    .fails(31, "left side of splice join doesn't support random access");
+            execute("INSERT INTO ta VALUES (1, '2024-01-01T00:00:01'), (2, '2024-01-01T00:00:03')");
+            execute("INSERT INTO tb VALUES (1, '2024-01-01T00:00:02'), (2, '2024-01-01T00:00:04')");
+            execute("INSERT INTO tc VALUES (1, '2024-01-01T00:00:02'), (2, '2024-01-01T00:00:03')");
+            execute("CREATE TABLE splice_prefix AS (SELECT ta.k, ta.ts, tb.k kb, tb.ts tsb FROM ta CROSS JOIN tb) TIMESTAMP(ts)");
+            final String oracle = "SELECT p.k, p.ts, p.kb, p.tsb, tc.k kc, tc.ts tsc FROM splice_prefix p SPLICE JOIN tc ON tc.k = p.k";
+            assertSqlCursors(oracle, "SELECT ta.k, ta.ts, tb.k kb, tb.ts tsb, tc.k kc, tc.ts tsc FROM ta, tb SPLICE JOIN tc ON tc.k = ta.k");
+            assertSqlCursors(oracle, "SELECT ta.k, ta.ts, tb.k kb, tb.ts tsb, tc.k kc, tc.ts tsc FROM ta CROSS JOIN tb SPLICE JOIN tc ON tc.k = ta.k");
         });
     }
 

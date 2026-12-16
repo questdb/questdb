@@ -72,6 +72,7 @@ public final class JoinInput implements PlanFactSource {
     private JoinInput keyTableStep;
     private int markoutSequenceColumnId = -1;
     private int markoutTimestampColumnId = -1;
+    private RowCopy masterCopy;
     private BoundExpression matchFilter;
     private JoinNullExtension nullExtension = JoinNullExtension.BY_KEYS;
     private BoundExpression nullKeyCheck;
@@ -158,6 +159,7 @@ public final class JoinInput implements PlanFactSource {
         joinType = null;
         markoutSequenceColumnId = -1;
         markoutTimestampColumnId = -1;
+        masterCopy = null;
         matchFilter = null;
         nullExtension = JoinNullExtension.BY_KEYS;
         nullKeyCheck = null;
@@ -285,6 +287,16 @@ public final class JoinInput implements PlanFactSource {
 
     public int getMarkoutTimestampColumnId() {
         return markoutTimestampColumnId;
+    }
+
+    /**
+     * The copy of the rows of the step's master, the join of the inputs before it, that the step reads in place of the
+     * master's own cursor, which operator planning records: a SPLICE step after the second input reads its master by
+     * row id, which no join gives. Null when the step reads the master's own cursor; the copy of the first input of
+     * the join is that input's own, see {@link LogicalPlan#getOutputCopy()}.
+     */
+    public RowCopy getMasterCopy() {
+        return masterCopy;
     }
 
     /**
@@ -675,6 +687,10 @@ public final class JoinInput implements PlanFactSource {
         this.keyTableStep = keyTableStep;
     }
 
+    public void setMasterCopy(RowCopy masterCopy) {
+        this.masterCopy = masterCopy;
+    }
+
     public void setMatchFilter(BoundExpression matchFilter) {
         this.matchFilter = matchFilter;
     }
@@ -750,6 +766,7 @@ public final class JoinInput implements PlanFactSource {
         visitor.fact("isMasterNullingReduced", isMasterNullingReduced);
         visitor.fact("isSubquery", isSubquery);
         visitor.fact("joinType", joinType);
+        visitor.fact("masterCopy", masterCopy);
         visitor.fact("nullExtension", nullExtension);
         visitor.fact("position", position);
         visitor.fact("timeFrameKey", timeFrameKey);

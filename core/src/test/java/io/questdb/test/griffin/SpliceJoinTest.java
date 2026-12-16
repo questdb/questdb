@@ -322,6 +322,108 @@ public class SpliceJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJoinPrefixMaster() throws Exception {
+        assertMemoryLeak(() -> {
+            createPrefixTables();
+            final String[] prefixes = {
+                    "{a} LEFT JOIN {b} ON {b}.y > {a}.x",
+                    "{a} JOIN {b} ON {a}.k = {b}.k",
+                    "{a} LEFT JOIN {b} ON {a}.k = {b}.k",
+                    "{a} LEFT JOIN {b} ON {a}.k = {b}.k AND {b}.y > {a}.x",
+                    "{a} CROSS JOIN {b}",
+                    "{a} ASOF JOIN {b} ON (k)",
+                    "{a} LT JOIN {b}",
+                    "{a} JOIN {b} ON {a}.k = {b}.k JOIN {b} b2 ON b2.k = {a}.k"
+            };
+            final String[][] tables = {{"ta", "tb", "tc"}, {"ea", "tb", "tc"}, {"ta", "eb", "tc"}, {"ta", "tb", "ec"}};
+            for (String prefix : prefixes) {
+                for (String[] names : tables) {
+                    final String join = prefix.replace("{a}", names[0]).replace("{b}", names[1]);
+                    assertSpliceOverPrefix(join, names[0], names[1], names[2], "");
+                    assertSpliceOverPrefix(join, names[0], names[1], names[2], " ON " + names[2] + ".k = " + names[0] + ".k");
+                    assertSpliceOverPrefix(join, names[0], names[1], names[2], " ON " + names[2] + ".k = " + names[1] + ".k");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testJoinPrefixMasterCopyPlanAndReexecution() throws Exception {
+        assertMemoryLeak(() -> {
+            createPrefixTables();
+            final String sql = "SELECT ta.x, ta.k, ta.ts, tb.y, tb.k kb, tb.ts tsb, tc.z, tc.k kc, tc.ts tsc "
+                    + "FROM ta LEFT JOIN tb ON tb.y > ta.x SPLICE JOIN tc ON tc.k = ta.k";
+            final String oracle = "SELECT p.x, p.k, p.ts, p.y, p.kb, p.tsb, tc.z, tc.k kc, tc.ts tsc FROM p SPLICE JOIN tc ON tc.k = p.k";
+            final String prefix = "CREATE TABLE p AS (SELECT ta.x, ta.k, ta.ts, tb.y, tb.k kb, tb.ts tsb FROM ta LEFT JOIN tb ON tb.y > ta.x) TIMESTAMP(ts)";
+            execute(prefix);
+            final StringSink expected = new StringSink();
+            printSql(oracle, expected);
+            assertQuery(sql)
+                    .noRandomAccess()
+                    .withPlan("""
+                            SelectedRecord
+                                Splice Join
+                                  condition: tc.k=ta.k
+                                    Materialize
+                                        Nested Loop Left Join
+                                          filter: ta.x<tb.y
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: ta
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tb
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: tc
+                            """)
+                    .returns(expected);
+
+            try (RecordCursorFactory factory = select(sql)) {
+                for (int run = 0; run < 3; run++) {
+                    if (run > 0) {
+                        execute("INSERT INTO ta VALUES (" + (5 + run) + ", " + run + ", '2024-01-01T00:00:1" + run + "')");
+                        execute("INSERT INTO tb VALUES (" + (10 + run) + ", " + run + ", '2024-01-01T00:00:1" + run + "')");
+                        execute("DROP TABLE p");
+                        execute(prefix);
+                        printSql(oracle, expected);
+                    }
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        sink.clear();
+                        println(factory.getMetadata(), cursor, sink);
+                        TestUtils.assertEquals(expected, sink);
+                        cursor.toTop();
+                        sink.clear();
+                        println(factory.getMetadata(), cursor, sink);
+                        TestUtils.assertEquals(expected, sink);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testJoinPrefixMasterRejections() throws Exception {
+        assertMemoryLeak(() -> {
+            createPrefixTables();
+            // full-fat mode rejects SPLICE, so the master takes no copy and its missing random access is the first error
+            String sql = "SELECT * FROM ta LEFT JOIN tb ON tb.y > ta.x SPLICE JOIN tc";
+            assertQuery(sql).noLeakCheck().fullFatJoins().fails(sql.indexOf("SPLICE"), "left side of splice join doesn't support random access");
+            // RIGHT and FULL joins NULL-extend the master, whose timestamp they drop
+            sql = "SELECT * FROM ta RIGHT JOIN tb ON ta.k = tb.k SPLICE JOIN tc";
+            assertQuery(sql).noLeakCheck().fails(sql.indexOf("SPLICE"), "left side of time series join has no timestamp");
+            sql = "SELECT * FROM ta FULL JOIN tb ON ta.k = tb.k SPLICE JOIN tc";
+            assertQuery(sql).noLeakCheck().fails(sql.indexOf("SPLICE"), "left side of time series join has no timestamp");
+            // a SPLICE over a SPLICE reads a master without a designated timestamp
+            sql = "SELECT * FROM ta LEFT JOIN tb ON tb.y > ta.x SPLICE JOIN tc SPLICE JOIN tb b2";
+            assertQuery(sql).noLeakCheck().fails(sql.lastIndexOf("SPLICE"), "left side of time series join has no timestamp");
+            // no copy holds a RECORD
+            sql = "SELECT * FROM ta JOIN (SELECT k, ts, information_schema._pg_expandarray(ARRAY[1.0]) r FROM tb) b ON ta.k = b.k SPLICE JOIN tc";
+            assertQuery(sql).noLeakCheck().fails(sql.indexOf("SPLICE"), "left side of splice join doesn't support random access");
+        });
+    }
+
+    @Test
     public void testOrderInsensitiveAggregateOverDescendingInput() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, qty LONG) TIMESTAMP(ts) PARTITION BY DAY");
@@ -529,6 +631,55 @@ public class SpliceJoinTest extends AbstractCairoTest {
                 unregisterSources(engine.getFunctionFactoryCache());
             }
         });
+    }
+
+    private static void assertSpliceOverPrefix(String prefix, String a, String b, String c, String on) throws Exception {
+        execute("CREATE TABLE p AS (SELECT " + a + ".x, " + a + ".k, " + a + ".ts, " + b + ".y, " + b + ".k kb, " + b + ".ts tsb FROM "
+                + prefix + ") TIMESTAMP(ts)");
+        try {
+            final String sql = "SELECT " + a + ".x, " + a + ".k, " + a + ".ts, " + b + ".y, " + b + ".k kb, " + b + ".ts tsb, "
+                    + c + ".z, " + c + ".k kc, " + c + ".ts tsc FROM " + prefix + " SPLICE JOIN " + c + on;
+            final String oracle = "SELECT p.x, p.k, p.ts, p.y, p.kb, p.tsb, " + c + ".z, " + c + ".k kc, " + c + ".ts tsc FROM p SPLICE JOIN " + c
+                    + on.replace(a + ".k", "p.k").replace(b + ".k", "p.kb");
+            try {
+                assertSqlCursors(oracle, sql);
+            } catch (AssertionError e) {
+                throw new AssertionError(sql, e);
+            }
+        } finally {
+            execute("DROP TABLE p");
+        }
+    }
+
+    private static void createPrefixTables() throws SqlException {
+        execute("CREATE TABLE ta (x INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE tb (y INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE tc (z INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE ea (x INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE eb (y INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE ec (z INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO ta VALUES
+                (1, 1, '2024-01-01T00:00:01'),
+                (2, 2, '2024-01-01T00:00:03'),
+                (3, 1, '2024-01-01T00:00:05'),
+                (4, 3, '2024-01-01T00:00:05'),
+                (5, null, '2024-01-01T00:00:07')
+                """);
+        execute("""
+                INSERT INTO tb VALUES
+                (2, 1, '2024-01-01T00:00:02'),
+                (3, 2, '2024-01-01T00:00:03'),
+                (6, 1, '2024-01-01T00:00:04'),
+                (null, 3, '2024-01-01T00:00:05')
+                """);
+        execute("""
+                INSERT INTO tc VALUES
+                (10, 1, '2024-01-01T00:00:02'),
+                (20, 2, '2024-01-01T00:00:03'),
+                (30, 1, '2024-01-01T00:00:05'),
+                (40, 3, '2024-01-01T00:00:06')
+                """);
     }
 
     static GenericRecordMetadata metadata(int keyType) {

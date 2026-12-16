@@ -866,6 +866,12 @@ final class PhysicalChoiceVerifier {
                 || slaveCopy == RowCopy.JOIN_CACHE && !PlanToFactoryRules.isSlaveMaterializable(step))) {
             return PlanVerifier.OUTPUT_COPY;
         }
+        final RowCopy masterCopy = step.getMasterCopy();
+        // only a SPLICE step after the second input reads its master, a join without random access, by a copy
+        if (masterCopy != null && (masterCopy != RowCopy.JOIN_RANDOM_ACCESS || algorithm != JoinInput.Algorithm.SPLICE || position < 2
+                || PlanToFactoryRules.masterCopyRejectedColumn(join, position) >= 0)) {
+            return PlanVerifier.OUTPUT_COPY;
+        }
         final JoinInput.TimeFrameScan scan = step.getTimeFrameScan();
         final boolean hasScanChoice = algorithm == JoinInput.Algorithm.TEMPORAL_TIME_FRAME && joinType == JoinKind.ASOF && position > 0
                 && PlanToFactoryRules.isKeyedTemporalJoin(step, join.getOrderedInputs().getQuick(position - 1).getOutput(),
