@@ -243,6 +243,9 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     private static final int RANGE_COVAR_SAMP_LAGGED_VARIANT = 29;
     private static final int RANGE_KSUM_LAGGED_VARIANT = 30;
     private static final int RANGE_STDDEV_SAMP_EXCLUDED_VARIANT = 31;
+    // The partition keys the statistical variants take in turn; see runStatFuzz(Rnd, int[]). Each refines sym, and the
+    // first columns of the composite ones repeat across partitions.
+    private static final String[] STAT_KEYS = {"sym", "sym, i % 2", "i % 2, sym"};
     private static final int[] STAT_ROWS_VARIANTS = {
             STDDEV_SAMP_ROWS_VARIANT, VAR_POP_ROWS_VARIANT, COVAR_SAMP_ROWS_VARIANT,
             CORR_ROWS_VARIANT, STDDEV_POP_ROWS_LAGGED_VARIANT, COVAR_POP_ROWS_EXCLUDED_VARIANT
@@ -1620,7 +1623,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             // from the checkpoint the first of them keeps below its late row.
             final Rnd overlapRnd = overlappingWritersRnd(rnd);
             for (int i = 0; i < 6; i++) {
-                runOverlappingWriters(overlapRnd, 4);
+                runOverlappingWriters(overlapRnd, 4, "sym");
             }
             assertReachedLowerRoots();
         });
@@ -2245,9 +2248,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         final Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
         assertMemoryLeak(() -> {
-            for (int i = 0; i < STAT_RANGE_VARIANTS.length; i++) {
-                runStatFuzz(rnd, STAT_RANGE_VARIANTS[i]);
-            }
+            runStatFuzz(rnd, STAT_RANGE_VARIANTS);
             assertReachedLowerRoots();
         });
     }
@@ -2266,12 +2267,8 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         final Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
         assertMemoryLeak(() -> {
-            for (int i = 0; i < STAT_X_BIT_EXACT_VARIANTS.length; i++) {
-                runStatFuzz(rnd, STAT_X_BIT_EXACT_VARIANTS[i]);
-            }
-            for (int i = 0; i < STAT_X_CEILING_VARIANTS.length; i++) {
-                runStatFuzz(rnd, STAT_X_CEILING_VARIANTS[i]);
-            }
+            runStatFuzz(rnd, STAT_X_BIT_EXACT_VARIANTS);
+            runStatFuzz(rnd, STAT_X_CEILING_VARIANTS);
             assertReachedLowerRoots();
         });
     }
@@ -2285,9 +2282,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         final Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
         assertMemoryLeak(() -> {
-            for (int i = 0; i < STAT_ROWS_VARIANTS.length; i++) {
-                runStatFuzz(rnd, STAT_ROWS_VARIANTS[i]);
-            }
+            runStatFuzz(rnd, STAT_ROWS_VARIANTS);
             assertReachedLowerRoots();
         });
     }
@@ -3000,13 +2995,19 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     // the bounded-frame radius (rows for ROWS frames; minutes for RANGE frames;
     // the lookback offset for lag).
     private static String projection(int variant, int n) {
-        final String frame = "PARTITION BY sym ORDER BY ts ROWS BETWEEN " + n + " PRECEDING AND CURRENT ROW";
+        return projection(variant, n, "sym");
+    }
+
+    // key is the PARTITION BY list of the statistical variants and of every frame the variants share. It must refine sym:
+    // (ts, sym) is unique, so a partition then holds no two rows of one timestamp and its order is total.
+    private static String projection(int variant, int n, String key) {
+        final String frame = "PARTITION BY " + key + " ORDER BY ts ROWS BETWEEN " + n + " PRECEDING AND CURRENT ROW";
         // Bounded RANGE frame: the radius is a time interval (n minutes), so the
         // captured row count varies with the per-run ts step. The frame is over
         // the designated timestamp and deterministic under a unique-ts total order.
-        final String rangeFrame = "PARTITION BY sym ORDER BY ts RANGE BETWEEN '" + n + "' MINUTE PRECEDING AND CURRENT ROW";
+        final String rangeFrame = "PARTITION BY " + key + " ORDER BY ts RANGE BETWEEN '" + n + "' MINUTE PRECEDING AND CURRENT ROW";
         // A RANGE frame ending one minute back; at n = 1 both bounds sit on the same instant.
-        final String laggedRangeFrame = "PARTITION BY sym ORDER BY ts RANGE BETWEEN '" + n + "' MINUTE PRECEDING AND '1' MINUTE PRECEDING";
+        final String laggedRangeFrame = "PARTITION BY " + key + " ORDER BY ts RANGE BETWEEN '" + n + "' MINUTE PRECEDING AND '1' MINUTE PRECEDING";
         return switch (variant) {
             case 0 -> "ts, sym, i, sum(i) OVER (" + frame + ") AS v";
             case 1 -> "ts, sym, i, max(i) OVER (" + frame + ") AS v";
@@ -3044,7 +3045,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             case COVAR_SAMP_ROWS_VARIANT -> "ts, sym, i, covar_samp(i, " + STAT_Y + ") OVER (" + frame + ") AS v";
             case CORR_ROWS_VARIANT -> "ts, sym, i, corr(i, " + STAT_Y + ") OVER (" + frame + ") AS v";
             case STDDEV_POP_ROWS_LAGGED_VARIANT ->
-                    "ts, sym, i, stddev_pop(i) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN " + (n + 2) + " PRECEDING AND 2 PRECEDING) AS v";
+                    "ts, sym, i, stddev_pop(i) OVER (PARTITION BY " + key + " ORDER BY ts ROWS BETWEEN " + (n + 2) + " PRECEDING AND 2 PRECEDING) AS v";
             case COVAR_POP_ROWS_EXCLUDED_VARIANT -> "ts, sym, i, covar_pop(i, " + STAT_Y + ") OVER (" + frame + " EXCLUDE CURRENT ROW) AS v";
             case RANGE_STDDEV_POP_VARIANT -> "ts, sym, i, stddev_pop(i) OVER (" + rangeFrame + ") AS v";
             case RANGE_VARIANCE_VARIANT -> "ts, sym, i, variance(i) OVER (" + rangeFrame + ") AS v";
@@ -3060,7 +3061,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             // Statistical families over the full-precision DOUBLE column x.
             case X_STDDEV_SAMP_ROWS_VARIANT -> "ts, sym, x, stddev_samp(x) OVER (" + frame + ") AS v";
             case X_VAR_POP_ROWS_LAGGED_VARIANT ->
-                    "ts, sym, x, var_pop(x) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN " + (n + 2) + " PRECEDING AND 2 PRECEDING) AS v";
+                    "ts, sym, x, var_pop(x) OVER (PARTITION BY " + key + " ORDER BY ts ROWS BETWEEN " + (n + 2) + " PRECEDING AND 2 PRECEDING) AS v";
             case X_COVAR_SAMP_ROWS_EXCLUDED_VARIANT ->
                     "ts, sym, x, covar_samp(x, i) OVER (" + frame + " EXCLUDE CURRENT ROW) AS v";
             case X_CORR_ROWS_VARIANT -> "ts, sym, x, corr(x, i) OVER (" + frame + ") AS v";
@@ -9321,7 +9322,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     // the kept checkpoint's freeze or publication, an allocation that takes its memory back, and the
     // loss of the base's first day, whose keys no later row has. The view is compared with its
     // recompute over base_shadow, which keeps that day, after every commit.
-    private void runOverlappingWriters(Rnd rnd, int variant) throws Exception {
+    private void runOverlappingWriters(Rnd rnd, int variant, String key) throws Exception {
         final long rowsCadence = engine.getConfiguration().getLiveViewCheckpointRows();
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
         // Fits every view here; only the hook that fills it up breaches it.
@@ -9335,10 +9336,10 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         final boolean isInMemory = rnd.nextBoolean();
         final boolean isSeeded = rnd.nextBoolean();
         final int dropAt = rnd.nextInt(3) == 0 ? rnd.nextInt(commits) : -1;
-        final String projection = projection(variant, frame);
+        final String projection = projection(variant, frame, key);
         final String oracleSql = "SELECT " + projection + " FROM base_shadow";
         final int oracle = oracleOf(variant);
-        LOG.info().$("LV fuzz overlapping writers: variant=").$(variant).$(", n=").$(frame).$(", symCount=").$(symCount)
+        LOG.info().$("LV fuzz overlapping writers: variant=").$(variant).$(", key=").$(key).$(", n=").$(frame).$(", symCount=").$(symCount)
                 .$(", stepSeconds=").$(stepSeconds).$(", lag=").$(lag).$(", commits=").$(commits)
                 .$(", historyRows=").$(historyRows).$(", inMem=").$(isInMemory).$(", seeded=").$(isSeeded)
                 .$(", dropAt=").$(dropAt).$();
@@ -9483,14 +9484,23 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     // restored state meets only forward rows; the rest ingest out of order, half of them with a
     // bounded lateness, which keeps a commit's late rows near the frontier so a repair resumes
     // from a sealed root of the checkpoint ring rather than rebuilding the frame's reach.
-    private void runStatFuzz(Rnd rnd, int variant) throws Exception {
+    private void runStatFuzz(Rnd rnd, int variant, String key) throws Exception {
         final boolean o3 = rnd.nextInt(4) > 0;
         final int maxLateness = o3 && rnd.nextBoolean() ? 1 + rnd.nextInt(20) : 0;
         runFuzz(rnd, variant, 120 + rnd.nextInt(160), o3, true, rnd.nextBoolean(), rnd.nextBoolean(),
-                false, false, maxLateness, true);
+                false, false, maxLateness, true, key);
         final Rnd overlapRnd = overlappingWritersRnd(rnd);
         for (int i = 0; i < 2; i++) {
-            runOverlappingWriters(overlapRnd, variant);
+            runOverlappingWriters(overlapRnd, variant, key);
+        }
+    }
+
+    // The variants, each under the next key from a random one on: three variants or more meet every key in each run of a
+    // test, and the seeds pair every variant with every key.
+    private void runStatFuzz(Rnd rnd, int[] variants) throws Exception {
+        final int firstKey = rnd.nextInt(STAT_KEYS.length);
+        for (int i = 0; i < variants.length; i++) {
+            runStatFuzz(rnd, variants[i], STAT_KEYS[(firstKey + i) % STAT_KEYS.length]);
         }
     }
 
@@ -9530,7 +9540,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             boolean inMemReadBack,
             boolean leadReadBack
     ) throws Exception {
-        runFuzz(rnd, variant, rowCount, o3, restart, seed, inMemory, inMemReadBack, leadReadBack, 0, false);
+        runFuzz(rnd, variant, rowCount, o3, restart, seed, inMemory, inMemReadBack, leadReadBack, 0, false, "sym");
     }
 
     // isRestartForced restarts an ACTIVE view after a post-CREATE commit, on top of the restarts
@@ -9549,7 +9559,8 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             boolean inMemReadBack,
             boolean leadReadBack,
             int maxLateness,
-            boolean isRestartForced
+            boolean isRestartForced,
+            String key
     ) throws Exception {
         // Drive a controllable clock so FLUSH EVERY flush gating is deterministic.
         // Pin "now" a day BEFORE the data start (2026-01-01). A non-seed
@@ -9608,7 +9619,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         } else if (isDecimal) {
             projection = decimalProjection(decimalFunc, n, rescaleTargetScale);
         } else {
-            projection = projection(variant, n);
+            projection = projection(variant, n, key);
         }
         execute("DROP LIVE VIEW IF EXISTS lv");
         execute("DROP TABLE IF EXISTS base");
