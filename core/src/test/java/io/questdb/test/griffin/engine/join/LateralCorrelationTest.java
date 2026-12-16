@@ -7180,6 +7180,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
             execute("CREATE TABLE b AS (SELECT x::INT id FROM long_sequence(1_000))");
             execute("CREATE TABLE c AS (SELECT x::INT k, x::INT v FROM long_sequence(1_000))");
             execute("CREATE TABLE e AS (SELECT x::INT id FROM long_sequence(1_000))");
+            execute("CREATE TABLE au AS (SELECT x::INT id, x::INT k, ARRAY[x::DOUBLE] arr, ARRAY[x::DOUBLE, x::DOUBLE] arr2 FROM long_sequence(1_000))");
             final String[] queries = {
                     """
                             SELECT count() FROM (
@@ -7211,6 +7212,36 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                                 JOIN e ON e.id = d.k
                                 LEFT JOIN LATERAL (SELECT c.v FROM c WHERE c.k >= d.k AND c.k <= e.id LIMIT 1) l2 ON true
                             ) l WHERE l.v IS NULL OR l.v != l.k
+                            """,
+                    // an UNNEST step nests with the joins before it, whose columns it unnests
+                    """
+                            SELECT count() FROM (
+                                SELECT b.id bid, l2.v FROM au a JOIN b ON a.id = b.id AND rnd_boolean()
+                                CROSS JOIN UNNEST(a.arr) u(v)
+                                LEFT JOIN LATERAL (SELECT c.v FROM c WHERE c.k >= a.k AND c.k <= b.id LIMIT 1) l2 ON true
+                            ) l WHERE l.v IS NULL OR l.v != l.bid
+                            """,
+                    """
+                            SELECT count() FROM (
+                                SELECT b.id bid, l2.v FROM au a JOIN b ON a.id = b.id AND rnd_boolean()
+                                CROSS JOIN UNNEST(a.arr2) u(v)
+                                LEFT JOIN LATERAL (SELECT c.v FROM c WHERE c.k >= u.v::INT AND c.k <= b.id LIMIT 1) l2 ON true
+                            ) l WHERE l.v IS NULL OR l.v != l.bid
+                            """,
+                    """
+                            SELECT count() FROM (
+                                SELECT b.id bid, u.n, l2.v FROM au a JOIN b ON a.id = b.id AND rnd_boolean()
+                                CROSS JOIN UNNEST(a.arr, a.arr2) WITH ORDINALITY u(v, w, n)
+                                LEFT JOIN LATERAL (SELECT c.v FROM c WHERE c.k >= a.k AND c.k <= b.id AND u.n > 0 LIMIT 1) l2 ON true
+                            ) l WHERE l.v IS NULL OR l.v != l.bid OR l.n NOT IN (1, 2)
+                            """,
+                    """
+                            SELECT count() FROM (
+                                SELECT b.id bid, l2.v, l3.v v3 FROM au a JOIN b ON a.id = b.id AND rnd_boolean()
+                                CROSS JOIN UNNEST(a.arr) u(v)
+                                LEFT JOIN LATERAL (SELECT c.v FROM c WHERE c.k >= a.k AND c.k <= b.id LIMIT 1) l2 ON true
+                                LEFT JOIN LATERAL (SELECT c.v FROM c WHERE c.k >= u.v::INT AND c.k <= b.id LIMIT 1) l3 ON true
+                            ) l WHERE l.v IS NULL OR l.v != l.bid OR l.v3 IS NULL OR l.v3 != l.bid
                             """
             };
             for (String query : queries) {
@@ -7224,6 +7255,76 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                                 0
                                 """);
             }
+        });
+    }
+
+    /**
+     * The domain of a LATERAL reads the joins before it through one shared input when a condition of theirs yields
+     * another value at each evaluation, and reads the outer columns of both tables from that input under names of
+     * their own: a.ts and b.ts, or b.TS in another case, and c.ts1, which the name ts1 the second ts takes would
+     * otherwise repeat. Each interval holds exactly one event.
+     */
+    @Test
+    public void testUnstablePrefixReadsSameNamedOuterColumns() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE starts (id INT, ts TIMESTAMP)");
+            execute("INSERT INTO starts VALUES (1, 1000), (2, 3000)");
+            execute("CREATE TABLE ends (id INT, ts TIMESTAMP)");
+            execute("INSERT INTO ends VALUES (1, 2000), (2, 4000)");
+            execute("CREATE TABLE ends_upper (id INT, TS TIMESTAMP)");
+            execute("INSERT INTO ends_upper VALUES (1, 2000), (2, 4000)");
+            execute("CREATE TABLE marks (id INT, ts1 TIMESTAMP)");
+            execute("INSERT INTO marks VALUES (1, 0), (2, 0)");
+            execute("CREATE TABLE events (ts TIMESTAMP, v INT)");
+            execute("INSERT INTO events VALUES (1500, 11), (3500, 22)");
+            final String expected = """
+                    id\tts\tts1\tv
+                    1\t1970-01-01T00:00:00.001000Z\t1970-01-01T00:00:00.002000Z\t11
+                    2\t1970-01-01T00:00:00.003000Z\t1970-01-01T00:00:00.004000Z\t22
+                    """;
+            final String[] queries = {
+                    """
+                            SELECT a.id, a.ts, b.ts, l.v FROM starts a JOIN ends b ON a.id = b.id AND (rnd_boolean() OR b.id > 0)
+                            LEFT JOIN LATERAL (SELECT e.v FROM events e WHERE e.ts >= a.ts AND e.ts <= b.ts LIMIT 1) l ON true
+                            ORDER BY a.id
+                            """,
+                    """
+                            SELECT a.id, a.ts, b.ts, l.v FROM starts a JOIN ends b ON a.id = b.id AND b.ts < systimestamp()
+                            LEFT JOIN LATERAL (SELECT e.v FROM events e WHERE e.ts >= a.ts AND e.ts <= b.ts LIMIT 1) l ON true
+                            ORDER BY a.id
+                            """,
+                    """
+                            SELECT a.id, a.ts, b.TS ts1, l.v FROM starts a JOIN ends_upper b ON a.id = b.id AND (rnd_boolean() OR b.id > 0)
+                            LEFT JOIN LATERAL (SELECT e.v FROM events e WHERE e.ts >= a.ts AND e.ts <= b.TS LIMIT 1) l ON true
+                            ORDER BY a.id
+                            """,
+                    """
+                            SELECT a.id, a.ts, b.ts, l.v FROM starts a JOIN ends b ON a.id = b.id AND (rnd_boolean() OR b.id > 0)
+                            JOIN marks c ON c.id = a.id
+                            LEFT JOIN LATERAL (SELECT e.v FROM events e WHERE e.ts >= a.ts AND e.ts <= b.ts AND e.ts > c.ts1 LIMIT 1) l ON true
+                            ORDER BY a.id
+                            """
+            };
+            for (String query : queries) {
+                assertQuery(query)
+                        .noLeakCheck()
+                        .withPlanContaining("(Shared)")
+                        .returns(expected);
+            }
+            // a second LATERAL reads the same-named columns and a column of the first
+            assertQuery("""
+                    SELECT a.id, a.ts, b.ts, l.v, l3.v FROM starts a JOIN ends b ON a.id = b.id AND (rnd_boolean() OR b.id > 0)
+                    LEFT JOIN LATERAL (SELECT e.v FROM events e WHERE e.ts >= a.ts AND e.ts <= b.ts LIMIT 1) l ON true
+                    LEFT JOIN LATERAL (SELECT e.v FROM events e WHERE e.ts >= a.ts AND e.ts <= b.ts AND e.v = l.v LIMIT 1) l3 ON true
+                    ORDER BY a.id
+                    """)
+                    .noLeakCheck()
+                    .withPlanContaining("(Shared)")
+                    .returns("""
+                            id\tts\tts1\tv\tv1
+                            1\t1970-01-01T00:00:00.001000Z\t1970-01-01T00:00:00.002000Z\t11\t11
+                            2\t1970-01-01T00:00:00.003000Z\t1970-01-01T00:00:00.004000Z\t22\t22
+                            """);
         });
     }
 

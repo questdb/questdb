@@ -519,7 +519,8 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
     }
 
     /**
-     * A source read of every output column of the input, under the ids {@link #assignTreeColumnIds} gave them.
+     * A source read of every output column of the input, under the ids {@link #assignTreeColumnIds} gave them and
+     * names of their own, see {@link OptimiserContext#uniqueSourceReadNames}.
      */
     private SourceReadPlan readInput(JoinInput input) throws SqlException {
         context.recordCopiedNode(copyPosition);
@@ -528,6 +529,7 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
             read.addColumn(remapColumnId(output.getColumnId(i), columnIds), i, output.isVisible(i));
         }
+        context.uniqueSourceReadNames(read);
         return read;
     }
 

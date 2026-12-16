@@ -250,7 +250,9 @@ final class DecorrelationDomains implements Mutable {
 
     /**
      * A read of the rows of the master input {@code source} through a column of its own for each outer column
-     * {@link #outerIds} holds, in that order, each paired with the source column it reads.
+     * {@link #outerIds} holds, in that order, each paired with the source column it reads, under names of their own,
+     * see {@link OptimiserContext#uniqueSourceReadNames}: the columns of an input that nests several, see
+     * {@link #nestUnstablePrefix}, may share a name.
      */
     private SourceReadPlan readSource(JoinInput source, int position) {
         final SourceReadPlan read = context.nextSourceRead(source, position);
@@ -258,6 +260,7 @@ final class DecorrelationDomains implements Mutable {
         for (int i = 0, n = domainOuterIds.size(); i < n; i++) {
             read.addColumn(context.newColumnId(), sourceOutput.getColumnIndexById(ctx.masterColumn(domainOuterIds.getQuick(i))), false);
         }
+        context.uniqueSourceReadNames(read);
         return read;
     }
 
@@ -544,8 +547,9 @@ final class DecorrelationDomains implements Mutable {
      * Nests the steps ordered before the dependent step at {@code index} of the join's inputs into one input of the
      * join when a condition of one of them may yield another value at each evaluation: a copy of those steps, which a
      * domain of the step may build, see {@link #copyPrefix}, would match other rows than the join does, so the domain
-     * reads the rows of the nested input through a shared cursor instead, see {@link #readSource}. Returns the index
-     * of the step among the join's inputs.
+     * reads the rows of the nested input through a shared cursor instead, see {@link #readSource}. An UNNEST step nests
+     * with the inputs whose columns it unnests; a dependent step, which decorrelation has yet to rewrite, nests with
+     * none. Returns the index of the step among the join's inputs.
      */
     int nestUnstablePrefix(JoinPlan join, int index) throws SqlException {
         final JoinInput step = join.getInputs().getQuick(index);
@@ -557,7 +561,7 @@ final class DecorrelationDomains implements Mutable {
         boolean isUnstable = false;
         for (int i = 0; i < stepOrder; i++) {
             final JoinInput input = ordered.getQuick(i);
-            if (input.getInput() == null || input.isDependent()) {
+            if (input.isDependent() || input.getInput() == null && input.getUnnest() == null) {
                 return index;
             }
             isUnstable |= !LogicalPlans.hasStableConditions(input);

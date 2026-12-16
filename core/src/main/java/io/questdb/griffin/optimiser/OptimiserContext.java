@@ -51,6 +51,7 @@ import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.PlanTables;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
+import io.questdb.griffin.plan.logical.UniqueColumnNames;
 import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.jit.JitUtil;
 import io.questdb.std.Mutable;
@@ -70,6 +71,7 @@ final class OptimiserContext implements Mutable {
     private final BoundExpressionRewriter rewriter;
     private final PlanNodePools planNodes;
     private final PlanTables planTables;
+    private final UniqueColumnNames sourceReadNames = new UniqueColumnNames();
     private int copiedPlanNodes;
     private SqlExecutionContext executionContext;
     private boolean hasSharedSources;
@@ -290,6 +292,20 @@ final class OptimiserContext implements Mutable {
     SourceReadPlan nextSourceRead(JoinInput source, int position) {
         recordSharedSource();
         return planNodes.sourceReads.next().of(source, position);
+    }
+
+    /**
+     * Gives each column of the source read, once the caller added them, its name or the name with the lowest numeric
+     * suffix that no column before it has in any case, keeping its id and qualifier: the output of a join input that
+     * nests several, see {@link JoinNesting}, holds a name once for each input that has it, while a read selects its
+     * columns into one record.
+     */
+    void uniqueSourceReadNames(SourceReadPlan read) {
+        final OutputSchema output = read.getOutput();
+        sourceReadNames.clear();
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            output.setColumnName(i, sourceReadNames.take(output.getColumnName(i), characterStore), output.getColumnQualifier(i));
+        }
     }
 
     /**
