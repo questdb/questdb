@@ -171,6 +171,337 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testGuardedScanFilterCopyCoverageBoundaries() throws Exception {
+        assertMemoryLeak(() -> {
+            createShortCircuitTables();
+            execute("CREATE TABLE d_sc (id INT, k INT)");
+            execute("INSERT INTO d_sc VALUES (1, 1), (2, 2), (3, 3), (4, 4)");
+            execute("CREATE TABLE d_bad (id INT, k INT, dval STRING)");
+            execute("INSERT INTO d_bad VALUES (1, 10, '200'), (2, 20, 'bad')");
+            execute("CREATE TABLE c_int (id INT)");
+            execute("INSERT INTO c_int VALUES (1), (2), (9)");
+            execute("CREATE TABLE a_arr (id INT, arr DOUBLE[])");
+            execute("INSERT INTO a_arr VALUES (1, ARRAY[1.0, 2.0]), (2, ARRAY[1e30, 2.0])");
+
+            final String expectedHit = """
+                    id\tval
+                    1\t10
+                    """;
+
+            // 1. Scalar subquery timestamp bound alongside inner WHERE extraction.
+            assertQuery("""
+                    SELECT a.id
+                    FROM a_sc a
+                    WHERE a.ts >= (SELECT max(ts) FROM a_sc WHERE id = 1)
+                    ORDER BY a.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id
+                            1
+                            2
+                            3
+                            4
+                            """);
+
+            // 2. Balanced and right-deep AND predicates over DISTINCT.
+            assertQuery("""
+                    SELECT id
+                    FROM (SELECT DISTINCT id, k, lg, sh FROM a_sc)
+                    WHERE (id > 0 AND k > 0) AND (lg > 0 AND sh > 0)
+                    ORDER BY id
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id
+                            1
+                            2
+                            4
+                            """);
+            assertQuery("""
+                    SELECT id
+                    FROM (SELECT DISTINCT id, k, lg FROM a_sc)
+                    WHERE id > 0 AND (k > 0 AND lg > 0)
+                    ORDER BY id
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id
+                            1
+                            2
+                            4
+                            """);
+
+            // 3. SqlCodeGenerator.removeScanFilterCopies (single-leaf and multi-leaf AND) on HashJoinGroupBy build retry.
+            assertQuery("""
+                    SELECT a.id, count()
+                    FROM a_sc a
+                    RIGHT JOIN b_sc b ON a.id = b.id
+                    WHERE a.idx_sym = 's1'
+                    GROUP BY a.id
+                    ORDER BY a.id
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tcount
+                            1\t1
+                            2\t1
+                            """);
+            assertQuery("""
+                    SELECT a.id, count()
+                    FROM a_sc a
+                    RIGHT JOIN b_sc b ON a.id = b.id
+                    WHERE a.idx_sym = 's1' AND a.k > 0
+                    GROUP BY a.id
+                    ORDER BY a.id
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tcount
+                            1\t1
+                            2\t1
+                            """);
+
+            // 4. JOIN_UNNEST postJoinWhereClause: pruned-to-null guarded copy, mixed non-throwing + throwing copy, and plain UNNEST filter.
+            final String expectedUnnestHit = """
+                    id\tuval\tval
+                    1\t1.0\t10
+                    1\t2.0\t10
+                    """;
+            final String unnestPrunedToNullSql = """
+                    SELECT sub.id, sub.uval, b.val
+                    FROM (
+                        SELECT a.id, u.val AS uval
+                        FROM a_arr a
+                        CROSS JOIN UNNEST(a.arr) AS u(val)
+                    ) sub
+                    RIGHT JOIN b_sc b ON sub.id = b.id
+                    WHERE b.val = 10 AND sub.id > 0 AND sub.uval::DECIMAL(6, 2) > 0m
+                    ORDER BY sub.id, sub.uval
+                    """;
+            assertQuery(unnestPrunedToNullSql).noLeakCheck().returns(expectedUnnestHit);
+            Assert.assertFalse(planFrom(unnestPrunedToNullSql, "Hash Join Light").contains("DECIMAL(6,2)"));
+
+            final String unnestMixedSql = """
+                    SELECT sub.id, sub.uval, b.val
+                    FROM (
+                        SELECT a.id, u.val AS uval
+                        FROM a_arr a
+                        CROSS JOIN UNNEST(a.arr) AS u(val)
+                    ) sub
+                    RIGHT JOIN b_sc b ON sub.id = b.id
+                    WHERE b.val = 10 AND sub.id > 0 AND sub.uval > 0.0 AND sub.uval::DECIMAL(6, 2) > 0m
+                    ORDER BY sub.id, sub.uval
+                    """;
+            assertQuery(unnestMixedSql).noLeakCheck().returns(expectedUnnestHit);
+            final String unnestMixedBelow = planFrom(unnestMixedSql, "Hash Join Light");
+            Assert.assertTrue(unnestMixedBelow, unnestMixedBelow.contains("0.0<u.val"));
+            Assert.assertFalse(unnestMixedBelow, unnestMixedBelow.contains("DECIMAL(6,2)"));
+
+            assertQuery("""
+                    SELECT a.id, u.val
+                    FROM a_arr a
+                    CROSS JOIN UNNEST(a.arr) AS u(val)
+                    WHERE u.val > 1.0
+                    ORDER BY a.id, u.val
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tval
+                            1\t2.0
+                            2\t2.0
+                            2\t1.0E30
+                            """);
+
+            // 5. FunctionParser non-throwing checks: NULL arg in isFixedWidthIntType and 2-char array subscript op `[]`.
+            for (String sibling : new String[]{
+                    "left(a.s, NULL) IS NULL",
+                    "arr[1] = 1.0",
+            }) {
+                final String sql = "SELECT a.id, b.val FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id"
+                        + " WHERE a.s ~ '^[0-9]+$' AND (" + sibling + ") AND a.s > 100 ORDER BY a.id";
+                assertQuery(sql).noLeakCheck().returns(expectedHit);
+                Assert.assertFalse(sql, planFrom(sql, "Hash Join Light").contains("100<s"));
+            }
+
+            // 6. SqlOptimiser boundaries:
+            //    - non-integer constant in BETWEEN (isSimpleIntOrLongConstant)
+            //    - preExistingGuardTable with compile-time constWhereClause (1 = 0) and two pre-existing whereClause tables
+            //    - LATERAL FULL JOIN coalesced tag guard before RIGHT JOIN
+            //    - addTransitiveFilters cross-type (INT vs LONG) and UNION ALL source/target guards
+            //    - scanFilterNullRejectorByTable scratch shrink (>= 16 tables)
+            //    - moveWhereInsideSubQueries nulling-join uncopied unstable predicate and non-null-rejector predicate
+            assertQuery("""
+                    SELECT a.id, b.val
+                    FROM a_sc a
+                    RIGHT JOIN b_sc b ON a.id = b.id
+                    WHERE a.lg BETWEEN 10L AND '2024-01-01'
+                    ORDER BY a.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tval
+                            1\t10
+                            2\t20
+                            """);
+            assertQuery("""
+                    SELECT id, val
+                    FROM (
+                        SELECT a.id, a.s, b.val
+                        FROM a_sc a
+                        RIGHT JOIN b_sc b ON a.id = b.id
+                        WHERE 1 = 0
+                    )
+                    WHERE s > 100
+                    ORDER BY id
+                    """)
+                    .noLeakCheck()
+                    .returns("id\tval\n");
+            assertQuery("""
+                    SELECT id, val
+                    FROM (
+                        SELECT a.id, a.s, b.val
+                        FROM a_sc a
+                        RIGHT JOIN b_sc b ON a.id = b.id
+                        INNER JOIN d_sc d ON b.id = d.id
+                        WHERE b.val = 10 AND d.k = 1
+                    )
+                    WHERE s > 100
+                    ORDER BY id
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedHit);
+            assertQuery("""
+                    SELECT o.id, lat.lk, lat.cid
+                    FROM b_sc o
+                    CROSS JOIN LATERAL (
+                        SELECT a.k AS lk, c.id AS cid
+                        FROM (SELECT k, s FROM a_sc WHERE id = o.id) a
+                        FULL JOIN (SELECT k, dval FROM d_bad WHERE id = o.id) d ON a.k = d.k
+                        RIGHT JOIN c_sc c ON a.k = c.id * 10
+                        WHERE o.id = 1 AND d.dval > 100
+                    ) lat
+                    ORDER BY o.id, lat.lk, lat.cid
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tlk\tcid
+                            1\t10\t1
+                            """);
+            assertQuery("""
+                    SELECT sub.id, b.val
+                    FROM (
+                        SELECT a.id, a.sym
+                        FROM a_sc a
+                        INNER JOIN d_bad d ON a.sym = d.dval
+                    ) sub
+                    RIGHT JOIN b_sc b ON sub.id = b.id
+                    WHERE sub.sym = '200'
+                    ORDER BY sub.id
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedHit);
+            assertQuery("""
+                    SELECT sub.id, b.val
+                    FROM (
+                        SELECT u.id
+                        FROM (SELECT id FROM a_sc UNION ALL SELECT id FROM c_int) u
+                        INNER JOIN c_int c ON u.id = c.id
+                    ) sub
+                    RIGHT JOIN b_sc b ON sub.id = b.id
+                    WHERE sub.id = 1
+                    ORDER BY sub.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tval
+                            1\t10
+                            1\t10
+                            """);
+            assertQuery("""
+                    SELECT sub.id, b.val
+                    FROM (
+                        SELECT c.id
+                        FROM c_int c
+                        INNER JOIN (SELECT id FROM a_sc UNION ALL SELECT id FROM c_int) u ON c.id = u.id
+                    ) sub
+                    RIGHT JOIN b_sc b ON sub.id = b.id
+                    WHERE sub.id = 1
+                    ORDER BY sub.id
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tval
+                            1\t10
+                            1\t10
+                            """);
+
+            // 17-table join ahead of RIGHT JOIN exceeds SCAN_FILTER_COPY_SCRATCH_CAPACITY (16) and shrinks scratch maps.
+            final StringBuilder wideJoinSql = new StringBuilder("SELECT a0.id, b.val FROM a_sc a0");
+            for (int t = 1; t <= 16; t++) {
+                wideJoinSql.append(" INNER JOIN c_int c").append(t).append(" ON a0.id = c").append(t).append(".id");
+            }
+            wideJoinSql.append(" RIGHT JOIN b_sc b ON a0.id = b.id WHERE a0.id = 1");
+            for (int t = 1; t <= 16; t++) {
+                wideJoinSql.append(" AND c").append(t).append(".id = 1");
+            }
+            wideJoinSql.append(" ORDER BY a0.id");
+            assertQuery(wideJoinSql.toString()).noLeakCheck().returns(expectedHit);
+
+            assertQuery("""
+                    SELECT id, val
+                    FROM (
+                        SELECT a.id, a.s, b.val
+                        FROM a_sc a
+                        RIGHT JOIN b_sc b ON a.id = b.id
+                    )
+                    WHERE (id = 1 OR systimestamp() < 0) AND s > 100
+                    ORDER BY id
+                    """)
+                    .noLeakCheck()
+                    .returns(expectedHit);
+            assertQuery("""
+                    SELECT id, val
+                    FROM (
+                        SELECT a.id, a.s, b.val
+                        FROM a_sc a
+                        RIGHT JOIN b_sc b ON a.id = b.id
+                    )
+                    WHERE s IS NULL
+                    ORDER BY id, val
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tval
+                            null\t90
+                            3\t30
+                            """);
+        });
+    }
+
+    @Test
+    public void testHashJoinGroupByFusedWithExpensiveDirectFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            createRichTables();
+            final String sql = "SELECT b.k, count(*) FROM a RIGHT JOIN b ON a.id = b.k"
+                    + " WHERE a.id > 0 AND md5(a.s) IS NOT NULL GROUP BY b.k ORDER BY b.k";
+            assertMatchesReference(
+                    sql,
+                    "SELECT a.k, count(*) FROM (SELECT a.id, b.k, a.s FROM a RIGHT JOIN b ON a.id = b.k LIMIT 1_000_000_000) a"
+                            + " WHERE a.id > 0 AND md5(a.s) IS NOT NULL GROUP BY a.k ORDER BY a.k"
+            );
+            final String plan = explainPlan(sql);
+            // md5 must appear only in the post-join filter, never on the scan of a
+            Assert.assertEquals(plan, 1, countOccurrences(plan, "md5("));
+        });
+    }
+
+    @Test
     public void testReducedJoinsOnFiltersBindVariablesAndHeavyArrayFunctions() throws Exception {
         assertMemoryLeak(() -> {
             createRichTables();

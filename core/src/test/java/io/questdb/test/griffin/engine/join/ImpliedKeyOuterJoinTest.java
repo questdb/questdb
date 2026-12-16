@@ -1225,6 +1225,97 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testImpliedKeyNullExtensionParquetCacheEvictionAndVolatileSlave() throws Exception {
+        // Exercises shouldEmitNullExtendedMaster() over:
+        // 1. A >256-frame Parquet slave (exceeding ParquetDecodeHint.SCATTERED's 256-buffer cap on
+        //    default 256MB cache) and a multi-partition Parquet slave under cache eviction, across
+        //    BOOL/BYTE/SHORT/INT keys with unmatched NULL/0/false rows.
+        // 2. A non-deterministic filtered slave (FilteredRecordCursorFactory supports random access,
+        //    so it enters the light join) verifying shouldEmitNullExtendedMaster() never rewinds
+        //    slaveCursor via toTop().
+        assertMemoryLeak(() -> {
+            final int savedRowGroupSize = configuration.getPartitionEncoderParquetRowGroupSize();
+            final long savedParquetCache = configuration.getSqlParquetCacheMemorySize();
+            try {
+                // >256 Parquet frames via small row groups (270 frames across 10 day partitions).
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 10);
+                setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 64L * 1024L);
+
+                execute("CREATE TABLE b_pq ("
+                        + "k_bool BOOLEAN, k_byte BYTE, k_short SHORT, k_int INT, v INT, pad VARCHAR, ts TIMESTAMP"
+                        + ") TIMESTAMP(ts) PARTITION BY DAY");
+                execute("INSERT INTO b_pq "
+                        + "SELECT "
+                        + "  (x % 2 = 0), "
+                        + "  (x % 20)::BYTE, "
+                        + "  (x % 30)::SHORT, "
+                        + "  CASE WHEN x % 10 = 0 THEN NULL ELSE ((x % 30) + 1)::INT END, "
+                        + "  ((x * 17) % 100 + 50)::INT, "
+                        + "  lpad(x::STRING, 64, 'p')::VARCHAR, "
+                        + "  timestamp_sequence('2025-01-01T00:00:00.000000Z', 320_000_000L) "
+                        + "FROM long_sequence(2700)");
+                execute("ALTER TABLE b_pq CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+
+                execute("CREATE TABLE a_pq ("
+                        + "k_bool BOOLEAN, k_byte BYTE, k_short SHORT, k_int INT, v INT"
+                        + ")");
+                execute("INSERT INTO a_pq "
+                        + "SELECT "
+                        + "  (x % 5 = 0), "
+                        + "  CASE WHEN x % 3 = 0 THEN 0::BYTE ELSE ((x % 19) + 1)::BYTE END, "
+                        + "  CASE WHEN x % 3 = 0 THEN 0::SHORT ELSE ((x % 29) + 1)::SHORT END, "
+                        + "  CASE WHEN x % 3 = 0 THEN NULL ELSE ((x % 30) + 1)::INT END, "
+                        + "  CASE WHEN x % 2 = 0 THEN 10 ELSE 100 END "
+                        + "FROM long_sequence(60)");
+
+                // Verify light implied-key (ReverseExcludingCursor) matches full-fat bit-for-bit
+                // with toTop() across LEFT, RIGHT, and FULL joins on all four key types.
+                final String[] sqls = {
+                        "SELECT count(b.pad), count() FROM a_pq a LEFT JOIN b_pq b ON a.v > b.v WHERE a.k_bool = b.k_bool",
+                        "SELECT count(b.pad), count() FROM a_pq a LEFT JOIN b_pq b ON a.v > b.v WHERE a.k_byte = b.k_byte",
+                        "SELECT count(b.pad), count() FROM a_pq a LEFT JOIN b_pq b ON a.v > b.v WHERE a.k_short = b.k_short",
+                        "SELECT count(b.pad), count() FROM a_pq a LEFT JOIN b_pq b ON a.v > b.v WHERE a.k_int = b.k_int",
+                        "SELECT count(b.pad), count() FROM a_pq a RIGHT JOIN b_pq b ON a.v > b.v WHERE a.k_int = b.k_int",
+                        "SELECT count(b.pad), count() FROM a_pq a FULL JOIN b_pq b ON a.v > b.v WHERE a.k_int = b.k_int",
+                };
+                for (String sql : sqls) {
+                    final String expected = fetchFullFatOracle(sql);
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns(expected);
+                }
+            } finally {
+                setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, savedRowGroupSize);
+                setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, savedParquetCache);
+            }
+
+            // Non-deterministic filtered slave: 1-row table b filtered by rnd_double() < 0.5.
+            // Because Phase 1 snapshots b once into slaveChain and shouldEmitNullExtendedMaster()
+            // walks slaveChain without calling slaveCursor.toTop(), all 20 identical NULL-key
+            // master rows must observe the SAME snapshot of b (either 0 or 20 NULL-extended rows).
+            execute("CREATE TABLE a_vol (k INT, v INT)");
+            execute("INSERT INTO a_vol SELECT NULL::INT, 100 FROM long_sequence(20)");
+            execute("CREATE TABLE b_vol (k INT, v INT)");
+            execute("INSERT INTO b_vol VALUES (1, 10)");
+
+            final String volSql = "SELECT count() FROM a_vol a LEFT JOIN (SELECT k, v FROM b_vol WHERE rnd_double() < 0.5) b ON a.v > b.v WHERE a.k = b.k";
+            try (RecordCursorFactory factory = compile(volSql, false)) {
+                assertPlanContains(factory, "Hash Left Outer Join Light");
+                assertPlanContains(factory, "impliedKey: true");
+                for (int iter = 0; iter < 16; iter++) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        final long cnt = cursor.getRecord().getLong(0);
+                        Assert.assertTrue("expected all-or-nothing snapshot (0 or 20), got " + cnt, cnt == 0L || cnt == 20L);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testImpliedKeysMatchKeylessJoinWithSmallAndLargeMaster() throws Exception {
         // A light RIGHT or FULL join hashes the smaller of its inputs, a full-fat one its slave.
         assertMemoryLeak(() -> {
@@ -1576,6 +1667,170 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     .returns("""
                             id\tid1\tid2
                             """);
+        });
+    }
+
+    @Test
+    public void testJoinKeyFilterPrunesNullExtensionAcrossDmlAndSpecialTypes() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Factory reuse across DML toggling NULL presence in c (LEFT, RIGHT, FULL; Light & Full-fat)
+            execute("CREATE TABLE a (x INT, w INT)");
+            execute("INSERT INTO a VALUES (10, 1), (0, null), (8, null)");
+            execute("CREATE TABLE b (x INT, k INT, u INT)");
+            execute("INSERT INTO b VALUES (2, 1, 5), (3, null, 100), (4, null, 9)");
+            execute("CREATE TABLE c (k INT)");
+            execute("INSERT INTO c VALUES (1)");
+
+            final String leftIntSql = "SELECT a.x ax, b.x bx FROM a LEFT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2";
+            final String rightIntSql = "SELECT a.x ax, b.x bx FROM a RIGHT JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2";
+            final String fullIntSql = "SELECT a.x ax, b.x bx FROM a FULL JOIN b ON a.x > b.u JOIN c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2";
+
+            // Light mode: Phase 1 (no NULL in c) -> Phase 2 (INSERT NULL) -> Phase 3 (remove NULL)
+            final String[][] intSpecs = {
+                    {leftIntSql, "ax\tbx\n0\tnull\n10\t2\n"},
+                    {rightIntSql, "ax\tbx\nnull\t3\n10\t2\n"},
+                    {fullIntSql, "ax\tbx\nnull\t3\n0\tnull\n10\t2\n"},
+            };
+            for (String[] spec : intSpecs) {
+                execute("TRUNCATE TABLE c");
+                assertQuery(spec[0])
+                        .noLeakCheck()
+                        .mutateStepwise(mutationSteps(
+                                MutationStep.of("INSERT INTO c VALUES (1)", "ax\tbx\n10\t2\n"),
+                                // INSERT NULL into c: emit true unmatched NULL rows without spurious rows for
+                                // a=(8, null) [matches b=(2, 1, 5)] or b=(4, null, 9) [matches a=(10, 1)].
+                                MutationStep.of("INSERT INTO c VALUES (null)", spec[1]),
+                                MutationStep.of("TRUNCATE TABLE c", "ax\tbx\n"),
+                                MutationStep.of("INSERT INTO c VALUES (1)", "ax\tbx\n10\t2\n")
+                        ));
+            }
+
+            // Full-fat mode across the same 3 phases
+            execute("TRUNCATE TABLE c");
+            execute("INSERT INTO c VALUES (1)");
+            try (
+                    RecordCursorFactory leftFactory = compile(leftIntSql, true);
+                    RecordCursorFactory rightFactory = compile(rightIntSql, true);
+                    RecordCursorFactory fullFactory = compile(fullIntSql, true)
+            ) {
+                assertFactory(leftFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t2\n");
+                assertFactory(rightFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t2\n");
+                assertFactory(fullFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t2\n");
+
+                execute("INSERT INTO c VALUES (null)");
+                assertFactory(leftFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n0\tnull\n10\t2\n");
+                assertFactory(rightFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\nnull\t3\n10\t2\n");
+                assertFactory(fullFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\nnull\t3\n0\tnull\n10\t2\n");
+
+                execute("TRUNCATE TABLE c");
+                execute("INSERT INTO c VALUES (1)");
+                assertFactory(leftFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t2\n");
+                assertFactory(rightFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t2\n");
+                assertFactory(fullFactory).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t2\n");
+            }
+
+            // 2. SYMBOL keys with distinct/mismatched symbol tables across a, b, c (VALUE_NOT_FOUND vs VALUE_IS_NULL)
+            execute("CREATE TABLE sa (x INT, w SYMBOL)");
+            execute("INSERT INTO sa VALUES (10, 'alpha'), (0, null), (8, null)");
+            execute("CREATE TABLE sb (x INT, k SYMBOL, u INT)");
+            execute("INSERT INTO sb VALUES (2, 'beta', 5), (3, 'alpha', 5), (4, null, 100), (5, null, 9)");
+            execute("CREATE TABLE sc (k SYMBOL)");
+            execute("INSERT INTO sc VALUES ('gamma'), ('alpha')");
+
+            final String leftSymSql = "SELECT sa.x ax, sb.x bx FROM sa LEFT JOIN sb ON sa.x > sb.u JOIN sc ON sa.w = sc.k AND sb.k = sc.k ORDER BY 1, 2";
+            final String rightSymSql = "SELECT sa.x ax, sb.x bx FROM sa RIGHT JOIN sb ON sa.x > sb.u JOIN sc ON sa.w = sc.k AND sb.k = sc.k ORDER BY 1, 2";
+            final String fullSymSql = "SELECT sa.x ax, sb.x bx FROM sa FULL JOIN sb ON sa.x > sb.u JOIN sc ON sa.w = sc.k AND sb.k = sc.k ORDER BY 1, 2";
+            final String countSymSql = "SELECT count() FROM sa LEFT JOIN sb ON sa.x > sb.u JOIN sc ON sa.w = sc.k AND sb.k = sc.k";
+
+            final String[][] symSpecs = {
+                    {leftSymSql, "ax\tbx\n10\t3\n", "ax\tbx\n0\tnull\n10\t3\n"},
+                    {rightSymSql, "ax\tbx\n10\t3\n", "ax\tbx\nnull\t4\n10\t3\n"},
+                    {fullSymSql, "ax\tbx\n10\t3\n", "ax\tbx\nnull\t4\n0\tnull\n10\t3\n"},
+            };
+            for (String[] spec : symSpecs) {
+                execute("TRUNCATE TABLE sc");
+                execute("INSERT INTO sc VALUES ('gamma'), ('alpha')");
+                assertQuery(spec[0])
+                        .noLeakCheck()
+                        .mutateWith("INSERT INTO sc VALUES (null)")
+                        .returns(spec[1], spec[2]);
+            }
+            execute("TRUNCATE TABLE sc");
+            execute("INSERT INTO sc VALUES ('gamma'), ('alpha')");
+            assertQuery(countSymSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .mutateWith("INSERT INTO sc VALUES (null)")
+                    .returns("count\n1\n", "count\n2\n");
+
+            execute("TRUNCATE TABLE sc");
+            execute("INSERT INTO sc VALUES ('gamma'), ('alpha')");
+            try (
+                    RecordCursorFactory leftSym = compile(leftSymSql, true);
+                    RecordCursorFactory rightSym = compile(rightSymSql, true);
+                    RecordCursorFactory fullSym = compile(fullSymSql, true);
+                    RecordCursorFactory countSym = compile(countSymSql, true)
+            ) {
+                assertFactory(leftSym).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t3\n");
+                assertFactory(rightSym).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t3\n");
+                assertFactory(fullSym).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t3\n");
+                assertFactory(countSym).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns("count\n1\n");
+
+                execute("INSERT INTO sc VALUES (null)");
+                assertFactory(leftSym).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n0\tnull\n10\t3\n");
+                assertFactory(rightSym).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\nnull\t4\n10\t3\n");
+                assertFactory(fullSym).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\nnull\t4\n0\tnull\n10\t3\n");
+                assertFactory(countSym).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns("count\n2\n");
+
+                execute("TRUNCATE TABLE sc");
+                execute("INSERT INTO sc VALUES ('gamma'), ('alpha')");
+            }
+
+            // 3. Non-nullable zero-sentinel SHORT (0::SHORT) and BOOLEAN (false) across DML
+            execute("CREATE TABLE sh_a (x INT, w SHORT)");
+            execute("INSERT INTO sh_a VALUES (10, 1::SHORT), (0, 0::SHORT), (8, 0::SHORT)");
+            execute("CREATE TABLE sh_b (x INT, k SHORT, u INT)");
+            execute("INSERT INTO sh_b VALUES (2, 1::SHORT, 5), (3, 0::SHORT, 100), (4, 0::SHORT, 9)");
+            execute("CREATE TABLE sh_c (k SHORT)");
+            execute("INSERT INTO sh_c VALUES (1::SHORT)");
+
+            final String shortSql = "SELECT sh_a.x ax, sh_b.x bx FROM sh_a FULL JOIN sh_b ON sh_a.x > sh_b.u JOIN sh_c ON sh_a.w = sh_c.k AND sh_b.k = sh_c.k ORDER BY 1, 2";
+            assertQuery(shortSql)
+                    .noLeakCheck()
+                    .mutateWith("INSERT INTO sh_c VALUES (0::SHORT)")
+                    .returns("ax\tbx\n10\t2\n", "ax\tbx\nnull\t3\n0\tnull\n10\t2\n");
+            execute("TRUNCATE TABLE sh_c");
+            execute("INSERT INTO sh_c VALUES (1::SHORT)");
+            try (RecordCursorFactory f = compile(shortSql, true)) {
+                assertFactory(f).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t2\n");
+                execute("INSERT INTO sh_c VALUES (0::SHORT)");
+                assertFactory(f).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\nnull\t3\n0\tnull\n10\t2\n");
+                execute("TRUNCATE TABLE sh_c");
+                execute("INSERT INTO sh_c VALUES (1::SHORT)");
+            }
+
+            execute("CREATE TABLE bo_a (x INT, w BOOLEAN)");
+            execute("INSERT INTO bo_a VALUES (10, true), (0, false), (8, false)");
+            execute("CREATE TABLE bo_b (x INT, k BOOLEAN, u INT)");
+            execute("INSERT INTO bo_b VALUES (2, true, 5), (3, false, 100), (4, false, 9)");
+            execute("CREATE TABLE bo_c (k BOOLEAN)");
+            execute("INSERT INTO bo_c VALUES (true)");
+
+            final String boolSql = "SELECT bo_a.x ax, bo_b.x bx FROM bo_a FULL JOIN bo_b ON bo_a.x > bo_b.u JOIN bo_c ON bo_a.w = bo_c.k AND bo_b.k = bo_c.k ORDER BY 1, 2";
+            assertQuery(boolSql)
+                    .noLeakCheck()
+                    .mutateWith("INSERT INTO bo_c VALUES (false)")
+                    .returns("ax\tbx\n10\t2\n", "ax\tbx\nnull\t3\n0\tnull\n10\t2\n");
+            execute("TRUNCATE TABLE bo_c");
+            execute("INSERT INTO bo_c VALUES (true)");
+            try (RecordCursorFactory f = compile(boolSql, true)) {
+                assertFactory(f).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\n10\t2\n");
+                execute("INSERT INTO bo_c VALUES (false)");
+                assertFactory(f).withContext(sqlExecutionContext).expectSize().returns("ax\tbx\nnull\t3\n0\tnull\n10\t2\n");
+                execute("TRUNCATE TABLE bo_c");
+                execute("INSERT INTO bo_c VALUES (true)");
+            }
         });
     }
 

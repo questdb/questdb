@@ -337,6 +337,123 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConstantFoldedConditionalScanFilterCleanup() throws Exception {
+        assertMemoryLeak(() -> {
+            createCoreTables();
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            bindVariableService.setStr(1, "abc");
+
+            // 1) generateConditionalFilterOverFactory(): probeFilter folds to constant TRUE (passesNull=true),
+            //    frees probeFilter/nullRecord/filter, and returns the unwrapped base scan.
+            final String overFactoryProbeTrue = "SELECT t0.c, t0.k, t2.k FROM t0 RIGHT JOIN t2 ON t2.k = t0.k"
+                    + " WHERE (t0.c = $1 OR true) ORDER BY t0.k, t2.k";
+            final String overFactoryProbeTrueRef = "SELECT t0.c, t0.k, t0.k1 FROM ("
+                    + "SELECT t0.c, t0.k, t2.k AS k1 FROM t0 RIGHT JOIN t2 ON t2.k = t0.k LIMIT 1_000_000_000"
+                    + ") t0 WHERE (t0.c = $1 OR true) ORDER BY t0.k, t0.k1";
+            assertQuery(overFactoryProbeTrue)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Conditional Filter");
+            assertMatchesReferenceForBinds(overFactoryProbeTrue, overFactoryProbeTrueRef,
+                    s -> s.setInt(0, 1),
+                    s -> s.setInt(0, Numbers.INT_NULL),
+                    s -> s.setInt(0, 2)
+            );
+
+            // 2) generateConditionalFilterOverFactory(): ((t0.c = $1 AND false) OR false) stays a single
+            //    OR conjunct in SqlOptimiser (cannot be split) and constant-folds to FALSE in FunctionParser:
+            //    probeFilter.isConstant() with passesNull=false, filter.isConstant() with getBool(null)=false,
+            //    falling through to unconditional FilteredRecordCursorFactory.
+            final String overFactoryProbeFalse = "SELECT t0.c, t0.k, t2.k FROM (SELECT * FROM t0) t0 RIGHT JOIN t2 ON t2.k = t0.k"
+                    + " WHERE ((t0.c = $1 AND false) OR false) ORDER BY t0.k, t2.k";
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            assertQuery(overFactoryProbeFalse)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Conditional Filter");
+            assertQuery(overFactoryProbeFalse)
+                    .noLeakCheck()
+                    .assertBinds(cases(
+                            BindVarTuple.ok("1", "c\tk\tk1\n", s -> s.setInt(0, 1)),
+                            BindVarTuple.ok("NULL", "c\tk\tk1\n", s -> s.setInt(0, Numbers.INT_NULL))
+                    ));
+
+            // 3) generateConditionalFilterOverFactory(): pruned filter folds to constant TRUE while unpruned
+            //    probeFilter stays non-constant (expensive md5(s) = $2 pruned from scan filter only),
+            //    hitting the filter.isConstant() && filter.getBool(null) cleanup and returning base.
+            final String overFactoryFilterTrueProbeNonConst = "SELECT t0.c, t0.k, t2.k FROM t0 RIGHT JOIN t2 ON t2.k = t0.k"
+                    + " WHERE (t0.c = $1 OR true) AND md5(t0.s) = $2 ORDER BY t0.k, t2.k";
+            final String overFactoryFilterTrueProbeNonConstRef = "SELECT t0.c, t0.k, t0.k1 FROM ("
+                    + "SELECT t0.c, t0.k, t2.k AS k1, t0.s FROM t0 RIGHT JOIN t2 ON t2.k = t0.k LIMIT 1_000_000_000"
+                    + ") t0 WHERE (t0.c = $1 OR true) AND md5(t0.s) = $2 ORDER BY t0.k, t0.k1";
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            bindVariableService.setStr(1, "abc");
+            assertQuery(overFactoryFilterTrueProbeNonConst)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Conditional Filter");
+            assertMatchesReferenceForBinds(overFactoryFilterTrueProbeNonConst, overFactoryFilterTrueProbeNonConstRef,
+                    s -> {
+                        s.setInt(0, 1);
+                        s.setStr(1, "abc");
+                    },
+                    s -> {
+                        s.setInt(0, Numbers.INT_NULL);
+                        s.setStr(1, null);
+                    },
+                    s -> {
+                        s.setInt(0, 2);
+                        s.setStr(1, null);
+                    }
+            );
+
+            // 4) generateConditionalTableQuery(): timestamp interval access path extracted from t0.ts >= $1
+            //    while ((t0.c = $2 AND false) OR false) folds probeFilter to constant FALSE (passesNull=false),
+            //    freeing unfiltered and returning filtered.
+            final String tableQueryProbeFalse = "SELECT t0.c, t0.k, t2.k FROM t0 RIGHT JOIN t2 ON t2.k = t0.k"
+                    + " WHERE t0.ts >= $1 AND ((t0.c = $2 AND false) OR false) ORDER BY t0.k, t2.k";
+            final String tableQueryProbeFalseRef = "SELECT t0.c, t0.k, t0.k1 FROM ("
+                    + "SELECT t0.c, t0.k, t2.k AS k1, t0.ts FROM t0 RIGHT JOIN t2 ON t2.k = t0.k LIMIT 1_000_000_000"
+                    + ") t0 WHERE t0.ts >= $1 AND ((t0.c = $2 AND false) OR false) ORDER BY t0.k, t0.k1";
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "2024-01-05");
+            bindVariableService.setInt(1, 1);
+            assertQuery(tableQueryProbeFalse)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Conditional Filter");
+            assertMatchesReferenceForBinds(tableQueryProbeFalse, tableQueryProbeFalseRef,
+                    s -> {
+                        s.setStr(0, "2024-01-05");
+                        s.setInt(1, 1);
+                    },
+                    s -> {
+                        s.setStr(0, null);
+                        s.setInt(1, Numbers.INT_NULL);
+                    }
+            );
+
+            // 5) generateConditionalTableQuery(): empty workday NOT IN interval triggers an interval access path
+            //    while probeFilter folds NOT(FALSE) AND TRUE -> constant TRUE (passesNull=true),
+            //    freeing filtered and returning the unfiltered table scan.
+            final String tableQueryProbeTrue = "SELECT t0.c, t0.k, t2.k FROM t0 RIGHT JOIN t2 ON t2.k = t0.k"
+                    + " WHERE t0.ts NOT IN '2024-01-06#workday' AND (t0.c = $1 OR true) ORDER BY t0.k, t2.k";
+            final String tableQueryProbeTrueRef = "SELECT t0.c, t0.k, t0.k1 FROM ("
+                    + "SELECT t0.c, t0.k, t2.k AS k1, t0.ts FROM t0 RIGHT JOIN t2 ON t2.k = t0.k LIMIT 1_000_000_000"
+                    + ") t0 WHERE t0.ts NOT IN '2024-01-06#workday' AND (t0.c = $1 OR true) ORDER BY t0.k, t0.k1";
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            assertQuery(tableQueryProbeTrue)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Conditional Filter");
+            assertMatchesReferenceForBinds(tableQueryProbeTrue, tableQueryProbeTrueRef,
+                    s -> s.setInt(0, 1),
+                    s -> s.setInt(0, Numbers.INT_NULL),
+                    s -> s.setInt(0, 2)
+            );
+        });
+    }
+
+    @Test
     public void testExpensiveConjuncts() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE a (id INT, c INT, v INT, s VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -5136,6 +5253,39 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             } finally {
                 sqlExecutionContext.setRandom(null);
             }
+        });
+    }
+
+    @Test
+    public void testWindowJoinAheadOfRightJoinDoesNotLeakConditionalInterval() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO m VALUES
+                    (1, '2024-01-05T01:00:00.000000Z'),
+                    (2, '2024-01-06T01:00:00.000000Z')
+                    """);
+            execute("CREATE TABLE w (k INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO w VALUES
+                    (1, 10, '2024-01-05T01:00:30.000000Z'),
+                    (2, 20, '2024-01-06T01:00:30.000000Z')
+                    """);
+            execute("CREATE TABLE r (k INT)");
+            execute("INSERT INTO r VALUES (1), (2), (9)");
+
+            // If m's conditional interval leaked to w via executionContext.pushIntervalModel(),
+            // switching $1 from '2024-01-06' to NULL would drop w's 2024-01-05 row or vice versa.
+            final String sql = "SELECT m.k, sum_v, r.k FROM ("
+                    + "SELECT m.k, m.ts, sum(w.v) sum_v FROM m WINDOW JOIN w ON m.k = w.k RANGE BETWEEN 0 SECONDS PRECEDING AND 1 MINUTE FOLLOWING"
+                    + ") m RIGHT JOIN r ON r.k = m.k WHERE m.ts >= $1 ORDER BY m.k, r.k";
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .assertBinds(cases(
+                            BindVarTuple.ok("2024-01-06", "k\tsum_v\tk1\n2\t20\t2\n", s -> s.setStr(0, "2024-01-06")),
+                            BindVarTuple.ok("NULL", "k\tsum_v\tk1\nnull\tnull\t9\n", s -> s.setStr(0, null)),
+                            BindVarTuple.ok("2024-01-05", "k\tsum_v\tk1\n1\t10\t1\n2\t20\t2\n", s -> s.setStr(0, "2024-01-05"))
+                    ));
         });
     }
 
