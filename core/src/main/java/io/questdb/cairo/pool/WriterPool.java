@@ -336,7 +336,9 @@ public class WriterPool extends AbstractPool {
                 continue;
             }
 
-            LOG.error().$("could not lock, busy [table=").$(tableToken)
+            // A busy WAL table writer is business as usual: the apply jobs take it, see getWriterEntry().
+            final LogRecord log = tableToken.isWal() ? LOG.info() : LOG.error();
+            log.$("could not lock, busy [table=").$(tableToken)
                     .$(", owner=").$(owner)
                     .$(", thread=").$(thread).I$();
             notifyListener(thread, tableToken, PoolListener.EV_LOCK_BUSY);

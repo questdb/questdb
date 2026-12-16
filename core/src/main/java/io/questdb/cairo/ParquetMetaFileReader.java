@@ -107,6 +107,8 @@ import org.jetbrains.annotations.TestOnly;
  */
 public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
 
+    // No claim about dedup key order within equal designated timestamps; see getRowGroupDedupSortVersion.
+    public static final long DEDUP_SORT_VERSION_UNSET = -1;
     public static final int HEADER_FIXED_SIZE = 32;
     // Header offsets (layout: parquet_meta_file_size(8) + feature_flags(8) + dts(4) + sorting(4) + col_count(4) + reserved(4))
     public static final int HEADER_PARQUET_META_FILE_SIZE_OFF = 0;
@@ -120,6 +122,15 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
     private static final int COLUMN_CHUNK_STAT_FLAGS_OFF = 2;
     private static final int COLUMN_CHUNK_TOTAL_COMPRESSED_OFF = 24;
     private static final int COLUMN_DESCRIPTOR_SIZE = 32;
+    // Reserved scratchpad entry ("DEDP") carrying per-row-group dedup sort metadata inside the
+    // SCRATCHPAD footer section (bit 1), bound to (parquet_footer_offset, parquet_footer_length):
+    // [u32 code="DEDP"][u32 len][u64 boundFooterOff][u32 boundFooterLen][u32 keyOffShifted; N][i64 version; N].
+    // Storing it as the last scratchpad entry keeps INDEX_ROW_MAP (bit 32) immediately before CRC so
+    // both 4.2.0-4.2.2 Rust forward walking and Java backward offset parsing locate INDEX_ROW_MAP cleanly.
+    private static final int DEDUP_SORT_SCRATCHPAD_CODE = 0x4445_4450;
+    private static final int DEDUP_SORT_SCRATCHPAD_HEADER_SIZE = Long.BYTES + Integer.BYTES;
+    private static final int SCRATCHPAD_ENTRY_HEADER_SIZE = 2 * Integer.BYTES;
+    private static final long SCRATCHPAD_FOOTER_FLAG = 1L << 1;
     // Column descriptor layout (32B each, starting at header offset 24)
     private static final int COL_DESC_COL_TYPE_OFF = 12;
     private static final int COL_DESC_ID_OFF = 8;
@@ -178,6 +189,8 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
     // Lazily built because most readers never resolve stable ids. Reused across
     // bindings so repeated sidecar scans do not allocate a map per partition.
     private IntIntHashMap columnIdToIndex;
+    // The resolved footer's dedup sort version section, 0 when absent.
+    private long dedupSortVersionsAddr;
     private long fileSize;
     private long footerAddr;
     // The resolved footer's index row map section, 0 for the identity map.
@@ -344,6 +357,7 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
         this.resolvedFileSize = 0;
         this.footerAddr = 0;
         this.indexRowMapAddr = 0;
+        this.dedupSortVersionsAddr = 0;
         this.columnCount = 0;
         this.isColumnIdToIndexBuilt = false;
         this.rowGroupCount = 0;
@@ -628,6 +642,19 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
     }
 
     /**
+     * The table dedup version ({@code _meta} offset 64) whose keys sort the row group's rows within each
+     * designated timestamp, in column id order with WAL apply's physical comparisons; {@link #DEDUP_SORT_VERSION_UNSET}
+     * when the footer makes no such claim. Compare with the table's current dedup version before relying on it.
+     */
+    public long getRowGroupDedupSortVersion(int rowGroupIndex) {
+        assert rowGroupIndex >= 0 && rowGroupIndex < rowGroupCount;
+        if (dedupSortVersionsAddr == 0) {
+            return DEDUP_SORT_VERSION_UNSET;
+        }
+        return Unsafe.getLong(dedupSortVersionsAddr + (long) rowGroupIndex * Long.BYTES);
+    }
+
+    /**
      * Index row the symbol indexes store for a row group's first row; {@code rowGroupStartRow} under identity.
      */
     public long getRowGroupIndexRowLo(int rowGroupIndex, long rowGroupStartRow) {
@@ -789,6 +816,28 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
     }
 
     /**
+     * Returns whether row groups {@code [rowGroupLo, rowGroupHi]} are collectively in the dedup key order of
+     * {@code dedupSortVersion}: every row group claims {@code dedupSortVersion}, and at every boundary between
+     * adjacent row groups whose timestamps are not strictly separated, both row groups store sortable boundary
+     * keys in {@code _pm} with {@code prev.lastKey <= next.firstKey}.
+     */
+    public boolean isRowGroupRangeDedupKeyOrdered(int rowGroupLo, int rowGroupHi, long dedupSortVersion) {
+        assert rowGroupLo >= 0 && rowGroupLo <= rowGroupHi && rowGroupHi < rowGroupCount;
+        if (dedupSortVersion == DEDUP_SORT_VERSION_UNSET || dedupSortVersionsAddr == 0) {
+            return false;
+        }
+        for (int rg = rowGroupLo; rg <= rowGroupHi; rg++) {
+            if (getRowGroupDedupSortVersion(rg) != dedupSortVersion) {
+                return false;
+            }
+        }
+        if (rowGroupLo == rowGroupHi) {
+            return true;
+        }
+        return isRowGroupRangeDedupKeyOrdered0(getOrCreateNativeReaderPtr(), rowGroupLo, rowGroupHi, dedupSortVersion);
+    }
+
+    /**
      * Binds the reader to a {@code _pm} file already mmapped at its committed
      * size. Pure setter: stores {@code addr} and {@code parquetMetaFileSize}
      * after a sanity check, clears any prior state, and returns. Does not
@@ -843,6 +892,7 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
         this.resolvedFileSize = other.resolvedFileSize;
         this.footerAddr = other.footerAddr;
         this.indexRowMapAddr = other.indexRowMapAddr;
+        this.dedupSortVersionsAddr = other.dedupSortVersionsAddr;
         this.columnCount = other.columnCount;
         this.rowGroupCount = other.rowGroupCount;
         this.checksumVerified = other.checksumVerified;
@@ -957,6 +1007,13 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
     private static native long createNativeReader(long addr, long fileSize, boolean verifyChecksum);
 
     private static native void destroyNativeReader(long ptr);
+
+    private static native boolean isRowGroupRangeDedupKeyOrdered0(
+            long ptr,
+            int rowGroupLo,
+            int rowGroupHi,
+            long dedupSortVersion
+    );
 
     private static native void readPartitionMeta0(long ptr, long destAddr);
 
@@ -1115,19 +1172,22 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
         final long indexRowMapSize = hasIndexRowMap ? Long.BYTES + rowGroupCountLong * Long.BYTES : 0;
         long knownOptionalFeatureFlags = featureFlags & OPTIONAL_FEATURE_MASK;
         long knownOptionalFooterFeatureFlags = footerFeatureFlags & OPTIONAL_FEATURE_MASK;
+        final long expectedFooterLength = baseFooterLength + indexRowMapSize;
         if (knownOptionalFeatureFlags == 0
                 && knownOptionalFooterFeatureFlags == 0
-                && currentFooterLength != baseFooterLength + indexRowMapSize) {
+                && currentFooterLength != expectedFooterLength) {
             throw CairoException.critical(0)
-                    .put("unexpected _pm footer feature bytes [expected=").put(baseFooterLength + indexRowMapSize)
+                    .put("unexpected _pm footer feature bytes [expected=").put(expectedFooterLength)
                     .put(", actual=").put(currentFooterLength)
                     .put(']');
         }
+        // INDEX_ROW_MAP (bit 32) sits last immediately before the CRC; when present, the reserved
+        // DEDUP_SORT_SCRATCHPAD_CODE entry sits at the end of the SCRATCHPAD section right before it.
+        final long entriesEndOffset = currentOffset + FOOTER_FIXED_SIZE + rowGroupCountLong * ROW_GROUP_ENTRY_SIZE;
         long indexRowMapAddr = 0;
         if (hasIndexRowMap) {
-            // The section ends at the CRC, which sits at the end of the footer length.
             final long indexRowMapOffset = currentOffset + currentFooterLength - Integer.BYTES - indexRowMapSize;
-            if (indexRowMapOffset < currentOffset + FOOTER_FIXED_SIZE + rowGroupCountLong * ROW_GROUP_ENTRY_SIZE) {
+            if (indexRowMapOffset < entriesEndOffset) {
                 throw CairoException.critical(0)
                         .put("invalid _pm index row map [rowGroupCount=").put(rowGroupCount)
                         .put(", footerOffset=").put(currentOffset)
@@ -1135,6 +1195,23 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
                         .put(']');
             }
             indexRowMapAddr = addr + indexRowMapOffset;
+        }
+        long dedupSortVersionsAddr = 0;
+        if ((footerFeatureFlags & SCRATCHPAD_FOOTER_FLAG) != 0) {
+            final long dedupSortKeyOffsetsSize = rowGroupCountLong * Integer.BYTES;
+            final long dedupSortVersionsSize = rowGroupCountLong * Long.BYTES;
+            final long entryContentLen = DEDUP_SORT_SCRATCHPAD_HEADER_SIZE + dedupSortKeyOffsetsSize + dedupSortVersionsSize;
+            final long entryOffset = currentOffset + currentFooterLength - Integer.BYTES - indexRowMapSize
+                    - SCRATCHPAD_ENTRY_HEADER_SIZE - entryContentLen;
+            if (entryOffset >= entriesEndOffset + Integer.BYTES) {
+                final long entryAddr = addr + entryOffset;
+                if (Unsafe.getInt(entryAddr) == DEDUP_SORT_SCRATCHPAD_CODE
+                        && Integer.toUnsignedLong(Unsafe.getInt(entryAddr + Integer.BYTES)) == entryContentLen
+                        && Unsafe.getLong(entryAddr + SCRATCHPAD_ENTRY_HEADER_SIZE) == Unsafe.getLong(footerAddr + FOOTER_PARQUET_FOOTER_OFFSET_OFF)
+                        && Unsafe.getInt(entryAddr + SCRATCHPAD_ENTRY_HEADER_SIZE + Long.BYTES) == Unsafe.getInt(footerAddr + FOOTER_PARQUET_FOOTER_LENGTH_OFF)) {
+                    dedupSortVersionsAddr = entryAddr + SCRATCHPAD_ENTRY_HEADER_SIZE + DEDUP_SORT_SCRATCHPAD_HEADER_SIZE + dedupSortKeyOffsetsSize;
+                }
+            }
         }
 
         long minBlockSize = ROW_GROUP_BLOCK_HEADER_SIZE + (long) columnCount * COLUMN_CHUNK_SIZE;
@@ -1200,6 +1277,7 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
         }
         this.footerAddr = footerAddr;
         this.indexRowMapAddr = indexRowMapAddr;
+        this.dedupSortVersionsAddr = dedupSortVersionsAddr;
         this.resolvedFileSize = currentSize;
         this.columnCount = columnCount;
         this.rowGroupCount = rowGroupCount;

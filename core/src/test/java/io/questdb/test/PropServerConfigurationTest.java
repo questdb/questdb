@@ -553,6 +553,8 @@ public class PropServerConfigurationTest {
 
         Assert.assertEquals(20, configuration.getCairoConfiguration().getO3LastPartitionMaxSplits());
         Assert.assertEquals(20, configuration.getCairoConfiguration().getO3PartitionMaxSplits());
+        Assert.assertTrue(configuration.getCairoConfiguration().isO3PartitionMergeAppendEnabled());
+        Assert.assertTrue(new DefaultCairoConfiguration(root).isO3PartitionMergeAppendEnabled());
         Assert.assertEquals(0.5, configuration.getCairoConfiguration().getPartitionCompactionTablePressureDeadRatio(), 0.0);
         Assert.assertEquals(50 * Numbers.SIZE_1MB, configuration.getCairoConfiguration().getPartitionO3SplitMinSize());
         Assert.assertFalse(configuration.getCairoConfiguration().getTextConfiguration().isUseLegacyStringDefault());

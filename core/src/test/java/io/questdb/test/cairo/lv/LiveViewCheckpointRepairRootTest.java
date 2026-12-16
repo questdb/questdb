@@ -33,6 +33,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointRoot;
 import io.questdb.cairo.lv.LiveViewCheckpointSegmentDirectoryReader;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineEntry;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineReader;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewRefreshStats;
@@ -47,7 +48,6 @@ import io.questdb.std.str.Path;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.std.TestFilesFacadeImpl;
-import io.questdb.test.tools.LogCapture;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Test;
@@ -226,8 +226,8 @@ public class LiveViewCheckpointRepairRootTest extends AbstractLiveViewTest {
         // back past the roots that read the torn page and heals them in place, ids kept, and
         // appends nothing, so the tracked roots are still the two newest and the stream goes on
         // removing them.
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(() -> {
                 expectedRefreshFaults = 1;
@@ -238,8 +238,7 @@ public class LiveViewCheckpointRepairRootTest extends AbstractLiveViewTest {
                         execute("ALTER TABLE base ADD COLUMN y INT");
                         drainWalQueue();
                         quiesce(job);
-                        capture.drain();
-                        capture.assertLoggedRE("reconstructed corrupt live view checkpoint roots \\[view=lv, [^\\n]*sealedFrontier=false]");
+                        events.assertLoggedRE(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED, "\\[view=lv, [^\\n]*sealedFrontier=false]");
                         Assert.assertEquals("[0,1,9,10]", checkpointTimelineIds(instance).toString());
                         Assert.assertEquals("[9,10]", instance.getCheckpointRepairRootIds().toString());
                     }
@@ -265,7 +264,7 @@ public class LiveViewCheckpointRepairRootTest extends AbstractLiveViewTest {
                 );
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -275,8 +274,8 @@ public class LiveViewCheckpointRepairRootTest extends AbstractLiveViewTest {
         // frontier stands above it, so the heal seals a root at the frontier. That append names
         // the view's repair roots, so it removes the second-newest one, and its own root, which no
         // repair owed, is not tracked and stays below the stream's two newest roots.
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(() -> {
                 expectedRefreshFaults = 1;
@@ -296,8 +295,7 @@ public class LiveViewCheckpointRepairRootTest extends AbstractLiveViewTest {
                         drainWalQueue();
                         setCurrentMicros(currentMicros + 200_000);
                         quiesce(job);
-                        capture.drain();
-                        capture.assertLoggedRE("reconstructed corrupt live view checkpoint roots \\[view=lv, [^\\n]*sealedFrontier=true]");
+                        events.assertLoggedRE(LiveViewEvent.CORRUPT_ROOTS_RECONSTRUCTED, "\\[view=lv, [^\\n]*sealedFrontier=true]");
                         // The heal's root, 11, removed the repair root 9, and only 10 stays tracked.
                         Assert.assertEquals("[0,1,10,11]", checkpointTimelineIds(instance).toString());
                         Assert.assertEquals("[10]", instance.getCheckpointRepairRootIds().toString());
@@ -331,7 +329,7 @@ public class LiveViewCheckpointRepairRootTest extends AbstractLiveViewTest {
                 );
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 

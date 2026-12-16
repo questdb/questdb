@@ -309,7 +309,7 @@ public class AsyncHorizonJoinRecordCursorFactory extends AbstractRecordCursorFac
             @NotNull UnorderedPageFrameSequence<?> frameSequence,
             @Nullable UnorderedPageFrameSequence<?> stealingFrameSequence
     ) {
-        final long frameRowCount = frameSequence.getFrameRowCount(frameIndex);
+        long frameRowCount = frameSequence.getFrameRowCount(frameIndex);
         assert frameRowCount > 0;
 
         @SuppressWarnings("unchecked") final AsyncHorizonJoinAtom atom =
@@ -333,11 +333,18 @@ public class AsyncHorizonJoinRecordCursorFactory extends AbstractRecordCursorFac
         // navigateTo()/populateFrameMemory() decode the frame and can throw, so they must sit
         // inside the try that releases the slot, see PerWorkerLocks.acquireSlot().
         try {
+            if (!frameSequence.isActive()) {
+                return;
+            }
             final PageFrameMemory frameMemory;
             if (useLateMaterialization) {
                 frameMemory = frameMemoryPool.navigateTo(frameIndex, filterCtx.getFilterUsedColumnIndexes());
+                // A frame whose row count is inexact reports its decoded count once decoded.
+                frameRowCount = frameMemory.getRowCount();
             } else {
                 frameMemory = frameMemoryPool.navigateTo(frameIndex);
+                // A frame whose row count is inexact reports its decoded count once decoded.
+                frameRowCount = frameMemory.getRowCount();
             }
             record.init(frameMemory);
 
@@ -414,6 +421,9 @@ public class AsyncHorizonJoinRecordCursorFactory extends AbstractRecordCursorFac
                     functionUpdater,
                     circuitBreaker
             );
+        } catch (Throwable th) {
+            frameSequence.onReducerError(th);
+            throw th;
         } finally {
             try {
                 frameMemoryPool.releaseDecodedFrameBuffers();
@@ -539,7 +549,7 @@ public class AsyncHorizonJoinRecordCursorFactory extends AbstractRecordCursorFac
             @NotNull UnorderedPageFrameSequence<?> frameSequence,
             @Nullable UnorderedPageFrameSequence<?> stealingFrameSequence
     ) {
-        final long frameRowCount = frameSequence.getFrameRowCount(frameIndex);
+        long frameRowCount = frameSequence.getFrameRowCount(frameIndex);
         assert frameRowCount > 0;
 
         @SuppressWarnings("unchecked") final AsyncHorizonJoinAtom atom =
@@ -559,7 +569,12 @@ public class AsyncHorizonJoinRecordCursorFactory extends AbstractRecordCursorFac
         // navigateTo()/populateFrameMemory() decode the frame and can throw, so they must sit
         // inside the try that releases the slot, see PerWorkerLocks.acquireSlot().
         try {
+            if (!frameSequence.isActive()) {
+                return;
+            }
             final PageFrameMemory frameMemory = frameMemoryPool.navigateTo(frameIndex);
+            // A frame whose row count is inexact reports its decoded count once decoded.
+            frameRowCount = frameMemory.getRowCount();
             record.init(frameMemory);
 
             final GroupByFunctionsUpdater functionUpdater = atom.getFunctionUpdater(slotId);
@@ -599,6 +614,9 @@ public class AsyncHorizonJoinRecordCursorFactory extends AbstractRecordCursorFac
                     functionUpdater,
                     circuitBreaker
             );
+        } catch (Throwable th) {
+            frameSequence.onReducerError(th);
+            throw th;
         } finally {
             try {
                 frameMemoryPool.releaseDecodedFrameBuffers();

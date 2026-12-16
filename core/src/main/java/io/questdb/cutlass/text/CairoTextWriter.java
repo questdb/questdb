@@ -224,7 +224,6 @@ public class CairoTextWriter implements Closeable, Mutable {
             }
             w.append();
             writtenLineCount++;
-            checkUncommittedRowCount();
         } catch (Exception e) {
             logError(line, timestampIndex, dus);
             if (atomicity == Atomicity.SKIP_ALL) {
@@ -237,7 +236,12 @@ public class CairoTextWriter implements Closeable, Mutable {
                 }
                 throw CairoException.nonCritical().put("bad syntax [line=").put(line).put(", col=").put(timestampIndex).put(']');
             }
+            return;
         }
+        // The batch commit stays out of the row catch above: its failure concerns every uncommitted
+        // row, which writtenLineCount already counts, so it fails the import in every atomicity
+        // mode, as the final commit does.
+        checkUncommittedRowCount();
     }
 
     public void setCreate(boolean create) {
@@ -250,6 +254,15 @@ public class CairoTextWriter implements Closeable, Mutable {
 
     public void setO3MaxLag(long o3MaxLag) {
         this.o3MaxLag = o3MaxLag;
+    }
+
+    private static int indexOfColumnName(ObjList<CharSequence> names, CharSequence columnName) {
+        for (int i = 0, n = names.size(); i < n; i++) {
+            if (Chars.equalsIgnoreCase(columnName, names.getQuick(i))) {
+                return i;
+            }
+        }
+        return NO_INDEX;
     }
 
     private void checkUncommittedRowCount() {
@@ -308,7 +321,17 @@ public class CairoTextWriter implements Closeable, Mutable {
         for (int i = 0, n = types.size(); i < n; i++) {
             final int columnIndex = metadata.getColumnIndexQuiet(names.getQuick(i));
             final int idx = columnIndex > -1 ? columnIndex : i; // check for strict match ?
-            remapIndex.set(i, metadata.getWriterIndex(idx));
+            final int writerIdx = metadata.getWriterIndex(idx);
+            for (int j = 0; j < i; j++) {
+                if (remapIndex.getQuick(j) == writerIdx) {
+                    writer.close();
+                    throw CairoException.nonCritical()
+                            .put("duplicate column mapping [column=").put(metadata.getColumnName(idx))
+                            .put(", table=").put(tableName)
+                            .put(']');
+                }
+            }
+            remapIndex.set(i, writerIdx);
 
             final int columnType = metadata.getColumnType(idx);
             final TypeAdapter detectedAdapter = types.getQuick(i);
@@ -383,6 +406,40 @@ public class CairoTextWriter implements Closeable, Mutable {
         return false;
     }
 
+    private void resolveExistingTableTimestampIndex(
+            ObjList<CharSequence> names,
+            ObjList<TypeAdapter> types,
+            boolean useCallerTimestampAdapter
+    ) throws TextException {
+        if (designatedTimestampIndex == NO_INDEX) {
+            timestampIndex = NO_INDEX;
+            return;
+        }
+
+        final int writerTimestampIndex = writer.getMetadata().getTimestampIndex();
+        int idx = indexOfColumnName(names, designatedTimestampColumnName);
+        if (idx == NO_INDEX) {
+            // Columns in the imported file may lack headers or use a different header
+            // name; accept the dense positional slot only if initWriterAndOverrideImportTypes
+            // mapped that slot to the writer's designated timestamp column.
+            if (designatedTimestampIndex < types.size() && remapIndex.getQuick(designatedTimestampIndex) == writerTimestampIndex) {
+                idx = designatedTimestampIndex;
+            } else {
+                throw TextException.$("invalid timestamp column '").put(designatedTimestampColumnName).put('\'');
+            }
+        }
+
+        assert remapIndex.getQuick(idx) == writerTimestampIndex;
+        final TypeAdapter adapter = types.getQuick(idx);
+        assert ColumnType.isTimestamp(adapter.getType());
+        if (adapter == BadTimestampAdapter.INSTANCE && !useCallerTimestampAdapter) {
+            throw TextException.$("not a timestamp '")
+                    .put(importedTimestampColumnName != null ? designatedTimestampColumnName : null)
+                    .put('\'');
+        }
+        timestampIndex = idx;
+    }
+
     void prepareTable(
             SecurityContext securityContext,
             ObjList<CharSequence> names,
@@ -399,6 +456,7 @@ public class CairoTextWriter implements Closeable, Mutable {
 
         TableToken tableToken;
         boolean tableReCreated = false;
+        boolean useCallerTimestampAdapter = timestampAdapter != null;
         switch (engine.getTableStatus(path, tableName)) {
             case TableUtils.TABLE_DOES_NOT_EXIST:
                 if (!create) {
@@ -409,11 +467,15 @@ public class CairoTextWriter implements Closeable, Mutable {
                 writer = engine.getTableWriterAPI(tableToken, WRITER_LOCK_REASON);
                 metadata = GenericRecordMetadata.copyDense(writer.getMetadata());
                 designatedTimestampColumnName = getDesignatedTimestampColumnName(metadata);
-                designatedTimestampIndex = writer.getMetadata().getTimestampIndex();
+                designatedTimestampIndex = metadata.getTimestampIndex();
                 break;
             case TableUtils.TABLE_EXISTS:
                 tableToken = engine.getTableTokenIfExists(tableName);
-                if (tableToken != null && tableToken.getType() != TableToken.Type.TABLE) {
+                // A mat view with a REFRESH LIMIT accepts direct backfill into its frozen zone,
+                // so it is the one non-TABLE kind this gate lets through. Not under overwrite
+                // though: that drops and recreates the target, which would destroy the view.
+                if (tableToken != null && tableToken.getType() != TableToken.Type.TABLE
+                        && (overwrite || !engine.isBackfillableMatView(tableToken))) {
                     throw CairoException.nonCritical().put("cannot modify ").put(tableToken.getType().keyword())
                             .put(" [view=").put(tableToken.getTableName()).put(']');
                 }
@@ -432,18 +494,24 @@ public class CairoTextWriter implements Closeable, Mutable {
                     // count, column types) would disclose the schema to a principal who may not insert.
                     securityContext.authorizeInsert(tableToken);
                     initWriterAndOverrideImportTypes(tableToken, names, detectedTypes, typeManager);
-                    designatedTimestampIndex = writer.getMetadata().getTimestampIndex();
-                    designatedTimestampColumnName = getDesignatedTimestampColumnName(writer.getMetadata());
+                    designatedTimestampIndex = metadata.getTimestampIndex();
+                    designatedTimestampColumnName = getDesignatedTimestampColumnName(metadata);
                     if (importedTimestampColumnName != null
-                            && !Chars.equalsNc(importedTimestampColumnName, designatedTimestampColumnName)) {
+                            && !Chars.equalsIgnoreCaseNc(importedTimestampColumnName, designatedTimestampColumnName)) {
                         warnings |= TextLoadWarning.TIMESTAMP_MISMATCH;
+                        useCallerTimestampAdapter = false;
                     }
                     int tablePartitionBy = TableUtils.getPartitionBy(writer.getMetadata(), engine);
                     if (PartitionBy.isPartitioned(partitionBy) && partitionBy != tablePartitionBy) {
                         warnings |= TextLoadWarning.PARTITION_TYPE_MISMATCH;
                     }
                     partitionBy = tablePartitionBy;
-                    tableStructureAdapter.of(names, detectedTypes);
+                    try {
+                        resolveExistingTableTimestampIndex(names, detectedTypes, useCallerTimestampAdapter);
+                    } catch (TextException e) {
+                        closeWriter();
+                        throw e;
+                    }
                 }
                 break;
             default:
@@ -467,9 +535,15 @@ public class CairoTextWriter implements Closeable, Mutable {
         columnErrorCounts.seed(writer.getMetadata().getColumnCount(), 0);
 
         if (timestampIndex != NO_INDEX) {
-            if (timestampAdapter != null) {
+            if (useCallerTimestampAdapter) {
+                final int tsColumnType = metadata.getColumnType(metadata.getTimestampIndex());
+                if (timestampAdapter.getType() != tsColumnType) {
+                    timestampAdapter.reCompileDateFormat(ColumnType.getTimestampDriver(tsColumnType).getTimestampDateFormatFactory());
+                }
+                types.setQuick(timestampIndex, timestampAdapter);
                 this.timestampAdapter = timestampAdapter;
-            } else if (ColumnType.isTimestamp(types.getQuick(timestampIndex).getType())) {
+            } else {
+                assert ColumnType.isTimestamp(types.getQuick(timestampIndex).getType());
                 this.timestampAdapter = (TimestampAdapter) types.getQuick(timestampIndex);
             }
         }
@@ -553,25 +627,14 @@ public class CairoTextWriter implements Closeable, Mutable {
             this.names = names;
             this.types = types;
 
-            if (importedTimestampColumnName == null && designatedTimestampColumnName == null) {
+            if (importedTimestampColumnName == null) {
                 timestampIndex = NO_INDEX;
-            } else if (importedTimestampColumnName != null) {
-                timestampIndex = names.indexOf(importedTimestampColumnName);
+            } else {
+                timestampIndex = indexOfColumnName(names, importedTimestampColumnName);
                 if (timestampIndex == NO_INDEX) {
                     throw TextException.$("invalid timestamp column '").put(importedTimestampColumnName).put('\'');
                 }
-            } else {
-                timestampIndex = names.indexOf(designatedTimestampColumnName);
-                if (timestampIndex == NO_INDEX) {
-                    // columns in the imported file may not have headers, then use writer timestamp index
-                    timestampIndex = designatedTimestampIndex;
-                }
-            }
-
-            if (timestampIndex != NO_INDEX) {
-                final TypeAdapter timestampAdapter = types.getQuick(timestampIndex);
-                final int typeTag = ColumnType.tagOf(timestampAdapter.getType());
-                if ((typeTag != ColumnType.LONG && typeTag != ColumnType.TIMESTAMP) || timestampAdapter == BadTimestampAdapter.INSTANCE) {
+                if (!ColumnType.isTimestamp(types.getQuick(timestampIndex).getType())) {
                     throw TextException.$("not a timestamp '").put(importedTimestampColumnName).put('\'');
                 }
             }

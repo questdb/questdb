@@ -83,6 +83,12 @@ public class MultiApproxPercentileLongGroupByFunction extends ArrayFunction impl
     }
 
     @Override
+    public void cursorClosed() {
+        UnaryFunction.super.cursorClosed();
+        percentileFunc.cursorClosed();
+    }
+
+    @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
         final Histogram histogram;
         if (histograms.size() <= histogramIndex) {

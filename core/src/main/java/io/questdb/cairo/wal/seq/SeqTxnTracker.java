@@ -53,8 +53,9 @@ public class SeqTxnTracker {
     // itself) leaves it above the newest save point's pin, which WalPurgeJob reads for the idle save point.
     private volatile long committedTxn = -1;
     // The table txn of the latest Delta catalog init that moved no seqTxn, -1 before one. A reader below it may read
-    // the partition's native base with no catalog pin, so Delta retention waits for it. In memory only: no reader
-    // predates a restart.
+    // the partition's native base with no catalog pin, so Delta retention waits for it. A save point below it reads
+    // that base too once a restart rewinds there, so base installs wait for save points past it. In memory only: no
+    // reader predates a restart, and the first writer after one covers every save point.
     private volatile long deltaCatalogInitTxn = -1;
     // The seqTxn of the table's newest durable save point. 0 means none yet, which keeps all WAL of a fresh
     // adaptive table; it advances as save points publish. WalPurgeJob reads it as the purge floor under

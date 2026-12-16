@@ -131,8 +131,9 @@ public class NestedLoopFullJoinRecordCursorFactory extends AbstractJoinRecordCur
         final Function filter = this.filter;
         this.filter = null;
         Throwable failure = closeJoinOwnersBestEffort();
-        failure = Misc.freeBestEffort(failure, filter);
+        // the cursor releases the filter's cursor state on close, so it closes before the filter
         failure = Misc.freeBestEffort(failure, cursor);
+        failure = Misc.freeBestEffort(failure, filter);
         CairoException.rethrowCleanupFailure(failure);
     }
 
@@ -165,6 +166,7 @@ public class NestedLoopFullJoinRecordCursorFactory extends AbstractJoinRecordCur
                 Misc.free(matchIdsMap);
                 isOpen = false;
             }
+            filter.cursorClosed();
         }
 
         @Override

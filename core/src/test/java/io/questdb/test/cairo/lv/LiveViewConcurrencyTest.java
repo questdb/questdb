@@ -29,12 +29,15 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.file.BlockFileWriter;
 import io.questdb.cairo.lv.ForwardingLiveViewStateStore;
 import io.questdb.cairo.lv.LiveViewCheckpointLayout;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairSession;
+import io.questdb.cairo.lv.LiveViewEvent;
+import io.questdb.cairo.lv.LiveViewInMemoryBuffer;
 import io.questdb.cairo.lv.LiveViewInMemoryTier;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewLifecycleState;
@@ -43,6 +46,7 @@ import io.questdb.cairo.lv.LiveViewRefreshStats;
 import io.questdb.cairo.lv.LiveViewRefreshTask;
 import io.questdb.cairo.lv.LiveViewState;
 import io.questdb.cairo.lv.LiveViewStateStore;
+import io.questdb.cairo.lv.LiveViewSymbolCache;
 import io.questdb.cairo.lv.WalSegmentPageFrameCursor;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
@@ -86,7 +90,6 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.CairoTestConfiguration;
 import io.questdb.test.std.TestFilesFacadeImpl;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
@@ -205,9 +208,6 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
     // What registerBaseTableFault throws in the CREATE LIVE VIEW rollback tests, once the CREATE published the view.
     private static final String CREATE_FAILURE = "injected registerBaseTable failure";
     private static final String DATA_START = "2027-01-01T00:00:00.000000Z";
-    // What startCheckpoint logs when the frees it retries once it lets the refresh latch go fail. It swallows the
-    // failure, so the line is all that tells a failed free from one that had nothing to do.
-    private static final String FAILED_FREEZE_FREE_LINE = "could not free live view runtime state after a checkpoint freeze";
     // Filter workers for the parallel-filter tier-swap soak: the pool's size and, because
     // the two must agree for the reduce work to land on those threads, the shared-worker
     // count each reader's execution context declares.
@@ -286,8 +286,8 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
         // dropped and write nothing over the rollback's teardown, and the base-table writer goes on to lv0.
         final LiveViewStateFileFault fault = new LiveViewStateFileFault();
         assertMemoryLeak(fault, () -> {
-            final LogCapture capture = new LogCapture();
-            capture.start();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
+            events.start();
             try {
                 final TableToken baseToken = createRollbackFixture(true);
                 final AtomicReference<LiveViewInstance> partialRef = new AtomicReference<>();
@@ -335,9 +335,9 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                 final LiveViewInstance sibling = engine.getLiveViewRegistry().getViewInstance("lv0");
                 Assert.assertTrue("the base-table writer must go on past the dropped view", sibling.isInvalid());
                 TestUtils.assertEquals(BASE_REASON, sibling.getInvalidationReason());
-                assertCreateRolledBackCleanly(capture, partial.getLiveViewToken().getDirName(), 0, BASE_REASON);
+                assertCreateRolledBackCleanly(events, partial.getLiveViewToken().getDirName(), 0, BASE_REASON);
             } finally {
-                capture.stop();
+                events.stop();
             }
         });
     }
@@ -542,15 +542,14 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
         // runtime state, or that was invalidated before a refresh allocated any. Each of two checkpoints in a row
         // publishes its freeze and leaves the view invalid with nothing in memory, and no free fails.
         assertMemoryLeak(() -> {
-            final LogCapture capture = new LogCapture();
-            capture.start();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
+            events.start();
             try {
                 assertCheckpointFreezeOfInvalidViewWithNothingLeftToFree(true);
                 assertCheckpointFreezeOfInvalidViewWithNothingLeftToFree(false);
-                capture.drain();
-                capture.assertNotLogged(FAILED_FREEZE_FREE_LINE);
+                events.assertNotLogged(LiveViewEvent.RUNTIME_STATE_FREE_FAILED);
             } finally {
-                capture.stop();
+                events.stop();
             }
         });
     }
@@ -989,8 +988,8 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
         // committed. Once the freeze ends, the writer finds the view dropped and writes nothing.
         final LiveViewStateFileFault fault = new LiveViewStateFileFault();
         assertMemoryLeak(fault, () -> {
-            final LogCapture capture = new LogCapture();
-            capture.start();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
+            events.start();
             try {
                 final TableToken baseToken = createRollbackFixture(true);
                 final AtomicReference<LiveViewInstance> partialRef = new AtomicReference<>();
@@ -1037,9 +1036,9 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                 final LiveViewInstance sibling = engine.getLiveViewRegistry().getViewInstance("lv0");
                 Assert.assertTrue(sibling.isInvalid());
                 TestUtils.assertEquals(BASE_REASON, sibling.getInvalidationReason());
-                assertCreateRolledBackCleanly(capture, partial.getLiveViewToken().getDirName(), 0, BASE_REASON);
+                assertCreateRolledBackCleanly(events, partial.getLiveViewToken().getDirName(), 0, BASE_REASON);
             } finally {
-                capture.stop();
+                events.stop();
             }
         });
     }
@@ -1051,8 +1050,8 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
         // lets the monitor go before the rollback waits for the latch, so the worker gets through, lets the latch go,
         // and the rollback ends: no deadlock.
         assertMemoryLeak(() -> {
-            final LogCapture capture = new LogCapture();
-            capture.start();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
+            events.start();
             try {
                 createRollbackFixture(false);
                 final CountDownLatch instanceRegistered = new CountDownLatch(1);
@@ -1100,9 +1099,9 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                 final LiveViewInstance partial = partialRef.get();
                 Assert.assertTrue(partial.isDropped());
                 Assert.assertFalse(partial.isInvalid());
-                assertCreateRolledBackCleanly(capture, partial.getLiveViewToken().getDirName(), 0, null);
+                assertCreateRolledBackCleanly(events, partial.getLiveViewToken().getDirName(), 0, null);
             } finally {
-                capture.stop();
+                events.stop();
             }
         });
     }
@@ -1766,7 +1765,7 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
         final boolean isWriteDenied = rnd.nextBoolean();
         final int commitCount = 100 + rnd.nextInt(100);
         final int toggleCount = 50 + rnd.nextInt(100);
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, String.valueOf(isWriteDenied));
         assertMemoryLeak(() -> {
             setCurrentMicros(MicrosTimestampDriver.floor(CLOCK_START));
@@ -1778,7 +1777,7 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
             final TableToken lvToken = engine.verifyTableName("lv");
             LOG.info().$("operator suspension under ingest [writeDenied=").$(isWriteDenied)
                     .$(", commits=").$(commitCount).$(", toggles=").$(toggleCount).I$();
-            capture.start();
+            events.start();
             final ConcurrentLinkedQueue<Throwable> errors = new ConcurrentLinkedQueue<>();
             final ObjList<LiveViewRefreshJob> jobs = new ObjList<>();
             try {
@@ -1876,11 +1875,10 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .returns("name\tsuspended\terrorTag\terrorMessage\nlv\tfalse\t\t\n");
-                capture.drain();
-                capture.assertNotLogged("live view refresh failed");
-                capture.assertNotLogged("budget exhausted");
+                events.assertNotLogged(LiveViewEvent.REFRESH_FAILED_RECOVERY_ADVANCED, LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, LiveViewEvent.REFRESH_FAILED);
+                events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_SEED_RESUME, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_REFUSED_RESTORE, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_FAILED_RESTORE);
             } finally {
-                capture.stop();
+                events.stop();
                 setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_TABLES, null);
                 Misc.freeObjList(jobs);
             }
@@ -2201,12 +2199,14 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
         return false;
     }
 
-    // No test here asserts a refresh job line, and the soaks' readers and writers fill the log
-    // ring whenever stdout stalls. A guaranteed logger then parks every refresh worker on a
-    // ring slot until the paced writers' 30s tick deadline expires.
-    @Override
-    protected boolean isRefreshJobLoggingGuaranteed() {
-        return false;
+    // Advances the clock on a tick that drains a base commit or waits out a refresh retry, and
+    // returns the base seqTxn it clocked: the idle ticks between commits must not flush every lead.
+    private static long advanceClockOnDrain(TableToken baseToken, long clockedBaseSeqTxn, long stepMicros) {
+        final long baseSeqTxn = engine.getTableSequencerAPI().lastTxn(baseToken);
+        if (baseSeqTxn != clockedBaseSeqTxn || nextRefreshRetryMicros() != Numbers.LONG_NULL) {
+            setCurrentMicros(currentMicros + stepMicros);
+        }
+        return baseSeqTxn;
     }
 
     private static void appendRow(WalWriter walWriter, long ts, int symIdx, long iv, double xv) {
@@ -2493,8 +2493,8 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
             final AtomicBoolean isFrozen = new AtomicBoolean();
             final AtomicReference<Throwable> agentError = new AtomicReference<>();
             final Thread agent = newCheckpointAgentThread(instance, isFrozen, agentError);
-            final LogCapture capture = new LogCapture();
-            capture.start();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
+            events.start();
             try {
                 synchronized (instance) {
                     agent.start();
@@ -2510,10 +2510,9 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                     Assert.assertNotNull(instance.getMemoryTracker());
                 }
                 joinWithoutError(agent, agentError);
-                capture.drain();
-                capture.assertNotLogged(FAILED_FREEZE_FREE_LINE);
+                events.assertNotLogged(LiveViewEvent.RUNTIME_STATE_FREE_FAILED);
             } finally {
-                capture.stop();
+                events.stop();
             }
             Assert.assertTrue("the freeze of a view that is not dropped must be published", isFrozen.get());
             Assert.assertTrue(instance.isFreezeInProgress());
@@ -2578,8 +2577,8 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
     ) throws Exception {
         final LiveViewStateFileFault fault = new LiveViewStateFileFault();
         assertMemoryLeak(fault, () -> {
-            final LogCapture capture = new LogCapture();
-            capture.start();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
+            events.start();
             try {
                 final TableToken baseToken = createRollbackFixture(isBaseWriter);
                 final Thread createThread = Thread.currentThread();
@@ -2639,18 +2638,17 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                     Assert.assertTrue(sibling.isInvalid());
                     TestUtils.assertEquals(reason, sibling.getInvalidationReason());
                 }
-                capture.drain();
                 final int persistFailures = failure == StateFileWriteFailure.NONE ? 0 : 1;
                 // A log record keeps a line's first 4 KiB, which a reason longer than a page overflows, so the error
                 // after such a reason never shows: count its line by the reason's first 1,000 chars.
                 final String loggedReason = reason.length() > 1_000 ? reason.substring(0, 1_000) : reason + ", error=";
                 Assert.assertEquals(
                         persistFailures,
-                        capture.countOccurrences(COULD_NOT_PERSIST_LINE + partialDirName + ", reason=" + loggedReason)
+                        events.count(LiveViewEvent.INVALIDATION_PERSIST_FAILED, COULD_NOT_PERSIST_LINE + partialDirName + ", reason=" + loggedReason)
                 );
-                assertCreateRolledBackCleanly(capture, partialDirName, persistFailures, isBaseWriter ? reason : null);
+                assertCreateRolledBackCleanly(events, partialDirName, persistFailures, isBaseWriter ? reason : null);
             } finally {
-                capture.stop();
+                events.stop();
             }
         });
     }
@@ -2660,16 +2658,15 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
     // are gone, the same CREATE then succeeds in a directory of its own, and a restart loads lv seeding, next to lv0
     // invalid with siblingReason unless that is null.
     private void assertCreateRolledBackCleanly(
-            LogCapture capture,
+            LiveViewEventRecorder events,
             String partialDirName,
             int persistFailures,
             @Nullable String siblingReason
     ) throws Exception {
-        capture.drain();
-        Assert.assertEquals(persistFailures, capture.countOccurrences(COULD_NOT_PERSIST_LINE));
-        capture.assertNotLogged("could not clean up partial live view fs");
-        capture.assertNotLogged("could not roll back partially-created live view");
-        capture.assertNotLogged("could not unregister partially-created live view");
+        Assert.assertEquals(persistFailures, events.count(LiveViewEvent.INVALIDATION_PERSIST_FAILED));
+        events.assertNotLogged(LiveViewEvent.PARTIAL_CREATE_CLEANUP_FAILED);
+        events.assertNotLogged(LiveViewEvent.PARTIAL_CREATE_ROLLBACK_FAILED);
+        events.assertNotLogged(LiveViewEvent.PARTIAL_CREATE_UNREGISTER_FAILED);
         assertPartialViewGone(partialDirName);
         Assert.assertFalse(engine.getLiveViewRegistry().hasView("lv"));
         Assert.assertNull(engine.getTableTokenIfExists("lv"));
@@ -2813,8 +2810,8 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                 }
             }) {
                 final Thread driver = newTierSwapRefreshThread(
-                        job, tier, new CyclicBarrier(1), isRunning, refreshTicks, swapsObserved,
-                        inPlacePublishesObserved, errors, CLOCK_ADVANCE_MICROS
+                        job, tier, engine.verifyTableName("base"), new CyclicBarrier(1), isRunning, refreshTicks,
+                        swapsObserved, inPlacePublishesObserved, errors, CLOCK_ADVANCE_MICROS
                 );
                 try {
                     driver.start();
@@ -2847,6 +2844,26 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                         2027-01-01T00:00:02.000000Z\t3\t3
                         """);
         assertNoRefreshFaults("lv");
+    }
+
+    // Whether the published slot's symbol horizon passes the committed symbol count of the view's
+    // table, which lvReader reads: the test the rewind makes of a pinned slot before it refuses.
+    // Called on the refresh driver's thread, the only thread that stamps a horizon.
+    private static boolean isPublishedSlotPastCommittedSymbols(LiveViewInstance instance, TableReader lvReader) {
+        final LiveViewInMemoryTier tier = instance.getInMemoryTier();
+        if (tier == null) {
+            return false;
+        }
+        lvReader.reload();
+        final LiveViewSymbolCache cache = tier.getSymbolCache();
+        final LiveViewInMemoryBuffer slot = tier.getSlot(tier.getPublishedIdx());
+        for (int i = 0, n = cache.symbolColumnCount(); i < n; i++) {
+            final int col = cache.symbolColumnIndexAt(i);
+            if (slot.newSymbolMaxId(col) > lvReader.getSymbolMapReader(col).getSymbolCount()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean isTierSlotWritable(LiveViewInMemoryTier tier, int slotIdx) {
@@ -3127,6 +3144,7 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
     private Thread newTierSwapRefreshThread(
             LiveViewRefreshJob job,
             LiveViewInMemoryTier tier,
+            TableToken baseToken,
             CyclicBarrier barrier,
             AtomicBoolean isRunning,
             AtomicLong refreshTicks,
@@ -3150,8 +3168,9 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                     int lastPublishedIdx = tier.getPublishedIdx();
                     long lastPublishedLvSeqTxn = tier.getSlot(lastPublishedIdx).lvSeqTxn();
                     barrier.await(REFRESH_TICK_WAIT_NANOS, TimeUnit.NANOSECONDS);
+                    long clockedBaseSeqTxn = Numbers.LONG_NULL;
                     while (isRunning.get() && errors.isEmpty()) {
-                        setCurrentMicros(currentMicros + clockStepMicros);
+                        clockedBaseSeqTxn = advanceClockOnDrain(baseToken, clockedBaseSeqTxn, clockStepMicros);
                         drainWalQueue();
                         // Sample between passes: O3 can publish in place without changing the
                         // slot index. This driver owns every refresh, so it can read the stamp
@@ -3254,7 +3273,8 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
     // <p>
     // A pauseAtRow of 0 or more sleeps pauseMillis before that row, holding the cursor's tier
     // pin across whatever the refresh worker does meanwhile. A read that routed through the tier
-    // counts into routedReads, when given. Returns the rows it checked.
+    // counts into routedReads, when given. whilePinned, when given, runs once the cursor is open,
+    // before its first row. Returns the rows it checked.
     private long readAnchoredViewOnce(
             long[] tsv,
             int[] symIdx,
@@ -3263,7 +3283,8 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
             long[] dayCounts,
             int pauseAtRow,
             int pauseMillis,
-            @Nullable AtomicLong routedReads
+            @Nullable AtomicLong routedReads,
+            @Nullable Runnable whilePinned
     ) throws Exception {
         try (
                 SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine);
@@ -3273,6 +3294,9 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
         ) {
             if (routedReads != null && cursor.isRoutingEligible()) {
                 routedReads.incrementAndGet();
+            }
+            if (whilePinned != null) {
+                whilePinned.run();
             }
             final Record record = cursor.getRecord();
             long prevTs = Long.MIN_VALUE;
@@ -3308,6 +3332,41 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
             }
             return rows;
         }
+    }
+
+    // Starts a reader that opens a cursor over the anchored view, which pins the published slot
+    // of its in-mem tier, and returns once the cursor is open. The reader holds its pin until
+    // release counts down, then checks its rows as readAnchoredViewOnce does.
+    private Thread startSlotPinner(
+            long[] tsv,
+            int[] symIdx,
+            ObjList<String> symbols,
+            long[] iv,
+            long[] dayCounts,
+            CountDownLatch release,
+            AtomicLong checkedRows,
+            ConcurrentLinkedQueue<Throwable> errors
+    ) {
+        final CountDownLatch isOpen = new CountDownLatch(1);
+        final Thread pinner = new Thread(() -> {
+            try {
+                checkedRows.addAndGet(readAnchoredViewOnce(
+                        tsv, symIdx, symbols, iv, dayCounts, -1, 0, null,
+                        () -> {
+                            isOpen.countDown();
+                            awaitLatch(release, "the driver must release the pinner");
+                        }
+                ));
+            } catch (Throwable th) {
+                errors.add(th);
+            } finally {
+                isOpen.countDown();
+                clearWorkerThreadLocals();
+            }
+        }, "lv-symbol-pinner");
+        pinner.start();
+        awaitLatch(isOpen, "the pinner must open its cursor");
+        return pinner;
     }
 
     // Opens a fresh cursor over the (ts, sym, i, v) sum() view and fully drains it, checking
@@ -4736,7 +4795,7 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                     try {
                         barrier.await(REFRESH_TICK_WAIT_NANOS, TimeUnit.NANOSECONDS);
                         while (isRunning.get() && errors.isEmpty()) {
-                            checkedRows.addAndGet(readAnchoredViewOnce(tsv, symIdx, null, iv, dayCounts, -1, 0, null));
+                            checkedRows.addAndGet(readAnchoredViewOnce(tsv, symIdx, null, iv, dayCounts, -1, 0, null, null));
                         }
                     } catch (Throwable th) {
                         errors.add(th);
@@ -4952,11 +5011,11 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                 );
             }
             // The clock step is a fraction of FLUSH EVERY, so a flush comes due only every
-            // few ticks and the refreshes in between leave an un-flushed lead resident -
+            // few commits and the refreshes in between leave an un-flushed lead resident -
             // which is what makes the frames the filter workers read carry slot rows disk
             // does not have.
             final Thread driver = newTierSwapRefreshThread(
-                    job, tier, barrier, running, refreshTicks, swapsObserved, new AtomicLong(), errors, CLOCK_ADVANCE_MICROS / 6
+                    job, tier, baseToken, barrier, running, refreshTicks, swapsObserved, new AtomicLong(), errors, CLOCK_ADVANCE_MICROS / 6
             );
 
             final Thread[] readers = new Thread[numReaders];
@@ -5096,9 +5155,9 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
         final AtomicLong routedReads = new AtomicLong();
         final AtomicLong swapsObserved = new AtomicLong();
         final AtomicLong inPlacePublishesObserved = new AtomicLong();
-        // In lead mode advance the clock by a fraction of FLUSH EVERY per tick so a flush comes
-        // due only every few ticks; the refreshes in between publish the un-flushed lead (Mode
-        // A). Otherwise advance past FLUSH EVERY every tick so every refresh also flushes and
+        // In lead mode advance the clock by a fraction of FLUSH EVERY per commit so a flush comes
+        // due only every few commits; the refreshes in between publish the un-flushed lead (Mode
+        // A). Otherwise advance past FLUSH EVERY per commit so every refresh also flushes and
         // the tier stays a disk subset the read seams over (Mode B).
         final long clockStepMicros = leadMode ? CLOCK_ADVANCE_MICROS / 6 : CLOCK_ADVANCE_MICROS;
         try {
@@ -5137,7 +5196,7 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                 );
             }
             final Thread driver = newTierSwapRefreshThread(
-                    job, tier, barrier, running, refreshTicks, swapsObserved, inPlacePublishesObserved, errors, clockStepMicros
+                    job, tier, baseToken, barrier, running, refreshTicks, swapsObserved, inPlacePublishesObserved, errors, clockStepMicros
             );
 
             final Thread[] readers = new Thread[numReaders];
@@ -5246,6 +5305,12 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
     // its tier pin - for a few milliseconds part-way through. Every thread starts on one
     // barrier.
     // <p>
+    // Whether a reader's pin meets a recovery is down to timing, and some runs never arrange it.
+    // Until a rewind was refused, each armed tick also arms the recovery's runtime restore,
+    // which runs ahead of the tier rebuild and its rewind: when the published slot lists a
+    // symbol id the view's table has not committed, the driver starts a reader that opens a
+    // cursor there and holds its pin until the tick ends, then checks the rows it kept.
+    // <p>
     // The driver stops the writers once SYMBOL_SOAK_REFUSALS rewinds were refused, or the
     // dataset runs out, so a run lasts as long as the race takes. The soak's evidence, from the
     // concurrent phase alone: faults fired, rewinds attempted and refused, reads routed through
@@ -5316,6 +5381,7 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
         final AtomicLong firedFaults = new AtomicLong();
         final AtomicLong checkedRows = new AtomicLong();
         final AtomicLong routedReads = new AtomicLong();
+        final AtomicLong pinnedLeads = new AtomicLong();
         final long driverSeed = rnd.nextLong();
         try {
             final CyclicBarrier barrier = new CyclicBarrier(2 + 1 + numReaders);
@@ -5339,12 +5405,12 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
             final int writerThreadCount = threads.size();
             threads.add(new Thread(() -> {
                 final Rnd driverRnd = new Rnd(driverSeed, driverSeed >>> 1);
-                try {
+                try (TableReader lvReader = engine.getReader(instance.getLiveViewToken())) {
                     barrier.await(REFRESH_TICK_WAIT_NANOS, TimeUnit.NANOSECONDS);
+                    final AtomicReference<Thread> pinner = new AtomicReference<>();
+                    long clockedBaseSeqTxn = Numbers.LONG_NULL;
                     while (isRunning.get() && errors.isEmpty()) {
-                        // A fraction of FLUSH EVERY per tick, so a flush lands every few ticks
-                        // and the ticks between leave the lead resident for the fault to discard.
-                        setCurrentMicros(currentMicros + CLOCK_ADVANCE_MICROS / 6);
+                        clockedBaseSeqTxn = advanceClockOnDrain(baseToken, clockedBaseSeqTxn, CLOCK_ADVANCE_MICROS / 6);
                         drainWalQueue();
                         // Armed for these turns alone: the base's own apply and the final oracle
                         // read the same files, and must never meet the fault. Either fault
@@ -5356,14 +5422,31 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                         // Each recovery restores the runtime from the timeline, which commits
                         // nothing, and its tier rebuild tries the rewind.
                         final boolean isArmed = driverRnd.nextInt(3) == 0;
+                        final CountDownLatch pinRelease = new CountDownLatch(1);
                         if (isArmed) {
                             if (driverRnd.nextInt(4) != 0) {
                                 fault.arm(1 + driverRnd.nextInt(3));
                             } else {
                                 fault.armAppliedScan();
                             }
+                            if (job.getStatsForTest().get(LiveViewRefreshStats.SYMBOL_REWIND_REFUSAL_COUNT) == 0) {
+                                fault.armRuntimeRestore(() -> {
+                                    if (isPublishedSlotPastCommittedSymbols(instance, lvReader)) {
+                                        pinnedLeads.incrementAndGet();
+                                        pinner.set(startSlotPinner(tsv, symIdx, symbols, iv, dayCounts, pinRelease, checkedRows, errors));
+                                    }
+                                });
+                            }
                         }
-                        drainJob(job);
+                        try {
+                            drainJob(job);
+                        } finally {
+                            pinRelease.countDown();
+                            final Thread pinnerThread = pinner.getAndSet(null);
+                            if (pinnerThread != null) {
+                                TestUtils.joinThreads(pinnerThread);
+                            }
+                        }
                         if (isArmed) {
                             if (fault.hasFired() || fault.hasAppliedScanFired()) {
                                 firedFaults.incrementAndGet();
@@ -5397,7 +5480,7 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                             // fast as they read.
                             final int pauseAtRow = readerRnd.nextInt(4) == 0 ? readerRnd.nextInt(64) : -1;
                             checkedRows.addAndGet(readAnchoredViewOnce(
-                                    tsv, symIdx, symbols, iv, dayCounts, pauseAtRow, 1 + readerRnd.nextInt(3), routedReads
+                                    tsv, symIdx, symbols, iv, dayCounts, pauseAtRow, 1 + readerRnd.nextInt(3), routedReads, null
                             ));
                         }
                     } catch (Throwable th) {
@@ -5431,6 +5514,7 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
             LOG.info().$("LV concurrency symbol recovery soak done: refreshTicks=").$(refreshTicks.get())
                     .$(", firedFaults=").$(firedFaults.get()).$(", refreshFaults=").$(instance.getRefreshFaultCount())
                     .$(", rewindAttempts=").$(rewindAttempts).$(", rewindRefusals=").$(rewindRefusals)
+                    .$(", pinnedLeads=").$(pinnedLeads.get())
                     .$(", routedReads=").$(routedReads.get()).$(", checkedRows=").$(checkedRows.get()).$();
             Assert.assertTrue("mid-drain faults must have fired", firedFaults.get() > 0);
             Assert.assertTrue("recoveries must have tried to take stranded symbol ids back", rewindAttempts > 0);
@@ -5540,7 +5624,7 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                 );
             }
             final Thread driver = newTierSwapRefreshThread(
-                    job, tier, barrier, running, refreshTicks, swapsObserved, inPlacePublishesObserved, errors, CLOCK_ADVANCE_MICROS
+                    job, tier, baseToken, barrier, running, refreshTicks, swapsObserved, inPlacePublishesObserved, errors, CLOCK_ADVANCE_MICROS
             );
 
             final Thread[] readers = new Thread[numReaders];

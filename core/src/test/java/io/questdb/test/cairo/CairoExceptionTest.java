@@ -120,6 +120,22 @@ public class CairoExceptionTest extends AbstractTest {
         Assert.assertFalse("schema mismatch must not be an authorization error", ex.isAuthorizationError());
     }
 
+    // A backfill row past a materialized view's frozen zone is refused until the boundary moves past it, which needs no
+    // user action: the refusal carries a marker of its own, which the protocols answer as one the client retries, and
+    // not the schema-mismatch marker of a refusal that repeats at every replay.
+    @Test
+    public void testManagedZoneRefusalIsNonCriticalAndNotSchemaMismatch() {
+        final CairoException ex = CairoException.managedZoneRefusal();
+        Assert.assertTrue(ex.isManagedZoneRefusal());
+        Assert.assertFalse("a managed-zone refusal must not be a schema mismatch", ex.isSchemaMismatch());
+        Assert.assertFalse("a managed-zone refusal must be non-critical", ex.isCritical());
+        Assert.assertEquals(CairoException.NON_CRITICAL, ex.getErrno());
+        Assert.assertFalse(ex.isAuthorizationError());
+        Assert.assertFalse(ex.isMalformedUtf8());
+        Assert.assertFalse(CairoException.schemaMismatch().isManagedZoneRefusal());
+        Assert.assertFalse(CairoException.nonCritical().isManagedZoneRefusal());
+    }
+
     @Test
     public void testMarkerFlagsAreIndependent() throws Exception {
         CairoException ex = CairoException.schemaMismatch();
@@ -130,6 +146,7 @@ public class CairoExceptionTest extends AbstractTest {
         Assert.assertTrue(ex.isCacheable());
         Assert.assertFalse(ex.isCancellation());
         Assert.assertFalse(ex.isAuthorizationError());
+        Assert.assertFalse(ex.isManagedZoneRefusal());
 
         ex.setCacheable(false);
         Assert.assertFalse(ex.isCacheable());
@@ -140,6 +157,20 @@ public class CairoExceptionTest extends AbstractTest {
         ex.setOutOfMemory(false);
         Assert.assertFalse(ex.isOutOfMemory());
         Assert.assertTrue(ex.isSchemaMismatch());
+
+        // the managed-zone marker is a bit of its own too
+        final CairoException managedZoneRefusal = CairoException.managedZoneRefusal();
+        managedZoneRefusal.setOutOfMemory(true);
+        managedZoneRefusal.setCacheable(true);
+        Assert.assertTrue(managedZoneRefusal.isManagedZoneRefusal());
+        Assert.assertTrue(managedZoneRefusal.isOutOfMemory());
+        Assert.assertTrue(managedZoneRefusal.isCacheable());
+        Assert.assertFalse(managedZoneRefusal.isSchemaMismatch());
+        managedZoneRefusal.setOutOfMemory(false);
+        managedZoneRefusal.setCacheable(false);
+        Assert.assertTrue(managedZoneRefusal.isManagedZoneRefusal());
+        Assert.assertFalse(managedZoneRefusal.isOutOfMemory());
+        Assert.assertFalse(managedZoneRefusal.isCacheable());
 
         invokeClear(ex);
         Assert.assertFalse(ex.isSchemaMismatch());

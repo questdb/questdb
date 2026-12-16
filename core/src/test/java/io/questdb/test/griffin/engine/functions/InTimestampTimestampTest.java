@@ -1440,7 +1440,7 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
 
                     // Primary compile error precedence must stay unchanged when non-deterministic functions are disallowed.
                     try {
-                        execute("CREATE MATERIALIZED VIEW mv_bad AS (SELECT ts, count() FROM t_wal WHERE tm IN '$today#BADCAL' SAMPLE BY 1h)");
+                        execute("CREATE MATERIALIZED VIEW mv_bad AS (SELECT ts, count() cnt FROM t_wal WHERE tm IN '$today#BADCAL' SAMPLE BY 1h)");
                         Assert.fail("expected SqlException");
                     } catch (SqlException expected) {
                         TestUtils.assertContains(expected.getFlyweightMessage(), "Invalid day name: BADCAL");

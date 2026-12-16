@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitFailedException;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.wal.DurabilityTier;
 import io.questdb.cairo.wal.DurableAckRegistry;
@@ -395,7 +396,8 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         this.maxResponseErrorMessageLength = Math.max(0, (int) ((maxResponseContentLength - 100) / 1.5));
         try {
             this.streamingDecoder = new QwpStreamingDecoder(
-                    configuration.getQwpMaxRowsPerTable()
+                    configuration.getQwpMaxRowsPerTable(),
+                    TableUtils.effectiveMaxFileNameLength(engine.getConfiguration().getMaxFileNameLength())
             );
             this.walAppender = new QwpWalAppender(
                     configuration.autoCreateNewColumns(),
@@ -2018,6 +2020,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             return;
         }
         this.highestProcessedSequence = highestProcessedSequence;
+        tudCache.clearCommittedMatViewRows();
     }
 
     public void setNegotiatedVersion(byte negotiatedVersion) {
@@ -2243,6 +2246,13 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                 LOG.error().$('[').$(fd).$("] commit batch error [table=").$(entry.tud.getTableToken())
                         .$(", firstSeq=").$(entry.firstSequence)
                         .$("]: ").$(th).$();
+                if (!hasCommittedMatViewAtOrAfter(i, entry.firstSequence)) {
+                    // Every mat view committed earlier in this batch belongs to frames strictly below
+                    // entry.firstSequence, which onCommitBatchFailed() covers with the cumulative ack
+                    // before sending this error. Only a view that also received rows in frame
+                    // entry.firstSequence or later would be replayed and duplicated on retry.
+                    tudCache.clearCommittedMatViewRows();
+                }
                 rejectCommitError(th);
                 return onCommitBatchFailed(entry);
             }
@@ -2386,6 +2396,16 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         }
     }
 
+    private boolean hasCommittedMatViewAtOrAfter(int committedCount, long failedFirstSequence) {
+        for (int j = 0; j < committedCount; j++) {
+            final CommitBatchEntry committed = commitBatchEntries.getQuick(j);
+            if (committed.tud.getTableToken().isMatView() && committed.frameSequence >= failedFirstSequence) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private boolean isLiveWriteAllowed() {
         // Re-check the LIVE write-refusal state on every message. A QWP ingress connection
         // caches its SecurityContext (and a per-table WAL writer) at handshake time, so a
@@ -2437,14 +2457,14 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             if (e.getErrorCode() != QwpParseException.ErrorCode.DELTA_DICT_GAP) {
                 streamingDecoder.releaseCachedResources();
             }
-            LOG.error().$('[').$(fd).$("] QWP v1 parse error: ").$(e.getFlyweightMessage()).$();
+            LOG.error().$('[').$(fd).$("] QWP v1 parse error: ").$safe(e.getFlyweightMessage()).$();
             reject(statusForParseError(e.getErrorCode()), e.getFlyweightMessage(), fd);
         } else if (th instanceof CommitFailedException e) {
             LOG.error().$('[').$(fd).$("] commit failed: ").$(e.getMessage()).$();
             tudCache.setDistressed();
             rejectCommitError(e.getReason());
         } else if (th instanceof CairoException e) {
-            LOG.error().$('[').$(fd).$("] cairo error: ").$(e.getFlyweightMessage()).$();
+            LOG.error().$('[').$(fd).$("] cairo error: ").$safe(e.getFlyweightMessage()).$();
             rejectCairoError(e);
         } else {
             LOG.critical().$('[').$(fd).$("] unexpected error: ").$(th).$();
@@ -2593,6 +2613,14 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         if (e.isReadOnlyAccessRefusal() && !isStaticReadOnlyInstance()) {
             roleChangeClosePending = true;
             reject(Status.NOT_ACCEPTING_WRITES, errorText, fd);
+            return;
+        }
+        if (e.isManagedZoneRefusal() && tudCache.hasCommittedMatViewRows()) {
+            // Materialized view rows have already committed in this unacked frame or deferred
+            // group. Answering with a retriable WRITE_ERROR would make the client replay from
+            // ackedFsn+1 and store those frozen-zone view rows again on every retry; answer
+            // with a terminal SCHEMA_MISMATCH instead so the sender halts on the first strike.
+            reject(Status.SCHEMA_MISMATCH, errorText, fd);
             return;
         }
         reject(cairoExceptionStatus(e), errorText, fd);

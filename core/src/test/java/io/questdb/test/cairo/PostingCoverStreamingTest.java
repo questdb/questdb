@@ -41,26 +41,53 @@ import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.Arrays;
+
 import static io.questdb.cairo.TableUtils.COLUMN_NAME_TXN_NONE;
 
 public class PostingCoverStreamingTest extends AbstractCairoTest {
     private static final int BATCH_ROWS = 4096;
     private static final int BINARY_SLOT = 3 * Long.BYTES;
+    // The covers' writer indices by slot, -1 for a removed cover: the live covers, then a removed one.
+    private static final int[] COVERS = {1, 2, 3, -1};
+    // Removed covers first, between the live ones and last; the first live cover takes writer index 0.
+    private static final int[] COVERS_AROUND_REMOVED = {-1, 0, -1, 2, 3, -1};
     private static final int FIXED_WORDS = 5;
     private static final int KEY_COUNT = 64;
     private static final int ROW_COUNT = 262_144;
 
     @Test
+    public void testAllCoversRemoved() throws Exception {
+        assertMemoryLeak(() -> checkBatches(SealBudget.UNLIMITED, 0, -1, -1));
+    }
+
+    @Test
     public void testBorrowedBatches() throws Exception {
-        assertMemoryLeak(() -> checkBatches(SealBudget.UNLIMITED));
+        assertMemoryLeak(() -> checkBatches(SealBudget.UNLIMITED, 0, COVERS));
     }
 
     @Test
     public void testLowMemorySeal() throws Exception {
-        assertMemoryLeak(() -> checkBatches(SealBudget.LIMITED));
+        assertMemoryLeak(() -> checkBatches(SealBudget.LIMITED, 0, COVERS));
     }
 
-    private static void checkBatches(SealBudget budget) {
+    @Test
+    public void testRemovedCoversAroundLiveCovers() throws Exception {
+        assertMemoryLeak(() -> checkBatches(SealBudget.UNLIMITED, 1, COVERS_AROUND_REMOVED));
+    }
+
+    @Test
+    public void testRemovedCoversAroundLiveCoversLowMemorySeal() throws Exception {
+        assertMemoryLeak(() -> checkBatches(SealBudget.LIMITED, 1, COVERS_AROUND_REMOVED));
+    }
+
+    /**
+     * Streams the batches through a writer whose cover slots take {@code writerIndices}, seals it halfway and at the
+     * end, and reads every key back. The live covers are a LONG, a LONG256 and a BINARY, in slot order, with the values
+     * {@link #fillBatch} writes. The key column takes writer index {@code keyWriterIndex}.
+     */
+    private static void checkBatches(SealBudget budget, int keyWriterIndex, int... writerIndices) {
+        final int coverCount = writerIndices.length;
         long fixed = 0;
         long binary = 0;
         long aux = 0;
@@ -68,28 +95,49 @@ public class PostingCoverStreamingTest extends AbstractCairoTest {
             fixed = Unsafe.malloc((long) FIXED_WORDS * BATCH_ROWS * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
             binary = Unsafe.malloc((long) BATCH_ROWS * BINARY_SLOT, MemoryTag.NATIVE_DEFAULT);
             aux = Unsafe.malloc((BATCH_ROWS + 1L) * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            long[] liveAddrs = {fixed, fixed + (long) BATCH_ROWS * Long.BYTES, binary};
+            long[] liveAuxAddrs = {0, 0, aux};
+            int[] liveShifts = {3, 5, -1};
+            int[] liveTypes = {ColumnType.LONG, ColumnType.LONG256, ColumnType.BINARY};
+            long[] liveSizes = {(long) BATCH_ROWS * Long.BYTES, 4L * BATCH_ROWS * Long.BYTES, (long) BATCH_ROWS * BINARY_SLOT};
+            long[] liveAuxSizes = {0, 0, (BATCH_ROWS + 1L) * Long.BYTES};
+            int[] liveSlots = new int[liveTypes.length];
+            long[] addrs = new long[coverCount];
+            long[] auxAddrs = new long[coverCount];
+            long[] tops = new long[coverCount];
+            int[] shifts = new int[coverCount];
+            int[] types = new int[coverCount];
+            int[] slots = new int[coverCount];
+            LongList sizes = new LongList();
+            LongList auxSizes = new LongList();
+            int liveCount = 0;
+            for (int c = 0; c < coverCount; c++) {
+                slots[c] = c;
+                if (writerIndices[c] < 0) {
+                    // A removed cover retains its ordinal without a sidecar.
+                    shifts[c] = 3;
+                    types[c] = ColumnType.LONG;
+                    sizes.add(0);
+                    auxSizes.add(0);
+                    continue;
+                }
+                int live = liveCount++;
+                liveSlots[live] = c;
+                addrs[c] = liveAddrs[live];
+                auxAddrs[c] = liveAuxAddrs[live];
+                shifts[c] = liveShifts[live];
+                types[c] = liveTypes[live];
+                sizes.add(liveSizes[live]);
+                auxSizes.add(liveAuxSizes[live]);
+            }
             try (Path path = new Path().of(configuration.getDbRoot())) {
                 int rootLen = path.size();
                 try (PostingIndexWriter writer = new PostingIndexWriter(configuration, path, "stream", COLUMN_NAME_TXN_NONE)) {
                     writer.enableCoverStreaming();
-                    LongList sizes = new LongList();
-                    sizes.add((long) BATCH_ROWS * Long.BYTES);
-                    sizes.add(4L * BATCH_ROWS * Long.BYTES);
-                    sizes.add((long) BATCH_ROWS * BINARY_SLOT);
-                    sizes.add(0); // A removed cover retains its ordinal without a sidecar.
-                    LongList auxSizes = new LongList();
-                    auxSizes.add(0);
-                    auxSizes.add(0);
-                    auxSizes.add((BATCH_ROWS + 1L) * Long.BYTES);
-                    auxSizes.add(0);
                     for (int first = 0; first < ROW_COUNT; first += BATCH_ROWS) {
                         fillBatch(fixed, binary, aux, first);
-                        writer.configureCovering(
-                                new long[]{fixed, fixed + (long) BATCH_ROWS * Long.BYTES, binary, 0},
-                                new long[]{0, 0, aux, 0}, new long[]{first, first, first, first},
-                                new int[]{3, 5, -1, 3}, new int[]{1, 2, 3, -1},
-                                new int[]{ColumnType.LONG, ColumnType.LONG256, ColumnType.BINARY, ColumnType.LONG}, 4, -1
-                        );
+                        Arrays.fill(tops, first);
+                        writer.configureCovering(addrs, auxAddrs, tops, shifts, writerIndices, types, coverCount, -1);
                         writer.setCoveredColumnAddrSizes(sizes, auxSizes);
                         for (int i = 0; i < BATCH_ROWS; i++) {
                             writer.add((first + i) % KEY_COUNT, first + i);
@@ -118,24 +166,32 @@ public class PostingCoverStreamingTest extends AbstractCairoTest {
                     }
                 }
                 GenericRecordMetadata metadata = new GenericRecordMetadata();
-                metadata.add(new TableColumnMetadata("sym", ColumnType.SYMBOL, IndexType.NONE, 0, true, null, 0, false));
-                metadata.add(new TableColumnMetadata("a", ColumnType.LONG, IndexType.NONE, 0, false, null, 1, false));
-                metadata.add(new TableColumnMetadata("b", ColumnType.LONG256, IndexType.NONE, 0, false, null, 2, false));
-                metadata.add(new TableColumnMetadata("bin", ColumnType.BINARY, IndexType.NONE, 0, false, null, 3, false));
+                metadata.add(new TableColumnMetadata("sym", ColumnType.SYMBOL, IndexType.NONE, 0, true, null, keyWriterIndex, false));
+                for (int c = 0; c < coverCount; c++) {
+                    if (writerIndices[c] >= 0) {
+                        metadata.add(new TableColumnMetadata("c" + writerIndices[c], types[c], IndexType.NONE, 0, false, null, writerIndices[c], false));
+                    }
+                }
                 try (ColumnVersionReader versions = new ColumnVersionReader();
                      PostingIndexFwdReader reader = new PostingIndexFwdReader(configuration, path.trimTo(rootLen),
                              "stream", COLUMN_NAME_TXN_NONE, 0, 0, metadata, versions, 0)) {
                     for (int key = 0; key < KEY_COUNT; key++) {
-                        try (CoveringRowCursor cursor = (CoveringRowCursor) reader.getCursor(key, 0, Long.MAX_VALUE, new int[]{0, 1, 2})) {
+                        try (CoveringRowCursor cursor = (CoveringRowCursor) reader.getCursor(key, 0, Long.MAX_VALUE, slots)) {
+                            for (int c = 0; c < coverCount; c++) {
+                                Assert.assertEquals(writerIndices[c] >= 0, cursor.isCoveredAvailable(c));
+                            }
                             for (long row = key; row < ROW_COUNT; row += KEY_COUNT) {
                                 Assert.assertTrue(cursor.hasNext());
                                 Assert.assertEquals(row, cursor.next());
-                                Assert.assertEquals(row % 11 == 0 ? Long.MIN_VALUE : row, cursor.getCoveredLong(0));
-                                Assert.assertEquals(row, cursor.getCoveredLong256_0(1));
-                                Assert.assertEquals(~row, cursor.getCoveredLong256_1(1));
-                                Assert.assertEquals(row * 7, cursor.getCoveredLong256_2(1));
-                                Assert.assertEquals(~(row * 7), cursor.getCoveredLong256_3(1));
-                                BinarySequence value = cursor.getCoveredBin(2);
+                                if (liveCount == 0) {
+                                    continue;
+                                }
+                                Assert.assertEquals(row % 11 == 0 ? Long.MIN_VALUE : row, cursor.getCoveredLong(liveSlots[0]));
+                                Assert.assertEquals(row, cursor.getCoveredLong256_0(liveSlots[1]));
+                                Assert.assertEquals(~row, cursor.getCoveredLong256_1(liveSlots[1]));
+                                Assert.assertEquals(row * 7, cursor.getCoveredLong256_2(liveSlots[1]));
+                                Assert.assertEquals(~(row * 7), cursor.getCoveredLong256_3(liveSlots[1]));
+                                BinarySequence value = cursor.getCoveredBin(liveSlots[2]);
                                 if (row % 17 == 0) {
                                     Assert.assertNull(value);
                                 } else {

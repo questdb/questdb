@@ -380,6 +380,7 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
      */
     @Override
     public void clear() {
+        final ObjList<Function> initializedFunctions = functions;
         pinDecodeBuffers();
         releasePinnedBuffers();
         for (int i = 0, n = bufferPool.size(); i < n; i++) {
@@ -414,6 +415,12 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         adjustedMetadata.clear();
         computedCount = 0;
         outputColumnCount = 0;
+        // The page-frame-backed set-up initializes the projection functions, and every export
+        // clears the materializer before the factory that owns them closes or goes back to the
+        // select cache, so this releases what their init() built.
+        if (initializedFunctions != null) {
+            Function.cursorClosed(initializedFunctions);
+        }
     }
 
     @Override

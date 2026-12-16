@@ -57,7 +57,6 @@ import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.std.TestFilesFacadeImpl;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
@@ -196,7 +195,7 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
     // Fails a test during which a WAL apply suspended a table, which would leave the oracles comparing
     // a frozen base or view table.
     @Rule
-    public final WalApplySuspensionRule walApplySuspensionRule = new WalApplySuspensionRule();
+    public final WalApplySuspensionRule walApplySuspensionRule = new WalApplySuspensionRule(() -> engine);
     private final LiveViewRouteCoverage coverage = new LiveViewRouteCoverage();
     private final FaultLedger ledger = new FaultLedger();
     private final ObjList<String> runKeys = new ObjList<>();
@@ -423,9 +422,7 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
 
     @Test
     public void testRunsUnderTheWalApplySuspensionRule() {
-        final LogCapture capture = walApplySuspensionRule.getCapture();
-        Assert.assertNotNull("the rule must wrap every test of the class", capture);
-        Assert.assertTrue("the rule's capture must hold the console log interceptor", capture.isInstalled());
+        Assert.assertTrue("the rule must wrap every test of the class", WalApplySuspensionRule.isInstalledOn(engine));
     }
 
     @Test
@@ -1877,7 +1874,7 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
                 drainWalQueue();
                 driveRefreshToQuiescence(job);
                 Assert.assertEquals("the head-miss rebuild repairs the late row", headMissRepairsBefore + 1, countHeadMissRepairs(job));
-                Assert.assertEquals("and retires the timeline ahead of its commit", resetsBefore + 1, instance.getCheckpointTimelineResets());
+                Assert.assertEquals("and retires the timeline after its commit", resetsBefore + 1, instance.getCheckpointTimelineResets());
                 Assert.assertTrue("which the lock keeps", timelineLock.getRefusedTimelineUnlinks() > 0);
                 if (retireFault == KEPT_TIMELINE_FAULT_LOCK_AND_CHECK) {
                     Assert.assertEquals("and whose check of _timeline after the unlink fails", 1, timelineLock.disarmTheCheck());
@@ -1886,9 +1883,15 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
                 assertTimelineKept(instance, keptGeneration, "the late row below every row");
                 try (Path dir = checkpointsDir(instance)) {
                     Assert.assertEquals(
-                            "the retire wrote the marker beside the file, naming no generation",
-                            Numbers.LONG_NULL,
+                            "the retire kept the pre-commit marker beside the file, naming the kept generation",
+                            keptGeneration,
                             LiveViewCheckpointRepairMarker.readBaseGeneration(configuration, dir)
+                    );
+                    final long markerLvSeqTxn = LiveViewCheckpointRepairMarker.readLvSeqTxn(configuration, dir);
+                    Assert.assertNotEquals("recording the view's seqTxn before the replacement commit", Numbers.LONG_NULL, markerLvSeqTxn);
+                    Assert.assertTrue(
+                            "which the replacement committed past",
+                            markerLvSeqTxn < engine.getTableSequencerAPI().lastTxn(instance.getLiveViewToken())
                     );
                 }
                 assertView(shape.oracleSql, shape.orderBy, "after the late row below every row");

@@ -44,6 +44,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointTimelineReader;
 import io.questdb.cairo.lv.LiveViewCheckpointWindowRoot;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineStoreReader;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineStoreWriter;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewFunctionSnapshot;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
@@ -66,7 +67,6 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.Path;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -591,17 +591,16 @@ public class LiveViewCheckpointTimelineSealTest extends AbstractLiveViewTest {
                         LiveViewCheckpointLayout.RETIREMENT_QUEUE_FILE_NAME,
                         2
                 );
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     appendAndRefresh(job, 30, 3);
-                    capture.drain();
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
                 fault.disarm();
                 Assert.assertEquals(LiveViewCheckpointLayout.RETIREMENT_QUEUE_TMP_FILE_NAME, fault.getFailedFile());
-                capture.assertLogged("could not sweep live view checkpoint segments [view=lv");
+                events.assertLogged(LiveViewEvent.SEGMENT_SWEEP_FAILED, "[view=lv");
                 Assert.assertEquals("the sweep's fault must not fail the seal", 0, instance.getCheckpointSealFailures());
                 Assert.assertEquals("the seal ahead of the sweep must publish", generation + 1, durableGeneration(instance));
                 assertNoRefreshFaults("lv");

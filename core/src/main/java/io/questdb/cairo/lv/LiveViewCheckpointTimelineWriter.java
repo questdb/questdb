@@ -50,7 +50,7 @@ import java.io.Closeable;
  *     one position, so every node keeps its entry count, and only the at most two
  *     leaves holding the last two positions and their spines are copied.</li>
  *     <li>{@link #splice} re-versions a set of existing entries in place (same
- *     keys, new root/positions - the out-of-order repair of {@code [C, H)}). It
+ *     keys, new root/positions - the out-of-order repair of {@code [R, H)}). It
  *     copies only the leaves holding the affected keys and their ancestor
  *     spine, reusing the prefix and suffix subtrees. Keys are preserved, so no
  *     node splits or merges.</li>

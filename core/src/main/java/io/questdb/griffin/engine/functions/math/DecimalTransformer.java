@@ -25,6 +25,9 @@
 package io.questdb.griffin.engine.functions.math;
 
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimal64;
@@ -47,12 +50,44 @@ public interface DecimalTransformer extends QuietCloseable {
     }
 
     /**
+     * Passes {@link io.questdb.cairo.sql.Function#cursorClosed()} on to the functions this
+     * transformer reads its parameters from. The function that applies the transformer calls it
+     * from its own cursorClosed().
+     */
+    default void cursorClosed() {
+    }
+
+    /**
      * Returns the name of this transformer, typically used for function naming
      * and error reporting.
      *
      * @return the transformer name
      */
     String getName();
+
+    /**
+     * Passes {@link io.questdb.cairo.sql.Function#init(SymbolTableSource, SqlExecutionContext)}
+     * on to the functions this transformer reads its parameters from. The function that applies
+     * the transformer calls it from its own init().
+     */
+    default void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+    }
+
+    /**
+     * Returns true when every parameter of this transformer is a constant. The function that
+     * applies the transformer is a constant only when its value and these parameters are.
+     */
+    default boolean isConstant() {
+        return true;
+    }
+
+    /**
+     * Passes {@link io.questdb.cairo.sql.Function#toTop()} on to the functions this transformer
+     * reads its parameters from. The function that applies the transformer calls it from its own
+     * toTop().
+     */
+    default void toTop() {
+    }
 
     /**
      * Transforms a 128-bit decimal value in place.

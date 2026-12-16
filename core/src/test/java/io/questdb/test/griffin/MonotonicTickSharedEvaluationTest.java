@@ -236,8 +236,8 @@ public class MonotonicTickSharedEvaluationTest extends AbstractCairoTest {
             // Disallowed non-deterministic materialized view compile.
             createMicrosTable("t_fail_wal", true);
             assertExceptionNoLeakCheck(
-                    "CREATE MATERIALIZED VIEW mv_bad AS (SELECT ts, count() FROM t_fail_wal WHERE dateadd('M', 1, ts) IN '$today' SAMPLE BY 1h)",
-                    100,
+                    "CREATE MATERIALIZED VIEW mv_bad AS (SELECT ts, count() cnt FROM t_fail_wal WHERE dateadd('M', 1, ts) IN '$today' SAMPLE BY 1h)",
+                    104,
                     "non-deterministic function cannot be used in materialized view: $today"
             );
 

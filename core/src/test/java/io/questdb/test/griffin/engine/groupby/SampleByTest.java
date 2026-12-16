@@ -8266,6 +8266,135 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByFirstLastNullFilterAbsentColumnAndColumnTop() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_SAMPLEBY_PAGE_SIZE, 16);
+        assertMemoryLeak(() -> {
+            // Partition 2024-01-01 predates column s (IndexFwdNullReader, > 16 buckets to exercise STATE_OUT_BUFFER_FULL).
+            execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t
+                    SELECT x, dateadd('h', (x - 1)::int, '2024-01-01'::timestamp)
+                    FROM long_sequence(20)
+                    """);
+            // Partition 2024-01-02 starts before s is added (columnTop = 3), then gets 'a', NULL, 'a'.
+            execute("""
+                    INSERT INTO t
+                    SELECT 100 + x, dateadd('h', (x - 1)::int, '2024-01-02'::timestamp)
+                    FROM long_sequence(3)
+                    """);
+            execute("ALTER TABLE t ADD COLUMN s SYMBOL INDEX");
+            execute("""
+                    INSERT INTO t VALUES
+                    (104, '2024-01-02T03:00:00', 'a'),
+                    (105, '2024-01-02T04:00:00', NULL),
+                    (106, '2024-01-02T05:00:00', 'a')
+                    """);
+            // Partition 2024-01-03 has zero NULLs.
+            execute("""
+                    INSERT INTO t VALUES
+                    (201, '2024-01-03T00:00:00', 'a'),
+                    (202, '2024-01-03T01:00:00', 'b')
+                    """);
+            // Partition 2024-01-04 has NULL followed by trailing non-nulls.
+            execute("""
+                    INSERT INTO t VALUES
+                    (301, '2024-01-04T00:00:00', NULL),
+                    (302, '2024-01-04T01:00:00', 'a'),
+                    (303, '2024-01-04T02:00:00', 'b')
+                    """);
+
+            final String expected = """
+                    ts\tfirst\tlast
+                    2024-01-01T00:00:00.000000Z\t1\t1
+                    2024-01-01T01:00:00.000000Z\t2\t2
+                    2024-01-01T02:00:00.000000Z\t3\t3
+                    2024-01-01T03:00:00.000000Z\t4\t4
+                    2024-01-01T04:00:00.000000Z\t5\t5
+                    2024-01-01T05:00:00.000000Z\t6\t6
+                    2024-01-01T06:00:00.000000Z\t7\t7
+                    2024-01-01T07:00:00.000000Z\t8\t8
+                    2024-01-01T08:00:00.000000Z\t9\t9
+                    2024-01-01T09:00:00.000000Z\t10\t10
+                    2024-01-01T10:00:00.000000Z\t11\t11
+                    2024-01-01T11:00:00.000000Z\t12\t12
+                    2024-01-01T12:00:00.000000Z\t13\t13
+                    2024-01-01T13:00:00.000000Z\t14\t14
+                    2024-01-01T14:00:00.000000Z\t15\t15
+                    2024-01-01T15:00:00.000000Z\t16\t16
+                    2024-01-01T16:00:00.000000Z\t17\t17
+                    2024-01-01T17:00:00.000000Z\t18\t18
+                    2024-01-01T18:00:00.000000Z\t19\t19
+                    2024-01-01T19:00:00.000000Z\t20\t20
+                    2024-01-02T00:00:00.000000Z\t101\t101
+                    2024-01-02T01:00:00.000000Z\t102\t102
+                    2024-01-02T02:00:00.000000Z\t103\t103
+                    2024-01-02T04:00:00.000000Z\t105\t105
+                    2024-01-04T00:00:00.000000Z\t301\t301
+                    """;
+            final String query = "SELECT ts, first(x), last(x) FROM t WHERE s = NULL SAMPLE BY 1h ALIGN TO FIRST OBSERVATION";
+            assertQuery(query)
+                    .withPlanContaining("SampleByFirstLast")
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns(expected);
+
+            // Convert 2024-01-01 (absent column), 2024-01-02 (single row group crossing columnTop), and 2024-01-03 (0 NULLs) to Parquet.
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01', '2024-01-02', '2024-01-03'");
+            assertQuery(query)
+                    .withPlanContaining("SampleByFirstLast")
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns(expected);
+
+            // Non-null filter must still skip the column-absent partition and return only 'a'.
+            assertQuery("SELECT ts, first(x), last(x) FROM t WHERE s = 'a' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION")
+                    .withPlanContaining("SampleByFirstLast")
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tfirst\tlast
+                            2024-01-02T03:00:00.000000Z\t104\t104
+                            2024-01-02T05:00:00.000000Z\t106\t106
+                            2024-01-03T00:00:00.000000Z\t201\t201
+                            2024-01-04T01:00:00.000000Z\t302\t302
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleByFirstLastParquetKeyInLaterRowGroups() throws Exception {
+        // A parquet partition decodes one row group per page frame, and the index frame of a page frame does not stop
+        // at its last row: over the row groups before the key's first row, it holds hits of later row groups only.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 10);
+        assertMemoryLeak(() -> {
+            // 'b' on the even x past 60, rows 61, 63, ..., 99, and 'a' on the rest. With 4 hits in each index value
+            // block, the row group of rows 60 to 69 also meets an index frame whose hits, 77 to 83, are all past it.
+            execute("CREATE TABLE t (x LONG, s SYMBOL INDEX CAPACITY 4, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t
+                    SELECT x, CASE WHEN x > 60 AND x % 2 = 0 THEN 'b' ELSE 'a' END, dateadd('m', ((x - 1) * 10)::int, '2024-01-01'::timestamp)
+                    FROM long_sequence(100)
+                    """);
+            execute("INSERT INTO t VALUES (1000, 'a', '2024-01-02')");
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            assertQuery("SELECT ts, first(x), last(x) FROM t WHERE s = 'b' SAMPLE BY 1h ALIGN TO FIRST OBSERVATION")
+                    .withPlanContaining("SampleByFirstLast")
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tfirst\tlast
+                            2024-01-01T10:10:00.000000Z\t62\t66
+                            2024-01-01T11:10:00.000000Z\t68\t72
+                            2024-01-01T12:10:00.000000Z\t74\t78
+                            2024-01-01T13:10:00.000000Z\t80\t84
+                            2024-01-01T14:10:00.000000Z\t86\t90
+                            2024-01-01T15:10:00.000000Z\t92\t96
+                            2024-01-01T16:10:00.000000Z\t98\t100
+                            """);
+        });
+    }
+
+    @Test
     public void testSampleByFirstLastRecordCursorFactoryInvalidColumns() {
         try {
             GenericRecordMetadata groupByMeta = new GenericRecordMetadata();

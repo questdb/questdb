@@ -30,6 +30,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.lv.LiveViewCheckpointLayout;
 import io.questdb.cairo.lv.LiveViewCheckpointRecoveryPhase;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInMemoryTier;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
@@ -37,7 +38,6 @@ import io.questdb.cairo.wal.WalWriter;
 import io.questdb.std.Numbers;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.After;
@@ -48,7 +48,6 @@ import org.junit.Test;
 
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.regex.Pattern;
 
 /**
  * Coverage for the read-only-gate arm of {@code LiveViewRefreshJob.handleRefreshFailure}: an
@@ -65,11 +64,7 @@ public class LiveViewReadOnlyRefusalTest extends AbstractLiveViewTest {
     // The gate's restore declines for a view with no timeline, and it falls back to the rebuild.
     private static final String GATE_ABSENT_TIMELINE_REBUILD_LINE = "live view cannot restore its runtime from the checkpoint timeline, "
             + "rebuilding from the applied base [view=lv, cause=mid-drain refresh failure, reason=timeline is absent]";
-    private static final String REFUSAL_LINE = "live view refresh refused by read-only gate, retrying later [view=lv";
-    // The line the restart's applied-base rebuild logs when it hands a fault a retry may get past
-    // to handleRefreshFailure instead of invalidating the view.
-    private static final String RESTART_REBUILD_RETRY_LINE = "live view restart rebuild hit a retryable fault, retrying [view=lv";
-    private static final String RESTORE_LINE = "live view restored its runtime from the checkpoint timeline [view=lv, cause=mid-drain refresh failure";
+    private static final String RESTORE_LINE = "[view=lv, cause=mid-drain refresh failure";
     private static final String SIX_ROWS_OUTPUT = """
             created_at\taccount_id\tcumulative_sum
             2026-01-01T09:00:00.000000Z\tacct-1\t1.0
@@ -79,7 +74,7 @@ public class LiveViewReadOnlyRefusalTest extends AbstractLiveViewTest {
             2026-01-01T09:00:40.000000Z\tacct-1\t122.0
             2026-01-01T09:00:50.000000Z\tacct-2\t47.0
             """;
-    private static final LogCapture capture = new LogCapture();
+    private static final LiveViewEventRecorder events = new LiveViewEventRecorder();
     private static final AtomicBoolean isLiveViewWalWriterRefused = new AtomicBoolean();
     // The view's window-state debt as the first refusal found it.
     private static final AtomicBoolean isWindowStateDirtyAtFirstRefusal = new AtomicBoolean();
@@ -108,7 +103,7 @@ public class LiveViewReadOnlyRefusalTest extends AbstractLiveViewTest {
     @After
     public void resetRefusalAndClock() {
         isLiveViewWalWriterRefused.set(false);
-        capture.stop();
+        events.stop();
         setCurrentMicros(-1);
     }
 
@@ -120,7 +115,7 @@ public class LiveViewReadOnlyRefusalTest extends AbstractLiveViewTest {
         // One logical boundary per commit, so the view has a timeline for the restart case to remove.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         setCurrentMicros(0);
-        capture.start();
+        events.start();
     }
 
     @Test
@@ -170,9 +165,8 @@ public class LiveViewReadOnlyRefusalTest extends AbstractLiveViewTest {
                             instance.getRefreshedUpToSeqTxn()
                     );
                     assertRefusalNeitherInvalidatesNorCharges(instance);
-                    capture.drain();
-                    capture.assertLogged("live view in-mem tier stalled, both slots pinned [view=lv");
-                    capture.assertLogged(REFUSAL_LINE);
+                    events.assertLogged(LiveViewEvent.IN_MEM_TIER_STALLED, "[view=lv");
+                    events.assertLogged(LiveViewEvent.REFRESH_REFUSED_READ_ONLY, "[view=lv");
                     isDebtCarried = instance.isWindowStateDirty();
                 } finally {
                     if (pinB != -1) {
@@ -193,9 +187,8 @@ public class LiveViewReadOnlyRefusalTest extends AbstractLiveViewTest {
                         instance.getLastProcessedSeqTxn()
                 );
                 assertRefusalNeitherInvalidatesNorCharges(instance);
-                capture.drain();
-                capture.assertLogged(RESTORE_LINE);
-                capture.assertNotLogged("live view refresh failed");
+                events.assertLogged(LiveViewEvent.RUNTIME_RESTORED, RESTORE_LINE);
+                events.assertNotLogged(LiveViewEvent.REFRESH_FAILED_RECOVERY_ADVANCED, LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, LiveViewEvent.REFRESH_FAILED);
             }
         });
     }
@@ -231,14 +224,12 @@ public class LiveViewReadOnlyRefusalTest extends AbstractLiveViewTest {
                 // which this case leaves alone; whatever it does, it must neither invalidate nor charge.
                 job.run();
                 assertRefusalNeitherInvalidatesNorCharges(instance);
-                capture.drain();
-                capture.assertLogged(REFUSAL_LINE);
-                capture.assertNotLogged("live view refresh failed");
-                capture.assertNotLogged("live view refresh budget exhausted");
+                events.assertLogged(LiveViewEvent.REFRESH_REFUSED_READ_ONLY, "[view=lv");
+                events.assertNotLogged(LiveViewEvent.REFRESH_FAILED_RECOVERY_ADVANCED, LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, LiveViewEvent.REFRESH_FAILED);
+                events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_SEED_RESUME, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_REFUSED_RESTORE, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_FAILED_RESTORE);
 
                 // The refusal stops; the next driven turn's gate settles the carried debt.
-                capture.drain();
-                final int restoresBeforeLift = capture.countOccurrences(RESTORE_LINE);
+                final int restoresBeforeLift = events.count(LiveViewEvent.RUNTIME_RESTORED, RESTORE_LINE);
                 isLiveViewWalWriterRefused.set(false);
                 driveRefreshToQuiescence(job);
                 Assert.assertEquals(
@@ -248,10 +239,9 @@ public class LiveViewReadOnlyRefusalTest extends AbstractLiveViewTest {
                 assertRefusalNeitherInvalidatesNorCharges(instance);
                 Assert.assertFalse(instance.isWindowStateDirty());
                 assertViewMatchesRecompute();
-                capture.drain();
                 Assert.assertTrue(
                         "a gate must restore the runtime once the refusal stops",
-                        capture.countOccurrences(RESTORE_LINE) > restoresBeforeLift
+                        events.count(LiveViewEvent.RUNTIME_RESTORED, RESTORE_LINE) > restoresBeforeLift
                 );
 
                 // The runtime has its running totals after the refusal: a cold one would answer this
@@ -261,8 +251,7 @@ public class LiveViewReadOnlyRefusalTest extends AbstractLiveViewTest {
                 assertViewRows(SIX_ROWS_OUTPUT);
             }
             assertRefusalNeitherInvalidatesNorCharges(instance);
-            capture.drain();
-            capture.assertNotLogged("live view refresh failed");
+            events.assertNotLogged(LiveViewEvent.REFRESH_FAILED_RECOVERY_ADVANCED, LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, LiveViewEvent.REFRESH_FAILED);
         });
     }
 
@@ -304,12 +293,11 @@ public class LiveViewReadOnlyRefusalTest extends AbstractLiveViewTest {
                 );
                 // The refused rebuild never got a writer, so the durable output stands as it was.
                 assertViewMatchesRecompute();
-                capture.drain();
-                capture.assertLogged(REFUSAL_LINE);
-                capture.assertOnlyOnce(Pattern.quote(RESTART_REBUILD_RETRY_LINE));
-                capture.assertNotLogged("live view restart applied-base rebuild failed [view=");
-                capture.assertNotLogged("live view refresh failed");
-                capture.assertNotLogged("live view refresh budget exhausted");
+                events.assertLogged(LiveViewEvent.REFRESH_REFUSED_READ_ONLY, "[view=lv");
+                events.assertOnlyOnce(LiveViewEvent.RESTART_REBUILD_RETRYING);
+                events.assertNotLogged(LiveViewEvent.RESTART_REBUILD_FAILED);
+                events.assertNotLogged(LiveViewEvent.REFRESH_FAILED_RECOVERY_ADVANCED, LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, LiveViewEvent.REFRESH_FAILED);
+                events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_SEED_RESUME, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_REFUSED_RESTORE, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_FAILED_RESTORE);
 
                 // A commit while the refusal holds. Its notification drives the turn whose gate owes the
                 // rebuild, and the gate's rebuild meets the same refusal. Driven one pass at a time: how
@@ -337,14 +325,13 @@ public class LiveViewReadOnlyRefusalTest extends AbstractLiveViewTest {
                         instance.getLastProcessedSeqTxn()
                 );
                 assertViewMatchesRecompute();
-                capture.drain();
                 // Once for the refused commit turn, once for the converging drive.
                 Assert.assertEquals(
                         "the converging drive must have taken the gate's absent-timeline rebuild",
                         2,
-                        capture.countOccurrences(GATE_ABSENT_TIMELINE_REBUILD_LINE)
+                        events.count(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, GATE_ABSENT_TIMELINE_REBUILD_LINE)
                 );
-                capture.assertNotLogged("live view refresh failed");
+                events.assertNotLogged(LiveViewEvent.REFRESH_FAILED_RECOVERY_ADVANCED, LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, LiveViewEvent.REFRESH_FAILED);
 
                 // The rebuilt runtime keeps the running totals: a cold one would answer this row's own
                 // amount.

@@ -91,6 +91,8 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
     // Per-query native memory tracker captured from SqlExecutionContext on init.
     // Null when no per-query limit applies. Workers and operator code feed it to
     // tracker-aware Unsafe overloads to charge allocations to the active workload.
+    // True from init() until clear() releases what the functions' init() built
+    private boolean isFunctionsInitialized;
     private MemoryTracker memoryTracker;
     // Initialized lazily.
     private DirectLongLongSortedList ownerLongTopKList;
@@ -255,8 +257,19 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
         Misc.clearObjList(perWorkerLongTopKLists);
         Misc.free(ownerBatchList);
         Misc.freeObjListAndKeepObjects(perWorkerBatchLists);
-        filterCtx.clear();
         memoryTracker = null;
+        Throwable cleanupFailure = null;
+        if (isFunctionsInitialized) {
+            isFunctionsInitialized = false;
+            // The page frame sequence clears the atom only once no task runs, so no worker still
+            // reads a function copy here.
+            cleanupFailure = Function.cursorClosedBestEffort(null, ownerKeyFunctions);
+            cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, ownerGroupByFunctions);
+            cleanupFailure = PerWorkerFunctionList.cursorClosedEachBestEffort(cleanupFailure, perWorkerKeyFunctions);
+            cleanupFailure = PerWorkerFunctionList.cursorClosedEachBestEffort(cleanupFailure, perWorkerGroupByFunctions);
+        }
+        cleanupFailure = Misc.clearBestEffort(cleanupFailure, filterCtx);
+        CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 
     @Override
@@ -430,6 +443,9 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
         memoryTracker = executionContext.getMemoryTracker();
         filterCtx.initFilters(symbolTableSource, executionContext);
 
+        // set before the calls, so the next clear() also releases the functions that a failed init()
+        // left initialized
+        isFunctionsInitialized = true;
         if (ownerKeyFunctions != null) {
             Function.init(ownerKeyFunctions, symbolTableSource, executionContext, null);
         }

@@ -32,6 +32,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointLayout;
 import io.questdb.cairo.lv.LiveViewCheckpointRecoveryPhase;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairMarker;
 import io.questdb.cairo.lv.LiveViewCheckpointSuperblock;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRebuildRestatementGuard;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
@@ -44,7 +45,6 @@ import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.std.TestFilesFacadeImpl;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -94,19 +94,16 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
             + "rebuilding from the applied base [view=lv, cause=mid-drain refresh failure, "
             + "reason=timeline predates the supported checkpoint format]";
     private static final int OLDER_FORMAT_VERSION = LiveViewCheckpointSuperblock.SLOT_FORMAT_VERSION - 1;
-    // The line the restart's applied-base rebuild logs when it hands a fault a retry may get past
-    // to the flush-retry budget instead of invalidating the view.
-    private static final String RESTART_REBUILD_RETRY_LINE = "live view restart rebuild hit a retryable fault, retrying [view=lv";
     private static final String ROW_AFTER_THE_UPGRADE = "('2026-01-03T10:00:00.000000Z', 'acct-1', 64.0)";
     private static final String ROW_AFTER_THE_UPGRADE_OUTPUT = "2026-01-03T10:00:00.000000Z\tacct-1\t80.0\t2\n";
     private static final String UPGRADE_CAUSE = "timeline format upgrade";
     private static final String VIEW_ROWS_QUERY = "SELECT created_at, account_id, cumulative_sum, cumulative_count FROM lv";
-    private static final LogCapture capture = new LogCapture();
+    private static final LiveViewEventRecorder events = new LiveViewEventRecorder();
     private final UpgradeFault fault = new UpgradeFault();
 
     @After
     public void resetClock() {
-        capture.stop();
+        events.stop();
         setCurrentMicros(-1);
     }
 
@@ -115,7 +112,7 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
         // One logical boundary per commit, so every flush seals and a case can count seals.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
         setCurrentMicros(0);
-        capture.start();
+        events.start();
     }
 
     @Test
@@ -161,10 +158,9 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 drainJob(job);
             }
-            capture.drain();
-            capture.assertLogged("live view restart rebuilding from applied base [view=lv, cause=" + UPGRADE_CAUSE);
-            capture.assertLogged("live view refresh cancelled [view=lv");
-            capture.assertNotLogged("live view restart applied-base rebuild failed");
+            events.assertLogged(LiveViewEvent.RESTART_REBUILD, "[view=lv, cause=" + UPGRADE_CAUSE);
+            events.assertLogged(LiveViewEvent.REFRESH_CANCELLED, "[view=lv");
+            events.assertNotLogged(LiveViewEvent.RESTART_REBUILD_FAILED);
             Assert.assertFalse("a cancelled rebuild must not invalidate the view", instance.isInvalid());
             Assert.assertFalse(instance.hasPendingInvalidationReason());
             Assert.assertEquals(
@@ -206,8 +202,7 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
                         "no marker stands beside it",
                         new File(checkpointsRootByDirName(), LiveViewCheckpointLayout.REPAIRING_MARKER_FILE_NAME).exists()
                 );
-                capture.drain();
-                capture.assertLogged("live view could not retire its older-format checkpoint timeline, the upgrade stays pending [view=lv]");
+                events.assertLogged(LiveViewEvent.OLDER_FORMAT_TIMELINE_RETIRE_FAILED, "[view=lv]");
                 assertViewRows(ALL_ROWS);
                 assertNoRefreshFaults("lv");
 
@@ -230,10 +225,9 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
             final LiveViewRebuildRestatementGuard guard = drive();
             Assert.assertTrue(fault.hasTimelineRemoveFired());
             final LiveViewInstance instance = instance("lv");
-            capture.drain();
-            capture.assertLogged("live view could not retire its older-format checkpoint timeline, the upgrade stays pending [view=lv]");
+            events.assertLogged(LiveViewEvent.OLDER_FORMAT_TIMELINE_RETIRE_FAILED, "[view=lv]");
             // The rebuild's own seal met the older superblock and refused, once.
-            capture.assertOnlyOnce(Pattern.quote("could not write live view head checkpoint [view=lv"));
+            events.assertOnlyOnce(LiveViewEvent.HEAD_CHECKPOINT_WRITE_FAILED);
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_FORMAT_UPGRADE, guard.getAbstention());
             Assert.assertEquals("upgrade_rebuild", LiveViewCheckpointRecoveryPhase.routeName(instance.getCheckpointRestoreRoute()));
             Assert.assertTrue("the older superblock survived, so the upgrade is still owed", instance.isCheckpointUpgradeRebuildPending());
@@ -247,14 +241,13 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
             // redundant rebuild over the output the first one committed: same rows, and the older
             // directory goes this time.
             shutdown();
-            capture.start();
+            events.start();
             final LiveViewRebuildRestatementGuard second = restart();
-            capture.drain();
-            capture.assertLogged("live view checkpoint timeline was written by an older format, rebuilding from base [view=");
+            events.assertLogged(LiveViewEvent.STARTUP_TIMELINE_OLDER_FORMAT_REBUILDING);
             assertUpgradeRebuilt("lv");
             Assert.assertEquals(1, instance("lv").getCheckpointRebuildAttempts());
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_FORMAT_UPGRADE, second.getAbstention());
-            capture.assertNotLogged("could not write live view head checkpoint");
+            events.assertNotLogged(LiveViewEvent.HEAD_CHECKPOINT_WRITE_FAILED);
             assertViewRows(ALL_ROWS);
             Assert.assertEquals(LiveViewCheckpointSuperblock.SLOT_FORMAT_VERSION, readSuperblockFormatVersion(checkpointsRootByDirName()));
             assertNoRefreshFaults("lv");
@@ -344,8 +337,7 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
                             view_status\tcheckpoint_recovery_phase
                             invalid\trebuild_blocked
                             """);
-            capture.drain();
-            capture.assertNotLogged("live view upgrade rebuild restates rows the view retained");
+            events.assertNotLogged(LiveViewEvent.UPGRADE_REBUILD_RESTATES_ROWS);
             assertViewRows(ALL_ROWS);
         });
     }
@@ -364,10 +356,8 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
             fault.armSchemaChange(engine.verifyTableName("lv").getDirName());
             final LiveViewRebuildRestatementGuard guard = drive();
             Assert.assertTrue("the schema change never landed inside the restart", fault.hasSchemaChangeFired());
-            capture.drain();
-            capture.assertLogged("live view cannot restore its runtime from the checkpoint timeline, rebuilding from the applied base "
-                    + "[view=lv, cause=base table metadata change, reason=timeline predates the supported checkpoint format]");
-            capture.assertNotLogged("live view restart applied-base rebuild failed");
+            events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, "[view=lv, cause=base table metadata change, reason=timeline predates the supported checkpoint format]");
+            events.assertNotLogged(LiveViewEvent.RESTART_REBUILD_FAILED);
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_FORMAT_UPGRADE, guard.getAbstention());
 
             final LiveViewInstance instance = instance("lv");
@@ -408,8 +398,7 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
                 drainJob(job);
             }
             Assert.assertTrue("the rebuild's scan must have been failed", fault.hasAppliedScanFired());
-            capture.drain();
-            capture.assertLogged("live view restart applied-base rebuild failed [view=lv");
+            events.assertLogged(LiveViewEvent.RESTART_REBUILD_FAILED, "[view=lv");
             final LiveViewInstance instance = instance("lv");
             Assert.assertTrue(instance.isInvalid());
             Assert.assertEquals("blocked", LiveViewCheckpointRecoveryPhase.routeName(instance.getCheckpointRestoreRoute()));
@@ -491,13 +480,12 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
             );
             // The rebuild the spent budget takes is still the upgrade's: guard stood down.
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_FORMAT_UPGRADE, guard.getAbstention());
-            capture.drain();
-            capture.assertOnlyOnce(Pattern.quote(RESTART_REBUILD_RETRY_LINE));
-            Assert.assertEquals(2, capture.countOccurrences(GATE_UPGRADE_REBUILD_LINE));
-            Assert.assertEquals(2, capture.countOccurrences("live view window-state recompute failed [view=lv, cause=mid-drain refresh failure"));
-            capture.assertLogged("live view refresh budget exhausted retrying a failed restore, rebuilding from the applied base [view=lv");
-            capture.assertLogged("live view window-state recompute failed [view=lv, cause=timeline restore failed");
-            capture.assertNotLogged("live view restart applied-base rebuild failed [view=");
+            events.assertOnlyOnce(LiveViewEvent.RESTART_REBUILD_RETRYING);
+            Assert.assertEquals(2, events.count(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, GATE_UPGRADE_REBUILD_LINE));
+            Assert.assertEquals(2, events.count(LiveViewEvent.WINDOW_STATE_RECOMPUTE_FAILED, "[view=lv, cause=mid-drain refresh failure"));
+            events.assertLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_FAILED_RESTORE, "[view=lv");
+            events.assertLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTE_FAILED, "[view=lv, cause=timeline restore failed");
+            events.assertNotLogged(LiveViewEvent.RESTART_REBUILD_FAILED);
             // Nothing committed, so the rows are the ones the view had, beside the older superblock.
             assertViewRows(ALL_ROWS);
             Assert.assertTrue("no rebuild committed, so the upgrade is still owed", instance.isCheckpointUpgradeRebuildPending());
@@ -540,15 +528,14 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
             Assert.assertEquals("the one scan fault is the one refresh fault", 1, instance.getRefreshFaultCount());
             assertViewRows(ALL_ROWS);
             assertRecoveryReport("active\tupgrade_rebuild_pending\t" + upgradeReason + "\t\n");
-            capture.drain();
-            capture.assertLogged("live view restart rebuilding from applied base [view=lv, cause=" + UPGRADE_CAUSE);
-            capture.assertOnlyOnce(Pattern.quote(RESTART_REBUILD_RETRY_LINE));
-            capture.assertNotLogged("live view restart applied-base rebuild failed [view=");
+            events.assertLogged(LiveViewEvent.RESTART_REBUILD, "[view=lv, cause=" + UPGRADE_CAUSE);
+            events.assertOnlyOnce(LiveViewEvent.RESTART_REBUILD_RETRYING);
+            events.assertNotLogged(LiveViewEvent.RESTART_REBUILD_FAILED);
             // The fault came before the rebuild owed the window state, so the faulted turn charged it
             // rather than recover in place.
-            capture.assertLogged("live view refresh failed [view=lv, retryCount=1");
-            capture.assertNotLogged("live view refresh failed, window state recovered");
-            capture.assertNotLogged(GATE_UPGRADE_REBUILD_LINE);
+            events.assertLogged(LiveViewEvent.REFRESH_FAILED, "[view=lv, retryCount=1");
+            events.assertNotLogged(LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED);
+            events.assertNotLogged(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, GATE_UPGRADE_REBUILD_LINE);
 
             // The commit's turn runs the gate, whose rebuild is still the upgrade's: guard stood down,
             // older directory retired. The rebuild pins the base's applied head, so it consumes the
@@ -568,9 +555,8 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
             Assert.assertEquals(0, instance.getFlushRetryCount());
             assertViewRows(ALL_ROWS + ROW_AFTER_THE_UPGRADE_OUTPUT);
             assertRecoveryReport("active\t\t\t\n");
-            capture.drain();
-            capture.assertOnlyOnce(Pattern.quote(GATE_UPGRADE_REBUILD_LINE));
-            capture.assertLogged("live view recomputed window state from applied base [view=lv, cause=mid-drain refresh failure]");
+            events.assertOnlyOnce(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, Pattern.quote(GATE_UPGRADE_REBUILD_LINE));
+            events.assertLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED, "[view=lv, cause=mid-drain refresh failure]");
 
             // The upgrade is over: a restart restores from the seal the gate's rebuild wrote.
             shutdown();
@@ -659,16 +645,15 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
             Assert.assertEquals("the one scan fault is the one refresh fault", 1, instance.getRefreshFaultCount());
             Assert.assertEquals(LiveViewCheckpointSuperblock.SLOT_FORMAT_VERSION, readSuperblockFormatVersion(checkpointsRootByDirName()));
             assertRecoveryReport("active\t\t\t\n");
-            capture.drain();
-            capture.assertLogged("live view restart rebuilding from applied base [view=lv, cause=" + UPGRADE_CAUSE);
-            capture.assertOnlyOnce(Pattern.quote(RESTART_REBUILD_RETRY_LINE));
-            capture.assertNotLogged("live view restart applied-base rebuild failed [view=");
+            events.assertLogged(LiveViewEvent.RESTART_REBUILD, "[view=lv, cause=" + UPGRADE_CAUSE);
+            events.assertOnlyOnce(LiveViewEvent.RESTART_REBUILD_RETRYING);
+            events.assertNotLogged(LiveViewEvent.RESTART_REBUILD_FAILED);
             // The faulted turn recovered the window state itself, rather than charge the fault and
             // leave the recovery to a later turn's gate.
-            capture.assertLogged("live view refresh failed, window state recovered, retrying [view=lv");
-            capture.assertNotLogged("live view refresh failed [view=lv");
-            capture.assertOnlyOnce(Pattern.quote(GATE_UPGRADE_REBUILD_LINE));
-            capture.assertLogged("live view recomputed window state from applied base [view=lv, cause=mid-drain refresh failure]");
+            events.assertLogged(LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, "[view=lv");
+            events.assertNotLogged(LiveViewEvent.REFRESH_FAILED);
+            events.assertOnlyOnce(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, Pattern.quote(GATE_UPGRADE_REBUILD_LINE));
+            events.assertLogged(LiveViewEvent.WINDOW_STATE_RECOMPUTED, "[view=lv, cause=mid-drain refresh failure]");
 
             // A commit drains over the recovered runtime, and the turn that gets past it ends the
             // retry streak.
@@ -727,9 +712,8 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 driveRefreshToQuiescence(job);
             }
-            capture.drain();
-            capture.assertLogged("live view carried over from an older checkpoint format holds no output, retiring its timeline [view=lv_empty]");
-            capture.assertNotLogged("live view restart rebuilding from applied base [view=lv_empty");
+            events.assertLogged(LiveViewEvent.OLDER_FORMAT_EMPTY_VIEW_TIMELINE_RETIRED, "[view=lv_empty]");
+            events.assertNotLogged(LiveViewEvent.RESTART_REBUILD, "[view=lv_empty");
             final LiveViewInstance reloaded = instance("lv_empty");
             Assert.assertFalse(reloaded.isCheckpointUpgradeRebuildPending());
             Assert.assertEquals("nothing needed rebuilding", 0, reloaded.getCheckpointRebuildAttempts());
@@ -746,8 +730,7 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 driveRefreshToQuiescence(job);
             }
-            capture.drain();
-            capture.assertNotLogged("could not write live view head checkpoint [view=lv_empty");
+            events.assertNotLogged(LiveViewEvent.HEAD_CHECKPOINT_WRITE_FAILED, "[view=lv_empty");
             assertQuery("SELECT created_at, account_id, s FROM lv_empty")
                     .noLeakCheck()
                     .timestamp("created_at")
@@ -855,10 +838,9 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
                         job.rebuildRestatementGuardForTest().getAbstention()
                 );
             }
-            capture.drain();
-            capture.assertLogged("live view retired its older-format checkpoint timeline, the next seal writes the supported format [view=lv");
-            capture.assertNotLogged("live view restart rebuilding from applied base");
-            capture.assertNotLogged("could not write live view head checkpoint");
+            events.assertLogged(LiveViewEvent.OLDER_FORMAT_TIMELINE_RETIRED, "[view=lv");
+            events.assertNotLogged(LiveViewEvent.RESTART_REBUILD);
+            events.assertNotLogged(LiveViewEvent.HEAD_CHECKPOINT_WRITE_FAILED);
             Assert.assertFalse(instance.isCheckpointUpgradeRebuildPending());
             Assert.assertEquals(0, instance.getCheckpointRebuildAttempts());
             Assert.assertEquals(2, instance.getSeedSkipWriteFloor());
@@ -887,9 +869,8 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
             fault.armMetaDirRemove();
             drive();
             Assert.assertTrue(fault.hasMetaDirRemoveFired());
-            capture.drain();
-            capture.assertLogged("live view retired its older-format checkpoint timeline, the next seal writes the supported format [view=lv");
-            capture.assertNotLogged("could not write live view head checkpoint");
+            events.assertLogged(LiveViewEvent.OLDER_FORMAT_TIMELINE_RETIRED, "[view=lv");
+            events.assertNotLogged(LiveViewEvent.HEAD_CHECKPOINT_WRITE_FAILED);
             assertUpgradeRebuilt("lv");
             assertViewRows(ALL_ROWS);
             Assert.assertEquals(LiveViewCheckpointSuperblock.SLOT_FORMAT_VERSION, readSuperblockFormatVersion(checkpointsRootByDirName()));
@@ -927,8 +908,7 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
                 Assert.assertTrue(instance.isCheckpointUpgradeRebuildPending());
                 assertOlderTimelineNotRefusedAsKept(instance);
                 insertAndRefresh(job, "('2026-01-03T10:10:00.000000Z', 'acct-2', 128.0)");
-                capture.drain();
-                capture.assertLogged("live view checkpoint seal keeps failing, retiring the timeline and backing off [view=lv, consecutiveFailures=3");
+                events.assertLogged(LiveViewEvent.SEAL_FAILING_RETIRING_TIMELINE, "[view=lv, consecutiveFailures=3");
                 Assert.assertFalse("the seal-failure retire must end the pending upgrade", instance.isCheckpointUpgradeRebuildPending());
                 Assert.assertFalse(instance.isInvalid());
                 Assert.assertFalse(instance.isCheckpointRecoveryBlocked());
@@ -1007,9 +987,8 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
             // On any other route the guard's row shortfall refuses this rebuild. The upgrade route
             // compares only the history floor, which a middle day leaves intact, so the rows go and
             // no line says so. This is the documented cost of rebuilding every carried-over view.
-            capture.drain();
-            capture.assertNotLogged("live view upgrade rebuild restates rows the view retained");
-            capture.assertNotLogged("live view rebuild from the applied base refused");
+            events.assertNotLogged(LiveViewEvent.UPGRADE_REBUILD_RESTATES_ROWS);
+            events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
             assertUpgradeRebuilt("lv");
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_FORMAT_UPGRADE, guard.getAbstention());
             Assert.assertEquals(LiveViewRebuildRestatementGuard.VERDICT_NONE, guard.getVerdict());
@@ -1038,10 +1017,9 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
 
             // Refused on the missing-timeline route, off the same two transaction files; logged and
             // run on this one.
-            capture.drain();
-            capture.assertLogged("live view upgrade rebuild restates rows the view retained [view=lv"
+            events.assertLogged(LiveViewEvent.UPGRADE_REBUILD_RESTATES_ROWS, "[view=lv"
                     + ", viewMinTs=2026-01-01T09:00:00.000000Z, baseRows=4, baseMinTs=2026-01-02T09:00:00.000000Z]");
-            capture.assertNotLogged("live view rebuild from the applied base refused");
+            events.assertNotLogged(LiveViewEvent.REBUILD_REFUSED);
             assertUpgradeRebuilt("lv");
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_FORMAT_UPGRADE, guard.getAbstention());
             assertViewRows("""
@@ -1104,10 +1082,9 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
 
             // The upgrade decides ahead of the base kind: the guard records the upgrade, not the
             // materialized view, and the advisory line names the day the rebuild dropped.
-            capture.drain();
-            capture.assertLogged("live view upgrade rebuild restates rows the view retained [view=lv_on_mv"
+            events.assertLogged(LiveViewEvent.UPGRADE_REBUILD_RESTATES_ROWS, "[view=lv_on_mv"
                     + ", viewMinTs=2026-01-01T00:00:00.000000Z, baseRows=2, baseMinTs=2026-01-02T00:00:00.000000Z]");
-            capture.assertNotLogged("runs without the restatement guard");
+            events.assertNotLogged(LiveViewEvent.REBUILD_UNGUARDED);
             assertUpgradeRebuilt("lv_on_mv");
             Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_FORMAT_UPGRADE, guard.getAbstention());
             assertQuery(matViewViewRowsQuery)
@@ -1151,11 +1128,9 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
                     drainJob(job);
                 }
                 final LiveViewInstance instance = instance("lv");
-                capture.drain();
-                capture.assertOnlyOnce(Pattern.quote("live view rebuild from the applied base waits for the base table to apply what the view consumed "
-                        + "[view=lv, cause=" + UPGRADE_CAUSE + ", rebuildSeqTxn=" + (baseApplied + 1)
+                events.assertOnlyOnce(LiveViewEvent.REBUILD_WAITS_FOR_BASE_APPLY, Pattern.quote("[view=lv, cause=" + UPGRADE_CAUSE + ", rebuildSeqTxn=" + (baseApplied + 1)
                         + ", appliedSeqTxn=" + baseApplied + "]"));
-                capture.assertNotLogged("live view restart rebuilding from applied base");
+                events.assertNotLogged(LiveViewEvent.RESTART_REBUILD);
                 Assert.assertFalse("the attempt must not burn on a deferral", instance.isCheckpointRestoreAttempted());
                 Assert.assertTrue(instance.isCheckpointUpgradeRebuildPending());
                 Assert.assertTrue(instance.isCheckpointRebuildDeferred());
@@ -1226,13 +1201,11 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
             }
             Assert.assertTrue("the schema change never landed inside the restart", fault.hasSchemaChangeFired());
             Assert.assertTrue("the drift must have reached the handler", isTripped.get());
-            capture.drain();
-            capture.assertLogged("live view cannot restore its runtime from the checkpoint timeline, rebuilding from the applied base "
-                    + "[view=lv, cause=base table metadata change, reason=timeline predates the supported checkpoint format]");
-            capture.assertLoggedRE("live view window-state recompute failed \\[view=lv, cause=base table metadata change, error=[^\\n]*cancelled by user");
-            Assert.assertEquals(1, capture.countOccurrences("live view refresh cancelled during recovery [view=lv, dropped=false, invalid=false]"));
-            capture.assertNotLogged("live view refresh failed");
-            capture.assertNotLogged("budget exhausted");
+            events.assertLogged(LiveViewEvent.RUNTIME_RESTORE_DECLINED_REBUILDING, "[view=lv, cause=base table metadata change, reason=timeline predates the supported checkpoint format]");
+            events.assertLoggedRE(LiveViewEvent.WINDOW_STATE_RECOMPUTE_FAILED, "\\[view=lv, cause=base table metadata change, error=[^\\n]*cancelled by user");
+            Assert.assertEquals(1, events.count(LiveViewEvent.REFRESH_CANCELLED_DURING_RECOVERY, "[view=lv, dropped=false, invalid=false]"));
+            events.assertNotLogged(LiveViewEvent.REFRESH_FAILED_RECOVERY_ADVANCED, LiveViewEvent.REFRESH_FAILED_WINDOW_STATE_RECOVERED, LiveViewEvent.REFRESH_FAILED);
+            events.assertNotLogged(LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_SEED_RESUME, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_REFUSED_RESTORE, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED, LiveViewEvent.REFRESH_BUDGET_EXHAUSTED_FAILED_RESTORE);
             Assert.assertFalse(instance.isInvalid());
             Assert.assertEquals(0, instance.getFlushRetryCount());
             Assert.assertEquals(Numbers.LONG_NULL, instance.getFlushRetryStartUs());
@@ -1385,9 +1358,8 @@ public class LiveViewCheckpointUpgradeRebuildTest extends AbstractLiveViewCheckp
         final LiveViewRebuildRestatementGuard guard = drive();
         Assert.assertTrue("the first seal after the retire must have been failed", fault.hasTimelineCreateFired());
         Assert.assertEquals(LiveViewRebuildRestatementGuard.ABSTAIN_FORMAT_UPGRADE, guard.getAbstention());
-        capture.drain();
-        capture.assertLogged("live view retired its older-format checkpoint timeline, the next seal writes the supported format [view=lv");
-        capture.assertLogged("could not write live view head checkpoint [view=lv");
+        events.assertLogged(LiveViewEvent.OLDER_FORMAT_TIMELINE_RETIRED, "[view=lv");
+        events.assertLogged(LiveViewEvent.HEAD_CHECKPOINT_WRITE_FAILED, "[view=lv");
         assertUpgradeRebuilt("lv");
         Assert.assertFalse(new File(checkpointsRootByDirName(), LiveViewCheckpointLayout.TIMELINE_FILE_NAME).exists());
         assertRecoveryReport("active\t\t\t\n");

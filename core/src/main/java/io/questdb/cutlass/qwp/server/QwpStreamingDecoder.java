@@ -86,7 +86,16 @@ public class QwpStreamingDecoder implements QuietCloseable {
     }
 
     public QwpStreamingDecoder(int maxRowsPerTable) {
-        this.messageCursor = new QwpMessageCursor(maxRowsPerTable);
+        this(maxRowsPerTable, QwpConstants.MAX_COLUMN_NAME_LENGTH);
+    }
+
+    /**
+     * @param maxRowsPerTable maximum row count accepted in a table block
+     * @param maxNameLength   maximum table and column name length in bytes,
+     *                        normally the server's {@code cairo.max.file.name.length}
+     */
+    public QwpStreamingDecoder(int maxRowsPerTable, int maxNameLength) {
+        this.messageCursor = new QwpMessageCursor(maxRowsPerTable, maxNameLength);
     }
 
     @Override

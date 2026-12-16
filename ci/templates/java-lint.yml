@@ -1,4 +1,6 @@
 steps:
+  - bash: python3 ci/test_find_unterminated_logs.py
+    displayName: "Test the unterminated log statement check"
   - bash: python3 find_unterminated_logs.py core/src --exclude=LogParanoiaTest.java
     displayName: "Check for unterminated log statements"
   # ci/skills/render.py generates the PR skills and review agents in .claude/,

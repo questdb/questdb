@@ -36,6 +36,7 @@ import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Interval;
 import io.questdb.std.Long256;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.Utf8Sequence;
@@ -72,6 +73,42 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
         for (int i = 0, n = functions.size(); i < n; i++) {
             functions.getQuick(i).cursorClosed();
         }
+    }
+
+    /**
+     * Calls {@link #cursorClosed()} on the function while keeping multi-resource cleanup
+     * best-effort: a failure joins the given failure chain instead of propagating, so the rest of
+     * the caller's cleanup still runs. The first failure becomes the primary and later ones attach
+     * to it as suppressed. This is the cursorClosed() counterpart of
+     * {@link Misc#freeBestEffort(Throwable, Closeable)}.
+     */
+    static @Nullable Throwable cursorClosedBestEffort(@Nullable Throwable primary, @Nullable Function function) {
+        if (function == null) {
+            return primary;
+        }
+        try {
+            function.cursorClosed();
+            return primary;
+        } catch (Throwable th) {
+            return Misc.foldCleanupFailure(primary, th);
+        }
+    }
+
+    /**
+     * Calls {@link #cursorClosed()} on every non-null function in the list, adding failures to the
+     * given chain the way {@link #cursorClosedBestEffort(Throwable, Function)} does, so a failing
+     * function does not keep the later ones from releasing their state.
+     */
+    static @Nullable Throwable cursorClosedBestEffort(
+            @Nullable Throwable primary,
+            @Nullable ObjList<? extends Function> functions
+    ) {
+        if (functions != null) {
+            for (int i = 0, n = functions.size(); i < n; i++) {
+                primary = cursorClosedBestEffort(primary, functions.getQuick(i));
+            }
+        }
+        return primary;
     }
 
     /**
@@ -342,6 +379,11 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
      * <p>
      * Note: A false result does not guarantee that the functions are different - it just means
      * equivalence could not be determined through this best-effort comparison.
+     * <p>
+     * A function is equivalent only to itself unless it overrides this method. An override must
+     * compare everything the function's value depends on: its class, its arguments, and state of
+     * its own, such as a constant it holds in a field or the keys of a CASE. Arguments alone do not
+     * tell {@code abs(x)} from {@code -x}.
      *
      * @param obj the function to compare with
      * @return true if the functions are definitely equivalent, false if they may or may not be equivalent.

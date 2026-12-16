@@ -5298,7 +5298,7 @@ public class LiveViewCheckpointTimelineStoreWriter implements Closeable {
      * The state one localized repair froze, and the generation it was frozen
      * against. Created by {@link #beginRepair}, given its schedule by
      * {@link RepairCapture#collectBoundaries}, filled by the replay through
-     * {@link #capture} as it crosses each logical boundary in {@code [C, H)},
+     * {@link #capture} as it crosses each logical boundary in {@code [R, H)},
      * and consumed by {@link #publishRepair}.
      * <p>
      * Everything it writes lands in one temporary data segment, so a capture that
@@ -5596,7 +5596,7 @@ public class LiveViewCheckpointTimelineStoreWriter implements Closeable {
                         }
                     }
                 } catch (CairoException e) {
-                    LOG.info().$("live view checkpoint repair could not read a boundary root for its key domain [checkpointId=")
+                    LiveViewEvent.KEY_DOMAIN_BOUNDARY_ROOT_UNREADABLE.info(LOG).$("live view checkpoint repair could not read a boundary root for its key domain [checkpointId=")
                             .$(entry.checkpointId)
                             .$(", error=").$safe(e.getFlyweightMessage()).I$();
                     return false;
@@ -5614,7 +5614,7 @@ public class LiveViewCheckpointTimelineStoreWriter implements Closeable {
          * {@code lowTsInclusive <= maxTimestamp < highTsExclusive} in the
          * generation this capture was opened against - the same one
          * {@link #publishRepair} refuses to splice past. That is the repaired
-         * {@code [C, H)} interval - the prefix below {@code C} and the
+         * {@code [R, H)} interval - the prefix below {@code R} and the
          * converged suffix at or above {@code H} keep their existing payload
          * roots, so neither appears here.
          * <p>
@@ -6547,7 +6547,7 @@ public class LiveViewCheckpointTimelineStoreWriter implements Closeable {
                 // line per boundary: a segment that has gone missing fails every key.
                 if (!isUnreadablePageLogged) {
                     isUnreadablePageLogged = true;
-                    LOG.error().$("could not read live view checkpoint state page for reuse [segmentId=")
+                    LiveViewEvent.STATE_PAGE_REUSE_READ_FAILED.error(LOG).$("could not read live view checkpoint state page for reuse [segmentId=")
                             .$(ref.getSegmentId())
                             .$(", offset=").$(ref.getOffset())
                             .$(", error=").$safe(e.getFlyweightMessage())

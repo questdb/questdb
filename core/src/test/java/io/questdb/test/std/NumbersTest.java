@@ -1962,6 +1962,9 @@ public class NumbersTest {
         assertEquals(1_500_000L, Numbers.parseMillis("25M"));
         assertEquals(14_400_000L, Numbers.parseMillis("4h"));
         assertEquals(10_800_000L, Numbers.parseMillis("3H"));
+        assertEquals(86_400_000L, Numbers.parseMillis("1d"));
+        assertEquals(172_800_000L, Numbers.parseMillis("2D"));
+        assertEquals(-86_400_000L, Numbers.parseMillis("-1d"));
         assertEquals(90_000L, Numbers.parseMillis("90s"));
         assertEquals(0L, Numbers.parseMillis("234us"));
         assertEquals(3_600L, Numbers.parseMillis("3_600_000us"));
@@ -1992,6 +1995,10 @@ public class NumbersTest {
 
         // h
         assertParseMillisException("3hu");
+
+        // d
+        assertParseMillisException("3du");
+        assertParseMillisException("999999999999d");
 
         // arbitrary
         assertParseMillisException("3k");
@@ -2026,6 +2033,11 @@ public class NumbersTest {
         assertParseMillisException("h");
         assertParseMillisException("-h");
         assertParseMillisException("_h");
+
+        // d
+        assertParseMillisException("d");
+        assertParseMillisException("-d");
+        assertParseMillisException("_d");
 
         // no unit
         assertParseMillisException("_");

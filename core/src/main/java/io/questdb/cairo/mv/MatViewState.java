@@ -29,17 +29,22 @@ import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.file.AppendableBlock;
 import io.questdb.cairo.file.BlockFileWriter;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.griffin.RecordToRowCopier;
+import io.questdb.griffin.engine.groupby.TimestampSampler;
+import io.questdb.griffin.engine.table.SelectedRecord;
 import io.questdb.std.Chars;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
@@ -61,6 +66,12 @@ import static io.questdb.TelemetryEvent.*;
  * full refresh). It is distinct from the reader's durable invalidationReason.
  */
 public class MatViewState implements QuietCloseable {
+    public static final int ALTER_MAPPING_PUBLISHED = 0;
+    public static final int ALTER_MAPPING_RETRY_STRUCTURE = 1;
+    public static final int ALTER_MAPPING_SUPERSEDED = 2;
+    // The base table id of a view state that carries none: a state that a previous version wrote, or a new view's
+    // before its first refresh. A view with an unknown base id skips the base identity check.
+    public static final int BASE_TABLE_ID_UNKNOWN = -1;
     // Cold-start gap-width threshold used when no scan/commit samples have
     // been observed yet. Expressed as a wall-clock duration in microseconds
     // and converted to the base table's timestamp unit at read time, so a
@@ -71,10 +82,23 @@ public class MatViewState implements QuietCloseable {
     // EMA-derived threshold takes over.
     public static final long COLD_START_GAP_THRESHOLD_MICROS = 2_000_000L;
     public static final String MAT_VIEW_STATE_FILE_NAME = "_mv.s";
+    // Base table identity and backlog: the id of the base table that the refresh position and the cached refresh
+    // intervals belong to, followed by the backlog-lost marker, the cause of a lost backlog or null. Written after the
+    // frozen-zone block; absent in state files that a previous version wrote, so readers must default the id to
+    // BASE_TABLE_ID_UNKNOWN and the marker to null.
+    public static final int MAT_VIEW_STATE_FORMAT_EXTRA_BASE_TABLE_MSG_TYPE = 5;
+    // Frozen-zone runtime state: backfill frontier high-water mark + last published
+    // boundary floor. Written after the intervals block; absent in state files
+    // produced before the frozen-zone feature, so readers must default it.
+    public static final int MAT_VIEW_STATE_FORMAT_EXTRA_FROZEN_MSG_TYPE = 4;
     public static final int MAT_VIEW_STATE_FORMAT_EXTRA_INTERVALS_MSG_TYPE = 3;
     public static final int MAT_VIEW_STATE_FORMAT_EXTRA_PERIOD_MSG_TYPE = 2;
     public static final int MAT_VIEW_STATE_FORMAT_EXTRA_TS_MSG_TYPE = 1;
     public static final int MAT_VIEW_STATE_FORMAT_MSG_TYPE = 0;
+    // The running refresh floor of a FULL refresh that read a definition without REFRESH LIMIT and may truncate the
+    // view, see MatViewRefreshJob: 1970-01-01, below the end of every row's bucket, since designated timestamps start
+    // at 1970-01-01. Not Long.MIN_VALUE, which is Numbers.LONG_NULL, no floor.
+    public static final long RUNNING_REFRESH_FLOOR_ALL_ROWS = 0;
     // EMA smoothing inverse: new = (prev * (N-1) + sample) / N. Larger N is
     // smoother but slower to adapt. 8 gives ~6 samples to reach halfway to a
     // new steady state, which is a reasonable balance.
@@ -86,6 +110,8 @@ public class MatViewState implements QuietCloseable {
     static final int PENDING_TASK_RETRY_FULL_REFRESH = 1;
     static final int PENDING_TASK_RETRY_INCREMENTAL_REFRESH = 4;
     static final int PENDING_TASK_RETRY_INVALIDATION = 2;
+    private static final AtomicReferenceFieldUpdater<MatViewState, VersionedColumnMappingSummary> COLUMN_MAPPING_SUMMARY_UPDATER =
+            AtomicReferenceFieldUpdater.newUpdater(MatViewState.class, VersionedColumnMappingSummary.class, "columnMappingSummary");
     // Enables atomic ownership transfers of the pending-invalidation marker. A fresh marker object
     // identifies each reason publication, so a refresh can clear only the exact invalidation its
     // snapshot covered without erasing a newer publication carrying the same reason string.
@@ -98,8 +124,63 @@ public class MatViewState implements QuietCloseable {
     // refresh may have just armed. See clearRefreshRetry(long).
     private static final AtomicLongFieldUpdater<MatViewState> REFRESH_RETRY_AFTER_UPDATER =
             AtomicLongFieldUpdater.newUpdater(MatViewState.class, "refreshRetryAfterMicros");
+    private static final AtomicReferenceFieldUpdater<MatViewState, MatViewDefinition> VIEW_DEFINITION_UPDATER =
+            AtomicReferenceFieldUpdater.newUpdater(MatViewState.class, MatViewDefinition.class, "viewDefinition");
+    // Accepted-backfill frontier in the base table's timestamp driver units: the highest
+    // MatViewBackfillValidator.safeBackfillAnchor(bucket end, LIMIT) of the user backfills that the
+    // commit-time check accepted, recorded before their transactions are sequenced, and of those the
+    // view's WAL held unapplied when the node booted or was promoted (CairoEngine.loadMatViewUnappliedWal).
+    // MatViewRefreshJob folds it into the refresh boundary as it folds backfillFrontier, which
+    // covers a backfill only once it applies, so an anchor that moves back before then (a base
+    // partition drop, a clock step back) cannot pull the boundary over an accepted row.
+    // Long.MIN_VALUE until a backfill is accepted. Never lowered and never persisted: a commit that
+    // fails after the check keeps the view frozen up to that row's bucket end until a restart.
+    private final AtomicLong acceptedBackfillFrontier = new AtomicLong(Long.MIN_VALUE);
+    // The highest bucket end of the user backfills that acceptedBackfillFrontier records, a position on the view's
+    // bucket grid rather than an anchor: the period timer's refresh compares its lower bound, lastPeriodHi, with it,
+    // and an anchor converts back to a bucket end only under the LIMIT that recorded it. Recorded, seeded and kept
+    // like acceptedBackfillFrontier. Long.MIN_VALUE until a backfill is accepted.
+    private final AtomicLong acceptedBackfillBucketEnd = new AtomicLong(Long.MIN_VALUE);
+    // Backfill frontier high-water mark in the base table's timestamp driver units: the highest
+    // MatViewBackfillValidator.safeBackfillAnchor(bucket end, LIMIT) of the user backfills that the
+    // view's WAL applied. Advanced lock-free by the WAL apply job via advanceBackfillFrontier; read by
+    // MatViewRefreshJob, which folds it into the refresh boundary anchor so a retreating
+    // max(base_ts) cannot wipe an applied backfill. Long.MIN_VALUE until the first backfill applies.
+    // Persisted to the _mv.s state file (block type MAT_VIEW_STATE_FORMAT_EXTRA_FROZEN_MSG_TYPE) by
+    // the apply path when a backfill advances it, and restored on restart via initFromReader.
+    // Persistence is required because max(view_ts) cannot protect a pre-first-refresh
+    // backfill (the backfilled row IS the view's max), so without it a restart in the
+    // bootstrap window would let a retreating max(base_ts) pull the boundary back over an
+    // already-applied backfill; see MatViewRefreshJob.findRefreshIntervals.
+    private final AtomicLong backfillFrontier = new AtomicLong(Long.MIN_VALUE);
+    // The highest bucket end of the user backfills that backfillFrontier records, a position for the period timer's
+    // refresh as acceptedBackfillBucketEnd is. Advanced and persisted with backfillFrontier, as the frozen-zone
+    // block's last field. Long.MIN_VALUE until the first backfill applies, and in a state file that an earlier build
+    // wrote without the field.
+    private final AtomicLong backfillBucketEnd = new AtomicLong(Long.MIN_VALUE);
     // Used to avoid concurrent refresh runs.
     private final AtomicBoolean latch = new AtomicBoolean(false);
+    // Serializes the writers of bareNameSwitches: the WAL apply threads of the view's base tables.
+    private final Object bareNameSwitchesLock = new Object();
+    // Serializes the writes of appliedDefinitionSeqTxn and hasDeferredDefinitionRefresh, so that a refresh judges a
+    // definition pending and registers its request in one step against the raise of the applied seqTxn and the claim,
+    // see requestDeferredDefinitionRefresh().
+    private final Object definitionLock = new Object();
+    // The highest pending definition seqTxn whose wait the refresh job logged, or -1, see claimDefinitionWaitLog().
+    private final AtomicLong definitionWaitLoggedSeqTxn = new AtomicLong(-1);
+    // The sequencer txn of the MAT_VIEW_DEFINITION event of the last ALTER MATERIALIZED VIEW ... AS that this node ran,
+    // or of the newest one whose event the view's WAL held committed and unapplied when the node booted, or -1.
+    // REFRESH ... FULL, INCREMENTAL and RANGE wait until the view's WAL is applied up to it, so that they run the new
+    // SQL, and so do view ADD COLUMN, DROP COLUMN and ALTER ... AS, so that they check themselves against it. The
+    // refresh job defers while the view's WAL has not applied or skipped the event, see isDefinitionPending(). Kept in
+    // memory: the boot load finds an unapplied event again in the view's WAL; a promote's reload does not, see
+    // CairoEngine.loadMatViewIntoStore().
+    private final AtomicLong pendingDefinitionSeqTxn = new AtomicLong(-1);
+    // The sequencer txn of the newest unapplied MAT_VIEW_DEFINITION event found in the view's WAL on role promote
+    // (or lastTxn when promote definition-consistency retries exhausted), or -1. Unlike pendingDefinitionSeqTxn,
+    // ApplyWal2TableJob may apply this event against NoOpMatViewStateStore before swapDelegate(), so callers check
+    // whether WAL apply passed this barrier via CairoEngine.isMatViewWalApplied() and clear it via CAS once reached.
+    private final AtomicLong pendingPromoteDefinitionSeqTxn = new AtomicLong(-1);
     // A full refresh task that lost the view lock left its owner's delivery to the lock holder: the
     // holder's release claims the handoff and enqueues the pending owner, even an owner the holder
     // itself deferred. See MatViewRefreshJob#tryLockForFullRefresh.
@@ -108,6 +189,19 @@ public class MatViewState implements QuietCloseable {
     // release claims the request and enqueues one incremental refresh. See
     // MatViewRefreshJob#tryLockForIncrementalRefresh.
     private final AtomicBoolean pendingIncrementalRefresh = new AtomicBoolean(false);
+    // The sequencer txn of the newest ALTER MATERIALIZED VIEW ... SET REFRESH LIMIT to a non-zero limit that a statement
+    // on this node sequenced, or, at boot, of the newest SQL transaction, definition event or unreadable record that the
+    // view's WAL held unapplied, any of which may be such an ALTER, or -1. Until this node's WAL apply passes it, see
+    // walAppliedSeqTxn, the view may gain a REFRESH LIMIT without user action, see isBackfillOpening(). Only grows; kept
+    // in memory: the boot load claims the unapplied records again, a promote's reload claims none.
+    private final AtomicLong pendingRefreshLimitSeqTxn = new AtomicLong(-1);
+    // The sequencer txn up to which WAL apply must advance before a refresh reconciles viewDefinition and _mv.s, or -1.
+    // CairoEngine.loadMatViewUnappliedWal sets this when the view's WAL holds an unapplied SQL transaction or unreadable
+    // record (or when promote definition consistency retries exhaust). MatViewRefreshJob clears it via CAS after syncing
+    // viewDefinition and _mv.s once WAL apply passes it.
+    private final AtomicLong pendingRefreshWalSeqTxn = new AtomicLong(-1);
+    // The highest pendingRefreshWalSeqTxn whose wait MatViewRefreshJob logged, or -1.
+    private final AtomicLong refreshWalWaitLoggedSeqTxn = new AtomicLong(-1);
     // Protected by this.latch.
     // Holds cached txn intervals read from WAL transactions (_event files) of the base table.
     // Lets WalPurgeJob to make progress and delete applied WAL segments of a base table without
@@ -116,12 +210,29 @@ public class MatViewState implements QuietCloseable {
     // Incremented each time there's a base table transaction(s).
     // Used by MatViewTimerJob to avoid queueing redundant WAL txn intervals caching tasks.
     private final AtomicLong refreshIntervalsSeq = new AtomicLong();
+    // The ALTER MATERIALIZED VIEW ... SET REFRESH LIMIT statements to a non-zero limit between their write to the view's
+    // WAL and the record of their seqTxn in pendingRefreshLimitSeqTxn: the sequencer can hold such an ALTER before the
+    // record does, see beginRefreshLimitSequencing().
+    private final AtomicInteger refreshLimitSequencingCount = new AtomicInteger();
     // Incremented each time an incremental or full refresh task finishes, whether or not it refreshed
     // anything. The one exception is an incremental task that loses the view lock: the lock holder's release
     // enqueues the view's next incremental refresh, which increments it when it finishes. MatViewTimerJob
     // reads it to tell whether the refresh task it enqueued has left the queue.
     private final AtomicLong refreshSeq = new AtomicLong();
     private final MatViewTelemetryFacade telemetryFacade;
+    // The sequencer txn up to which this node's WAL apply of the view has applied, or passed for good, every transaction
+    // of the view's WAL, or -1: the WAL apply job raises it after each SQL transaction and definition event it finishes
+    // and after each apply run, and RESUME WAL FROM TXN as it skips the view's WAL past one, see
+    // recordWalAppliedSeqTxn(). The REFRESH LIMIT changes only as a SQL transaction applies, so a SET REFRESH LIMIT
+    // that pendingRefreshLimitSeqTxn names reads as passed before a later ALTER of the same apply run changes the limit
+    // again. Unlike appliedDefinitionSeqTxn, it counts every transaction. Only grows; kept in memory.
+    private final AtomicLong walAppliedSeqTxn = new AtomicLong(-1);
+    // The sequencer txn up to which this node's WAL apply of the view has applied or skipped every definition event, or
+    // -1: the WAL apply job raises it as it applies a MAT_VIEW_DEFINITION event or skips it as stale, and RESUME WAL
+    // FROM TXN as it skips the view's WAL past one, see recordAppliedDefinitionSeqTxn(). It is not the writer txn of the
+    // view's SeqTxnTracker: a republish resets that to -1 long after the event applied, and RESUME WAL FROM TXN moves it
+    // only with the apply run that follows. Written under definitionLock, never lowered, kept in memory only.
+    private volatile long appliedDefinitionSeqTxn = -1;
     // Exponential moving average of one REPLACE_RANGE commit, in nanoseconds.
     // Used together with the scan-sample/scan-range EMAs to derive a
     // timestamp-width threshold below which clustering two adjacent cached
@@ -143,6 +254,23 @@ public class MatViewState implements QuietCloseable {
     // refresh iteration's base-table scan, in nanoseconds. See
     // avgScanRangeTsUnits.
     private volatile long avgScanSampleNanos;
+    // The cause of a lost backlog, or null while the view's backlog is tracked, see MatViewBacklog. An invalid view
+    // keeps recording its base table's changes in its refresh-interval cache until the backlog is lost. Written under
+    // this.latch and by the load, cleared when the view becomes valid; persisted with every view state event.
+    private volatile String backlogLostReason;
+    // The bare-name switches that the bare-name guard recorded on this view, see recordBareNameSwitch(): one entry per
+    // name and base table. Writers publish a new list under bareNameSwitchesLock and never change a published one, so
+    // RESUME reads it without a lock. Kept in memory only.
+    private volatile ObjList<BareNameSwitch> bareNameSwitches = new ObjList<>();
+    // The id of the base table that the refresh position and the cached refresh intervals belong to, or
+    // BASE_TABLE_ID_UNKNOWN. Written under this.latch by incremental refresh (when unknown), FULL and RESUME, and
+    // by the load; read under the latch by the base identity check of every refresh except FULL.
+    private volatile int baseTableId = BASE_TABLE_ID_UNKNOWN;
+    // What the column mapping that the last compile of the view's SQL built leaves out, for materialized_views():
+    // null before the first such compile in this process and after one that failed. Paired with the SQL definition
+    // seqTxn, the view sequencer column structure version, the monotonic WAL-apply applied/skipped definition
+    // waterlines, and compilation provenance, and updated exclusively via lock-free CAS. Kept in memory only.
+    private volatile VersionedColumnMappingSummary columnMappingSummary;
     // Set once the owner store tears this state down (e.g. a role demote frees
     // the discarded store). A refresh worker that holds the latch across the
     // teardown consults this in the *refreshSuccess* park methods: rather than
@@ -153,9 +281,27 @@ public class MatViewState implements QuietCloseable {
     // Protected by this.latch.
     private RecordCursorFactory cursorFactory;
     private long cursorFactoryExpiryPolicyVersion = -1;
+    // Protected by this.latch.
+    // The SQL text the cached factory was compiled from. ALTER MATERIALIZED VIEW ... AS replaces the view's SQL, and
+    // a refresh that finds a factory of another SQL discards it, see acquireRecordFactory(String).
+    private String cursorFactorySql;
     private volatile boolean dropped;
+    // Set by a refresh that deferred on a pending definition, cleared by the claim that enqueues one incremental refresh
+    // for every refresh that deferred since, see claimDeferredDefinitionRefresh(). Written under definitionLock.
+    private volatile boolean hasDeferredDefinitionRefresh;
+    // Set by a refresh that deferred on pendingRefreshWalSeqTxn, cleared by claimDeferredRefreshWal() or
+    // clearDeferredRefreshWal(). Written under definitionLock.
+    private volatile boolean hasDeferredRefreshWal;
     private volatile boolean invalid;
-    private String invalidationReason;
+    private volatile String invalidationReason;
+    // Set under this.latch while REFRESH MATERIALIZED VIEW ... RESUME recovers the view. An invalidation published
+    // while it is set is kept as a pending marker, as during a pending FULL refresh, so that the release of the
+    // latch re-drives it once RESUME has made the view valid.
+    private volatile boolean isResuming;
+    // Protected by this.latch.
+    // Whether the cached factory's SQL relies on generated column names, so the cached copier, and one rebuilt
+    // for the factory after a view schema change, copies by position; see MatViewColumnMapping.
+    private boolean isRecordCopyPositional;
     // Atomic token/txn pair covered by the last successful FULL refresh. This is intentionally
     // independent of lastRefreshBaseTxn: incremental and range refreshes cannot repair arbitrary
     // UPDATE, TRUNCATE, or schema invalidations even when they advance another watermark.
@@ -167,8 +313,49 @@ public class MatViewState implements QuietCloseable {
     // Stands for last successful incremental refresh base table reader txn.
     // Increases monotonically as long as mat view stays valid.
     private volatile long lastRefreshBaseTxn = -1;
+    // The error of the last user REFRESH ... RANGE that failed, or null: a failed user RANGE leaves the view valid,
+    // and materialized_views() reports its error as last_refresh_error until the next user RANGE succeeds. The
+    // refresh job writes it under this.latch and the catalogue reads it, so it is one volatile reference to an
+    // immutable string. Kept in memory only.
+    private volatile String lastRefreshError;
     private volatile long lastRefreshFinishTimestampUs = Numbers.LONG_NULL;
+    // Snapped REPLACE_RANGE.lo (the bucket floor) that the most recent
+    // REFRESH LIMIT-bounded refresh tick computed and committed to. The
+    // backfill validator and materialized_views().backfill_max_ts read this
+    // so their accepted frozen zone never overlaps the coverage of a later
+    // refresh under the same LIMIT; runningRefreshFrozenBoundaryFloor covers
+    // the refresh that runs before this floor is committed. Stays
+    // at LONG_NULL until the first refresh tick that runs under a non-zero
+    // REFRESH LIMIT publishes a floor; from then on it advances monotonically
+    // (modulo ALTER SET REFRESH LIMIT, which can move the floor in either
+    // direction on the next refresh tick). Driver units (base table's
+    // timestamp driver). Publishing the snapped floor -- not the raw anchor --
+    // is what closes the SHRINK-LIMIT race: refresh's REPLACE_RANGE.lo is the
+    // value that survives an ALTER, so the validator clamps to it directly
+    // instead of re-applying the (now-different) LIMIT.
+    private volatile long lastRefreshFrozenBoundaryFloor = Numbers.LONG_NULL;
+    private volatile int lastRefreshFrozenBoundaryLimitHoursOrMonths;
     private volatile long lastRefreshStartTimestampUs = Numbers.LONG_NULL;
+    @TestOnly
+    private volatile Runnable onAlterDefinitionSequencedForTesting;
+    @TestOnly
+    private volatile Runnable onAlterValidatedForTesting;
+    @TestOnly
+    private volatile Runnable onBackfillOpeningCountReadForTesting;
+    @TestOnly
+    private volatile Runnable onBackfillOpeningRecordsReadForTesting;
+    @TestOnly
+    private volatile Runnable onBareNameSwitchCopiedForTesting;
+    @TestOnly
+    private volatile Runnable onBareNameSwitchRecordedForTesting;
+    @TestOnly
+    private volatile Runnable onDeferredDefinitionClaimForTesting;
+    @TestOnly
+    private volatile Runnable onDeferredDefinitionRequestForTesting;
+    @TestOnly
+    private volatile Runnable onDefinitionEventWrittenForTesting;
+    @TestOnly
+    private volatile Runnable onDefinitionWaitForTesting;
     @TestOnly
     private volatile Runnable onBeforeUnlockForTesting;
     @TestOnly
@@ -181,6 +368,18 @@ public class MatViewState implements QuietCloseable {
     private volatile Runnable onPendingIncrementalRefreshRequestForTesting;
     @TestOnly
     private volatile Runnable onPendingInvalidationMarkerReadForTesting;
+    @TestOnly
+    private volatile Runnable onRefreshLimitSequencedForTesting;
+    @TestOnly
+    private volatile Runnable onResumeFlagSetForTesting;
+    @TestOnly
+    private volatile Runnable onResumeHoldingLockForTesting;
+    @TestOnly
+    private volatile Runnable onResumeLatchBusyForTesting;
+    @TestOnly
+    private volatile Runnable onResumeWalAppliedForTesting;
+    @TestOnly
+    private volatile Runnable onResumeWalWaitForTesting;
     // Single atomic marker for a deferred invalidation, collapsing the former
     // (pendingInvalidation, pendingInvalidationReason) two-volatile composite. Writers publish
     // off-latch before attempting the view latch; holders inspect the same atomic reference after
@@ -198,10 +397,26 @@ public class MatViewState implements QuietCloseable {
     // claims these bits and retries only the failed facets, avoiding duplicate queue amplification when
     // one facet succeeded before another allocation failed.
     private volatile int pendingTaskRetryFlags;
+    // Highest backfillFrontier value already written to the _mv.s state file. Lets the
+    // backfill apply path skip a redundant state-file rewrite when no new backfill has
+    // advanced the frontier since the last persist. Mutated only from the (single-threaded
+    // per table) WAL apply path and seeded from disk in initFromReader.
+    private long persistedBackfillFrontier = Long.MIN_VALUE;
+    // Highest backfillBucketEnd value already written to the _mv.s state file, kept like persistedBackfillFrontier.
+    private long persistedBackfillBucketEnd = Long.MIN_VALUE;
     // Protected by this.latch.
     private long recordRowCopierMetadataVersion;
     // Protected by this.latch.
     private RecordToRowCopier recordToRowCopier;
+    // Protected by this.latch.
+    // The bucket sampler of the view's grid, see MatViewBackfillValidator.createBucketSampler(), that the refresh rounds
+    // its frozen-zone floors with, built for refreshBucketSamplerDefinition. The view definition cannot hold it: a
+    // promote gives the new store's state the old state's definition while a refresh of the old state can still run,
+    // and a RefreshGridSampler rewrites its iterator at every call.
+    private TimestampSampler refreshBucketSampler;
+    // Protected by this.latch.
+    // The definition that refreshBucketSampler was built for, or null before the first build.
+    private MatViewDefinition refreshBucketSamplerDefinition;
     // Protected by this.latch.
     // Base table txn that corresponds to refreshIntervals.
     private volatile long refreshIntervalsBaseTxn = -1;
@@ -221,6 +436,18 @@ public class MatViewState implements QuietCloseable {
     // MatViewTimerJob is the only writer and SynchronizedJob serializes its ticks, so the
     // read-modify-write in addRegisteredTimers() needs no atomic.
     private volatile int registeredTimerCount;
+    // The frozen-zone boundary floor that the refresh holding this.latch staged for its commit, the
+    // value it publishes as lastRefreshFrozenBoundaryFloor once it commits, or LONG_NULL. A refresh
+    // under REFRESH LIMIT that can replace a bucket publishes it after its base snapshot and before
+    // it reads acceptedBackfillFrontier, and unlock() clears it. The period timer's refresh publishes
+    // the floor of its lowest bucket the same way, before it reads acceptedBackfillBucketEnd, and never
+    // commits it. A refresh that read a definition without REFRESH LIMIT, which an ALTER can add while it
+    // runs, publishes a floor it never commits either: a FULL publishes RUNNING_REFRESH_FLOOR_ALL_ROWS
+    // before it reads the definition that decides its truncate, and every refresh but a user REFRESH ...
+    // RANGE publishes the floor of its lowest bucket once it planned. The backfill validator and
+    // materialized_views().backfill_max_ts cap their floor at it. Base table's timestamp driver
+    // units. Written under this.latch, read without it. Kept in memory only.
+    private volatile long runningRefreshFrozenBoundaryFloor = Numbers.LONG_NULL;
     private volatile MatViewDefinition viewDefinition;
 
     public MatViewState(
@@ -229,6 +456,10 @@ public class MatViewState implements QuietCloseable {
     ) {
         this.viewDefinition = viewDefinition;
         this.telemetryFacade = telemetryFacade;
+        final long initialDefinitionSeqTxn = viewDefinition.getSqlDefinitionSeqTxn();
+        this.columnMappingSummary = initialDefinitionSeqTxn < 0
+                ? VersionedColumnMappingSummary.INITIAL
+                : new VersionedColumnMappingSummary(null, initialDefinitionSeqTxn, -1, initialDefinitionSeqTxn, -1, false);
     }
 
     public static void append(
@@ -239,6 +470,75 @@ public class MatViewState implements QuietCloseable {
             long lastPeriodHi,
             @Nullable LongList refreshIntervals,
             long refreshIntervalsBaseTxn,
+            long backfillFrontier,
+            long frozenBoundaryFloor,
+            int frozenBoundaryLimitHoursOrMonths,
+            @NotNull BlockFileWriter writer
+    ) {
+        append(
+                lastRefreshTimestamp,
+                lastRefreshBaseTxn,
+                invalid,
+                invalidationReason,
+                lastPeriodHi,
+                refreshIntervals,
+                refreshIntervalsBaseTxn,
+                backfillFrontier,
+                frozenBoundaryFloor,
+                frozenBoundaryLimitHoursOrMonths,
+                BASE_TABLE_ID_UNKNOWN,
+                null,
+                writer
+        );
+    }
+
+    public static void append(
+            long lastRefreshTimestamp,
+            long lastRefreshBaseTxn,
+            boolean invalid,
+            @Nullable CharSequence invalidationReason,
+            long lastPeriodHi,
+            @Nullable LongList refreshIntervals,
+            long refreshIntervalsBaseTxn,
+            long backfillFrontier,
+            long frozenBoundaryFloor,
+            int frozenBoundaryLimitHoursOrMonths,
+            int baseTableId,
+            @Nullable CharSequence backlogLostReason,
+            @NotNull BlockFileWriter writer
+    ) {
+        append(
+                lastRefreshTimestamp,
+                lastRefreshBaseTxn,
+                invalid,
+                invalidationReason,
+                lastPeriodHi,
+                refreshIntervals,
+                refreshIntervalsBaseTxn,
+                backfillFrontier,
+                frozenBoundaryFloor,
+                frozenBoundaryLimitHoursOrMonths,
+                Long.MIN_VALUE,
+                baseTableId,
+                backlogLostReason,
+                writer
+        );
+    }
+
+    public static void append(
+            long lastRefreshTimestamp,
+            long lastRefreshBaseTxn,
+            boolean invalid,
+            @Nullable CharSequence invalidationReason,
+            long lastPeriodHi,
+            @Nullable LongList refreshIntervals,
+            long refreshIntervalsBaseTxn,
+            long backfillFrontier,
+            long frozenBoundaryFloor,
+            int frozenBoundaryLimitHoursOrMonths,
+            long backfillBucketEnd,
+            int baseTableId,
+            @Nullable CharSequence backlogLostReason,
             @NotNull BlockFileWriter writer
     ) {
         AppendableBlock block = writer.append();
@@ -253,6 +553,12 @@ public class MatViewState implements QuietCloseable {
         block = writer.append();
         appendRefreshIntervals(refreshIntervals, refreshIntervalsBaseTxn, block);
         block.commit(MAT_VIEW_STATE_FORMAT_EXTRA_INTERVALS_MSG_TYPE);
+        block = writer.append();
+        appendFrozenZoneState(backfillFrontier, frozenBoundaryFloor, frozenBoundaryLimitHoursOrMonths, backfillBucketEnd, block);
+        block.commit(MAT_VIEW_STATE_FORMAT_EXTRA_FROZEN_MSG_TYPE);
+        block = writer.append();
+        appendBaseTable(baseTableId, backlogLostReason, block);
+        block.commit(MAT_VIEW_STATE_FORMAT_EXTRA_BASE_TABLE_MSG_TYPE);
         writer.commit();
     }
 
@@ -267,6 +573,12 @@ public class MatViewState implements QuietCloseable {
                     refreshState.getLastPeriodHi(),
                     refreshState.getRefreshIntervals(),
                     refreshState.getRefreshIntervalsBaseTxn(),
+                    refreshState.getBackfillFrontier(),
+                    refreshState.getFrozenBoundaryFloor(),
+                    refreshState.getFrozenBoundaryLimitHoursOrMonths(),
+                    refreshState.getBackfillBucketEnd(),
+                    refreshState.getBaseTableId(),
+                    refreshState.getBacklogLostReason(),
                     writer
             );
         } else {
@@ -278,9 +590,32 @@ public class MatViewState implements QuietCloseable {
                     Numbers.LONG_NULL,
                     null,
                     -1,
+                    Long.MIN_VALUE,
+                    Numbers.LONG_NULL,
+                    0,
                     writer
             );
         }
+    }
+
+    // kept public for tests
+    public static void appendBaseTable(int baseTableId, @Nullable CharSequence backlogLostReason, @NotNull AppendableBlock block) {
+        block.putInt(baseTableId);
+        block.putStr(backlogLostReason);
+    }
+
+    // kept public for tests
+    public static void appendFrozenZoneState(
+            long backfillFrontier,
+            long frozenBoundaryFloor,
+            int frozenBoundaryLimitHoursOrMonths,
+            long backfillBucketEnd,
+            @NotNull AppendableBlock block
+    ) {
+        block.putLong(backfillFrontier);
+        block.putLong(frozenBoundaryFloor);
+        block.putInt(frozenBoundaryLimitHoursOrMonths);
+        block.putLong(backfillBucketEnd);
     }
 
     // kept public for tests
@@ -320,6 +655,16 @@ public class MatViewState implements QuietCloseable {
     // kept public for tests
     public static void appendTs(long lastRefreshTimestamp, @NotNull AppendableBlock block) {
         block.putLong(lastRefreshTimestamp);
+    }
+
+    // Raises value to at least candidate, lock-free.
+    private static void advance(AtomicLong value, long candidate) {
+        long current;
+        while (candidate > (current = value.get())) {
+            if (value.compareAndSet(current, candidate)) {
+                break;
+            }
+        }
     }
 
     /**
@@ -419,6 +764,30 @@ public class MatViewState implements QuietCloseable {
         return factory;
     }
 
+    /**
+     * Takes the cached factory when it was compiled from the given SQL text, and discards it otherwise: ALTER
+     * MATERIALIZED VIEW ... AS replaced the view's SQL since. The refresh that takes the factory compiles from that
+     * SQL text, so the factory it caches next, the one it took or one it compiled, comes from it. The caller holds the
+     * latch.
+     */
+    public RecordCursorFactory acquireRecordFactory(@NotNull String viewSql) {
+        assert latch.get();
+        RecordCursorFactory factory = cursorFactory;
+        cursorFactory = null;
+        if (factory != null && !Chars.equals(viewSql, cursorFactorySql)) {
+            factory = Misc.free(factory);
+        }
+        cursorFactorySql = viewSql;
+        return factory;
+    }
+
+    /**
+     * Records the telemetry event of ALTER MATERIALIZED VIEW ... AS, once its definition event is in the view's WAL.
+     */
+    void alterSuccess(boolean isBaseTableChange) {
+        telemetryFacade.store(MAT_VIEW_ALTER, viewDefinition.getMatViewToken(), lastRefreshBaseTxn, isBaseTableChange ? "base change" : null, 0);
+    }
+
     public long getRecordFactoryExpiryPolicyVersion() {
         assert latch.get();
         return cursorFactoryExpiryPolicyVersion;
@@ -447,6 +816,87 @@ public class MatViewState implements QuietCloseable {
         return pendingFullRefreshHandoff.get() && pendingFullRefreshHandoff.getAndSet(false);
     }
 
+    /**
+     * Claims the request of the refreshes that deferred on a pending definition, see
+     * {@link #requestDeferredDefinitionRefresh()}, once no definition is pending: the caller enqueues one incremental
+     * refresh, which reads the base table after the claim, and so covers every refresh that deferred before it. Returns
+     * false without a request, and while a definition is pending: the claim that follows the apply or skip of its event
+     * takes the request then.
+     */
+    boolean claimDeferredDefinitionRefresh() {
+        // The read without the lock writes nothing when no refresh deferred. A request registered before a raise of the
+        // applied seqTxn is visible to the claim that follows the raise, since the raise takes the lock too.
+        if (!hasDeferredDefinitionRefresh) {
+            return false;
+        }
+        final Runnable seam = onDeferredDefinitionClaimForTesting;
+        if (seam != null) {
+            onDeferredDefinitionClaimForTesting = null;
+            seam.run();
+        }
+        synchronized (definitionLock) {
+            // another claim may have taken the request since the read above
+            if (!hasDeferredDefinitionRefresh || isDefinitionPending()) {
+                return false;
+            }
+            hasDeferredDefinitionRefresh = false;
+            return true;
+        }
+    }
+
+    /**
+     * Claims the request of refreshes that deferred on {@code pendingRefreshWalSeqTxn}, once WAL apply passes it
+     * or the barrier clears.
+     */
+    public boolean claimDeferredRefreshWal() {
+        if (!hasDeferredRefreshWal) {
+            return false;
+        }
+        synchronized (definitionLock) {
+            final long pending = pendingRefreshWalSeqTxn.get();
+            if (!hasDeferredRefreshWal || (pending >= 0 && walAppliedSeqTxn.get() < pending)) {
+                return false;
+            }
+            hasDeferredRefreshWal = false;
+            return true;
+        }
+    }
+
+    /**
+     * Returns true once per pending definition: the refresh job logs the wait of the first refresh that meets it.
+     */
+    boolean claimDefinitionWaitLog() {
+        final long pendingSeqTxn = pendingDefinitionSeqTxn.get();
+        return definitionWaitLoggedSeqTxn.getAndAccumulate(pendingSeqTxn, Math::max) < pendingSeqTxn;
+    }
+
+    /**
+     * Returns true once per {@code pendingRefreshWalSeqTxn}: the refresh job logs the first wait for that barrier.
+     */
+    public boolean claimRefreshWalWaitLog(long pendingSeqTxn) {
+        return refreshWalWaitLoggedSeqTxn.getAndAccumulate(pendingSeqTxn, Math::max) < pendingSeqTxn;
+    }
+
+    public void clearDeferredRefreshWal() {
+        if (hasDeferredRefreshWal) {
+            synchronized (definitionLock) {
+                hasDeferredRefreshWal = false;
+            }
+        }
+    }
+
+    public boolean clearPendingPromoteDefinitionSeqTxn(long expected) {
+        return pendingPromoteDefinitionSeqTxn.compareAndSet(expected, -1);
+    }
+
+    public boolean clearPendingRefreshWalSeqTxn(long expected) {
+        return pendingRefreshWalSeqTxn.compareAndSet(expected, -1);
+    }
+
+    public boolean compareAndSetViewDefinition(MatViewDefinition expected, MatViewDefinition updated) {
+        return VIEW_DEFINITION_UPDATER.compareAndSet(this, expected, updated);
+    }
+
     boolean claimPendingIncrementalRefresh() {
         // Reads before clearing, so that a claim with nothing pending writes nothing. The read is volatile,
         // so it still observes a request that a loser published before its final lock attempt.
@@ -455,6 +905,15 @@ public class MatViewState implements QuietCloseable {
 
     int claimPendingTaskRetryFlags() {
         return PENDING_TASK_RETRY_FLAGS_UPDATER.getAndSet(this, 0);
+    }
+
+    /**
+     * Clears the backlog-lost marker, for REFRESH ... FULL, which rebuilds the view from its base table and so has no
+     * backlog to keep. The caller holds the latch.
+     */
+    void clearBacklogLost() {
+        assert latch.get();
+        this.backlogLostReason = null;
     }
 
     boolean clearPendingFullRefresh(Object expectedOwner) {
@@ -474,6 +933,7 @@ public class MatViewState implements QuietCloseable {
                     pending.reason,
                     pending.invalidationBaseTableToken,
                     pending.invalidationBaseTxn,
+                    pending.hasBaseTableChange,
                     pending.isInvalidationForced,
                     null
             )
@@ -550,6 +1010,15 @@ public class MatViewState implements QuietCloseable {
         }
     }
 
+    /**
+     * Counts an ALTER MATERIALIZED VIEW ... SET REFRESH LIMIT to a non-zero limit that is about to write to the view's
+     * WAL: from now until {@link #endRefreshLimitSequencing(long)}, {@link #isBackfillOpening()} answers true, since
+     * the sequencer can hold the ALTER before its seqTxn is recorded.
+     */
+    public void beginRefreshLimitSequencing() {
+        refreshLimitSequencingCount.incrementAndGet();
+    }
+
     @Override
     public void close() {
         // Flag the state as torn down BEFORE attempting the free so a refresh
@@ -569,6 +1038,23 @@ public class MatViewState implements QuietCloseable {
         }
     }
 
+    /**
+     * Ends {@link #beginRefreshLimitSequencing()}: records the sequencer txn of the ALTER, see
+     * {@link #recordPendingRefreshLimitSeqTxn(long)}, then leaves the count of statements in flight. A statement whose
+     * ALTER the view's WAL did not sequence passes -1 and records nothing.
+     */
+    public void endRefreshLimitSequencing(long seqTxn) {
+        if (seqTxn > -1) {
+            final Runnable seam = onRefreshLimitSequencedForTesting;
+            if (seam != null) {
+                onRefreshLimitSequencedForTesting = null;
+                seam.run();
+            }
+            recordPendingRefreshLimitSeqTxn(seqTxn);
+        }
+        refreshLimitSequencingCount.decrementAndGet();
+    }
+
     public long getAvgCommitNanos() {
         return avgCommitNanos;
     }
@@ -579,6 +1065,42 @@ public class MatViewState implements QuietCloseable {
 
     public long getAvgScanSampleNanos() {
         return avgScanSampleNanos;
+    }
+
+    /**
+     * Returns the cause of a lost backlog, see {@link MatViewBacklog}, or null while the view's backlog is tracked or
+     * the view is valid.
+     */
+    public @Nullable String getBacklogLostReason() {
+        return backlogLostReason;
+    }
+
+    /**
+     * Returns the bare-name switches recorded on the view, see {@link #recordBareNameSwitch}. The caller must not
+     * change the list.
+     */
+    ObjList<BareNameSwitch> getBareNameSwitches() {
+        return bareNameSwitches;
+    }
+
+    /**
+     * Returns the id of the base table that the refresh position and the cached refresh intervals belong to, or
+     * {@link #BASE_TABLE_ID_UNKNOWN} when the view's state carries none.
+     */
+    public int getBaseTableId() {
+        return baseTableId;
+    }
+
+    /**
+     * Returns what the column mapping that the last compile of the view's SQL built leaves out: the view columns the
+     * SQL does not produce and the SQL's columns the view lacks. Returns null before the first such compile in this
+     * process and after one that failed. Refresh compiles the SQL, and so does view ADD COLUMN's check. View ADD and
+     * DROP COLUMN update the mapping when the view's sequencer takes the change, see
+     * {@link io.questdb.griffin.engine.ops.AlterOperation#publishMatViewColumnMapping}: ADD COLUMN maps the SQL its
+     * check compiled, and DROP COLUMN takes the column out of the mapping of the last compile.
+     */
+    public @Nullable MatViewColumnMapping.Summary getColumnMappingSummary() {
+        return columnMappingSummary.summary;
     }
 
     /**
@@ -649,12 +1171,98 @@ public class MatViewState implements QuietCloseable {
         return lastRefreshBaseTxn;
     }
 
+    /**
+     * Returns the error of the last user {@code REFRESH ... RANGE} that failed, or null when the last one
+     * succeeded or none failed in this process. A failed user RANGE leaves the view valid instead of invalidating
+     * it, so this is where its error shows.
+     */
+    public @Nullable String getLastRefreshError() {
+        return lastRefreshError;
+    }
+
     public long getLastRefreshFinishTimestampUs() {
         return lastRefreshFinishTimestampUs;
     }
 
+    @TestOnly
+    public long getAppliedDefinitionSeqTxnForTesting() {
+        return appliedDefinitionSeqTxn;
+    }
+
+    /**
+     * The accepted-backfill frontier, see {@link #advanceAcceptedBackfillFrontier(long)}, or
+     * {@link Long#MIN_VALUE} before any backfill was accepted.
+     */
+    public long getAcceptedBackfillFrontier() {
+        return acceptedBackfillFrontier.get();
+    }
+
+    /**
+     * The highest bucket end of the accepted backfills, see {@link #advanceAcceptedBackfillBucketEnd(long)}, or
+     * {@link Long#MIN_VALUE} before any backfill was accepted.
+     */
+    public long getAcceptedBackfillBucketEnd() {
+        return acceptedBackfillBucketEnd.get();
+    }
+
+    /**
+     * The highest bucket end of the applied backfills, see {@link #advanceBackfillBucketEnd(long)}, or
+     * {@link Long#MIN_VALUE} before any backfill applied.
+     */
+    public long getBackfillBucketEnd() {
+        return backfillBucketEnd.get();
+    }
+
+    public long getBackfillFrontier() {
+        return backfillFrontier.get();
+    }
+
+    public long getLastRefreshFrozenBoundaryFloor() {
+        return lastRefreshFrozenBoundaryFloor;
+    }
+
+    public int getLastRefreshFrozenBoundaryLimitHoursOrMonths() {
+        return lastRefreshFrozenBoundaryLimitHoursOrMonths;
+    }
+
+    /**
+     * The frozen-zone boundary floor of the refresh that holds the latch, see
+     * {@link #setRunningRefreshFrozenBoundaryFloor(long)}, or {@link Numbers#LONG_NULL} when no
+     * refresh runs, the running one replaces no bucket, or it publishes no floor: a user REFRESH ... RANGE
+     * or a refresh with the wall-clock escape hatch on.
+     */
+    public long getRunningRefreshFrozenBoundaryFloor() {
+        return runningRefreshFrozenBoundaryFloor;
+    }
+
+    /**
+     * The highest {@link #getBackfillFrontier() backfill frontier} value already written to the
+     * {@code _mv.s} state file. The apply path persists the frontier only when it has advanced
+     * past this, so a stream of refresh-only applies pays no extra state-file write. Apply thread only.
+     */
+    public long getPersistedBackfillFrontier() {
+        return persistedBackfillFrontier;
+    }
+
+    /**
+     * The highest {@link #getBackfillBucketEnd() applied backfill bucket end} already written to the {@code _mv.s}
+     * state file. Apply thread only.
+     */
+    public long getPersistedBackfillBucketEnd() {
+        return persistedBackfillBucketEnd;
+    }
+
     public long getLastRefreshStartTimestampUs() {
         return lastRefreshStartTimestampUs;
+    }
+
+    /**
+     * Returns the sequencer txn of the definition event of the last ALTER MATERIALIZED VIEW ... AS that this node ran,
+     * or of the newest one whose event the view's WAL held committed and unapplied when the node booted, or -1 when
+     * there is none since the node started.
+     */
+    public long getPendingDefinitionSeqTxn() {
+        return pendingDefinitionSeqTxn.get();
     }
 
     Object getPendingFullRefreshOwner(Object marker) {
@@ -697,12 +1305,64 @@ public class MatViewState implements QuietCloseable {
         return marker instanceof PendingInvalidation pending ? pending.reason : null;
     }
 
+    public long getPendingPromoteDefinitionSeqTxn() {
+        return pendingPromoteDefinitionSeqTxn.get();
+    }
+
+    @TestOnly
+    public long getPendingRefreshLimitSeqTxnForTesting() {
+        return pendingRefreshLimitSeqTxn.get();
+    }
+
+    public long getPendingRefreshWalSeqTxn() {
+        return pendingRefreshWalSeqTxn.get();
+    }
+
+    public long getWalAppliedSeqTxn() {
+        return walAppliedSeqTxn.get();
+    }
+
+    @TestOnly
+    public boolean hasDeferredRefreshWalForTesting() {
+        return hasDeferredRefreshWal;
+    }
+
     public long getRecordRowCopierMetadataVersion() {
         return recordRowCopierMetadataVersion;
     }
 
+    // Returns the projection that the cached copier reads the query's record through, or null when the copier
+    // reads it as it is, for an identity column mapping, which a positional copy is unless a view column sits in a
+    // slot past a dropped column's.
+    @TestOnly
+    public @Nullable SelectedRecord getRecordProjectionForTesting() {
+        return MatViewColumnMapping.getRecordProjection(recordToRowCopier);
+    }
+
     public RecordToRowCopier getRecordToRowCopier() {
         return recordToRowCopier;
+    }
+
+    /**
+     * Returns the bucket sampler of the definition's grid, see {@link MatViewBackfillValidator#createBucketSampler},
+     * that the refresh rounds its frozen-zone floors with. The first call under a definition builds it, and later
+     * calls under the same definition return it. The caller holds the latch and only rounds with the sampler. Returns
+     * null when the definition's sampler params are unreadable.
+     */
+    public @Nullable TimestampSampler getRefreshBucketSampler(@NotNull MatViewDefinition viewDefinition) {
+        assert latch.get();
+        if (refreshBucketSamplerDefinition != viewDefinition) {
+            refreshBucketSampler = MatViewBackfillValidator.createBucketSampler(viewDefinition);
+            refreshBucketSamplerDefinition = viewDefinition;
+        }
+        return refreshBucketSampler;
+    }
+
+    // Returns the sampler that the state keeps, see getRefreshBucketSampler(), without building one: null until a
+    // refresh rounds a floor.
+    @TestOnly
+    public @Nullable TimestampSampler getRefreshBucketSamplerForTesting() {
+        return refreshBucketSampler;
     }
 
     public LongList getRefreshIntervals() {
@@ -740,6 +1400,20 @@ public class MatViewState implements QuietCloseable {
     }
 
     @TestOnly
+    public long getWalAppliedSeqTxnForTesting() {
+        return walAppliedSeqTxn.get();
+    }
+
+    /**
+     * Returns true once this node's WAL apply of the view has applied or skipped every definition event up to the
+     * sequencer txn, see {@link #recordAppliedDefinitionSeqTxn(long)}. Unlike the writer txn of the view's
+     * SeqTxnTracker, which a republish resets to -1 until the next WAL check, the answer never turns back to false.
+     */
+    public boolean hasAppliedDefinition(long seqTxn) {
+        return appliedDefinitionSeqTxn >= seqTxn;
+    }
+
+    @TestOnly
     public boolean hasPendingFullRefreshHandoffForTesting() {
         return pendingFullRefreshHandoff.get();
     }
@@ -754,6 +1428,26 @@ public class MatViewState implements QuietCloseable {
         return pendingIncrementalRefresh.get();
     }
 
+    @TestOnly
+    public boolean hasDeferredDefinitionRefreshForTesting() {
+        return hasDeferredDefinitionRefresh;
+    }
+
+    /**
+     * Returns whether the marker's reason stands for a base table change, which a publication names with the base
+     * table's token and the change's sequencer txn, such as the bare-name guard's: true also when a merge with a
+     * publication of another or no provenance dropped the token and txn, see
+     * {@link #getPendingInvalidationBaseTableToken}.
+     */
+    boolean hasPendingInvalidationBaseTableChange(Object marker) {
+        return marker instanceof PendingInvalidation pending && pending.hasBaseTableChange;
+    }
+
+    @TestOnly
+    public boolean hasPendingInvalidationBaseTableChangeForTesting() {
+        return hasPendingInvalidationBaseTableChange(pendingInvalidationMarker);
+    }
+
     /**
      * Returns true only when the pending marker carries an invalidation reason. The refresh and
      * WAL-purge gates use this reason-only view: a full-refresh-only marker must not freeze a
@@ -763,6 +1457,16 @@ public class MatViewState implements QuietCloseable {
      */
     public boolean hasPendingInvalidationReason() {
         return pendingInvalidationMarker instanceof PendingInvalidation pending && pending.reason != null;
+    }
+
+    /**
+     * Returns true when the view keeps a backlog that is not known to be lost: it has completed a refresh, its state
+     * knows the id of its base table, and no lost cause is set. While such a view is invalid, it keeps recording its
+     * base table's changes in its refresh-interval cache, and holds back base WAL purging at its cache position, see
+     * {@link MatViewBacklog}.
+     */
+    public boolean hasTrackedBacklog() {
+        return lastRefreshBaseTxn != -1 && baseTableId != BASE_TABLE_ID_UNKNOWN && backlogLostReason == null;
     }
 
     public void incrementRefreshIntervalsSeq() {
@@ -786,10 +1490,72 @@ public class MatViewState implements QuietCloseable {
         this.refreshIntervalsBaseTxn = reader.getRefreshIntervalsBaseTxn();
         refreshIntervals.clear();
         refreshIntervals.addAll(reader.getRefreshIntervals());
+        // Restore the frozen-zone runtime state. Defaults (MIN_VALUE / LONG_NULL) when the
+        // state file predates the frozen-zone feature or no backfill/refresh has persisted it.
+        final long frontier = reader.getBackfillFrontier();
+        this.backfillFrontier.set(frontier);
+        this.persistedBackfillFrontier = frontier;
+        final long bucketEnd = reader.getBackfillBucketEnd();
+        this.backfillBucketEnd.set(bucketEnd);
+        this.persistedBackfillBucketEnd = bucketEnd;
+        this.lastRefreshFrozenBoundaryFloor = reader.getFrozenBoundaryFloor();
+        this.lastRefreshFrozenBoundaryLimitHoursOrMonths = reader.getFrozenBoundaryLimitHoursOrMonths();
+        this.baseTableId = reader.getBaseTableId();
+        this.backlogLostReason = Chars.toString(reader.getBacklogLostReason());
+    }
+
+    /**
+     * Returns true when the view has a REFRESH LIMIT, or may gain one without user action: an ALTER MATERIALIZED VIEW
+     * ... SET REFRESH LIMIT to a non-zero limit that a statement on this node is writing to the view's WAL, or that the
+     * view's WAL holds and this node's WAL apply has not passed, see {@link #recordPendingRefreshLimitSeqTxn(long)} and
+     * {@link #recordWalAppliedSeqTxn(long)}. A refusal of backfill for want of a REFRESH LIMIT can then pass a later
+     * write of the same rows, so the ingestion protocols answer it as one the client retries.
+     * <p>
+     * The reads go in the order that leaves no window in which all three miss a limit on its way: the statements in
+     * flight before the pending record, since a statement records its ALTER before it leaves the count, and both
+     * records before the definition, since the WAL apply installs the limit before it records the ALTER as passed.
+     */
+    public boolean isBackfillOpening() {
+        final int sequencingCount = refreshLimitSequencingCount.get();
+        final Runnable onCountRead = onBackfillOpeningCountReadForTesting;
+        if (onCountRead != null) {
+            onBackfillOpeningCountReadForTesting = null;
+            onCountRead.run();
+        }
+        final long appliedSeqTxn = walAppliedSeqTxn.get();
+        final long pendingSeqTxn = pendingRefreshLimitSeqTxn.get();
+        final Runnable onRecordsRead = onBackfillOpeningRecordsReadForTesting;
+        if (onRecordsRead != null) {
+            onBackfillOpeningRecordsReadForTesting = null;
+            onRecordsRead.run();
+        }
+        final int refreshLimitHoursOrMonths = viewDefinition.getRefreshLimitHoursOrMonths();
+        return sequencingCount > 0 || appliedSeqTxn < pendingSeqTxn || refreshLimitHoursOrMonths != 0;
     }
 
     public boolean isClosed() {
         return closed;
+    }
+
+    /**
+     * Returns true when the last successful FULL refresh rebuilt the view from a snapshot of the base table that
+     * includes the transaction: the view's rows read the base table as it was from that transaction on. The
+     * caller holds the latch, under which FULL records its snapshot.
+     */
+    boolean isCoveredByLastFullRefresh(int baseTableId, long baseTableTxn) {
+        assert latch.get();
+        final FullRefreshCoverage coverage = lastFullRefreshCoverage;
+        return coverage != null && coverage.baseTableToken.getTableId() == baseTableId && coverage.baseTableTxn >= baseTableTxn;
+    }
+
+    /**
+     * Returns true while the definition event of an ALTER MATERIALIZED VIEW ... AS that this node ran, or that the
+     * view's WAL held committed and unapplied when the node booted, waits in the view's WAL: this node's WAL apply of
+     * the view has neither applied nor skipped it, see {@link #recordAppliedDefinitionSeqTxn(long)}. False when there
+     * is no such event since the node started.
+     */
+    public boolean isDefinitionPending() {
+        return appliedDefinitionSeqTxn < pendingDefinitionSeqTxn.get();
     }
 
     public boolean isDropped() {
@@ -802,6 +1568,14 @@ public class MatViewState implements QuietCloseable {
 
     public String getInvalidationReason() {
         assert latch.get();
+        return invalidationReason;
+    }
+
+    /**
+     * Returns the invalidation reason without the latch, for a statement that reports it: the reason a concurrent
+     * holder writes may not match the invalid flag read before it.
+     */
+    public String getInvalidationReasonForReport() {
         return invalidationReason;
     }
 
@@ -833,6 +1607,17 @@ public class MatViewState implements QuietCloseable {
     @TestOnly
     public boolean isPendingInvalidationForcedForTesting() {
         return isPendingInvalidationForced(pendingInvalidationMarker);
+    }
+
+    public boolean isRecordCopyPositional() {
+        return isRecordCopyPositional;
+    }
+
+    /**
+     * Returns true while REFRESH MATERIALIZED VIEW ... RESUME holds the view latch to recover the view.
+     */
+    public boolean isResuming() {
+        return isResuming;
     }
 
     /**
@@ -872,6 +1657,7 @@ public class MatViewState implements QuietCloseable {
                     pending.reason,
                     pending.invalidationBaseTableToken,
                     pending.invalidationBaseTxn,
+                    pending.hasBaseTableChange,
                     pending.isInvalidationForced,
                     fullRefreshOwner
             )
@@ -917,8 +1703,13 @@ public class MatViewState implements QuietCloseable {
             TableToken combinedBaseTableToken = invalidationBaseTableToken;
             long combinedBaseTxn = invalidationBaseTxn;
             boolean isCombinedForced = isInvalidationForced;
+            // A publication that names a base table stands for a change of it. Sticky across merges: a merge with a
+            // publication of another or no provenance drops the token and txn, but RESUME must still tell that the
+            // reason may stand for a base table change, see hasPendingInvalidationBaseTableChange().
+            boolean hasCombinedBaseTableChange = invalidationBaseTableToken != null;
             if (pending != null && pending.reason != null) {
                 isCombinedForced |= pending.isInvalidationForced;
+                hasCombinedBaseTableChange |= pending.hasBaseTableChange;
                 if (combinedBaseTableToken == null
                         || combinedBaseTxn == Numbers.LONG_NULL
                         || pending.invalidationBaseTableToken == null
@@ -937,6 +1728,7 @@ public class MatViewState implements QuietCloseable {
                     invalidationReason,
                     combinedBaseTableToken,
                     combinedBaseTxn,
+                    hasCombinedBaseTableChange,
                     isCombinedForced,
                     fullRefreshOwner
             );
@@ -964,8 +1756,20 @@ public class MatViewState implements QuietCloseable {
     public void markAsValid() {
         this.invalid = false;
         this.invalidationReason = null;
+        // A valid view has no backlog; it starts a tracked one when it goes invalid.
+        this.backlogLostReason = null;
         this.refreshRetryAfterMicros = Numbers.LONG_NULL;
         this.refreshRetryCount = 0;
+    }
+
+    /**
+     * Records that the view's backlog is lost, with its cause, see {@link MatViewBacklog}. The view stops tracking its
+     * base table's changes, and REFRESH MATERIALIZED VIEW ... RESUME refuses it until SKIP BACKLOG is given. The
+     * caller holds the latch and persists the marker with the next view state event.
+     */
+    void markBacklogLost(@NotNull String cause) {
+        assert latch.get();
+        this.backlogLostReason = cause;
     }
 
     /**
@@ -1044,6 +1848,28 @@ public class MatViewState implements QuietCloseable {
     }
 
     /**
+     * Records a range refresh that recomputed nothing and committed only the period it reached: a period refresh
+     * whose period the partition clip emptied. A range refresh leaves the refresh position and the cached refresh
+     * intervals to the incremental refreshes, so this keeps both, as {@link #rangeRefreshSuccess} does.
+     */
+    public void rangeRefreshSuccessNoRows(
+            long refreshFinishedTimestampUs,
+            long refreshTriggeredTimestampUs,
+            long periodHi
+    ) {
+        assert latch.get();
+        this.lastRefreshFinishTimestampUs = refreshFinishedTimestampUs;
+        this.lastPeriodHi = periodHi;
+        telemetryFacade.store(
+                MAT_VIEW_REFRESH_SUCCESS,
+                viewDefinition.getMatViewToken(),
+                -1,
+                null,
+                refreshFinishedTimestampUs - refreshTriggeredTimestampUs
+        );
+    }
+
+    /**
      * Folds a sampled REPLACE_RANGE commit latency into the rolling average used
      * for {@link #getCommitGapThresholdTsUnits()}. Samples in nanoseconds.
      * <p>
@@ -1059,9 +1885,81 @@ public class MatViewState implements QuietCloseable {
         avgCommitNanos = foldEma(avgCommitNanos, sampleNanos);
     }
 
+    /**
+     * Records that a column change of the base table, at the base table's transaction, switches the bare select-list
+     * name of the view's SQL between a column and a call of the zero-argument function of that name, see
+     * {@link MatViewBareNameGuard}. One entry per name, compared without regard to case, and base table keeps the
+     * highest transaction: a FULL refresh that covers it covers the lower ones. Nothing removes an entry; a FULL
+     * refresh from a snapshot that includes its transaction covers it, see {@link #isCoveredByLastFullRefresh}. A
+     * refresh that commits a refresh position below the transaction publishes the guard's invalidation again, see
+     * {@code MatViewRefreshJob.publishBareNameSwitchAboveRefreshPosition()}.
+     */
+    void recordBareNameSwitch(CharSequence name, int baseTableId, long baseTableTxn) {
+        synchronized (bareNameSwitchesLock) {
+            final ObjList<BareNameSwitch> switches = bareNameSwitches;
+            final ObjList<BareNameSwitch> updatedSwitches = new ObjList<>(switches.size() + 1);
+            long switchTxn = baseTableTxn;
+            for (int i = 0, n = switches.size(); i < n; i++) {
+                final BareNameSwitch bareNameSwitch = switches.getQuick(i);
+                if (bareNameSwitch.baseTableId == baseTableId && Chars.equalsIgnoreCase(bareNameSwitch.name, name)) {
+                    switchTxn = Math.max(switchTxn, bareNameSwitch.baseTableTxn);
+                } else {
+                    updatedSwitches.add(bareNameSwitch);
+                }
+            }
+            updatedSwitches.add(new BareNameSwitch(Chars.toString(name), baseTableId, switchTxn));
+            final Runnable onCopied = onBareNameSwitchCopiedForTesting;
+            if (onCopied != null) {
+                onBareNameSwitchCopiedForTesting = null;
+                onCopied.run();
+            }
+            bareNameSwitches = updatedSwitches;
+        }
+    }
+
+    /**
+     * Records that this node's WAL apply of the view applied or skipped every definition event up to the sequencer txn:
+     * the WAL apply job as it applies a MAT_VIEW_DEFINITION event or skips it as stale, and RESUME WAL FROM TXN as it
+     * skips the view's WAL past it, see {@link #isDefinitionPending()}. The caller then claims the request of the
+     * refreshes that deferred on the event, see {@link #claimDeferredDefinitionRefresh()}. The record only grows.
+     */
+    public void recordAppliedDefinitionSeqTxn(long seqTxn) {
+        synchronized (definitionLock) {
+            if (seqTxn > appliedDefinitionSeqTxn) {
+                appliedDefinitionSeqTxn = seqTxn;
+            }
+        }
+    }
+
     void recordFullRefreshSuccess(TableToken baseTableToken, long baseTableTxn) {
         assert latch.get();
         lastFullRefreshCoverage = new FullRefreshCoverage(baseTableToken, baseTableTxn);
+    }
+
+    /**
+     * Records the sequencer txn of the definition event that ALTER MATERIALIZED VIEW ... AS wrote, or that the boot
+     * load found committed and unapplied in the view's WAL, see {@link #getPendingDefinitionSeqTxn()}. The record only
+     * grows.
+     */
+    public void recordPendingDefinitionSeqTxn(long seqTxn) {
+        pendingDefinitionSeqTxn.accumulateAndGet(seqTxn, Math::max);
+    }
+
+    public void recordPendingPromoteDefinitionSeqTxn(long seqTxn) {
+        pendingPromoteDefinitionSeqTxn.accumulateAndGet(seqTxn, Math::max);
+    }
+
+    /**
+     * Records the sequencer txn of an ALTER MATERIALIZED VIEW ... SET REFRESH LIMIT to a non-zero limit that a statement
+     * on this node sequenced, or, at boot, of a record that the view's WAL holds unapplied and that may be one, see
+     * {@link #isBackfillOpening()}. The record only grows.
+     */
+    public void recordPendingRefreshLimitSeqTxn(long seqTxn) {
+        pendingRefreshLimitSeqTxn.accumulateAndGet(seqTxn, Math::max);
+    }
+
+    public void recordPendingRefreshWalSeqTxn(long seqTxn) {
+        pendingRefreshWalSeqTxn.accumulateAndGet(seqTxn, Math::max);
     }
 
     /**
@@ -1086,6 +1984,39 @@ public class MatViewState implements QuietCloseable {
         }
         avgScanSampleNanos = foldEma(avgScanSampleNanos, sampleNanos);
         avgScanRangeTsUnits = foldEma(avgScanRangeTsUnits, rangeTsUnits);
+    }
+
+    /**
+     * Records that this node's WAL apply of the view applied, or passed for good, every transaction up to the sequencer
+     * txn: the WAL apply job after each SQL transaction and definition event it finishes and after each apply run, and
+     * RESUME WAL FROM TXN as it skips the view's WAL past it, see {@link #isBackfillOpening()}. The record only grows.
+     */
+    public void recordWalAppliedSeqTxn(long seqTxn) {
+        final long pending = pendingRefreshWalSeqTxn.get();
+        if (pending > -1 && seqTxn >= pending) {
+            synchronized (definitionLock) {
+                walAppliedSeqTxn.accumulateAndGet(seqTxn, Math::max);
+            }
+            return;
+        }
+        walAppliedSeqTxn.accumulateAndGet(seqTxn, Math::max);
+    }
+
+    /**
+     * Records a user {@code REFRESH ... RANGE} that failed. The view stays valid, with its rows, refresh position and
+     * refresh timestamps, since RANGE never moves the refresh position and commits only complete replace ranges;
+     * the error shows in {@link #getLastRefreshError()} until the next user RANGE succeeds.
+     */
+    public void rangeRefreshFail(CharSequence errorMessage) {
+        assert latch.get();
+        this.lastRefreshError = Chars.toString(errorMessage);
+        telemetryFacade.store(MAT_VIEW_REFRESH_FAIL, viewDefinition.getMatViewToken(), Numbers.LONG_NULL, errorMessage, 0);
+    }
+
+    // A user REFRESH ... RANGE that succeeded clears the error of the one that failed before it.
+    public void rangeRefreshSucceeded() {
+        assert latch.get();
+        this.lastRefreshError = null;
     }
 
     public void refreshFail(long refreshTimestamp, CharSequence errorMessage) {
@@ -1175,6 +2106,43 @@ public class MatViewState implements QuietCloseable {
         );
     }
 
+    /**
+     * Returns true when a definition is pending, see {@link #isDefinitionPending()}, after it registered the request of
+     * the refresh that asks: the refresh then defers without writing, and the claim that follows the apply or skip of
+     * the definition event enqueues one incremental refresh for it, see {@link #claimDeferredDefinitionRefresh()}.
+     * Returns false when no definition is pending, and the refresh goes ahead. The check and the registration are one
+     * step under the lock that the raise of the applied seqTxn and the claim take, so a refresh that goes ahead leaves no
+     * request, and only a claim that enqueues a refresh clears one, whatever number of refreshes, claims and ALTERs
+     * meet.
+     */
+    boolean requestDeferredDefinitionRefresh() {
+        if (!isDefinitionPending()) {
+            return false;
+        }
+        final Runnable seam = onDeferredDefinitionRequestForTesting;
+        if (seam != null) {
+            onDeferredDefinitionRequestForTesting = null;
+            seam.run();
+        }
+        synchronized (definitionLock) {
+            if (!isDefinitionPending()) {
+                return false;
+            }
+            hasDeferredDefinitionRefresh = true;
+            return true;
+        }
+    }
+
+    public boolean requestDeferredRefreshWal(long targetSeqTxn) {
+        synchronized (definitionLock) {
+            if (pendingRefreshWalSeqTxn.get() != targetSeqTxn || walAppliedSeqTxn.get() >= targetSeqTxn) {
+                return false;
+            }
+            hasDeferredRefreshWal = true;
+            return true;
+        }
+    }
+
     void requestPendingFullRefreshHandoff() {
         final Runnable onRequest = onPendingFullRefreshHandoffRequestForTesting;
         if (onRequest != null) {
@@ -1202,6 +2170,363 @@ public class MatViewState implements QuietCloseable {
         }
     }
 
+    /**
+     * Makes the view valid again after REFRESH MATERIALIZED VIEW ... RESUME persisted its new state: the refresh
+     * position, the last refreshed period and the base table id that the state event carried. Catching up keeps the
+     * cached refresh intervals, the view's backlog, for its next incremental refresh; a jump clears them. Either way
+     * the backlog-lost marker goes. The caller holds the latch.
+     */
+    void resumeSuccess(
+            long lastRefreshBaseTxn,
+            long lastPeriodHi,
+            int baseTableId,
+            boolean isCatchUp,
+            @NotNull CharSequence mode
+    ) {
+        assert latch.get();
+        markAsValid();
+        this.lastRefreshBaseTxn = lastRefreshBaseTxn;
+        this.lastPeriodHi = lastPeriodHi;
+        this.baseTableId = baseTableId;
+        if (!isCatchUp) {
+            this.refreshIntervalsBaseTxn = -1;
+            refreshIntervals.clear();
+        }
+        telemetryFacade.store(MAT_VIEW_RESUME, viewDefinition.getMatViewToken(), lastRefreshBaseTxn, mode, 0);
+    }
+
+    void runAlterDefinitionSequencedSeamForTesting() {
+        final Runnable seam = onAlterDefinitionSequencedForTesting;
+        if (seam != null) {
+            onAlterDefinitionSequencedForTesting = null;
+            seam.run();
+        }
+    }
+
+    void runAlterValidatedSeamForTesting() {
+        final Runnable seam = onAlterValidatedForTesting;
+        if (seam != null) {
+            onAlterValidatedForTesting = null;
+            seam.run();
+        }
+    }
+
+    void runBareNameSwitchRecordedSeamForTesting() {
+        final Runnable seam = onBareNameSwitchRecordedForTesting;
+        if (seam != null) {
+            onBareNameSwitchRecordedForTesting = null;
+            seam.run();
+        }
+    }
+
+    void runDefinitionEventWrittenSeamForTesting() {
+        final Runnable seam = onDefinitionEventWrittenForTesting;
+        if (seam != null) {
+            onDefinitionEventWrittenForTesting = null;
+            seam.run();
+        }
+    }
+
+    void runDefinitionWaitSeamForTesting() {
+        final Runnable seam = onDefinitionWaitForTesting;
+        if (seam != null) {
+            onDefinitionWaitForTesting = null;
+            seam.run();
+        }
+    }
+
+    void runResumeFlagSetSeamForTesting() {
+        final Runnable seam = onResumeFlagSetForTesting;
+        if (seam != null) {
+            onResumeFlagSetForTesting = null;
+            seam.run();
+        }
+    }
+
+    void runResumeHoldingLockSeamForTesting() {
+        final Runnable seam = onResumeHoldingLockForTesting;
+        if (seam != null) {
+            onResumeHoldingLockForTesting = null;
+            seam.run();
+        }
+    }
+
+    void runResumeLatchBusySeamForTesting() {
+        final Runnable seam = onResumeLatchBusyForTesting;
+        if (seam != null) {
+            onResumeLatchBusyForTesting = null;
+            seam.run();
+        }
+    }
+
+    void runResumeWalAppliedSeamForTesting() {
+        final Runnable seam = onResumeWalAppliedForTesting;
+        if (seam != null) {
+            onResumeWalAppliedForTesting = null;
+            seam.run();
+        }
+    }
+
+    void runResumeWalWaitSeamForTesting() {
+        final Runnable seam = onResumeWalWaitForTesting;
+        if (seam != null) {
+            onResumeWalWaitForTesting = null;
+            seam.run();
+        }
+    }
+
+    /**
+     * Sets the id of the base table that the refresh position and the cached refresh intervals belong to. The
+     * caller holds the latch and persists the id with the next view state event.
+     */
+    public void setBaseTableId(int baseTableId) {
+        assert latch.get();
+        this.baseTableId = baseTableId;
+    }
+
+    /**
+     * Clears the column mapping summary to unknown ({@code null}) when {@link MatViewAlter} cannot refresh its WAL
+     * writer metadata after a concurrent view column change. Applies the same superseded/skipped guard as
+     * {@link #publishAlterColumnMappingSummary} so a stale or already-compiled definition cannot overwrite newer state.
+     */
+    public void clearColumnMappingSummaryForAlterFallback(long definitionSeqTxn) {
+        while (true) {
+            final VersionedColumnMappingSummary cur = columnMappingSummary;
+            if (isSkippedDefinition(definitionSeqTxn, cur)
+                    || definitionSeqTxn < cur.definitionSeqTxn
+                    || (definitionSeqTxn == cur.definitionSeqTxn && cur.isCompiled)) {
+                return;
+            }
+            final VersionedColumnMappingSummary next = new VersionedColumnMappingSummary(
+                    null,
+                    definitionSeqTxn,
+                    cur.structureVersion,
+                    cur.appliedDefinitionSeqTxn,
+                    cur.skippedDefinitionSeqTxn,
+                    false
+            );
+            if (COLUMN_MAPPING_SUMMARY_UPDATER.compareAndSet(this, cur, next)) {
+                return;
+            }
+        }
+    }
+
+    /**
+     * Publishes the column mapping summary validated by {@code ALTER MATERIALIZED VIEW ... AS} for
+     * {@code definitionSeqTxn} at view column structure version {@code structureVersion}.
+     *
+     * @return {@link #ALTER_MAPPING_PUBLISHED} on CAS success, {@link #ALTER_MAPPING_RETRY_STRUCTURE} when a concurrent
+     * view column DDL advanced {@code structureVersion} past the caller's snapshot, or {@link #ALTER_MAPPING_SUPERSEDED}
+     * when {@code definitionSeqTxn} was skipped, superseded by a newer definition, or already compiled by a refresh.
+     */
+    public int publishAlterColumnMappingSummary(
+            @Nullable MatViewColumnMapping.Summary summary,
+            long definitionSeqTxn,
+            long structureVersion
+    ) {
+        while (true) {
+            final VersionedColumnMappingSummary cur = columnMappingSummary;
+            if (isSkippedDefinition(definitionSeqTxn, cur)
+                    || definitionSeqTxn < cur.definitionSeqTxn
+                    || (definitionSeqTxn == cur.definitionSeqTxn && cur.isCompiled)) {
+                return ALTER_MAPPING_SUPERSEDED;
+            }
+            if (structureVersion < cur.structureVersion) {
+                return ALTER_MAPPING_RETRY_STRUCTURE;
+            }
+            final VersionedColumnMappingSummary next = new VersionedColumnMappingSummary(
+                    summary,
+                    definitionSeqTxn,
+                    structureVersion,
+                    cur.appliedDefinitionSeqTxn,
+                    cur.skippedDefinitionSeqTxn,
+                    false
+            );
+            if (COLUMN_MAPPING_SUMMARY_UPDATER.compareAndSet(this, cur, next)) {
+                return ALTER_MAPPING_PUBLISHED;
+            }
+        }
+    }
+
+    /**
+     * Advances the monotonic applied-definition waterline when WAL apply installs a {@code MAT_VIEW_DEFINITION} event.
+     * Clears the summary when the stored summary belongs to an earlier definition so stale refreshes cannot clobber the
+     * newly applied SQL while an in-flight {@link MatViewAlter} or the next refresh can populate it.
+     */
+    public void recordAppliedColumnMappingDefinition(long appliedSeqTxn) {
+        while (true) {
+            final VersionedColumnMappingSummary cur = columnMappingSummary;
+            if (appliedSeqTxn <= cur.appliedDefinitionSeqTxn) {
+                return;
+            }
+            final VersionedColumnMappingSummary next;
+            if (cur.definitionSeqTxn < appliedSeqTxn) {
+                next = new VersionedColumnMappingSummary(
+                        null,
+                        appliedSeqTxn,
+                        cur.structureVersion,
+                        appliedSeqTxn,
+                        cur.skippedDefinitionSeqTxn,
+                        false
+                );
+            } else {
+                next = new VersionedColumnMappingSummary(
+                        cur.summary,
+                        cur.definitionSeqTxn,
+                        cur.structureVersion,
+                        appliedSeqTxn,
+                        cur.skippedDefinitionSeqTxn,
+                        cur.isCompiled
+                );
+            }
+            if (COLUMN_MAPPING_SUMMARY_UPDATER.compareAndSet(this, cur, next)) {
+                return;
+            }
+        }
+    }
+
+    /**
+     * Advances the monotonic skipped-definition waterline when WAL apply skips a stale {@code MAT_VIEW_DEFINITION}
+     * event or {@code RESUME WAL FROM TXN} skips unapplied view WAL transactions up to {@code skippedUpToSeqTxn}.
+     * Reverts the stored mapping to unknown ({@code null}) at {@code appliedDefinitionSeqTxn} if it belonged to a
+     * skipped definition, and rejects any paused {@link MatViewAlter} for a skipped {@code seqTxn}.
+     */
+    public void recordSkippedColumnMappingDefinition(long skippedUpToSeqTxn) {
+        while (true) {
+            final VersionedColumnMappingSummary cur = columnMappingSummary;
+            if (skippedUpToSeqTxn <= cur.skippedDefinitionSeqTxn) {
+                return;
+            }
+            final VersionedColumnMappingSummary next;
+            if (cur.definitionSeqTxn > cur.appliedDefinitionSeqTxn && cur.definitionSeqTxn <= skippedUpToSeqTxn) {
+                next = new VersionedColumnMappingSummary(
+                        null,
+                        cur.appliedDefinitionSeqTxn,
+                        cur.structureVersion,
+                        cur.appliedDefinitionSeqTxn,
+                        skippedUpToSeqTxn,
+                        false
+                );
+            } else {
+                next = new VersionedColumnMappingSummary(
+                        cur.summary,
+                        cur.definitionSeqTxn,
+                        cur.structureVersion,
+                        cur.appliedDefinitionSeqTxn,
+                        skippedUpToSeqTxn,
+                        cur.isCompiled
+                );
+            }
+            if (COLUMN_MAPPING_SUMMARY_UPDATER.compareAndSet(this, cur, next)) {
+                return;
+            }
+        }
+    }
+
+    /**
+     * Updates the column mapping summary from a refresh or {@code RESUME} compile (or non-transient compile/mapping
+     * failure with {@code summary == null}). Accepts via CAS only when both {@code definitionSeqTxn} and
+     * {@code structureVersion} are at least the stored versions and {@code definitionSeqTxn} has not been skipped.
+     */
+    public boolean updateColumnMappingSummary(
+            @Nullable MatViewColumnMapping.Summary summary,
+            long definitionSeqTxn,
+            long structureVersion
+    ) {
+        while (true) {
+            final VersionedColumnMappingSummary cur = columnMappingSummary;
+            if (definitionSeqTxn < cur.definitionSeqTxn
+                    || structureVersion < cur.structureVersion
+                    || isSkippedDefinition(definitionSeqTxn, cur)) {
+                return false;
+            }
+            final VersionedColumnMappingSummary next = new VersionedColumnMappingSummary(
+                    summary,
+                    definitionSeqTxn,
+                    structureVersion,
+                    cur.appliedDefinitionSeqTxn,
+                    cur.skippedDefinitionSeqTxn,
+                    true
+            );
+            if (COLUMN_MAPPING_SUMMARY_UPDATER.compareAndSet(this, cur, next)) {
+                return true;
+            }
+        }
+    }
+
+    /**
+     * Publishes the column mapping after the view's sequencer commits an {@code ADD COLUMN} at
+     * {@code newStructureVersion}. When a newer {@code ALTER ... AS} already updated the definition past
+     * {@code compiledDefinitionSeqTxn}, transforms that newer summary with the added column instead of overwriting it
+     * with the older compiled SQL.
+     */
+    public void updateColumnMappingSummaryOnAddColumn(
+            @Nullable MatViewColumnMapping.Summary compiledSummary,
+            long compiledDefinitionSeqTxn,
+            TableRecordMetadata viewMetadataBeforeAdd,
+            CharSequence addedColumnName,
+            long newStructureVersion
+    ) {
+        while (true) {
+            final VersionedColumnMappingSummary cur = columnMappingSummary;
+            if (newStructureVersion <= cur.structureVersion) {
+                return;
+            }
+            final VersionedColumnMappingSummary next;
+            if (cur.definitionSeqTxn > compiledDefinitionSeqTxn) {
+                next = new VersionedColumnMappingSummary(
+                        MatViewColumnMapping.summarizeWithViewColumn(cur.summary, viewMetadataBeforeAdd, addedColumnName),
+                        cur.definitionSeqTxn,
+                        newStructureVersion,
+                        cur.appliedDefinitionSeqTxn,
+                        cur.skippedDefinitionSeqTxn,
+                        cur.isCompiled
+                );
+            } else {
+                next = new VersionedColumnMappingSummary(
+                        MatViewColumnMapping.summarizeWithViewColumn(compiledSummary, viewMetadataBeforeAdd, addedColumnName),
+                        compiledDefinitionSeqTxn,
+                        newStructureVersion,
+                        cur.appliedDefinitionSeqTxn,
+                        cur.skippedDefinitionSeqTxn,
+                        true
+                );
+            }
+            if (COLUMN_MAPPING_SUMMARY_UPDATER.compareAndSet(this, cur, next)) {
+                return;
+            }
+        }
+    }
+
+    /**
+     * Publishes the column mapping after the view's sequencer commits a {@code DROP COLUMN} at
+     * {@code newStructureVersion}, removing {@code droppedColumnName} from the latest stored summary inside the CAS
+     * loop while preserving its definition version and compilation provenance.
+     */
+    public void updateColumnMappingSummaryOnDropColumn(
+            TableRecordMetadata viewMetadataBeforeDrop,
+            CharSequence droppedColumnName,
+            long newStructureVersion
+    ) {
+        while (true) {
+            final VersionedColumnMappingSummary cur = columnMappingSummary;
+            if (newStructureVersion <= cur.structureVersion) {
+                return;
+            }
+            final VersionedColumnMappingSummary next = new VersionedColumnMappingSummary(
+                    MatViewColumnMapping.summarizeWithoutViewColumn(cur.summary, viewMetadataBeforeDrop, droppedColumnName),
+                    cur.definitionSeqTxn,
+                    newStructureVersion,
+                    cur.appliedDefinitionSeqTxn,
+                    cur.skippedDefinitionSeqTxn,
+                    cur.isCompiled
+            );
+            if (COLUMN_MAPPING_SUMMARY_UPDATER.compareAndSet(this, cur, next)) {
+                return;
+            }
+        }
+    }
+
     public void setLastPeriodHi(long lastPeriodHi) {
         this.lastPeriodHi = lastPeriodHi;
     }
@@ -1210,12 +2535,207 @@ public class MatViewState implements QuietCloseable {
         lastRefreshBaseTxn = txn;
     }
 
+    public void setLastRefreshFrozenBoundaryFloor(long floor, int limitHoursOrMonths) {
+        assert latch.get();
+        lastRefreshFrozenBoundaryFloor = floor;
+        lastRefreshFrozenBoundaryLimitHoursOrMonths = limitHoursOrMonths;
+    }
+
+    /**
+     * Publishes the frozen-zone boundary floor that the refresh holding the latch staged for its
+     * commit, or clears it with {@link Numbers#LONG_NULL}. The refresh deletes nothing below it, and
+     * the backfill validator and {@code materialized_views().backfill_max_ts} cap their floor at it
+     * until {@link #unlock()} clears it. The caller holds the latch.
+     */
+    public void setRunningRefreshFrozenBoundaryFloor(long floor) {
+        assert latch.get();
+        runningRefreshFrozenBoundaryFloor = floor;
+    }
+
+    /**
+     * Records that the {@code _mv.s} state file now holds {@code frontier} as the persisted
+     * backfill frontier. Called by the WAL apply path right after it (re)writes the state file.
+     * Apply thread only.
+     */
+    public void setPersistedBackfillFrontier(long frontier) {
+        persistedBackfillFrontier = frontier;
+    }
+
+    /**
+     * Records that the {@code _mv.s} state file now holds {@code bucketEnd} as the persisted applied backfill bucket
+     * end, as {@link #setPersistedBackfillFrontier(long)} does for the frontier. Apply thread only.
+     */
+    public void setPersistedBackfillBucketEnd(long bucketEnd) {
+        persistedBackfillBucketEnd = bucketEnd;
+    }
+
+    /**
+     * Advance the backfill frontier high-water mark to {@code anchor} (a monotonic max;
+     * lower values are ignored). Called from the WAL apply path
+     * ({@link io.questdb.cairo.wal.ApplyWal2TableJob#reconstructBackfillFrontier}) after a user
+     * backfill txn has been committed, with the boundary anchor derived from the committed row
+     * ({@code bucketEnd + LIMIT}). It is deliberately NOT advanced by the commit-time validator,
+     * which is a pre-commit hook: advancing this persisted, no-rollback max before the txn is
+     * sealed could leave it permanently over-advanced if the commit fails. The validator raises
+     * {@link #advanceAcceptedBackfillFrontier(long) the accepted-backfill frontier} instead, which
+     * is never persisted. The refresh job folds this value into its boundary anchor (alongside
+     * {@code max(base_ts)} and {@code max(view_ts)}), so once a backfill has applied, a later
+     * {@code max(base_ts)} retreat (base partition drop / re-ingestion) cannot pull the boundary
+     * back over it -- the case {@code max(view_ts)} alone cannot cover because a backfilled row is
+     * older than the view's materialised frontier.
+     * <p>
+     * Lock-free CAS max: the apply path advances it while the refresh job reads it concurrently.
+     */
+    public void advanceBackfillFrontier(long anchor) {
+        advance(backfillFrontier, anchor);
+    }
+
+    /**
+     * Raises the highest bucket end of the applied backfills to {@code bucketEnd} (a monotonic max), next to
+     * {@link #advanceBackfillFrontier(long)}, which records the same backfill as an anchor. The period timer's refresh
+     * starts above it: it computes a period whole from lastPeriodHi, a position, and a frontier anchor converts back
+     * to a bucket end only under the LIMIT that recorded it.
+     * <p>
+     * Lock-free CAS max: the apply path advances it while the refresh job reads it concurrently.
+     */
+    public void advanceBackfillBucketEnd(long bucketEnd) {
+        advance(backfillBucketEnd, bucketEnd);
+    }
+
+    /**
+     * Raises the accepted-backfill frontier to {@code anchor} (a monotonic max; lower values are
+     * ignored): {@link MatViewBackfillValidator#safeBackfillAnchor} of the bucket end of a user
+     * backfill that the commit-time check accepted, before the commit is sequenced, or that the
+     * view's WAL held unapplied when the node booted or was promoted. The refresh job folds it into its boundary as
+     * it folds {@link #getBackfillFrontier() the backfill frontier}, which covers the backfill only
+     * once it applies. Never lowered and never persisted.
+     * <p>
+     * Lock-free CAS max: commit threads raise it while the refresh job reads it concurrently.
+     */
+    public void advanceAcceptedBackfillFrontier(long anchor) {
+        advance(acceptedBackfillFrontier, anchor);
+    }
+
+    /**
+     * Raises the highest bucket end of the accepted backfills to {@code bucketEnd} (a monotonic max), next to
+     * {@link #advanceAcceptedBackfillFrontier(long)}, which records the same backfill as an anchor, and kept the same
+     * way: in memory only, never lowered, and seeded by the boot load and a promote from the view's unapplied WAL. See
+     * {@link #advanceBackfillBucketEnd(long)} for why the period timer's refresh needs the position.
+     * <p>
+     * Lock-free CAS max: commit threads raise it while the refresh job reads it concurrently.
+     */
+    public void advanceAcceptedBackfillBucketEnd(long bucketEnd) {
+        advance(acceptedBackfillBucketEnd, bucketEnd);
+    }
+
     public void setLastRefreshStartTimestampUs(long timestampUs) {
         lastRefreshStartTimestampUs = timestampUs;
     }
 
     public void setLastRefreshTimestampUs(long timestampUs) {
         this.lastRefreshFinishTimestampUs = timestampUs;
+    }
+
+    /**
+     * Test seam: runs once in ALTER MATERIALIZED VIEW ... AS after the statement sequenced its definition event
+     * and checked its base table name, right before the column mapping publication CAS loop. One-shot: the seam clears
+     * itself before firing.
+     */
+    @TestOnly
+    public void setOnAlterDefinitionSequencedForTesting(Runnable onAlterDefinitionSequencedForTesting) {
+        this.onAlterDefinitionSequencedForTesting = onAlterDefinitionSequencedForTesting;
+    }
+
+    /**
+     * Test seam: runs once, in ALTER MATERIALIZED VIEW ... AS, between the validation of the new SQL and the write of
+     * its definition event.
+     */
+    @TestOnly
+    public void setOnAlterValidatedForTesting(Runnable onAlterValidatedForTesting) {
+        this.onAlterValidatedForTesting = onAlterValidatedForTesting;
+    }
+
+    /**
+     * Test seam: runs once in {@link #isBackfillOpening()}, after it read the count of SET REFRESH LIMIT statements in
+     * flight and before it reads the pending and applied records. Tests use it to let a statement record its ALTER and
+     * leave the count, or the WAL apply run, in that window. One-shot: the seam clears itself before firing.
+     */
+    @TestOnly
+    public void setOnBackfillOpeningCountReadForTesting(Runnable onBackfillOpeningCountReadForTesting) {
+        this.onBackfillOpeningCountReadForTesting = onBackfillOpeningCountReadForTesting;
+    }
+
+    /**
+     * Test seam: runs once in {@link #isBackfillOpening()}, after it read the pending and applied records and before it
+     * reads the definition's REFRESH LIMIT. Tests use it to run the WAL apply of the ALTER in that window. One-shot: the
+     * seam clears itself before firing.
+     */
+    @TestOnly
+    public void setOnBackfillOpeningRecordsReadForTesting(Runnable onBackfillOpeningRecordsReadForTesting) {
+        this.onBackfillOpeningRecordsReadForTesting = onBackfillOpeningRecordsReadForTesting;
+    }
+
+    /**
+     * Test seam: runs once in {@link #recordBareNameSwitch}, under the lock that serializes its writers, after it built
+     * the updated copy of the view's bare-name switches and before it publishes the copy. Tests use it to hold the
+     * bare-name guard of one base table there while the guard of another base table records a switch on the same view.
+     * One-shot: the seam clears itself before firing.
+     */
+    @TestOnly
+    public void setOnBareNameSwitchCopiedForTesting(Runnable onBareNameSwitchCopiedForTesting) {
+        this.onBareNameSwitchCopiedForTesting = onBareNameSwitchCopiedForTesting;
+    }
+
+    /**
+     * Test seam: runs once in the bare-name guard, after it recorded the bare-name switches of a base column change on
+     * the view, see {@link MatViewBareNameGuard}: in its check before the change applies, before it reads the view's
+     * resuming and invalid flags; in its check after the change, before it reads the view's refresh position. Tests use
+     * it to run RESUME or a refresh in that window. One-shot: the seam clears itself before firing.
+     */
+    @TestOnly
+    public void setOnBareNameSwitchRecordedForTesting(Runnable onBareNameSwitchRecordedForTesting) {
+        this.onBareNameSwitchRecordedForTesting = onBareNameSwitchRecordedForTesting;
+    }
+
+    /**
+     * Test seam: runs once in {@code claimDeferredDefinitionRefresh}, after the claim read a request without the lock and
+     * before it takes the lock. Tests use it to run another claim in that window. One-shot: the seam clears itself before
+     * firing.
+     */
+    @TestOnly
+    public void setOnDeferredDefinitionClaimForTesting(Runnable onDeferredDefinitionClaimForTesting) {
+        this.onDeferredDefinitionClaimForTesting = onDeferredDefinitionClaimForTesting;
+    }
+
+    /**
+     * Test seam: runs once in {@code requestDeferredDefinitionRefresh}, after a refresh found a definition pending and
+     * before it checks again and registers its request under the lock. Tests use it to apply or skip the definition
+     * event in that window. One-shot: the seam clears itself before firing.
+     */
+    @TestOnly
+    public void setOnDeferredDefinitionRequestForTesting(Runnable onDeferredDefinitionRequestForTesting) {
+        this.onDeferredDefinitionRequestForTesting = onDeferredDefinitionRequestForTesting;
+    }
+
+    /**
+     * Test seam: runs once in ALTER MATERIALIZED VIEW ... AS, after the statement wrote its definition event, and, with
+     * a base change, released the view latch, and before it records the event's seqTxn, see
+     * {@link #getPendingDefinitionSeqTxn()}. Tests use it to run a refresh in that window. One-shot: the seam clears
+     * itself before firing.
+     */
+    @TestOnly
+    public void setOnDefinitionEventWrittenForTesting(Runnable onDefinitionEventWrittenForTesting) {
+        this.onDefinitionEventWrittenForTesting = onDefinitionEventWrittenForTesting;
+    }
+
+    /**
+     * Test seam: runs once, while a REFRESH or a view ADD COLUMN, DROP COLUMN or ALTER ... AS waits for the definition
+     * event of an ALTER MATERIALIZED VIEW ... AS to apply, see {@link MatViewAlter#awaitPendingDefinition} and
+     * {@link MatViewAlter#awaitPendingDefinitionOrRefuse}.
+     */
+    @TestOnly
+    public void setOnDefinitionWaitForTesting(Runnable onDefinitionWaitForTesting) {
+        this.onDefinitionWaitForTesting = onDefinitionWaitForTesting;
     }
 
     /**
@@ -1280,6 +2800,73 @@ public class MatViewState implements QuietCloseable {
         this.onPendingInvalidationMarkerReadForTesting = onPendingInvalidationMarkerReadForTesting;
     }
 
+    /**
+     * Test seam: runs once in ALTER MATERIALIZED VIEW ... SET REFRESH LIMIT to a non-zero limit, after the view's WAL
+     * sequenced the ALTER and before the statement records its seqTxn and leaves the count of statements in flight, see
+     * {@link #endRefreshLimitSequencing(long)}. Tests use it to write into the view in that window. One-shot: the seam
+     * clears itself before firing.
+     */
+    @TestOnly
+    public void setOnRefreshLimitSequencedForTesting(Runnable onRefreshLimitSequencedForTesting) {
+        this.onRefreshLimitSequencedForTesting = onRefreshLimitSequencedForTesting;
+    }
+
+    /**
+     * Test seam: runs once while REFRESH MATERIALIZED VIEW ... RESUME holds the view latch, right after it set the
+     * view's resuming flag and before it reads the view's bare-name switches, see {@link MatViewResume}. Tests use it
+     * to make the bare-name guard record a switch in that window. One-shot: the seam clears itself before firing.
+     */
+    @TestOnly
+    public void setOnResumeFlagSetForTesting(Runnable onResumeFlagSetForTesting) {
+        this.onResumeFlagSetForTesting = onResumeFlagSetForTesting;
+    }
+
+    /**
+     * Test seam: runs once while REFRESH MATERIALIZED VIEW ... RESUME holds the view latch, right after it took it
+     * and before it checks the view again. Tests use it to make an invalidation, a FULL refresh request, a demote or
+     * a base table replacement arrive while RESUME holds the latch. One-shot: the seam clears itself before firing.
+     */
+    @TestOnly
+    public void setOnResumeHoldingLockForTesting(Runnable onResumeHoldingLockForTesting) {
+        this.onResumeHoldingLockForTesting = onResumeHoldingLockForTesting;
+    }
+
+    /**
+     * Test seam: runs once when REFRESH MATERIALIZED VIEW ... RESUME finds the view latch held by another holder,
+     * before it polls the latch again. Tests use it to release the latch, or to cancel the statement, at a known
+     * point of the wait. One-shot: the seam clears itself before firing.
+     */
+    @TestOnly
+    public void setOnResumeLatchBusyForTesting(Runnable onResumeLatchBusyForTesting) {
+        this.onResumeLatchBusyForTesting = onResumeLatchBusyForTesting;
+    }
+
+    /**
+     * Test seam: runs once after REFRESH MATERIALIZED VIEW ... RESUME found the view's WAL applied and before it
+     * tries the view latch. Tests use it to commit a view WAL transaction in that window. One-shot: the seam clears
+     * itself before firing.
+     */
+    @TestOnly
+    public void setOnResumeWalAppliedForTesting(Runnable onResumeWalAppliedForTesting) {
+        this.onResumeWalAppliedForTesting = onResumeWalAppliedForTesting;
+    }
+
+    /**
+     * Test seam: runs once when REFRESH MATERIALIZED VIEW ... RESUME finds the view's WAL not applied yet, before it
+     * checks the statement's timeout and waits. Tests use it to drop the view, or to expire the statement's timeout,
+     * while RESUME waits. One-shot: the seam clears itself before firing.
+     */
+    @TestOnly
+    public void setOnResumeWalWaitForTesting(Runnable onResumeWalWaitForTesting) {
+        this.onResumeWalWaitForTesting = onResumeWalWaitForTesting;
+    }
+
+    // Records how the copier built from the next cached factory copies, see isRecordCopyPositional.
+    public void setRecordCopyPositional(boolean isRecordCopyPositional) {
+        assert latch.get();
+        this.isRecordCopyPositional = isRecordCopyPositional;
+    }
+
     public void setRefreshIntervals(LongList refreshIntervals) {
         this.refreshIntervals.clear();
         this.refreshIntervals.addAll(refreshIntervals);
@@ -1302,6 +2889,14 @@ public class MatViewState implements QuietCloseable {
         this.avgCommitNanos = Math.max(0, commitNanos);
         this.avgScanSampleNanos = Math.max(0, scanSampleNanos);
         this.avgScanRangeTsUnits = Math.max(0, scanRangeTsUnits);
+    }
+
+    /**
+     * Sets or clears the resuming flag, see {@link #isResuming()}. The caller holds the latch.
+     */
+    void setResuming(boolean isResuming) {
+        assert latch.get();
+        this.isResuming = isResuming;
     }
 
     public void setViewDefinition(MatViewDefinition viewDefinition) {
@@ -1343,8 +2938,29 @@ public class MatViewState implements QuietCloseable {
             onBeforeUnlockForTesting = null;
             onBeforeUnlock.run();
         }
+        // The refresh that published the floor ends with this release, whether it committed, deferred or failed. Clear
+        // the floor before the latch frees, so that no later holder starts with it.
+        runningRefreshFrozenBoundaryFloor = Numbers.LONG_NULL;
         if (!latch.compareAndSet(true, false)) {
             throw new IllegalStateException("cannot unlock, not locked");
+        }
+    }
+
+    private static boolean isSkippedDefinition(long definitionSeqTxn, VersionedColumnMappingSummary cur) {
+        return definitionSeqTxn > cur.appliedDefinitionSeqTxn && definitionSeqTxn <= cur.skippedDefinitionSeqTxn;
+    }
+
+    // A base column change that switches a bare select-list name of the view's SQL, see recordBareNameSwitch().
+    static final class BareNameSwitch {
+        final int baseTableId;
+        final long baseTableTxn;
+        // the name as the view's SQL wrote it when the bare-name guard recorded the switch
+        final String name;
+
+        private BareNameSwitch(String name, int baseTableId, long baseTableTxn) {
+            this.name = name;
+            this.baseTableId = baseTableId;
+            this.baseTableTxn = baseTableTxn;
         }
     }
 
@@ -1360,11 +2976,15 @@ public class MatViewState implements QuietCloseable {
 
     private static final class PendingInvalidation {
         private final Object fullRefreshOwner;
+        // Whether a reason publication merged into this marker carried a base table change, a base token and txn,
+        // also when the merge lost them.
+        private final boolean hasBaseTableChange;
         private final TableToken invalidationBaseTableToken;
         private final long invalidationBaseTxn;
         private final boolean isInvalidationForced;
         private final String reason;
 
+        // A marker without a base table change, such as one that carries a full refresh owner only.
         private PendingInvalidation(
                 String reason,
                 TableToken invalidationBaseTableToken,
@@ -1372,11 +2992,51 @@ public class MatViewState implements QuietCloseable {
                 boolean isInvalidationForced,
                 Object fullRefreshOwner
         ) {
+            this(reason, invalidationBaseTableToken, invalidationBaseTxn, false, isInvalidationForced, fullRefreshOwner);
+        }
+
+        private PendingInvalidation(
+                String reason,
+                TableToken invalidationBaseTableToken,
+                long invalidationBaseTxn,
+                boolean hasBaseTableChange,
+                boolean isInvalidationForced,
+                Object fullRefreshOwner
+        ) {
             this.fullRefreshOwner = fullRefreshOwner;
+            this.hasBaseTableChange = hasBaseTableChange;
             this.invalidationBaseTableToken = invalidationBaseTableToken;
             this.invalidationBaseTxn = invalidationBaseTxn;
             this.isInvalidationForced = isInvalidationForced;
             this.reason = reason;
+        }
+    }
+
+    private static final class VersionedColumnMappingSummary {
+        static final VersionedColumnMappingSummary INITIAL =
+                new VersionedColumnMappingSummary(null, -1, -1, -1, -1, false);
+
+        final long appliedDefinitionSeqTxn;
+        final long definitionSeqTxn;
+        final boolean isCompiled;
+        final long skippedDefinitionSeqTxn;
+        final long structureVersion;
+        final @Nullable MatViewColumnMapping.Summary summary;
+
+        private VersionedColumnMappingSummary(
+                @Nullable MatViewColumnMapping.Summary summary,
+                long definitionSeqTxn,
+                long structureVersion,
+                long appliedDefinitionSeqTxn,
+                long skippedDefinitionSeqTxn,
+                boolean isCompiled
+        ) {
+            this.summary = summary;
+            this.definitionSeqTxn = definitionSeqTxn;
+            this.structureVersion = structureVersion;
+            this.appliedDefinitionSeqTxn = appliedDefinitionSeqTxn;
+            this.skippedDefinitionSeqTxn = skippedDefinitionSeqTxn;
+            this.isCompiled = isCompiled;
         }
     }
 }

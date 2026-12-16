@@ -35,6 +35,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointRepairRoute;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairSession;
 import io.questdb.cairo.lv.LiveViewCheckpointRowPositionDeltaReader;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineReader;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewWindow;
@@ -42,7 +43,6 @@ import io.questdb.griffin.SqlException;
 import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.str.Path;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
@@ -755,13 +755,12 @@ public class LiveViewCheckpointSegmentRepairTest extends AbstractLiveViewTest {
         // The case above over a base whose created_at has nanosecond precision. The first round's
         // coalesced drain restores the runtime to the root its day-nine repair sealed at the
         // frontier, the head row 2026-01-10T01:00, and logs that root in nanoseconds.
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
-            assertCoalescedBackfillRepairsPerSegment(INDEXED_KEY, "", true, "TIMESTAMP_NS", capture);
-            capture.assertLogged("live view restored its runtime to the root at the frontier ahead of a segment loop "
-                    + "[view=lv, boundary=2026-01-10T01:00:00.000000000Z, checkpointId=");
+            assertCoalescedBackfillRepairsPerSegment(INDEXED_KEY, "", true, "TIMESTAMP_NS", events);
+            events.assertLogged(LiveViewEvent.FRONTIER_ROOT_RESTORED, "[view=lv, boundary=2026-01-10T01:00:00.000000000Z, checkpointId=");
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -780,13 +779,12 @@ public class LiveViewCheckpointSegmentRepairTest extends AbstractLiveViewTest {
     public void testInOrderRowsCoalescedWithALateCommitAtTheNewestRootFallBackToTheUnionRangeWhenTheFrontierRootFaultsOverANanosecondBase() throws Exception {
         // The case above over a base whose created_at has nanosecond precision: the line the failed
         // restore logs names the root at the frontier, the head row 2026-01-10T01:00, in nanoseconds.
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
-            assertCoalescedBackfillFallsBackToTheUnionRangeWhenTheFrontierRootFaults("TIMESTAMP_NS", capture);
-            capture.assertLogged("could not restore live view runtime to the root at the frontier, repairing the union range "
-                    + "[view=lv, boundary=2026-01-10T01:00:00.000000000Z, checkpointId=");
+            assertCoalescedBackfillFallsBackToTheUnionRangeWhenTheFrontierRootFaults("TIMESTAMP_NS", events);
+            events.assertLogged(LiveViewEvent.FRONTIER_ROOT_RESTORE_FAILED, "[view=lv, boundary=2026-01-10T01:00:00.000000000Z, checkpointId=");
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -838,13 +836,13 @@ public class LiveViewCheckpointSegmentRepairTest extends AbstractLiveViewTest {
         // The case above over a base whose created_at has nanosecond precision. The loop's only
         // closed segment is the coalesced late row's day, 2026-01-08, and the line it stops on
         // names that day's start in nanoseconds, with nothing left queued behind it.
-        final LogCapture capture = new LogCapture();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
         try {
-            assertCoalescedBackfillRecoversAnUnappliedSegmentReplacementOverALossyBase("TIMESTAMP_NS", capture);
-            capture.assertLogged("live view segment repair stopped on an unapplied replacement [view=lv, "
+            assertCoalescedBackfillRecoversAnUnappliedSegmentReplacementOverALossyBase("TIMESTAMP_NS", events);
+            events.assertLogged(LiveViewEvent.SEGMENT_REPAIR_STOPPED_UNAPPLIED, "[view=lv, "
                     + "segmentStart=2026-01-08T00:00:00.000000000Z, queued=0]");
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -1887,7 +1885,7 @@ public class LiveViewCheckpointSegmentRepairTest extends AbstractLiveViewTest {
      */
     private void assertCoalescedBackfillFallsBackToTheUnionRangeWhenTheFrontierRootFaults(
             String timestampType,
-            @Nullable LogCapture capture
+            @Nullable LiveViewEventRecorder events
     ) throws Exception {
         final LiveViewMidDrainFault fault = new LiveViewMidDrainFault();
         assertMemoryLeak(fault.facade(), () -> {
@@ -1900,13 +1898,12 @@ public class LiveViewCheckpointSegmentRepairTest extends AbstractLiveViewTest {
                 fault.armFrontierRootRestoreOpen(ERRNO_EMFILE);
                 execute("INSERT INTO tx VALUES " + row(9, 3, "acct-2"));
                 drainWalQueue();
-                if (capture != null) {
-                    capture.start();
+                if (events != null) {
+                    events.start();
                 }
                 driveRefreshToQuiescence(job);
-                if (capture != null) {
-                    capture.drain();
-                    capture.stop();
+                if (events != null) {
+                    events.stop();
                 }
                 Assert.assertEquals("the frontier root's restore must have been failed once", 1, fault.getAnchorRestoreOpenFailures());
                 // The day-nine commit repairs its own closed day, as in the case this one extends.
@@ -1941,7 +1938,7 @@ public class LiveViewCheckpointSegmentRepairTest extends AbstractLiveViewTest {
      */
     private void assertCoalescedBackfillRecoversAnUnappliedSegmentReplacementOverALossyBase(
             String timestampType,
-            @Nullable LogCapture capture
+            @Nullable LiveViewEventRecorder events
     ) throws Exception {
         assertMemoryLeak(() -> {
             createBackfillView(INDEXED_KEY, "", timestampType);
@@ -1967,8 +1964,8 @@ public class LiveViewCheckpointSegmentRepairTest extends AbstractLiveViewTest {
                 });
                 execute("INSERT INTO tx VALUES " + row(9, 3, "acct-2"));
                 drainWalQueue();
-                if (capture != null) {
-                    capture.start();
+                if (events != null) {
+                    events.start();
                 }
                 boolean isReplacementPending = false;
                 for (int i = 0; i < REFRESH_TURNS_TO_PARK && !isReplacementPending; i++) {
@@ -1976,9 +1973,8 @@ public class LiveViewCheckpointSegmentRepairTest extends AbstractLiveViewTest {
                     job.run();
                     isReplacementPending = viewInstance().getPendingReplacementLvSeqTxn() != Numbers.LONG_NULL;
                 }
-                if (capture != null) {
-                    capture.drain();
-                    capture.stop();
+                if (events != null) {
+                    events.stop();
                 }
                 Assert.assertTrue("the segment repair's replacement must stay unapplied", isReplacementPending);
                 hooks(job).setSimulateRepairApplyFailure(false);
@@ -2040,15 +2036,15 @@ public class LiveViewCheckpointSegmentRepairTest extends AbstractLiveViewTest {
             String filter,
             boolean isAppliedBeforeTheNextPass,
             String timestampType,
-            @Nullable LogCapture capture
+            @Nullable LiveViewEventRecorder events
     ) throws Exception {
         assertMemoryLeak(() -> {
             createBackfillView(keyColumnType, filter, timestampType);
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 driveRefreshToQuiescence(job);
                 commit(row(10, 1, "acct-1"), job);
-                if (capture != null) {
-                    capture.start();
+                if (events != null) {
+                    events.start();
                 }
                 for (int round = 0; round < 3; round++) {
                     final int lateDay = 9 - 2 * round;
@@ -2078,9 +2074,8 @@ public class LiveViewCheckpointSegmentRepairTest extends AbstractLiveViewTest {
                     );
                     assertViewMatchesRecompute();
                 }
-                if (capture != null) {
-                    capture.drain();
-                    capture.stop();
+                if (events != null) {
+                    events.stop();
                 }
             }
 

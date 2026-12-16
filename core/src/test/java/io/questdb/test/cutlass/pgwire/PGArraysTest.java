@@ -130,6 +130,48 @@ public class PGArraysTest extends BasePGTest {
     }
 
     @Test
+    public void testArrayBindCaseOperand() throws Exception {
+        // A pg array OID carries no dimensionality, so PARSE types the parameter with weak dims, and
+        // the CASE over it keeps every key to compare once BIND gives the parameter its shape, as '='
+        // does. Extended mode only: simple mode inlines the parameter as a string literal.
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+            execute("CREATE TABLE t (x INT, a DOUBLE[])");
+            execute("INSERT INTO t VALUES (1, ARRAY[1.0, 2.0]), (2, ARRAY[5.0, 5.0]), (3, NULL)");
+            try (PreparedStatement stmt = connection.prepareStatement("""
+                    SELECT x, CASE a + ? WHEN ARRAY[2.0, 4.0] THEN 'match' ELSE 'other' END k, a + ? = ARRAY[2.0, 4.0] eq
+                    FROM t ORDER BY x""")) {
+                final Double[][] binds = {{1d, 2d}, {-3d, -1d}};
+                final String[] expected = {
+                        "x[INTEGER],k[VARCHAR],eq[BIT]\n1,match,true\n2,other,false\n3,other,false\n",
+                        "x[INTEGER],k[VARCHAR],eq[BIT]\n1,other,false\n2,match,true\n3,other,false\n"
+                };
+                for (int i = 0; i < binds.length; i++) {
+                    stmt.setArray(1, connection.createArrayOf("float8", binds[i]));
+                    stmt.setArray(2, connection.createArrayOf("float8", binds[i]));
+                    sink.clear();
+                    try (ResultSet rs = stmt.executeQuery()) {
+                        assertResultSet(expected[i], sink, rs);
+                    }
+                }
+            }
+            try (PreparedStatement stmt = connection.prepareStatement(
+                    "SELECT CASE ? WHEN ARRAY[1.0, 2.0] THEN 'vector' WHEN ARRAY[[1.0, 2.0]] THEN 'matrix' ELSE 'other' END k"
+            )) {
+                stmt.setArray(1, connection.createArrayOf("float8", new Double[]{1d, 2d}));
+                sink.clear();
+                try (ResultSet rs = stmt.executeQuery()) {
+                    assertResultSet("k[VARCHAR]\nvector\n", sink, rs);
+                }
+                stmt.setArray(1, connection.createArrayOf("float8", new Double[][]{{1d, 2d}}));
+                sink.clear();
+                try (ResultSet rs = stmt.executeQuery()) {
+                    assertResultSet("k[VARCHAR]\nmatrix\n", sink, rs);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testArrayBindDimLength() throws Exception {
         // dim_length() over an array BIND VARIABLE, with a non-constant dimension so it takes the
         // runtime Func rather than the constant-folded one. A pg array OID carries no dimensionality,

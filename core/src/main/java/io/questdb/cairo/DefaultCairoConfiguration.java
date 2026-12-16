@@ -2037,7 +2037,7 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
 
     @Override
     public boolean isO3PartitionMergeAppendEnabled() {
-        return false;
+        return true;
     }
 
     @Override

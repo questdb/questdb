@@ -199,13 +199,13 @@ public class UnorderedPageFrameReduceJob implements Job, QuietCloseable {
                         }
                     } catch (Throwable th) {
                         if (frameSequence.isReducerFailureReportable(th)) {
+                            frameSequence.setError(th);
                             LOG.error()
                                     .$("reduce error [error=").$(th)
                                     .$(", id=").$(frameSequence.getId())
                                     .$(", frameIndex=").$(frameIndex)
                                     .$(", frameCount=").$(frameSequence.getFrameCount())
                                     .I$();
-                            frameSequence.setError(th);
                         }
                     } finally {
                         try {

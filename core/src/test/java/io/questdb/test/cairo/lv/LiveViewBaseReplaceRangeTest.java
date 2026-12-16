@@ -35,6 +35,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointRepairMarker;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairRoute;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineStoreWriter;
 import io.questdb.cairo.lv.LiveViewCompiledPlan;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewRefreshStats;
@@ -50,7 +51,6 @@ import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.std.TestFilesFacadeImpl;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
@@ -246,8 +246,8 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                 commitTwoBatchesOverTheLostDay(job, 59);
                 final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
                 Assert.assertNotNull(instance);
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     assertZeroRowDepartureSealsTheFrontier(
                             job,
@@ -264,11 +264,10 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                                     2026-01-01T00:56:00.000000Z -> 58
                                     """
                     );
-                    capture.drain();
-                    capture.assertLogged("live view O3 head miss derived the frontier state [view=lv, frontier=2026-01-01T00:56:00.000000Z, "
+                    events.assertLogged(LiveViewEvent.O3_HEAD_MISS_FRONTIER_STATE_DERIVED, "[view=lv, frontier=2026-01-01T00:56:00.000000Z, "
                             + "floor=2026-01-01T00:55:00.000000Z, openBelow=false, route=warm-up, rootMaxTs=2025-12-31T23:55:00.000000Z, rows=2]");
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
             }
             final String rows = headMissDepartureRows(true, 56);
@@ -304,8 +303,8 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                 drainWalQueue();
                 driveRefreshToQuiescence(job);
                 commitAndRefresh(job, minuteRowsOfA(0, 30, "-1.0") + ", " + minuteRowsOfA(31, 33, "1.0"));
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     assertZeroRowDepartureSealsTheFrontier(
                             job,
@@ -322,11 +321,10 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                                     2025-12-31T23:55:00.000000Z -> 2
                                     """
                     );
-                    capture.drain();
-                    capture.assertLogged("live view O3 head miss derived the frontier state [view=lv, frontier=2025-12-31T23:55:00.000000Z, "
+                    events.assertLogged(LiveViewEvent.O3_HEAD_MISS_FRONTIER_STATE_DERIVED, "[view=lv, frontier=2025-12-31T23:55:00.000000Z, "
                             + "floor=2025-12-31T23:54:00.000000Z, openBelow=false, route=warm-up, rootMaxTs=2025-12-31T23:50:00.000000Z, rows=0]");
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
             }
             final String rows = """
@@ -460,8 +458,8 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                                 + "('2025-03-30T22:30:00.000000Z', 'a', 1.0), ('2025-03-31T00:00:00.000000Z', 'a', 1.0), "
                                 + "('2025-03-31T01:00:00.000000Z', 'a', 1.0)"
                 );
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     assertZeroRowDepartureSealsTheFrontier(
                             job,
@@ -477,11 +475,10 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                                     2025-03-30T21:59:00.000000Z -> 26
                                     """
                     );
-                    capture.drain();
-                    capture.assertLogged("live view O3 head miss derived the frontier state [view=lv, frontier=2025-03-30T21:59:00.000000Z, "
+                    events.assertLogged(LiveViewEvent.O3_HEAD_MISS_FRONTIER_STATE_DERIVED, "[view=lv, frontier=2025-03-30T21:59:00.000000Z, "
                             + "floor=2025-03-29T23:00:00.000000Z, openBelow=false, route=warm-up, rootMaxTs=2025-03-28T12:00:00.000000Z, rows=24]");
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
             }
             final String rows = """
@@ -983,14 +980,13 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
         // A replay budget of one row parks the rebuild on its first turn: the turn that finishes
         // it truncates the spliced timeline at the new frontier and seals a root there.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_REPLAY_MAX_ROWS, 1);
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertNewestRangeKeepingOneRowMatchesRecompute(HEAD_MISS_DEPARTURE_VIEW_SQL, "");
-            capture.drain();
-            capture.assertLogged("live view O3 repair yielded on its turn budget [view=lv");
+            events.assertLogged(LiveViewEvent.O3_REPAIR_YIELDED, "[view=lv");
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -1346,8 +1342,8 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
         // the base lost.
         configureWalPurge();
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
-        final LogCapture capture = new LogCapture();
-        capture.start();
+        final LiveViewEventRecorder events = new LiveViewEventRecorder();
+        events.start();
         try {
             assertMemoryLeak(() -> {
                 createHeadMissDepartureView();
@@ -1399,10 +1395,9 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                     Assert.assertFalse(instance.isSealOnCooldown(currentMicros));
                     Assert.assertEquals(0, job.getStatsForTest().get(LiveViewRefreshStats.SEAL_ABOVE_DURABLE_FRONTIER_DECLINE_COUNT));
                 }
-                capture.drain();
-                capture.assertLogged("live view O3 repair kept its repair marker, no root at the frontier [view=lv, "
+                events.assertLogged(LiveViewEvent.O3_REPAIR_MARKER_KEPT, "[view=lv, "
                         + "frontier=2026-01-01T00:58:00.000000Z, spliceHeadRootMaxTs=2026-01-01T00:56:00.000000Z]");
-                Assert.assertEquals(0, capture.countOccurrences("retiring the timeline"));
+                Assert.assertEquals(0, (events.count(LiveViewEvent.SEAL_FAILING_RETIRING_TIMELINE) + events.count(LiveViewEvent.ROW_COUNT_MISMATCH_TIMELINE_RETIRED) + events.count(LiveViewEvent.O3_HEAD_MISS_NO_ROW_NO_ROOT_RETIRED)));
                 assertDepartedViewRows(rows);
                 assertNoRefreshFaults("lv");
                 for (int restart = 0; restart < 2; restart++) {
@@ -1411,7 +1406,7 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                 }
             });
         } finally {
-            capture.stop();
+            events.stop();
         }
     }
 
@@ -1863,17 +1858,16 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                         2025-10-26T02:00:00.000000Z -> 58
                         2025-10-26T02:05:00.000000Z -> 59
                         """);
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     replaceBaseRange(ts("2025-10-26T02:05:00.000000Z"), ts("2025-10-26T02:10:00.000000Z"), Double.NaN);
                     drainWalQueue();
                     driveRefreshToQuiescence(job);
-                    capture.drain();
-                    capture.assertLogged("live view O3 resume derived the frontier state [view=lv, frontier=2025-10-26T00:45:00.000000Z, "
+                    events.assertLogged(LiveViewEvent.O3_RESUME_FRONTIER_STATE_DERIVED, "[view=lv, frontier=2025-10-26T00:45:00.000000Z, "
                             + "floor=, openBelow=true, route=restore, rootMaxTs=2025-10-24T12:00:00.000000Z, rows=57]");
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
                 final LiveViewRefreshStats stats = job.getStatsForTest();
                 Assert.assertEquals("the second band resumes", 1, stats.getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_RESUME_FROM_ANCHOR));
@@ -2069,8 +2063,8 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                 Assert.assertNotNull(instance);
                 // The lookup's read of the timeline is the first one after the hook.
                 hooks(job).setSimulateHeadMissFrontierStateFoldStart(() -> fault.arm(instance, 1));
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     assertZeroRowDepartureSealsTheFrontier(
                             job,
@@ -2087,13 +2081,12 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                                     2026-01-02T00:00:50.000000Z -> 35
                                     """
                     );
-                    capture.drain();
-                    capture.assertLogged("could not read the live view checkpoint root below the frontier, deriving its state from the base [view=lv, "
+                    events.assertLogged(LiveViewEvent.ROOT_BELOW_FRONTIER_UNREADABLE, "[view=lv, "
                             + "frontier=2026-01-02T00:00:50.000000Z");
-                    capture.assertLogged("live view O3 head miss derived the frontier state [view=lv, frontier=2026-01-02T00:00:50.000000Z, "
+                    events.assertLogged(LiveViewEvent.O3_HEAD_MISS_FRONTIER_STATE_DERIVED, "[view=lv, frontier=2026-01-02T00:00:50.000000Z, "
                             + "floor=2026-01-01T23:59:50.000000Z, openBelow=false, route=warm-up, rootMaxTs=, rows=6]");
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
                 Assert.assertTrue("the lookup's read of the timeline fails", fault.hasFired());
             }
@@ -2117,8 +2110,8 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                 Assert.assertNotNull(instance);
                 // The lookup reads the timeline first, then the restore reads it again.
                 hooks(job).setSimulateHeadMissFrontierStateFoldStart(() -> fault.arm(instance, 2));
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     assertZeroRowDepartureSealsTheFrontier(
                             job,
@@ -2135,12 +2128,11 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                                     2026-01-02T00:00:50.000000Z -> 35
                                     """
                     );
-                    capture.drain();
-                    capture.assertLogged("could not restore live view O3 resume anchor [view=lv, anchorMaxTs=2026-01-02T00:00:10.000000Z");
-                    capture.assertLogged("live view O3 head miss derived the frontier state [view=lv, frontier=2026-01-02T00:00:50.000000Z, "
+                    events.assertLogged(LiveViewEvent.O3_RESUME_ANCHOR_RESTORE_FAILED, "[view=lv, anchorMaxTs=2026-01-02T00:00:10.000000Z");
+                    events.assertLogged(LiveViewEvent.O3_HEAD_MISS_FRONTIER_STATE_DERIVED, "[view=lv, frontier=2026-01-02T00:00:50.000000Z, "
                             + "floor=2026-01-01T23:59:50.000000Z, openBelow=false, route=warm-up, rootMaxTs=2026-01-02T00:00:10.000000Z, rows=6]");
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
                 Assert.assertTrue("the restore's read of the timeline fails", fault.hasFired());
             }
@@ -2220,8 +2212,8 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                         2025-12-31T23:55:00.000000Z -> 1
                         2026-01-01T00:55:00.000000Z -> 57
                         """);
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     assertZeroRowDepartureSealsTheFrontier(
                             job,
@@ -2239,11 +2231,10 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                                     2026-01-01T00:56:00.000000Z -> 59
                                     """
                     );
-                    capture.drain();
-                    capture.assertLogged("live view O3 head miss derived the frontier state [view=lv, frontier=2026-01-01T00:56:00.000000Z, "
+                    events.assertLogged(LiveViewEvent.O3_HEAD_MISS_FRONTIER_STATE_DERIVED, "[view=lv, frontier=2026-01-01T00:56:00.000000Z, "
                             + "floor=2026-01-01T00:55:00.000000Z, openBelow=false, route=restore, rootMaxTs=2026-01-01T00:55:00.000000Z, rows=3]");
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
             }
             final String rows = headMissDepartureRows(true, 55) + """
@@ -2334,8 +2325,8 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                     instance.cancelRefresh();
                     isCancelled.set(true);
                 });
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     replaceBaseRange(ts("2026-01-02T00:00:00.000000Z"), ts("2026-01-02T00:11:00.000000Z"), Double.NaN);
                     drainWalQueue();
@@ -2346,10 +2337,9 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                         job.processNotificationsForTest();
                     }
                     drainWalQueue();
-                    capture.drain();
-                    capture.assertLogged("live view refresh cancelled [view=lv, dropped=false, invalid=false]");
+                    events.assertLogged(LiveViewEvent.REFRESH_CANCELLED, "[view=lv, dropped=false, invalid=false]");
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
                 Assert.assertTrue("the repair reaches its fold", isCancelled.get());
                 Assert.assertEquals("the cancelled turn counts as a fault", faultsBefore + 1, instance.getRefreshFaultCount());
@@ -2581,8 +2571,8 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 driveSeedToCompletion(job, "lv");
                 commitAndRefresh(job, rowsOfTheFallBackEve("('2025-10-26T00:50:00.000000Z', 'a', 1.0)"));
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     assertZeroRowDepartureSealsTheFrontier(
                             job,
@@ -2595,11 +2585,10 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                             true,
                             "2025-10-26T00:25:00.000000Z -> 55\n"
                     );
-                    capture.drain();
-                    capture.assertLogged("live view O3 head miss derived the frontier state [view=lv, frontier=2025-10-26T00:25:00.000000Z, "
+                    events.assertLogged(LiveViewEvent.O3_HEAD_MISS_FRONTIER_STATE_DERIVED, "[view=lv, frontier=2025-10-26T00:25:00.000000Z, "
                             + "floor=2025-10-25T00:30:00.000000Z, openBelow=false, route=skip, rootMaxTs=, rows=0]");
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
             }
             final String rows = """
@@ -2634,8 +2623,8 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 driveSeedToCompletion(job, "lv");
                 commitAndRefresh(job, rowsOfTheFallBackEve(FALL_BACK_OPEN_RUN_ROWS));
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     assertZeroRowDepartureSealsTheFrontier(
                             job,
@@ -2648,11 +2637,10 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                             true,
                             "2025-10-26T00:45:00.000000Z -> 57\n"
                     );
-                    capture.drain();
-                    capture.assertLogged("live view O3 head miss derived the frontier state [view=lv, frontier=2025-10-26T00:45:00.000000Z, "
+                    events.assertLogged(LiveViewEvent.O3_HEAD_MISS_FRONTIER_STATE_DERIVED, "[view=lv, frontier=2025-10-26T00:45:00.000000Z, "
                             + "floor=, openBelow=true, route=warm-up, rootMaxTs=, rows=57]");
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
             }
             assertTheFallBackOpenRunRestores("");
@@ -2716,8 +2704,8 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 driveSeedToCompletion(job, "lv");
                 commitAndRefresh(job, rowsOfTheFallBackEve("('2025-10-26T00:50:00.000000000Z', 'a', 1.0)").replace("::timestamp", "000::timestamp_ns"));
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     assertZeroRowDepartureSealsTheFrontier(
                             job,
@@ -2730,11 +2718,10 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                             true,
                             "2025-10-26T00:25:00.000000000Z -> 55\n"
                     );
-                    capture.drain();
-                    capture.assertLogged("live view O3 head miss derived the frontier state [view=lv, frontier=2025-10-26T00:25:00.000000000Z, "
+                    events.assertLogged(LiveViewEvent.O3_HEAD_MISS_FRONTIER_STATE_DERIVED, "[view=lv, frontier=2025-10-26T00:25:00.000000000Z, "
                             + "floor=2025-10-25T00:30:00.000000000Z, openBelow=false, route=skip, rootMaxTs=, rows=0]");
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
             }
             final String rows = """
@@ -2769,8 +2756,8 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 driveSeedToCompletion(job, "lv");
                 commitAndRefresh(job, rowsOfTheFallBackEve(FALL_BACK_OPEN_RUN_ROWS));
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     assertZeroRowDepartureSealsTheFrontier(
                             job,
@@ -2783,11 +2770,10 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                             true,
                             "2025-10-26T00:45:00.000000Z -> 3\n"
                     );
-                    capture.drain();
-                    capture.assertLogged("live view O3 head miss derived the frontier state [view=lv, frontier=2025-10-26T00:45:00.000000Z, "
+                    events.assertLogged(LiveViewEvent.O3_HEAD_MISS_FRONTIER_STATE_DERIVED, "[view=lv, frontier=2025-10-26T00:45:00.000000Z, "
                             + "floor=2025-10-26T00:21:00.000000Z, openBelow=true, route=warm-up, rootMaxTs=, rows=3]");
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
             }
             final String rows = """
@@ -2889,8 +2875,8 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                         rowsOfTheFallBackEve("('2025-10-26T01:10:00.000000Z', 'a', 1.0), ('2025-10-26T01:15:00.000000Z', 'a', 1.0), "
                                 + "('2025-10-26T01:20:00.000000Z', 'a', 1.0)")
                 );
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     assertZeroRowDepartureSealsTheFrontier(
                             job,
@@ -2903,11 +2889,10 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                             true,
                             "2025-10-26T00:25:00.000000Z -> 55\n"
                     );
-                    capture.drain();
-                    capture.assertLogged("live view O3 head miss derived the frontier state [view=lv, frontier=2025-10-26T00:25:00.000000Z, "
+                    events.assertLogged(LiveViewEvent.O3_HEAD_MISS_FRONTIER_STATE_DERIVED, "[view=lv, frontier=2025-10-26T00:25:00.000000Z, "
                             + "floor=2025-10-25T00:30:00.000000Z, openBelow=false, route=skip, rootMaxTs=, rows=0]");
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
             }
             final String rows = """
@@ -2944,8 +2929,8 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 driveSeedToCompletion(job, "lv");
                 commitAndRefresh(job, rowsOfTheFallBackEve("('2025-10-26T00:50:00.000000Z', 'a', 1.0)"));
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     assertZeroRowDepartureSealsTheFrontier(
                             job,
@@ -2958,11 +2943,10 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                             true,
                             "2025-10-26T00:25:00.000000Z -> 55\n"
                     );
-                    capture.drain();
-                    capture.assertLogged("live view O3 head miss derived the frontier state [view=lv, frontier=2025-10-26T00:25:00.000000Z, "
+                    events.assertLogged(LiveViewEvent.O3_HEAD_MISS_FRONTIER_STATE_DERIVED, "[view=lv, frontier=2025-10-26T00:25:00.000000Z, "
                             + "floor=2025-10-25T00:30:00.000000Z, openBelow=false, route=skip, rootMaxTs=, rows=0]");
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
             }
             final String rows = """
@@ -3002,8 +2986,8 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                                 + "('2025-10-26T01:10:00.000000Z', 'a', 1.0), ('2025-10-26T02:00:00.000000Z', 'a', 1.0), "
                                 + "('2025-10-26T02:05:00.000000Z', 'a', 1.0), ('2025-10-26T02:10:00.000000Z', 'a', 1.0)")
                 );
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     assertZeroRowDepartureSealsTheFrontier(
                             job,
@@ -3016,11 +3000,10 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                             true,
                             "2025-10-26T01:10:00.000000Z -> 58\n"
                     );
-                    capture.drain();
-                    capture.assertLogged("live view O3 head miss derived the frontier state [view=lv, frontier=2025-10-26T01:10:00.000000Z, "
+                    events.assertLogged(LiveViewEvent.O3_HEAD_MISS_FRONTIER_STATE_DERIVED, "[view=lv, frontier=2025-10-26T01:10:00.000000Z, "
                             + "floor=2025-10-25T00:30:00.000000Z, openBelow=false, route=warm-up, rootMaxTs=, rows=58]");
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
             }
             final String rows = """
@@ -3063,8 +3046,8 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                                 + "('2025-03-29T23:00:00.000000Z', 'a', 1.0), ('2025-03-30T00:50:00.000000Z', 'a', 1.0), "
                                 + "('2025-03-30T06:00:00.000000Z', 'a', 1.0), ('2025-03-30T06:05:00.000000Z', 'a', 1.0)"
                 );
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     assertZeroRowDepartureSealsTheFrontier(
                             job,
@@ -3077,11 +3060,10 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                             true,
                             "2025-03-30T00:50:00.000000Z -> 4\n"
                     );
-                    capture.drain();
-                    capture.assertLogged("live view O3 head miss derived the frontier state [view=lv, frontier=2025-03-30T00:50:00.000000Z, "
+                    events.assertLogged(LiveViewEvent.O3_HEAD_MISS_FRONTIER_STATE_DERIVED, "[view=lv, frontier=2025-03-30T00:50:00.000000Z, "
                             + "floor=2025-03-29T01:30:00.000000Z, openBelow=false, route=skip, rootMaxTs=, rows=0]");
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
             }
             final String rows = """
@@ -3306,8 +3288,8 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                 commitAndRefresh(job, minuteRowsOfA(0, 56, "1.0"));
                 commitAndRefresh(job, "('2026-01-01T00:56:00.000000Z', 'b', 1.0)");
                 commitAndRefresh(job, minuteRowsOfA(57, 59, "1.0"));
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     assertZeroRowDepartureSealsTheFrontier(
                             job,
@@ -3324,11 +3306,10 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                                     2026-01-01T00:56:00.000000Z -> 59
                                     """
                     );
-                    capture.drain();
-                    capture.assertLogged("live view O3 head miss emitted no row under a root at or above its frontier, truncating at the frontier [view=lv, "
+                    events.assertLogged(LiveViewEvent.O3_HEAD_MISS_NO_ROW_UNDER_ROOT_TRUNCATED, "[view=lv, "
                             + "frontier=2026-01-01T00:56:00.000000Z, rootMaxTs=2026-01-01T00:56:00.000000Z, truncateFloor=2026-01-01T00:56:00.000000Z]");
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
             }
             assertRecomputedRowsThenTheTieAtTheFrontierRestore(headMissDepartureRows(true, 56) + "2026-01-01T00:56:00.000000Z\tb\t1.0\t1.0\n");
@@ -3372,17 +3353,16 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                 final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
                 Assert.assertNotNull(instance);
                 final long resetsBefore = instance.getCheckpointTimelineResets();
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     isArmed.set(true);
                     replaceBaseRange(ts("2026-01-01T00:59:00.000000Z"), ts("2026-01-01T01:00:00.000000Z"), Double.NaN);
                     drainWalQueue();
                     driveRefreshToQuiescence(job);
-                    capture.drain();
-                    capture.assertLogged("could not read the live view checkpoint root at the frontier [view=lv");
+                    events.assertLogged(LiveViewEvent.ROOT_AT_FRONTIER_UNREADABLE, "[view=lv");
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
                 Assert.assertEquals(1, refusedReads.get());
                 final LiveViewRefreshStats stats = job.getStatsForTest();
@@ -3453,17 +3433,16 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                 final long headMissRepairsBefore = countHeadMissRepairs(job);
                 final long resetsBefore = instance.getCheckpointTimelineResets();
                 final long scanRowsBefore = instance.getO3ReplayScanRows();
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     replaceBaseRange(ts("2026-01-01T00:57:00.000000Z"), ts("2026-01-01T01:00:00.000000Z"), Double.NaN);
                     drainWalQueue();
                     driveRefreshToQuiescence(job);
-                    capture.drain();
-                    capture.assertLogged("live view O3 head miss emitted no row under a root at or above its frontier, truncating at the frontier [view=lv, "
+                    events.assertLogged(LiveViewEvent.O3_HEAD_MISS_NO_ROW_UNDER_ROOT_TRUNCATED, "[view=lv, "
                             + "frontier=2026-01-01T00:40:00.000000Z, rootMaxTs=2026-01-01T00:45:00.000000Z, truncateFloor=2026-01-01T00:40:00.000001Z]");
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
                 Assert.assertEquals("the head-miss rebuild repairs the departure", headMissRepairsBefore + 1, countHeadMissRepairs(job));
                 Assert.assertEquals(1, stats.get(LiveViewRefreshStats.HEAD_MISS_TRUNCATE_ZERO_ROW_KEEP_COUNT));
@@ -3533,18 +3512,17 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                 // Ahead of the commit: the truncate at R writes its marker first, and the truncate
                 // above the frontier its own after the commit.
                 hooks(job).setSimulateHeadMissFrontierStateFoldStart(() -> markerPublicationsToFail.set(2));
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     replaceBaseRange(ts("2026-01-01T00:57:00.000000Z"), ts("2026-01-01T01:00:00.000000Z"), Double.NaN);
                     drainWalQueue();
                     driveRefreshToQuiescence(job);
-                    capture.drain();
-                    capture.assertLogged("live view O3 head miss emitted no row under a root at or above its frontier, truncating at the frontier [view=lv, "
+                    events.assertLogged(LiveViewEvent.O3_HEAD_MISS_NO_ROW_UNDER_ROOT_TRUNCATED, "[view=lv, "
                             + "frontier=2026-01-01T00:40:00.000000Z, rootMaxTs=2026-01-01T00:45:00.000000Z, truncateFloor=2026-01-01T00:40:00.000001Z]");
-                    capture.assertLogged("could not preserve live view checkpoint timeline prefix, retiring [view=lv");
+                    events.assertLogged(LiveViewEvent.TIMELINE_PREFIX_PRESERVE_FAILED, "[view=lv");
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
                 Assert.assertTrue("the truncate above the frontier fails its marker", hasMarkerPublicationFailed.get());
                 final LiveViewRefreshStats stats = job.getStatsForTest();
@@ -3616,14 +3594,13 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                 TestUtils.copyDirectory(crashImage, checkpoints, configuration.getMkDirMode());
                 Assert.assertTrue(configuration.getFilesFacade().rmdir(crashImage));
             }
-            final LogCapture capture = new LogCapture();
-            capture.start();
+            final LiveViewEventRecorder events = new LiveViewEventRecorder();
+            events.start();
             try {
                 restartLiveViewsAndRecover();
-                capture.drain();
-                capture.assertLogged("live view restart rebuilding from applied base [view=lv, cause=prefix preservation repair marker present");
+                events.assertLogged(LiveViewEvent.RESTART_REBUILD, "[view=lv, cause=prefix preservation repair marker present");
             } finally {
-                capture.stop();
+                events.stop();
             }
             assertRebuiltFromAppliedBase("lv");
             final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
@@ -3777,16 +3754,15 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                 // Ahead of the commit: the splice's marker goes down at the commit, and the frontier
                 // truncate's after it.
                 hooks(job).setSimulateHeadMissFrontierStateFoldStart(() -> markerPublicationsToFail.set(2));
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     replaceBaseRange(ts("2026-01-01T00:59:00.000000Z"), ts("2026-01-01T01:00:00.000000Z"), Double.NaN);
                     drainWalQueue();
                     driveRefreshToQuiescence(job);
-                    capture.drain();
-                    capture.assertLogged("could not preserve live view checkpoint timeline prefix, retiring [view=lv");
+                    events.assertLogged(LiveViewEvent.TIMELINE_PREFIX_PRESERVE_FAILED, "[view=lv");
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
                 Assert.assertTrue("the frontier truncate's marker fails", hasMarkerPublicationFailed.get());
                 final LiveViewRefreshStats stats = job.getStatsForTest();
@@ -3826,16 +3802,15 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                 hooks(job).setSimulateHeadMissFrontierStateFoldStart(
                         () -> job.setCheckpointTimelineTestFailureStage(LiveViewCheckpointTimelineStoreWriter.TEST_FAIL_AFTER_DATA_PUBLISH)
                 );
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     replaceBaseRange(ts("2026-01-01T00:57:00.000000Z"), ts("2026-01-01T01:00:00.000000Z"), Double.NaN);
                     drainWalQueue();
                     driveRefreshToQuiescence(job);
-                    capture.drain();
-                    capture.assertLogged("could not publish live view checkpoint timeline repair [view=lv");
+                    events.assertLogged(LiveViewEvent.TIMELINE_REPAIR_PUBLISH_FAILED, "[view=lv");
                 } finally {
-                    capture.stop();
+                    events.stop();
                     hooks(job).setSimulateHeadMissFrontierStateFoldStart(null);
                     job.setCheckpointTimelineTestFailureStage(0);
                 }
@@ -3903,8 +3878,8 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                 commitTheDayTheBaseLoses(job);
                 commitAndRefresh(job, minuteRowsOfA(0, 59, "1.0"));
                 commitAndRefresh(job, minuteRowsOfAOnTheSecond(0, 10));
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     assertZeroRowDepartureSealsTheFrontier(
                             job,
@@ -3920,10 +3895,9 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                                     2026-01-02T00:07:00.000000Z -> 69
                                     """
                     );
-                    capture.drain();
-                    capture.assertLogged("live view O3 repair yielded on its turn budget [view=lv");
+                    events.assertLogged(LiveViewEvent.O3_REPAIR_YIELDED, "[view=lv");
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
             }
             final String sql = "SELECT ts, sym, x, s FROM lv WHERE ts >= '2026-01-02T00:06:00.000000Z'";
@@ -4003,17 +3977,16 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                 assertCheckpointLadder(instance, false, ladder);
                 final long resetsBefore = instance.getCheckpointTimelineResets();
                 final long headMissRepairsBefore = countHeadMissRepairs(job);
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     replaceBaseRange(ts("2026-01-01T00:40:00.000000Z"), ts("2026-01-01T00:40:00.000001Z"), Double.NaN);
                     drainWalQueue();
                     driveRefreshToQuiescence(job);
-                    capture.drain();
-                    capture.assertLogged("runtimeStatePreserved=true");
-                    capture.assertLogged("rowsEmitted=0]");
+                    events.assertLogged(LiveViewEvent.O3_HEAD_MISS_REPLAY_COMPLETED, "runtimeStatePreserved=true");
+                    events.assertLogged("rowsEmitted=0]");
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
                 Assert.assertEquals("the head-miss rebuild repairs the departure", headMissRepairsBefore + 1, countHeadMissRepairs(job));
                 assertNoHeadMissSpliceFrontierStat(job);
@@ -4767,8 +4740,8 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                         "('1970-01-01T00:00:00.000000Z', 'a', 1.0), ('1970-01-01T00:02:00.000000Z', 'a', 1.0), "
                                 + "('1970-01-01T00:03:00.000000Z', 'a', 1.0), ('1970-01-01T00:04:00.000000Z', 'a', 1.0)"
                 );
-                final LogCapture capture = new LogCapture();
-                capture.start();
+                final LiveViewEventRecorder events = new LiveViewEventRecorder();
+                events.start();
                 try {
                     assertZeroRowDepartureSealsTheFrontier(
                             job,
@@ -4781,11 +4754,10 @@ public class LiveViewBaseReplaceRangeTest extends AbstractLiveViewTest {
                             true,
                             "1970-01-01T00:00:00.000000Z -> 1\n"
                     );
-                    capture.drain();
-                    capture.assertLogged("live view O3 head miss derived the frontier state [view=lv, frontier=1970-01-01T00:00:00.000000Z, "
+                    events.assertLogged(LiveViewEvent.O3_HEAD_MISS_FRONTIER_STATE_DERIVED, "[view=lv, frontier=1970-01-01T00:00:00.000000Z, "
                             + "floor=" + floorTs + ", openBelow=false, route=warm-up, rootMaxTs=, rows=1]");
                 } finally {
-                    capture.stop();
+                    events.stop();
                 }
             }
             final String rows = "ts\tsym\tx\ts\n1970-01-01T00:00:00.000000Z\ta\t1.0\t1.0\n";

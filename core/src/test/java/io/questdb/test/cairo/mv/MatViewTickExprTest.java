@@ -27,6 +27,7 @@ package io.questdb.test.cairo.mv;
 import io.questdb.DefaultFactoryProvider;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CreateTableResult;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TickCalendarServiceFactory;
@@ -76,7 +77,7 @@ public class MatViewTickExprTest extends AbstractCairoTest {
     public static void setUpStatic() throws Exception {
         AbstractCairoTest.engineFactory = conf -> new CairoEngine(conf) {
             @Override
-            public @NotNull ViewDefinition createView(
+            public @NotNull CreateTableResult createView(
                     SecurityContext securityContext,
                     MemoryMARW mem,
                     BlockFileWriter blockFileWriter,
@@ -85,12 +86,12 @@ public class MatViewTickExprTest extends AbstractCairoTest {
                     CreateViewOperation operation,
                     @Nullable RecordMetadata metadata
             ) {
-                final ViewDefinition definition = super.createView(securityContext, mem, blockFileWriter, path, ifNotExists, operation, metadata);
+                final CreateTableResult result = super.createView(securityContext, mem, blockFileWriter, path, ifNotExists, operation, metadata);
                 if (isExpiryPolicyUpdateArmed) {
                     isExpiryPolicyUpdateArmed = false;
                     getMetadataCache().publishExpiryPolicyUpdate();
                 }
-                return definition;
+                return result;
             }
         };
         AbstractCairoTest.setUpStatic();
@@ -1287,7 +1288,7 @@ public class MatViewTickExprTest extends AbstractCairoTest {
         final ViewDefinition current = engine.getViewGraph().getViewDefinition(token);
         Assert.assertNotNull(current);
         final ViewDefinition definition = new ViewDefinition();
-        definition.init(token, sql, current.getDependencies(), current.getSeqTxn(), false);
+        definition.init(token, sql, current.getDependencies(), current.getFormatVersion(), current.getSeqTxn(), false);
         try (
                 BlockFileWriter writer = new BlockFileWriter(configuration.getFilesFacade(), configuration.getCommitMode());
                 Path path = new Path()
