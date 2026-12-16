@@ -1,0 +1,6 @@
+{
+  "name": "questdb",
+  "displayName": "QuestDB",
+  "version": "1.0.0",
+  "description": "QuestDB pull request review skill and review subagents."
+}
