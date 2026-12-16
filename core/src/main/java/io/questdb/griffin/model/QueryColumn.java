@@ -25,6 +25,7 @@
 package io.questdb.griffin.model;
 
 import io.questdb.std.Chars;
+import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjectFactory;
 import io.questdb.std.str.CharSink;
@@ -38,7 +39,13 @@ public class QueryColumn implements Mutable, Sinkable {
     private int aliasPosition;
     private ExpressionNode ast;
     private int columnType = -1;
+    // Where the column's expression ends in the parsed text, -1 when the parser did not record it.
+    private int exprEndPosition = -1;
+    // Where the column's expression starts in the parsed text, -1 when the parser did not record it.
+    private int exprStartPosition = -1;
     private boolean includeIntoWildcard = true;
+    private boolean isGenerated;
+    private final IntList groupingArgKeyPositions = new IntList();
 
     public QueryColumn() {
     }
@@ -49,7 +56,11 @@ public class QueryColumn implements Mutable, Sinkable {
         aliasPosition = 0;
         ast = null;
         includeIntoWildcard = true;
+        isGenerated = false;
         columnType = -1;
+        exprEndPosition = -1;
+        exprStartPosition = -1;
+        groupingArgKeyPositions.clear();
     }
 
     public CharSequence getAlias() {
@@ -68,8 +79,33 @@ public class QueryColumn implements Mutable, Sinkable {
         return columnType;
     }
 
+    /**
+     * Returns the position right after the last character of the column's expression in the text the parser
+     * read, or -1 when the parser did not record it. The parser records it only when asked to, see
+     * {@code SqlParser.setRecordingColumnExprEnds()}, so that an alias can be written after the expression.
+     */
+    public int getExprEndPosition() {
+        return exprEndPosition;
+    }
+
+    /**
+     * Returns the position of the first character of the column's expression in the text the parser read, or -1
+     * when the parser did not record it, see {@link #getExprEndPosition()}.
+     */
+    public int getExprStartPosition() {
+        return exprStartPosition;
+    }
+
+    public IntList getGroupingArgKeyPositions() {
+        return groupingArgKeyPositions;
+    }
+
     public CharSequence getName() {
         return alias != null ? alias : ast.token;
+    }
+
+    public boolean isGenerated() {
+        return isGenerated;
     }
 
     public boolean isIncludeIntoWildcard() {
@@ -102,6 +138,23 @@ public class QueryColumn implements Mutable, Sinkable {
         }
         this.alias = alias;
         this.aliasPosition = aliasPosition;
+    }
+
+    public void setExprEndPosition(int exprEndPosition) {
+        this.exprEndPosition = exprEndPosition;
+    }
+
+    public void setExprStartPosition(int exprStartPosition) {
+        this.exprStartPosition = exprStartPosition;
+    }
+
+    public void setGenerated(boolean isGenerated) {
+        this.isGenerated = isGenerated;
+    }
+
+    public void setGroupingArgKeyPositions(IntList keyPositions) {
+        groupingArgKeyPositions.clear();
+        groupingArgKeyPositions.addAll(keyPositions);
     }
 
     public void setIncludeIntoWildcard(boolean includeIntoWildcard) {

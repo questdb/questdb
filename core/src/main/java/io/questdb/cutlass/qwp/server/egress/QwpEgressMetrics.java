@@ -49,15 +49,17 @@ import org.jetbrains.annotations.TestOnly;
  * exposed.
  */
 public class QwpEgressMetrics implements Mutable {
+    private final Counter batchOverflowSplitCounter;
     private final Counter batchesSentCounter;
     private final Counter bytesCompressedSavedCounter;
     private final Counter bytesSentCounter;
     private final Counter cacheResetDictCounter;
-    private final Counter cacheResetSchemasCounter;
     private final AtomicLongGauge connectionCountGauge;
+    private final Counter creditSuspensionsCounter;
     private final Counter queriesCancelledCounter;
     private final Counter queriesErroredCounter;
     private final Counter queriesStartedCounter;
+    private final Counter readAheadBytesCounter;
     private final Counter rowsStreamedCounter;
 
     public QwpEgressMetrics(MetricsRegistry metricsRegistry) {
@@ -66,11 +68,18 @@ public class QwpEgressMetrics implements Mutable {
         this.queriesErroredCounter = metricsRegistry.newCounter("qwp_egress_queries_errored");
         this.queriesCancelledCounter = metricsRegistry.newCounter("qwp_egress_queries_cancelled");
         this.batchesSentCounter = metricsRegistry.newCounter("qwp_egress_batches_sent");
+        this.batchOverflowSplitCounter = metricsRegistry.newCounter("qwp_egress_batch_overflow_splits");
         this.bytesSentCounter = metricsRegistry.newCounter("qwp_egress_bytes_sent");
         this.bytesCompressedSavedCounter = metricsRegistry.newCounter("qwp_egress_bytes_zstd_saved");
         this.rowsStreamedCounter = metricsRegistry.newCounter("qwp_egress_rows_streamed");
         this.cacheResetDictCounter = metricsRegistry.newCounter("qwp_egress_cache_reset_dict");
-        this.cacheResetSchemasCounter = metricsRegistry.newCounter("qwp_egress_cache_reset_schemas");
+        this.creditSuspensionsCounter = metricsRegistry.newCounter("qwp_egress_credit_suspensions");
+        this.readAheadBytesCounter = metricsRegistry.newCounter("qwp_egress_bytes_read_ahead");
+    }
+
+    @TestOnly
+    public long batchOverflowSplitCount() {
+        return batchOverflowSplitCounter.getValue();
     }
 
     @TestOnly
@@ -91,11 +100,6 @@ public class QwpEgressMetrics implements Mutable {
         return cacheResetDictCounter.getValue();
     }
 
-    @TestOnly
-    public long cacheResetSchemasCount() {
-        return cacheResetSchemasCounter.getValue();
-    }
-
     @Override
     public void clear() {
         connectionCountGauge.setValue(0);
@@ -103,15 +107,26 @@ public class QwpEgressMetrics implements Mutable {
         queriesErroredCounter.reset();
         queriesCancelledCounter.reset();
         batchesSentCounter.reset();
+        batchOverflowSplitCounter.reset();
         bytesSentCounter.reset();
         bytesCompressedSavedCounter.reset();
         rowsStreamedCounter.reset();
         cacheResetDictCounter.reset();
-        cacheResetSchemasCounter.reset();
+        creditSuspensionsCounter.reset();
+        readAheadBytesCounter.reset();
     }
 
     public AtomicLongGauge connectionCountGauge() {
         return connectionCountGauge;
+    }
+
+    @TestOnly
+    public long creditSuspensionsCount() {
+        return creditSuspensionsCounter.getValue();
+    }
+
+    public void markBatchOverflowSplit() {
+        batchOverflowSplitCounter.inc();
     }
 
     public void markBatchSent(int bytes, int rows) {
@@ -130,10 +145,6 @@ public class QwpEgressMetrics implements Mutable {
         cacheResetDictCounter.inc();
     }
 
-    public void markCacheResetSchemas() {
-        cacheResetSchemasCounter.inc();
-    }
-
     public void markQueryCancelled() {
         queriesCancelledCounter.inc();
     }
@@ -146,6 +157,22 @@ public class QwpEgressMetrics implements Mutable {
         queriesStartedCounter.inc();
     }
 
+    /**
+     * Counts the page-frame bytes a descending scan asked the OS to read ahead of its walk
+     * down, see {@link QwpBackwardReadAhead}. Ranges the scan finds in memory, which it does
+     * not ask for, do not count. Only Linux reads advised pages: on other platforms the scan
+     * reads its windows itself, asks the OS for nothing, and counts nothing.
+     */
+    public void markReadAhead(long bytes) {
+        if (bytes > 0) {
+            readAheadBytesCounter.add(bytes);
+        }
+    }
+
+    public void markStreamingCreditSuspended() {
+        creditSuspensionsCounter.inc();
+    }
+
     public Counter queriesErroredCounter() {
         return queriesErroredCounter;
     }
@@ -153,6 +180,11 @@ public class QwpEgressMetrics implements Mutable {
     @TestOnly
     public long queriesStartedCount() {
         return queriesStartedCounter.getValue();
+    }
+
+    @TestOnly
+    public long readAheadBytesCount() {
+        return readAheadBytesCounter.getValue();
     }
 
     public Counter rowsStreamedCounter() {

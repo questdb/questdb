@@ -29,26 +29,25 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapFactory;
-import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.ExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.async.AsyncQueryProgressState;
+import io.questdb.cairo.sql.async.QueryParallelOwnerLoop;
 import io.questdb.cairo.sql.async.WorkStealingStrategy;
 import io.questdb.griffin.engine.PerWorkerLocks;
 import io.questdb.griffin.engine.groupby.GroupByFunctionsUpdater;
 import io.questdb.griffin.engine.groupby.GroupByMergeShardJob;
+import io.questdb.griffin.engine.groupby.GroupByShardMerger;
+import io.questdb.griffin.engine.groupby.PostAggregationCircuitBreaker;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
-import io.questdb.mp.MCSequence;
-import io.questdb.mp.MPSequence;
-import io.questdb.mp.RingQueue;
 import io.questdb.mp.SOUnboundedCountDownLatch;
 import io.questdb.std.LongList;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
-import io.questdb.std.Os;
 import io.questdb.std.QuietCloseable;
-import io.questdb.tasks.GroupByMergeShardTask;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.concurrent.atomic.AtomicInteger;
@@ -67,18 +66,25 @@ import static io.questdb.griffin.engine.table.GroupByMapFragment.NUM_SHARDS;
  * key sets, so they can be merged in parallel via
  * {@link io.questdb.griffin.engine.groupby.GroupByMergeShardJob}.
  */
-public class GroupByShardingContext implements QuietCloseable, Mutable {
+public class GroupByShardingContext implements GroupByShardMerger, QuietCloseable, Mutable {
     private static final Log LOG = LogFactory.getLog(GroupByShardingContext.class);
     private final CairoConfiguration configuration;
     private final ObjList<Map> destShards;
     private final ColumnTypes keyTypes;
     private final GroupByMapStats lastOwnerStats;
     private final ObjList<GroupByMapStats> lastShardStats;
+    // Per-query native memory tracker propagated to every fragment and destination
+    // shard. Null when no per-query limit applies (the shared horizon-join path never
+    // binds one), leaving allocations on the global counter only.
+    @Nullable
+    private MemoryTracker memoryTracker;
     private final GroupByMapFragment ownerFragment;
     private final GroupByFunctionsUpdater ownerFunctionUpdater;
+    private final QueryParallelOwnerLoop ownerLoop = new QueryParallelOwnerLoop();
     private final ObjList<GroupByMapFragment> perWorkerFragments;
     private final ObjList<GroupByFunctionsUpdater> perWorkerFunctionUpdaters;
     private final PerWorkerLocks perWorkerLocks;
+    private final AsyncQueryProgressState progressState = new AsyncQueryProgressState();
     private final ColumnTypes valueTypes;
     volatile boolean sharded;
     boolean shardedHint;
@@ -132,22 +138,35 @@ public class GroupByShardingContext implements QuietCloseable, Mutable {
 
     @Override
     public void close() {
+        // Free the fragments and destination shards under the still-bound per-query tracker
+        // (setMemoryTracker() is never nulled here): each map free debits the same tracker
+        // that charged its (re)open, so the per-query counter balances. AsyncGroupByAtom.close()
+        // frees this context before it nulls and frees its pooled allocators, preserving that
+        // ordering.
         Misc.free(ownerFragment);
         Misc.freeObjList(perWorkerFragments);
         Misc.freeObjList(destShards);
     }
 
-    public int maybeAcquire(int workerId, boolean owner, ExecutionCircuitBreaker circuitBreaker) {
-        if (workerId == -1 && owner) {
-            return -1;
-        }
-        return perWorkerLocks.acquireSlot(workerId, circuitBreaker);
+    @Override
+    public AsyncQueryProgressState getProgressState() {
+        return progressState;
     }
 
+    @Override
+    public int maybeAcquire(int carrierId, boolean owner, ExecutionCircuitBreaker circuitBreaker) {
+        if (carrierId == -1 && owner) {
+            return -1;
+        }
+        return perWorkerLocks.acquireSlot(carrierId, circuitBreaker);
+    }
+
+    @Override
     public void mergeShard(int slotId, int shardIndex) {
         mergeShard(shardIndex, getFunctionUpdater(slotId));
     }
 
+    @Override
     public void release(int slotId) {
         perWorkerLocks.releaseSlot(slotId);
     }
@@ -253,12 +272,17 @@ public class GroupByShardingContext implements QuietCloseable, Mutable {
     private Map reopenDestShard(int shardIndex) {
         Map destMap = destShards.getQuick(shardIndex);
         if (destMap == null) {
-            destMap = MapFactory.createUnorderedMap(configuration, keyTypes, valueTypes);
+            // Lazy variant: the destination shard starts closed so its backing allocates
+            // under the bound tracker on the reopen() below, matching the free at clear().
+            destMap = MapFactory.createUnorderedMap(configuration, keyTypes, valueTypes, false, false);
             destShards.set(shardIndex, destMap);
+            destMap.setMemoryTracker(memoryTracker);
+            destMap.reopen();
         } else if (!destMap.isOpen()) {
             GroupByMapStats stats = lastShardStats.getQuick(shardIndex);
             int keyCapacity = GroupByMapFragment.targetKeyCapacity(configuration, perWorkerFragments.size(), stats, true);
             long heapSize = GroupByMapFragment.targetHeapSize(configuration, perWorkerFragments.size(), stats, true);
+            destMap.setMemoryTracker(memoryTracker);
             destMap.reopen(keyCapacity, heapSize);
         }
         return destMap;
@@ -351,94 +375,28 @@ public class GroupByShardingContext implements QuietCloseable, Mutable {
             MessageBus messageBus,
             WorkStealingStrategy workStealingStrategy,
             SqlExecutionCircuitBreaker circuitBreaker,
-            AtomicBooleanCircuitBreaker postAggregationCircuitBreaker,
+            PostAggregationCircuitBreaker postAggregationCircuitBreaker,
             SOUnboundedCountDownLatch postAggregationDoneLatch,
             AtomicInteger postAggregationStartedCounter
     ) {
-        postAggregationCircuitBreaker.reset();
-        postAggregationStartedCounter.set(0);
-        postAggregationDoneLatch.reset();
-
         // First, make sure to shard all non-sharded maps, if any.
         shardAll();
-
         // Next, merge each set of partial shard maps into the final shard map. This is done in parallel.
-        final RingQueue<GroupByMergeShardTask> queue = messageBus.getGroupByMergeShardQueue();
-        final MPSequence pubSeq = messageBus.getGroupByMergeShardPubSeq();
-        final MCSequence subSeq = messageBus.getGroupByMergeShardSubSeq();
-        final WorkStealingStrategy strategy = workStealingStrategy.of(postAggregationStartedCounter);
-
-        int queuedCount = 0;
-        int ownCount = 0;
-        int reclaimed = 0;
-        int total = 0;
-        int mergedCount = 0; // used for work stealing decisions
-
-        try {
-            for (int shardIndex = 0; shardIndex < NUM_SHARDS; shardIndex++) {
-                while (true) {
-                    long cursor = pubSeq.next();
-                    if (cursor < 0) {
-                        circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
-
-                        if (strategy.shouldSteal(mergedCount)) {
-                            mergeShard(-1, shardIndex);
-                            ownCount++;
-                            total++;
-                            mergedCount = postAggregationDoneLatch.getCount();
-                            break;
-                        }
-                        mergedCount = postAggregationDoneLatch.getCount();
-                    } else {
-                        queue.get(cursor).of(
-                                postAggregationCircuitBreaker,
-                                postAggregationStartedCounter,
-                                postAggregationDoneLatch,
-                                this,
-                                shardIndex
-                        );
-                        pubSeq.done(cursor);
-                        queuedCount++;
-                        total++;
-                        break;
-                    }
-                }
-            }
-        } catch (Throwable th) {
-            postAggregationCircuitBreaker.cancel();
-            throw th;
-        } finally {
-            while (!postAggregationDoneLatch.done(queuedCount)) {
-                if (circuitBreaker.checkIfTripped()) {
-                    postAggregationCircuitBreaker.cancel();
-                }
-
-                if (strategy.shouldSteal(mergedCount)) {
-                    long cursor = subSeq.next();
-                    if (cursor > -1) {
-                        GroupByMergeShardTask task = queue.get(cursor);
-                        GroupByMergeShardJob.run(-1, task, subSeq, cursor, this);
-                        reclaimed++;
-                    } else {
-                        Os.pause();
-                    }
-                } else {
-                    Os.pause();
-                }
-                mergedCount = postAggregationDoneLatch.getCount();
-            }
-        }
-
-        if (!postAggregationCircuitBreaker.checkIfTripped()) {
+        GroupByMergeShardJob.mergeShards(
+                this,
+                ownerLoop,
+                messageBus,
+                workStealingStrategy,
+                circuitBreaker,
+                postAggregationCircuitBreaker,
+                postAggregationDoneLatch,
+                postAggregationStartedCounter,
+                false,
+                NUM_SHARDS
+        );
+        if (!postAggregationCircuitBreaker.checkIfTrippedOrYield()) {
             finalizeShardStats();
         }
-
-        LOG.debug().$("merge shards done [total=").$(total)
-                .$(", ownCount=").$(ownCount)
-                .$(", reclaimed=").$(reclaimed)
-                .$(", queuedCount=").$(queuedCount)
-                .I$();
-
         return destShards;
     }
 
@@ -446,6 +404,14 @@ public class GroupByShardingContext implements QuietCloseable, Mutable {
         if (shardedHint) {
             // Looks like we had to shard during previous execution, so let's do it ahead of time.
             sharded = true;
+        }
+    }
+
+    void setMemoryTracker(@Nullable MemoryTracker tracker) {
+        memoryTracker = tracker;
+        ownerFragment.setMemoryTracker(tracker);
+        for (int i = 0, n = perWorkerFragments.size(); i < n; i++) {
+            perWorkerFragments.getQuick(i).setMemoryTracker(tracker);
         }
     }
 

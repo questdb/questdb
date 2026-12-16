@@ -39,6 +39,7 @@ public class Utf8StringSink implements MutableUtf8Sink {
     private boolean ascii;
     private byte[] buffer;
     private int pos;
+    private int[] ryuE10;
 
     public Utf8StringSink() {
         this(32);
@@ -74,6 +75,31 @@ public class Utf8StringSink implements MutableUtf8Sink {
     public void clear(int pos, boolean ascii) {
         this.pos = pos;
         this.ascii = ascii;
+    }
+
+    @Override
+    public Utf8Sink escapeJsonStr(@NotNull CharSequence cs, int lo, int hi) {
+        if (hi - (long) lo < 4 || pos < 0 || !DirectString.isRawView(cs)
+                || lo < 0 || hi > cs.length() || hi - (long) lo > buffer.length - pos) {
+            return MutableUtf8Sink.super.escapeJsonStr(cs, lo, hi);
+        }
+        final byte[] bytes = buffer;
+        long source = ((DirectString) cs).lo() + ((long) lo << 1);
+        int p = pos;
+        int i = lo;
+        while (i <= hi - 4) {
+            final long word = Unsafe.getLong(source);
+            if (!Utf8s.isAsciiJsonUtf16(word)) {
+                break;
+            }
+            final long packed = (word | (word >>> 8)) & 0x0000ffff0000ffffL;
+            Unsafe.getUnsafe().putInt(bytes, Unsafe.BYTE_OFFSET + p, (int) (packed | (packed >>> 16)));
+            source += Long.BYTES;
+            p += Integer.BYTES;
+            i += 4;
+        }
+        pos = p;
+        return MutableUtf8Sink.super.escapeJsonStr(cs, i, hi);
     }
 
     @TestOnly
@@ -160,6 +186,14 @@ public class Utf8StringSink implements MutableUtf8Sink {
     public void resetCapacity() {
         this.buffer = new byte[initialCapacity];
         clear();
+    }
+
+    @Override
+    public int[] ryuScratch() {
+        if (ryuE10 == null) {
+            ryuE10 = new int[1];
+        }
+        return ryuE10;
     }
 
     @Override

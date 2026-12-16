@@ -36,6 +36,7 @@ import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Interval;
 import io.questdb.std.Long256;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.Utf8Sequence;
@@ -60,6 +61,54 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
     static int addComplexity(int a, int b) {
         long sum = (long) a + b;
         return (int) Math.min(sum, COMPLEXITY_MAX);
+    }
+
+    /**
+     * Notifies each function in the list that the cursor has closed, so it releases the
+     * cursor-scoped state its init() built. The counterpart of
+     * {@link #init(ObjList, SymbolTableSource, SqlExecutionContext, Function)}: whoever
+     * initializes a function list owns this call too.
+     */
+    static void cursorClosed(ObjList<? extends Function> functions) {
+        for (int i = 0, n = functions.size(); i < n; i++) {
+            functions.getQuick(i).cursorClosed();
+        }
+    }
+
+    /**
+     * Calls {@link #cursorClosed()} on the function while keeping multi-resource cleanup
+     * best-effort: a failure joins the given failure chain instead of propagating, so the rest of
+     * the caller's cleanup still runs. The first failure becomes the primary and later ones attach
+     * to it as suppressed. This is the cursorClosed() counterpart of
+     * {@link Misc#freeBestEffort(Throwable, Closeable)}.
+     */
+    static @Nullable Throwable cursorClosedBestEffort(@Nullable Throwable primary, @Nullable Function function) {
+        if (function == null) {
+            return primary;
+        }
+        try {
+            function.cursorClosed();
+            return primary;
+        } catch (Throwable th) {
+            return Misc.foldCleanupFailure(primary, th);
+        }
+    }
+
+    /**
+     * Calls {@link #cursorClosed()} on every non-null function in the list, adding failures to the
+     * given chain the way {@link #cursorClosedBestEffort(Throwable, Function)} does, so a failing
+     * function does not keep the later ones from releasing their state.
+     */
+    static @Nullable Throwable cursorClosedBestEffort(
+            @Nullable Throwable primary,
+            @Nullable ObjList<? extends Function> functions
+    ) {
+        if (functions != null) {
+            for (int i = 0, n = functions.size(); i < n; i++) {
+                primary = cursorClosedBestEffort(primary, functions.getQuick(i));
+            }
+        }
+        return primary;
     }
 
     /**
@@ -330,6 +379,11 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
      * <p>
      * Note: A false result does not guarantee that the functions are different - it just means
      * equivalence could not be determined through this best-effort comparison.
+     * <p>
+     * A function is equivalent only to itself unless it overrides this method. An override must
+     * compare everything the function's value depends on: its class, its arguments, and state of
+     * its own, such as a constant it holds in a field or the keys of a CASE. Arguments alone do not
+     * tell {@code abs(x)} from {@code -x}.
      *
      * @param obj the function to compare with
      * @return true if the functions are definitely equivalent, false if they may or may not be equivalent.
@@ -377,6 +431,32 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
     }
 
     /**
+     * Returns true if this function is guaranteed to evaluate to the same value for the whole
+     * duration of a single query execution, including across repeated
+     * {@link #init(SymbolTableSource, SqlExecutionContext)} calls against the same
+     * {@link SqlExecutionContext} (for example when the same expression is compiled twice:
+     * once for an interval-pruning model and once for a residual filter, each opening its own
+     * cursor).
+     * <p>
+     * This is a weaker property than determinism. {@code now()} and bind variables are
+     * non-deterministic across executions, yet stable within one: {@code now()} reads the
+     * timestamp snapshot frozen by {@code SqlExecutionContext.initNow()} at statement entry,
+     * and a bind variable's value is set before execution starts and is immutable while it
+     * runs. Genuinely traversal-unstable functions ({@code rnd_*}, {@code systimestamp()},
+     * {@code sysdate()}) re-sample on every call and must report false.
+     * <p>
+     * The default derives from {@link #isNonDeterministic()}: deterministic implies stable,
+     * and non-deterministic functions are assumed unstable unless they override this method
+     * with a proof of within-execution stability. Consumers must treat {@code false} as
+     * "stability not proven", never as a licence to re-evaluate.
+     *
+     * @return true if the value cannot change within a single query execution
+     */
+    default boolean isStableWithinExecution() {
+        return !isNonDeterministic();
+    }
+
+    /**
      * Returns true if the function and all of its children functions are thread-safe
      * and, thus, can be called concurrently, false - otherwise. Used as a hint for
      * parallel SQL execution, thus this method makes sense only for functions
@@ -416,9 +496,10 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
     }
 
     /**
-     * Returns true if the function supports parallel execution, e.g. parallel filter
-     * or GROUP BY. If the method returns false, single-threaded execution plan
-     * must be chosen for the query.
+     * Returns true if the function supports parallel aggregation, e.g. parallel
+     * GROUP BY. If the method returns false, single-threaded execution plan
+     * must be chosen for such a query. The parallel filter does not consult this
+     * flag: a thread-unsafe filter is cloned per worker based on {@link #isThreadSafe()}.
      * <p>
      * Examples of parallelizable, but thread-unsafe function are regexp_replace() or min(str).
      * These functions need to maintain a char sink, so they can't be accessed concurrently.

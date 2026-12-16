@@ -43,6 +43,11 @@ public interface MultiArgFunction extends Function {
     }
 
     @Override
+    default void cursorClosed() {
+        Function.cursorClosed(args());
+    }
+
+    @Override
     default int getComplexity() {
         final ObjList<Function> args = args();
         int total = 0;
@@ -69,26 +74,6 @@ public interface MultiArgFunction extends Function {
     }
 
     @Override
-    default boolean isEquivalentTo(Function other) {
-        if (other == this) {
-            return true;
-        }
-        if (other instanceof MultiArgFunction that) {
-            ObjList<Function> thatArgs = that.args();
-            ObjList<Function> thisArgs = args();
-            if (thatArgs.size() == thisArgs.size()) {
-                for (int i = 0, n = thisArgs.size(); i < n; i++) {
-                    if (!thisArgs.getQuick(i).isEquivalentTo(thatArgs.getQuick(i))) {
-                        return false;
-                    }
-                }
-                return true;
-            }
-        }
-        return false;
-    }
-
-    @Override
     default boolean isNonDeterministic() {
         final ObjList<Function> args = args();
         for (int i = 0, n = args.size(); i < n; i++) {
@@ -98,6 +83,20 @@ public interface MultiArgFunction extends Function {
             }
         }
         return false;
+    }
+
+    // Within-execution stability composes independently of determinism: an arg may be
+    // non-deterministic yet stable (bind variable, now()), or appear deterministic through
+    // isNonDeterministic() yet be unstable (a cursor arg wrapping an rnd_* projection).
+    @Override
+    default boolean isStableWithinExecution() {
+        final ObjList<Function> args = args();
+        for (int i = 0, n = args.size(); i < n; i++) {
+            if (!args.getQuick(i).isStableWithinExecution()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     @Override
@@ -114,14 +113,18 @@ public interface MultiArgFunction extends Function {
 
     @Override
     default boolean isRuntimeConstant() {
+        // never both constant and runtime constant, see Function#isRuntimeConstant()
         final ObjList<Function> args = args();
+        boolean hasRuntimeConstant = false;
         for (int i = 0, n = args.size(); i < n; i++) {
             final Function function = args.getQuick(i);
-            if (!function.isRuntimeConstant() && !function.isConstant()) {
+            if (function.isRuntimeConstant()) {
+                hasRuntimeConstant = true;
+            } else if (!function.isConstant()) {
                 return false;
             }
         }
-        return true;
+        return hasRuntimeConstant;
     }
 
     @Override

@@ -106,6 +106,12 @@ public class CairoMemoryTest extends AbstractTest {
             int count = 2;
 
             @Override
+            public boolean allocate(long fd, long allocatedSize, long size) {
+                // route ranged growth through the allocate(fd, size) hook below
+                return allocate(fd, size);
+            }
+
+            @Override
             public boolean allocate(long fd, long size) {
                 if (allClear || --count > 0) {
                     return super.allocate(fd, size);
@@ -359,6 +365,39 @@ public class CairoMemoryTest extends AbstractTest {
                     } finally {
                         FF.munmap(addr, fileSize, MemoryTag.MMAP_DEFAULT);
                     }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSmallFileReportsLengthErrnoNotCloseErrno() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (
+                    Path path = new Path().of(temp.newFile().getAbsolutePath());
+                    Path missing = new Path().of(temp.getRoot().getAbsolutePath()).concat("definitely_missing")
+            ) {
+                FilesFacade ff = new TestFilesFacadeImpl() {
+                    @Override
+                    public boolean close(long fd) {
+                        boolean res = super.close(fd);
+                        Files.closeDetached(-1);
+                        return res;
+                    }
+
+                    @Override
+                    public long length(long fd) {
+                        return Files.length(missing.$());
+                    }
+                };
+
+                try (MemoryCMRImpl mem = new MemoryCMRImpl()) {
+                    mem.smallFile(ff, path.$(), MemoryTag.MMAP_DEFAULT);
+                    Assert.fail("expected CairoException");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "could not get length");
+                    Assert.assertTrue(Files.isErrnoFileDoesNotExist(e.getErrno()));
+                    Assert.assertTrue(e.isFileCannotRead());
                 }
             }
         });

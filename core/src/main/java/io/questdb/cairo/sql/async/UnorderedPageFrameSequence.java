@@ -31,6 +31,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameAddressCache;
 import io.questdb.cairo.sql.PageFrameCursor;
+import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -46,14 +47,16 @@ import io.questdb.mp.MCSequence;
 import io.questdb.mp.MPSequence;
 import io.questdb.mp.RingQueue;
 import io.questdb.mp.SOUnboundedCountDownLatch;
+import io.questdb.mp.continuation.CancellationBinding;
+import io.questdb.mp.continuation.FiberCancellationSignal;
+import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.std.LongList;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Os;
 import io.questdb.std.datetime.millitime.MillisecondClock;
-import io.questdb.std.str.StringSink;
 
 import java.io.Closeable;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -63,33 +66,42 @@ import java.util.concurrent.atomic.AtomicLong;
  * Completion is tracked via an {@link SOUnboundedCountDownLatch}.
  * Designed for factories that don't need ordered results (GROUP BY, top-K).
  */
-public class UnorderedPageFrameSequence<T extends StatefulAtom> implements Closeable {
-
+public class UnorderedPageFrameSequence<T extends StatefulAtom> extends AbstractPageFrameSequence implements Closeable {
     private static final AtomicLong ID_SEQ = new AtomicLong();
     private static final Log LOG = LogFactory.getLog(UnorderedPageFrameSequence.class);
-    private final T atom;
-    private final AtomicInteger cancelReason = new AtomicInteger(SqlExecutionCircuitBreaker.STATE_OK);
+    private static final long MAX_TAIL_SPIN_NANOS = 16_000L;
+    private static final int TAIL_SPIN_OUTSTANDING_FRAMES = 2;
     private final MillisecondClock clock;
     private final SOUnboundedCountDownLatch doneLatch = new SOUnboundedCountDownLatch();
-    private final StringSink errorMsg = new StringSink();
-    private final PageFrameAddressCache frameAddressCache;
+    private final AsyncQueryErrorState errorState = new AsyncQueryErrorState("unexpected reduce error");
     private final LongList frameRowCounts = new LongList();
-    private final AtomicBoolean isValid = new AtomicBoolean(true);
+    private final MessageBus messageBus;
     private final MPSequence reducePubSeq;
     private final RingQueue<UnorderedPageFrameReduceTask> reduceQueue;
     private final AtomicInteger reduceStartedCounter = new AtomicInteger(0);
     private final MCSequence reduceSubSeq;
     private final UnorderedPageFrameReducer reducer;
+    private final long tailSpinTimeoutNanos;
     private final WorkStealingStrategy workStealingStrategy;
-    private int errorMessagePosition;
+    private T atom;
+    private PageFrameAddressCache frameAddressCache;
     private int frameCount;
     private PageFrameCursor frameCursor;
+    private boolean hasTailSpun;
     private long id;
-    private boolean isCancelled;
-    private boolean isOutOfMemory;
+    private boolean isClosing;
     private boolean isReadyToDispatch;
     private boolean isUninterruptible;
     private PageFrameMemoryRecord localRecord;
+    // Set while a round of tasks other than the frames runs; see dispatchRoundAndAwait().
+    private UnorderedPageFrameReducer roundReducer;
+    // The running round's task sizes, borrowed from the caller for the round.
+    private LongList roundTaskRowCounts;
+    // Per-query native memory tracker captured from the owning SqlExecutionContext
+    // at workload start. Null when no per-query limit is configured. Workers read
+    // this off the task via task.getFrameSequence().getMemoryTracker() to charge
+    // their allocations to the active workload.
+    private MemoryTracker memoryTracker;
     private int queuedCount;
     private SqlExecutionContext sqlExecutionContext;
     private long startTime;
@@ -106,15 +118,21 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> implements Close
         try {
             this.atom = atom;
             this.frameAddressCache = new PageFrameAddressCache();
+            this.messageBus = messageBus;
             this.reducer = reducer;
             this.clock = configuration.getMillisecondClock();
-            this.workStealingStrategy = WorkStealingStrategyFactory.getInstance(configuration, sharedQueryWorkerCount);
+            this.tailSpinTimeoutNanos = Math.max(
+                    0,
+                    Math.min(configuration.getSqlParallelWorkStealingSpinTimeout(), MAX_TAIL_SPIN_NANOS)
+            );
+            this.workStealingStrategy = configuration.getFactoryProvider()
+                    .getWorkStealingStrategy(configuration, sharedQueryWorkerCount, atom);
             this.workStealCircuitBreaker = new SqlExecutionCircuitBreakerWrapper(engine, configuration.getCircuitBreakerConfiguration());
             this.reduceQueue = messageBus.getUnorderedPageFrameReduceQueue();
             this.reducePubSeq = messageBus.getUnorderedPageFrameReducePubSeq();
             this.reduceSubSeq = messageBus.getUnorderedPageFrameReduceSubSeq();
         } catch (Throwable th) {
-            close();
+            Misc.free(this, th);
             throw th;
         }
     }
@@ -125,26 +143,52 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> implements Close
             return;
         }
         // Wait for all queued frames to complete.
-        while (!doneLatch.done(queuedCount)) {
-            stealWork();
-            // Restore the circuit breaker delegate after work-stealing, since
-            // consumeQueue may have re-initialized it for a foreign sequence.
-            workStealCircuitBreaker.init(sqlExecutionContext.getCircuitBreaker());
-            Os.pause();
+        final PageFrameReduceDispatcher dispatcher = messageBus.getPageFrameReduceDispatcher();
+        final boolean isFiberSuspendable = isFiberSuspendable();
+        final boolean canPark = dispatcher != null && isFiberSuspendable;
+        while (true) {
+            final long observedProgress = canPark ? getProgressVersion() : 0;
+            if (doneLatch.done(queuedCount)) {
+                break;
+            }
+            if (stealWork()) {
+                workStealCircuitBreaker.init(sqlExecutionContext.getCircuitBreaker());
+            } else if (canPark) {
+                awaitProgress(dispatcher, observedProgress, true);
+            } else {
+                yieldOrPause(isFiberSuspendable);
+            }
         }
     }
 
-    public void cancel(int reason) {
-        isValid.compareAndSet(true, false);
-        cancelReason.set(reason);
+    /**
+     * Builds the typed exception to throw from {@link #dispatchAndAwait()} based on
+     * the kind captured by {@link #setError(Throwable)}. Mirrors
+     * {@link PageFrameReduceTask#buildError()} for the filter/top-K paths.
+     */
+    public RuntimeException buildError() {
+        return errorState.buildException();
     }
 
     @Override
     public void close() {
-        reset();
-        localRecord = Misc.free(localRecord);
-        workStealCircuitBreaker = Misc.free(workStealCircuitBreaker);
-        Misc.free(atom);
+        Throwable cleanupFailure = null;
+        isClosing = true;
+        try {
+            reset();
+        } catch (Throwable th) {
+            cleanupFailure = th;
+        }
+        final PageFrameMemoryRecord localRecordToFree = localRecord;
+        localRecord = null;
+        cleanupFailure = Misc.freeBestEffort(cleanupFailure, localRecordToFree);
+        final SqlExecutionCircuitBreakerWrapper circuitBreakerToFree = workStealCircuitBreaker;
+        workStealCircuitBreaker = null;
+        cleanupFailure = Misc.freeBestEffort(cleanupFailure, circuitBreakerToFree);
+        final T atomToFree = atom;
+        atom = null;
+        cleanupFailure = Misc.freeBestEffort(cleanupFailure, atomToFree);
+        CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 
     /**
@@ -154,7 +198,49 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> implements Close
      * @throws CairoException if a worker encountered an error
      */
     public void dispatchAndAwait() {
-        if (frameCount == 0) {
+        dispatchAndAwait(frameCount);
+    }
+
+    /**
+     * Dispatches a round of tasks of a reducer other than the frames' one and waits for them, the
+     * way {@link #dispatchAndAwait()} dispatches the frames. An atom that prepares shared state on
+     * the workers runs such rounds from {@code init()}, or before the frames are dispatched. The
+     * round has one task per entry of {@code taskRowCounts}, which holds the rows each task
+     * processes: while the round runs, {@link #getFrameRowCount(int)} answers from it, since the
+     * fiber dispatcher batches tasks by their rows as it batches frames. The reducer receives the
+     * task index where a frame reducer receives the frame index. Whether this returns or throws, no
+     * task of the round is still queued or running, so the caller may release what the round's
+     * tasks used.
+     */
+    public void dispatchRoundAndAwait(UnorderedPageFrameReducer roundReducer, LongList taskRowCounts) {
+        assert this.roundReducer == null && (queuedCount == 0 || doneLatch.done(queuedCount));
+        this.roundReducer = roundReducer;
+        this.roundTaskRowCounts = taskRowCounts;
+        try {
+            dispatchAndAwait(taskRowCounts.size());
+        } catch (Throwable th) {
+            // The dispatch loop can throw with tasks still queued; they must not outlive the round.
+            try {
+                cancel(SqlExecutionCircuitBreaker.STATE_CANCELLED);
+                await();
+            } catch (Throwable drainFailure) {
+                th.addSuppressed(drainFailure);
+            }
+            this.roundReducer = null;
+            this.roundTaskRowCounts = null;
+            throw th;
+        }
+        // Every task counted down, so the next round or the frames start from a clean latch.
+        this.roundReducer = null;
+        this.roundTaskRowCounts = null;
+        doneLatch.reset();
+        queuedCount = 0;
+        reduceStartedCounter.set(0);
+    }
+
+    private void dispatchAndAwait(int taskCount) {
+        hasTailSpun = false;
+        if (taskCount == 0) {
             return;
         }
 
@@ -163,79 +249,158 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> implements Close
 
         int queued = 0;
         int localCount = 0;
+        final PageFrameReduceDispatcher dispatcher = messageBus.getPageFrameReduceDispatcher();
 
         // Phase 1: Dispatch all frames.
         // The try/finally ensures queuedCount is set even if reduceLocally() throws,
         // so that await() in close() properly drains in-flight tasks.
+        final boolean isFiberSuspendable = isFiberSuspendable();
+        final boolean canPark = dispatcher != null && isFiberSuspendable;
+        boolean hasPublication = dispatcher == null || dispatcher.tryAcquirePublication();
         try {
-            for (int i = 0; i < frameCount; i++) {
-                while (true) {
-                    long cursor = reducePubSeq.next();
-                    if (cursor > -1) {
-                        reduceQueue.get(cursor).of(this, i);
-                        reducePubSeq.done(cursor);
-                        queued++;
-                        break;
-                    } else if (cursor == -1) {
-                        // Queue full.
-                        if (workStealingStrategy.shouldSteal(localCount)) {
-                            stealWork();
-                            workStealCircuitBreaker.init(sqlExecutionContext.getCircuitBreaker());
-                            continue;
-                        }
-                        // Reduce locally as fallback.
+            if (!hasPublication) {
+                if (dispatcher.isCurrentFiberOwned()) {
+                    for (int i = 0; i < taskCount && isActive(); i++) {
                         reduceLocally(i);
                         localCount++;
-                        break;
-                    } else {
-                        Os.pause();
+                    }
+                } else {
+                    cancel(SqlExecutionCircuitBreaker.STATE_CANCELLED);
+                }
+            } else {
+                DISPATCH:
+                for (int i = 0; i < taskCount; i++) {
+                    while (true) {
+                        if (!isActive()) {
+                            break DISPATCH;
+                        }
+                        if (dispatcher != null && !hasPublication) {
+                            hasPublication = dispatcher.tryAcquirePublication();
+                            if (!hasPublication) {
+                                if (dispatcher.isCurrentFiberOwned()) {
+                                    reduceLocally(i);
+                                    localCount++;
+                                    break;
+                                }
+                                cancel(SqlExecutionCircuitBreaker.STATE_CANCELLED);
+                                break DISPATCH;
+                            }
+                        }
+                        final long observedProgress = canPark ? getProgressVersion() : 0;
+                        final long observedSlotProgress = canPark
+                                ? dispatcher.getRingProgressVersion(dispatcher.getUnorderedRing())
+                                : 0;
+                        final long cursor;
+                        cursor = reducePubSeq.next();
+                        if (cursor > -1) {
+                            reduceQueue.get(cursor).of(this, i);
+                            reducePubSeq.done(cursor);
+                        }
+                        if (cursor > -1) {
+                            queued++;
+                            break;
+                        } else if (cursor == -1) {
+                            if (dispatcher != null) {
+                                dispatcher.releasePublication();
+                                hasPublication = false;
+                                workStealingStrategy.onBeforeDirectSteal();
+                                if (!stealWork()) {
+                                    if (!isUninterruptible
+                                            && hasCircuitBreakerInterruptionBeenSuperseded(
+                                            workStealCircuitBreaker,
+                                            false
+                                    )) {
+                                        break DISPATCH;
+                                    }
+                                    if (canPark) {
+                                        awaitProgress(
+                                                dispatcher,
+                                                observedProgress,
+                                                observedSlotProgress,
+                                                false,
+                                                dispatcher.getUnorderedRing()
+                                        );
+                                        continue;
+                                    }
+                                    reduceLocally(i);
+                                    localCount++;
+                                    break;
+                                }
+                                workStealCircuitBreaker.init(sqlExecutionContext.getCircuitBreaker());
+                                continue;
+                            }
+                            if (workStealingStrategy.shouldSteal(localCount)) {
+                                if (stealWork()) {
+                                    workStealCircuitBreaker.init(sqlExecutionContext.getCircuitBreaker());
+                                } else if (isFiberSuspendable) {
+                                    yieldOrPause(true);
+                                }
+                                continue;
+                            }
+                            // Reduce locally as fallback.
+                            reduceLocally(i);
+                            localCount++;
+                            break;
+                        } else {
+                            Os.pause();
+                        }
                     }
                 }
             }
         } finally {
             this.queuedCount = queued;
+            if (dispatcher != null && hasPublication) {
+                dispatcher.releasePublication();
+            }
         }
 
         // Phase 2: Wait for all queued frames to complete.
-        while (!doneLatch.done(queued)) {
+        final SqlExecutionCircuitBreaker circuitBreaker = sqlExecutionContext.getCircuitBreaker();
+        while (true) {
+            final long observedProgress = canPark ? getProgressVersion() : 0;
+            if (doneLatch.done(queued)) {
+                break;
+            }
             if (!isActive()) {
                 break;
             }
-            if (!isUninterruptible) {
-                workStealCircuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
+            if (!isUninterruptible
+                    && hasCircuitBreakerInterruptionBeenSuperseded(circuitBreaker, true)) {
+                break;
             }
-            stealWork();
-            workStealCircuitBreaker.init(sqlExecutionContext.getCircuitBreaker());
-            Os.pause();
+            workStealingStrategy.onBeforeDirectSteal();
+            if (stealWork()) {
+                workStealCircuitBreaker.init(circuitBreaker);
+            } else if (canPark) {
+                awaitProgress(dispatcher, observedProgress, false);
+            } else {
+                yieldOrPause(isFiberSuspendable);
+            }
         }
 
         // If we exited early due to cancellation, still wait for in-flight tasks
         // to complete to avoid data races with setError().
-        while (!doneLatch.done(queued)) {
-            stealWork();
-            workStealCircuitBreaker.init(sqlExecutionContext.getCircuitBreaker());
-            Os.pause();
+        while (true) {
+            final long observedProgress = canPark ? getProgressVersion() : 0;
+            if (doneLatch.done(queued)) {
+                break;
+            }
+            if (stealWork()) {
+                workStealCircuitBreaker.init(circuitBreaker);
+            } else if (canPark) {
+                awaitProgress(dispatcher, observedProgress, true);
+            } else {
+                yieldOrPause(isFiberSuspendable);
+            }
         }
 
         // Phase 3: Check for errors.
-        if (hasError()) {
-            if (isOutOfMemory) {
-                throw CairoException.nonCritical().setOutOfMemory(true).put(errorMsg);
-            }
-            if (isCancelled) {
-                throw CairoException.queryCancelled();
-            }
-            CairoException ex = CairoException.nonCritical().put(errorMsg);
-            ex.position(errorMessagePosition);
-            throw ex;
+        if (errorState.hasError()) {
+            throw buildError();
         }
 
-        if (!isActive()) {
-            if (cancelReason.get() == SqlExecutionCircuitBreaker.STATE_CANCELLED) {
-                throw CairoException.queryCancelled();
-            } else {
-                throw CairoException.queryTimedOut();
-            }
+        if (!isActive() && getCancelReason() != SqlExecutionCircuitBreaker.STATE_OK) {
+            throw buildInterruptionException();
         }
     }
 
@@ -243,10 +408,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> implements Close
         return atom;
     }
 
-    public int getCancelReason() {
-        return cancelReason.get();
-    }
-
+    @Override
     public SqlExecutionCircuitBreaker getCircuitBreaker() {
         return sqlExecutionContext.getCircuitBreaker();
     }
@@ -259,12 +421,30 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> implements Close
         return frameCount;
     }
 
+    /**
+     * Rows of the frame, or, while a round runs, of the round's task with this index. A frame's
+     * value is its declared row span: an upper bound on the rows it yields once decoded, and
+     * the exact count when {@link #isFrameRowCountExact(int)}. Scheduling and buffer sizing
+     * may use it as is; loops over decoded columns must use {@link PageFrameMemory#getRowCount()}.
+     */
     public long getFrameRowCount(int frameIndex) {
-        return frameRowCounts.getQuick(frameIndex);
+        final LongList roundTaskRowCounts = this.roundTaskRowCounts;
+        return roundTaskRowCounts != null ? roundTaskRowCounts.getQuick(frameIndex) : frameRowCounts.getQuick(frameIndex);
+    }
+
+    /**
+     * Lower bound on the rows the frame yields once decoded; see {@link PageFrame#getRowCountLo()}.
+     */
+    public long getFrameRowCountLo(int frameIndex) {
+        return frameAddressCache.getFrameRowCountLo(frameIndex);
     }
 
     public long getId() {
         return id;
+    }
+
+    public MemoryTracker getMemoryTracker() {
+        return memoryTracker;
     }
 
     public PageFrameAddressCache getPageFrameAddressCache() {
@@ -276,7 +456,8 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> implements Close
     }
 
     public UnorderedPageFrameReducer getReducer() {
-        return reducer;
+        final UnorderedPageFrameReducer roundReducer = this.roundReducer;
+        return roundReducer != null ? roundReducer : reducer;
     }
 
     public long getStartTime() {
@@ -287,14 +468,30 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> implements Close
         return frameCursor;
     }
 
+    /**
+     * Returns the single work-stealing strategy this sequence uses for every phase. There is one
+     * strategy instance per query: the reduce phase already bound its counter to this same object,
+     * and a post-aggregation caller rebinds its own counter through {@code of()} before calling
+     * {@code shouldSteal}. This getter returns that instance as-is; it does not unwrap anything.
+     * <p>
+     * A latch-gated test strategy (see {@code SlotGatedWorkStealingStrategy}) is a subclass, so it is
+     * returned here too. Such a test must ensure the acquire latch reaches zero during reduce, before
+     * post-aggregation calls {@code shouldSteal} on this same instance; otherwise that phase parks on
+     * a gate nothing will open.
+     */
     public WorkStealingStrategy getWorkStealingStrategy() {
         return workStealingStrategy;
     }
 
-    public boolean isActive() {
-        return isValid.get();
+    /**
+     * Whether {@link #getFrameRowCount(int)} is the frame's exact decoded row count; see
+     * {@link PageFrame#isExactRowCount()}.
+     */
+    public boolean isFrameRowCountExact(int frameIndex) {
+        return frameAddressCache.isFrameRowCountExact(frameIndex);
     }
 
+    @Override
     public boolean isUninterruptible() {
         return isUninterruptible;
     }
@@ -305,6 +502,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> implements Close
             int order
     ) throws SqlException {
         sqlExecutionContext = executionContext;
+        memoryTracker = executionContext.getMemoryTracker();
         startTime = clock.getTicks();
         isUninterruptible = executionContext.isUninterruptible();
 
@@ -315,18 +513,14 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> implements Close
         try {
             assert frameCursor == null;
             frameCursor = base.getPageFrameCursor(executionContext, order);
-            frameAddressCache.of(base.getMetadata(), frameCursor.getColumnMapping(), frameCursor.isExternal());
+            frameAddressCache.of(base.getMetadata(), frameCursor);
 
             id = ID_SEQ.incrementAndGet();
-            isValid.set(true);
-            cancelReason.set(SqlExecutionCircuitBreaker.STATE_OK);
+            resetCancellation();
             doneLatch.reset();
             reduceStartedCounter.set(0);
             workStealingStrategy.of(reduceStartedCounter);
-            errorMsg.clear();
-            errorMessagePosition = 0;
-            isCancelled = false;
-            isOutOfMemory = false;
+            errorState.clear();
 
             atom.init(frameCursor, executionContext);
         } catch (TableReferenceOutOfDateException e) {
@@ -353,34 +547,88 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> implements Close
 
         frameCount = 0;
         queuedCount = 0;
+        roundReducer = null;
+        roundTaskRowCounts = null;
         isReadyToDispatch = false;
+        // Drop the borrowed tracker reference; the provider owns the native block.
+        memoryTracker = null;
         frameRowCounts.clear();
-        atom.clear();
-        Misc.free(frameAddressCache);
-        frameCursor = Misc.free(frameCursor);
+        // Drop the retained Throwable so a pooled sequence does not pin it while idle.
+        errorState.clear();
+
+        Throwable cleanupFailure = null;
+        try {
+            if (atom != null) {
+                atom.clear();
+            }
+        } catch (Throwable th) {
+            cleanupFailure = th;
+        }
+        // Unfreeze the covered posting readers frozen in buildAddressCache() BEFORE the
+        // address cache (which holds them) and the frame cursor (which owns them) are
+        // torn down. reset() runs after the sequence has been awaited, so every worker
+        // cursor has finished and the unfreeze is race-free. A reader left frozen would
+        // make its reloadConditionally() a permanent no-op and break the next query
+        // against the same partition.
+        final PageFrameAddressCache frameAddressCacheToFree = frameAddressCache;
+        if (isClosing) {
+            frameAddressCache = null;
+        }
+        if (frameAddressCacheToFree != null) {
+            try {
+                frameAddressCacheToFree.unfreezeCoveredReaders();
+            } catch (Throwable th) {
+                if (cleanupFailure == null) {
+                    cleanupFailure = th;
+                } else if (cleanupFailure != th) {
+                    cleanupFailure.addSuppressed(th);
+                }
+            }
+        }
+        cleanupFailure = Misc.freeBestEffort(cleanupFailure, frameAddressCacheToFree);
+        final PageFrameCursor frameCursorToFree = frameCursor;
+        frameCursor = null;
+        cleanupFailure = Misc.freeBestEffort(cleanupFailure, frameCursorToFree);
+        CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 
     /**
-     * Stores the first error from a worker thread. Thread-safe (synchronized).
+     * Records a reducer failure and cancels the sequence if the failure is reportable.
+     * Reducers holding a per-worker slot call this before releasing the slot so that no
+     * subsequent frame can acquire the slot while the sequence still appears active.
      */
-    public synchronized void setError(Throwable th) {
-        // First error wins.
-        if (!errorMsg.isEmpty()) {
-            return;
+    public void onReducerError(Throwable th) {
+        if (isReducerFailureReportable(th)) {
+            setError(th);
         }
-        if (th instanceof CairoException e) {
-            errorMsg.put(e.getFlyweightMessage());
-            errorMessagePosition = e.getPosition();
-            isCancelled = e.isCancellation();
-            isOutOfMemory = e.isOutOfMemory();
-            cancel(e.getInterruptionReason());
-        } else {
-            errorMsg.put("unexpected reduce error");
-            if (th.getMessage() != null) {
-                errorMsg.put(": ").put(th.getMessage());
+    }
+
+    /**
+     * Stores the first error from a worker thread and cancels the sequence. Thread-safe.
+     */
+    public void setError(Throwable th) {
+        errorState.setError(th);
+        cancelOnReducerError(th);
+    }
+
+    boolean isDoneAfterTailSpin() {
+        if (hasTailSpun
+                || tailSpinTimeoutNanos == 0
+                || !isActive()
+                || isUninterruptible
+                || queuedCount < 1
+                || !doneLatch.done(Math.max(0, queuedCount - TAIL_SPIN_OUTSTANDING_FRAMES))) {
+            return false;
+        }
+        hasTailSpun = true;
+        final long startNanos = System.nanoTime();
+        do {
+            if (doneLatch.done(queuedCount)) {
+                return true;
             }
-            cancel(SqlExecutionCircuitBreaker.STATE_OK);
-        }
+            Thread.onSpinWait();
+        } while (isActive() && System.nanoTime() - startNanos < tailSpinTimeoutNanos);
+        return doneLatch.done(queuedCount);
     }
 
     private void buildAddressCache() {
@@ -389,47 +637,116 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> implements Close
             frameRowCounts.add(frame.getPartitionHi() - frame.getPartitionLo());
             frameAddressCache.add(frameCount++, frame);
         }
+
+        // Mirror PageFrameSequence.buildAddressCache(): covered frames decode their
+        // columns on the async workers by iterating detached cursors over the shared
+        // per-partition posting readers, which is only race-free if those readers are
+        // positioned at the query txn, cache-warm, and FROZEN before any worker decodes.
+        // The eager production iteration above already positioned + warmed each reader,
+        // so freeze them now, before dispatch. unfreezeCoveredReaders() in reset()
+        // reverses it once the sequence has been awaited.
+        frameAddressCache.freezeCoveredReaders();
     }
 
-    private boolean hasError() {
-        return !errorMsg.isEmpty();
-    }
-
-    private void reduceLocally(int frameIndex) {
+    private boolean hasCircuitBreakerInterruptionBeenSuperseded(
+            SqlExecutionCircuitBreaker circuitBreaker,
+            boolean isTimeThrottled
+    ) {
         try {
-            if (isActive()) {
-                localRecord.of(getSymbolTableSource());
-                reduceStartedCounter.incrementAndGet();
-                reducer.reduce(-1, localRecord, frameIndex, workStealCircuitBreaker, this, this);
+            if (isTimeThrottled) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+            } else {
+                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
             }
-        } catch (Throwable th) {
-            LOG.error()
-                    .$("local reduce error [error=").$(th)
-                    .$(", id=").$(id)
-                    .$(", frameIndex=").$(frameIndex)
-                    .$(", frameCount=").$(frameCount)
-                    .I$();
-            int interruptReason = SqlExecutionCircuitBreaker.STATE_OK;
-            if (th instanceof CairoException e) {
-                interruptReason = e.getInterruptionReason();
+            return false;
+        } catch (CairoException e) {
+            if (isInterruptionSuperseded(e)) {
+                return true;
             }
-            setError(th);
-            cancel(interruptReason);
-            throw th;
+            throw e;
         }
     }
 
-    private void stealWork() {
+    private void reduceLocally(int frameIndex) {
+        final boolean isFiberSuspendable = isFiberSuspendable();
+        final SuspensionScope.CarrierScope suspensionScope = isFiberSuspendable
+                ? null
+                : SuspensionScope.scope();
+        final SuspensionScope.Mode previousMode = isFiberSuspendable
+                ? null
+                : SuspensionScope.enterBlocking(suspensionScope);
+        final FiberCancellationSignal previousCancellationSignal = isFiberSuspendable
+                ? SuspensionScope.getCancellationSignal()
+                : null;
+        final long previousCancellationSignalGeneration = isFiberSuspendable
+                ? SuspensionScope.getCancellationSignalGeneration()
+                : CancellationBinding.NO_GENERATION;
+        final FiberCancellationSignal previousSupplementalCancellationSignal = isFiberSuspendable
+                ? SuspensionScope.getSupplementalCancellationSignal()
+                : null;
+        final long previousSupplementalCancellationSignalGeneration = isFiberSuspendable
+                ? SuspensionScope.getSupplementalCancellationSignalGeneration()
+                : CancellationBinding.NO_GENERATION;
+        final CancellationBinding.Source previousCancellationSource = isFiberSuspendable
+                ? SuspensionScope.getCancellationSource()
+                : null;
+        if (isFiberSuspendable) {
+            enterReducerCancellationScope(true);
+        }
+        try {
+            if (isActive()) {
+                UnorderedPageFrameReduceJob.reduce(
+                        -1,
+                        localRecord,
+                        workStealCircuitBreaker,
+                        frameIndex,
+                        this,
+                        this
+                );
+            }
+        } catch (Throwable th) {
+            if (isReducerFailureReportable(th)) {
+                // Record the error and cancel before logging so other workers stop immediately.
+                setError(th);
+                LOG.error()
+                        .$("local reduce error [error=").$(th)
+                        .$(", id=").$(id)
+                        .$(", frameIndex=").$(frameIndex)
+                        .$(", frameCount=").$(frameCount)
+                        .I$();
+            }
+        } finally {
+            if (isFiberSuspendable) {
+                SuspensionScope.restoreCancellationSignal(
+                        previousCancellationSignal,
+                        previousCancellationSignalGeneration
+                );
+                SuspensionScope.enterSupplementalCancellationSignal(
+                        previousSupplementalCancellationSignal,
+                        previousSupplementalCancellationSignalGeneration
+                );
+                SuspensionScope.enterCancellationSource(previousCancellationSource);
+            } else {
+                SuspensionScope.restoreMode(suspensionScope, previousMode);
+            }
+        }
+    }
+
+    private boolean stealWork() {
         // N.B. consumeQueue may process a task from any UnorderedPageFrameSequence,
-        // not just this one, which will re-initialize localRecord for the foreign
-        // sequence's symbol table. Callers must not assume localRecord state is
-        // preserved across this call.
-        UnorderedPageFrameReduceJob.consumeQueue(
+        // not just this one, which will re-initialize localRecord and the circuit
+        // breaker wrapper for the foreign sequence. Callers must not assume their
+        // state is preserved across this call and must re-init the wrapper when
+        // this method returns true (a task was consumed).
+        final PageFrameReduceDispatcher dispatcher = messageBus.getPageFrameReduceDispatcher();
+        final boolean isEmpty = UnorderedPageFrameReduceJob.consumeQueue(
                 reduceQueue,
                 reduceSubSeq,
                 localRecord,
                 workStealCircuitBreaker,
-                this
+                this,
+                dispatcher
         );
+        return !isEmpty;
     }
 }

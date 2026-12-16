@@ -34,10 +34,11 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
+import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.IntList;
-import io.questdb.std.Misc;
+import io.questdb.std.Interval;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -97,7 +98,6 @@ public class ToTimezoneTimestampFunctionFactory implements FunctionFactory {
                             timestampType
                     );
                 } catch (NumericException e) {
-                    Misc.free(timestampFunc);
                     throw SqlException.$(timezonePos, "invalid timezone: ").put(tz);
                 }
             } else {
@@ -111,7 +111,7 @@ public class ToTimezoneTimestampFunctionFactory implements FunctionFactory {
         throw SqlException.$(timezonePos, "timezone must not be null");
     }
 
-    private static class ConstRulesFunc extends TimestampFunction implements UnaryFunction {
+    private static class ConstRulesFunc extends TimestampFunction implements UnaryFunction, MonotonicTimestampFunction {
         private final Function timestampFunc;
         private final TimeZoneRules tzRules;
 
@@ -135,6 +135,16 @@ public class ToTimezoneTimestampFunctionFactory implements FunctionFactory {
         public long getTimestamp(Record rec) {
             final long timestamp = timestampFunc.getTimestamp(rec);
             return timestamp + tzRules.getOffset(timestamp);
+        }
+
+        @Override
+        public Function getTimestampArg() {
+            return timestampFunc;
+        }
+
+        @Override
+        public int invertTimestampInterval(Interval io) {
+            return MonotonicTimestampFunction.invertZoneOffsetShift(io, tzRules, timestampDriver, -1);
         }
     }
 

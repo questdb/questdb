@@ -31,6 +31,7 @@ import io.questdb.DefaultTelemetryConfiguration;
 import io.questdb.FactoryProvider;
 import io.questdb.Metrics;
 import io.questdb.PropServerConfiguration;
+import io.questdb.PropertyKey;
 import io.questdb.TelemetryConfiguration;
 import io.questdb.VolumeDefinitions;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
@@ -229,7 +230,7 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
 
     @Override
     public int getCommitMode() {
-        return CommitMode.NOSYNC;
+        return CommitMode.DEFAULT;
     }
 
     @Override
@@ -320,6 +321,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     @Override
     public boolean getDebugWalApplyBlockFailureNoRetry() {
         return true;
+    }
+
+    @Override
+    public int getDebugWalApplyMaxTxnBlockSize() {
+        return Integer.MAX_VALUE;
     }
 
     @Override
@@ -506,6 +512,109 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public long getLiveViewCheckpointCompactionInterval() {
+        return 0;
+    }
+
+    @Override
+    public long getLiveViewCheckpointMaxDurationMicros() {
+        return 5L * Micros.MINUTE_MICROS;
+    }
+
+    @Override
+    public long getLiveViewCheckpointPurgeInterval() {
+        return 1;
+    }
+
+    @Override
+    public long getLiveViewCheckpointRepairKeyedScanIndexOpenRows() {
+        return 256;
+    }
+
+    @Override
+    public int getLiveViewCheckpointRepairMaxChainedBoundaries() {
+        return 256;
+    }
+
+    @Override
+    public long getLiveViewCheckpointRepairReplayMaxRows() {
+        return 1_000_000L;
+    }
+
+    @Override
+    public long getLiveViewCheckpointRepairScanMaxKeys() {
+        return 100_000L;
+    }
+
+    @Override
+    public long getLiveViewCheckpointRepairScanMaxRows() {
+        return 1_000_000L;
+    }
+
+    @Override
+    public long getLiveViewCheckpointRows() {
+        return 1_000_000L;
+    }
+
+    @Override
+    public int getLiveViewFlushRetryMax() {
+        return 5;
+    }
+
+    @Override
+    public long getLiveViewFlushRetryMaxDurationMicros() {
+        return 60L * Micros.SECOND_MICROS;
+    }
+
+    @Override
+    public long getLiveViewInMemoryBufferGrowthBytes() {
+        return 16L * 1024L * 1024L;
+    }
+
+    @Override
+    public long getLiveViewInMemoryBufferInitialBytes() {
+        return 64L * 1024L;
+    }
+
+    @Override
+    public long getLiveViewInMemoryMaxMicros() {
+        return 60L * Micros.MINUTE_MICROS;
+    }
+
+    @Override
+    public int getLiveViewPartitionCompactStalePercent() {
+        return 50;
+    }
+
+    @Override
+    public int getLiveViewPartitionCompactThreshold() {
+        return 100_000;
+    }
+
+    @Override
+    public long getLiveViewRefreshMemoryLimitBytes() {
+        return 0;
+    }
+
+    @Override
+    public int getLiveViewRefreshTurnMaxCommits() {
+        return 64;
+    }
+
+    @Override
+    public long getLiveViewRefreshTurnMaxDurationMicros() {
+        return 50_000L;
+    }
+
+    @Override
+    public int getLiveViewRefreshWorkerCount() {
+        // Positive so an embedded engine that drives LiveViewRefreshJob itself keeps
+        // registering views and pinning their base WAL floor. PropServerConfiguration
+        // derives the real pool size from the CPU count.
+        return 1;
+    }
+
+    @Override
     public boolean getLogLevelVerbose() {
         return false;
     }
@@ -556,13 +665,38 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public int getMatViewRefreshBusyRetryLimit() {
+        return 10;
+    }
+
+    @Override
+    public long getMatViewRefreshBusyRetryTimeout() {
+        return 1000;
+    }
+
+    @Override
     public long getMatViewRefreshIntervalsUpdatePeriod() {
         return 15_000;
     }
 
     @Override
-    public long getMatViewRefreshOomRetryTimeout() {
-        return 200;
+    public int getMatViewRefreshMaxClusters() {
+        return 32;
+    }
+
+    @Override
+    public long getMatViewRefreshMemoryLimitBytes() {
+        return 0;
+    }
+
+    @Override
+    public int getMatViewRowExpiryCleanupMaxCachedPartitions() {
+        return 16_384;
+    }
+
+    @Override
+    public double getMatViewRowExpiryCleanupMinExpiredFraction() {
+        return 0.5;
     }
 
     @Override
@@ -642,7 +776,22 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
 
     @Override
     public int getO3LastPartitionMaxSplits() {
-        return 15;
+        return 20;
+    }
+
+    @Override
+    public long getO3PartitionClusterBinWidth() {
+        return Micros.MINUTE_MICROS;
+    }
+
+    @Override
+    public int getO3PartitionClusterMaxBins() {
+        return 4096;
+    }
+
+    @Override
+    public int getO3PartitionMergeAppendFrameCacheSize() {
+        return 2;
     }
 
     @Override
@@ -667,8 +816,18 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public int getO3PartitionPreSplitMaxCuts() {
+        return 10_000;
+    }
+
+    @Override
     public int getO3OpenColumnQueueCapacity() {
         return 1024;
+    }
+
+    @Override
+    public int getO3PartitionPreSplitMinPieceMultiple() {
+        return 2;
     }
 
     @Override
@@ -755,6 +914,126 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public long getPartitionCompactionAvgRowsPieceLim() {
+        return 4096;
+    }
+
+    @Override
+    public long getPartitionCompactionCheckInterval() {
+        return 120_000;
+    }
+
+    @Override
+    public long getPartitionCompactionDeadMinSize() {
+        return 50 * Numbers.SIZE_1MB;
+    }
+
+    @Override
+    public double getPartitionCompactionDeadRowsRatio() {
+        return 1;
+    }
+
+    @Override
+    public long getPartitionCompactionDeclineBackoffMax() {
+        return 60 * Micros.MINUTE_MICROS;
+    }
+
+    @Override
+    public long getPartitionCompactionIdleTimeout() {
+        return 60 * Micros.MINUTE_MICROS;
+    }
+
+    @Override
+    public long getPartitionCompactionIoBudget() {
+        return Numbers.SIZE_1GB;
+    }
+
+    @Override
+    public long getPartitionCompactionDeclineBackoffMin() {
+        return Micros.MINUTE_MICROS;
+    }
+
+    @Override
+    public int getPartitionCompactionDeclineBackoffMultiplier() {
+        return 2;
+    }
+
+    @Override
+    public int getPartitionCompactionHotCommits() {
+        return 10;
+    }
+
+    @Override
+    public int getPartitionCompactionIoCostMultiplier() {
+        return 2;
+    }
+
+    @Override
+    public int getPartitionCompactionMoveTailDeadRowsPercent() {
+        return 10;
+    }
+
+    @Override
+    public int getPartitionCompactionMoveTailPieceThreshold() {
+        return 1_000;
+    }
+
+    @Override
+    public int getPartitionCompactionMoveTailPrefixMultiple() {
+        return 2;
+    }
+
+    @Override
+    public int getPartitionCompactionPieceThreshold() {
+        return 20;
+    }
+
+    @Override
+    public long getPartitionCompactionSquashIdleTimeout() {
+        return 30 * Micros.MINUTE_MICROS;
+    }
+
+    @Override
+    public int getPartitionCompactionSquashTargetSizeMultiple() {
+        return 4;
+    }
+
+    @Override
+    public long getPartitionCompactionSwapTimeout() {
+        return 30 * Micros.MINUTE_MICROS;
+    }
+
+    @Override
+    public int getPartitionCompactionTableDeadStopPercent() {
+        return 10;
+    }
+
+    @Override
+    public int getPartitionCompactionTableDeadStopTriggerPercent() {
+        return 50;
+    }
+
+    @Override
+    public long getPartitionCompactionTableDeadThreshold() {
+        return 50 * Numbers.SIZE_1MB;
+    }
+
+    @Override
+    public int getPartitionCompactionTableDeadThresholdPercent() {
+        return 50;
+    }
+
+    @Override
+    public long getPartitionCompactionTableDeadTrigger() {
+        return 10 * Numbers.SIZE_1GB;
+    }
+
+    @Override
+    public long getPartitionCompactionTimeBudgetMs() {
+        return 1000;
+    }
+
+    @Override
     public double getPartitionEncoderParquetBloomFilterFpp() {
         return PartitionEncoder.DEFAULT_BLOOM_FILTER_FPP;
     }
@@ -835,6 +1114,16 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public long getQueryContinuationWakeIntervalMillis() {
+        return 1_000L;
+    }
+
+    @Override
+    public long getQueryMemoryLimitBytes() {
+        return 0;
+    }
+
+    @Override
     public int getQueryRegistryPoolSize() {
         return 8;
     }
@@ -880,8 +1169,18 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public int getSampleByFillSortStrategy() {
+        return SampleBySortStrategy.LIGHT_ENCODED;
+    }
+
+    @Override
     public int getSampleByIndexSearchPageSize() {
         return 0;
+    }
+
+    @Override
+    public long getSequencerCheckMinInterval() {
+        return 500;
     }
 
     @Override
@@ -1097,6 +1396,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public int getSqlJoinSymbolTranslationCacheCapacity() {
+        return 1_000_000;
+    }
+
+    @Override
     public long getSqlLatestByRowCount() {
         return 1000;
     }
@@ -1114,6 +1418,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     @Override
     public int getSqlMapMaxResizes() {
         return 64;
+    }
+
+    @Override
+    public int getSqlMaxGroupingSets() {
+        return 4096;
     }
 
     @Override
@@ -1147,6 +1456,31 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public long getSqlParallelHashJoinGroupByBuildParallelMinRows() {
+        return 300_000;
+    }
+
+    @Override
+    public long getSqlParallelHashJoinGroupByBuildRowsPerPartition() {
+        return 32_768;
+    }
+
+    @Override
+    public long getSqlParallelHashJoinGroupByPayloadCopyMaxSize() {
+        return 128 * Numbers.SIZE_1MB;
+    }
+
+    @Override
+    public double getSqlParallelHashJoinGroupByPayloadCopyMinProbeRatio() {
+        return 0.4;
+    }
+
+    @Override
+    public double getSqlParallelHashJoinGroupByPayloadCopyParallelMinProbeRatio() {
+        return 0.125;
+    }
+
+    @Override
     public long getSqlParallelWorkStealingSpinTimeout() {
         return 50_000; // 50us
     }
@@ -1157,8 +1491,8 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
-    public int getSqlParquetFrameCacheCapacity() {
-        return 8;
+    public long getSqlParquetCacheMemorySize() {
+        return 256L * Numbers.SIZE_1MB;
     }
 
     @Override
@@ -1197,8 +1531,8 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
-    public int getSqlSortKeyMaxPages() {
-        return 1024;
+    public long getSqlSortKeyMaxBytes() {
+        return Long.MAX_VALUE;
     }
 
     @Override
@@ -1207,8 +1541,8 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
-    public int getSqlSortLightValueMaxPages() {
-        return 1024;
+    public long getSqlSortLightValueMaxBytes() {
+        return Long.MAX_VALUE;
     }
 
     @Override
@@ -1217,8 +1551,8 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
-    public int getSqlSortValueMaxPages() {
-        return 1024;
+    public long getSqlSortValueMaxBytes() {
+        return Long.MAX_VALUE;
     }
 
     @Override
@@ -1232,6 +1566,22 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public long getSqlWindowCacheMaxBytes() {
+        return Long.MAX_VALUE;
+    }
+
+    @Override
+    public String getSqlWindowCacheMaxPagesConfigKey() {
+        return PropertyKey.CAIRO_SQL_WINDOW_CACHE_MAX_BYTES.getPropertyPath();
+    }
+
+    @Override
+    public int getSqlWindowCacheMaxPagesResolved() {
+        final long fromBytes = Math.max(1L, getSqlWindowCacheMaxBytes() / getSqlWindowStorePageSize());
+        return (int) Math.min(fromBytes, Integer.MAX_VALUE);
+    }
+
+    @Override
     public int getSqlWindowInitialRangeBufferSize() {
         return 32;
     }
@@ -1242,8 +1592,8 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
-    public int getSqlWindowRowIdMaxPages() {
-        return Integer.MAX_VALUE;
+    public long getSqlWindowRowIdMaxBytes() {
+        return Long.MAX_VALUE;
     }
 
     @Override
@@ -1262,8 +1612,8 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
-    public int getSqlWindowTreeKeyMaxPages() {
-        return Integer.MAX_VALUE;
+    public long getSqlWindowTreeKeyMaxBytes() {
+        return Long.MAX_VALUE;
     }
 
     @Override
@@ -1274,6 +1624,21 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     @Override
     public int getStrFunctionMaxBufferLength() {
         return 1024 * 1024;
+    }
+
+    @Override
+    public long getSubsampleMaxRows() {
+        return 100_000_000L;
+    }
+
+    @Override
+    public long getSymbolCacheMaxSize() {
+        return 256 * Numbers.SIZE_1MB;
+    }
+
+    @Override
+    public int getSymbolPatternIndexThreshold() {
+        return 100;
     }
 
     @Override
@@ -1322,6 +1687,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public long getTableStorageCacheTTL() {
+        return 600_000;
+    }
+
+    @Override
     public @NotNull TelemetryConfiguration getTelemetryConfiguration() {
         return telemetryConfiguration;
     }
@@ -1334,6 +1704,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     @Override
     public @NotNull TextConfiguration getTextConfiguration() {
         return textConfiguration;
+    }
+
+    @Override
+    public int getTimerShardCount() {
+        return Math.min(4, Math.max(1, Runtime.getRuntime().availableProcessors() / 4));
     }
 
     @Override
@@ -1352,6 +1727,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public long getViewCompileBusyRetryTimeout() {
+        return 1000;
+    }
+
+    @Override
     public int getViewLexerPoolCapacity() {
         return 8;
     }
@@ -1367,13 +1747,38 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public long getWalApplyBlockMaxRows() {
+        return 100_000_000L;
+    }
+
+    @Override
+    public int getWalApplyBlockMemoryPercent() {
+        return 25;
+    }
+
+    @Override
+    public long getWalApplyBlockSize() {
+        return 75 * Numbers.SIZE_1MB;
+    }
+
+    @Override
     public int getWalApplyLookAheadTransactionCount() {
         return 20;
     }
 
     @Override
+    public long getWalApplyMemoryLimitBytes() {
+        return 0;
+    }
+
+    @Override
     public long getWalApplyTableTimeQuota() {
         return 1000L;
+    }
+
+    @Override
+    public int getWalApplyWorkerCount() {
+        return 1;
     }
 
     @Override
@@ -1501,6 +1906,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public boolean isAllPartitionOperationsAllowed() {
+        return false;
+    }
+
+    @Override
     public boolean isCairoMetadataCacheSnapshotOrdered() {
         return false;
     }
@@ -1516,8 +1926,18 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public boolean isCommitModeAdaptiveDowngrade() {
+        return false;
+    }
+
+    @Override
     public boolean isCopierChunkedEnabled() {
         return true;
+    }
+
+    @Override
+    public boolean isDebugWriterInvariantCheckEnabled() {
+        return false;
     }
 
     @Override
@@ -1536,6 +1956,56 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public boolean isLiveViewCheckpointAdaptiveCadenceEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isLiveViewCheckpointRepairIsolatedRuntimeEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isLiveViewCheckpointRepairKeyedReplayEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isLiveViewCheckpointRepairOpenSegmentKeyedReplayEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isLiveViewCheckpointRepairPerSegmentEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isLiveViewCheckpointRepairSegmentYieldEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isLiveViewCheckpointRepairSparsePublicationEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isLiveViewEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isLiveViewRebuildRestatementGuardEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isMatViewCoveringIndexEnabled() {
+        return false;
+    }
+
+    @Override
     public boolean isMatViewEnabled() {
         return true;
     }
@@ -1551,8 +2021,18 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public boolean isMatViewRowExpiryCleanupEnabled() {
+        return true;
+    }
+
+    @Override
     public boolean isMultiKeyDedupEnabled() {
         return false;
+    }
+
+    @Override
+    public boolean isO3PartitionMergeAppendEnabled() {
+        return true;
     }
 
     @Override
@@ -1606,8 +2086,18 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public boolean isSqlDistinctGroupByRewriteEnabled() {
+        return true;
+    }
+
+    @Override
     public boolean isSqlJitDebugEnabled() {
         return false;
+    }
+
+    @Override
+    public boolean isSqlLatestByJitEnabled() {
+        return true;
     }
 
     @Override
@@ -1622,6 +2112,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
 
     @Override
     public boolean isSqlParallelGroupByEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isSqlParallelHashJoinGroupByEnabled() {
         return true;
     }
 
@@ -1647,6 +2142,26 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
 
     @Override
     public boolean isSqlParquetRowGroupPruningEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isSqlStreamGroupByEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isSqlWindowCachedLightEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isSqlWindowMapFusionEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isSymbolPatternIndexEnabled() {
         return true;
     }
 

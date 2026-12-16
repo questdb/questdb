@@ -25,7 +25,6 @@
 package io.questdb.griffin.engine.functions.cast;
 
 import io.questdb.cairo.CairoConfiguration;
-import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTable;
@@ -37,10 +36,10 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.SymbolConstant;
-import io.questdb.std.CharSequenceIntHashMap;
-import io.questdb.std.Chars;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.DirectString;
 import org.jetbrains.annotations.Nullable;
 
 public class CastStrToSymbolFunctionFactory implements FunctionFactory {
@@ -53,20 +52,31 @@ public class CastStrToSymbolFunctionFactory implements FunctionFactory {
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         final Function arg = args.getQuick(0);
         if (arg.isConstant()) {
-            return SymbolConstant.newInstance(arg.getStrA(null));
+            final Function result = SymbolConstant.newInstance(arg.getStrA(null));
+            Misc.freeObjList(args);
+            return result;
         }
+        Misc.free(args.getQuick(1));
         return new Func(arg);
     }
 
     public static class Func extends SymbolFunction implements UnaryFunction {
         private final Function arg;
-        private final CharSequenceIntHashMap lookupMap = new CharSequenceIntHashMap();
-        private final ObjList<CharSequence> symbols = new ObjList<>();
-        private int next = 1;
+        private final CastToSymbolDictionary dictionary = new CastToSymbolDictionary(false);
+        private final DirectString symbolA = new DirectString();
+        private final DirectString symbolB = new DirectString();
 
         public Func(Function arg) {
             this.arg = arg;
-            symbols.add(null);
+        }
+
+        @Override
+        public void close() {
+            try {
+                releaseDictionary();
+            } finally {
+                arg.close();
+            }
         }
 
         @Override
@@ -76,39 +86,35 @@ public class CastStrToSymbolFunctionFactory implements FunctionFactory {
 
         @Override
         public int getInt(Record rec) {
-            final CharSequence value = arg.getStrA(rec);
-            final int keyIndex;
-            if (value == null) {
-                return SymbolTable.VALUE_IS_NULL;
-            }
-            if ((keyIndex = lookupMap.keyIndex(value)) > -1) {
-                final String str = Chars.toString(value);
-                lookupMap.putAt(keyIndex, str, next);
-                symbols.add(str);
-                return next++ - 1;
-            }
-            return lookupMap.valueAt(keyIndex) - 1;
+            return intern(arg.getStrA(rec));
         }
 
         @Override
         public CharSequence getSymbol(Record rec) {
-            final CharSequence value = arg.getStrA(rec);
-            return getSymbol(value);
+            // Pass-through: getSymbol never needs the dictionary (it returns the string
+            // directly). Only getInt/valueOf build one. Interning here would grow an
+            // unnecessary cardinality-dependent dictionary for values no key consumer uses.
+            return arg.getStrA(rec);
         }
 
         @Override
         public CharSequence getSymbolB(Record rec) {
-            final CharSequence value = arg.getStrB(rec);
-            return getSymbol(value);
+            return arg.getStrB(rec);
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            // A parent can initialize this function again within the same execution.
+            releaseDictionary();
             arg.init(symbolTableSource, executionContext);
-            lookupMap.clear();
-            symbols.clear();
-            symbols.add(null);
-            next = 1;
+            dictionary.init(executionContext);
+        }
+
+        public int intern(@Nullable CharSequence value) {
+            if (value == null) {
+                return SymbolTable.VALUE_IS_NULL;
+            }
+            return dictionary.intern(value);
         }
 
         @Override
@@ -117,13 +123,13 @@ public class CastStrToSymbolFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isThreadSafe() {
+            return false;
+        }
+
+        @Override
         public @Nullable SymbolTable newSymbolTable() {
-            Func copy = new Func(arg);
-            copy.lookupMap.putAll(this.lookupMap);
-            copy.symbols.clear();
-            copy.symbols.addAll(this.symbols);
-            copy.next = this.next;
-            return copy;
+            return new CastToSymbolTable(dictionary);
         }
 
         @Override
@@ -133,22 +139,18 @@ public class CastStrToSymbolFunctionFactory implements FunctionFactory {
 
         @Override
         public CharSequence valueBOf(int key) {
-            return valueOf(key);
+            return dictionary.valueOf(key, symbolB);
         }
 
         @Override
         public CharSequence valueOf(int symbolKey) {
-            return symbols.getQuick(TableUtils.toIndexKey(symbolKey));
+            return dictionary.valueOf(symbolKey, symbolA);
         }
 
-        private CharSequence getSymbol(CharSequence value) {
-            final int keyIndex;
-            if (value != null && (keyIndex = lookupMap.keyIndex(value)) > -1) {
-                final String str = Chars.toString(value);
-                lookupMap.putAt(keyIndex, str, next++);
-                symbols.add(str);
-            }
-            return value;
+        private void releaseDictionary() {
+            dictionary.clear();
+            symbolA.clear();
+            symbolB.clear();
         }
     }
 }

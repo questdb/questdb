@@ -25,11 +25,13 @@
 package io.questdb.griffin.engine.functions.groupby;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class ApproxCountDistinctIntGroupByFunctionFactory implements FunctionFactory {
@@ -62,6 +64,10 @@ public class ApproxCountDistinctIntGroupByFunctionFactory implements FunctionFac
             throw SqlException.$(position, "precision must be between 4 and 18");
         }
 
-        return new ApproxCountDistinctIntGroupByFunction(exprFunc, precision);
+        final Function result = exprFunc.getType() == ColumnType.BYTE
+                ? new CountDistinctByteGroupByFunction(exprFunc, "approx_count_distinct")
+                : new ApproxCountDistinctIntGroupByFunction(exprFunc, precision);
+        Misc.free(precisionFunc);
+        return result;
     }
 }

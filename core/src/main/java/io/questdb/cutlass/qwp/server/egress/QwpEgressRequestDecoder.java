@@ -80,7 +80,26 @@ public class QwpEgressRequestDecoder {
      */
     private final QwpVarint.DecodeResult varintScratch = new QwpVarint.DecodeResult();
     public long initialCredit;
+    /**
+     * The most rows the result stream may carry: {@code max_rows} when
+     * {@link QwpEgressMsgKind#QUERY_FLAG_MAX_ROWS} is set, {@code Long.MAX_VALUE}
+     * otherwise.
+     */
+    public long maxRows = Long.MAX_VALUE;
+    public long queryFlags;
     public long requestId;
+    /**
+     * Rows to leave out at the start of the result set: {@code skip_rows} when
+     * {@link QwpEgressMsgKind#QUERY_FLAG_SKIP_ROWS} is set, 0 otherwise.
+     */
+    public long skipRows;
+    /**
+     * Per-query timeout in milliseconds, from the {@code timeout_ms} field that
+     * follows {@link #queryFlags} when it carries
+     * {@link QwpEgressMsgKind#QUERY_FLAG_TIMEOUT}; {@code 0} when the request
+     * carries none.
+     */
+    public long timeoutMs;
     /**
      * Reusable scratch for the parsed null flag that {@link #readNullFlag} writes
      * into. Holding it as a field removes the {@code boolean[1]} allocation per bind.
@@ -153,13 +172,18 @@ public class QwpEgressRequestDecoder {
      * Decodes a QUERY_REQUEST payload starting at {@code payload}, of length
      * {@code payloadLen}. The first byte (msg_kind) must already be QUERY_REQUEST.
      * <p>
-     * Populates {@link #requestId}, {@link #sql}, {@link #initialCredit}, and
-     * pushes bind parameters into {@code bindVars}.
+     * Populates {@link #requestId}, {@link #sql}, {@link #initialCredit},
+     * {@link #queryFlags}, {@link #timeoutMs}, {@link #skipRows}, {@link #maxRows},
+     * and pushes bind parameters into {@code bindVars}.
      */
     public void decodeQueryRequest(long payload, int payloadLen, BindVariableService bindVars)
             throws QwpParseException, SqlException {
         long limit = payload + payloadLen;
         long p = payload + 1; // skip msg_kind
+        queryFlags = 0;
+        skipRows = 0;
+        maxRows = Long.MAX_VALUE;
+        timeoutMs = 0;
         if (p + 8 > limit) {
             throw QwpParseException.instance(QwpParseException.ErrorCode.INSUFFICIENT_DATA).put("QUERY_REQUEST: header truncated");
         }
@@ -177,7 +201,10 @@ public class QwpEgressRequestDecoder {
             throw QwpParseException.instance(QwpParseException.ErrorCode.INSUFFICIENT_DATA).put("QUERY_REQUEST: sql_len out of range: ").put(sqlLen);
         }
         sql.clear();
-        Utf8s.utf8ToUtf16(p, p + sqlLen, sql);
+        if (!Utf8s.utf8ToUtf16(p, p + sqlLen, sql)) {
+            throw QwpParseException.instance(QwpParseException.ErrorCode.INSUFFICIENT_DATA)
+                    .put("QUERY_REQUEST: SQL contains invalid UTF-8");
+        }
         p += sqlLen;
 
         QwpVarint.decode(p, limit, varintScratch);
@@ -198,6 +225,53 @@ public class QwpEgressRequestDecoder {
         for (int i = 0; i < (int) bindCount; i++) {
             p = decodeBind(p, limit, i, bindVars);
         }
+
+        // Optional query_flags trailer; a baseline client leaves p == limit.
+        if (p < limit) {
+            QwpVarint.decode(p, limit, varintScratch);
+            queryFlags = varintScratch.value;
+            p += varintScratch.bytesRead;
+            // Flags that carry a field append it after the flags, in ascending
+            // order of their bits: timeout_ms, then skip_rows, then max_rows.
+            // Bytes after the known fields are ignored, as they are after the
+            // flags of a baseline request. A decoded skip_rows or max_rows is
+            // negative only when the unsigned varint is 2^63 or more, so the
+            // message names the bound, not the value.
+            if ((queryFlags & QwpEgressMsgKind.QUERY_FLAG_TIMEOUT) != 0) {
+                if (p >= limit) {
+                    throw QwpParseException.instance(QwpParseException.ErrorCode.INSUFFICIENT_DATA)
+                            .put("QUERY_REQUEST: timeout_ms missing");
+                }
+                QwpVarint.decode(p, limit, varintScratch);
+                long timeout = varintScratch.value;
+                p += varintScratch.bytesRead;
+                // A zero timeout would fail the query at once; a negative one is a
+                // varint with the sign bit set, which no client means.
+                if (timeout <= 0) {
+                    throw QwpParseException.instance(QwpParseException.ErrorCode.INSUFFICIENT_DATA)
+                            .put("QUERY_REQUEST: timeout_ms must be positive: ").put(timeout);
+                }
+                timeoutMs = timeout;
+            }
+            if ((queryFlags & QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS) != 0) {
+                QwpVarint.decode(p, limit, varintScratch);
+                skipRows = varintScratch.value;
+                p += varintScratch.bytesRead;
+                if (skipRows < 0) {
+                    throw QwpParseException.instance(QwpParseException.ErrorCode.INSUFFICIENT_DATA)
+                            .put("QUERY_REQUEST: skip_rows exceeds ").put(Long.MAX_VALUE);
+                }
+            }
+            if ((queryFlags & QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS) != 0) {
+                QwpVarint.decode(p, limit, varintScratch);
+                maxRows = varintScratch.value;
+                p += varintScratch.bytesRead;
+                if (maxRows < 0) {
+                    throw QwpParseException.instance(QwpParseException.ErrorCode.INSUFFICIENT_DATA)
+                            .put("QUERY_REQUEST: max_rows exceeds ").put(Long.MAX_VALUE);
+                }
+            }
+        }
     }
 
     /**
@@ -215,6 +289,10 @@ public class QwpEgressRequestDecoder {
         selectCacheKey.clear();
         requestId = 0;
         initialCredit = 0;
+        queryFlags = 0;
+        skipRows = 0;
+        maxRows = Long.MAX_VALUE;
+        timeoutMs = 0;
     }
 
     private long decodeBind(long start, long limit, int index, BindVariableService bindVars)
@@ -363,7 +441,10 @@ public class QwpEgressRequestDecoder {
                     // Reuse stringBindScratch -- StrBindVariable.setValue copies the CharSequence
                     // into its own utf16Sink, so the scratch can be freely reused for the next bind.
                     stringBindScratch.clear();
-                    Utf8s.utf8ToUtf16(p, p + strLen, stringBindScratch);
+                    if (!Utf8s.utf8ToUtf16(p, p + strLen, stringBindScratch)) {
+                        throw QwpParseException.instance(QwpParseException.ErrorCode.INSUFFICIENT_DATA)
+                                .put("bind ").put(index).put(": SYMBOL contains invalid UTF-8");
+                    }
                     bindVars.setStr(index, stringBindScratch);
                     p += strLen;
                 }
@@ -384,7 +465,12 @@ public class QwpEgressRequestDecoder {
                         throw QwpParseException.instance(QwpParseException.ErrorCode.INSUFFICIENT_DATA).put("bind: truncated VARCHAR bytes");
                     // Reuse varcharBindView -- StrBindVariable.setValue(Utf8Sequence) copies into
                     // its own utf8Sink, so the view can be re-pointed for the next bind.
-                    bindVars.setVarchar(index, varcharBindView.of(p, p + strLen));
+                    // Compute the ASCII flag (like PGWire does) instead of leaving it cleared:
+                    // the 2-arg of() hardcodes ascii=false, which would flag an empty bind value
+                    // as non-ASCII and break the empty => ASCII invariant relied on by the varchar
+                    // hash map (UnorderedVarcharMap) when the bind variable is used as a join key.
+                    final boolean ascii = Utf8s.isAscii(p, strLen);
+                    bindVars.setVarchar(index, varcharBindView.of(p, p + strLen, ascii));
                     p += strLen;
                 }
             }

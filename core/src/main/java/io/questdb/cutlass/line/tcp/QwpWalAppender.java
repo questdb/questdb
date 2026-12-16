@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitFailedException;
 import io.questdb.cairo.SecurityContext;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.sql.TableRecordMetadata;
@@ -48,7 +49,9 @@ import io.questdb.cutlass.qwp.protocol.QwpTableBlockCursor;
 import io.questdb.cutlass.qwp.protocol.QwpTimestampColumnCursor;
 import io.questdb.std.Decimals;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
+import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.cutlass.qwp.protocol.QwpConstants.*;
 
@@ -70,11 +73,6 @@ public class QwpWalAppender implements QuietCloseable {
     private final int maxFileNameLength;
     private final int maxMetadataChangeRetries;
 
-    // Reusable mapping arrays
-    private int[] columnIndexMap;  // Maps QWP column index to QuestDB column index
-    private int[] columnTypeMap;   // QuestDB column types
-    private byte[] qwpTypes;       // QWP type codes for conversion
-
     // Optional symbol ID cache for performance optimization
     // Maps clientSymbolId → tableSymbolId to avoid string lookups
     private ConnectionSymbolCache symbolCache;
@@ -89,9 +87,6 @@ public class QwpWalAppender implements QuietCloseable {
         this.autoCreateNewColumns = autoCreateNewColumns;
         this.maxFileNameLength = maxFileNameLength;
         this.maxMetadataChangeRetries = maxMetadataChangeRetries;
-        this.columnIndexMap = new int[64];
-        this.columnTypeMap = new int[64];
-        this.qwpTypes = new byte[64];
     }
 
     /**
@@ -107,10 +102,12 @@ public class QwpWalAppender implements QuietCloseable {
             case TYPE_SHORT -> ColumnType.SHORT;
             case TYPE_CHAR -> ColumnType.CHAR;
             case TYPE_INT -> ColumnType.INT;
+            case TYPE_IPV4 -> ColumnType.IPv4;
             case TYPE_LONG -> ColumnType.LONG;
             case TYPE_FLOAT -> ColumnType.FLOAT;
             case TYPE_DOUBLE -> ColumnType.DOUBLE;
             case TYPE_VARCHAR -> ColumnType.VARCHAR;
+            case TYPE_BINARY -> ColumnType.BINARY;
             case TYPE_SYMBOL -> ColumnType.SYMBOL;
             case TYPE_TIMESTAMP -> ColumnType.TIMESTAMP;
             case TYPE_TIMESTAMP_NANOS -> ColumnType.TIMESTAMP_NANO;
@@ -120,7 +117,7 @@ public class QwpWalAppender implements QuietCloseable {
             case TYPE_GEOHASH -> ColumnType.GEOLONG; // Default to GEOLONG, precision handled separately
             case TYPE_DOUBLE_ARRAY -> ColumnType.encodeArrayTypeWithWeakDims(ColumnType.DOUBLE, false);
             case TYPE_LONG_ARRAY ->
-                    throw CairoException.nonCritical().put("long arrays are not supported, only double arrays");
+                    throw CairoException.schemaMismatch().put("long arrays are not supported, only double arrays");
             case TYPE_DECIMAL64 -> ColumnType.DECIMAL64;
             case TYPE_DECIMAL128 -> ColumnType.DECIMAL128;
             case TYPE_DECIMAL256 -> ColumnType.DECIMAL256;
@@ -143,12 +140,27 @@ public class QwpWalAppender implements QuietCloseable {
     public void appendToWalStreaming(
             SecurityContext securityContext,
             QwpTableBlockCursor tableBlock,
-            TableUpdateDetails tud
+            WalTableUpdateDetails tud
+    ) throws CommitFailedException, QwpParseException {
+        appendToWalStreaming(securityContext, tableBlock, tud, true);
+    }
+
+    /**
+     * {@link #appendToWalStreaming(SecurityContext, QwpTableBlockCursor, WalTableUpdateDetails)}
+     * with column creation optionally refused.
+     *
+     * @return false when {@code isColumnCreationAllowed} is false and the block names a
+     * column the writer does not have; nothing is appended then
+     */
+    public boolean appendToWalStreaming(
+            SecurityContext securityContext,
+            QwpTableBlockCursor tableBlock,
+            WalTableUpdateDetails tud,
+            boolean isColumnCreationAllowed
     ) throws CommitFailedException, QwpParseException {
         for (int retryCount = 0; !tud.isDropped(); retryCount++) {
             try {
-                appendToWalStreaming0(securityContext, tableBlock, tud);
-                return;
+                return appendToWalStreaming0(securityContext, tableBlock, tud, isColumnCreationAllowed);
             } catch (MetadataChangedException e) {
                 if (retryCount == maxMetadataChangeRetries) {
                     throw CairoException.nonCritical().put("metadata changed too many times during WAL append");
@@ -156,11 +168,23 @@ public class QwpWalAppender implements QuietCloseable {
                 tableBlock.resetRowIteration();
             }
         }
+        return true;
     }
 
     @Override
     public void close() {
         // No resources to clean up - columnar path uses WalColumnarRowAppender's own resources
+    }
+
+    /**
+     * True when Phase 1 last mapped exactly this schema object onto existing columns of
+     * this table's writer, and the writer's metadata version has not changed since:
+     * appending such a block skips Phase 1.
+     */
+    @TestOnly
+    public boolean isSchemaSettled(ObjList<QwpColumnDef> schema, WalTableUpdateDetails tud) {
+        final ColumnMapping mapping = tud.getQwpColumnMapping();
+        return mapping != null && mapping.isResolvedFor(schema, tud.getWriter().getMetadataVersion());
     }
 
     /**
@@ -175,19 +199,108 @@ public class QwpWalAppender implements QuietCloseable {
         this.symbolCache = symbolCache;
     }
 
+    // Adds a column that a block names and the table's writer lacks, and returns its index. Adding the column catches
+    // the writer up with the table's structure, and a RENAME TABLE among the changes it replays would rebind the
+    // writer to the renamed table, where this block and the later blocks for the old name would commit. So a table
+    // that the lookup found renamed gets no catch-up, as QwpTudCache.applyPendingStructureChanges() gives it none,
+    // unless a RENAME back to its name has landed since. A RENAME that lands after the lookup, and that the add
+    // replays, refuses the block before its rows reach the writer; the table's next lookup discards its entry. Both
+    // refusals are retriable: a WebSocket client replays the frame on a new connection, whose lookup resolves the
+    // table's name afresh. Each replayed RENAME gives the writer a new token, so the checks compare tokens by value,
+    // as the sequencer does at commit: a table renamed away and back has an equal token, and keeps the block.
+    private static int addColumn(
+            SecurityContext securityContext,
+            WalTableUpdateDetails tud,
+            TableWriterAPI writer,
+            TableRecordMetadata metadata,
+            String columnName,
+            int columnType
+    ) {
+        final TableToken tableToken = writer.getTableToken();
+        if (tud.isRenamedAtLookup() && tud.isRenamed()) {
+            throw tableRenamedException(tableToken);
+        }
+        final int columnIndex;
+        try {
+            columnIndex = addColumn0(securityContext, writer, metadata, columnName, columnType);
+        } catch (CairoException e) {
+            if (!tableToken.equals(writer.getTableToken())) {
+                throw tableRenamedException(tableToken);
+            }
+            throw e;
+        }
+        if (!tableToken.equals(writer.getTableToken())) {
+            throw tableRenamedException(tableToken);
+        }
+        return columnIndex;
+    }
+
+    // Another connection may have added the column since the table lookup caught the writer up with the table's
+    // structure. addColumn() catches the writer up itself, but a refusal ahead of it does not, so a refused add
+    // catches the writer up and stands only when the column is still missing, as QwpTudCache serves a refused
+    // connection the table another connection has just created.
+    private static int addColumn0(
+            SecurityContext securityContext,
+            TableWriterAPI writer,
+            TableRecordMetadata metadata,
+            String columnName,
+            int columnType
+    ) {
+        try {
+            securityContext.authorizeAlterTableAddColumn(writer.getTableToken());
+            // Checked ahead of addColumn(): the column commits before the DDL listener grants it to this owner,
+            // so a refusal there would leave the column behind.
+            securityContext.authorizeAutoCreateOwner();
+        } catch (CairoException e) {
+            // a read-only node refuses whatever the table's structure, and its writer is left as it is
+            if (e.isReadOnlyAccessRefusal() || !(writer instanceof WalWriter walWriter)) {
+                throw e;
+            }
+            walWriter.goActive();
+            final int columnIndex = metadata.getColumnIndexQuiet(columnName);
+            if (columnIndex < 0) {
+                throw e;
+            }
+            return columnIndex;
+        }
+        try {
+            writer.addColumn(columnName, columnType, securityContext);
+        } catch (CairoException e) {
+            final int columnIndex = metadata.getColumnIndexQuiet(columnName);
+            if (columnIndex < 0) {
+                throw e;
+            }
+            return columnIndex;
+        }
+        return metadata.getColumnIndexQuiet(columnName);
+    }
+
     /**
      * Creates a CairoException for unsupported type coercions.
      */
     private static CairoException coercionNotSupportedException(
             byte qwpType, int columnType, QwpTableBlockCursor tableBlock, int col
     ) {
-        return CairoException.nonCritical()
+        return CairoException.schemaMismatch()
                 .put("type coercion from ")
                 .put(QwpConstants.getTypeName(qwpType))
                 .put(" to ")
                 .put(ColumnType.nameOf(columnType))
                 .put(" is not supported [column=")
                 .put(tableBlock.getColumnDef(col).getName())
+                .put(']');
+    }
+
+    private static CairoException geoHashPrecisionMismatchException(
+            int columnType, int wireBits, QwpTableBlockCursor tableBlock, int col
+    ) {
+        return CairoException.schemaMismatch()
+                .put("GeoHash precision mismatch [column=")
+                .put(tableBlock.getColumnDef(col).getName())
+                .put(", columnType=")
+                .put(ColumnType.nameOf(columnType))
+                .put(", wireBits=")
+                .put(wireBits)
                 .put(']');
     }
 
@@ -209,7 +322,7 @@ public class QwpWalAppender implements QuietCloseable {
             if (batchDims == -1) {
                 batchDims = rowDims;
             } else if (batchDims != rowDims) {
-                throw CairoException.nonCritical()
+                throw CairoException.schemaMismatch()
                         .put("array dimensionality mismatch in QWP batch [column=")
                         .put(tableBlock.getColumnDef(colIndex).getName())
                         .put(", expectedDims=")
@@ -228,6 +341,19 @@ public class QwpWalAppender implements QuietCloseable {
      * Only types within the same family are allowed (e.g., integer↔integer, float↔float),
      * plus integer→float/double cross-family coercion.
      * Other cross-family coercions (e.g., UUID→SHORT) are rejected to prevent silent data corruption.
+     * <p>
+     * TYPE_IPV4 is intentionally absent from every arm. The IPv4 column type has its
+     * own dedicated arm in {@code appendToWalColumnar} that accepts TYPE_IPV4 and
+     * TYPE_INT sources (the latter as a legacy-client migration path with NULL
+     * sentinel translation). The reverse direction -- TYPE_IPV4 wire into a BYTE /
+     * SHORT / INT / LONG column -- is deliberately rejected: while the wire layout
+     * is bit-identical to TYPE_INT, the two NULL sentinels disagree (INT_NULL =
+     * Integer.MIN_VALUE, IPv4_NULL = 0). A valid IPv4 address with bit pattern
+     * Integer.MIN_VALUE (i.e. 128.0.0.0) would land as INT_NULL on the integer side
+     * and surface as SQL NULL on read -- a valid IP silently turning into NULL is
+     * a worse surprise than rejecting the coercion. Clients that hold int bits and
+     * want to ingest into an IPv4 column should send TYPE_INT and rely on the
+     * IPv4-arm migration path; nothing supports the reverse direction.
      */
     private static boolean isFixedTypeCoercionAllowed(byte qwpType, int columnType) {
         int colTag = ColumnType.tagOf(columnType);
@@ -262,30 +388,50 @@ public class QwpWalAppender implements QuietCloseable {
     }
 
     /**
-     * Maps a QWP v1 type code to QuestDB column type, with cursor access for decimal scale.
+     * Maps a QWP v1 type code to QuestDB column type, folding per-column metadata
+     * (decimal scale, geohash bit precision) from the cursor when needed.
      *
      * @param qwpType    QWP v1 type code
-     * @param tableBlock table block cursor for accessing decimal scale
+     * @param tableBlock table block cursor positioned on the column
      * @param colIndex   column index
-     * @return QuestDB column type
+     * @return QuestDB column type, or {@link ColumnType#UNDEFINED} if cursor metadata is out of range
+     * or a decimal column has no value in this block to take its scale from
+     * @throws CairoException a schema mismatch, if a decimal block's scale exceeds the precision of its type
      */
-    private static int mapQwpTypeToQuestDB(int qwpType, QwpTableBlockCursor tableBlock, int colIndex) {
-        // For decimal types, we need to get the scale from the cursor
+    public static int mapQwpTypeToQuestDB(int qwpType, QwpTableBlockCursor tableBlock, int colIndex) {
         switch (qwpType) {
-            case TYPE_DECIMAL64 -> {
-                int scale = tableBlock.getDecimalColumn(colIndex).getScale() & 0xFF;
-                int precision = Decimals.getDecimalTagPrecision(ColumnType.DECIMAL64);
-                return ColumnType.getDecimalType(ColumnType.DECIMAL64, precision, scale);
+            case TYPE_DECIMAL64, TYPE_DECIMAL128, TYPE_DECIMAL256 -> {
+                QwpDecimalColumnCursor decimalCursor = tableBlock.getDecimalColumn(colIndex);
+                // Clients send a placeholder scale while a column holds only
+                // NULLs, so only a block with a value can set the column's scale.
+                if (!decimalCursor.hasValues()) {
+                    return ColumnType.UNDEFINED;
+                }
+                int tag = mapQwpTypeToQuestDB(qwpType);
+                int precision = Decimals.getDecimalTagPrecision(tag);
+                int scale = decimalCursor.getScale() & 0xFF;
+                // The scale counts fractional digits, so it cannot exceed the
+                // digits the type holds. SQL rejects such a column type too.
+                if (scale > precision) {
+                    throw CairoException.schemaMismatch()
+                            .put("decimal scale exceeds ")
+                            .put(QwpConstants.getTypeName((byte) qwpType))
+                            .put(" precision [column=")
+                            .put(tableBlock.getColumnDef(colIndex).getName())
+                            .put(", scale=")
+                            .put(scale)
+                            .put(", maxScale=")
+                            .put(precision)
+                            .put(']');
+                }
+                return ColumnType.getDecimalType(tag, precision, scale);
             }
-            case TYPE_DECIMAL128 -> {
-                int scale = tableBlock.getDecimalColumn(colIndex).getScale() & 0xFF;
-                int precision = Decimals.getDecimalTagPrecision(ColumnType.DECIMAL128);
-                return ColumnType.getDecimalType(ColumnType.DECIMAL128, precision, scale);
-            }
-            case TYPE_DECIMAL256 -> {
-                int scale = tableBlock.getDecimalColumn(colIndex).getScale() & 0xFF;
-                int precision = Decimals.getDecimalTagPrecision(ColumnType.DECIMAL256);
-                return ColumnType.getDecimalType(ColumnType.DECIMAL256, precision, scale);
+            case TYPE_GEOHASH -> {
+                int bits = tableBlock.getGeoHashColumn(colIndex).getPrecision();
+                if (bits < ColumnType.GEOBYTE_MIN_BITS || bits > ColumnType.GEOLONG_MAX_BITS) {
+                    return ColumnType.UNDEFINED;
+                }
+                return ColumnType.getGeoHashTypeWithBits(bits);
             }
             default -> {
                 return mapQwpTypeToQuestDB(qwpType);
@@ -293,10 +439,22 @@ public class QwpWalAppender implements QuietCloseable {
         }
     }
 
-    private static boolean shouldDeferMissingArrayColumnCreation(byte qwpType, int columnType) {
-        return qwpType == TYPE_DOUBLE_ARRAY
-                && ColumnType.isArray(columnType)
-                && ColumnType.decodeWeakArrayDimensionality(columnType) == -1;
+    private static boolean shouldDeferMissingColumnCreation(byte qwpType, int columnType) {
+        return switch (qwpType) {
+            case TYPE_DOUBLE_ARRAY -> ColumnType.decodeWeakArrayDimensionality(columnType) == -1;
+            // mapQwpTypeToQuestDB() leaves an all-NULL decimal column undefined
+            case TYPE_DECIMAL64, TYPE_DECIMAL128, TYPE_DECIMAL256 -> columnType == ColumnType.UNDEFINED;
+            default -> false;
+        };
+    }
+
+    // The retriable refusal of a block for a table renamed since the connection cached its writer, the same that
+    // QwpTudCache gives a lookup whose catch-up replays a RENAME.
+    private static CairoException tableRenamedException(TableToken tableToken) {
+        return CairoException.nonCritical()
+                .put("table is being renamed, cannot ingest [table=")
+                .put(tableToken.getTableName())
+                .put(']');
     }
 
     /**
@@ -305,7 +463,7 @@ public class QwpWalAppender implements QuietCloseable {
     private static CairoException typeMismatchException(
             byte qwpType, int columnType, QwpTableBlockCursor tableBlock, int col
     ) {
-        return CairoException.nonCritical()
+        return CairoException.schemaMismatch()
                 .put("cannot write ")
                 .put(QwpConstants.getTypeName(qwpType))
                 .put(" to column [column=")
@@ -329,7 +487,7 @@ public class QwpWalAppender implements QuietCloseable {
         final int existingDims = ColumnType.decodeWeakArrayDimensionality(columnType);
         assert existingDims != -1 : "weak array dimensionality must not be persisted";
         if (existingDims != batchDims) {
-            throw CairoException.nonCritical()
+            throw CairoException.schemaMismatch()
                     .put("array dimensionality mismatch [column=")
                     .put(columnName)
                     .put(", expected=")
@@ -348,6 +506,7 @@ public class QwpWalAppender implements QuietCloseable {
      *
      * @param tableBlock             streaming table block cursor
      * @param walWriter              the WAL writer
+     * @param mapping                the block's columns resolved onto the writer's
      * @param timestampColumnInBlock index of designated timestamp in block, or -1
      * @param columnCount            number of columns
      * @param rowCount               number of rows
@@ -356,12 +515,16 @@ public class QwpWalAppender implements QuietCloseable {
     private void appendToWalColumnar(
             QwpTableBlockCursor tableBlock,
             WalWriter walWriter,
+            ColumnMapping mapping,
             int timestampColumnInBlock,
             int columnCount,
             int rowCount,
             TableUpdateDetails tud,
             long metadataVersion
     ) throws QwpParseException, CommitFailedException, MetadataChangedException {
+        final int[] columnIndexMap = mapping.columnIndexMap;
+        final int[] columnTypeMap = mapping.columnTypeMap;
+        final byte[] qwpTypes = mapping.qwpTypes;
         ColumnarRowAppender appender = walWriter.getColumnarRowAppender();
         appender.beginColumnarWrite(rowCount);
 
@@ -414,7 +577,7 @@ public class QwpWalAppender implements QuietCloseable {
                             ts = ts / 1000;
                         } else if (needsMicrosToNanos) {
                             if (ts > Long.MAX_VALUE / 1000 || ts < Long.MIN_VALUE / 1000) {
-                                throw CairoException.nonCritical()
+                                throw CairoException.schemaMismatch()
                                         .put("timestamp overflow converting micros to nanos: ").put(ts);
                             }
                             ts = ts * 1000;
@@ -485,6 +648,38 @@ public class QwpWalAppender implements QuietCloseable {
 
                 // Regular columns
                 switch (ColumnType.tagOf(columnType)) {
+                    case ColumnType.IPv4 -> {
+                        // IPv4 wire is 4 LE bytes, identical to INT. QuestDB stores IPv4 as
+                        // a 4-byte int column with the bit pattern 0 reserved as NULL, so a
+                        // direct copy plus the standard null bitmap is correct for TYPE_IPV4
+                        // sources. Clients that start with a string IP literal should parse it
+                        // on the client side (Numbers.parseIPv4) and send the int via
+                        // ipv4Column().
+                        //
+                        // TYPE_INT is also accepted as a legacy-client migration path, but the
+                        // two types disagree on the NULL bit pattern (INT_NULL = MIN_VALUE
+                        // vs IPv4_NULL = 0). Route TYPE_INT through putIntToIPv4Column so the
+                        // per-row sentinel translation fires; the fast-path memcpy in
+                        // putFixedColumn would otherwise land MIN_VALUE verbatim and the value
+                        // would read back as 128.0.0.0 instead of NULL.
+                        //
+                        // The reverse direction (TYPE_IPV4 wire into a BYTE/SHORT/INT/LONG
+                        // column) is intentionally not symmetric -- see the Javadoc on
+                        // isFixedTypeCoercionAllowed for the NULL-sentinel reasoning.
+                        if (cursor instanceof QwpFixedWidthColumnCursor fixedCursor
+                                && (qwpType == TYPE_IPV4 || qwpType == TYPE_INT)
+                                && fixedCursor.getValueSize() == 4) {
+                            if (qwpType == TYPE_INT) {
+                                appender.putIntToIPv4Column(columnIndex, fixedCursor, rowCount);
+                            } else {
+                                appender.putFixedColumn(columnIndex, fixedCursor.getValuesAddress(),
+                                        fixedCursor.getValueCount(), fixedCursor.getValueSize(),
+                                        fixedCursor.getNullBitmapAddress(), rowCount);
+                            }
+                        } else {
+                            throw coercionNotSupportedException(qwpType, columnType, tableBlock, col);
+                        }
+                    }
                     case ColumnType.BOOLEAN -> {
                         if (cursor instanceof QwpBooleanColumnCursor boolCursor) {
                             appender.putBooleanColumn(columnIndex, boolCursor, rowCount);
@@ -499,90 +694,110 @@ public class QwpWalAppender implements QuietCloseable {
                          ColumnType.DATE,
                          ColumnType.UUID, ColumnType.LONG256,
                          ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG -> {
-                        if (cursor instanceof QwpGeoHashColumnCursor geoHashCursor) {
-                            appender.putGeoHashColumn(columnIndex, geoHashCursor, rowCount, columnType);
-                        } else if (cursor instanceof QwpFixedWidthColumnCursor fixedCursor) {
-                            if (!isFixedTypeCoercionAllowed(qwpType, columnType)) {
-                                throw coercionNotSupportedException(qwpType, columnType, tableBlock, col);
+                        switch (cursor) {
+                            case QwpGeoHashColumnCursor geoHashCursor -> {
+                                if (ColumnType.isGeoHash(columnType)) {
+                                    int wireBits = geoHashCursor.getPrecision();
+                                    if (wireBits != ColumnType.getGeoHashBits(columnType)) {
+                                        throw geoHashPrecisionMismatchException(columnType, wireBits, tableBlock, col);
+                                    }
+                                }
+                                appender.putGeoHashColumn(columnIndex, geoHashCursor, rowCount, columnType);
                             }
-                            int wireSize = fixedCursor.getValueSize();
-                            int columnSize = ColumnType.sizeOf(columnType);
-                            int colTag = ColumnType.tagOf(columnType);
-                            boolean isIntegerWire = isIntegerWireType(qwpType);
-                            boolean isFloatWire = isFloatWireType(qwpType);
-                            boolean isFloatTarget = colTag == ColumnType.FLOAT || colTag == ColumnType.DOUBLE;
-                            boolean isIntegerTarget = colTag == ColumnType.BYTE || colTag == ColumnType.SHORT
-                                    || colTag == ColumnType.INT || colTag == ColumnType.LONG;
-                            if (isIntegerWire && (isFloatTarget || wireSize != columnSize)) {
-                                // Integer → float/double, integer widening (INT → LONG), or
-                                // integer narrowing with overflow check (INT → BYTE, INT → SHORT)
-                                appender.putIntegerToNumericColumn(columnIndex, fixedCursor, rowCount, columnType);
-                            } else if (isFloatWire && (isIntegerTarget || wireSize != columnSize)) {
-                                // Float → integer (with whole-number + range check),
-                                // float widening (FLOAT → DOUBLE), or
-                                // float narrowing (DOUBLE → FLOAT)
-                                appender.putFloatToNumericColumn(columnIndex, fixedCursor, rowCount, columnType);
-                            } else if (wireSize == columnSize || columnSize <= 0) {
-                                appender.putFixedColumn(columnIndex, fixedCursor.getValuesAddress(),
-                                        fixedCursor.getValueCount(), fixedCursor.getValueSize(),
-                                        fixedCursor.getNullBitmapAddress(), rowCount);
-                            } else {
-                                throw coercionNotSupportedException(qwpType, columnType, tableBlock, col);
+                            case QwpFixedWidthColumnCursor fixedCursor -> {
+                                if (!isFixedTypeCoercionAllowed(qwpType, columnType)) {
+                                    throw coercionNotSupportedException(qwpType, columnType, tableBlock, col);
+                                }
+                                int wireSize = fixedCursor.getValueSize();
+                                int columnSize = ColumnType.sizeOf(columnType);
+                                int colTag = ColumnType.tagOf(columnType);
+                                boolean isIntegerWire = isIntegerWireType(qwpType);
+                                boolean isFloatWire = isFloatWireType(qwpType);
+                                boolean isFloatTarget = colTag == ColumnType.FLOAT || colTag == ColumnType.DOUBLE;
+                                boolean isIntegerTarget = colTag == ColumnType.BYTE || colTag == ColumnType.SHORT
+                                        || colTag == ColumnType.INT || colTag == ColumnType.LONG;
+                                if (isIntegerWire && (isFloatTarget || wireSize != columnSize)) {
+                                    // Integer → float/double, integer widening (INT → LONG), or
+                                    // integer narrowing with overflow check (INT → BYTE, INT → SHORT)
+                                    appender.putIntegerToNumericColumn(columnIndex, fixedCursor, rowCount, columnType);
+                                } else if (isFloatWire && (isIntegerTarget || wireSize != columnSize)) {
+                                    // Float → integer (with whole-number + range check),
+                                    // float widening (FLOAT → DOUBLE), or
+                                    // float narrowing (DOUBLE → FLOAT)
+                                    appender.putFloatToNumericColumn(columnIndex, fixedCursor, rowCount, columnType);
+                                } else if (wireSize == columnSize || columnSize <= 0) {
+                                    appender.putFixedColumn(columnIndex, fixedCursor.getValuesAddress(),
+                                            fixedCursor.getValueCount(), fixedCursor.getValueSize(),
+                                            fixedCursor.getNullBitmapAddress(), rowCount);
+                                } else {
+                                    throw coercionNotSupportedException(qwpType, columnType, tableBlock, col);
+                                }
                             }
-                        } else if (cursor instanceof QwpBooleanColumnCursor boolCursor) {
-                            int colTag = ColumnType.tagOf(columnType);
-                            if (colTag == ColumnType.BYTE || colTag == ColumnType.SHORT
-                                    || colTag == ColumnType.INT || colTag == ColumnType.LONG
-                                    || colTag == ColumnType.FLOAT || colTag == ColumnType.DOUBLE) {
-                                appender.putBooleanToNumericColumn(columnIndex, boolCursor, rowCount, columnType);
-                            } else {
-                                throw typeMismatchException(qwpType, columnType, tableBlock, col);
+                            case QwpBooleanColumnCursor boolCursor -> {
+                                int colTag = ColumnType.tagOf(columnType);
+                                if (colTag == ColumnType.BYTE || colTag == ColumnType.SHORT
+                                        || colTag == ColumnType.INT || colTag == ColumnType.LONG
+                                        || colTag == ColumnType.FLOAT || colTag == ColumnType.DOUBLE) {
+                                    appender.putBooleanToNumericColumn(columnIndex, boolCursor, rowCount, columnType);
+                                } else {
+                                    throw typeMismatchException(qwpType, columnType, tableBlock, col);
+                                }
                             }
-                        } else if (cursor instanceof QwpStringColumnCursor strCursor) {
-                            int colTag = ColumnType.tagOf(columnType);
-                            switch (colTag) {
-                                case ColumnType.UUID ->
-                                        appender.putStringToUuidColumn(columnIndex, strCursor, rowCount);
-                                case ColumnType.LONG256 ->
-                                        appender.putStringToLong256Column(columnIndex, strCursor, rowCount);
-                                case ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG ->
-                                        appender.putStringToGeoHashColumn(columnIndex, strCursor, rowCount, columnType);
-                                default ->
-                                        appender.putStringToNumericColumn(columnIndex, strCursor, rowCount, columnType);
+                            case QwpStringColumnCursor strCursor -> {
+                                int colTag = ColumnType.tagOf(columnType);
+                                switch (colTag) {
+                                    case ColumnType.UUID ->
+                                            appender.putStringToUuidColumn(columnIndex, strCursor, rowCount);
+                                    case ColumnType.LONG256 ->
+                                            appender.putStringToLong256Column(columnIndex, strCursor, rowCount);
+                                    case ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT,
+                                         ColumnType.GEOLONG ->
+                                            appender.putStringToGeoHashColumn(columnIndex, strCursor, rowCount, columnType);
+                                    default ->
+                                            appender.putStringToNumericColumn(columnIndex, strCursor, rowCount, columnType);
+                                }
                             }
-                        } else {
-                            throw typeMismatchException(qwpType, columnType, tableBlock, col);
+                            case null, default -> throw typeMismatchException(qwpType, columnType, tableBlock, col);
                         }
                     }
                     case ColumnType.TIMESTAMP -> {
                         // Non-designated timestamp (handles both micros and nanos precision via tagOf)
-                        if (cursor instanceof QwpTimestampColumnCursor tsCursor) {
-                            // Check for precision mismatch
-                            boolean wireIsNanos = (qwpType == TYPE_TIMESTAMP_NANOS);
-                            boolean columnIsNanos = (columnType == ColumnType.TIMESTAMP_NANO);
-                            if (wireIsNanos != columnIsNanos || !tsCursor.supportsDirectAccess()) {
-                                // Precision mismatch or Gorilla-encoded - must iterate with conversion
-                                appender.putTimestampColumnWithConversion(columnIndex, tsCursor, rowCount,
-                                        qwpType, columnType, false, Numbers.LONG_NULL);
-                            } else {
-                                // Direct access, no conversion needed
-                                appender.putFixedColumn(columnIndex, tsCursor.getValuesAddress(),
-                                        tsCursor.getValueCount(), 8, tsCursor.getNullBitmapAddress(), rowCount);
+                        switch (cursor) {
+                            case QwpTimestampColumnCursor tsCursor -> {
+                                // Check for precision mismatch
+                                boolean wireIsNanos = (qwpType == TYPE_TIMESTAMP_NANOS);
+                                boolean columnIsNanos = (columnType == ColumnType.TIMESTAMP_NANO);
+                                if (wireIsNanos != columnIsNanos || !tsCursor.supportsDirectAccess()) {
+                                    // Precision mismatch or Gorilla-encoded - must iterate with conversion
+                                    appender.putTimestampColumnWithConversion(columnIndex, tsCursor, rowCount,
+                                            qwpType, columnType, false, Numbers.LONG_NULL);
+                                } else {
+                                    // Direct access, no conversion needed
+                                    appender.putFixedColumn(columnIndex, tsCursor.getValuesAddress(),
+                                            tsCursor.getValueCount(), 8, tsCursor.getNullBitmapAddress(), rowCount);
+                                }
                             }
-                        } else if (cursor instanceof QwpFixedWidthColumnCursor fixedCursor) {
-                            if (isIntegerWireType(qwpType)) {
-                                // Integer → timestamp: raw epoch offset
-                                appender.putIntegerToNumericColumn(columnIndex, fixedCursor, rowCount, columnType);
-                            } else {
-                                throw coercionNotSupportedException(qwpType, columnType, tableBlock, col);
+                            case QwpFixedWidthColumnCursor fixedCursor -> {
+                                if (isIntegerWireType(qwpType)) {
+                                    // Integer → timestamp: raw epoch offset
+                                    appender.putIntegerToNumericColumn(columnIndex, fixedCursor, rowCount, columnType);
+                                } else {
+                                    throw coercionNotSupportedException(qwpType, columnType, tableBlock, col);
+                                }
                             }
-                        } else if (cursor instanceof QwpStringColumnCursor strCursor) {
-                            appender.putStringToTimestampColumn(columnIndex, strCursor, rowCount, columnType);
-                        } else {
-                            throw typeMismatchException(qwpType, columnType, tableBlock, col);
+                            case QwpStringColumnCursor strCursor ->
+                                    appender.putStringToTimestampColumn(columnIndex, strCursor, rowCount, columnType);
+                            case null, default -> throw typeMismatchException(qwpType, columnType, tableBlock, col);
                         }
                     }
                     case ColumnType.CHAR -> {
+                        // Same reasoning as the VARCHAR arm below: TYPE_BINARY
+                        // bytes must not silently land in a text-typed column
+                        // (the QwpStringColumnCursor branch would treat the
+                        // first byte(s) as a CHAR otherwise).
+                        if (qwpType == TYPE_BINARY) {
+                            throw coercionNotSupportedException(qwpType, columnType, tableBlock, col);
+                        }
                         if (cursor instanceof QwpStringColumnCursor strCursor) {
                             appender.putCharColumn(columnIndex, strCursor, rowCount);
                         } else if (cursor instanceof QwpFixedWidthColumnCursor fixedCursor
@@ -595,152 +810,198 @@ public class QwpWalAppender implements QuietCloseable {
                             throw typeMismatchException(qwpType, columnType, tableBlock, col);
                         }
                     }
-                    case ColumnType.VARCHAR -> {
-                        if (cursor instanceof QwpStringColumnCursor strCursor) {
-                            appender.putVarcharColumn(columnIndex, strCursor, rowCount);
-                        } else if (cursor instanceof QwpBooleanColumnCursor boolCursor) {
-                            appender.putBooleanToVarcharColumn(columnIndex, boolCursor, rowCount);
-                        } else if (cursor instanceof QwpTimestampColumnCursor tsCursor) {
-                            appender.putTimestampToVarcharColumn(columnIndex, tsCursor, rowCount, qwpType);
-                        } else if (cursor instanceof QwpGeoHashColumnCursor geoCursor) {
-                            appender.putGeoHashToVarcharColumn(columnIndex, geoCursor, rowCount);
-                        } else if (cursor instanceof QwpDecimalColumnCursor decCursor) {
-                            appender.putDecimalToVarcharColumn(columnIndex, decCursor, rowCount);
-                        } else if (cursor instanceof QwpSymbolColumnCursor symCursor) {
-                            appender.putSymbolToVarcharColumn(columnIndex, symCursor, rowCount);
-                        } else if (cursor instanceof QwpFixedWidthColumnCursor fixedCursor) {
-                            if (isIntegerWireType(qwpType)) {
-                                appender.putFixedToVarcharColumn(columnIndex, fixedCursor, rowCount);
-                            } else if (isFloatWireType(qwpType)) {
-                                appender.putFloatToVarcharColumn(columnIndex, fixedCursor, rowCount);
-                            } else {
-                                appender.putFixedOtherToVarcharColumn(columnIndex, fixedCursor, rowCount, qwpType);
-                            }
+                    case ColumnType.BINARY -> {
+                        // BINARY accepts opaque byte payloads only -- TYPE_BINARY on the wire,
+                        // or TYPE_VARCHAR if the client routed bytes through the string layout
+                        // (the two share an identical offset+bytes encoding). Any other source
+                        // cursor would mean reinterpreting numeric or structured data as raw
+                        // bytes, which is almost always a user error, so reject it.
+                        if (cursor instanceof QwpStringColumnCursor strCursor
+                                && (qwpType == TYPE_BINARY || qwpType == TYPE_VARCHAR)) {
+                            appender.putBinaryColumn(columnIndex, strCursor, rowCount);
                         } else {
-                            throw typeMismatchException(qwpType, columnType, tableBlock, col);
+                            throw coercionNotSupportedException(qwpType, columnType, tableBlock, col);
+                        }
+                    }
+                    case ColumnType.VARCHAR -> {
+                        // The BINARY arm above accepts both TYPE_BINARY and
+                        // TYPE_VARCHAR sources because their wire layouts match.
+                        // The reverse -- TYPE_BINARY into a VARCHAR target --
+                        // must be rejected: raw opaque bytes (possibly non-UTF-8)
+                        // landing in a column QuestDB treats as UTF-8 silently
+                        // breaks the VARCHAR invariant. Without this guard, the
+                        // QwpStringColumnCursor arm below pattern-matches by
+                        // class only and routes BINARY bytes through
+                        // putVarcharColumn unchecked.
+                        if (qwpType == TYPE_BINARY) {
+                            throw coercionNotSupportedException(qwpType, columnType, tableBlock, col);
+                        }
+                        switch (cursor) {
+                            case QwpStringColumnCursor strCursor ->
+                                    appender.putVarcharColumn(columnIndex, strCursor, rowCount);
+                            case QwpBooleanColumnCursor boolCursor ->
+                                    appender.putBooleanToVarcharColumn(columnIndex, boolCursor, rowCount);
+                            case QwpTimestampColumnCursor tsCursor ->
+                                    appender.putTimestampToVarcharColumn(columnIndex, tsCursor, rowCount, qwpType);
+                            case QwpGeoHashColumnCursor geoCursor ->
+                                    appender.putGeoHashToVarcharColumn(columnIndex, geoCursor, rowCount);
+                            case QwpDecimalColumnCursor decCursor ->
+                                    appender.putDecimalToVarcharColumn(columnIndex, decCursor, rowCount);
+                            case QwpSymbolColumnCursor symCursor ->
+                                    appender.putSymbolToVarcharColumn(columnIndex, symCursor, rowCount);
+                            case QwpFixedWidthColumnCursor fixedCursor -> {
+                                if (isIntegerWireType(qwpType)) {
+                                    appender.putFixedToVarcharColumn(columnIndex, fixedCursor, rowCount);
+                                } else if (isFloatWireType(qwpType)) {
+                                    appender.putFloatToVarcharColumn(columnIndex, fixedCursor, rowCount);
+                                } else {
+                                    appender.putFixedOtherToVarcharColumn(columnIndex, fixedCursor, rowCount, qwpType);
+                                }
+                            }
+                            case null, default -> throw typeMismatchException(qwpType, columnType, tableBlock, col);
                         }
                     }
                     case ColumnType.STRING -> {
-                        if (cursor instanceof QwpStringColumnCursor strCursor) {
-                            appender.putStringColumn(columnIndex, strCursor, rowCount);
-                        } else if (cursor instanceof QwpBooleanColumnCursor boolCursor) {
-                            appender.putBooleanToStringColumn(columnIndex, boolCursor, rowCount);
-                        } else if (cursor instanceof QwpTimestampColumnCursor tsCursor) {
-                            appender.putTimestampToStringColumn(columnIndex, tsCursor, rowCount, qwpType);
-                        } else if (cursor instanceof QwpGeoHashColumnCursor geoCursor) {
-                            appender.putGeoHashToStringColumn(columnIndex, geoCursor, rowCount);
-                        } else if (cursor instanceof QwpDecimalColumnCursor decCursor) {
-                            appender.putDecimalToStringColumn(columnIndex, decCursor, rowCount);
-                        } else if (cursor instanceof QwpSymbolColumnCursor symCursor) {
-                            appender.putSymbolToStringColumn(columnIndex, symCursor, rowCount);
-                        } else if (cursor instanceof QwpFixedWidthColumnCursor fixedCursor) {
-                            if (isIntegerWireType(qwpType)) {
-                                appender.putFixedToStringColumn(columnIndex, fixedCursor, rowCount);
-                            } else if (isFloatWireType(qwpType)) {
-                                appender.putFloatToStringColumn(columnIndex, fixedCursor, rowCount);
-                            } else {
-                                appender.putFixedOtherToStringColumn(columnIndex, fixedCursor, rowCount, qwpType);
+                        // Symmetric to the VARCHAR guard above: TYPE_BINARY
+                        // bytes (possibly non-UTF-8) must not be reinterpreted
+                        // as text by putStringColumn, which feeds them through
+                        // Utf8s.directUtf8ToUtf16.
+                        if (qwpType == TYPE_BINARY) {
+                            throw coercionNotSupportedException(qwpType, columnType, tableBlock, col);
+                        }
+                        switch (cursor) {
+                            case QwpStringColumnCursor strCursor ->
+                                    appender.putStringColumn(columnIndex, strCursor, rowCount);
+                            case QwpBooleanColumnCursor boolCursor ->
+                                    appender.putBooleanToStringColumn(columnIndex, boolCursor, rowCount);
+                            case QwpTimestampColumnCursor tsCursor ->
+                                    appender.putTimestampToStringColumn(columnIndex, tsCursor, rowCount, qwpType);
+                            case QwpGeoHashColumnCursor geoCursor ->
+                                    appender.putGeoHashToStringColumn(columnIndex, geoCursor, rowCount);
+                            case QwpDecimalColumnCursor decCursor ->
+                                    appender.putDecimalToStringColumn(columnIndex, decCursor, rowCount);
+                            case QwpSymbolColumnCursor symCursor ->
+                                    appender.putSymbolToStringColumn(columnIndex, symCursor, rowCount);
+                            case QwpFixedWidthColumnCursor fixedCursor -> {
+                                if (isIntegerWireType(qwpType)) {
+                                    appender.putFixedToStringColumn(columnIndex, fixedCursor, rowCount);
+                                } else if (isFloatWireType(qwpType)) {
+                                    appender.putFloatToStringColumn(columnIndex, fixedCursor, rowCount);
+                                } else {
+                                    appender.putFixedOtherToStringColumn(columnIndex, fixedCursor, rowCount, qwpType);
+                                }
                             }
-                        } else {
-                            throw typeMismatchException(qwpType, columnType, tableBlock, col);
+                            case null, default -> throw typeMismatchException(qwpType, columnType, tableBlock, col);
                         }
                     }
                     case ColumnType.SYMBOL -> {
-                        if (cursor instanceof QwpSymbolColumnCursor symCursor) {
-                            if (symbolCache != null && symCursor.isDeltaMode()) {
-                                long tableId = tud.getTableToken().getTableId();
-                                int initialSymbolCount = walWriter.getSymbolCountWatermark(columnIndex);
-                                appender.putSymbolColumn(
-                                        columnIndex,
-                                        symCursor,
-                                        rowCount,
-                                        symbolCache,
-                                        tableId,
-                                        initialSymbolCount
-                                );
-                            } else {
-                                appender.putSymbolColumn(columnIndex, symCursor, rowCount);
+                        // Symmetric to the VARCHAR guard above: TYPE_BINARY
+                        // bytes (possibly non-UTF-8) must not be interned as a
+                        // symbol via putStringToSymbolColumn.
+                        if (qwpType == TYPE_BINARY) {
+                            throw coercionNotSupportedException(qwpType, columnType, tableBlock, col);
+                        }
+                        switch (cursor) {
+                            case QwpSymbolColumnCursor symCursor -> {
+                                if (symbolCache != null && symCursor.isDeltaMode()) {
+                                    long tableId = tud.getTableToken().getTableId();
+                                    int initialSymbolCount = walWriter.getSymbolCountWatermark(columnIndex);
+                                    appender.putSymbolColumn(
+                                            columnIndex,
+                                            symCursor,
+                                            rowCount,
+                                            symbolCache,
+                                            tableId,
+                                            initialSymbolCount
+                                    );
+                                } else {
+                                    appender.putSymbolColumn(columnIndex, symCursor, rowCount);
+                                }
                             }
-                        } else if (cursor instanceof QwpFixedWidthColumnCursor fixedCursor) {
-                            if (isIntegerWireType(qwpType)) {
-                                appender.putFixedToSymbolColumn(columnIndex, fixedCursor, rowCount);
-                            } else if (isFloatWireType(qwpType)) {
-                                appender.putFloatToSymbolColumn(columnIndex, fixedCursor, rowCount);
-                            } else {
-                                throw typeMismatchException(qwpType, columnType, tableBlock, col);
+                            case QwpFixedWidthColumnCursor fixedCursor -> {
+                                if (isIntegerWireType(qwpType)) {
+                                    appender.putFixedToSymbolColumn(columnIndex, fixedCursor, rowCount);
+                                } else if (isFloatWireType(qwpType)) {
+                                    appender.putFloatToSymbolColumn(columnIndex, fixedCursor, rowCount);
+                                } else {
+                                    throw typeMismatchException(qwpType, columnType, tableBlock, col);
+                                }
                             }
-                        } else if (cursor instanceof QwpStringColumnCursor strCursor) {
-                            appender.putStringToSymbolColumn(columnIndex, strCursor, rowCount);
-                        } else {
-                            throw typeMismatchException(qwpType, columnType, tableBlock, col);
+                            case QwpStringColumnCursor strCursor ->
+                                    appender.putStringToSymbolColumn(columnIndex, strCursor, rowCount);
+                            case null, default -> throw typeMismatchException(qwpType, columnType, tableBlock, col);
                         }
                     }
                     case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32 -> {
-                        if (cursor instanceof QwpDecimalColumnCursor decCursor) {
-                            appender.putDecimalToSmallDecimalColumn(columnIndex, decCursor, rowCount, columnType);
-                        } else if (cursor instanceof QwpFixedWidthColumnCursor fixedCursor) {
-                            if (isFloatWireType(qwpType)) {
-                                appender.putFloatToDecimalColumn(columnIndex, fixedCursor, rowCount, columnType);
-                            } else if (isIntegerWireType(qwpType)) {
-                                appender.putFixedToSmallDecimalColumn(columnIndex, fixedCursor, rowCount, columnType);
-                            } else {
-                                throw typeMismatchException(qwpType, columnType, tableBlock, col);
+                        switch (cursor) {
+                            case QwpDecimalColumnCursor decCursor ->
+                                    appender.putDecimalToSmallDecimalColumn(columnIndex, decCursor, rowCount, columnType);
+                            case QwpFixedWidthColumnCursor fixedCursor -> {
+                                if (isFloatWireType(qwpType)) {
+                                    appender.putFloatToDecimalColumn(columnIndex, fixedCursor, rowCount, columnType);
+                                } else if (isIntegerWireType(qwpType)) {
+                                    appender.putFixedToSmallDecimalColumn(columnIndex, fixedCursor, rowCount, columnType);
+                                } else {
+                                    throw typeMismatchException(qwpType, columnType, tableBlock, col);
+                                }
                             }
-                        } else if (cursor instanceof QwpStringColumnCursor strCursor) {
-                            appender.putStringToDecimalColumn(columnIndex, strCursor, rowCount, columnType);
-                        } else {
-                            throw typeMismatchException(qwpType, columnType, tableBlock, col);
+                            case QwpStringColumnCursor strCursor ->
+                                    appender.putStringToDecimalColumn(columnIndex, strCursor, rowCount, columnType);
+                            case null, default -> throw typeMismatchException(qwpType, columnType, tableBlock, col);
                         }
                     }
                     case ColumnType.DECIMAL64 -> {
-                        if (cursor instanceof QwpDecimalColumnCursor decCursor) {
-                            appender.putDecimal64Column(columnIndex, decCursor, rowCount, columnType);
-                        } else if (cursor instanceof QwpFixedWidthColumnCursor fixedCursor) {
-                            if (isFloatWireType(qwpType)) {
-                                appender.putFloatToDecimalColumn(columnIndex, fixedCursor, rowCount, columnType);
-                            } else if (isIntegerWireType(qwpType)) {
-                                appender.putFixedToDecimal64Column(columnIndex, fixedCursor, rowCount, columnType);
-                            } else {
-                                throw typeMismatchException(qwpType, columnType, tableBlock, col);
+                        switch (cursor) {
+                            case QwpDecimalColumnCursor decCursor ->
+                                    appender.putDecimal64Column(columnIndex, decCursor, rowCount, columnType);
+                            case QwpFixedWidthColumnCursor fixedCursor -> {
+                                if (isFloatWireType(qwpType)) {
+                                    appender.putFloatToDecimalColumn(columnIndex, fixedCursor, rowCount, columnType);
+                                } else if (isIntegerWireType(qwpType)) {
+                                    appender.putFixedToDecimal64Column(columnIndex, fixedCursor, rowCount, columnType);
+                                } else {
+                                    throw typeMismatchException(qwpType, columnType, tableBlock, col);
+                                }
                             }
-                        } else if (cursor instanceof QwpStringColumnCursor strCursor) {
-                            appender.putStringToDecimalColumn(columnIndex, strCursor, rowCount, columnType);
-                        } else {
-                            throw typeMismatchException(qwpType, columnType, tableBlock, col);
+                            case QwpStringColumnCursor strCursor ->
+                                    appender.putStringToDecimalColumn(columnIndex, strCursor, rowCount, columnType);
+                            case null, default -> throw typeMismatchException(qwpType, columnType, tableBlock, col);
                         }
                     }
                     case ColumnType.DECIMAL128 -> {
-                        if (cursor instanceof QwpDecimalColumnCursor decCursor) {
-                            appender.putDecimal128Column(columnIndex, decCursor, rowCount, columnType);
-                        } else if (cursor instanceof QwpFixedWidthColumnCursor fixedCursor) {
-                            if (isFloatWireType(qwpType)) {
-                                appender.putFloatToDecimalColumn(columnIndex, fixedCursor, rowCount, columnType);
-                            } else if (isIntegerWireType(qwpType)) {
-                                appender.putFixedToDecimal128Column(columnIndex, fixedCursor, rowCount, columnType);
-                            } else {
-                                throw typeMismatchException(qwpType, columnType, tableBlock, col);
+                        switch (cursor) {
+                            case QwpDecimalColumnCursor decCursor ->
+                                    appender.putDecimal128Column(columnIndex, decCursor, rowCount, columnType);
+                            case QwpFixedWidthColumnCursor fixedCursor -> {
+                                if (isFloatWireType(qwpType)) {
+                                    appender.putFloatToDecimalColumn(columnIndex, fixedCursor, rowCount, columnType);
+                                } else if (isIntegerWireType(qwpType)) {
+                                    appender.putFixedToDecimal128Column(columnIndex, fixedCursor, rowCount, columnType);
+                                } else {
+                                    throw typeMismatchException(qwpType, columnType, tableBlock, col);
+                                }
                             }
-                        } else if (cursor instanceof QwpStringColumnCursor strCursor) {
-                            appender.putStringToDecimalColumn(columnIndex, strCursor, rowCount, columnType);
-                        } else {
-                            throw typeMismatchException(qwpType, columnType, tableBlock, col);
+                            case QwpStringColumnCursor strCursor ->
+                                    appender.putStringToDecimalColumn(columnIndex, strCursor, rowCount, columnType);
+                            case null, default -> throw typeMismatchException(qwpType, columnType, tableBlock, col);
                         }
                     }
                     case ColumnType.DECIMAL256 -> {
-                        if (cursor instanceof QwpDecimalColumnCursor decCursor) {
-                            appender.putDecimal256Column(columnIndex, decCursor, rowCount, columnType);
-                        } else if (cursor instanceof QwpFixedWidthColumnCursor fixedCursor) {
-                            if (isFloatWireType(qwpType)) {
-                                appender.putFloatToDecimalColumn(columnIndex, fixedCursor, rowCount, columnType);
-                            } else if (isIntegerWireType(qwpType)) {
-                                appender.putFixedToDecimal256Column(columnIndex, fixedCursor, rowCount, columnType);
-                            } else {
-                                throw typeMismatchException(qwpType, columnType, tableBlock, col);
+                        switch (cursor) {
+                            case QwpDecimalColumnCursor decCursor ->
+                                    appender.putDecimal256Column(columnIndex, decCursor, rowCount, columnType);
+                            case QwpFixedWidthColumnCursor fixedCursor -> {
+                                if (isFloatWireType(qwpType)) {
+                                    appender.putFloatToDecimalColumn(columnIndex, fixedCursor, rowCount, columnType);
+                                } else if (isIntegerWireType(qwpType)) {
+                                    appender.putFixedToDecimal256Column(columnIndex, fixedCursor, rowCount, columnType);
+                                } else {
+                                    throw typeMismatchException(qwpType, columnType, tableBlock, col);
+                                }
                             }
-                        } else if (cursor instanceof QwpStringColumnCursor strCursor) {
-                            appender.putStringToDecimalColumn(columnIndex, strCursor, rowCount, columnType);
-                        } else {
-                            throw typeMismatchException(qwpType, columnType, tableBlock, col);
+                            case QwpStringColumnCursor strCursor ->
+                                    appender.putStringToDecimalColumn(columnIndex, strCursor, rowCount, columnType);
+                            case null, default -> throw typeMismatchException(qwpType, columnType, tableBlock, col);
                         }
                     }
                     default -> {
@@ -769,6 +1030,22 @@ public class QwpWalAppender implements QuietCloseable {
                 }
             }
 
+            if (walWriter.getTableToken().isMatView()) {
+                // The view's commit refuses rows outside its frozen zone. Refusing the block as it appends keeps that
+                // refusal from coming after other tables of the frame or batch committed. Runs what the commit runs,
+                // the insert authorization, then the check, and only once every value of the block passed its own
+                // checks. A row without a timestamp takes the server's time, which lies past every floor of the frozen
+                // zone by at least the REFRESH LIMIT, at every replay: its refusal is permanent, while the check's
+                // refusal of the client's timestamps can pass a later replay, once the boundary moves on.
+                tud.authorizeCommit();
+                if (serverTimestamp != Numbers.LONG_NULL) {
+                    throw CairoException.schemaMismatch()
+                            .put("backfill row without a designated timestamp takes the server's time, which falls in or past")
+                            .put(" the managed zone of materialized view [view=").put(tud.getTableNameUtf16())
+                            .put(']');
+                }
+                walWriter.validateUserRows(minTimestamp, maxTimestamp);
+            }
             appender.endColumnarWrite(minTimestamp, maxTimestamp, outOfOrder);
             tud.commitIfMaxUncommittedRowsCountReached();
         } catch (Throwable t) {
@@ -784,23 +1061,23 @@ public class QwpWalAppender implements QuietCloseable {
         }
     }
 
-    private void appendToWalStreaming0(
+    private boolean appendToWalStreaming0(
             SecurityContext securityContext,
             QwpTableBlockCursor tableBlock,
-            TableUpdateDetails tud
+            WalTableUpdateDetails tud,
+            boolean isColumnCreationAllowed
     ) throws CommitFailedException, MetadataChangedException, QwpParseException {
         int columnCount = tableBlock.getColumnCount();
         int rowCount = tableBlock.getRowCount();
 
         if (rowCount == 0) {
-            return;
+            return true;
         }
 
-        // Ensure mapping arrays are large enough
-        if (columnIndexMap.length < columnCount) {
-            columnIndexMap = new int[columnCount];
-            columnTypeMap = new int[columnCount];
-            qwpTypes = new byte[columnCount];
+        ColumnMapping mapping = tud.getQwpColumnMapping();
+        if (mapping == null) {
+            mapping = new ColumnMapping();
+            tud.setQwpColumnMapping(mapping);
         }
 
         TableWriterAPI writer = tud.getWriter();
@@ -813,6 +1090,22 @@ public class QwpWalAppender implements QuietCloseable {
         TableRecordMetadata metadata = writer.getMetadata();
         int timestampIndex = tud.getTimestampIndex();
         long metadataVersion = writer.getMetadataVersion();
+
+        final ObjList<QwpColumnDef> schema = tableBlock.getSchema();
+        // Array columns check their dimensions against each block's data, so a schema
+        // with one goes through Phase 1 every time.
+        if (!mapping.hasArrayColumn && mapping.isResolvedFor(schema, metadataVersion)) {
+            appendToWalColumnar(tableBlock, (WalWriter) writer, mapping, mapping.timestampColumnInBlock, columnCount, rowCount, tud, metadataVersion);
+            return true;
+        }
+        mapping.schema = null;
+        mapping.ensureCapacity(columnCount);
+        final int[] columnIndexMap = mapping.columnIndexMap;
+        final int[] columnTypeMap = mapping.columnTypeMap;
+        final byte[] qwpTypes = mapping.qwpTypes;
+        // A deferred missing column (-1) is created later, so it leaves the schema unresolved.
+        boolean isResolved = schema != null;
+        boolean hasArrayColumn = false;
 
         // Phase 1: Resolve column indices and create missing columns
         int timestampColumnInBlock = -1;
@@ -834,18 +1127,31 @@ public class QwpWalAppender implements QuietCloseable {
 
             if (columnName.isEmpty() && (colType == TYPE_TIMESTAMP || colType == TYPE_TIMESTAMP_NANOS)) {
                 if (timestampIndex < 0) {
-                    throw CairoException.nonCritical()
+                    throw CairoException.schemaMismatch()
                             .put("designated timestamp provided but table has no designated timestamp [table=")
                             .put(tud.getTableNameUtf16())
                             .put(']');
                 }
                 columnWriterIndex = timestampIndex;
-                timestampColumnInBlock = i;
             } else {
                 columnWriterIndex = metadata.getColumnIndexQuiet(columnName);
 
                 if (columnWriterIndex < 0) {
+                    if (!isColumnCreationAllowed) {
+                        return false;
+                    }
                     if (autoCreateNewColumns && TableUtils.isValidColumnName(columnName, maxFileNameLength)) {
+                        if (writer.getTableToken().isMatView()) {
+                            // A backfill into a materialized view writes the view's columns. The view's columns
+                            // change only through ALTER MATERIALIZED VIEW, which checks the change against the view's
+                            // SQL. The refusal repeats under byte-identical replay.
+                            throw CairoException.schemaMismatch()
+                                    .put("materialized view has no such column, add it with ALTER MATERIALIZED VIEW ... ADD COLUMN [table=")
+                                    .put(tud.getTableNameUtf16())
+                                    .put(", column=")
+                                    .put(columnName)
+                                    .put(']');
+                        }
                         final int newColumnType;
                         if (colType == TYPE_DOUBLE_ARRAY) {
                             newColumnType = batchDims > 0
@@ -854,29 +1160,20 @@ public class QwpWalAppender implements QuietCloseable {
                         } else {
                             newColumnType = mapQwpTypeToQuestDB(colDef.getTypeCode(), tableBlock, i);
                         }
-                        if (shouldDeferMissingArrayColumnCreation(colType, newColumnType)) {
+                        if (shouldDeferMissingColumnCreation(colType, newColumnType)) {
                             columnWriterIndex = -1;
                         } else {
-                            try {
-                                securityContext.authorizeAlterTableAddColumn(writer.getTableToken());
-                                writer.addColumn(columnName, newColumnType, securityContext);
-                                columnWriterIndex = metadata.getColumnIndexQuiet(columnName);
-                            } catch (CairoException e) {
-                                columnWriterIndex = metadata.getColumnIndexQuiet(columnName);
-                                if (columnWriterIndex < 0) {
-                                    throw e;
-                                }
-                            }
+                            columnWriterIndex = addColumn(securityContext, tud, writer, metadata, columnName, newColumnType);
                         }
                     } else if (!autoCreateNewColumns) {
-                        throw CairoException.nonCritical()
+                        throw CairoException.schemaMismatch()
                                 .put("new columns not allowed [table=")
                                 .put(tud.getTableNameUtf16())
                                 .put(", column=")
                                 .put(columnName)
                                 .put(']');
                     } else {
-                        throw CairoException.nonCritical()
+                        throw CairoException.schemaMismatch()
                                 .put("invalid column name [table=")
                                 .put(tud.getTableNameUtf16())
                                 .put(", column=")
@@ -884,10 +1181,18 @@ public class QwpWalAppender implements QuietCloseable {
                                 .put(']');
                     }
                 }
+            }
 
-                if (columnWriterIndex == timestampIndex) {
-                    timestampColumnInBlock = i;
+            if (columnWriterIndex >= 0 && columnWriterIndex == timestampIndex) {
+                if (timestampColumnInBlock >= 0) {
+                    throw CairoException.schemaMismatch()
+                            .put("multiple QWP columns resolve to the same table column [table=")
+                            .put(tud.getTableNameUtf16())
+                            .put(", column=")
+                            .put(metadata.getColumnName(columnWriterIndex))
+                            .put(']');
                 }
+                timestampColumnInBlock = i;
             }
 
             int columnType = columnWriterIndex >= 0 ? metadata.getColumnType(columnWriterIndex) : ColumnType.UNDEFINED;
@@ -896,6 +1201,8 @@ public class QwpWalAppender implements QuietCloseable {
             }
             columnIndexMap[i] = columnWriterIndex;
             columnTypeMap[i] = columnType;
+            isResolved &= columnWriterIndex >= 0;
+            hasArrayColumn |= colType == TYPE_DOUBLE_ARRAY;
         }
 
         // A concurrent ALTER TABLE (e.g., ALTER COLUMN TYPE) can change the
@@ -904,10 +1211,57 @@ public class QwpWalAppender implements QuietCloseable {
         if (writer.getMetadataVersion() != metadataVersion) {
             throw MetadataChangedException.INSTANCE;
         }
+        if (isResolved) {
+            mapping.schema = schema;
+            mapping.metadataVersion = metadataVersion;
+            mapping.timestampColumnInBlock = timestampColumnInBlock;
+            mapping.hasArrayColumn = hasArrayColumn;
+        }
 
         // Phase 2: Write data - always use columnar path
         // Writer is always a WalWriter in this context (QWP v1 only supports WAL tables)
         WalWriter walWriter = (WalWriter) writer;
-        appendToWalColumnar(tableBlock, walWriter, timestampColumnInBlock, columnCount, rowCount, tud, metadataVersion);
+        appendToWalColumnar(tableBlock, walWriter, mapping, timestampColumnInBlock, columnCount, rowCount, tud, metadataVersion);
+        return true;
+    }
+
+    /**
+     * Phase 1's result for one table: where each column of a block goes in the
+     * table's writer. Each table keeps its own on its {@link WalTableUpdateDetails},
+     * so a connection that interleaves frames of several tables resolves each
+     * table's columns once, not at every switch between tables.
+     * <p>
+     * The mapping arrays describe the block Phase 1 last resolved. {@link #schema}
+     * and {@link #metadataVersion} say what they were resolved for, and are set only
+     * when every column mapped onto an existing writer column. The block cursor hands
+     * back the same schema list for a byte-identical schema section of the same table,
+     * and the same list at the same metadata version of the table's writer resolves
+     * the same way. A table's writer stays the same for the life of its
+     * {@link WalTableUpdateDetails}, which holds the mapping. Phase 1 is the only
+     * writer of the mapping arrays and clears {@link #schema} first.
+     */
+    static final class ColumnMapping {
+        int[] columnIndexMap = new int[16];  // Maps QWP column index to QuestDB column index
+        int[] columnTypeMap = new int[16];   // QuestDB column types
+        boolean hasArrayColumn;
+        long metadataVersion = -1;
+        byte[] qwpTypes = new byte[16];      // QWP type codes for conversion
+        ObjList<QwpColumnDef> schema;
+        int timestampColumnInBlock;
+
+        void ensureCapacity(int columnCount) {
+            if (columnIndexMap.length < columnCount) {
+                columnIndexMap = new int[columnCount];
+                columnTypeMap = new int[columnCount];
+                qwpTypes = new byte[columnCount];
+            }
+        }
+
+        // Whether Phase 1 can be skipped for this block. A parsed block always has a schema,
+        // and an unresolved mapping has none.
+        boolean isResolvedFor(ObjList<QwpColumnDef> schema, long metadataVersion) {
+            assert schema != null;
+            return schema == this.schema && metadataVersion == this.metadataVersion;
+        }
     }
 }

@@ -54,6 +54,91 @@ public final class PostingIndexChainPicker {
     }
 
     /**
+     * Walks the chain backwards from head to the entry that names {@code sealTxn}, and populates {@code into} with
+     * it. {@link #pick} returns that entry for a pinned txn from its txnAtSeal up to, not including, the lowest
+     * txnAtSeal of the entries after it, which the walk visits first. Every entry takes a sealTxn above those of the
+     * entries before it, so the walk stops at the first entry below {@code sealTxn}. The bound checks are those of
+     * {@link #pick}.
+     *
+     * @return one of the RESULT_* codes:
+     * <ul>
+     *   <li>{@code RESULT_OK} — {@link #pick} returns the entry that names {@code sealTxn} for a pinned txn at or
+     *       above {@code minPinnedTableTxn}, and {@code into} holds it;</li>
+     *   <li>{@code RESULT_EMPTY_CHAIN} — the chain has no entries at all;</li>
+     *   <li>{@code RESULT_NO_VISIBLE_ENTRY} — no entry names {@code sealTxn}, or {@link #pick} returns another entry
+     *       for every pinned txn at or above {@code minPinnedTableTxn};</li>
+     *   <li>{@code RESULT_HEADER_UNREADABLE} — the header or an entry cannot be read, as for {@link #pick}.</li>
+     * </ul>
+     */
+    public static int findVisibleBySealTxn(
+            MemoryR keyMem,
+            long sealTxn,
+            long minPinnedTableTxn,
+            PostingIndexChainHeader.Snapshot headerScratch,
+            PostingIndexChainEntry.Snapshot into
+    ) {
+        if (!PostingIndexChainHeader.readUnderSeqlock(keyMem, headerScratch)) {
+            return RESULT_HEADER_UNREADABLE;
+        }
+        return findVisibleBySealTxn(keyMem, headerScratch, sealTxn, minPinnedTableTxn, into);
+    }
+
+    /**
+     * {@link #findVisibleBySealTxn(MemoryR, long, long, PostingIndexChainHeader.Snapshot, PostingIndexChainEntry.Snapshot)}
+     * from a header that the caller read with {@link PostingIndexChainHeader#readUnderSeqlock}, for a caller that
+     * needs the header before the walk, as {@link PostingIndexKeyFileView} does.
+     */
+    public static int findVisibleBySealTxn(
+            MemoryR keyMem,
+            PostingIndexChainHeader.Snapshot header,
+            long sealTxn,
+            long minPinnedTableTxn,
+            PostingIndexChainEntry.Snapshot into
+    ) {
+        if (header.isEmpty()) {
+            return RESULT_EMPTY_CHAIN;
+        }
+
+        long entryOffset = header.headEntryOffset;
+        final long regionBase = header.regionBase;
+        final long regionLimit = header.regionLimit;
+        final long entryCount = header.entryCount;
+        final long mappedLimit = keyMem.size();
+        long visited = 0;
+        // The first pinned txn at which pick() returns an entry the walk has visited
+        long supersedingTxnAtSeal = Long.MAX_VALUE;
+        while (entryOffset != PostingIndexUtils.V2_NO_HEAD) {
+            if (entryOffset < regionBase || entryOffset >= regionLimit) {
+                return RESULT_HEADER_UNREADABLE;
+            }
+            if (entryOffset + PostingIndexUtils.V2_ENTRY_HEADER_SIZE > mappedLimit) {
+                return RESULT_HEADER_UNREADABLE;
+            }
+            final long peekedLen = keyMem.getLong(entryOffset + PostingIndexUtils.V2_ENTRY_OFFSET_LEN);
+            if (peekedLen <= 0 || peekedLen > mappedLimit - entryOffset) {
+                return RESULT_HEADER_UNREADABLE;
+            }
+            if (visited++ > entryCount) {
+                return RESULT_HEADER_UNREADABLE;
+            }
+            // No cover footer is needed: read() takes the sealTxn and the txnAtSeal from the header and the gen dir.
+            PostingIndexChainEntry.read(keyMem, entryOffset, 0, into);
+            if (into.len != peekedLen) {
+                return RESULT_HEADER_UNREADABLE;
+            }
+            if (into.sealTxn == sealTxn) {
+                return Math.max(into.txnAtSeal, minPinnedTableTxn) < supersedingTxnAtSeal ? RESULT_OK : RESULT_NO_VISIBLE_ENTRY;
+            }
+            if (into.sealTxn < sealTxn) {
+                return RESULT_NO_VISIBLE_ENTRY;
+            }
+            supersedingTxnAtSeal = Math.min(supersedingTxnAtSeal, into.txnAtSeal);
+            entryOffset = into.prevEntryOffset;
+        }
+        return RESULT_NO_VISIBLE_ENTRY;
+    }
+
+    /**
      * Convenience overload for callers that don't read covering. Equivalent
      * to {@code pick(keyMem, pinnedTableTxn, 0, headerScratch, into)}.
      */
@@ -125,6 +210,18 @@ public final class PostingIndexChainPicker {
             if (entryOffset + PostingIndexUtils.V2_ENTRY_HEADER_SIZE > mappedLimit) {
                 return RESULT_HEADER_UNREADABLE;
             }
+            // Peek the entry's declared LEN before invoking read(), so the
+            // full-entry bound check happens BEFORE any cover-footer or
+            // gen-dir read. The post-read variant of this check used to fire
+            // too late: a corrupted or truncated entry whose footer landed
+            // past the mmap would already have SIGSEGV'd inside read().
+            // Compare against (mappedLimit - entryOffset) so a stomped
+            // peekedLen near Long.MAX_VALUE cannot overflow the addition
+            // and silently pass the bound check.
+            long peekedLen = keyMem.getLong(entryOffset + PostingIndexUtils.V2_ENTRY_OFFSET_LEN);
+            if (peekedLen <= 0 || peekedLen > mappedLimit - entryOffset) {
+                return RESULT_HEADER_UNREADABLE;
+            }
             // Hard cap on iterations to defend against a corrupted prev
             // pointer that loops back on itself.
             if (visited++ > entryCount) {
@@ -132,10 +229,10 @@ public final class PostingIndexChainPicker {
             }
 
             PostingIndexChainEntry.read(keyMem, entryOffset, coverCount, into);
-            // The full entry (header + gen-dir payload + cover end-offset
-            // footer) must fit inside the mapped region too. snapshotMetadata
-            // reads gen-dir entries at offsets up to entryOffset + into.len.
-            if (into.len <= 0 || entryOffset + into.len > mappedLimit) {
+            // Sanity: the entry's own len must match what we peeked. read()
+            // re-reads LEN, so a torn or racing write could in principle
+            // surface a different value here. If so, treat as unreadable.
+            if (into.len != peekedLen) {
                 return RESULT_HEADER_UNREADABLE;
             }
             if (into.txnAtSeal <= pinnedTableTxn) {

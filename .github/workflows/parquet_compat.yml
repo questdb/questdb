@@ -11,18 +11,26 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
         id: jdk25
         with:
           distribution: 'temurin'
           java-version: '25'
           cache: 'maven'
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         id: jdk17
         with:
           distribution: 'temurin'
           java-version: '17'
+      - name: Read the pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' core/rust/qdbr/rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@4d1965c9142484e48d40c19de54b5cba84953a06
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
       - name: Detect local client profile
         id: client
         uses: ./.github/actions/detect-local-client
@@ -37,7 +45,7 @@ jobs:
         env:
           JAVA_HOME: ${{ steps.jdk25.outputs.path }}
       - name: Setup Python version
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: 3.12
       - name: Run parquet pyarrow22 tests
@@ -90,7 +98,7 @@ jobs:
           JAVA_HOME: ${{ steps.jdk25.outputs.path }}
       - name: Upload logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           path: ~/.questdb/log/*
           name: logs

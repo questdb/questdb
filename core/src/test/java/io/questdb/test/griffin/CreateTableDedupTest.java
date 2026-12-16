@@ -25,16 +25,25 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CairoTable;
+import io.questdb.cairo.MetadataCacheReader;
+import io.questdb.cairo.MetadataCacheWriter;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.security.ReadOnlySecurityContext;
+import io.questdb.cairo.vm.Vm;
+import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.ops.AlterOperation;
 import io.questdb.griffin.engine.ops.AlterOperationBuilder;
 import io.questdb.std.LongList;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -61,16 +70,16 @@ public class CreateTableDedupTest extends AbstractCairoTest {
                 Assert.assertTrue(writer.getMetadata().isDedupKey(3));
             }
 
-            assertSql(
-                    """
+            assertQuery("SHOW COLUMNS FROM " + tableName)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
                             column\ttype\tindexed\tindexBlockCapacity\tsymbolCached\tsymbolCapacity\tsymbolTableSize\tdesignated\tupsertKey\tindexType\tindexInclude
                             ts\tTIMESTAMP\tfalse\t0\tfalse\t0\t0\ttrue\ttrue\t\t
                             x\tLONG\tfalse\t0\tfalse\t0\t0\tfalse\tfalse\t\t
                             s\tSYMBOL\ttrue\t256\ttrue\t128\t0\tfalse\ttrue\tBITMAP\t
                             i\tINT\tfalse\t0\tfalse\t0\t0\tfalse\ttrue\t\t
-                            """,
-                    "SHOW COLUMNS FROM " + tableName
-            );
+                            """);
 
             execute("alter table " + tableName + " alter column s drop index");
             drainWalQueue();
@@ -82,16 +91,16 @@ public class CreateTableDedupTest extends AbstractCairoTest {
                 Assert.assertTrue(writer.getMetadata().isDedupKey(3));
             }
 
-            assertSql(
-                    """
+            assertQuery("SHOW COLUMNS FROM " + tableName)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
                             column\ttype\tindexed\tindexBlockCapacity\tsymbolCached\tsymbolCapacity\tsymbolTableSize\tdesignated\tupsertKey\tindexType\tindexInclude
                             ts\tTIMESTAMP\tfalse\t0\tfalse\t0\t0\ttrue\ttrue\t\t
                             x\tLONG\tfalse\t0\tfalse\t0\t0\tfalse\tfalse\t\t
                             s\tSYMBOL\tfalse\t256\ttrue\t128\t0\tfalse\ttrue\t\t
                             i\tINT\tfalse\t0\tfalse\t0\t0\tfalse\ttrue\t\t
-                            """,
-                    "SHOW COLUMNS FROM " + tableName
-            );
+                            """);
         });
     }
 
@@ -121,46 +130,121 @@ public class CreateTableDedupTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAlterTableDedupSkipAndBack() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, sym SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            assertDedupMode("x", false, TableUtils.DEDUP_MODE_UPSERT);
+
+            execute("ALTER TABLE x DEDUP ENABLE SKIP KEYS(ts, sym)");
+            drainWalQueue();
+            assertDedupMode("x", true, TableUtils.DEDUP_MODE_SKIP);
+            assertShowCreateTable("x", "\nDEDUP SKIP KEYS(ts,sym)");
+
+            // ENABLE is optional
+            execute("ALTER TABLE x DEDUP UPSERT KEYS(ts)");
+            drainWalQueue();
+            assertDedupMode("x", true, TableUtils.DEDUP_MODE_UPSERT);
+            assertShowCreateTable("x", "\nDEDUP UPSERT KEYS(ts)");
+
+            execute("ALTER TABLE x DEDUPLICATE SKIP KEYS(ts)");
+            drainWalQueue();
+            assertDedupMode("x", true, TableUtils.DEDUP_MODE_SKIP);
+            assertShowCreateTable("x", "\nDEDUP SKIP KEYS(ts)");
+
+            // disabling dedup resets the mode
+            execute("ALTER TABLE x DEDUP DISABLE");
+            drainWalQueue();
+            assertDedupMode("x", false, TableUtils.DEDUP_MODE_UPSERT);
+            assertShowCreateTable("x", "");
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("x")));
+        });
+    }
+
+    @Test
     public void testAlterTableSetTypeSqlSyntaxErrors() throws Exception {
         assertMemoryLeak(ff, () -> {
             execute("create table a (ts timestamp, i int, s symbol, l long, str string) timestamp(ts) partition by day wal");
             String alterPrefix = "alter table a ";
 
-            assertException(
-                    alterPrefix + "deduplicate UPSERT KEYS",
-                    37,
-                    "deduplicate key column list expected"
-            );
-            assertException(
-                    alterPrefix + "deduplicate UPSERT KEYS (;",
-                    39,
-                    "literal expected"
-            );
-            assertException(
-                    alterPrefix + "deduplicate UPSERT KEYS (a)",
-                    39,
-                    "deduplicate key column not found "
-            );
-            assertException(
-                    alterPrefix + "deduplicate UPSERT KEYS (s)",
-                    39,
-                    "deduplicate key list must include dedicated timestamp column"
-            );
-            assertException(
-                    alterPrefix + "deduplicate KEYS (s);",
-                    26,
-                    "expected 'upsert'"
-            );
-            assertException(
-                    alterPrefix + "deduplicate UPSERT (s);",
-                    33,
-                    "expected 'keys'"
-            );
-            assertException(
-                    alterPrefix + "deduplicate UPSERT KEYS",
-                    37,
-                    "column list expected"
-            );
+            assertQuery(alterPrefix + "deduplicate UPSERT KEYS")
+                    .fails(37, "deduplicate key column list expected");
+            assertQuery(alterPrefix + "deduplicate UPSERT KEYS (;")
+                    .fails(39, "literal expected");
+            assertQuery(alterPrefix + "deduplicate UPSERT KEYS (a)")
+                    .fails(39, "deduplicate key column not found ");
+            assertQuery(alterPrefix + "deduplicate UPSERT KEYS (s)")
+                    .fails(39, "deduplicate key list must include dedicated timestamp column");
+            assertQuery(alterPrefix + "deduplicate KEYS (s);")
+                    .fails(26, "expected 'upsert' or 'skip'");
+            assertQuery(alterPrefix + "deduplicate UPSERT (s);")
+                    .fails(33, "expected 'keys'");
+            assertQuery(alterPrefix + "deduplicate UPSERT KEYS")
+                    .fails(37, "column list expected");
+        });
+    }
+
+    @Test
+    public void testCreateTableAsSelectDedupSkip() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE x AS (
+                        SELECT timestamp_sequence('2024-01-01', 1_000_000) ts, 'a'::SYMBOL sym, x v FROM long_sequence(3)
+                    ) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP SKIP KEYS(ts, sym)
+                    """);
+            drainWalQueue();
+            assertDedupMode("x", true, TableUtils.DEDUP_MODE_SKIP);
+
+            execute("INSERT INTO x VALUES ('2024-01-01T00:00:01.000000Z', 'a', 10), ('2024-01-01T00:00:01.000000Z', 'b', 11)");
+            drainWalQueue();
+            assertQuery("SELECT * FROM x ORDER BY v")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            ts\tsym\tv
+                            2024-01-01T00:00:00.000000Z\ta\t1
+                            2024-01-01T00:00:01.000000Z\ta\t2
+                            2024-01-01T00:00:02.000000Z\ta\t3
+                            2024-01-01T00:00:01.000000Z\tb\t11
+                            """);
+        });
+    }
+
+    @Test
+    public void testCreateTableDedupSkip() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, sym SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP SKIP KEYS(ts, sym)");
+            assertDedupMode("x", true, TableUtils.DEDUP_MODE_SKIP);
+            try (TableWriter writer = getWriter("x")) {
+                Assert.assertTrue(writer.getMetadata().isDedupKey(0));
+                Assert.assertTrue(writer.getMetadata().isDedupKey(1));
+                Assert.assertFalse(writer.getMetadata().isDedupKey(2));
+            }
+            assertShowCreateTable("x", "\nDEDUP SKIP KEYS(ts,sym)");
+            assertQuery("SELECT table_name, dedup FROM tables() WHERE table_name = 'x'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            table_name\tdedup
+                            x\ttrue
+                            """);
+
+            // a table created without dedup has the default mode
+            execute("CREATE TABLE y (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            assertDedupMode("y", false, TableUtils.DEDUP_MODE_UPSERT);
+        });
+    }
+
+    @Test
+    public void testCreateTableLikeCopiesDedupMode() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, sym SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP SKIP KEYS(ts, sym)");
+            execute("CREATE TABLE y (LIKE x)");
+            assertDedupMode("y", true, TableUtils.DEDUP_MODE_SKIP);
+            assertShowCreateTable("y", "\nDEDUP SKIP KEYS(ts,sym)");
+
+            execute("CREATE TABLE u (ts TIMESTAMP, sym SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, sym)");
+            execute("CREATE TABLE z (LIKE u)");
+            assertDedupMode("z", true, TableUtils.DEDUP_MODE_UPSERT);
         });
     }
 
@@ -168,49 +252,28 @@ public class CreateTableDedupTest extends AbstractCairoTest {
     public void testCreateTableSetTypeSqlSyntaxErrors() throws Exception {
         assertMemoryLeak(ff, () -> {
             String createPrefix = "create table a (ts timestamp, i int, s symbol, l long, str string)";
-            assertException(
-                    createPrefix + " timestamp(ts) partition by day bypass wal deduplicate UPSERT KEYS(l);",
-                    121,
-                    "deduplication is possible only on WAL tables"
-            );
-            assertException(
-                    createPrefix + " timestamp(ts) partition by day wal deduplicate UPSERT KEYS (;",
-                    127,
-                    "literal expected"
-            );
-            assertException(
-                    createPrefix + " timestamp(ts) partition by day wal deduplicate UPSERT KEYS (a);",
-                    127,
-                    "deduplicate key column not found [column=a]"
-            );
-            assertException(
-                    createPrefix + " timestamp(ts) partition by day wal deduplicate UPSERT KEYS (s);",
-                    127,
-                    "deduplicate key list must include dedicated timestamp column"
-            );
-            assertException(
-                    createPrefix + " timestamp(ts) partition by day wal deduplicate KEYS (s);",
-                    114,
-                    "expected 'upsert'"
-            );
-            assertException(
-                    createPrefix + " timestamp(ts) partition by day wal deduplicate UPSERT (s);",
-                    121,
-                    "expected 'keys'"
-            );
-            assertException(
-                    createPrefix + " timestamp(ts) partition by day wal deduplicate UPSERT KEYS",
-                    125,
-                    "column list expected"
-            );
+            assertQuery(createPrefix + " timestamp(ts) partition by day bypass wal deduplicate UPSERT KEYS(l);")
+                    .fails(121, "deduplication is possible only on WAL tables");
+            assertQuery(createPrefix + " timestamp(ts) partition by day wal deduplicate UPSERT KEYS (;")
+                    .fails(127, "literal expected");
+            assertQuery(createPrefix + " timestamp(ts) partition by day wal deduplicate UPSERT KEYS (a);")
+                    .fails(127, "deduplicate key column not found [column=a]");
+            assertQuery(createPrefix + " timestamp(ts) partition by day wal deduplicate UPSERT KEYS (s);")
+                    .fails(127, "deduplicate key list must include dedicated timestamp column");
+            assertQuery(createPrefix + " timestamp(ts) partition by day wal deduplicate KEYS (s);")
+                    .fails(114, "expected 'upsert' or 'skip'");
+            assertQuery(createPrefix + " timestamp(ts) partition by day wal deduplicate UPSERT (s);")
+                    .fails(121, "expected 'keys'");
+            assertQuery(createPrefix + " timestamp(ts) partition by day wal deduplicate UPSERT KEYS")
+                    .fails(125, "column list expected");
         });
     }
 
     @Test
     public void testCreateTableWithArrayDedupKey() throws Exception {
-        assertMemoryLeak(() -> assertException("CREATE TABLE x (ts TIMESTAMP, arr DOUBLE[])" +
-                        " TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, arr)",
-                101, "dedup key columns cannot include ARRAY [column=arr, type=DOUBLE[]]"));
+        assertMemoryLeak(() -> assertQuery("CREATE TABLE x (ts TIMESTAMP, arr DOUBLE[])" +
+                " TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, arr)")
+                .fails(101, "dedup key columns cannot include ARRAY [column=arr, type=DOUBLE[]]"));
     }
 
     @Test
@@ -226,25 +289,25 @@ public class CreateTableDedupTest extends AbstractCairoTest {
             try (TableWriter writer = getWriter(tableName)) {
                 Assert.assertTrue(writer.getMetadata().isDedupKey(1));
             }
-            assertSql(
-                    """
+            assertQuery("SHOW COLUMNS FROM '" + tableName + '\'')
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
                             column\ttype\tindexed\tindexBlockCapacity\tsymbolCached\tsymbolCapacity\tsymbolTableSize\tdesignated\tupsertKey\tindexType\tindexInclude
                             Status\tSYMBOL\tfalse\t256\ttrue\t16\t0\tfalse\tfalse\t\t
                             Reported time\tTIMESTAMP\tfalse\t0\tfalse\t0\t0\ttrue\ttrue\t\t
-                            """,
-                    "SHOW COLUMNS FROM '" + tableName + '\''
-            );
+                            """);
             execute("alter table '" + tableName + "' DEDUP DISABLE;");
             execute("alter table '" + tableName + "' DEDUP ENABLE UPSERT KEYS(\"Reported time\");");
             drainWalQueue();
-            assertSql(
-                    """
+            assertQuery("SHOW COLUMNS FROM '" + tableName + '\'')
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
                             column\ttype\tindexed\tindexBlockCapacity\tsymbolCached\tsymbolCapacity\tsymbolTableSize\tdesignated\tupsertKey\tindexType\tindexInclude
                             Status\tSYMBOL\tfalse\t256\ttrue\t16\t0\tfalse\tfalse\t\t
                             Reported time\tTIMESTAMP\tfalse\t0\tfalse\t0\t0\ttrue\ttrue\t\t
-                            """,
-                    "SHOW COLUMNS FROM '" + tableName + '\''
-            );
+                            """);
         });
     }
 
@@ -264,10 +327,11 @@ public class CreateTableDedupTest extends AbstractCairoTest {
             execute("insert into " + tableName + " values ('2024-01-01T00:00:00', 100.00m, 'duplicate1')");
             drainWalQueue();
 
-            assertSql(
-                    "count\n1\n",
-                    "SELECT count(*) FROM " + tableName
-            );
+            assertQuery("SELECT count(*) FROM " + tableName)
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("count\n1\n");
 
             // Disable deduplication
             execute("ALTER table " + tableName + " dedup disable");
@@ -278,10 +342,11 @@ public class CreateTableDedupTest extends AbstractCairoTest {
             execute("insert into " + tableName + " values ('2024-01-01T00:00:00', 100.00m, 'duplicate3')");
             drainWalQueue();
 
-            assertSql(
-                    "count\n3\n",
-                    "SELECT count(*) FROM " + tableName
-            );
+            assertQuery("SELECT count(*) FROM " + tableName)
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("count\n3\n");
 
             // Re-enable deduplication with decimal key
             execute("ALTER table " + tableName + " dedup enable UPSERT KEYS(ts, amount)");
@@ -292,16 +357,16 @@ public class CreateTableDedupTest extends AbstractCairoTest {
             execute("insert into " + tableName + " values ('2024-01-01T00:00:00', 200.00m, 'new2')");
             drainWalQueue();
 
-            assertSql(
-                    """
+            assertQuery("SELECT * FROM " + tableName + " ORDER BY amount, description")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
                             ts\tamount\tdescription
                             2024-01-01T00:00:00.000000Z\t100.00\tduplicate1
                             2024-01-01T00:00:00.000000Z\t100.00\tduplicate2
                             2024-01-01T00:00:00.000000Z\t100.00\tduplicate3
                             2024-01-01T00:00:00.000000Z\t200.00\tnew2
-                            """,
-                    "SELECT * FROM " + tableName + " ORDER BY amount, description"
-            );
+                            """);
         });
     }
 
@@ -324,15 +389,15 @@ public class CreateTableDedupTest extends AbstractCairoTest {
             drainWalQueue();
 
             // Should have 3 unique measurement values
-            assertSql(
-                    """
+            assertQuery("SELECT * FROM " + tableName + " ORDER BY measurement")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
                             ts\tmeasurement\tsensor_id
                             2024-01-01T00:00:00.000000Z\t123456789012345.123456789012344\t4
                             2024-01-01T00:00:00.000000Z\t123456789012345.123456789012345\t2
                             2024-01-01T00:00:00.000000Z\t123456789012345.123456789012346\t3
-                            """,
-                    "SELECT * FROM " + tableName + " ORDER BY measurement"
-            );
+                            """);
         });
     }
 
@@ -356,15 +421,15 @@ public class CreateTableDedupTest extends AbstractCairoTest {
             drainWalQueue();
 
             // Should have 3 unique combinations
-            assertSql(
-                    """
+            assertQuery("SELECT * FROM " + tableName + " ORDER BY symbol, price")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
                             ts\tsymbol\tprice\tvolume\tactive
                             2024-01-01T00:00:00.000000Z\tAAPL\t150.50\t2000\tfalse
                             2024-01-01T00:00:00.000000Z\tAAPL\t150.51\t3000\ttrue
                             2024-01-01T00:00:00.000000Z\tGOOGL\t150.50\t5000\tfalse
-                            """,
-                    "SELECT * FROM " + tableName + " ORDER BY symbol, price"
-            );
+                            """);
         });
     }
 
@@ -399,16 +464,16 @@ public class CreateTableDedupTest extends AbstractCairoTest {
             drainWalQueue();
 
             // Should have 4 rows (unique combinations of dedup keys)
-            assertSql(
-                    """
+            assertQuery("SELECT * FROM " + tableName + " ORDER BY price, tax, discount")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
                             ts\tprice\ttax\tdiscount\tnotes
                             2024-01-01T00:00:00.000000Z\t100.00\t8.250\t5.00\tthird
                             2024-01-01T00:00:00.000000Z\t100.00\t8.250\t5.01\tdifferent discount
                             2024-01-01T00:00:00.000000Z\t100.00\t8.251\t5.00\tdifferent tax
                             2024-01-01T00:00:00.000000Z\t100.01\t8.250\t5.00\tdifferent price
-                            """,
-                    "SELECT * FROM " + tableName + " ORDER BY price, tax, discount"
-            );
+                            """);
         });
     }
 
@@ -439,14 +504,14 @@ public class CreateTableDedupTest extends AbstractCairoTest {
             drainWalQueue();
 
             // Should have only 2 rows (one for each unique ts+price combination)
-            assertSql(
-                    """
+            assertQuery("SELECT * FROM " + tableName + " ORDER BY price")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
                             ts\tprice\tquantity
                             2024-01-01T00:00:00.000000Z\t99.99\t30
                             2024-01-01T00:00:00.000000Z\t100.00\t40
-                            """,
-                    "SELECT * FROM " + tableName + " ORDER BY price"
-            );
+                            """);
         });
     }
 
@@ -470,15 +535,15 @@ public class CreateTableDedupTest extends AbstractCairoTest {
             drainWalQueue();
 
             // Nulls should be treated as distinct values for deduplication
-            assertSql(
-                    """
+            assertQuery("SELECT * FROM " + tableName + " ORDER BY price")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
                             ts\tprice\tnotes
                             2024-01-01T00:00:00.000000Z\t\tnull price 2
                             2024-01-01T00:00:00.000000Z\t0.00\tzero price
                             2024-01-01T00:00:00.000000Z\t99.99\tduplicate
-                            """,
-                    "SELECT * FROM " + tableName + " ORDER BY price"
-            );
+                            """);
         });
     }
 
@@ -498,6 +563,104 @@ public class CreateTableDedupTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDedupModeIgnoredOnLegacyMetaFormat() throws Exception {
+        // _meta files written before the dedup mode field existed do not carry it. The minor format
+        // version gates the field, so the bytes at its offset are ignored for such files.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, sym SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP SKIP KEYS(ts, sym)");
+            assertDedupMode("x", true, TableUtils.DEDUP_MODE_SKIP);
+
+            engine.releaseAllWriters();
+            engine.releaseAllReaders();
+            final TableToken token = engine.verifyTableName("x");
+            try (
+                    MemoryMARW mem = Vm.getCMARWInstance();
+                    Path path = new Path()
+            ) {
+                path.of(configuration.getDbRoot()).concat(token).concat(TableUtils.META_FILE_NAME);
+                mem.smallFile(configuration.getFilesFacade(), path.$(), MemoryTag.MMAP_DEFAULT);
+                Assert.assertEquals(TableUtils.DEDUP_MODE_SKIP, mem.getInt(TableUtils.META_OFFSET_DEDUP_MODE));
+                // older versions do not write a minor format version that is recognised as current
+                mem.putInt(TableUtils.META_OFFSET_META_FORMAT_MINOR_VERSION, 0);
+            }
+            reloadMetadataCache();
+
+            assertDedupMode("x", true, TableUtils.DEDUP_MODE_UPSERT);
+        });
+    }
+
+    @Test
+    public void testDedupModePreservedByOtherAlterations() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, sym SYMBOL, v LONG, w INT) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP SKIP KEYS(ts, sym)");
+            execute("INSERT INTO x VALUES ('2024-01-01T00:00:00.000000Z', 'a', 1, 1)");
+            // each of these rewrites the _meta file
+            execute("ALTER TABLE x ADD COLUMN z DOUBLE");
+            execute("ALTER TABLE x RENAME COLUMN v TO v2");
+            execute("ALTER TABLE x DROP COLUMN w");
+            execute("ALTER TABLE x ALTER COLUMN z TYPE FLOAT");
+            execute("ALTER TABLE x SET TTL 2 YEARS");
+            execute("ALTER TABLE x SET PARAM maxUncommittedRows = 1000");
+            execute("ALTER TABLE x ALTER COLUMN sym ADD INDEX");
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("x")));
+            assertDedupMode("x", true, TableUtils.DEDUP_MODE_SKIP);
+
+            execute("INSERT INTO x(ts, sym, v2) VALUES ('2024-01-01T00:00:00.000000Z', 'a', 2)");
+            drainWalQueue();
+            assertQuery("SELECT ts, sym, v2 FROM x")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tsym\tv2
+                            2024-01-01T00:00:00.000000Z\ta\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testDedupModeSurvivesMetadataReload() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, sym SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP SKIP KEYS(ts, sym)");
+            execute("CREATE TABLE y (ts TIMESTAMP, sym SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, sym)");
+            execute("ALTER TABLE y DEDUP ENABLE SKIP KEYS(ts)");
+            drainWalQueue();
+
+            engine.releaseAllWriters();
+            engine.releaseAllReaders();
+            reloadMetadataCache();
+
+            assertDedupMode("x", true, TableUtils.DEDUP_MODE_SKIP);
+            assertDedupMode("y", true, TableUtils.DEDUP_MODE_SKIP);
+            assertShowCreateTable("y", "\nDEDUP SKIP KEYS(ts)");
+        });
+    }
+
+    @Test
+    public void testDedupSkipSyntaxErrors() throws Exception {
+        assertMemoryLeak(() -> {
+            String createPrefix = "create table a (ts timestamp, i int, s symbol) timestamp(ts) partition by day";
+            assertQuery(createPrefix + " bypass wal dedup skip keys(ts);")
+                    .fails(95, "deduplication is possible only on WAL tables");
+            assertQuery(createPrefix + " wal dedup skipped keys(ts);")
+                    .fails(88, "expected 'upsert' or 'skip'");
+            assertQuery(createPrefix + " wal dedup skip (ts);")
+                    .fails(93, "expected 'keys'");
+            assertQuery(createPrefix + " wal dedup skip keys(s);")
+                    .fails(98, "deduplicate key list must include dedicated timestamp column");
+
+            execute(createPrefix + " wal");
+            assertQuery("alter table a dedup enable skipped keys(ts)")
+                    .fails(27, "expected 'upsert' or 'skip'");
+            assertQuery("alter table a dedup skip (ts)")
+                    .fails(25, "expected 'keys'");
+            assertQuery("alter table a dedup enable skip keys(s)")
+                    .fails(37, "deduplicate key list must include dedicated timestamp column");
+        });
+    }
+
+    @Test
     public void testDedupSyntaxError() throws Exception {
         String tableName = testName.getMethodName();
         assertMemoryLeak(() -> {
@@ -506,8 +669,10 @@ public class CreateTableDedupTest extends AbstractCairoTest {
                             " (ts TIMESTAMP, x long, s symbol) timestamp(ts)" +
                             " PARTITION BY DAY WAL"
             );
-            assertException("ALTER table " + tableName + " dedup UPSERT KEYS(ts,", 54, "')' expected");
-            assertException("ALTER table " + tableName + " dedup UPSERT KEYS(ts,s", 55, "')' expected");
+            assertQuery("ALTER table " + tableName + " dedup UPSERT KEYS(ts,")
+                    .fails(54, "')' expected");
+            assertQuery("ALTER table " + tableName + " dedup UPSERT KEYS(ts,s")
+                    .fails(55, "')' expected");
         });
     }
 
@@ -527,16 +692,16 @@ public class CreateTableDedupTest extends AbstractCairoTest {
                 Assert.assertTrue(writer.getMetadata().isDedupKey(3));
             }
 
-            assertSql(
-                    """
+            assertQuery("SHOW COLUMNS FROM " + tableName)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
                             column\ttype\tindexed\tindexBlockCapacity\tsymbolCached\tsymbolCapacity\tsymbolTableSize\tdesignated\tupsertKey\tindexType\tindexInclude
                             ts\tTIMESTAMP\tfalse\t0\tfalse\t0\t0\ttrue\ttrue\t\t
                             x\tLONG\tfalse\t0\tfalse\t0\t0\tfalse\tfalse\t\t
                             s\tSYMBOL\tfalse\t256\ttrue\t128\t0\tfalse\ttrue\t\t
                             i\tINT\tfalse\t0\tfalse\t0\t0\tfalse\ttrue\t\t
-                            """,
-                    "SHOW COLUMNS FROM " + tableName
-            );
+                            """);
         });
     }
 
@@ -588,15 +753,15 @@ public class CreateTableDedupTest extends AbstractCairoTest {
                 Assert.assertTrue(writer.getMetadata().isDedupKey(2));
             }
 
-            assertSql(
-                    """
+            assertQuery("SHOW COLUMNS FROM " + tableName)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
                             column\ttype\tindexed\tindexBlockCapacity\tsymbolCached\tsymbolCapacity\tsymbolTableSize\tdesignated\tupsertKey\tindexType\tindexInclude
                             ts\tTIMESTAMP\tfalse\t0\tfalse\t0\t0\ttrue\ttrue\t\t
                             x\tLONG\tfalse\t0\tfalse\t0\t0\tfalse\tfalse\t\t
                             s\tSYMBOL\tfalse\t256\ttrue\t128\t0\tfalse\ttrue\t\t
-                            """,
-                    "SHOW COLUMNS FROM " + tableName
-            );
+                            """);
 
             execute("ALTER table " + tableName + " dedup disable");
             drainWalQueue();
@@ -608,15 +773,15 @@ public class CreateTableDedupTest extends AbstractCairoTest {
                 Assert.assertFalse(writer.getMetadata().isDedupKey(2));
             }
 
-            assertSql(
-                    """
+            assertQuery("SHOW COLUMNS FROM " + tableName)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
                             column\ttype\tindexed\tindexBlockCapacity\tsymbolCached\tsymbolCapacity\tsymbolTableSize\tdesignated\tupsertKey\tindexType\tindexInclude
                             ts\tTIMESTAMP\tfalse\t0\tfalse\t0\t0\ttrue\tfalse\t\t
                             x\tLONG\tfalse\t0\tfalse\t0\t0\tfalse\tfalse\t\t
                             s\tSYMBOL\tfalse\t256\ttrue\t128\t0\tfalse\tfalse\t\t
-                            """,
-                    "SHOW COLUMNS FROM " + tableName
-            );
+                            """);
 
             execute("ALTER table " + tableName + " dedup UPSERT KEYS(ts)");
             drainWalQueue();
@@ -628,15 +793,15 @@ public class CreateTableDedupTest extends AbstractCairoTest {
                 Assert.assertFalse(writer.getMetadata().isDedupKey(2));
             }
 
-            assertSql(
-                    """
+            assertQuery("SHOW COLUMNS FROM " + tableName)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
                             column\ttype\tindexed\tindexBlockCapacity\tsymbolCached\tsymbolCapacity\tsymbolTableSize\tdesignated\tupsertKey\tindexType\tindexInclude
                             ts\tTIMESTAMP\tfalse\t0\tfalse\t0\t0\ttrue\ttrue\t\t
                             x\tLONG\tfalse\t0\tfalse\t0\t0\tfalse\tfalse\t\t
                             s\tSYMBOL\tfalse\t256\ttrue\t128\t0\tfalse\tfalse\t\t
-                            """,
-                    "SHOW COLUMNS FROM " + tableName
-            );
+                            """);
 
             execute("ALTER table " + tableName + " dedup disable");
             execute("ALTER table " + tableName + " drop column x");
@@ -650,22 +815,19 @@ public class CreateTableDedupTest extends AbstractCairoTest {
                 Assert.assertTrue(writer.getMetadata().isDedupKey(2));
             }
 
-            assertSql(
-                    """
+            assertQuery("SHOW COLUMNS FROM " + tableName)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
                             column\ttype\tindexed\tindexBlockCapacity\tsymbolCached\tsymbolCapacity\tsymbolTableSize\tdesignated\tupsertKey\tindexType\tindexInclude
                             ts\tTIMESTAMP\tfalse\t0\tfalse\t0\t0\ttrue\ttrue\t\t
                             s\tSYMBOL\tfalse\t256\ttrue\t128\t0\tfalse\ttrue\t\t
-                            """,
-                    "SHOW COLUMNS FROM " + tableName
-            );
+                            """);
 
             execute("ALTER table " + tableName + " dedup disable");
             execute("ALTER table " + tableName + " drop column s");
-            assertException(
-                    "ALTER table " + tableName + " dedup UPSERT KEYS(ts,s)",
-                    57,
-                    "deduplicate key column not found [column=s]"
-            );
+            assertQuery("ALTER table " + tableName + " dedup UPSERT KEYS(ts,s)")
+                    .fails(57, "deduplicate key column not found [column=s]");
             drainWalQueue();
 
             try (TableWriter writer = getWriter(tableName)) {
@@ -685,50 +847,50 @@ public class CreateTableDedupTest extends AbstractCairoTest {
                         " (ts TIMESTAMP, x long, s symbol) timestamp(ts)" +
                         " PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts,s)"
         );
-        assertSql(
-                """
+        assertQuery("select table_name, dedup from tables() where table_name ='" + tableName + "'")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("""
                         table_name\tdedup
                         testEnableDedup\ttrue
-                        """,
-                "select table_name, dedup from tables() where table_name ='" + tableName + "'"
-        );
-        assertSql(
-                """
+                        """);
+        assertQuery("show columns from '" + tableName + "'")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("""
                         column\ttype\tindexed\tindexBlockCapacity\tsymbolCached\tsymbolCapacity\tsymbolTableSize\tdesignated\tupsertKey\tindexType\tindexInclude
                         ts\tTIMESTAMP\tfalse\t0\tfalse\t0\t0\ttrue\ttrue\t\t
                         x\tLONG\tfalse\t0\tfalse\t0\t0\tfalse\tfalse\t\t
                         s\tSYMBOL\tfalse\t256\ttrue\t128\t0\tfalse\ttrue\t\t
-                        """,
-                "show columns from '" + tableName + "'"
-        );
+                        """);
         execute("alter table " + tableName + " dedup disable");
         drainWalQueue();
-        assertSql(
-                """
+        assertQuery("select table_name, dedup from tables() where table_name ='" + tableName + "'")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("""
                         table_name\tdedup
                         testEnableDedup\tfalse
-                        """,
-                "select table_name, dedup from tables() where table_name ='" + tableName + "'"
-        );
+                        """);
 
         execute("alter table " + tableName + " dedup enable upsert keys(ts)");
         drainWalQueue();
-        assertSql(
-                """
+        assertQuery("select table_name, dedup from tables() where table_name ='" + tableName + "'")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("""
                         table_name\tdedup
                         testEnableDedup\ttrue
-                        """,
-                "select table_name, dedup from tables() where table_name ='" + tableName + "'"
-        );
-        assertSql(
-                """
+                        """);
+        assertQuery("show columns from '" + tableName + "'")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("""
                         column\ttype\tindexed\tindexBlockCapacity\tsymbolCached\tsymbolCapacity\tsymbolTableSize\tdesignated\tupsertKey\tindexType\tindexInclude
                         ts\tTIMESTAMP\tfalse\t0\tfalse\t0\t0\ttrue\ttrue\t\t
                         x\tLONG\tfalse\t0\tfalse\t0\t0\tfalse\tfalse\t\t
                         s\tSYMBOL\tfalse\t256\ttrue\t128\t0\tfalse\tfalse\t\t
-                        """,
-                "show columns from '" + tableName + "'"
-        );
+                        """);
     }
 
     @Test
@@ -750,7 +912,7 @@ public class CreateTableDedupTest extends AbstractCairoTest {
                 try (TableWriterAPI tw2 = engine.getTableWriterAPI(tableToken, "test")) {
 
                     AlterOperationBuilder setDedupAlterBuilder = new AlterOperationBuilder()
-                            .ofDedupEnable(1, tableToken);
+                            .ofDedupEnable(1, tableToken, TableUtils.DEDUP_MODE_UPSERT);
                     setDedupAlterBuilder.setDedupKeyFlag(1);
                     AlterOperation ao = setDedupAlterBuilder.build();
                     ao.withContext(new SqlExecutionContextImpl(engine, 1).with(AllowAllSecurityContext.INSTANCE));
@@ -800,7 +962,7 @@ public class CreateTableDedupTest extends AbstractCairoTest {
                 LongList columnIndexes = new LongList();
                 columnIndexes.add(-1);
                 try {
-                    tw.enableDeduplicationWithUpsertKeys(columnIndexes);
+                    tw.enableDeduplication(columnIndexes, TableUtils.DEDUP_MODE_UPSERT);
                     Assert.assertFalse(tw.isDeduplicationEnabled());
                 } catch (CairoException e) {
                     TestUtils.assertContains(e.getFlyweightMessage(), "Invalid column index to make a dedup key");
@@ -809,7 +971,7 @@ public class CreateTableDedupTest extends AbstractCairoTest {
                 columnIndexes.clear();
                 columnIndexes.add(0);
                 try {
-                    tw.enableDeduplicationWithUpsertKeys(columnIndexes);
+                    tw.enableDeduplication(columnIndexes, TableUtils.DEDUP_MODE_UPSERT);
                     Assert.assertFalse(tw.isDeduplicationEnabled());
                 } catch (CairoException e) {
                     TestUtils.assertContains(e.getFlyweightMessage(), "Unsupported column type used as deduplicate key");
@@ -821,12 +983,126 @@ public class CreateTableDedupTest extends AbstractCairoTest {
                 LongList columnIndexes = new LongList();
                 columnIndexes.add(1);
                 try {
-                    tw.enableDeduplicationWithUpsertKeys(columnIndexes);
+                    tw.enableDeduplication(columnIndexes, TableUtils.DEDUP_MODE_UPSERT);
                     Assert.assertFalse(tw.isDeduplicationEnabled());
                 } catch (CairoException e) {
                     TestUtils.assertContains(e.getFlyweightMessage(), "Invalid column index to make a dedup key");
                 }
             }
         });
+    }
+
+    @Test
+    public void testEnableDedupInvalidModeFails() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken tableToken = engine.verifyTableName("x");
+            try (TableWriterAPI writer = engine.getTableWriterAPI(tableToken, "test")) {
+                // an operation with a mode this version does not know, e.g. a corrupt or a newer payload
+                final AlterOperationBuilder builder = new AlterOperationBuilder().ofDedupEnable(1, tableToken, 7);
+                builder.setDedupKeyFlag(0);
+                final AlterOperation ao = builder.build();
+                ao.withContext(new SqlExecutionContextImpl(engine, 1).with(AllowAllSecurityContext.INSTANCE));
+                ao.withSqlStatement("ALTER TABLE x DEDUP ENABLE UNKNOWN KEYS(ts)");
+                try {
+                    writer.apply(ao, true);
+                    Assert.fail();
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "invalid dedup mode [table=x, mode=7]");
+                }
+
+                // a payload with the mode but without the dedup keys
+                final AlterOperation noKeys = new AlterOperationBuilder()
+                        .ofDedupEnable(1, tableToken, TableUtils.DEDUP_MODE_SKIP)
+                        .build();
+                noKeys.withContext(new SqlExecutionContextImpl(engine, 1).with(AllowAllSecurityContext.INSTANCE));
+                noKeys.withSqlStatement("ALTER TABLE x DEDUP ENABLE SKIP KEYS()");
+                try {
+                    writer.apply(noKeys, true);
+                    Assert.fail();
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "invalid dedup enable statement, no dedup keys [table=x]");
+                }
+            }
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("x")));
+            assertDedupMode("x", false, TableUtils.DEDUP_MODE_UPSERT);
+        });
+    }
+
+    @Test
+    public void testRenameTablePreservesDedupMode() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, sym SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP SKIP KEYS(ts, sym)");
+            execute("CREATE TABLE u (ts TIMESTAMP, sym SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts)");
+            execute("INSERT INTO x VALUES ('2024-01-01T00:00:00.000000Z', 'a', 1)");
+            drainWalQueue();
+
+            execute("RENAME TABLE x TO y");
+            execute("RENAME TABLE u TO w");
+            // MetadataCache.renameTable() copies the cached entry; nothing re-hydrates it when the rename applies
+            assertShowCreateTable("y", "\nDEDUP SKIP KEYS(ts,sym)");
+            assertShowCreateTable("w", "\nDEDUP UPSERT KEYS(ts)");
+
+            drainWalQueue();
+            assertDedupMode("y", true, TableUtils.DEDUP_MODE_SKIP);
+            assertDedupMode("w", true, TableUtils.DEDUP_MODE_UPSERT);
+            assertShowCreateTable("y", "\nDEDUP SKIP KEYS(ts,sym)");
+            assertShowCreateTable("w", "\nDEDUP UPSERT KEYS(ts)");
+
+            // the renamed table keeps the stored row on a duplicate key
+            execute("INSERT INTO y VALUES ('2024-01-01T00:00:00.000000Z', 'a', 2)");
+            drainWalQueue();
+            assertQuery("SELECT * FROM y")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tsym\tv
+                            2024-01-01T00:00:00.000000Z\ta\t1
+                            """);
+
+            engine.releaseAllWriters();
+            engine.releaseAllReaders();
+            reloadMetadataCache();
+            assertDedupMode("y", true, TableUtils.DEDUP_MODE_SKIP);
+            assertShowCreateTable("y", "\nDEDUP SKIP KEYS(ts,sym)");
+        });
+    }
+
+    private static void reloadMetadataCache() {
+        try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
+            metadataRW.clearCache();
+        }
+        engine.getMetadataCache().onStartupAsyncHydrator();
+    }
+
+    private void assertDedupMode(String tableName, boolean expectedDedup, int expectedMode) {
+        final TableToken tableToken = engine.verifyTableName(tableName);
+        try (TableWriter writer = getWriter(tableToken)) {
+            Assert.assertEquals(expectedDedup, writer.isDeduplicationEnabled());
+            Assert.assertEquals(expectedMode, writer.getMetadata().getDedupMode());
+        }
+        try (TableReader reader = getReader(tableToken)) {
+            Assert.assertEquals(expectedMode, reader.getMetadata().getDedupMode());
+        }
+        try (MetadataCacheReader metadataRO = engine.getMetadataCache().readLock()) {
+            final CairoTable table = metadataRO.getTable(tableToken);
+            Assert.assertNotNull(table);
+            Assert.assertEquals(expectedDedup, table.hasDedup());
+            Assert.assertEquals(expectedMode, table.getDedupMode());
+        }
+    }
+
+    private void assertShowCreateTable(String tableName, String dedupClause) throws Exception {
+        assertQuery("SHOW CREATE TABLE " + tableName)
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("ddl\n" +
+                        "CREATE TABLE '" + tableName + "' ( \n" +
+                        "\tts TIMESTAMP,\n" +
+                        "\tsym SYMBOL,\n" +
+                        "\tv LONG\n" +
+                        ") timestamp(ts) PARTITION BY DAY" + dedupClause + ";\n");
     }
 }

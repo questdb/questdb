@@ -49,10 +49,12 @@ import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.WindowExpression;
 import io.questdb.std.IntList;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * ntile(n) window function.
@@ -111,13 +113,18 @@ public class NtileFunctionFactory extends AbstractWindowFunctionFactory {
         int bucketCount = (int) bucketCountLong;
 
         if (windowContext.getPartitionByRecord() != null) {
+            // Lazy: reopen() allocates the backing after setMemoryTracker() binds
+            // the per-query tracker, keeping malloc/free on the per-query counter.
             Map map = MapFactory.createUnorderedMap(
                     configuration,
                     windowContext.getPartitionByKeyTypes(),
-                    NTILE_COLUMN_TYPES
+                    NTILE_COLUMN_TYPES,
+                    false,
+                    false
             );
+            final Function result;
             try {
-                return new NtileOverPartitionFunction(
+                result = new NtileOverPartitionFunction(
                         bucketCount,
                         map,
                         windowContext.getPartitionByRecord(),
@@ -127,7 +134,10 @@ public class NtileFunctionFactory extends AbstractWindowFunctionFactory {
                 Misc.free(map);
                 throw t;
             }
+            Misc.freeObjList(args);
+            return result;
         } else {
+            Misc.freeObjList(args);
             return new NtileFunction(bucketCount);
         }
     }
@@ -273,6 +283,11 @@ public class NtileFunctionFactory extends AbstractWindowFunctionFactory {
         }
 
         @Override
+        public void cursorClosed() {
+            Function.cursorClosed(partitionByRecord.getFunctions());
+        }
+
+        @Override
         public String getName() {
             return NAME;
         }
@@ -285,6 +300,11 @@ public class NtileFunctionFactory extends AbstractWindowFunctionFactory {
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             super.init(symbolTableSource, executionContext);
+            Function.init(partitionByRecord.getFunctions(), symbolTableSource, executionContext, null);
+        }
+
+        @Override
+        public void initPartitionBy(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             Function.init(partitionByRecord.getFunctions(), symbolTableSource, executionContext, null);
         }
 
@@ -348,6 +368,13 @@ public class NtileFunctionFactory extends AbstractWindowFunctionFactory {
         @Override
         public void setColumnIndex(int columnIndex) {
             this.columnIndex = columnIndex;
+        }
+
+        @Override
+        public void setMemoryTracker(@Nullable MemoryTracker tracker) {
+            if (map != null) {
+                map.setMemoryTracker(tracker);
+            }
         }
 
         @Override

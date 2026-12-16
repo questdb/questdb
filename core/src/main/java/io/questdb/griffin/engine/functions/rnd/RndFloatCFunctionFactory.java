@@ -34,6 +34,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.FloatFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 
@@ -50,6 +51,7 @@ public class RndFloatCFunctionFactory implements FunctionFactory {
         if (nanRate < 0) {
             throw SqlException.$(argPositions.getQuick(0), "invalid NaN rate");
         }
+        Misc.freeObjList(args);
         return new RndFunction(nanRate);
     }
 

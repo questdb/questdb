@@ -24,6 +24,8 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.cairo.TableReader;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
@@ -32,6 +34,7 @@ import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.std.Rnd;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
@@ -56,6 +59,7 @@ public class CreateTableFuzzTest extends AbstractCairoTest {
     private final boolean useIndexCapacity = useIndex && rnd.nextBoolean();
     private final boolean usePartitionBy = rnd.nextBoolean();
     private final boolean useDedup = usePartitionBy && rnd.nextBoolean();
+    private final boolean isDedupSkipMode = useDedup && rnd.nextBoolean();
     private final boolean useSelectStar = rnd.nextBoolean();
     private final WrongNameChoice wrongName = WrongNameChoice.values()[rnd.nextInt(WrongNameChoice.values().length)];
     private String castCol = "str";
@@ -220,7 +224,7 @@ public class CreateTableFuzzTest extends AbstractCairoTest {
         });
     }
 
-    private static void createSourceTable() throws SqlException {
+    private static void createSourceTable() throws Exception {
         engine.execute("CREATE TABLE samba (ts TIMESTAMP, sym SYMBOL, str STRING)", sqlExecutionContext);
     }
 
@@ -261,6 +265,16 @@ public class CreateTableFuzzTest extends AbstractCairoTest {
         }
     }
 
+    private void assertDedupMode() {
+        // a table without dedup keys has the default mode, UPSERT
+        try (TableReader reader = getReader("tango")) {
+            Assert.assertEquals(
+                    isDedupSkipMode ? TableUtils.DEDUP_MODE_SKIP : TableUtils.DEDUP_MODE_UPSERT,
+                    reader.getMetadata().getDedupMode()
+            );
+        }
+    }
+
     private StringBuilder generateCreateTable(boolean asSelect) {
         StringBuilder ddl = new StringBuilder();
         ddl.append("CREATE TABLE ");
@@ -281,7 +295,7 @@ public class CreateTableFuzzTest extends AbstractCairoTest {
         ddl.append(wrongName == TIMESTAMP ? WRONG_NAME : rndCase("ts"))
                 .append(") PARTITION BY HOUR WAL");
         if (useDedup) {
-            ddl.append(" DEDUP UPSERT KEYS(");
+            ddl.append(isDedupSkipMode ? " DEDUP SKIP KEYS(" : " DEDUP UPSERT KEYS(");
             dedupPos = ddl.length();
             ddl.append(wrongName == DEDUP ? WRONG_NAME : rndCase("ts")).append(')');
         }
@@ -297,7 +311,7 @@ public class CreateTableFuzzTest extends AbstractCairoTest {
         return ddl.append("tango (LIKE ").append(rndCase("samba")).append(')');
     }
 
-    private void messWithSourceTable() throws SqlException {
+    private void messWithSourceTable() throws Exception {
         switch (columnChaos) {
             case DROP_STR:
                 engine.execute("ALTER TABLE samba DROP COLUMN str");
@@ -391,7 +405,7 @@ public class CreateTableFuzzTest extends AbstractCairoTest {
         }
     }
 
-    private void validateCreatedTableAsSelect(boolean afterMessing) throws SqlException {
+    private void validateCreatedTableAsSelect(boolean afterMessing) throws Exception {
         if (afterMessing) {
             validateCreatedTableAsSelectAfterMessing();
         } else {
@@ -399,7 +413,7 @@ public class CreateTableFuzzTest extends AbstractCairoTest {
         }
     }
 
-    private void validateCreatedTableAsSelectAfterMessing() throws SqlException {
+    private void validateCreatedTableAsSelectAfterMessing() throws Exception {
         StringBuilder b = new StringBuilder(
                 "column\ttype\tindexed\tindexBlockCapacity\tsymbolCached\tsymbolCapacity\tsymbolTableSize\tdesignated\tupsertKey\tindexType\tindexInclude\n");
         b.append(tsCol).append("\tTIMESTAMP\tfalse\t0\tfalse\t0\t0\t")
@@ -425,10 +439,14 @@ public class CreateTableFuzzTest extends AbstractCairoTest {
         if (addColumn && useSelectStar) {
             b.append("str_new\tSTRING\tfalse\t0\tfalse\t0\t0\tfalse\tfalse\t\t\n");
         }
-        assertSql(b, "show columns from tango");
+        assertQuery("show columns from tango")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns(b);
+        assertDedupMode();
     }
 
-    private void validateCreatedTableAsSelectBeforeMessing() throws SqlException {
+    private void validateCreatedTableAsSelectBeforeMessing() throws Exception {
         StringBuilder b = new StringBuilder(
                 "column\ttype\tindexed\tindexBlockCapacity\tsymbolCached\tsymbolCapacity\tsymbolTableSize\tdesignated\tupsertKey\tindexType\tindexInclude\n");
         b.append(tsCol).append("\tTIMESTAMP\tfalse\t0\tfalse\t0\t0\t")
@@ -441,19 +459,27 @@ public class CreateTableFuzzTest extends AbstractCairoTest {
                 .append(useCast).append("\t")
                 .append(useCastSymbolCapacity ? SYMBOL_CAPACITY : useCast ? defaultSymbolCapacity : 0)
                 .append("\t0\tfalse\tfalse\t\t\n");
-        assertSql(b, "show columns from tango");
+        assertQuery("show columns from tango")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns(b);
+        assertDedupMode();
     }
 
-    private void validateCreatedTableDirect() throws SqlException {
+    private void validateCreatedTableDirect() throws Exception {
         StringBuilder b = new StringBuilder(
                 "column\ttype\tindexed\tindexBlockCapacity\tsymbolCached\tsymbolCapacity\tsymbolTableSize\tdesignated\tupsertKey\tindexType\tindexInclude\n");
         b.append(tsCol).append("\tTIMESTAMP\tfalse\t0\tfalse\t0\t0\t")
                 .append(usePartitionBy).append('\t').append(useDedup).append("\t\t\n");
         b.append(strCol).append("\tSTRING\tfalse\t0\tfalse\t0\t0\tfalse\tfalse\t\t\n");
-        assertSql(b, "show columns from tango");
+        assertQuery("show columns from tango")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns(b);
+        assertDedupMode();
     }
 
-    private void validateCreatedTableLike(boolean afterMessing) throws SqlException {
+    private void validateCreatedTableLike(boolean afterMessing) throws Exception {
         boolean beforeMessing = !afterMessing;
         StringBuilder b = new StringBuilder(
                 "column\ttype\tindexed\tindexBlockCapacity\tsymbolCached\tsymbolCapacity\tsymbolTableSize\tdesignated\tupsertKey\tindexType\tindexInclude\n");
@@ -478,7 +504,10 @@ public class CreateTableFuzzTest extends AbstractCairoTest {
                 b.append("str_new\tSTRING\tfalse\t").append(defaultIndexCapacity).append("\tfalse\t0\t0\tfalse\tfalse\t\t\n");
             }
         }
-        assertSql(b, "show columns from tango");
+        assertQuery("show columns from tango")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns(b);
     }
 
     enum ColumnChaos {

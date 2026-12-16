@@ -66,7 +66,7 @@ public interface GroupByFunction extends Function, Mutable {
      * This method:
      * <ul>
      *     <li>runs without a preceding {@link #computeFirst(MapValue, Record, long)} invocation;</li>
-     *     <li>is not followed by {@link #merge(MapValue, MapValue)};</li>
+     *     <li>may be followed by {@link #merge(MapValue, MapValue)} in parallel execution;</li>
      *     <li>is used only when {@link #supportsBatchComputation()} returns {@code true}.</li>
      * </ul>
      *
@@ -85,10 +85,16 @@ public interface GroupByFunction extends Function, Mutable {
      * Performs the first aggregation within a group.
      * <p>
      * Row id is provided for aggregation functions that consider row order, such as first/last.
-     * The value is guaranteed to be growing between subsequent calls. In case of parallel GROUP BY,
-     * this means that all row ids of a later page frame are guaranteed to be greater than row ids
-     * of all previous page frames. {@link Record#getRowId()} shouldn't be used for this purpose
-     * since not all records implement it, and it's not guaranteed to be growing.
+     * A larger rowId always denotes a later row: all row ids of a later page frame are greater
+     * than the row ids of every earlier frame. However, the rowId is NOT guaranteed to grow
+     * between subsequent calls for the same group. In parallel GROUP BY a worker reduces page
+     * frames into its slot map in an order that depends on dynamic slot acquisition and work
+     * stealing, so a group can receive a higher-rowId frame's rows before a lower-rowId frame's
+     * rows. Order-sensitive aggregates (first/last and their not-null variants) must therefore
+     * pick the winning row by comparing the provided rowId against the stored one, never by
+     * relying on the order in which computeFirst/computeNext are called. {@link Record#getRowId()}
+     * shouldn't be used for this purpose since not all records implement it, and it's not
+     * guaranteed to be growing.
      *
      * @param mapValue map value holding the group
      * @param record   record holding the aggregated row
@@ -114,6 +120,12 @@ public interface GroupByFunction extends Function, Mutable {
      * {@link #setEmpty(MapValue)} (see {@link io.questdb.cairo.map.Map#setBatchEmptyValue}),
      * so overrides may safely skip the {@code isNew} branch when
      * {@code computeNext} on the empty state yields the right result.
+     * <p>
+     * The batch arrives in ascending rowId order. A last-wins function should therefore walk it
+     * backwards: scanning forwards rewrites a key's entry once per later qualifying row - O(N)
+     * writes against O(K) for K keys - and reaches the same answer, since only a key's highest-rowId
+     * qualifying row can win. The {@code isNew} row is a key's first, so a backwards walk visits it
+     * last, where it loses to the entry already written.
      *
      * @param record        page frame record, positioned via setRowIndex
      * @param mapValue      pre-allocated packed flyweight, reused per row
@@ -138,7 +150,12 @@ public interface GroupByFunction extends Function, Mutable {
             record.setRowIndex(rowIndex);
             mapValue.of(baseValueAddr + valueOffset);
             if (isNew) {
-                computeFirst(mapValue, record, baseRowId + rowIndex);
+                try {
+                    computeFirst(mapValue, record, baseRowId + rowIndex);
+                } catch (Throwable th) {
+                    setEmpty(mapValue);
+                    throw th;
+                }
             } else {
                 computeNext(mapValue, record, baseRowId + rowIndex);
             }
@@ -149,10 +166,16 @@ public interface GroupByFunction extends Function, Mutable {
      * Performs a subsequent aggregation within a group.
      * <p>
      * Row id is provided for aggregation functions that consider row order, such as first/last.
-     * The value is guaranteed to be growing between subsequent calls. In case of parallel GROUP BY,
-     * this means that all row ids of a later page frame are guaranteed to be greater than row ids
-     * of all previous page frames. {@link Record#getRowId()} shouldn't be used for this purpose
-     * since not all records implement it, and it's not guaranteed to be growing.
+     * A larger rowId always denotes a later row: all row ids of a later page frame are greater
+     * than the row ids of every earlier frame. However, the rowId is NOT guaranteed to grow
+     * between subsequent calls for the same group. In parallel GROUP BY a worker reduces page
+     * frames into its slot map in an order that depends on dynamic slot acquisition and work
+     * stealing, so a group can receive a higher-rowId frame's rows before a lower-rowId frame's
+     * rows. Order-sensitive aggregates (first/last and their not-null variants) must therefore
+     * pick the winning row by comparing the provided rowId against the stored one, never by
+     * relying on the order in which computeFirst/computeNext are called. {@link Record#getRowId()}
+     * shouldn't be used for this purpose since not all records implement it, and it's not
+     * guaranteed to be growing.
      *
      * @param mapValue map value holding the group
      * @param record   record holding the aggregated row
@@ -217,7 +240,12 @@ public interface GroupByFunction extends Function, Mutable {
     }
 
     /**
-     * Returns the sample by flags supported by this function.
+     * Returns the sample by fill modes supported by this function as a bitmask of
+     * {@code SAMPLE_BY_FILL_*} constants.
+     * <p>
+     * {@link #SAMPLE_BY_FILL_NONE} MUST always be set. The SQL optimizer and the fill-mode
+     * validation in GroupByUtils rely on this invariant. If you relax this requirement,
+     * audit the optimizer and downstream validation for assumptions that depend on it.
      *
      * @return the sample by flags
      */
@@ -231,6 +259,28 @@ public interface GroupByFunction extends Function, Mutable {
      * @return the value index
      */
     int getValueIndex();
+
+    /**
+     * Returns true only when all three of the following hold:
+     * <ul>
+     *     <li>the function is BOOLEAN-, DOUBLE- or LONG-typed;</li>
+     *     <li>after {@link #setEmpty(MapValue)}, the getter for that type ({@code getBool(mapValue)},
+     *     {@code getDouble(mapValue)} or {@code getLong(mapValue)}) reports a value other than NULL,
+     *     which is false for BOOLEAN and NaN for DOUBLE;</li>
+     *     <li>that getter reads only the map value: no {@code init()}, no allocator, no other state.</li>
+     * </ul>
+     * A WINDOW JOIN with a constant-false join filter reads that value once at compile time,
+     * without aggregating any row, and reports it for every master row. A function whose empty
+     * group reports a non-NULL value must override this method, e.g. count() reports 0 and
+     * isOrdered() reports true. Functions that store a pointer but report NULL over an empty
+     * group, such as percentile_disc, must not.
+     *
+     * @return true if the empty group reports a non-NULL BOOLEAN, DOUBLE or LONG readable from the
+     * map value alone
+     */
+    default boolean hasNonNullEmptyValue() {
+        return false;
+    }
 
     /**
      * Called on a shared cursor's GroupByFunction to initialize it from the primary
@@ -299,6 +349,14 @@ public interface GroupByFunction extends Function, Mutable {
 
     default boolean isScalar() {
         return true;
+    }
+
+    /**
+     * All per-group state is stored in the MapValue. After copying or merging it,
+     * the source state can be reused or released immediately.
+     */
+    default boolean isStateSelfContained() {
+        return false;
     }
 
     /**

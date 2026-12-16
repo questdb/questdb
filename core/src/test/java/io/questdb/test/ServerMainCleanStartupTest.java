@@ -29,7 +29,6 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.std.str.StringSink;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Before;
 import org.junit.Test;
@@ -45,8 +44,6 @@ public class ServerMainCleanStartupTest extends AbstractBootstrapTest {
     @Test
     public void testServerMainCleanStart() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-
-            StringSink sink = new StringSink();
 
             // create two tables:
             // 1. empty
@@ -66,35 +63,43 @@ public class ServerMainCleanStartupTest extends AbstractBootstrapTest {
                 cairoEngine.execute("insert into y values(200, 2)", sqlExecutionContext);
 
                 // wait for txns to be written
-                TestUtils.assertSql(
-                        serverMain.getEngine(),
-                        sqlExecutionContext,
-                        "select wait_wal_table('y')",
-                        sink,
-                        "wait_wal_table('y')\n" +
-                                "true\n"
-                );
+                new QueryAssertion(serverMain.getEngine(), sqlExecutionContext, () -> {
+                }, "select wait_wal_table('y')")
+                        .noLeakCheck()
+                        .expectSize()
+                        .noMemoryUsageCheck()
+                        .returns("""
+                                wait_wal_table('y')
+                                true
+                                """);
 
-                // ensure transactions
-                TestUtils.assertSql(
-                        serverMain.getEngine(),
-                        sqlExecutionContext,
-                        "select * from wal_tables order by 1",
-                        sink,
-                        "name\tsuspended\twriterTxn\tbufferedTxnSize\tsequencerTxn\terrorTag\terrorMessage\tmemoryPressure\n" +
-                                "x\tfalse\t0\t0\t0\t\t\t0\n" +
-                                "y\tfalse\t2\t0\t2\t\t\t0\n"
-                );
+                // ensure transactions. Project only the mode-independent columns: under ADAPTIVE a real
+                // ServerMain fires durable epochs on a wall-clock schedule, so durableEpochSeqTxn/lastEpochTs
+                // are timing-dependent, and localDurableSeqTxn advances only under ADAPTIVE and SYNC, so it
+                // would tie this test to one commit mode.
+                new QueryAssertion(serverMain.getEngine(), sqlExecutionContext, () -> {
+                }, "select name, suspended, writerTxn, bufferedTxnSize, sequencerTxn, errorTag, errorMessage, memoryPressure, recoveryIncarnation from wal_tables order by 1")
+                        .noLeakCheck()
+                        .returns("""
+                                name\tsuspended\twriterTxn\tbufferedTxnSize\tsequencerTxn\terrorTag\terrorMessage\tmemoryPressure\trecoveryIncarnation
+                                x\tfalse\t0\t0\t0\t\t\t0\t0
+                                y\tfalse\t2\t0\t2\t\t\t0\t0
+                                """);
 
 
-                TestUtils.assertSql(
-                        serverMain.getEngine(),
-                        sqlExecutionContext,
-                        "select table_name, ownership_reason from writer_pool where table_name in ('x','y') order by 1",
-                        sink,
-                        "table_name\townership_reason\n" +
-                                "y\t\n"
-                );
+                // Under ADAPTIVE the background apply job holds y's writer through the
+                // durable-epoch advance, so right after apply the pooled ownership_reason is
+                // briefly "WAL Data Application". Poll until the writer settles back into the
+                // pool (released).
+                TestUtils.assertEventually(() ->
+                        new QueryAssertion(serverMain.getEngine(), sqlExecutionContext, () -> {
+                        }, "select table_name, ownership_reason from writer_pool where table_name in ('x','y') order by 1")
+                                .noLeakCheck()
+                                .noMemoryUsageCheck()
+                                .returns("""
+                                        table_name\townership_reason
+                                        y\t
+                                        """), 10);
 
             }
 
@@ -105,13 +110,17 @@ public class ServerMainCleanStartupTest extends AbstractBootstrapTest {
             ) {
                 serverMain.start();
 
-                TestUtils.assertSql(
-                        serverMain.getEngine(),
-                        sqlExecutionContext,
-                        "select table_name, ownership_reason from writer_pool where table_name in ('x','y') order by 1",
-                        sink,
-                        "table_name\townership_reason\n"
-                );
+                // ADAPTIVE restart recovery rolls the WAL tail forward (y's last commit is
+                // past its last durable epoch), which opens y's writer and returns it to the
+                // pool released, so y can appear pooled but unowned after restart. The check
+                // is that the restart leaves no writer persistently owned: filter to owned
+                // rows and poll until the roll-forward writer settles back to released.
+                TestUtils.assertEventually(() ->
+                        new QueryAssertion(serverMain.getEngine(), sqlExecutionContext, () -> {
+                        }, "select table_name, ownership_reason from writer_pool where table_name in ('x','y') and ownership_reason is not null and ownership_reason != '' order by 1")
+                                .noLeakCheck()
+                                .noMemoryUsageCheck()
+                                .returns("table_name\townership_reason\n"), 10);
             }
         });
     }

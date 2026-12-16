@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
@@ -41,6 +42,7 @@ public class CastIntToLongFunctionFactory implements FunctionFactory {
 
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
+        Misc.free(args.getQuick(1));
         return new Func(args.getQuick(0));
     }
 
@@ -51,8 +53,9 @@ public class CastIntToLongFunctionFactory implements FunctionFactory {
 
         @Override
         public long getLong(Record rec) {
-            final int value = arg.getInt(rec);
-            return value != Numbers.INT_NULL ? value : Numbers.LONG_NULL;
+            // An INT expression carries one value - the one its four bytes hold - so ::LONG reads
+            // it at INT width and sign-extends, exactly as an implicit 64-bit read does.
+            return Numbers.intToLong(arg.getInt(rec));
         }
     }
 }

@@ -35,8 +35,20 @@ public interface WorkStealingStrategy {
     WorkStealingStrategy of(AtomicInteger startedCounter);
 
     /**
-     * Returns true if the query owner thread should spin instead of
-     * trying to pick up one of the published tasks.
+     * The query owner calls this before direct work-stealing attempts in an active dispatch.
+     * Cleanup drains bypass this callback so that cancellation cannot prevent queued work from
+     * completing.
+     */
+    default void onBeforeDirectSteal() {
+    }
+
+    /**
+     * Returns true if the query owner thread should try to pick up one of
+     * the published tasks instead of spinning.
+     *
+     * @param finishedCount number of tasks that have finished so far; never negative.
+     *                      A caller that reads it from a {@code SOUnboundedCountDownLatch},
+     *                      which counts down from zero, has to negate the latch count.
      */
     boolean shouldSteal(int finishedCount);
 }

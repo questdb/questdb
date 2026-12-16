@@ -26,9 +26,13 @@ package io.questdb.test.griffin.engine.functions.bind;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.arr.ArrayView;
+import io.questdb.cairo.arr.DerivedArrayView;
+import io.questdb.cairo.arr.DirectArray;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.functions.bind.ArrayBindVariable;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Decimal128;
@@ -153,6 +157,62 @@ public class BindVariableServiceImplTest {
     }
 
     @Test
+    public void testCharVarConversionsFollowValue() throws Exception {
+        assertMemoryLeak(() -> {
+            bindVariableService.setChar(0, 'X');
+            // the service keeps one function per variable, so every read below hits the same instance
+            final Function function = bindVariableService.getFunction(0);
+            assertCharConversions("X", 1, function);
+
+            // two bytes in UTF-8
+            bindVariableService.setChar(0, 'é');
+            assertCharConversions("é", 2, function);
+
+            // NULL
+            bindVariableService.setChar(0, (char) 0);
+            Assert.assertSame(function, bindVariableService.getFunction(0));
+            Assert.assertEquals(0, function.getChar(null));
+            Assert.assertNull(function.getStrA(null));
+            Assert.assertNull(function.getStrB(null));
+            Assert.assertNull(function.getVarcharA(null));
+            Assert.assertNull(function.getVarcharB(null));
+            Assert.assertEquals(-1, function.getStrLen(null));
+            Assert.assertEquals(-1, function.getVarcharSize(null));
+
+            // a value after NULL, set through the STRING setter
+            bindVariableService.setStr(0, "R");
+            assertCharConversions("R", 1, function);
+
+            // setters of other types: a number from 0 to 9 becomes its digit
+            bindVariableService.setByte(0, (byte) 1);
+            assertCharConversions("1", 1, function);
+            bindVariableService.setShort(0, (short) 2);
+            assertCharConversions("2", 1, function);
+            bindVariableService.setInt(0, 3);
+            assertCharConversions("3", 1, function);
+            bindVariableService.setLong(0, 4);
+            assertCharConversions("4", 1, function);
+            bindVariableService.setDate(0, 5);
+            assertCharConversions("5", 1, function);
+            bindVariableService.setVarchar(0, new Utf8String("é"));
+            assertCharConversions("é", 2, function);
+
+            // a NULL number is a NULL CHAR
+            bindVariableService.setInt(0, Numbers.INT_NULL);
+            Assert.assertNull(function.getStrA(null));
+            Assert.assertNull(function.getVarcharA(null));
+            bindVariableService.setLong(0, Numbers.LONG_NULL);
+            Assert.assertNull(function.getStrA(null));
+            Assert.assertEquals(-1, function.getVarcharSize(null));
+            bindVariableService.setInt(0, 6);
+            assertCharConversions("6", 1, function);
+            bindVariableService.setDate(0, Numbers.LONG_NULL);
+            Assert.assertNull(function.getStrB(null));
+            Assert.assertNull(function.getVarcharB(null));
+        });
+    }
+
+    @Test
     public void testCharVarSetToChar() throws Exception {
         assertMemoryLeak(() -> {
             bindVariableService.setChar(0);
@@ -219,6 +279,20 @@ public class BindVariableServiceImplTest {
             bindVariableService.setTimestampNano(0, Numbers.LONG_NULL);
             final long d = bindVariableService.getFunction(0).getDate(null);
             Assert.assertEquals(Numbers.LONG_NULL, d);
+        });
+    }
+
+    @Test
+    public void testDoubleArrayVarSetToNullStr() throws Exception {
+        assertMemoryLeak(() -> {
+            final int type = ColumnType.encodeArrayType(ColumnType.DOUBLE, 2);
+            bindVariableService.define(0, type, 0);
+            bindVariableService.setStr(0, "{{1.0,2.0},{3.0,4.0}}");
+            Assert.assertFalse(bindVariableService.getFunction(0).getArray(null).isNull());
+            bindVariableService.setStr(0, null);
+            final Function function = bindVariableService.getFunction(0);
+            Assert.assertEquals(type, function.getType());
+            Assert.assertTrue(function.getArray(null).isNull());
         });
     }
 
@@ -364,6 +438,47 @@ public class BindVariableServiceImplTest {
     }
 
     @Test
+    public void testLong256VarSetToHexStr() throws Exception {
+        assertMemoryLeak(() -> {
+            bindVariableService.define(0, ColumnType.LONG256, 0);
+            bindVariableService.setLong256("v");
+            final String digest = "0123456789abcdef".repeat(4);
+            final String prefixedDigest = "0x123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0";
+            final String[][] inputsAndExpected = {
+                    {"0x02", "0x02"},
+                    {"0X02", "0x02"},
+                    {"0x3", "0x03"},
+                    {"02", "0x02"},
+                    {"012", "0x12"},
+                    {digest, "0x" + digest},
+                    {prefixedDigest, prefixedDigest},
+                    {null, ""}
+            };
+            final StringSink sink = new StringSink();
+            for (String[] inputAndExpected : inputsAndExpected) {
+                final String value = inputAndExpected[0];
+                final String expected = inputAndExpected[1];
+                bindVariableService.setStr(0, value);
+                bindVariableService.setStr("v", value);
+                sink.clear();
+                bindVariableService.getFunction(0).getLong256(null, sink);
+                TestUtils.assertEquals(expected, sink);
+                sink.clear();
+                bindVariableService.getFunction(":v").getLong256(null, sink);
+                TestUtils.assertEquals(expected, sink);
+            }
+            for (String value : new String[]{"0x", "0X", "0xg", "1x02", "0x" + "1".repeat(65)}) {
+                try {
+                    bindVariableService.setStr(0, value);
+                    Assert.fail("Accepted invalid LONG256: " + value);
+                } catch (ImplicitCastException expected) {
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "STRING -> LONG256");
+                }
+            }
+        });
+    }
+
+    @Test
     public void testLongIndexedOverride() throws Exception {
         assertMemoryLeak(() -> {
             bindVariableService.setInt(0, 10);
@@ -489,6 +604,44 @@ public class BindVariableServiceImplTest {
             bindVariableService.setDecimal("x", 0, 0, 0, 5, ColumnType.getDecimalType(12, 0));
             Function function = bindVariableService.getFunction(":x");
             Assert.assertEquals(500, function.getDecimal32(null));
+        });
+    }
+
+    @Test
+    public void testNamedSetDecimalToStr() throws Exception {
+        assertMemoryLeak(() -> {
+            bindVariableService.setDecimal("x", 0, 0, 0, 5, ColumnType.getDecimalType(12, 2));
+            bindVariableService.setStr("x", "3.14");
+            Assert.assertEquals(314, bindVariableService.getFunction(":x").getDecimal64(null));
+
+            bindVariableService.setStr("x", null);
+            Assert.assertEquals(Decimals.DECIMAL64_NULL, bindVariableService.getFunction(":x").getDecimal64(null));
+
+            try {
+                bindVariableService.setStr("x", "3.14159");
+                Assert.fail();
+            } catch (ImplicitCastException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value: `3.14159` [STRING -> DECIMAL(12,2)]");
+            }
+        });
+    }
+
+    @Test
+    public void testNamedSetDecimalToVarchar() throws Exception {
+        assertMemoryLeak(() -> {
+            bindVariableService.setDecimal("x", 0, 0, 0, 5, ColumnType.getDecimalType(12, 2));
+            bindVariableService.setVarchar("x", new Utf8String("3.14"));
+            Assert.assertEquals(314, bindVariableService.getFunction(":x").getDecimal64(null));
+
+            bindVariableService.setVarchar("x", null);
+            Assert.assertEquals(Decimals.DECIMAL64_NULL, bindVariableService.getFunction(":x").getDecimal64(null));
+
+            try {
+                bindVariableService.setVarchar("x", new Utf8String("3.14159"));
+                Assert.fail();
+            } catch (ImplicitCastException e) {
+                TestUtils.assertEquals("inconvertible value: `3.14159` [VARCHAR -> DECIMAL(12,2)]", e.getFlyweightMessage());
+            }
         });
     }
 
@@ -777,6 +930,228 @@ public class BindVariableServiceImplTest {
             bindVariableService.setDecimal(0, 0, 0, 0, 5, ColumnType.getDecimalType(12, 0));
             Function function = bindVariableService.getFunction(0);
             Assert.assertEquals(500, function.getDecimal32(null));
+        });
+    }
+
+    @Test
+    public void testSetDecimalToStr() throws Exception {
+        assertMemoryLeak(() -> {
+            bindVariableService.define(0, ColumnType.getDecimalType(12, 2), 0);
+            bindVariableService.setStr(0, "21.25");
+            Assert.assertEquals(2125, bindVariableService.getFunction(0).getDecimal64(null));
+
+            bindVariableService.define(1, ColumnType.getDecimalType(38, 4), 0);
+            bindVariableService.setStr(1, "12345.6789");
+            var decimal128 = new Decimal128();
+            bindVariableService.getFunction(1).getDecimal128(null, decimal128);
+            Assert.assertEquals(0, decimal128.getHigh());
+            Assert.assertEquals(123456789, decimal128.getLow());
+        });
+    }
+
+    @Test
+    public void testSetDecimalToStrInvalid() throws Exception {
+        assertMemoryLeak(() -> {
+            bindVariableService.define(0, ColumnType.getDecimalType(12, 2), 0);
+            try {
+                bindVariableService.setStr(0, "abc");
+                Assert.fail();
+            } catch (ImplicitCastException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value: `abc` [STRING -> DECIMAL(12,2)]");
+            }
+
+            bindVariableService.define(1, ColumnType.getDecimalType(38, 4), 0);
+            try {
+                bindVariableService.setStr(1, "1.2.3");
+                Assert.fail();
+            } catch (ImplicitCastException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value: `1.2.3` [STRING -> DECIMAL(38,4)]");
+            }
+        });
+    }
+
+    @Test
+    public void testSetDecimalToStrNull() throws Exception {
+        assertMemoryLeak(() -> {
+            bindVariableService.define(0, ColumnType.getDecimalType(12, 2), 0);
+            bindVariableService.setStr(0, null);
+            Assert.assertEquals(Decimals.DECIMAL64_NULL, bindVariableService.getFunction(0).getDecimal64(null));
+
+            bindVariableService.setStr(0, "1.11");
+            bindVariableService.setStr(0);
+            Assert.assertEquals(Decimals.DECIMAL64_NULL, bindVariableService.getFunction(0).getDecimal64(null));
+
+            bindVariableService.define(1, ColumnType.getDecimalType(38, 4), 0);
+            bindVariableService.setStr(1);
+            var decimal128 = new Decimal128();
+            bindVariableService.getFunction(1).getDecimal128(null, decimal128);
+            Assert.assertTrue(decimal128.isNull());
+        });
+    }
+
+    @Test
+    public void testSetDecimalToStrPrecisionOverflow() throws Exception {
+        assertMemoryLeak(() -> {
+            bindVariableService.define(0, ColumnType.getDecimalType(5, 2), 0);
+            try {
+                bindVariableService.setStr(0, "12345.67");
+                Assert.fail();
+            } catch (ImplicitCastException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value: `12345.67` [STRING -> DECIMAL(5,2)]");
+            }
+
+            bindVariableService.define(1, ColumnType.getDecimalType(20, 0), 0);
+            try {
+                bindVariableService.setStr(1, "123456789012345678901");
+                Assert.fail();
+            } catch (ImplicitCastException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value: `123456789012345678901` [STRING -> DECIMAL(20,0)]");
+            }
+        });
+    }
+
+    @Test
+    public void testSetDecimalToStrScaleOverflow() throws Exception {
+        assertMemoryLeak(() -> {
+            bindVariableService.define(0, ColumnType.getDecimalType(12, 2), 0);
+            try {
+                bindVariableService.setStr(0, "1.234");
+                Assert.fail();
+            } catch (ImplicitCastException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value: `1.234` [STRING -> DECIMAL(12,2)]");
+            }
+
+            bindVariableService.define(1, ColumnType.getDecimalType(38, 4), 0);
+            try {
+                bindVariableService.setStr(1, "1.23456");
+                Assert.fail();
+            } catch (ImplicitCastException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value: `1.23456` [STRING -> DECIMAL(38,4)]");
+            }
+        });
+    }
+
+    @Test
+    public void testSetDecimalToVarchar() throws Exception {
+        assertMemoryLeak(() -> {
+            bindVariableService.define(0, ColumnType.getDecimalType(4, 1), 0);
+            bindVariableService.setVarchar(0, new Utf8String("12.3"));
+            Assert.assertEquals(123, bindVariableService.getFunction(0).getDecimal16(null));
+
+            bindVariableService.define(1, ColumnType.getDecimalType(12, 2), 0);
+            bindVariableService.setVarchar(1, new Utf8String("-21.25"));
+            Assert.assertEquals(-2125, bindVariableService.getFunction(1).getDecimal64(null));
+
+            bindVariableService.define(2, ColumnType.getDecimalType(38, 4), 0);
+            bindVariableService.setVarchar(2, new Utf8String("12345.6789"));
+            var decimal128 = new Decimal128();
+            bindVariableService.getFunction(2).getDecimal128(null, decimal128);
+            Assert.assertEquals(0, decimal128.getHigh());
+            Assert.assertEquals(123456789, decimal128.getLow());
+        });
+    }
+
+    @Test
+    public void testSetDecimalToVarcharInvalid() throws Exception {
+        assertMemoryLeak(() -> {
+            bindVariableService.define(0, ColumnType.getDecimalType(12, 2), 0);
+            try {
+                bindVariableService.setVarchar(0, new Utf8String("abc"));
+                Assert.fail();
+            } catch (ImplicitCastException e) {
+                TestUtils.assertEquals("inconvertible value: `abc` [VARCHAR -> DECIMAL(12,2)]", e.getFlyweightMessage());
+            }
+
+            bindVariableService.define(1, ColumnType.getDecimalType(38, 4), 0);
+            try {
+                bindVariableService.setVarchar(1, new Utf8String("1.2.3"));
+                Assert.fail();
+            } catch (ImplicitCastException e) {
+                TestUtils.assertEquals("inconvertible value: `1.2.3` [VARCHAR -> DECIMAL(38,4)]", e.getFlyweightMessage());
+            }
+        });
+    }
+
+    @Test
+    public void testSetDecimalToVarcharNonAscii() throws Exception {
+        assertMemoryLeak(() -> {
+            // non-ASCII bytes are never valid decimal characters, so the value is rejected
+            // rather than mangled; the message carries the decoded value
+            bindVariableService.define(0, ColumnType.getDecimalType(12, 2), 0);
+            try {
+                bindVariableService.setVarchar(0, new Utf8String("１２３"));
+                Assert.fail();
+            } catch (ImplicitCastException e) {
+                TestUtils.assertEquals("inconvertible value: `１２３` [VARCHAR -> DECIMAL(12,2)]", e.getFlyweightMessage());
+            }
+
+            try {
+                bindVariableService.setVarchar(0, new Utf8String("12.3€"));
+                Assert.fail();
+            } catch (ImplicitCastException e) {
+                TestUtils.assertEquals("inconvertible value: `12.3€` [VARCHAR -> DECIMAL(12,2)]", e.getFlyweightMessage());
+            }
+        });
+    }
+
+    @Test
+    public void testSetDecimalToVarcharNull() throws Exception {
+        assertMemoryLeak(() -> {
+            bindVariableService.define(0, ColumnType.getDecimalType(12, 2), 0);
+            bindVariableService.setVarchar(0, null);
+            Assert.assertEquals(Decimals.DECIMAL64_NULL, bindVariableService.getFunction(0).getDecimal64(null));
+
+            bindVariableService.setVarchar(0, new Utf8String("1.11"));
+            bindVariableService.setVarchar(0);
+            Assert.assertEquals(Decimals.DECIMAL64_NULL, bindVariableService.getFunction(0).getDecimal64(null));
+
+            bindVariableService.define(1, ColumnType.getDecimalType(38, 4), 0);
+            bindVariableService.setVarchar(1);
+            var decimal128 = new Decimal128();
+            bindVariableService.getFunction(1).getDecimal128(null, decimal128);
+            Assert.assertTrue(decimal128.isNull());
+        });
+    }
+
+    @Test
+    public void testSetDecimalToVarcharPrecisionOverflow() throws Exception {
+        assertMemoryLeak(() -> {
+            bindVariableService.define(0, ColumnType.getDecimalType(5, 2), 0);
+            try {
+                bindVariableService.setVarchar(0, new Utf8String("12345.67"));
+                Assert.fail();
+            } catch (ImplicitCastException e) {
+                TestUtils.assertEquals("inconvertible value: `12345.67` [VARCHAR -> DECIMAL(5,2)]", e.getFlyweightMessage());
+            }
+
+            bindVariableService.define(1, ColumnType.getDecimalType(20, 0), 0);
+            try {
+                bindVariableService.setVarchar(1, new Utf8String("123456789012345678901"));
+                Assert.fail();
+            } catch (ImplicitCastException e) {
+                TestUtils.assertEquals("inconvertible value: `123456789012345678901` [VARCHAR -> DECIMAL(20,0)]", e.getFlyweightMessage());
+            }
+        });
+    }
+
+    @Test
+    public void testSetDecimalToVarcharScaleOverflow() throws Exception {
+        assertMemoryLeak(() -> {
+            bindVariableService.define(0, ColumnType.getDecimalType(12, 2), 0);
+            try {
+                bindVariableService.setVarchar(0, new Utf8String("1.234"));
+                Assert.fail();
+            } catch (ImplicitCastException e) {
+                TestUtils.assertEquals("inconvertible value: `1.234` [VARCHAR -> DECIMAL(12,2)]", e.getFlyweightMessage());
+            }
+
+            bindVariableService.define(1, ColumnType.getDecimalType(38, 4), 0);
+            try {
+                bindVariableService.setVarchar(1, new Utf8String("1.23456"));
+                Assert.fail();
+            } catch (ImplicitCastException e) {
+                TestUtils.assertEquals("inconvertible value: `1.23456` [VARCHAR -> DECIMAL(38,4)]", e.getFlyweightMessage());
+            }
         });
     }
 
@@ -1079,6 +1454,104 @@ public class BindVariableServiceImplTest {
     }
 
     @Test
+    public void testSnapshotArrayDeepCopy() throws Exception {
+        assertMemoryLeak(() -> {
+            int type = ColumnType.encodeArrayType(ColumnType.DOUBLE, 2);
+            bindVariableService.define(0, type, 0);
+            bindVariableService.setStr(0, "{{1,NaN,3},{4,5,6}}");
+            DerivedArrayView slice = new DerivedArrayView();
+            slice.of(bindVariableService.getFunction(0).getArray(null));
+            slice.slice(1, 1, 3);
+            slice.transpose();
+            bindVariableService.setArray(1, slice);
+            BindVariableService copy = BindVariableServiceImpl.snapshot(bindVariableService, new DefaultTestCairoConfiguration(null));
+            bindVariableService.setStr(0, "{{99}}");
+            slice.ofNull();
+            bindVariableService.clear();
+            ArrayView originalCopy = copy.getFunction(0).getArray(null);
+            Assert.assertEquals(type, copy.getFunction(0).getType());
+            Assert.assertEquals(2, originalCopy.getDimLen(0));
+            Assert.assertEquals(3, originalCopy.getDimLen(1));
+            for (int i = 0; i < 6; i++) {
+                Assert.assertEquals(i == 1 ? Double.NaN : i + 1, originalCopy.getDouble(i), 0);
+            }
+            ArrayView sliceCopy = copy.getFunction(1).getArray(null);
+            Assert.assertEquals(2, sliceCopy.getDimLen(0));
+            Assert.assertEquals(2, sliceCopy.getDimLen(1));
+            Assert.assertTrue(Numbers.isNull(sliceCopy.getDouble(0)));
+            Assert.assertEquals(5, sliceCopy.getDouble(1), 0);
+            Assert.assertEquals(3, sliceCopy.getDouble(2), 0);
+            Assert.assertEquals(6, sliceCopy.getDouble(3), 0);
+        });
+    }
+
+    @Test
+    public void testSnapshotArrayNullAndEmpty() throws Exception {
+        assertMemoryLeak(() -> {
+            int type = ColumnType.encodeArrayType(ColumnType.DOUBLE, 2);
+            bindVariableService.define(0, type, 0);
+            bindVariableService.define(1, type, 0);
+            bindVariableService.setStr(1, "{{},{}}");
+            BindVariableService copy = BindVariableServiceImpl.snapshot(bindVariableService, new DefaultTestCairoConfiguration(null));
+            bindVariableService.clear();
+            Assert.assertEquals(type, copy.getFunction(0).getType());
+            Assert.assertTrue(copy.getFunction(0).getArray(null).isNull());
+            ArrayView empty = copy.getFunction(1).getArray(null);
+            Assert.assertEquals(type, copy.getFunction(1).getType());
+            Assert.assertFalse(empty.isNull());
+            Assert.assertTrue(empty.isEmpty());
+            Assert.assertEquals(2, empty.getDimLen(0));
+            Assert.assertEquals(0, empty.getDimLen(1));
+        });
+    }
+
+    @Test
+    public void testSnapshotLongArray() throws Exception {
+        assertMemoryLeak(() -> {
+            BindVariableService copy;
+            try (DirectArray array = new DirectArray()) {
+                array.setType(ColumnType.encodeArrayType(ColumnType.LONG, 1, false));
+                array.setDimLen(0, 2);
+                array.applyShape();
+                var memory = array.startMemoryA();
+                memory.putLong(Long.MAX_VALUE);
+                memory.putLong(Numbers.LONG_NULL);
+                bindVariableService.setArray(0, array);
+                copy = BindVariableServiceImpl.snapshot(bindVariableService, new DefaultTestCairoConfiguration(null));
+                bindVariableService.clear();
+            }
+            ArrayView array = copy.getFunction(0).getArray(null);
+            Assert.assertEquals(Long.MAX_VALUE, array.getLong(0));
+            Assert.assertEquals(Numbers.LONG_NULL, array.getLong(1));
+        });
+    }
+
+    @Test
+    public void testSnapshotVarcharArray() throws Exception {
+        assertMemoryLeak(() -> {
+            int type = ColumnType.encodeArrayType(ColumnType.VARCHAR, 1, false);
+            bindVariableService.define(0, type, 0);
+            ArrayBindVariable variable = (ArrayBindVariable) bindVariableService.getFunction(0);
+            BindVariableService copy;
+            try {
+                bindVariableService.setStr(0, "{abc,é,NULL,\"\"}");
+                copy = BindVariableServiceImpl.snapshot(bindVariableService, new DefaultTestCairoConfiguration(null));
+                bindVariableService.setStr(0, "{other}");
+                bindVariableService.clear();
+            } finally {
+                variable.release();
+            }
+            ArrayView array = copy.getFunction(0).getArray(null);
+            Assert.assertEquals(type, copy.getFunction(0).getType());
+            Assert.assertEquals(4, array.getCardinality());
+            TestUtils.assertEquals("abc", array.getVarchar(0).toString());
+            TestUtils.assertEquals("é", array.getVarchar(1).toString());
+            Assert.assertNull(array.getVarchar(2));
+            Assert.assertEquals(0, array.getVarchar(3).size());
+        });
+    }
+
+    @Test
     public void testSnapshotBinaryDeepCopy() throws Exception {
         assertMemoryLeak(() -> {
             TestBinarySequence binSeq = new TestBinarySequence().of(new byte[]{1, 2, 3, 4, 5});
@@ -1169,7 +1642,7 @@ public class BindVariableServiceImplTest {
                     case ColumnType.UUID -> bindVariableService.setUuid(0, 100L, 200L);
                     case ColumnType.VARCHAR -> bindVariableService.setVarchar(0, new Utf8String("test"));
                     case ColumnType.ARRAY -> {
-                    } // snapshot does not deep-copy array values
+                    } // typed NULL; non-null arrays have dedicated shape and ownership tests
                     case ColumnType.DECIMAL, ColumnType.DECIMAL8, ColumnType.DECIMAL16,
                          ColumnType.DECIMAL32, ColumnType.DECIMAL64, ColumnType.DECIMAL128,
                          ColumnType.DECIMAL256 -> bindVariableService.setDecimal(0, 0, 0, 0, 42, type);
@@ -1986,5 +2459,85 @@ public class BindVariableServiceImplTest {
             Assert.assertNull(bindVariableService.getFunction(0).getVarcharA(null));
             Assert.assertEquals(-1, bindVariableService.getFunction(0).getVarcharSize(null));
         });
+    }
+
+    @Test
+    public void testStrVarNullUuidReplacesValue() throws SqlException {
+        // no clear() between the binds: a caller that compiles once and binds again
+        bindVariableService.setStr(0, "abc");
+        final Function function = bindVariableService.getFunction(0);
+        TestUtils.assertEquals("abc", function.getStrA(null));
+        bindVariableService.setUuid(0, Numbers.LONG_NULL, Numbers.LONG_NULL);
+        Assert.assertNull(function.getStrA(null));
+        Assert.assertNull(function.getStrB(null));
+        Assert.assertEquals(-1, function.getStrLen(null));
+        Assert.assertNull(function.getVarcharA(null));
+        Assert.assertNull(function.getVarcharB(null));
+        Assert.assertEquals(-1, function.getVarcharSize(null));
+        // a later non-NULL UUID replaces the NULL
+        bindVariableService.setUuid(0, 2, 1);
+        TestUtils.assertEquals("00000000-0000-0001-0000-000000000002", function.getStrA(null));
+        TestUtils.assertEquals("00000000-0000-0001-0000-000000000002", function.getVarcharA(null).toString());
+    }
+
+    @Test
+    public void testVarcharVarConversionsFollowValue() throws Exception {
+        assertMemoryLeak(() -> {
+            bindVariableService.setVarchar(0, new Utf8String("abc"));
+            // the service keeps one function per variable, so every read below hits the same instance
+            final Function function = bindVariableService.getFunction(0);
+            assertVarcharConversions("abc", 3, function);
+
+            // 'é' takes two bytes in UTF-8, so the UTF-16 value is not a view over the bytes
+            bindVariableService.setVarchar(0, new Utf8String("né"));
+            assertVarcharConversions("né", 3, function);
+
+            // NULL
+            bindVariableService.setVarchar(0, null);
+            Assert.assertSame(function, bindVariableService.getFunction(0));
+            Assert.assertNull(function.getStrA(null));
+            Assert.assertNull(function.getStrB(null));
+            Assert.assertNull(function.getVarcharA(null));
+            Assert.assertNull(function.getVarcharB(null));
+            Assert.assertEquals(-1, function.getStrLen(null));
+            Assert.assertEquals(-1, function.getVarcharSize(null));
+
+            // malformed UTF-8 reads as a NULL STRING and keeps its bytes as VARCHAR
+            bindVariableService.setVarchar(0, new Utf8String(new byte[]{(byte) 0xC3}, false));
+            Assert.assertNull(function.getStrA(null));
+            Assert.assertNull(function.getStrB(null));
+            Assert.assertEquals(-1, function.getStrLen(null));
+            Assert.assertEquals(1, function.getVarcharSize(null));
+
+            // a value after a malformed one, set through setters of other types
+            bindVariableService.setInt(0, 42);
+            assertVarcharConversions("42", 2, function);
+            bindVariableService.setInt(0, Numbers.INT_NULL);
+            Assert.assertNull(function.getStrA(null));
+            Assert.assertNull(function.getVarcharA(null));
+            bindVariableService.setStr(0, "ñu");
+            assertVarcharConversions("ñu", 3, function);
+        });
+    }
+
+    private static void assertCharConversions(String expected, int expectedUtf8Size, Function function) {
+        Assert.assertSame(function, bindVariableService.getFunction(0));
+        Assert.assertEquals(expected.charAt(0), function.getChar(null));
+        TestUtils.assertEquals(expected, function.getStrA(null));
+        TestUtils.assertEquals(expected, function.getStrB(null));
+        Assert.assertEquals(1, function.getStrLen(null));
+        Assert.assertTrue(Utf8s.equals(new Utf8String(expected), function.getVarcharA(null)));
+        Assert.assertTrue(Utf8s.equals(new Utf8String(expected), function.getVarcharB(null)));
+        Assert.assertEquals(expectedUtf8Size, function.getVarcharSize(null));
+    }
+
+    private static void assertVarcharConversions(String expected, int expectedUtf8Size, Function function) {
+        Assert.assertSame(function, bindVariableService.getFunction(0));
+        TestUtils.assertEquals(expected, function.getStrA(null));
+        TestUtils.assertEquals(expected, function.getStrB(null));
+        Assert.assertEquals(expected.length(), function.getStrLen(null));
+        Assert.assertTrue(Utf8s.equals(new Utf8String(expected), function.getVarcharA(null)));
+        Assert.assertTrue(Utf8s.equals(new Utf8String(expected), function.getVarcharB(null)));
+        Assert.assertEquals(expectedUtf8Size, function.getVarcharSize(null));
     }
 }

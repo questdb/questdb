@@ -36,11 +36,17 @@ import org.jetbrains.annotations.NotNull;
 import static io.questdb.cairo.TableUtils.META_OFFSET_PARTITION_BY;
 
 public class TableWriterMetadata extends AbstractRecordMetadata implements TableMetadata {
+    private int dedupMode;
+    private long dedupVersion;
+    private long expiryCleanupIntervalMicros;
+    private String expiryPredicate;
     private int maxUncommittedRows;
     private long metadataVersion;
     private long o3MaxLag;
     private int partitionBy;
+    private int storageVersion;
     private int symbolMapCount;
+    private int tableFormat;
     private int tableId;
     private TableToken tableToken;
     private int ttlHoursOrMonths;
@@ -59,6 +65,25 @@ public class TableWriterMetadata extends AbstractRecordMetadata implements Table
     @Override
     public IntList getCoveringColumnIndices(int columnIndex) {
         return getColumnMetadata(columnIndex).getCoveringColumnIndices();
+    }
+
+    @Override
+    public int getDedupMode() {
+        return dedupMode;
+    }
+
+    public long getDedupVersion() {
+        return dedupVersion;
+    }
+
+    @Override
+    public long getExpiryCleanupIntervalMicros() {
+        return expiryCleanupIntervalMicros;
+    }
+
+    @Override
+    public String getExpiryPredicate() {
+        return expiryPredicate;
     }
 
     @Override
@@ -100,6 +125,16 @@ public class TableWriterMetadata extends AbstractRecordMetadata implements Table
         return columnMetadata.get(columnIndex).getReplacingIndex();
     }
 
+    /**
+     * The storage version stamped into {@code _meta} at {@link TableUtils#META_OFFSET_VERSION}.
+     * {@link ColumnType#VERSION} for an ordinary table, raised by
+     * {@link ColumnType#storageVersion(boolean, boolean, boolean)} while the table holds composite or Delta
+     * partitions or is downgrade-locked.
+     */
+    public int getStorageVersion() {
+        return storageVersion;
+    }
+
     @Override
     public boolean getSymbolCacheFlag(int columnIndex) {
         return getColumnMetadata(columnIndex).isSymbolCacheFlag();
@@ -112,6 +147,11 @@ public class TableWriterMetadata extends AbstractRecordMetadata implements Table
 
     public int getSymbolMapCount() {
         return symbolMapCount;
+    }
+
+    @Override
+    public int getTableFormat() {
+        return tableFormat;
     }
 
     @Override
@@ -155,18 +195,27 @@ public class TableWriterMetadata extends AbstractRecordMetadata implements Table
         this.timestampIndex = metaMem.getInt(TableUtils.META_OFFSET_TIMESTAMP_INDEX);
         this.columnMetadata.clear();
         this.metadataVersion = metaMem.getLong(TableUtils.META_OFFSET_METADATA_VERSION);
+        this.storageVersion = metaMem.getInt(TableUtils.META_OFFSET_VERSION);
+        this.dedupVersion = metaMem.getLong(TableUtils.META_OFFSET_DEDUP_VERSION);
         this.walEnabled = metaMem.getBool(TableUtils.META_OFFSET_WAL_ENABLED);
         this.ttlHoursOrMonths = TableUtils.getTtlHoursOrMonths(metaMem);
+        this.expiryPredicate = null;
+        this.expiryCleanupIntervalMicros = 0;
+        this.tableFormat = TableUtils.getTableFormat(metaMem);
+        this.dedupMode = TableUtils.getDedupMode(metaMem);
 
         long offset = TableUtils.getColumnNameOffset(columnCount);
         this.symbolMapCount = 0;
         columnNameIndexMap.clear();
+        boolean hasParquetEncodingConfig = TableUtils.hasParquetEncodingConfig(metaMem);
         // don't create strings in this loop, we already have them in columnNameIndexMap
         for (int i = 0; i < columnCount; i++) {
             CharSequence name = metaMem.getStrA(offset);
             assert name != null;
             int type = TableUtils.getColumnType(metaMem, i);
             String nameStr = Chars.toString(name);
+            int replacingIndex = TableUtils.getReplacingColumnIndex(metaMem, i);
+            int origWriterIndex = TableUtils.getReplacingChainHead(metaMem, i);
             WriterTableColumnMetadata colMeta = new WriterTableColumnMetadata(
                     nameStr,
                     type,
@@ -177,10 +226,11 @@ public class TableWriterMetadata extends AbstractRecordMetadata implements Table
                     i,
                     TableUtils.getSymbolCapacity(metaMem, i),
                     TableUtils.isColumnDedupKey(metaMem, i),
-                    TableUtils.getReplacingColumnIndex(metaMem, i),
-                    TableUtils.isSymbolCached(metaMem, i)
+                    replacingIndex,
+                    TableUtils.isSymbolCached(metaMem, i),
+                    origWriterIndex
             );
-            colMeta.setParquetEncodingConfig(TableUtils.getParquetEncodingConfig(metaMem, i));
+            colMeta.setParquetEncodingConfig(hasParquetEncodingConfig ? TableUtils.getParquetEncodingConfig(metaMem, i) : 0);
             columnMetadata.add(colMeta);
             if (type > -1) {
                 columnNameIndexMap.put(nameStr, i);
@@ -212,6 +262,34 @@ public class TableWriterMetadata extends AbstractRecordMetadata implements Table
                 }
             }
         }
+
+        // Trailing row-expiry policy section. Use the shared offset + predicate-length helpers so this
+        // stays byte-identical with TableReaderMetadata's reader, independent of the covering-population
+        // loop above.
+        if (TableUtils.isMetaFormatAtLeast(metaMem, TableUtils.META_FORMAT_MINOR_VERSION_EXPIRE_ROWS)) {
+            long policyOffset = TableUtils.getMetaExpiryPolicyOffset(metaMem, columnCount);
+            if (policyOffset >= 0 && policyOffset + Integer.BYTES <= metaSize) {
+                long predicateStorageLength = TableUtils.getMetaExpiryPredicateStorageLength(metaMem, policyOffset, metaSize);
+                if (predicateStorageLength >= 0) {
+                    CharSequence pred = metaMem.getStrA(policyOffset);
+                    if (pred != null && pred.length() > 0) {
+                        this.expiryPredicate = Chars.toString(pred);
+                    }
+                    policyOffset += predicateStorageLength;
+                    if (policyOffset + Long.BYTES <= metaSize) {
+                        this.expiryCleanupIntervalMicros = metaMem.getLong(policyOffset);
+                    }
+                }
+            }
+        }
+    }
+
+    public void setDedupMode(int dedupMode) {
+        this.dedupMode = dedupMode;
+    }
+
+    public void setDedupVersion(long value) {
+        this.dedupVersion = value;
     }
 
     public void setMaxUncommittedRows(int rows) {
@@ -226,12 +304,25 @@ public class TableWriterMetadata extends AbstractRecordMetadata implements Table
         this.o3MaxLag = o3MaxLagUs;
     }
 
-    public void setTxReader(TxReader txReader) {
-        this.txReader = txReader;
+    public void setStorageVersion(int storageVersion) {
+        this.storageVersion = storageVersion;
+    }
+
+    public void setTableFormat(int tableFormat) {
+        this.tableFormat = tableFormat;
     }
 
     public void setTtlHoursOrMonths(int ttlHoursOrMonths) {
         this.ttlHoursOrMonths = ttlHoursOrMonths;
+    }
+
+    public void setExpiry(String predicate, long cleanupIntervalMicros) {
+        this.expiryPredicate = predicate;
+        this.expiryCleanupIntervalMicros = cleanupIntervalMicros;
+    }
+
+    public void setTxReader(TxReader txReader) {
+        this.txReader = txReader;
     }
 
     public void updateTableToken(TableToken tableToken) {
@@ -249,6 +340,10 @@ public class TableWriterMetadata extends AbstractRecordMetadata implements Table
             int replacingIndex,
             boolean isSymbolCached
     ) {
+        int origWriterIndex = columnIndex;
+        if (replacingIndex >= 0 && replacingIndex < columnMetadata.size()) {
+            origWriterIndex = columnMetadata.get(replacingIndex).getOriginalWriterIndex();
+        }
         String str = name.toString();
         columnNameIndexMap.put(str, columnMetadata.size());
         columnMetadata.add(
@@ -263,7 +358,8 @@ public class TableWriterMetadata extends AbstractRecordMetadata implements Table
                         symbolCapacity,
                         isDedupKey,
                         replacingIndex,
-                        isSymbolCached
+                        isSymbolCached,
+                        origWriterIndex
                 )
         );
         columnCount++;
@@ -309,9 +405,17 @@ public class TableWriterMetadata extends AbstractRecordMetadata implements Table
                 newSymbolCapacity,
                 oldMeta.isDedupKeyFlag(),
                 oldMeta.getReplacingIndex(),
-                oldMeta.isSymbolCacheFlag()
+                oldMeta.isSymbolCacheFlag(),
+                oldMeta.getOriginalWriterIndex()
         );
         newColumnMetadata.setParquetEncodingConfig(oldMeta.getParquetEncodingConfig());
+        // Preserve the covering-index schema across a symbol-capacity change.
+        // The covering column indices (and, derived from them, the column's
+        // covering flag) live on the column metadata; rebuilding the column to
+        // change its capacity must carry them over, otherwise the next
+        // rewriteAndSwapMetadata() persists a _meta with no covering flag/section
+        // and every reader thereafter sees the posting index as non-covering.
+        newColumnMetadata.setCoveringColumnIndices(oldMeta.getCoveringColumnIndices());
         columnMetadata.set(columnIndex, newColumnMetadata);
     }
 
@@ -324,11 +428,12 @@ public class TableWriterMetadata extends AbstractRecordMetadata implements Table
                 int indexBlockCapacity,
                 boolean symbolTableStatic,
                 RecordMetadata parent,
-                int i,
+                int writerIndex,
                 int symbolCapacity,
                 boolean isDedupKey,
                 int replacingIndex,
-                boolean symbolCached
+                boolean symbolCached,
+                int originalWriterIndex
         ) {
             super(
                     nameStr,
@@ -337,11 +442,12 @@ public class TableWriterMetadata extends AbstractRecordMetadata implements Table
                     indexBlockCapacity,
                     symbolTableStatic,
                     parent,
-                    i,
+                    writerIndex,
                     isDedupKey,
                     replacingIndex,
                     symbolCached,
-                    symbolCapacity
+                    symbolCapacity,
+                    originalWriterIndex
             );
         }
     }

@@ -25,10 +25,7 @@
 package io.questdb.griffin.engine.join;
 
 import io.questdb.cairo.sql.Record;
-import io.questdb.cairo.sql.RecordCursor;
-import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.TimeFrame;
-import io.questdb.cairo.sql.TimeFrameCursor;
 import io.questdb.std.Rows;
 
 /**
@@ -37,7 +34,6 @@ import io.questdb.std.Rows;
  * shared between different keyed ASOF JOIN implementations.
  */
 public abstract class AbstractKeyedAsOfJoinRecordCursor extends AbstractAsOfJoinFastRecordCursor {
-    protected SqlExecutionCircuitBreaker circuitBreaker;
     protected boolean origHasSlave;
     protected int origSlaveFrameIndex = -1;
     protected long origSlaveRowId = -1;
@@ -56,6 +52,8 @@ public abstract class AbstractKeyedAsOfJoinRecordCursor extends AbstractAsOfJoin
 
     @Override
     public boolean hasNext() {
+        // Consult the breaker at the top, so an empty master still observes cancellation.
+        circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
         if (!masterCursor.hasNext()) {
             return false;
         }
@@ -98,11 +96,6 @@ public abstract class AbstractKeyedAsOfJoinRecordCursor extends AbstractAsOfJoin
         performKeyMatching(masterTimestamp);
 
         return true;
-    }
-
-    public void of(RecordCursor masterCursor, TimeFrameCursor slaveCursor, SqlExecutionCircuitBreaker circuitBreaker) {
-        super.of(masterCursor, slaveCursor);
-        this.circuitBreaker = circuitBreaker;
     }
 
     @Override

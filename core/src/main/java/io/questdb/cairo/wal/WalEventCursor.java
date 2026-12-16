@@ -29,12 +29,15 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.VarcharTypeDriver;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.arr.BorrowedArray;
+import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.sql.BindVariableService;
+import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMR;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Chars;
+import io.questdb.std.Decimals;
 import io.questdb.std.DirectByteSequenceView;
 import io.questdb.std.LongList;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
@@ -43,6 +46,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
+import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.cairo.wal.WalTxnType.*;
 import static io.questdb.cairo.wal.WalUtils.*;
@@ -56,9 +60,12 @@ public class WalEventCursor {
     private static final int DEDUP_FOOTER_SIZE = REPLACE_RANGE_EXTRA_OFFSET;
     private final DataInfo dataInfo = new DataInfo();
     private final MemoryCMR eventMem;
+    private final LiveViewDataInfo lvDataInfo = new LiveViewDataInfo();
     private final MatViewDataInfo mvDataInfo = new MatViewDataInfo();
+    private final MatViewDefinitionInfo mvDefinitionInfo = new MatViewDefinitionInfo();
     private final MatViewInvalidationInfo mvInvalidationInfo = new MatViewInvalidationInfo();
     private final SqlInfo sqlInfo = new SqlInfo();
+    private final UnknownInfo unknownInfo = new UnknownInfo();
     private final ViewDefinitionInfo viewDefinitionInfo = new ViewDefinitionInfo();
     private long memSize;
     private long nextOffset = Integer.BYTES;
@@ -95,7 +102,23 @@ public class WalEventCursor {
         if (!WalTxnType.isDataType(type)) {
             throw CairoException.critical(CairoException.ILLEGAL_OPERATION).put("WAL event type is not DATA, type=").put(type);
         }
-        return (type == DATA) ? dataInfo : mvDataInfo;
+        switch (type) {
+            case DATA:
+                return dataInfo;
+            case MAT_VIEW_DATA:
+                return mvDataInfo;
+            case LIVE_VIEW_DATA:
+                return lvDataInfo;
+            default:
+                throw CairoException.critical(CairoException.ILLEGAL_OPERATION).put("unexpected WAL data type=").put(type);
+        }
+    }
+
+    public LiveViewDataInfo getLiveViewDataInfo() {
+        if (type != LIVE_VIEW_DATA) {
+            throw CairoException.critical(CairoException.ILLEGAL_OPERATION).put("WAL event type is not LIVE_VIEW_DATA, type=").put(type);
+        }
+        return lvDataInfo;
     }
 
     public MatViewDataInfo getMatViewDataInfo() {
@@ -103,6 +126,13 @@ public class WalEventCursor {
             throw CairoException.critical(CairoException.ILLEGAL_OPERATION).put("WAL event type is not MAT_VIEW_DATA, type=").put(type);
         }
         return mvDataInfo;
+    }
+
+    public MatViewDefinitionInfo getMatViewDefinitionInfo() {
+        if (type != MAT_VIEW_DEFINITION) {
+            throw CairoException.critical(CairoException.ILLEGAL_OPERATION).put("WAL event type is not MAT_VIEW_DEFINITION, type=").put(type);
+        }
+        return mvDefinitionInfo;
     }
 
     public MatViewInvalidationInfo getMatViewInvalidationInfo() {
@@ -125,6 +155,13 @@ public class WalEventCursor {
 
     public byte getType() {
         return type;
+    }
+
+    public UnknownInfo getUnknownInfo() {
+        if (!WalTxnType.isDownstreamType(type)) {
+            throw CairoException.critical(CairoException.ILLEGAL_OPERATION).put("WAL event type is not unknown, type=").put(type);
+        }
+        return unknownInfo;
     }
 
     public ViewDefinitionInfo getViewDefinitionInfo() {
@@ -160,6 +197,33 @@ public class WalEventCursor {
         nextOffset = WALE_HEADER_SIZE; // skip wal meta version
         txn = END_OF_EVENTS;
         type = WalTxnType.NONE;
+    }
+
+    /**
+     * Positions the cursor so the next {@link #hasNext()} reads the record at
+     * {@code resumeOffset}, which must be a value previously returned by
+     * {@link #resumeOffset()} for this segment's event file. Extends the mapping to
+     * cover that offset first, because a fresh {@code WalEventReader.of(path, -1)}
+     * maps only the header. Used by {@link WalReader} to fold only newly-appended
+     * events into the symbol maps across same-segment rebinds, since WAL event files
+     * are append-only (new records overwrite the trailing end-of-events marker).
+     */
+    void resumeFrom(long resumeOffset) {
+        eventMem.extend(resumeOffset + Integer.BYTES);
+        memSize = eventMem.size();
+        nextOffset = resumeOffset;
+        txn = END_OF_EVENTS;
+        type = WalTxnType.NONE;
+    }
+
+    /**
+     * The offset the next {@link #hasNext()} would read from. After a walk stops at
+     * the trailing end-of-events marker this is the marker's position - exactly where
+     * the next appended record lands - so it is a valid resume point for a later
+     * {@link #resumeFrom(long)}.
+     */
+    long resumeOffset() {
+        return nextOffset;
     }
 
     private void checkMemSize(long requiredBytes) {
@@ -211,6 +275,74 @@ public class WalEventCursor {
         return value;
     }
 
+    /**
+     * Reads a decimal of the given type and binds it, either by index when {@code name} is null, or by name.
+     * Stored values are sign-extended to 256 bits, stored nulls are turned back into the 256-bit null.
+     */
+    private void readDecimal(BindVariableService bindVariableService, int index, CharSequence name, int type) throws SqlException {
+        long hh = Decimals.DECIMAL256_HH_NULL;
+        long hl = Decimals.DECIMAL256_HL_NULL;
+        long lh = Decimals.DECIMAL256_LH_NULL;
+        long ll = Decimals.DECIMAL256_LL_NULL;
+        switch (ColumnType.tagOf(type)) {
+            case ColumnType.DECIMAL8: {
+                final byte value = readByte();
+                if (value != Decimals.DECIMAL8_NULL) {
+                    hh = hl = lh = value < 0 ? -1 : 0;
+                    ll = value;
+                }
+                break;
+            }
+            case ColumnType.DECIMAL16: {
+                final short value = readShort();
+                if (value != Decimals.DECIMAL16_NULL) {
+                    hh = hl = lh = value < 0 ? -1 : 0;
+                    ll = value;
+                }
+                break;
+            }
+            case ColumnType.DECIMAL32: {
+                final int value = readInt();
+                if (value != Decimals.DECIMAL32_NULL) {
+                    hh = hl = lh = value < 0 ? -1 : 0;
+                    ll = value;
+                }
+                break;
+            }
+            case ColumnType.DECIMAL64: {
+                final long value = readLong();
+                if (value != Decimals.DECIMAL64_NULL) {
+                    hh = hl = lh = value < 0 ? -1 : 0;
+                    ll = value;
+                }
+                break;
+            }
+            case ColumnType.DECIMAL128: {
+                final long hi = readLong();
+                final long lo = readLong();
+                if (hi != Decimals.DECIMAL128_HI_NULL || lo != Decimals.DECIMAL128_LO_NULL) {
+                    hh = hl = hi < 0 ? -1 : 0;
+                    lh = hi;
+                    ll = lo;
+                }
+                break;
+            }
+            case ColumnType.DECIMAL256:
+                hh = readLong();
+                hl = readLong();
+                lh = readLong();
+                ll = readLong();
+                break;
+            default:
+                throw new UnsupportedOperationException("unsupported column type: " + ColumnType.nameOf(type));
+        }
+        if (name != null) {
+            bindVariableService.setDecimal(name, hh, hl, lh, ll, type);
+        } else {
+            bindVariableService.setDecimal(index, hh, hl, lh, ll, type);
+        }
+    }
+
     private double readDouble() {
         checkMemSize(Double.BYTES);
         final double value = eventMem.getDouble(offset);
@@ -248,6 +380,9 @@ public class WalEventCursor {
             case MAT_VIEW_DATA:
                 mvDataInfo.read();
                 break;
+            case LIVE_VIEW_DATA:
+                lvDataInfo.read();
+                break;
             case SQL:
                 sqlInfo.read();
                 break;
@@ -256,11 +391,20 @@ public class WalEventCursor {
             case MAT_VIEW_INVALIDATE:
                 mvInvalidationInfo.read();
                 break;
+            case MAT_VIEW_DEFINITION:
+                mvDefinitionInfo.read();
+                break;
             case VIEW_DEFINITION:
                 viewDefinitionInfo.read();
                 break;
             default:
-                throw CairoException.critical(CairoException.METADATA_VALIDATION).put("Unsupported WAL event type: ").put(type);
+                // Only the reserved downstream range 64..127 is a valid unknown payload;
+                // any other unhandled byte is a corrupt record, not a custom event.
+                if (!WalTxnType.isDownstreamType(type)) {
+                    throw CairoException.critical(CairoException.METADATA_VALIDATION).put("Unsupported WAL event type: ").put(type);
+                }
+                unknownInfo.read();
+                break;
         }
     }
 
@@ -429,6 +573,21 @@ public class WalEventCursor {
         }
     }
 
+    public class LiveViewDataInfo extends DataInfo {
+        private long maxBaseSeqTxnInBlock;
+
+        public long getMaxBaseSeqTxnInBlock() {
+            return maxBaseSeqTxnInBlock;
+        }
+
+        @Override
+        protected void read() {
+            super.read();
+            // The single LV-specific extra field; symbol map diffs follow.
+            maxBaseSeqTxnInBlock = readLong();
+        }
+    }
+
     public class MatViewDataInfo extends DataInfo {
         private long lastRefreshBaseTableTxn;
         private long lastRefreshTimestampUs;
@@ -455,14 +614,81 @@ public class WalEventCursor {
         }
     }
 
+    /**
+     * The event of {@code ALTER MATERIALIZED VIEW ... AS}: the view's base table name, which the statement validated
+     * against, its SQL text, whether the statement changed the base table, and the id and column structure version of
+     * the base table that the statement validated against.
+     */
+    public class MatViewDefinitionInfo {
+        private final StringSink baseTableName = new StringSink();
+        private final StringSink matViewSql = new StringSink();
+        private long baseStructureVersion;
+        private int baseTableId;
+        private boolean isBaseTableChange;
+
+        /**
+         * Returns the column structure version of the base table that the statement read before it validated the SQL:
+         * the statement's validation saw at least the base column changes up to it.
+         */
+        public long getBaseStructureVersion() {
+            return baseStructureVersion;
+        }
+
+        public int getBaseTableId() {
+            return baseTableId;
+        }
+
+        public CharSequence getBaseTableName() {
+            return baseTableName;
+        }
+
+        public CharSequence getMatViewSql() {
+            return matViewSql;
+        }
+
+        public boolean isBaseTableChange() {
+            return isBaseTableChange;
+        }
+
+        private void read() {
+            baseTableName.clear();
+            baseTableName.put(readStr());
+            matViewSql.clear();
+            matViewSql.put(readStr());
+            isBaseTableChange = readBool();
+            baseTableId = readInt();
+            baseStructureVersion = readLong();
+        }
+    }
+
     public class MatViewInvalidationInfo {
+        private final StringSink backlogLostReason = new StringSink();
         private final StringSink error = new StringSink();
         private final LongList refreshIntervals = new LongList();
+        private int baseTableId;
+        private boolean hasBacklogLostReason;
         private boolean invalid;
         private long lastPeriodHi;
         private long lastRefreshBaseTableTxn;
         private long lastRefreshTimestampUs;
         private long refreshIntervalsBaseTxn;
+
+        /**
+         * Returns the id of the base table that the refresh position and the cached intervals belong to, or
+         * {@link MatViewState#BASE_TABLE_ID_UNKNOWN} when the event carries none, as an event that a previous
+         * version wrote.
+         */
+        public int getBaseTableId() {
+            return baseTableId;
+        }
+
+        /**
+         * Returns the cause of a lost backlog that the event carries, or null when the view's backlog is tracked, the
+         * view is valid, or the event predates the marker.
+         */
+        public @Nullable CharSequence getBacklogLostReason() {
+            return hasBacklogLostReason ? backlogLostReason : null;
+        }
 
         public CharSequence getInvalidationReason() {
             return error;
@@ -514,6 +740,23 @@ public class WalEventCursor {
                 }
             } else {
                 refreshIntervalsBaseTxn = -1;
+            }
+
+            if (nextOffset - offset >= Integer.BYTES) {
+                baseTableId = readInt();
+            } else {
+                baseTableId = MatViewState.BASE_TABLE_ID_UNKNOWN;
+            }
+
+            // The backlog-lost marker follows the id; an event written before the marker existed ends at the id.
+            backlogLostReason.clear();
+            hasBacklogLostReason = false;
+            if (nextOffset - offset >= Integer.BYTES) {
+                final CharSequence reason = readStr();
+                if (reason != null) {
+                    backlogLostReason.put(reason);
+                    hasBacklogLostReason = true;
+                }
             }
         }
     }
@@ -608,40 +851,24 @@ public class WalEventCursor {
                     case ColumnType.UUID:
                         bindVariableService.setUuid(i, readLong(), readLong());
                         break;
-                    case ColumnType.ARRAY:
+                    case ColumnType.ARRAY: {
                         // Multiple arrayView objects might be bind to variables, and in `ArrayBindVariable`,
                         // arrayView does not clone its meta information, so `arrayViewPool` is needed.
                         // Same as `setBin`
-                        bindVariableService.setArray(i, readArray(arrayViewPool.next()));
+                        bindVariableService.define(i, type, 0);
+                        final ArrayView array = readArray(arrayViewPool.next());
+                        if (!array.isNull()) {
+                            bindVariableService.setArray(i, array);
+                        }
                         break;
+                    }
                     case ColumnType.DECIMAL8:
-                        byte decimal8 = readByte();
-                        long s = decimal8 < 0 ? -1 : 0;
-                        bindVariableService.setDecimal(i, s, s, s, decimal8, type);
-                        break;
                     case ColumnType.DECIMAL16:
-                        short decimal16 = readShort();
-                        s = decimal16 < 0 ? -1 : 0;
-                        bindVariableService.setDecimal(i, s, s, s, decimal16, type);
-                        break;
                     case ColumnType.DECIMAL32:
-                        int decimal32 = readInt();
-                        s = decimal32 < 0 ? -1 : 0;
-                        bindVariableService.setDecimal(i, s, s, s, decimal32, type);
-                        break;
                     case ColumnType.DECIMAL64:
-                        long decimal64 = readLong();
-                        s = decimal64 < 0 ? -1 : 0;
-                        bindVariableService.setDecimal(i, s, s, s, decimal64, type);
-                        break;
                     case ColumnType.DECIMAL128:
-                        long hi = readLong();
-                        long lo = readLong();
-                        s = hi < 0 ? -1 : 0;
-                        bindVariableService.setDecimal(i, s, s, hi, lo, type);
-                        break;
                     case ColumnType.DECIMAL256:
-                        bindVariableService.setDecimal(i, readLong(), readLong(), readLong(), readLong(), type);
+                        readDecimal(bindVariableService, i, null, type);
                         break;
                     default:
                         throw new UnsupportedOperationException("unsupported column type: " + ColumnType.nameOf(type));
@@ -707,40 +934,13 @@ public class WalEventCursor {
                     case ColumnType.UUID:
                         bindVariableService.setUuid(name, readLong(), readLong());
                         break;
-                    case ColumnType.ARRAY:
-                        // Multiple arrayView objects might be bind to variables, and in `ArrayBindVariable`,
-                        // arrayView does not clone its meta information, so `arrayViewPool` is needed.
-                        // Same as `setBin`
-                        bindVariableService.setArray(i, readArray(arrayViewPool.next()));
-                        break;
                     case ColumnType.DECIMAL8:
-                        byte decimal8 = readByte();
-                        long s = decimal8 < 0 ? -1 : 0;
-                        bindVariableService.setDecimal(name, s, s, s, decimal8, type);
-                        break;
                     case ColumnType.DECIMAL16:
-                        short decimal16 = readShort();
-                        s = decimal16 < 0 ? -1 : 0;
-                        bindVariableService.setDecimal(name, s, s, s, decimal16, type);
-                        break;
                     case ColumnType.DECIMAL32:
-                        int decimal32 = readInt();
-                        s = decimal32 < 0 ? -1 : 0;
-                        bindVariableService.setDecimal(name, s, s, s, decimal32, type);
-                        break;
                     case ColumnType.DECIMAL64:
-                        long decimal64 = readLong();
-                        s = decimal64 < 0 ? -1 : 0;
-                        bindVariableService.setDecimal(name, s, s, s, decimal64, type);
-                        break;
                     case ColumnType.DECIMAL128:
-                        long hi = readLong();
-                        long lo = readLong();
-                        s = hi < 0 ? -1 : 0;
-                        bindVariableService.setDecimal(name, s, s, hi, lo, type);
-                        break;
                     case ColumnType.DECIMAL256:
-                        bindVariableService.setDecimal(name, readLong(), readLong(), readLong(), readLong(), type);
+                        readDecimal(bindVariableService, -1, name, type);
                         break;
                     default:
                         throw new UnsupportedOperationException("unsupported column type: " + ColumnType.nameOf(type));
@@ -759,10 +959,45 @@ public class WalEventCursor {
         }
     }
 
+    public class UnknownInfo {
+        private long payloadAddr;
+        private long payloadSize;
+
+        public long getPayloadAddr() {
+            return payloadAddr;
+        }
+
+        public long getPayloadSize() {
+            return payloadSize;
+        }
+
+        public byte getType() {
+            return type;
+        }
+
+        private void read() {
+            if (nextOffset < offset) {
+                throw CairoException.critical(CairoException.METADATA_VALIDATION)
+                        .put("corrupt WAL event frame, payload size is negative [offset=").put(offset)
+                        .put(", nextOffset=").put(nextOffset).put(']');
+            }
+            payloadSize = nextOffset - offset;
+            checkMemSize(payloadSize);
+            payloadAddr = eventMem.addressOf(offset);
+            offset = nextOffset;
+        }
+    }
+
     public class ViewDefinitionInfo {
         private final StringSink sink = new StringSink();
         private final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> viewDependencies = new LowerCaseCharSequenceObjHashMap<>();
+        private int formatVersion;
         private String viewSql;
+
+        // the format version of the definition, see ViewDefinition.getFormatVersion()
+        public int getFormatVersion() {
+            return formatVersion;
+        }
 
         public LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> getViewDependencies() {
             return viewDependencies;
@@ -788,6 +1023,9 @@ public class WalEventCursor {
                 // they will be used in the view definition
                 viewDependencies.put(tableName, columns);
             }
+            // an event an earlier release wrote, or one of the initial version, ends here, see
+            // WalEventWriter.appendViewDefinition()
+            formatVersion = nextOffset - offset >= Integer.BYTES ? readInt() : ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL;
         }
 
         private String readString() {

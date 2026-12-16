@@ -33,17 +33,23 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.pool.PoolListener;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
+import io.questdb.cairo.view.ViewStateStore;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.cutlass.pgwire.DefaultPGCircuitBreakerRegistry;
 import io.questdb.cutlass.pgwire.PGConfiguration;
 import io.questdb.cutlass.pgwire.PGServer;
+import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.QueryFutureUpdateListener;
 import io.questdb.griffin.QueryRegistry;
+import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -59,6 +65,7 @@ import io.questdb.std.CharSequenceObjHashMap;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
 import io.questdb.std.IntIntHashMap;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -74,10 +81,14 @@ import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf16Sink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.view.ReaderHoldingThread;
+import io.questdb.test.cairo.view.ViewCompileParker;
 import io.questdb.test.cutlass.NetUtils;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Before;
@@ -103,6 +114,7 @@ import java.sql.Date;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Time;
@@ -125,10 +137,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.IntConsumer;
 import java.util.stream.Collectors;
 import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
+import static io.questdb.PropertyKey.CAIRO_VIEW_COMPILE_BUSY_RETRY_TIMEOUT;
 import static io.questdb.PropertyKey.CAIRO_WRITER_ALTER_BUSY_WAIT_TIMEOUT;
 import static io.questdb.PropertyKey.CAIRO_WRITER_ALTER_MAX_WAIT_TIMEOUT;
 import static io.questdb.cairo.sql.SqlExecutionCircuitBreaker.TIMEOUT_FAIL_ON_FIRST_CHECK;
@@ -183,6 +197,7 @@ public class PGJobContextTest extends BasePGTest {
     private static String stringTypeName;
     private final Rnd bufferSizeRnd = TestUtils.generateRandom(LOG);
     private final boolean walEnabled;
+    private int scenarioCount;
 
     public PGJobContextTest() {
         this.walEnabled = TestUtils.isWal();
@@ -1252,7 +1267,7 @@ public class PGJobContextTest extends BasePGTest {
 
     @Test
     public void testAllTypesSelectExtended() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             CallableStatement stmt = connection.prepareCall(
                     "create table x as (select" +
                             " cast(x as int) kk, " +
@@ -1343,7 +1358,7 @@ public class PGJobContextTest extends BasePGTest {
 
     @Test
     public void testAlterViewInvalidatesCachedPlan() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (Statement stmt = connection.createStatement()) {
                 stmt.execute("create view v as (select x from long_sequence(5))");
 
@@ -1388,7 +1403,7 @@ public class PGJobContextTest extends BasePGTest {
     public void testArrayBindingVars() throws Exception {
         // In simple mode bind vars are interpolated into the query text,
         // and we don't have implicit cast from string to array, so test extended mode only.
-        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
             try (PreparedStatement stmt = connection.prepareStatement("create table x (al double[][])")) {
                 stmt.execute();
             }
@@ -1484,7 +1499,7 @@ public class PGJobContextTest extends BasePGTest {
 
     @Test
     public void testArrayBindingVarsWrongDimensions() throws Exception {
-        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
             try (PreparedStatement stmt = connection.prepareStatement("create table x (al double[][])")) {
                 stmt.execute();
             }
@@ -1688,7 +1703,7 @@ if __name__ == "__main__":
 
     @Test
     public void testBasicFetch() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             int totalRows = 100;
 
@@ -1723,7 +1738,7 @@ if __name__ == "__main__":
 
     @Test
     public void testBasicFetchIPv4() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             int totalRows = 100;
             IntIntHashMap map = new IntIntHashMap();
@@ -1861,7 +1876,7 @@ if __name__ == "__main__":
 
     @Test
     public void testBasicFetchIPv4MultiCol() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             int totalRows = 100;
             IntIntHashMap map = new IntIntHashMap();
@@ -2004,7 +2019,7 @@ if __name__ == "__main__":
 
     @Test
     public void testBasicFetchIPv4Null() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             int totalRows = 100;
             IntIntHashMap map = new IntIntHashMap();
@@ -2142,7 +2157,7 @@ if __name__ == "__main__":
 
     @Test
     public void testBatchInsertWithTransaction() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (Statement statement = connection.createStatement()) {
                 statement.executeUpdate("create table test (id long,val int)");
                 statement.executeUpdate("create table test2(id long,val int)");
@@ -2449,7 +2464,7 @@ if __name__ == "__main__":
 
     @Test
     public void testBindVariableDropLastPartitionListWithWeekPrecision() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             connection.prepareStatement("CREATE TABLE x (l LONG, ts TIMESTAMP, date DATE) TIMESTAMP(ts) PARTITION BY WEEK").execute();
             connection.prepareStatement("INSERT INTO x VALUES (12, '2023-02-11T11:12:22.116234Z', '2023-02-11'::date)").execute();
@@ -2480,7 +2495,7 @@ if __name__ == "__main__":
 
     @Test
     public void testBindVariableInFilter() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             connection.prepareStatement("create table x (l long, ts timestamp) timestamp(ts) partition by YEAR").execute();
             connection.prepareStatement("insert into x values (100, 0)").execute();
@@ -2534,7 +2549,7 @@ if __name__ == "__main__":
 
     @Test
     public void testBindVariableInVarArg() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             connection.prepareStatement("create table x (s symbol, ts timestamp) timestamp(ts) partition by YEAR").execute();
             connection.prepareStatement("insert into x values ('a', 0)").execute();
@@ -2641,7 +2656,7 @@ if __name__ == "__main__":
 
     @Test
     public void testBindVariableIsNotNull() throws Exception {
-        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             connection.prepareStatement("create table tab1 (value int, ts timestamp) timestamp(ts) partition by DAY").execute();
             connection.prepareStatement("insert into tab1 (value, ts) values (100, 0)").execute();
@@ -2808,7 +2823,7 @@ if __name__ == "__main__":
 
     @Test
     public void testBindVariableIsNull() throws Exception {
-        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             connection.prepareStatement("create table tab1 (value int, ts timestamp) timestamp(ts) partition by YEAR").execute();
             connection.prepareStatement("insert into tab1 (value, ts) values (100, 0)").execute();
@@ -3033,7 +3048,7 @@ if __name__ == "__main__":
 
     @Test
     public void testByteBindingVariable() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             final PreparedStatement statement = connection.prepareStatement("create table x (a byte)");
             statement.execute();
 
@@ -3056,7 +3071,7 @@ if __name__ == "__main__":
 
     @Test
     public void testCairoException() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.prepareStatement("create table xyz(a int)").execute();
             try (TableWriter ignored1 = getWriter("xyz")) {
                 connection.prepareStatement("drop table xyz").execute();
@@ -3070,7 +3085,7 @@ if __name__ == "__main__":
 
     @Test
     public void testCancelOneQueryOutOfMultipleRunningOnes() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (_, binary, mode, port) -> {
             execute("create table if not exists tab as " +
                     "(select x::timestamp ts, x, rnd_double() d " +
                     "from long_sequence(1)) " +
@@ -3192,7 +3207,7 @@ if __name__ == "__main__":
                 "insert into dest select count(*)::timestamp, 0, 0.0 from tab t1 join tab t2 on t1.x = t2.x where sleep(120000)",
                 "update dest set l = t1.x from (tab where d > 0 limit 1, -1 ) t1 where sleep(120000)"
         };
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             execute("create table if not exists tab as " +
                     "(select x::timestamp ts, x, rnd_double() d from long_sequence(5)) timestamp(ts) partition by day");
             execute("create table if not exists dest as (select x l from long_sequence(10))");
@@ -3231,7 +3246,7 @@ if __name__ == "__main__":
 
     @Test
     public void testCancelRunningQueryWithPivotInSubquery() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             execute("create table if not exists pivot_data (grp symbol, cat symbol, val int)");
             execute("create table if not exists pivot_cats as " +
                     "(select ('sym' || x) as sym from long_sequence(10))");
@@ -3405,8 +3420,111 @@ if __name__ == "__main__":
     }
 
     @Test
+    public void testCloseStatementBeforeBindMustNotResumeSuspendedCursor() throws Exception {
+        // Targets the post-lookup `closeSuspendedCursor()` guard in `msgBind`.
+        //
+        // Setup:
+        //   Parse(S_1, "SELECT 1") + Sync,
+        //   Parse(S_2, "SELECT x FROM long_sequence(5)") + Sync,
+        //   Bind('' -> S_2) + Execute('', 2) + Sync   -- S_2 suspended after row 2.
+        //
+        // Bug-trigger (one message group, no intermediate Sync):
+        //   Close-S(S_1) + Bind('' -> S_2) + Execute('', 10) + Sync.
+        //
+        // After the previous suspended Execute, `pipelineCurrentEntry` is S_2 with
+        // `stateSuspended = true`. `Close-S(S_1)` runs `releaseToPoolIfAbandoned(S_2)`,
+        // which calls `clearState()` but does NOT touch the cursor or `stateSuspended`.
+        // The pre-lookup `closeSuspendedCursor()` in `msgBind` then sees `S_1` (the close
+        // target, not suspended) and skips. The lookup re-introduces S_2 with the
+        // cursor still alive, and without the post-lookup guard `msgExecuteSelect`
+        // would skip `factory.getCursor()` and resume from row 3. The post-lookup
+        // guard frees the cursor before `setStateBind(true)`, so the next Execute
+        // calls `factory.getCursor()` fresh.
+        //
+        // Pre-fix output: 3 DataRows (3,4,5) + "SELECT 3" -- the resumed cursor.
+        // Post-fix output: 5 DataRows (1..5) + "SELECT 5" -- a fresh cursor.
+        //
+        // Response order matches the request order: CloseComplete (Close-S),
+        // BindComplete (Bind), 5 DataRows + CommandComplete (Execute), RFQ (Sync).
+        assertHexScript("""
+                >0000003600030000757365720061646d696e0064617461626173650071646200636c69656e745f656e636f64696e6700555446380000
+                <520000000800000003
+                >700000000a717565737400
+                <520000000800000000530000001154696d655a6f6e6500474d5400530000001d6170706c69636174696f6e5f6e616d6500517565737444420053000000187365727665725f76657273696f6e0031312e33005300000019696e74656765725f6461746574696d6573006f6e005300000019636c69656e745f656e636f64696e670055544638004b0000000c0000003fbb8b96505a0000000549
+                >5000000013535f310053454c45435420310000005300000004
+                <31000000045a0000000549
+                >5000000029535f320053454c45435420782046524f4d206c6f6e675f73657175656e63652835290000005300000004
+                <31000000045a0000000549
+                >420000000f00535f3200000000000000450000000900000000025300000004
+                <3200000004440000000b00010000000131440000000b0001000000013273000000045a0000000549
+                >430000000953535f3100420000000f00535f32000000000000004500000009000000000a5300000004
+                <33000000043200000004440000000b00010000000131440000000b00010000000132440000000b00010000000133440000000b00010000000134440000000b00010000000135430000000d53454c4543542035005a0000000549
+                >5800000004
+                """);
+    }
+
+    @Test
+    public void testCloseStatementMustNotLeakSuspendedCursorOnAnotherNamedStatement() throws Exception {
+        // A `Close-Statement` for one named prepared statement must not leak a
+        // suspended cursor on a different named prepared statement.
+        //
+        // pgjdbc only sends `Close-S` when its local cache evicts a CachedQuery.
+        // Setting preparedStatementCacheQueries=0 evicts on every close(), which
+        // makes the wire sequence deterministic. prepareThreshold=-1 forces a
+        // server-side named statement on the first execution (default = 5 would
+        // use an anonymous statement on the first call, leaving no name to close).
+        assertWithPgServer(Mode.EXTENDED, true, -1, (ignoredConn, _, _, port) -> {
+            Properties properties = new Properties();
+            properties.setProperty("user", "admin");
+            properties.setProperty("password", "quest");
+            properties.setProperty("prepareThreshold", "-1");
+            properties.setProperty("preparedStatementCacheQueries", "0");
+            try (Connection connection = DriverManager.getConnection(
+                    "jdbc:postgresql://127.0.0.1:" + port + "/qdb", properties)) {
+                try (Statement stmt = connection.createStatement()) {
+                    stmt.executeUpdate("create table tab ( a int, b long, ts timestamp)");
+                }
+
+                // S_1 -- something to close later.
+                PreparedStatement ps1 = connection.prepareStatement("select 1");
+                ps1.executeQuery().close();
+
+                // S_2 -- suspended after row 2 of 3.
+                PreparedStatement ps2 = connection.prepareStatement("show columns from tab");
+                ps2.setMaxRows(2);
+                ps2.executeQuery().close();
+
+                // Triggers Close-S for S_1 to be queued on the next executeQuery.
+                ps1.close();
+
+                // Wire sequence pgjdbc emits: Close-S(S_1), Sync, Bind('' -> S_2), Execute, Sync.
+                // Pre-fix, msgClose ran releaseToPoolIfAbandoned on the suspended S_2, which
+                // only called clearState() and left the cursor alive. The subsequent Bind
+                // looked S_2 up with its cursor still alive, msgExecuteSelect skipped
+                // factory.getCursor() and resumed from row 2 -- so this would return
+                // just `ts` instead of all 3 rows.
+                ps2.setMaxRows(6);
+                sink.clear();
+                try (ResultSet rs = ps2.executeQuery()) {
+                    assertResultSet(
+                            """
+                                    column[VARCHAR],type[VARCHAR],indexed[BIT],indexBlockCapacity[INTEGER],symbolCached[BIT],symbolCapacity[INTEGER],symbolTableSize[INTEGER],designated[BIT],upsertKey[BIT],indexType[VARCHAR],indexInclude[VARCHAR]
+                                    a,INT,false,0,false,0,0,false,false,,
+                                    b,LONG,false,0,false,0,0,false,false,,
+                                    ts,TIMESTAMP,false,0,false,0,0,false,false,,
+                                    """,
+                            sink,
+                            rs
+                    );
+                }
+                ps2.close();
+            }
+        });
+    }
+
+    @Test
     public void testContextClearsTransactionFlag() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, mode, port) -> {
             connection.setAutoCommit(true);
             try (PreparedStatement pstmt = connection.prepareStatement("create table t as " +
                     "(select cast(x + 1 as long) a, cast(x as timestamp) b from long_sequence(0))")) {
@@ -3420,16 +3538,18 @@ if __name__ == "__main__":
                     connection2.prepareStatement("insert into t values (1, 1)").execute();
                 }
             }
-            assertSql("""
-                    count
-                    100
-                    """, "select count(*) from t");
+            assertQuery("select count(*) from t")
+                    .noLeakCheck()
+                    .returnsOnce("""
+                            count
+                            100
+                            """);
         });
     }
 
     @Test
     public void testCreateDropCreateTable() throws Exception {
-        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
             try (Statement stmt = connection.createStatement()) {
                 stmt.execute("create table x as (select x::timestamp as ts from long_sequence(100)) timestamp (ts)");
                 try (ResultSet rs = stmt.executeQuery("select id, table_name, designatedTimestamp, partitionBy, maxUncommittedRows, o3MaxLag, walEnabled, directoryName, dedup, ttlValue, ttlUnit, matView, table_type from tables();")) {
@@ -3460,7 +3580,7 @@ if __name__ == "__main__":
     @Test
     public void testCreateMatView() throws Exception {
         Assume.assumeTrue(walEnabled);
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             // Validate that a prepared create mat view statement validates base table name
             // at execution stage, not when parsing.
             final String createViewSql = "create materialized view price_1h as (" +
@@ -3510,15 +3630,16 @@ if __name__ == "__main__":
 
     @Test
     public void testCreateTableAsSelectExtendedPrepared() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             try (PreparedStatement pstmt = connection.prepareStatement("create table t as " +
                     "(select cast(x + 1 as long) a, cast(x as timestamp) b from long_sequence(10))")) {
                 pstmt.execute();
             }
 
-            assertSql(
-                    """
+            assertQuery("t")
+                    .noLeakCheck()
+                    .returnsOnce("""
                             a\tb
                             2\t1970-01-01T00:00:00.000001Z
                             3\t1970-01-01T00:00:00.000002Z
@@ -3530,8 +3651,7 @@ if __name__ == "__main__":
                             9\t1970-01-01T00:00:00.000008Z
                             10\t1970-01-01T00:00:00.000009Z
                             11\t1970-01-01T00:00:00.000010Z
-                            """, "t"
-            );
+                            """);
 
             // Drop the table and create it once again with the same contents to verify
             // that the named statement gets executed.
@@ -3542,8 +3662,9 @@ if __name__ == "__main__":
                     "(select cast(x + 1 as long) a, cast(x as timestamp) b from long_sequence(10))")) {
                 pstmt.execute();
             }
-            assertSql(
-                    """
+            assertQuery("t")
+                    .noLeakCheck()
+                    .returnsOnce("""
                             a\tb
                             2\t1970-01-01T00:00:00.000001Z
                             3\t1970-01-01T00:00:00.000002Z
@@ -3555,14 +3676,13 @@ if __name__ == "__main__":
                             9\t1970-01-01T00:00:00.000008Z
                             10\t1970-01-01T00:00:00.000009Z
                             11\t1970-01-01T00:00:00.000010Z
-                            """, "t"
-            );
+                            """);
         });
     }
 
     @Test
     public void testCreateTableDuplicateColumnName() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try {
                 connection.prepareStatement(
                         """
@@ -3582,7 +3702,7 @@ if __name__ == "__main__":
 
     @Test
     public void testCreateTableDuplicateColumnNameNonAscii() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try {
                 connection.prepareStatement("""
                         create table tab as (
@@ -3600,7 +3720,7 @@ if __name__ == "__main__":
 
     @Test
     public void testCreateTableExtendedPrepared() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             try (PreparedStatement pstmt = connection.prepareStatement("""
                     create table t (
@@ -3609,15 +3729,15 @@ if __name__ == "__main__":
                         timestamp(b)""")) {
                 pstmt.execute();
             }
-            assertSql(
-                    "a\tb\n", "t"
-            );
+            assertQuery("t")
+                    .noLeakCheck()
+                    .returnsOnce("a\tb\n");
         });
     }
 
     @Test
     public void testCursorFetch() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             int totalRows = 10000;
             int fetchSize = 993;
@@ -3661,7 +3781,7 @@ if __name__ == "__main__":
 
     @Test
     public void testDDL() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (final PreparedStatement statement = connection.prepareStatement("create table x (a int)")) {
                 statement.execute();
                 try (
@@ -3676,8 +3796,161 @@ if __name__ == "__main__":
     }
 
     @Test
-    public void testDecimalType_insertIntoDecimalColumns() throws Exception {
+    public void testDdlAfterTableChangedDuringViewCompileWait() throws Exception {
+        // A view compile run holds t's reader, so DROP and RENAME of t wait for the run, which then
+        // lets go of t and moves on to another table. During the wait another session replaces t
+        // with a new table, or drops it. The DDL must not act on the new table, and must answer
+        // with an error that both the parse path (RENAME) and the execute path (DROP) report as is.
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
+            node1.setProperty(CAIRO_WRITER_ALTER_BUSY_WAIT_TIMEOUT, Long.MAX_VALUE);
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try {
+                try (Statement statement = connection.createStatement()) {
+                    statement.execute("CREATE TABLE t2 (a INT)");
+                    statement.execute("CREATE VIEW v2 AS (SELECT * FROM t2)");
+                }
+                drainViewQueue();
+                assertDdlAfterTableChangedDuringViewCompileWait(connection, capture, "DROP TABLE t", true, "could not lock 't~' [reason='busyReader']");
+                assertDdlAfterTableChangedDuringViewCompileWait(connection, capture, "DROP TABLE IF EXISTS t", true, "could not lock 't~' [reason='busyReader']");
+                assertDdlAfterTableChangedDuringViewCompileWait(connection, capture, "RENAME TABLE t TO u", true, "table busy [reason=busyReader]");
+                assertDdlAfterTableChangedDuringViewCompileWait(connection, capture, "DROP TABLE t", false, "table does not exist [table=t]");
+                assertDdlAfterTableChangedDuringViewCompileWait(connection, capture, "DROP TABLE IF EXISTS t", false, null);
+                assertDdlAfterTableChangedDuringViewCompileWait(connection, capture, "RENAME TABLE t TO u", false, "table does not exist [table=t]");
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
+    public void testDdlRightAfterAlterWaitsForViewCompile() throws Exception {
+        // ALTER of a non-WAL table queues the recompile of the view over it, and DROP, RENAME and
+        // TRUNCATE of the table run while the recompile holds the table's reader. Each waits for
+        // the recompile instead of failing as busy.
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
+            node1.setProperty(CAIRO_WRITER_ALTER_BUSY_WAIT_TIMEOUT, Long.MAX_VALUE);
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try (Statement statement = connection.createStatement()) {
+                createTableAndViewThenAddColumn(connection);
+                try (PreparedStatement rename = connection.prepareStatement("RENAME TABLE t TO u")) {
+                    executeWhileViewCompileHolds(capture, rename, null);
+                }
+                assertSql(connection, "SELECT * FROM u", """
+                        a[INTEGER],b[INTEGER]
+                        1,null
+                        2,null
+                        """);
+                statement.execute("DROP TABLE u");
+                statement.execute("DROP VIEW v");
+
+                createTableAndViewThenAddColumn(connection);
+                try (PreparedStatement truncate = connection.prepareStatement("TRUNCATE TABLE t")) {
+                    executeWhileViewCompileHolds(capture, truncate, null);
+                    // no compile runs now, the statement runs again at once
+                    truncate.execute();
+                }
+                assertSql(connection, "SELECT count() FROM t", """
+                        count[BIGINT]
+                        0
+                        """);
+
+                statement.execute("ALTER TABLE t ADD COLUMN c INT");
+                try (PreparedStatement drop = connection.prepareStatement("DROP TABLE t")) {
+                    executeWhileViewCompileHolds(capture, drop, null);
+                }
+                assertSql(connection, "SELECT table_name FROM tables() WHERE table_name = 't'", "table_name[VARCHAR]\n");
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
+    public void testDdlWaitingForViewCompileCompletesAfterCancelOrDisconnect() throws Exception {
+        // The wait for a view compile run does not check the circuit breaker, as the busy wait of
+        // ALTER does not. A DROP whose query is cancelled, and a TRUNCATE whose client
+        // disconnects, while they wait still complete once the run ends, and leave nothing busy.
+        // The compile of the view that met the lock of the TRUNCATE retries at the next run (busy
+        // retry timeout 0).
         assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+            node1.setProperty(CAIRO_WRITER_ALTER_BUSY_WAIT_TIMEOUT, Long.MAX_VALUE);
+            node1.setProperty(CAIRO_VIEW_COMPILE_BUSY_RETRY_TIMEOUT, 0);
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try {
+                createTableAndViewThenAddColumn(connection);
+                try (PreparedStatement drop = connection.prepareStatement("DROP TABLE t")) {
+                    executeWhileViewCompileHolds(capture, drop, () -> cancelQuery("DROP TABLE t"));
+                }
+                assertSql(connection, "SELECT table_name FROM tables() WHERE table_name = 't'", "table_name[VARCHAR]\n");
+
+                try (Statement statement = connection.createStatement()) {
+                    statement.execute("DROP VIEW v");
+                }
+                createTableAndViewThenAddColumn(connection);
+                // the server takes the lock of t's readers after the client is gone, and a compile
+                // of the view over t, queued at that moment, meets the lock
+                final ViewCompileInsideLockOfT compileInsideLock = new ViewCompileInsideLockOfT(true);
+                engine.setPoolListener(compileInsideLock);
+                try {
+                    try (
+                            Connection disconnecting = getConnection(mode, port, binary);
+                            PreparedStatement truncate = disconnecting.prepareStatement("TRUNCATE TABLE t")
+                    ) {
+                        try {
+                            executeWhileViewCompileHolds(capture, truncate, () -> disconnecting.abort(Runnable::run));
+                            Assert.fail("expected the disconnect to fail the statement");
+                        } catch (SQLException e) {
+                            TestUtils.assertContains(e.getMessage(), "An I/O error occurred while sending to the backend");
+                        }
+                    }
+                    // the server is done with the statement once it no longer lists it as running
+                    TestUtils.assertEventually(() -> {
+                        try {
+                            assertSql(connection, "SELECT count() FROM query_activity() WHERE query = 'TRUNCATE TABLE t'", """
+                                    count[BIGINT]
+                                    0
+                                    """);
+                        } catch (SQLException e) {
+                            throw new AssertionError(e);
+                        }
+                    });
+                } finally {
+                    engine.setPoolListener(null);
+                }
+                // the server completes the statement after the client is gone
+                TestUtils.assertEventually(() -> {
+                    try {
+                        assertSql(connection, "SELECT count() FROM t", """
+                                count[BIGINT]
+                                0
+                                """);
+                    } catch (SQLException e) {
+                        // the statement still holds the table
+                        throw new AssertionError(e);
+                    }
+                });
+                compileInsideLock.assertDrainedOnce();
+                // the busy retry of the compile that met the lock leaves the view valid with the new column
+                drainViewQueue();
+                assertViewValidWithColumns(connection, """
+                        a,INT
+                        b,INT
+                        """);
+                try (Connection anotherConnection = getConnection(mode, port, binary)) {
+                    assertSql(anotherConnection, "SELECT 1", "1[INTEGER]\n1\n");
+                }
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
+    public void testDecimalType_insertIntoDecimalColumns() throws Exception {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, _, _) -> {
             if (!binary) {
                 return;
             }
@@ -3706,7 +3979,7 @@ if __name__ == "__main__":
 
     @Test
     public void testDecimalType_update_nonPartitionedTable() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (final PreparedStatement statement = connection.prepareStatement("create table x (d1 decimal(16, 5))")) {
                 statement.execute();
                 try (PreparedStatement insert = connection.prepareStatement("insert into x values (?)")) {
@@ -3731,7 +4004,7 @@ if __name__ == "__main__":
 
     @Test
     public void testDecimalType_update_partitionedTable() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (final PreparedStatement statement = connection.prepareStatement("create table x (ts timestamp, d1 decimal(16, 5)) timestamp(ts) partition by DAY")) {
                 statement.execute();
                 try (PreparedStatement insert = connection.prepareStatement("insert into x values (?, ?)")) {
@@ -3760,7 +4033,7 @@ if __name__ == "__main__":
 
     @Test
     public void testDiscardClearsTransactionFlag() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, _, port) -> {
             try (PreparedStatement pstmt = connection.prepareStatement("create table t as " +
                     "(select cast(x + 1 as long) a, cast(x as timestamp) b from long_sequence(0))")) {
                 pstmt.execute();
@@ -3774,10 +4047,12 @@ if __name__ == "__main__":
                     conn2.prepareStatement("insert into t values (1, 1)").execute();
                 }
             }
-            assertSql("""
-                    count
-                    101
-                    """, "select count(*) from t");
+            assertQuery("select count(*) from t")
+                    .noLeakCheck()
+                    .returnsOnce("""
+                            count
+                            101
+                            """);
         });
     }
 
@@ -3828,7 +4103,7 @@ if __name__ == "__main__":
                 {"drop all tables if exists;", "ERROR: unexpected token [if]"},
                 {"drop database ;", "ERROR: 'table' or 'view' or 'materialized view' or 'all' expected"}
         };
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             for (int i = 0, n = sqlExpectedErrMsg.length; i < n; i++) {
                 String[] testData = sqlExpectedErrMsg[i];
                 try (PreparedStatement statement = connection.prepareStatement(testData[0])) {
@@ -3843,7 +4118,7 @@ if __name__ == "__main__":
 
     @Test
     public void testDropTableIfExistsDoesNotFailWhenTableDoesNotExist() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (PreparedStatement statement = connection.prepareStatement("drop table if exists doesnt")) {
                 statement.execute();
             }
@@ -3852,7 +4127,7 @@ if __name__ == "__main__":
 
     @Test
     public void testEmptySql() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (PreparedStatement statement = connection.prepareStatement("")) {
                 statement.execute();
             }
@@ -3876,7 +4151,7 @@ if __name__ == "__main__":
             }
         };
 
-        assertWithPgServerExtendedBinaryOnly((connection, binary, mode, port) -> {
+        assertWithPgServerExtendedBinaryOnly((connection, _, _, _) -> {
             try (
                     PreparedStatement stmt = connection.prepareStatement(
                             "create table x as (" +
@@ -4129,7 +4404,7 @@ if __name__ == "__main__":
 
     @Test
     public void testExecuteAndFailedQueryDoesntLeaveItInRegistry() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             execute("create table trades as (select 'a'::symbol symbol, -1 price from long_sequence(10))");
 
             try (PreparedStatement pstmt = connection.prepareStatement("SELECT symbol,approx_percentile(price, 50, 2) from trades")) {
@@ -4143,7 +4418,7 @@ if __name__ == "__main__":
                 pstmt.setString(1, "SELECT symbol,approx_percentile(price, 50, 2) from trades");
                 ResultSet rs = pstmt.executeQuery();
                 sink.clear();
-                assertResultSet("query_id[BIGINT],worker_id[BIGINT],worker_pool[VARCHAR],username[VARCHAR],query_start[TIMESTAMP],state_change[TIMESTAMP],state[VARCHAR],is_wal[BIT],query[VARCHAR]\n",
+                assertResultSet("query_id[BIGINT],worker_id[BIGINT],worker_pool[VARCHAR],username[VARCHAR],query_start[TIMESTAMP],state_change[TIMESTAMP],state[VARCHAR],is_wal[BIT],query[VARCHAR],memory_used[BIGINT],memory_limit[BIGINT],resource_group[VARCHAR]\n",
                         sink, rs
                 );
             }
@@ -4154,7 +4429,7 @@ if __name__ == "__main__":
     public void testExecuteSameQueryManyTimesWithMaxRowsReturnsCorrectResult() throws Exception {
         // this test exercises maxRows feature of the protocol, which is not supported (not sent to the server)
         // in "simple" mode.
-        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
             try (Statement stmt = connection.createStatement()) {
                 stmt.executeUpdate("create table if not exists tab ( a int, b long, ts timestamp)");
             }
@@ -4220,7 +4495,7 @@ if __name__ == "__main__":
 
     @Test
     public void testExplainPlan() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (PreparedStatement pstmt = connection.prepareStatement("create table xx as (" +
                     "select x," +
                     " timestamp_sequence(0, 1000) ts" +
@@ -4251,7 +4526,7 @@ if __name__ == "__main__":
     public void testExplainPlanWithBindVariables() throws Exception {
         sharedQueryWorkerCount = 2; // Set to 1 to enable parallel query plans
         try {
-            assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+            assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, _) -> {
                 try (PreparedStatement pstmt = connection.prepareStatement("create table xx as (" +
                         "select x," +
                         " timestamp_sequence(0, 1000) ts" +
@@ -4318,7 +4593,7 @@ if __name__ == "__main__":
 
     @Test
     public void testExplainPlanWithBindVariablesFailsIfAllValuesArentSet() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL & ~CONN_AWARE_SIMPLE, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL & ~CONN_AWARE_SIMPLE, (connection, _, _, _) -> {
             try (PreparedStatement statement = connection.prepareStatement("explain select * from long_sequence(1) where x > ? and x < ? limit 10")) {
                 statement.setLong(1, 0);
                 try {
@@ -4334,7 +4609,7 @@ if __name__ == "__main__":
     public void testExplainPlanWithWhitespaces() throws Exception {
         sharedQueryWorkerCount = 2; // Set to 1 to enable parallel query plans
         try {
-            assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+            assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
                 try (PreparedStatement pstmt = connection.prepareStatement("create table xx as (" +
                         "select x as x," +
                         " 's' || x as str" +
@@ -4369,7 +4644,7 @@ if __name__ == "__main__":
     @Test
     public void testExtendedQueryTimeout() throws Exception {
         maxQueryTime = TIMEOUT_FAIL_ON_FIRST_CHECK;
-        assertWithPgServer(CONN_AWARE_ALL, (conn, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (conn, _, _, _) -> {
             execute("create table t1 as (select 's' || x as s from long_sequence(1000));");
             try (final PreparedStatement statement = conn.prepareStatement("select s, count(*) from t1 group by s ")) {
                 statement.execute();
@@ -4383,7 +4658,7 @@ if __name__ == "__main__":
     @Test
     public void testFetch10RowsAtaTime() throws Exception {
         // fetch works only in extended query mode
-        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             try (PreparedStatement pstmt = connection.prepareStatement(
                     "create table xx as (" +
@@ -4539,7 +4814,7 @@ if __name__ == "__main__":
 
     @Test
     public void testFetchTablePartitions() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (PreparedStatement stmt = connection.prepareStatement("create table if not exists t1 as " +
                     "(" +
                     "select dateadd('h', x::int, '2023-03-23T00:00:00.000000Z') as ts  " +
@@ -4586,7 +4861,7 @@ if __name__ == "__main__":
 
     @Test
     public void testFetchWithBindVariables() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             int totalRows = 10;
 
@@ -4660,7 +4935,7 @@ if __name__ == "__main__":
 
     @Test
     public void testGeoHashInsert() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             execute("create table xyz (" +
                     "a geohash(1b)," +
                     "b geohash(2b)," +
@@ -4722,7 +4997,7 @@ if __name__ == "__main__":
 
     @Test
     public void testGeoHashSelect() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             Statement statement = connection.createStatement();
 
             // Create table with random values. Selecting it without materializing
@@ -4761,7 +5036,7 @@ if __name__ == "__main__":
 
     @Test
     public void testGetRow() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             Statement stmt = connection.createStatement();
             stmt.setFetchSize(1);
@@ -4856,7 +5131,7 @@ if __name__ == "__main__":
 
     @Test
     public void testGroupByExpressionNotAppearingInSelectClause() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (conn, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (conn, _, _, _) -> {
             execute("create table t1 as (select 's' || x as s from long_sequence(1000));");
             try (final PreparedStatement statement = conn.prepareStatement("select count(*) from t1 group by 1+2")) {
                 try (ResultSet rs = statement.executeQuery()) {
@@ -4869,7 +5144,7 @@ if __name__ == "__main__":
 
     @Test
     public void testGroupByExpressionNotAppearingInSelectClauseWhenTableIsEmpty() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (conn, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (conn, _, _, _) -> {
             execute("create table t1 ( s string );");
             try (final PreparedStatement statement = conn.prepareStatement("select count(*) from t1 group by 1+2")) {
                 try (ResultSet rs = statement.executeQuery()) {
@@ -4882,7 +5157,7 @@ if __name__ == "__main__":
 
     @Test
     public void testGroupByExpressionWithBindVariableNotAppearingInSelectClause() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (conn, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (conn, _, _, _) -> {
             execute("create table t1 as (select 's' || x as s from long_sequence(1000));");
             try (final PreparedStatement statement = conn.prepareStatement("select count(*) from t1 group by 1+?")) {
                 statement.setLong(1, 1);
@@ -5159,7 +5434,7 @@ if __name__ == "__main__":
 
     @Test
     public void testIPv4Operations() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
 
             connection.prepareStatement("create table x (a ipv4)").execute();
@@ -5297,7 +5572,7 @@ if __name__ == "__main__":
     @Test
     public void testImplicitCastExceptionInWindowFunction() throws Exception {
         skipOnWalRun(); // Non-WAL
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             final String ddl = "CREATE TABLE 'trades' ( " +
                     " symbol SYMBOL, " +
                     " side SYMBOL, " +
@@ -5331,7 +5606,7 @@ if __name__ == "__main__":
 
     @Test
     public void testImplicitStringAndCharConversions() throws Exception {
-        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
 
             try (PreparedStatement stmt = connection.prepareStatement("select ? > 'a'")) {
@@ -5375,7 +5650,7 @@ if __name__ == "__main__":
 
     @Test
     public void testIndexedSymbolBindVariableNotEqualsSingleValueMultipleExecutions() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.prepareStatement("create table x as " +
                     "(" +
                     "select" +
@@ -5447,7 +5722,7 @@ if __name__ == "__main__":
 
     @Test
     public void testIndexedSymbolBindVariableNotMultipleValuesMultipleExecutions() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.prepareStatement("create table x as " +
                     "(" +
                     "select" +
@@ -5511,7 +5786,7 @@ if __name__ == "__main__":
     // Test odd queries that should not be transformed into cursor-based fetches.
     @Test
     public void testInsert() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             int totalRows = 1;
             PreparedStatement tbl = connection.prepareStatement("create table x (a int)");
             tbl.execute();
@@ -5621,7 +5896,7 @@ if __name__ == "__main__":
                 89,2011-04-11 00:00:00.0,2011-04-11 14:40:55.087821,2011-04-11 14:40:55.087,2011-04-11 00:00:00.0,2011-04-11 14:40:55.087821
                 """;
 
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             //
             // test methods of inserting QuestDB's DATA and TIMESTAMP values
             //
@@ -5687,7 +5962,7 @@ if __name__ == "__main__":
 
     @Test
     public void testInsert2dArrayBindingVars() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (PreparedStatement stmt = connection.prepareStatement("create table x (al double[][])")) {
                 stmt.execute();
             }
@@ -5716,7 +5991,7 @@ if __name__ == "__main__":
 
     @Test
     public void testInsert2dArrayBindingVarsWrongDimensions() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (PreparedStatement stmt = connection.prepareStatement("create table x (al double[][])")) {
                 stmt.execute();
             }
@@ -5741,7 +6016,7 @@ if __name__ == "__main__":
     @Test
     public void testInsertAllTypes() throws Exception {
         // heavy bind variable use
-        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
             execute("create table xyz (" +
                     "a byte," +
                     "b char," +
@@ -5932,7 +6207,7 @@ if __name__ == "__main__":
 
     @Test
     public void testInsertAsSelect() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (conn, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (conn, _, _, _) -> {
             conn.createStatement().execute("create table x(ts timestamp, col1 long) timestamp(ts) partition by day wal");
             conn.createStatement().execute("create table y(ts timestamp, col1 long) timestamp(ts) partition by day wal");
 
@@ -5977,7 +6252,7 @@ if __name__ == "__main__":
 
     @Test
     public void testInsertBinaryBindVariable() throws Exception {
-        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
             try (final PreparedStatement insert = connection.prepareStatement("insert into xyz values (?)")) {
                 execute("create table xyz (" +
                         "a binary" +
@@ -6043,7 +6318,7 @@ if __name__ == "__main__":
 
     @Test
     public void testInsertBooleans() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.prepareStatement(
                     "create table booleans (value boolean, ts timestamp) timestamp(ts) partition by YEAR"
             ).execute();
@@ -6131,7 +6406,7 @@ if __name__ == "__main__":
 
     @Test
     public void testInsertDoubleTableWithTypeSuffix() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             final PreparedStatement statement = connection.prepareStatement("create table x (val double)");
             statement.execute();
 
@@ -6170,7 +6445,7 @@ if __name__ == "__main__":
     @Test
     public void testInsertExtendedAndCommit() throws Exception {
         String expectedAll = "count[BIGINT]\n10000\n";
-        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             //
             // test methods of inserting QuestDB's DATA and TIMESTAMP values
@@ -6244,7 +6519,7 @@ if __name__ == "__main__":
 
     @Test
     public void testInsertFloatTableWithTypeSuffix() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             final PreparedStatement statement = connection.prepareStatement("create table x (val float)");
             statement.execute();
 
@@ -6383,7 +6658,7 @@ nodejs code:
 
     @Test
     public void testInsertNoMemLeak() throws Exception {
-        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
             try (Statement statement = connection.createStatement()) {
                 statement.executeUpdate("CREATE TABLE test(id LONG);");
             }
@@ -6411,7 +6686,7 @@ nodejs code:
 
     @Test
     public void testInsertPreparedRenameInsert() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             connection.prepareStatement("CREATE TABLE ts (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY MONTH").execute();
             try (PreparedStatement insert = connection.prepareStatement("INSERT INTO ts VALUES(?, ?)")) {
@@ -6457,7 +6732,7 @@ nodejs code:
 
     @Test
     public void testInsertSelectRenameException() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             connection.prepareStatement("CREATE TABLE ts (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY MONTH").execute();
             connection.prepareStatement("CREATE TABLE ts1 (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY MONTH").execute();
@@ -6504,7 +6779,7 @@ nodejs code:
 
     @Test
     public void testInsertSelectWithParameterBindings() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (
                     final PreparedStatement insertSrc = connection.prepareStatement(
                             "INSERT INTO source_table(id, name, value, ts) VALUES (?, ?, ?, ?)"
@@ -6549,7 +6824,7 @@ nodejs code:
 
     @Test
     public void testInsertStringWithEscapedQuote() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (Statement s = connection.createStatement()) {
                 s.execute("create table t ( s string)");
                 s.executeUpdate("insert into t values ('o''brien ''''')");
@@ -6569,7 +6844,7 @@ nodejs code:
         // 2. insert a record
         // 3. drop table
         // 4. attempt to insert a record (should fail)
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             PreparedStatement statement = connection.prepareStatement("create table x (a int)");
             statement.execute();
 
@@ -6596,7 +6871,7 @@ nodejs code:
 
     @Test
     public void testInsertTimestampAsString() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             String expectedAll = """
                     count[BIGINT]
                     10
@@ -6641,7 +6916,7 @@ nodejs code:
 
     @Test
     public void testInsertTimestampWithTypeSuffix() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             final PreparedStatement statement = connection.prepareStatement("create table x (ts timestamp) timestamp(ts) partition by YEAR");
             statement.execute();
 
@@ -6704,7 +6979,7 @@ nodejs code:
 
     @Test
     public void testInvalidateWriterBetweenInserts() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (Statement statement = connection.createStatement()) {
                 statement.executeUpdate("create table test_batch(id long,val int)");
             }
@@ -6793,7 +7068,7 @@ nodejs code:
 
     @Test
     public void testJsonExtractBindVariable() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             connection.prepareStatement("""
                     create table json_example as  (
@@ -7025,7 +7300,7 @@ nodejs code:
 
     @Test
     public void testLargeBatchCairoExceptionResume() throws Exception {
-        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
             try (Statement statement = connection.createStatement()) {
                 statement.executeUpdate("create table test_large_batch(id long, val int, ts timestamp) timestamp(ts)");
             }
@@ -7079,7 +7354,7 @@ nodejs code:
     public void testLargeBatchInsertMethod() throws Exception {
         assertWithPgServer(
                 CONN_AWARE_EXTENDED,
-                (connection, binary, mode, port) -> {
+                (connection, _, _, _) -> {
                     try (Statement statement = connection.createStatement()) {
                         statement.executeUpdate("create table test_large_batch(id long,val int)");
                     }
@@ -7179,7 +7454,7 @@ nodejs code:
 
         assertWithPgServer(
                 CONN_AWARE_ALL,
-                (connection, binary, mode, port) -> {
+                (connection, _, _, _) -> {
                     PreparedStatement statement = connection.prepareStatement("select 1,2,3 from long_sequence(50)");
                     Statement statement1 = connection.createStatement();
 
@@ -7292,7 +7567,7 @@ nodejs code:
     public void testLargeSelect() throws Exception {
         assertWithPgServer(
                 CONN_AWARE_ALL,
-                (connection, binary, mode, port) -> {
+                (connection, _, _, _) -> {
                     try (Statement statement = connection.createStatement()) {
                         statement.executeUpdate("""
                                 CREATE TABLE IF NOT EXISTS recorded_l1_data (
@@ -7395,7 +7670,7 @@ nodejs code:
 
     @Test
     public void testLatestByDeferredValueFactoriesWithBindVariable() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
 
             try (PreparedStatement pstmt = connection.prepareStatement("CREATE TABLE IF NOT EXISTS tab (" +
                     "ts timestamp, " +
@@ -7443,7 +7718,7 @@ nodejs code:
 
     @Test
     public void testLimitWithBindVariable() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL & ~CONN_AWARE_SIMPLE, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL & ~CONN_AWARE_SIMPLE, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             try (PreparedStatement pstmt = connection.prepareStatement(
                     "create table xx as ( select x from long_sequence(1000) )")) {
@@ -7461,7 +7736,7 @@ nodejs code:
 
     @Test
     public void testLocalCopyFrom() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (
                     final PreparedStatement copy = connection.prepareStatement("copy x from '/test-numeric-headers.csv' with header true");
                     final ResultSet ignore = copy.executeQuery()
@@ -7490,7 +7765,7 @@ nodejs code:
     @Test
     public void testLocalCopyFromCancellation() throws Exception {
         skipOnWalRun(); // non-partitioned table
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (PreparedStatement copyStatement = connection.prepareStatement("copy x from '/test-numeric-headers.csv' with header true")) {
                 String copyID;
                 try (ResultSet rs = copyStatement.executeQuery()) {
@@ -7535,7 +7810,7 @@ nodejs code:
 
     @Test
     public void testLoginBadPassword() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (_, _, _, port) -> {
             Properties properties = new Properties();
             properties.setProperty("user", "admin");
             properties.setProperty("password", "dunno");
@@ -7551,7 +7826,7 @@ nodejs code:
 
     @Test
     public void testLoginBadUsername() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (_, _, _, port) -> {
             Properties properties = new Properties();
             properties.setProperty("user", "joe");
             properties.setProperty("password", "quest");
@@ -7585,6 +7860,33 @@ nodejs code:
     }
 
     @Test
+    public void testLoginWithoutUser() throws Exception {
+        // a startup message without a user, or with an empty one, fails the login like a wrong password
+        assertLoginsRejected(new String[][]{
+                {
+                        // database=qdb
+                        """
+                                >00000016000300006461746162617365007164620000
+                                <520000000800000003
+                                >700000000a717565737400
+                                <450000002e433030303030004d696e76616c696420757365726e616d652f70617373776f726400534552524f520000
+                                <!!""",
+                        "bad password for user [user=null]"
+                },
+                {
+                        // user=, database=qdb
+                        """
+                                >0000001c000300007573657200006461746162617365007164620000
+                                <520000000800000003
+                                >700000000a717565737400
+                                <450000002e433030303030004d696e76616c696420757365726e616d652f70617373776f726400534552524f520000
+                                <!!""",
+                        "bad password for user [user=]"
+                }
+        });
+    }
+
+    @Test
     public void testMalformedInitPropertyName() throws Exception {
         assertHexScript(
                 NetworkFacadeImpl.INSTANCE,
@@ -7606,7 +7908,7 @@ nodejs code:
 
     @Test
     public void testMatchSymbolBindVariable() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             connection.prepareStatement("create table x as (select rnd_symbol('jjke', 'jio2', 'ope', 'nbbe', null) name from long_sequence(50))").execute();
             mayDrainWalQueue();
@@ -7659,14 +7961,14 @@ nodejs code:
     public void testMetadata() throws Exception {
         assertWithPgServer(
                 CONN_AWARE_ALL,
-                (connection, binary, mode, port) -> connection.getMetaData().getColumns("dontcare", "whatever", "x", null).close(),
+                (connection, _, _, _) -> connection.getMetaData().getColumns("dontcare", "whatever", "x", null).close(),
                 () -> recvBufferSize = 2048
         );
     }
 
     @Test
     public void testMicroTimestamp() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.prepareCall("create table x(t timestamp)").execute();
 
             PreparedStatement statement = connection.prepareStatement("insert into x values (?)");
@@ -7709,7 +8011,7 @@ nodejs code:
 
     @Test
     public void testMiscExtendedPrepared() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             try (PreparedStatement pstmt = connection.prepareStatement("begin")) {
                 pstmt.execute();
@@ -7728,7 +8030,7 @@ nodejs code:
 
     @Test
     public void testMultiplePreparedStatements() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             PreparedStatement ps1 = connection.prepareStatement("select 1,2,3 from long_sequence(1)");
             PreparedStatement ps2 = connection.prepareStatement("select 4,5,6 from long_sequence(1)");
             PreparedStatement ps3 = connection.prepareStatement("select 7,8,9 from long_sequence(2)");
@@ -7797,6 +8099,106 @@ nodejs code:
     }
 
     @Test
+    public void testNamedPortalCancellationRebindsExecutionState() throws Exception {
+        final String queryA = "SELECT x FROM long_sequence(3)";
+        final String queryB = "SELECT x + 100 x FROM long_sequence(3)";
+        final AtomicLong queryIdA = new AtomicLong(-1);
+        final AtomicLong queryIdB = new AtomicLong(-1);
+        final AtomicReference<AtomicBoolean> cancelledA = new AtomicReference<>();
+        final AtomicReference<AtomicBoolean> cancelledB = new AtomicReference<>();
+        final AtomicReference<SqlExecutionContext> contextA = new AtomicReference<>();
+        final AtomicReference<SqlExecutionContext> contextB = new AtomicReference<>();
+        final AtomicReference<MemoryTracker> trackerA = new AtomicReference<>();
+        final AtomicReference<MemoryTracker> trackerB = new AtomicReference<>();
+        final QueryRegistry registry = engine.getQueryRegistry();
+        final SqlExecutionCircuitBreakerConfiguration circuitBreakerConfiguration =
+                new DefaultSqlExecutionCircuitBreakerConfiguration() {
+                    @Override
+                    public int getCircuitBreakerThrottle() {
+                        return 1;
+                    }
+                };
+        final PGConfiguration pgConfiguration = new Port0PGConfiguration() {
+            @Override
+            public SqlExecutionCircuitBreakerConfiguration getCircuitBreakerConfiguration() {
+                return circuitBreakerConfiguration;
+            }
+        };
+
+        registry.setListener((query, queryId, context) -> {
+            if (queryA.contentEquals(query)) {
+                ((NetworkSqlExecutionCircuitBreaker) context.getCircuitBreaker()).of(-1);
+                contextA.set(context);
+                queryIdA.set(queryId);
+                trackerA.set(context.getMemoryTracker());
+            } else if (queryB.contentEquals(query)) {
+                ((NetworkSqlExecutionCircuitBreaker) context.getCircuitBreaker()).of(-1);
+                contextB.set(context);
+                queryIdB.set(queryId);
+                trackerB.set(context.getMemoryTracker());
+            }
+        });
+
+        try (SqlExecutionContextImpl cancellationContext = new SqlExecutionContextImpl(engine, 1)
+                .with(AllowAllSecurityContext.INSTANCE)) {
+            assertHexScript(
+                    NetworkFacadeImpl.INSTANCE,
+                    """
+                            >0000003600030000757365720061646d696e0064617461626173650071646200636c69656e745f656e636f64696e6700555446380000
+                            <520000000800000003
+                            >700000000a717565737400
+                            <520000000800000000530000001154696d655a6f6e6500474d5400530000001d6170706c69636174696f6e5f6e616d6500517565737444420053000000187365727665725f76657273696f6e0031312e33005300000019696e74656765725f6461746574696d6573006f6e005300000019636c69656e745f656e636f64696e670055544638004b0000000c0000003fbb8b96505a0000000549
+                            >500000002853410053454c45435420782046524f4d206c6f6e675f73657175656e6365283329000000420000000f41005341000000000000004400000007504100500000003053420053454c4543542078202b2031303020782046524f4d206c6f6e675f73657175656e6365283329000000420000000f420053420000000000000044000000075042005300000004
+                            <31000000043200000004540000001a00017800000000000001000000140008ffffffff000031000000043200000004540000001a00017800000000000001000000140008ffffffff00005a0000000549
+                            >450000000a4100000000015300000004
+                            <440000000b0001000000013173000000045a0000000549
+                            >450000000a4200000000015300000004
+                            <440000000d00010000000331303173000000045a0000000549
+                            >450000000a4100000000005300000004
+                            <4500000029433030303030004d63616e63656c6c6564206279207573657200534552524f5200503100005a0000000549
+                            >5800000004
+                            """,
+                    pgConfiguration,
+                    receiveCount -> {
+                        if (receiveCount == 4) {
+                            Assert.assertTrue(queryIdA.get() > -1);
+                            Assert.assertNotNull(contextA.get());
+                            Assert.assertNotNull(trackerA.get());
+                            QueryRegistry.Entry entryA = registry.getEntry(queryIdA.get());
+                            Assert.assertNotNull(entryA);
+                            cancelledA.set(entryA.getCancelled());
+                            Assert.assertSame(cancelledA.get(), contextA.get().getCircuitBreaker().getCancelledFlag());
+                            Assert.assertSame(trackerA.get(), contextA.get().getMemoryTracker());
+                        } else if (receiveCount == 5) {
+                            Assert.assertTrue(queryIdB.get() > -1);
+                            Assert.assertNotNull(contextB.get());
+                            Assert.assertNotNull(trackerB.get());
+                            QueryRegistry.Entry entryB = registry.getEntry(queryIdB.get());
+                            Assert.assertNotNull(entryB);
+                            cancelledB.set(entryB.getCancelled());
+                            Assert.assertSame(contextA.get(), contextB.get());
+                            Assert.assertNotSame(cancelledA.get(), cancelledB.get());
+                            Assert.assertSame(cancelledB.get(), contextB.get().getCircuitBreaker().getCancelledFlag());
+                            Assert.assertNotSame(trackerA.get(), trackerB.get());
+                            Assert.assertSame(trackerB.get(), contextB.get().getMemoryTracker());
+                            Assert.assertTrue(registry.cancel(queryIdA.get(), cancellationContext));
+                            Assert.assertTrue(cancelledA.get().get());
+                            Assert.assertFalse(cancelledB.get().get());
+                        } else if (receiveCount == 6) {
+                            Assert.assertNull(registry.getEntry(queryIdA.get()));
+                            Assert.assertNotNull(registry.getEntry(queryIdB.get()));
+                            Assert.assertNull(contextA.get().getCircuitBreaker().getCancelledFlag());
+                            Assert.assertNull(contextA.get().getMemoryTracker());
+                            Assert.assertFalse(cancelledB.get().get());
+                        }
+                    }
+            );
+        } finally {
+            registry.setListener(null);
+        }
+    }
+
+    @Test
     public void testNamedPortalForInsert() throws Exception {
         assertMemoryLeak(() -> {
             try (
@@ -7829,7 +8231,7 @@ nodejs code:
 
     @Test
     public void testNamedStatementLimit() throws Exception {
-        assertWithPgServer(Mode.EXTENDED, true, -1, (connection, binary, mode, port) -> {
+        assertWithPgServer(Mode.EXTENDED, true, -1, (connection, _, _, _) -> {
             try (Statement statement = connection.createStatement()) {
                 statement.execute("create table x as (select rnd_str() s from long_sequence(10))");
             }
@@ -7885,7 +8287,7 @@ nodejs code:
     // through execution
     @Test
     public void testNoCursorWithAutoCommit() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             int totalRows = 10;
 
@@ -7994,7 +8396,7 @@ nodejs code:
     public void testNullTypeSerialization() throws Exception {
         assertWithPgServer(
                 CONN_AWARE_ALL,
-                (connection, binary, mode, port) -> {
+                (connection, _, _, _) -> {
                     sink.clear();
                     try (PreparedStatement ps = connection.prepareStatement("create table test as (select x from long_sequence(10))")) {
                         ps.execute();
@@ -8048,6 +8450,41 @@ nodejs code:
                 },
                 () -> recvBufferSize = 2048
         );
+    }
+
+    @Test
+    public void testOverflowingConstantIntProjectionKeepsInt4Descriptor() throws Exception {
+        // INT arithmetic wraps modulo 2^32, so 1_000_000 * 1_000_000 stays an INT and pgwire
+        // describes the column as int4 carrying the wrapped value. IntWidthWrapTest pins the
+        // server-side column type; this pins the wire hop, so a driver keeps mapping the column
+        // to Integer instead of silently switching the Java type when the OID derivation moves.
+        // The third column is the control: widening one operand still yields an int8 descriptor,
+        // so a regression that describes everything as int4 reddens here too.
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
+            sink.clear();
+            try (
+                    PreparedStatement ps = connection.prepareStatement("""
+                            SELECT 1_000_000 * 1_000_000 AS wrapped,
+                                   2_147_483_647 + 1 AS wrapped_to_null,
+                                   1_000_000L * 1_000_000 AS widened""");
+                    ResultSet rs = ps.executeQuery()
+            ) {
+                // the descriptor OIDs the server sent, as the driver names them
+                final ResultSetMetaData metaData = rs.getMetaData();
+                assertEquals("int4", metaData.getColumnTypeName(1));
+                assertEquals("int4", metaData.getColumnTypeName(2));
+                assertEquals("int8", metaData.getColumnTypeName(3));
+
+                assertResultSet(
+                        """
+                                wrapped[INTEGER],wrapped_to_null[INTEGER],widened[BIGINT]
+                                -727379968,null,1000000000000
+                                """,
+                        sink,
+                        rs
+                );
+            }
+        });
     }
 
     @Test
@@ -8110,7 +8547,7 @@ nodejs code:
     //checks that function parser error doesn't persist and affect later queries issued through the same connection
     @Test
     public void testParseErrorDoesNotCorruptConnection() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (PreparedStatement ps1 = connection.prepareStatement("select * from " +
                     "(select cast(x as timestamp) ts, '0x05cb69971d94a00000192178ef80f0' as id, x from long_sequence(10) ) " +
                     "where ts between '2022-03-20' " +
@@ -8134,7 +8571,7 @@ nodejs code:
     @Test
     //checks that function parser error doesn't persist and affect later queries issued through the same connection
     public void testParseErrorDoesntCorruptConnection() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
 
             try (PreparedStatement ps1 = connection.prepareStatement("select * from " +
                     "(select cast(x as timestamp) ts, '0x05cb69971d94a00000192178ef80f0' as id, x from long_sequence(10) ) " +
@@ -8157,8 +8594,36 @@ nodejs code:
     }
 
     @Test
+    public void testPasswordMessageWrongType() throws Exception {
+        // the server requests a cleartext password; the protocol allows only a PasswordMessage ('p') in reply
+        final String[][] messagesAndTypes = {
+                {"5800000004", "88"}, // Terminate
+                {"5300000004", "83"}, // Sync
+                {"510000000d53454c454354203100", "81"}, // Query "SELECT 1"
+                {"000000000a717565737400", "0"}, // the correct password under type 0x00
+                {"7f00000004", "127"},
+                {"8000000004", "128"},
+                {"ff00000004", "255"},
+        };
+        final String[][] scriptsAndLogs = new String[messagesAndTypes.length][];
+        for (int i = 0; i < messagesAndTypes.length; i++) {
+            scriptsAndLogs[i] = new String[]{
+                    """
+                            >0000000804d2162f
+                            <4e
+                            >0000007500030000757365720061646d696e006461746162617365006e6162755f61707000636c69656e745f656e636f64696e67005554463800446174655374796c650049534f0054696d655a6f6e65004575726f70652f4c6f6e646f6e0065787472615f666c6f61745f64696769747300320000
+                            <520000000800000003
+                            >%s
+                            <!!""".formatted(messagesAndTypes[i][0]),
+                    "unexpected password message type [msgType=" + messagesAndTypes[i][1] + ']'
+            };
+        }
+        assertLoginsRejected(scriptsAndLogs);
+    }
+
+    @Test
     public void testPlanWithIndexAndBindingVariables() throws Exception {
-        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
             // columns:
             // hc = high-cardinality column - must be preferred for index-scans
             // lc = low-cardinality column
@@ -8231,7 +8696,7 @@ nodejs code:
 
     @Test
     public void testPlanWithIndexAndSingleBindingVariable() throws Exception {
-        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
             execute(
                     "CREATE TABLE x ( " +
                             "hc SYMBOL INDEX," +
@@ -8271,7 +8736,7 @@ nodejs code:
 
     @Test
     public void testPrepareInsertAsSelect() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             CallableStatement stmt = connection.prepareCall("drop table if exists mining_event;");
             stmt.execute();
 
@@ -8332,7 +8797,7 @@ nodejs code:
 
     @Test
     public void testPreparedStatement() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             PreparedStatement statement = connection.prepareStatement("select 1,2,3 from long_sequence(1)");
             Statement statement1 = connection.createStatement();
 
@@ -8414,7 +8879,7 @@ nodejs code:
 
     @Test
     public void testPreparedStatementInsertSelectNullDesignatedColumn() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, mode, _) -> {
             {
                 try (
                         final Statement statement = connection.createStatement();
@@ -8463,7 +8928,7 @@ nodejs code:
 
     @Test
     public void testPreparedStatementInsertSelectNullNoDesignatedColumn() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (final Statement statement = connection.createStatement()) {
                 statement.execute("create table tab(ts timestamp, value double)");
                 try (PreparedStatement insert = connection.prepareStatement("insert into tab(ts, value) values(?, ?)")) {
@@ -8512,7 +8977,7 @@ nodejs code:
                 }
             };
 
-            final WorkerPool workerPool = new TestWorkerPool(4, conf.getMetrics());
+            final WorkerPool workerPool = new TestWorkerPool("testing", 4, conf.getMetrics(), conf.getWorkerPoolMode());
             try (final PGServer server = createPGWireServer(
                     conf,
                     engine,
@@ -8588,7 +9053,7 @@ nodejs code:
 
     @Test
     public void testPreparedStatementRenameTableReexecution() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.prepareStatement("CREATE TABLE ts as" +
                     " (select x, timestamp_sequence('2022-02-24T04', 2) ts from long_sequence(2) )" +
                     " TIMESTAMP(ts) PARTITION BY MONTH").execute();
@@ -8620,7 +9085,7 @@ nodejs code:
 
     @Test
     public void testPreparedStatementSelectNull() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, mode, _) -> {
             try (final PreparedStatement statement = connection.prepareStatement("select ? from long_sequence(1)")) {
                 sink.clear();
                 statement.setNull(1, Types.NULL);
@@ -8665,7 +9130,7 @@ nodejs code:
     public void testPreparedStatementTextParams() throws Exception {
         assertWithPgServer(
                 CONN_AWARE_ALL,
-                (connection, binary, mode, port) -> {
+                (connection, binary, mode, _) -> {
                     PreparedStatement statement = connection.prepareStatement("select x, ? as \"$1\",? as \"$2\",? as \"$3\",? as \"$4\"," +
                             "? as \"$5\",? as \"$6\",? as \"$7\",? as \"$8\",? as \"$9\",? as \"$10\",? as \"$11\",? as \"$12\",? as \"$13\"," +
                             "? as \"$14\",? as \"$15\",? as \"$16\",? as \"$17\",? as \"$18\",? as \"$19\",? as \"$20\",? as \"$21\" from long_sequence(5)");
@@ -8761,7 +9226,7 @@ nodejs code:
 
     @Test
     public void testPreparedStatementWithBindVariablesOnDifferentConnection() throws Exception {
-        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, _, port) -> {
             try (PreparedStatement statement = connection.prepareStatement(createDatesTblStmt)) {
                 statement.execute();
             }
@@ -8816,7 +9281,7 @@ nodejs code:
 
     @Test
     public void testPreparedStatementWithBindVariablesSetWrongOnSameConnection() throws Exception {
-        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
             try (PreparedStatement statement = connection.prepareStatement(createDatesTblStmt)) {
                 statement.execute();
             }
@@ -8851,7 +9316,7 @@ nodejs code:
 
     @Test
     public void testPreparedStatementWithBindVariablesTimestampRange() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (PreparedStatement statement = connection.prepareStatement(createDatesTblStmt)) {
                 statement.execute();
             }
@@ -8867,7 +9332,7 @@ nodejs code:
 
     @Test
     public void testPreparedStatementWithNowFunction() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (PreparedStatement statement = connection.prepareStatement(
                     "create table xts (ts timestamp) timestamp(ts) partition by YEAR")) {
                 statement.execute();
@@ -8891,7 +9356,7 @@ nodejs code:
 
     @Test
     public void testPreparedStatementWithSystimestampFunction() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (PreparedStatement statement = connection.prepareStatement(
                     "create table xts (ts timestamp) timestamp(ts)")) {
                 statement.execute();
@@ -9029,7 +9494,7 @@ nodejs code:
         final String[] tsOptions = {"", "timestamp(ts)", "timestamp(ts) partition by HOUR"};
         final String strType = ColumnType.nameOf(ColumnType.STRING).toLowerCase();
         for (String tsOption : tsOptions) {
-            assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+            assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
                 execute("drop table if exists tab");
                 execute("create table tab (s symbol index, ts timestamp) " + tsOption);
                 execute("insert into tab select case when x = 10 then null::" + strType + " else x::" + strType + " end, x::timestamp from long_sequence(10) ");
@@ -9139,7 +9604,7 @@ nodejs code:
 
     @Test
     public void testQueryCountMetrics() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             execute("create table x as (select x id from long_sequence(10))");
             // table
             configuration.getMetrics().pgWireMetrics().resetQueryCounters();
@@ -9168,7 +9633,7 @@ nodejs code:
 
     @Test
     public void testQueryCountWithTsSmallerThanMinTsInTable() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (conn, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (conn, _, _, _) -> {
             execute(
                     "create table \"table\" (" +
                             "id symbol, " +
@@ -9211,7 +9676,7 @@ nodejs code:
     @Test
     public void testQueryTimeout() throws Exception {
         maxQueryTime = 100;
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             execute("create table tab as (select rnd_double() d from long_sequence(1000000))");
             try (final PreparedStatement statement = connection.prepareStatement("select * from tab order by d")) {
                 try {
@@ -9227,7 +9692,7 @@ nodejs code:
     @Test
     public void testQueryTimeoutModern() throws Exception {
         maxQueryTime = 100;
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (final PreparedStatement statement = connection.prepareStatement("select sleep(120000)")) {
                 try {
                     statement.execute();
@@ -9240,8 +9705,27 @@ nodejs code:
     }
 
     @Test
+    public void testQueryTimeoutRestartsWithEachExecute() throws Exception {
+        maxQueryTime = 200;
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
+            connection.setAutoCommit(false);
+            try (PreparedStatement statement = connection.prepareStatement("select x from long_sequence(3)")) {
+                statement.setFetchSize(1);
+                try (ResultSet rs = statement.executeQuery()) {
+                    for (int i = 1; i <= 3; i++) {
+                        Assert.assertTrue(rs.next());
+                        Assert.assertEquals(i, rs.getLong(1));
+                        Os.sleep(2 * maxQueryTime);
+                    }
+                    Assert.assertFalse(rs.next());
+                }
+            }
+        });
+    }
+
+    @Test
     public void testQuestDBVersionIncludedInStatus() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             PgConnection pgConnection = connection.unwrap(PgConnection.class);
             String actualVersion = pgConnection.getParameterStatus("questdb_version");
             String expectedVersion = configuration.getBuildInformation().getSwVersion();
@@ -9266,7 +9750,7 @@ nodejs code:
     public void testRegProcedure() throws Exception {
         assertWithPgServer(
                 CONN_AWARE_ALL,
-                (connection, binary, mode, port) -> {
+                (connection, _, _, _) -> {
                     final CallableStatement stmt = connection.prepareCall("SELECT t.oid, t.typname, t.typelem, t.typdelim, t.typinput, r.rngsubtype, t.typtype, t.typbasetype " +
                             "FROM pg_type as t " +
                             "LEFT JOIN pg_range as r ON oid = rngtypid " +
@@ -9284,7 +9768,7 @@ nodejs code:
     @Test
     public void testRegularBatchInsertMethod() throws Exception {
         // bind variables do not work well over "simple" protocol
-        assertWithPgServer(CONN_AWARE_ALL ^ CONN_AWARE_SIMPLE, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL ^ CONN_AWARE_SIMPLE, (connection, _, _, _) -> {
             try (Statement statement = connection.createStatement()) {
                 statement.executeUpdate("create table test_batch(id long,val int)");
             }
@@ -9335,7 +9819,7 @@ nodejs code:
     // --process 25 rows. end of results.
     @Test
     public void testResultSetFetchSizeFour() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             int totalRows = 100;
 
@@ -9366,7 +9850,7 @@ nodejs code:
     // -process results
     @Test
     public void testResultSetFetchSizeOne() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             int totalRows = 100;
 
@@ -9402,7 +9886,7 @@ nodejs code:
     // --process 25 rows. end of results.
     @Test
     public void testResultSetFetchSizeThree() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             int totalRows = 100;
 
@@ -9437,7 +9921,7 @@ nodejs code:
     // --process 75 rows
     @Test
     public void testResultSetFetchSizeTwo() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             int totalRows = 100;
 
@@ -9634,7 +10118,7 @@ nodejs code:
 
     @Test
     public void testRunQueryAfterCancellingPreviousInTheSameConnection() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             execute("create table if not exists tab as " +
                     "(select x::timestamp ts, " +
                     "        x, " +
@@ -9654,7 +10138,7 @@ nodejs code:
 
     @Test
     public void testRunSimpleQueryMultipleTimes() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (Statement statement = connection.createStatement()) {
                 final String query = "select 42 as the_answer";
                 final String expected = """
@@ -9747,7 +10231,7 @@ nodejs code:
     public void testSchemasCall() throws Exception {
         assertWithPgServer(
                 CONN_AWARE_ALL,
-                (connection, binary, mode, port) -> {
+                (connection, _, _, _) -> {
                     try (Statement statement = connection.createStatement()) {
                         statement.executeUpdate("create table test (id long,val int)");
                         statement.executeUpdate("create table test2(id long,val int)");
@@ -9901,7 +10385,7 @@ create table tab as (
 
     @Test
     public void testSelectArrayBindingVars() throws Exception {
-        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
             final Array array1d = connection.createArrayOf("float8", new Double[]{1d, 2d, 3d});
             final Array array2d = connection.createArrayOf("float8", new Double[][]{{1d, 2d, 3d}, {4d, 5d, 6d}});
 
@@ -10036,7 +10520,7 @@ create table tab as (
         sharedQueryWorkerCount = 2; // Set to 1 to enable parallel query plans
 
         try {
-            assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+            assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
                 connection.setAutoCommit(false);
                 connection.prepareStatement("CREATE TABLE tab (ts TIMESTAMP, s INT)").execute();
                 connection.prepareStatement("INSERT INTO tab VALUES ('2023-06-05T11:12:22.116234Z', 1)").execute();//monday
@@ -10125,7 +10609,7 @@ create table tab as (
 
     @Test
     public void testSemicolon() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (final PreparedStatement statement = connection.prepareStatement(";;")) {
                 statement.execute();
             }
@@ -10137,7 +10621,7 @@ create table tab as (
         skipOnWalRun(); // non-partitioned table
         assertWithPgServer(
                 CONN_AWARE_ALL,
-                (connection, binary, mode, port) -> {
+                (connection, _, _, _) -> {
                     connection.setAutoCommit(false);
                     try (PreparedStatement pstmt = connection.prepareStatement("create table t as " +
                             "(select cast(x + 1 as long) a, cast(x as timestamp) b from long_sequence(10))")) {
@@ -10178,7 +10662,7 @@ create table tab as (
         StringSink expectedValue = new StringSink();
         expectedValue.repeat("x", varcharSize);
 
-        assertWithPgServer(Mode.EXTENDED, true, -1, (conn, binary, mode, port) -> {
+        assertWithPgServer(Mode.EXTENDED, true, -1, (conn, _, _, _) -> {
             try (PreparedStatement stmt = conn.prepareStatement(
                     "SELECT x n, lpad('', " + varcharSize + ", 'x')::varchar v FROM long_sequence(3)")) {
                 try (ResultSet rs = stmt.executeQuery()) {
@@ -10209,7 +10693,7 @@ create table tab as (
         StringSink expectedValue = new StringSink();
         expectedValue.repeat("x", varcharSize);
 
-        assertWithPgServer(Mode.EXTENDED, true, -1, (conn, binary, mode, port) -> {
+        assertWithPgServer(Mode.EXTENDED, true, -1, (conn, _, _, _) -> {
             try (PreparedStatement stmt = conn.prepareStatement(
                     "SELECT x n, lpad('', " + varcharSize + ", 'x')::varchar v FROM long_sequence(5)")) {
                 try (ResultSet rs = stmt.executeQuery()) {
@@ -10241,7 +10725,7 @@ create table tab as (
         expectedB.repeat("b", varcharSize);
 
 
-        assertWithPgServer(Mode.EXTENDED, true, -1, (conn, binary, mode, port) -> {
+        assertWithPgServer(Mode.EXTENDED, true, -1, (conn, _, _, _) -> {
             try (PreparedStatement stmt = conn.prepareStatement(
                     "SELECT x n, lpad('', " + varcharSize + ", 'a')::varchar v1, lpad('', " + varcharSize + ", 'b')::varchar v2 FROM long_sequence(2)")) {
                 try (ResultSet rs = stmt.executeQuery()) {
@@ -10293,7 +10777,7 @@ create table tab as (
         // 1. create a table
         // 2. alter table
         // 3. check table column added
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             PreparedStatement statement = connection.prepareStatement("create table x (a int)");
             statement.execute();
 
@@ -10311,7 +10795,7 @@ create table tab as (
     @Test
     public void testSimpleCountQueryTimeout() throws Exception {
         maxQueryTime = TIMEOUT_FAIL_ON_FIRST_CHECK;
-        assertWithPgServer(CONN_AWARE_ALL, (conn, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (conn, _, _, _) -> {
             execute("create table t1 as (select 's' || x as s from long_sequence(1000));");
             try (final Statement statement = conn.createStatement()) {
                 statement.execute("select count(*) from t1 where s = 's10'");
@@ -10325,7 +10809,7 @@ create table tab as (
     @Test
     public void testSimpleGroupByQueryTimeout() throws Exception {
         maxQueryTime = TIMEOUT_FAIL_ON_FIRST_CHECK;
-        assertWithPgServer(CONN_AWARE_ALL, (conn, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (conn, _, _, _) -> {
             execute("create table t1 as (select 's' || x as s from long_sequence(1000));");
             try (final Statement statement = conn.createStatement()) {
                 statement.execute("select s, count(*) from t1 group by s ");
@@ -10420,7 +10904,7 @@ create table tab as (
 
     @Test
     public void testSimpleSimpleQuery() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (Statement statement = connection.createStatement()) {
                 statement.execute(
                         "create table x as (select " +
@@ -10512,7 +10996,7 @@ create table tab as (
 
     @Test
     public void testSimpleVarcharInsert() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             PreparedStatement tbl = connection.prepareStatement("create table x as (" +
                     "select " +
                     "rnd_varchar('A','B','C') v, " +
@@ -10544,7 +11028,7 @@ create table tab as (
 
     @Test
     public void testSingleInClause() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (PreparedStatement statement = connection.prepareStatement(createDatesTblStmt)) {
                 statement.execute();
             }
@@ -10633,7 +11117,7 @@ create table tab as (
         // The driver use to send `timestamp in '2020'` and now it sends
         // `timestamp in ('2020')`. We interpret the latter as "points" rather than intervals.
         // The fix would be to treat `in ('2020') as interval list
-        assertWithPgServer(CONN_AWARE_ALL ^ CONN_AWARE_SIMPLE, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL ^ CONN_AWARE_SIMPLE, (connection, _, _, _) -> {
             try (PreparedStatement statement = connection.prepareStatement(
                     "create table xts as (select timestamp_sequence(0, 3600L * 1000 * 1000) ts from long_sequence(" + count + "))")) {
                 statement.execute();
@@ -10825,7 +11309,7 @@ create table tab as (
         final int binarySize = sizes[2];
 
         assertWithPgServerExtendedBinaryOnly(
-                (connection, binary, mode, port) -> {
+                (connection, _, _, _) -> {
                     try (Statement statement = connection.createStatement()) {
                         statement.executeUpdate("create table x as (" +
                                 "select" +
@@ -10890,7 +11374,7 @@ create table tab as (
                 Mode.SIMPLE,
                 false,
                 -1,
-                (connection, binary, mode, port) -> {
+                (connection, _, _, _) -> {
                     try (Statement statement = connection.createStatement()) {
                         statement.executeUpdate(ddl);
                         drainWalQueue();
@@ -10900,7 +11384,7 @@ create table tab as (
                                 Assert.fail("exception expected");
                             }
                         } catch (SQLException e) {
-                            TestUtils.assertContains(e.getMessage(), "not enough space in send buffer [sendBufferSize=512, requiredSize=1063]");
+                            TestUtils.assertContains(e.getMessage(), "not enough space in send buffer [sendBufferSize=512, requiredSize=1070]");
                         }
                     }
                 },
@@ -10911,7 +11395,7 @@ create table tab as (
         );
 
         assertWithPgServerExtendedBinaryOnly(
-                (connection, binary, mode, port) -> {
+                (connection, _, _, _) -> {
                     try (Statement statement = connection.createStatement()) {
                         statement.executeUpdate(ddl);
                         drainWalQueue();
@@ -10938,7 +11422,7 @@ create table tab as (
         skipOnWalRun();
         assertWithPgServer(
                 CONN_AWARE_ALL & ~CONN_AWARE_QUIRKS,
-                (connection, binary, mode, port) -> {
+                (connection, _, _, _) -> {
                     try (Statement statement = connection.createStatement()) {
                         statement.executeUpdate("create table x as (" +
                                 "select" +
@@ -11007,7 +11491,7 @@ create table tab as (
         String sql = "SELECT * FROM x";
         // binary encoding only. row description message and record should be able to send in chunks
         assertWithPgServerExtendedBinaryOnly(
-                (connection, binary, mode, port) -> {
+                (connection, _, _, _) -> {
                     try (Statement statement = connection.createStatement()) {
                         statement.executeUpdate(sqlCreate);
                         try {
@@ -11023,7 +11507,7 @@ create table tab as (
         // row description message should be sent but record should not
         assertWithPgServer(
                 CONN_AWARE_ALL & ~CONN_AWARE_QUIRKS,
-                (connection, binary, mode, port) -> {
+                (connection, _, _, _) -> {
                     try (Statement statement = connection.createStatement()) {
                         statement.executeUpdate(sqlCreate);
                         try {
@@ -11047,7 +11531,7 @@ create table tab as (
         // so we run just a few combinations.
         assertWithPgServer(
                 CONN_AWARE_ALL,
-                (connection, binary, mode, port) -> {
+                (connection, _, _, _) -> {
                     // error message overflows the buffer
                     try (Statement ignore1 = connection.createStatement()) {
                         try (PreparedStatement stmt = connection.prepareStatement("select large_error_message(" + errorLen + ") from long_sequence(1);")) {
@@ -11130,7 +11614,7 @@ create table tab as (
 
             String selectSql = "SELECT * FROM x";
             assertWithPgServerExtendedBinaryOnly(
-                    (connection, binary, mode, port) -> {
+                    (connection, _, _, _) -> {
                         try (Statement statement = connection.createStatement()) {
                             statement.execute(createSql);
                             mayDrainWalQueue();
@@ -11161,7 +11645,7 @@ create table tab as (
         // Exclude quirks, because they send P(arse) message for all SQL statements in the script
         // and only then (E)xecute them. This means at the time when it's parsing 'select count(*) from tab;'
         // the 'tab' table does not exist yet. because the CREATE TABLE was not yet (E)xecuted.
-        assertWithPgServer(CONN_AWARE_ALL & ~CONN_AWARE_QUIRKS, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL & ~CONN_AWARE_QUIRKS, (connection, _, _, _) -> {
             try (final Statement statement = connection.createStatement()) {
                 statement.execute("create table tab (d double);" +
                         "select count(*) from tab;" +
@@ -11175,7 +11659,7 @@ create table tab as (
 
     @Test
     public void testSquashPartitionsReturnsOk() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
                     connection.setAutoCommit(false);
                     connection.prepareStatement("CREATE TABLE x (l LONG, ts TIMESTAMP, date DATE) TIMESTAMP(ts) PARTITION BY WEEK").execute();
                     connection.prepareStatement("INSERT INTO x VALUES (12, '2023-02-11T11:12:22.116234Z', '2023-02-11'::date)").execute();
@@ -11208,7 +11692,7 @@ create table tab as (
 
     @Test
     public void testSymbolBindVariableInFilter() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary1, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             // create and initialize table outside of PG wire
             // to ensure we do not collaterally initialize execution context on function parser
             execute("""
@@ -11283,7 +11767,7 @@ create table tab as (
 
     @Test
     public void testSyntaxErrorReporting() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try {
                 connection.prepareCall("drop table xyz;").execute();
                 Assert.fail();
@@ -11296,7 +11780,7 @@ create table tab as (
 
     @Test
     public void testSyntaxErrorSimple() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try {
                 // column does not exits
                 connection.prepareStatement("select x2 from long_sequence(5)").execute();
@@ -11310,7 +11794,7 @@ create table tab as (
 
     @Test
     public void testTableReferenceOutOfDate() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             final String query = "select * from test_table_reference_out_of_date();";
             try (
                     PreparedStatement stmt = connection.prepareStatement(query);
@@ -11341,7 +11825,7 @@ create table tab as (
      */
     @Test
     public void testThatTableOidIsSetToZero() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (
                     final PreparedStatement statement = connection.prepareStatement("select 1,2,3 from long_sequence(1)");
                     final ResultSet rs = statement.executeQuery()
@@ -11355,7 +11839,7 @@ create table tab as (
     public void testTimeoutIsPerPreparedStatement() throws Exception {
         // what are we testing here? nothing is asserted
         maxQueryTime = 1000;
-        assertWithPgServer(CONN_AWARE_ALL, (conn, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (conn, _, _, _) -> {
             execute("create table t1 as (select 's' || x as s from long_sequence(1000));");
             try (final PreparedStatement statement = conn.prepareStatement("insert into t1 select 's' || x from long_sequence(100)")) {
                 statement.execute();
@@ -11368,7 +11852,7 @@ create table tab as (
 
     @Test
     public void testTimestamp() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             connection.prepareStatement("CREATE TABLE ts (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY MONTH").execute();
             connection.prepareStatement("INSERT INTO ts VALUES(0, '2021-09-27T16:45:03.202345Z')").execute();
@@ -11468,7 +11952,7 @@ create table tab as (
         final Timestamp expectedTs = new Timestamp(1632761103202L); // '2021-09-27T16:45:03.202000Z'
         assertEquals(1632761103202L, expectedTs.getTime());
         assertEquals(202000000, expectedTs.getNanos());
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             connection.prepareStatement("CREATE TABLE ts (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY MONTH").execute();
             connection.commit();
@@ -11506,7 +11990,7 @@ create table tab as (
 
     @Test
     public void testTransaction() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             connection.prepareStatement("create table xyz(a int)").execute();
             connection.prepareStatement("insert into xyz values (100)").execute();
@@ -11551,7 +12035,7 @@ create table tab as (
     }
 
     public void testTruncateAndUpdateOnTable(String config) throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (Statement stat = connection.createStatement()) {
                 stat.execute("create table tb ( i int, b boolean, ts timestamp ) " + config + ";");
             }
@@ -11579,6 +12063,104 @@ create table tab as (
     }
 
     @Test
+    public void testTruncateFailsAtOnceWhenQueryHoldsTableDuringUnrelatedViewCompile() throws Exception {
+        // A query holds the reader of the non-WAL table t while a view compile run over the table u
+        // runs. The run holds nothing of t, so TRUNCATE of t fails at once, as it does without
+        // views, and does not wait for the run while it holds t's writer: an INSERT into t goes
+        // through right after. The prepared TRUNCATE succeeds once the query ended, while the run
+        // still runs.
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
+            // the server default; a TRUNCATE that waited would log its wait before it fails
+            node1.setProperty(CAIRO_WRITER_ALTER_BUSY_WAIT_TIMEOUT, 500);
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try {
+                try (Statement statement = connection.createStatement()) {
+                    statement.execute("CREATE TABLE t (a INT)");
+                    statement.execute("INSERT INTO t VALUES (1), (2)");
+                    statement.execute("CREATE TABLE u (a INT)");
+                    statement.execute("CREATE VIEW vu AS (SELECT * FROM u)");
+                    drainViewQueue();
+                    // queues the compile of the views over u
+                    statement.execute("ALTER TABLE u ADD COLUMN b INT");
+                }
+                Assert.assertFalse(engine.verifyTableName("t").isWal());
+                final ViewCompileParker run = ViewCompileParker.ofQueueDrain(engine, "u", PoolListener.SRC_READER);
+                engine.setPoolListener(run);
+                ReaderHoldingThread query = ReaderHoldingThread.start(engine, "t");
+                try (PreparedStatement truncate = connection.prepareStatement("TRUNCATE TABLE t")) {
+                    run.start();
+                    try {
+                        truncate.execute();
+                        Assert.fail("expected to fail: TRUNCATE TABLE t");
+                    } catch (SQLException e) {
+                        TestUtils.assertContains(e.getMessage(), "there is an active query against 't'. Try again.");
+                    }
+                    try (Statement statement = connection.createStatement()) {
+                        statement.execute("INSERT INTO t VALUES (3)");
+                    }
+                    assertSql(connection, "SELECT * FROM t", """
+                            a[INTEGER]
+                            1
+                            2
+                            3
+                            """);
+                    query.close();
+                    query = null;
+                    truncate.execute();
+                    Assert.assertTrue(ViewStateStore.isCompileRunRunning(engine.getViewStateStore().getCompileRunActivity()));
+                } finally {
+                    run.join();
+                    engine.setPoolListener(null);
+                    if (query != null) {
+                        query.close();
+                    }
+                }
+                capture.drain();
+                capture.assertNotLogged(ViewCompileParker.DDL_WAIT_LINE_PREFIX);
+                assertSql(connection, "SELECT count() FROM t", """
+                        count[BIGINT]
+                        0
+                        """);
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
+    public void testTruncateRetriesViewsWhoseCompileMetTheLock() throws Exception {
+        // ALTER of a non-WAL table queues the recompile of the view over it, which runs while
+        // TRUNCATE holds the lock of the table's readers, and leaves the view as it was. The
+        // compile that met the lock retries at the next run (busy retry timeout 0), which leaves the
+        // view valid with the new column, each time the prepared statement runs.
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
+            node1.setProperty(CAIRO_VIEW_COMPILE_BUSY_RETRY_TIMEOUT, 0);
+            createTableAndViewThenAddColumn(connection);
+            try (PreparedStatement truncate = connection.prepareStatement("TRUNCATE TABLE t")) {
+                executeWithViewCompileInsideLockOfT(truncate);
+                drainViewQueue();
+                assertViewValidWithColumns(connection, """
+                        a,INT
+                        b,INT
+                        """);
+
+                try (Statement statement = connection.createStatement()) {
+                    statement.execute("ALTER TABLE t ADD COLUMN c INT");
+                }
+                executeWithViewCompileInsideLockOfT(truncate);
+                drainViewQueue();
+                assertViewValidWithColumns(connection, """
+                        a,INT
+                        b,INT
+                        c,INT
+                        """);
+            }
+            assertSql(connection, "SELECT * FROM v", "a[INTEGER],b[INTEGER],c[INTEGER]\n");
+        });
+    }
+
+    @Test
     public void testUndefinedBindVariableInSymbol() throws Exception {
         final String[] values = {"'5'", "null", "'5' || ''", "replace(null, 'A', 'A')", "?5", "?null"};
         final CharSequenceObjHashMap<String> valMap = new CharSequenceObjHashMap<>();
@@ -11591,7 +12173,7 @@ create table tab as (
         final String[] tsOptions = {"", "timestamp(ts)", "timestamp(ts) partition by HOUR"};
         final String strType = ColumnType.nameOf(ColumnType.STRING).toLowerCase();
         for (String tsOption : tsOptions) {
-            assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+            assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
                 execute("drop table if exists tab");
                 execute("create table tab (s symbol index, ts timestamp) " + tsOption);
                 execute("insert into tab select case when x = 10 then null::" + strType + " else x::" + strType + " end, x::timestamp from long_sequence(10) ");
@@ -11707,7 +12289,7 @@ create table tab as (
 
     @Test
     public void testUnsupportedParameterType() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (final PreparedStatement statement = connection.prepareStatement("select x, ? y from long_sequence(5)")) {
                 // TIME is passed over protocol as UNSPECIFIED type
                 // it will rely on date parser to work out what it is
@@ -11736,7 +12318,7 @@ create table tab as (
 
     @Test
     public void testUpdate() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             final PreparedStatement statement = connection.prepareStatement("create table x (a long, b double, ts timestamp) timestamp(ts) partition by YEAR");
             statement.execute();
 
@@ -11781,7 +12363,7 @@ create table tab as (
 
     @Test
     public void testUpdateAsync() throws Exception {
-        testUpdateAsync(null, writer -> {
+        testUpdateAsync(null, _ -> {
                 },
                 """
                         a[BIGINT],b[DOUBLE],ts[TIMESTAMP]
@@ -11822,7 +12404,7 @@ create table tab as (
 
     @Test
     public void testUpdateBatch() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             final PreparedStatement statement = connection.prepareStatement("create table x (a long, b double, ts timestamp) timestamp(ts) partition by YEAR");
             statement.execute();
 
@@ -12028,7 +12610,7 @@ create table tab as (
 
     @Test
     public void testUpdatePreparedRenameUpdate() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             connection.prepareStatement("CREATE TABLE ts as" +
                     " (select x, timestamp_sequence('2022-02-24T04', 1000000) ts from long_sequence(2) )" +
@@ -12074,7 +12656,7 @@ create table tab as (
 
     @Test
     public void testUpdateTwiceWithSamePreparedStatement() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (Statement statement = connection.createStatement()) {
                 statement.executeUpdate("CREATE TABLE tango(id LONG, val INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR");
             }
@@ -12089,7 +12671,7 @@ create table tab as (
 
     @Test
     public void testUpdateTwiceWithSameQueryText() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (Statement statement = connection.createStatement()) {
                 statement.executeUpdate("CREATE TABLE tango(id LONG, val INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR");
             }
@@ -12105,7 +12687,7 @@ create table tab as (
 
     @Test
     public void testUpdateWithNowAndSystimestamp() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             setCurrentMicros(123678000);
             final PreparedStatement statement = connection.prepareStatement("create table x (a timestamp, b double, ts timestamp) timestamp(ts)");
             statement.execute();
@@ -12156,7 +12738,7 @@ create table tab as (
     public void testUuidBindingVariableInFilter() throws Exception {
         sharedQueryWorkerCount = 2; // enable parallel filters and JIT
         try {
-            assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+            assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
                 try (PreparedStatement stmt = connection.prepareStatement("""
                         create table x as (select
                         rnd_uuid4() u,
@@ -12186,7 +12768,7 @@ create table tab as (
 
     @Test
     public void testUuidType_insertIntoUUIDColumn() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (final PreparedStatement statement = connection.prepareStatement("create table x (u1 uuid, u2 uuid, s1 string)")) {
                 statement.execute();
                 try (PreparedStatement insert = connection.prepareStatement("insert into x values (?, ?, ?)")) {
@@ -12209,7 +12791,7 @@ create table tab as (
 
     @Test
     public void testUuidType_update_nonPartitionedTable() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (final PreparedStatement statement = connection.prepareStatement("create table x (u1 uuid)")) {
                 statement.execute();
                 try (PreparedStatement insert = connection.prepareStatement("insert into x values (?)")) {
@@ -12234,7 +12816,7 @@ create table tab as (
 
     @Test
     public void testUuidType_update_partitionedTable() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (final PreparedStatement statement = connection.prepareStatement("create table x (ts timestamp, u1 uuid) timestamp(ts) partition by DAY")) {
                 statement.execute();
                 try (PreparedStatement insert = connection.prepareStatement("insert into x values (?, ?)")) {
@@ -12387,7 +12969,7 @@ create table tab as (
 
     @Test
     public void testVarchar() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (Statement statement = connection.createStatement()) {
                 statement.executeUpdate(
                         "create table varchars as (select rnd_int() varchar1 from long_sequence(1))");
@@ -12405,7 +12987,7 @@ create table tab as (
     public void testVarcharArrayBindVarsWithSpecialChars() throws Exception {
         // Tests varchar[] bind variables with special characters (backslash, quotes, commas, braces)
         // in extended protocol mode with both binary and text transfer.
-        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             connection.prepareStatement(
                     "create table special_chars (ts timestamp, val varchar) timestamp(ts) partition by day"
@@ -12566,7 +13148,7 @@ create table tab as (
 
     @Test
     public void testVarcharBindVarMixedAscii() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (Statement statement = connection.createStatement()) {
                 statement.execute("create table x (a varchar, ts timestamp) timestamp(ts) partition by day");
             }
@@ -12606,21 +13188,15 @@ create table tab as (
                 );
             }
 
-            sink.clear();
-
-            TestUtils.assertSql(
-                    engine,
-                    sqlExecutionContext,
-                    "x",
-                    sink,
-                    """
+            assertQuery("x")
+                    .noLeakCheck()
+                    .returnsOnce("""
                             a\tts
                             a\t1970-01-01T00:00:00.000000Z
                             Ɨ\uDA83\uDD95\uD9ED\uDF4C눻D\uDBA8\uDFB6qٽUY⚂խ:\t1970-01-01T00:00:00.000000Z
                             d9INVpegZ"N\t1970-01-01T00:00:00.000000Z
                             葈ﾫ!\uD8F3\uDD99Ҧ\uDB8D\uDFC8R\uD988\uDCEEOa*\t1970-01-01T00:00:00.000000Z
-                            """
-            );
+                            """);
         });
     }
 
@@ -12632,7 +13208,7 @@ create table tab as (
 
     @Test
     public void testViewCyclePrevention() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (Statement stmt = connection.createStatement()) {
                 stmt.execute("create table tango (x int, y int, ts timestamp) timestamp(ts) partition by hour");
                 stmt.execute("create view v1 as select * from tango");
@@ -12667,7 +13243,7 @@ create table tab as (
 
     @Test
     public void testViewDropAndRecreate() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (Statement stmt = connection.createStatement()) {
                 stmt.execute("create table tango (x int, y int, ts timestamp) timestamp(ts) partition by hour");
                 stmt.execute("create view v_tango as select x from tango");
@@ -12695,7 +13271,7 @@ create table tab as (
 
     @Test
     public void testViewDroppedAndRecreatedWithDifferentDefinition() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (Statement stmt = connection.createStatement()) {
                 stmt.execute("create table tango (x int, y int, ts timestamp) timestamp(ts) partition by hour");
                 stmt.execute("insert into tango values (1, 2, '2000'), (3, 4, '2001')");
@@ -12745,7 +13321,7 @@ create table tab as (
 
     @Test
     public void testViewWithBindingVars() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (Statement stmt = connection.createStatement()) {
                 stmt.execute("create table tango (x int, y int, ts timestamp) timestamp(ts) partition by hour");
                 stmt.execute("insert into tango values (1, 2, '2000'), (3, 4, '2001')");
@@ -12769,6 +13345,22 @@ create table tab as (
                 }
             }
         });
+    }
+
+    // cancels the registered query of the statement from another session
+    private static void cancelQuery(String sql) throws SqlException {
+        try (
+                SqlExecutionContext executionContext = TestUtils.createSqlExecutionCtx(engine);
+                SqlCompiler compiler = engine.getSqlCompiler();
+                RecordCursorFactory factory = compiler.compile(
+                        "SELECT query_id FROM query_activity() WHERE query = '" + sql + "'",
+                        executionContext
+                ).getRecordCursorFactory();
+                RecordCursor cursor = factory.getCursor(executionContext)
+        ) {
+            Assert.assertTrue("no registered query: " + sql, cursor.hasNext());
+            engine.execute("CANCEL QUERY " + cursor.getRecord().getLong(0), executionContext);
+        }
     }
 
     private static void consume(ResultSet stmt) throws SQLException {
@@ -12819,6 +13411,31 @@ create table tab as (
         return backendPid;
     }
 
+    // Runs the statement while the view compile run that an ALTER of t queued holds t's reader.
+    // Once the statement logs that it waits for the run, the action runs and the run ends. The
+    // listener set before the call gets the pool events too, and stays set when the method returns,
+    // since the server may take the lock of t after the client is gone: the caller removes it.
+    private static void executeWhileViewCompileHolds(
+            LogCapture capture,
+            PreparedStatement ddl,
+            @Nullable TestUtils.CheckedRunnable onWait
+    ) throws Exception {
+        ViewCompileParker.ofQueueDrain(engine, "t", PoolListener.SRC_READER).executeWhileHolding(capture, "t", ddl::execute, onWait);
+    }
+
+    // Executes the statement while a view compile meets the lock of t's readers that the
+    // statement takes.
+    private static void executeWithViewCompileInsideLockOfT(PreparedStatement ddl) throws SQLException {
+        final ViewCompileInsideLockOfT compileInsideLock = new ViewCompileInsideLockOfT(false);
+        engine.setPoolListener(compileInsideLock);
+        try {
+            ddl.execute();
+        } finally {
+            engine.setPoolListener(null);
+        }
+        compileInsideLock.assertDrainedOnce();
+    }
+
     private static int getCountStar(Connection conn) throws Exception {
         int count = -1;
         try (PreparedStatement stmt = conn.prepareStatement("SELECT COUNT(*) FROM \"table\"")) {
@@ -12844,6 +13461,39 @@ create table tab as (
         return count;
     }
 
+    // Creates t with the rows 1 and 2 and runs the DDL of t while a view compile run holds t's
+    // reader, so that the DDL waits for the run. Once the DDL logs that it waits, the run lets go of
+    // t and moves on to t2, another session drops t and, when asked, creates a new t, and the run
+    // ends.
+    private void assertDdlAfterTableChangedDuringViewCompileWait(
+            Connection connection,
+            LogCapture capture,
+            String ddl,
+            boolean isRecreated,
+            @Nullable String expectedError
+    ) throws Exception {
+        ViewCompileParker.executeWhileViewCompileHoldsThenMovesOn(engine, sqlExecutionContext, capture, scenarioCount++, () -> {
+            try (PreparedStatement statement = connection.prepareStatement(ddl)) {
+                try {
+                    statement.execute();
+                    Assert.assertNull("expected to fail: " + ddl, expectedError);
+                } catch (SQLException e) {
+                    Assert.assertNotNull("unexpected failure of " + ddl + ": " + e.getMessage(), expectedError);
+                    TestUtils.assertContains(e.getMessage(), expectedError);
+                }
+            }
+        }, () -> ViewCompileParker.dropTableAsAnotherSession(engine, "t", isRecreated));
+        assertSql(connection, "SELECT table_name FROM tables() WHERE table_name = 'u'", "table_name[VARCHAR]\n");
+        if (isRecreated) {
+            assertSql(connection, "SELECT * FROM t", "a[INTEGER]\n42\n");
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("DROP TABLE t");
+            }
+        } else {
+            assertSql(connection, "SELECT table_name FROM tables() WHERE table_name = 't'", "table_name[VARCHAR]\n");
+        }
+    }
+
     private void assertHexScript(String script) throws Exception {
         assertHexScript(NetworkFacadeImpl.INSTANCE, script, getStdPgWireConfig());
     }
@@ -12852,6 +13502,15 @@ create table tab as (
             NetworkFacade clientNf,
             String script,
             PGConfiguration configuration
+    ) throws Exception {
+        assertHexScript(clientNf, script, configuration, null);
+    }
+
+    private void assertHexScript(
+            NetworkFacade clientNf,
+            String script,
+            PGConfiguration configuration,
+            IntConsumer afterReceive
     ) throws Exception {
 
         /*
@@ -12887,13 +13546,58 @@ create table tab as (
                     WorkerPool workerPool = server.getWorkerPool()
             ) {
                 workerPool.start(LOG);
-                NetUtils.playScript(clientNf, script, "127.0.0.1", server.getPort());
+                NetUtils.playScript(clientNf, script, "127.0.0.1", server.getPort(), afterReceive);
             }
         });
     }
 
     private void assertHexScriptAltCreds(String script) throws Exception {
         assertHexScript(NetworkFacadeImpl.INSTANCE, script, getStdPgWireConfigAltCreds());
+    }
+
+    private void assertLoginsRejected(String[][] scriptsAndLogs) throws Exception {
+        final LogCapture capture = new LogCapture();
+        capture.start();
+        try {
+            for (boolean isFiberEnabled : new boolean[]{true, false}) {
+                assertMemoryLeak(() -> {
+                    final PGConfiguration configuration = new Port0PGConfiguration() {
+                        @Override
+                        public boolean isFiberEnabled() {
+                            return isFiberEnabled;
+                        }
+                    };
+                    try (
+                            PGServer server = createPGServer(configuration, true);
+                            WorkerPool workerPool = server.getWorkerPool()
+                    ) {
+                        workerPool.start(LOG);
+                        for (int i = 0; i < scriptsAndLogs.length; i++) {
+                            // start() clears what earlier scripts logged
+                            capture.start();
+                            final long unhandledErrors = engine.getMetrics().healthMetrics().unhandledErrorsCount();
+                            NetUtils.playScript(NetworkFacadeImpl.INSTANCE, scriptsAndLogs[i][0], "127.0.0.1", server.getPort());
+                            Assert.assertEquals(
+                                    "fiber=" + isFiberEnabled + ", script=" + i,
+                                    unhandledErrors,
+                                    engine.getMetrics().healthMetrics().unhandledErrorsCount()
+                            );
+                            capture.drain();
+                            capture.assertLogged(scriptsAndLogs[i][1]);
+                        }
+                        try (
+                                Connection connection = getConnection(server.getPort(), true, false);
+                                ResultSet rs = connection.createStatement().executeQuery("SELECT 42 x")
+                        ) {
+                            Assert.assertTrue(rs.next());
+                            Assert.assertEquals(42, rs.getInt(1));
+                        }
+                    }
+                });
+            }
+        } finally {
+            capture.stop();
+        }
     }
 
     private void assertQueryAgainstIndexedSymbol(
@@ -12990,6 +13694,15 @@ create table tab as (
         }
     }
 
+    // asserts that the view v is valid, and that the catalogue lists the expected columns for it
+    private void assertViewValidWithColumns(Connection connection, String expectedColumns) throws SQLException {
+        assertSql(connection, "SELECT view_status, invalidation_reason FROM views() WHERE view_name = 'v'", """
+                view_status[VARCHAR],invalidation_reason[VARCHAR]
+                valid,null
+                """);
+        assertSql(connection, "SELECT \"column\", type FROM table_columns('v')", "column[VARCHAR],type[VARCHAR]\n" + expectedColumns);
+    }
+
     private PGServer createPGServer(SOCountDownLatch queryScheduledCount) {
         int workerCount = 2;
 
@@ -13001,7 +13714,7 @@ create table tab as (
             }
         };
 
-        WorkerPool workerPool = new TestWorkerPool(2, conf.getMetrics());
+        WorkerPool workerPool = new TestWorkerPool("testing", 2, conf.getMetrics(), conf.getWorkerPoolMode());
         DefaultPGCircuitBreakerRegistry registry = new DefaultPGCircuitBreakerRegistry(conf, engine.getConfiguration());
         try {
             return createPGWireServer(
@@ -13042,6 +13755,18 @@ create table tab as (
                 };
             }
         };
+    }
+
+    // creates the non-WAL table t with rows 1 and 2 and the view v over it, then adds a column to
+    // t, which queues the recompile of v
+    private void createTableAndViewThenAddColumn(Connection connection) throws SQLException {
+        try (Statement statement = connection.createStatement()) {
+            statement.execute("CREATE TABLE t (a INT)");
+            statement.execute("INSERT INTO t VALUES (1), (2)");
+            statement.execute("CREATE VIEW v AS (SELECT * FROM t)");
+            drainViewQueue();
+            statement.execute("ALTER TABLE t ADD COLUMN b INT");
+        }
     }
 
     @SuppressWarnings("unchecked")
@@ -13201,7 +13926,7 @@ create table tab as (
     private void testBinaryInsert(int maxLength, int recvBufferSize, int sendBufferSize) throws Exception {
         assertWithPgServer(
                 CONN_AWARE_EXTENDED,
-                (connection, binary, mode, port) -> {
+                (connection, _, _, _) -> {
                     execute("create table xyz (" +
                             "a binary" +
                             ")"
@@ -13265,7 +13990,7 @@ create table tab as (
     }
 
     private void testBindVariableDropLastPartitionListWithDatePrecision(int partitionBy) throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             connection.prepareStatement("CREATE TABLE x (l LONG, ts TIMESTAMP, date DATE) TIMESTAMP(ts) PARTITION BY " + PartitionBy.toString(partitionBy)).execute();
             connection.prepareStatement("INSERT INTO x VALUES (12, '2023-02-11T11:12:22.116234Z', '2023-02-11'::date)").execute();
@@ -13301,7 +14026,7 @@ create table tab as (
     }
 
     private void testBindVariablesWithIndexedSymbolInFilter(boolean indexed) throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             connection.setAutoCommit(false);
             connection.prepareStatement("create table x (device_id symbol" + (indexed ? " index," : ",") + " column_name symbol, value double, timestamp timestamp) timestamp(timestamp) partition by day").execute();
             connection.prepareStatement("insert into x (device_id, column_name, value, timestamp) values ('d1', 'c1', 101.1, 0)").execute();
@@ -13590,7 +14315,7 @@ create table tab as (
         // when executing 'E' (execute) postgres protocol command
         assertWithPgServer(
                 CONN_AWARE_ALL,
-                (connection, binary, mode, port) -> {
+                (connection, _, _, _) -> {
                     connection.setAutoCommit(false);
 
                     PreparedStatement tbl = connection.prepareStatement("create table xx as (" +
@@ -13626,7 +14351,7 @@ create table tab as (
     }
 
     private void testQuery(String s, String s2) throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             try (Statement statement = connection.createStatement()) {
                 statement.execute("create table x as (" +
                         "select " +
@@ -13884,7 +14609,7 @@ create table tab as (
     }
 
     private void testVarcharBindVars(String query) throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             PreparedStatement tbl = connection.prepareStatement("create table x as (" +
                     "select " +
                     "rnd_varchar(null, 'A','ABCDEFGHI','abcdefghijk') v, " +
@@ -13961,13 +14686,16 @@ create table tab as (
 
         @Override
         public void onRegister(CharSequence query, long queryId, SqlExecutionContext context) {
+            // The thread of the awaited query clears the field while other connections register
+            // their queries, so the method reads it once.
+            final CharSequence queryText = this.queryText;
             if (queryText == null) {
                 return;
             }
 
             if (Chars.equalsNc(queryText, query)) {
                 queryFound.await();
-                queryText = null;
+                this.queryText = null;
             }
         }
     }
@@ -14043,6 +14771,46 @@ create table tab as (
         void reset() {
             remainingAllowedSendCalls.set(initialAllowedSendCalls);
             socketClosed = false;
+        }
+    }
+
+    // At the first lock of t's readers, which a statement takes on a server worker, drains the view
+    // compile queue on another thread while the statement holds the lock, so that a compile of the
+    // views over t meets the lock. With isCompileQueued, the listener first queues that compile.
+    private static class ViewCompileInsideLockOfT implements PoolListener {
+        private final AtomicReference<Throwable> drainError = new AtomicReference<>();
+        private final boolean isCompileQueued;
+        private final AtomicInteger lockCount = new AtomicInteger();
+
+        private ViewCompileInsideLockOfT(boolean isCompileQueued) {
+            this.isCompileQueued = isCompileQueued;
+        }
+
+        @Override
+        public void onEvent(byte factoryType, long thread, TableToken tableToken, short event, short segment, short position) {
+            if (factoryType == PoolListener.SRC_READER
+                    && event == PoolListener.EV_LOCK_SUCCESS
+                    && Chars.equals(tableToken.getTableName(), "t")
+                    && lockCount.incrementAndGet() == 1) {
+                try {
+                    if (isCompileQueued) {
+                        engine.enqueueCompileView(tableToken);
+                    }
+                    ViewCompileParker.runQueueDrain(engine);
+                } catch (Throwable th) {
+                    // an error thrown into the pool would leave t locked
+                    drainError.set(th);
+                }
+            }
+        }
+
+        // fails with the error of the drain, or when the drain did not run once
+        void assertDrainedOnce() {
+            final Throwable th = drainError.get();
+            if (th != null) {
+                throw new AssertionError("view compile inside the lock of t failed", th);
+            }
+            Assert.assertEquals("locks of t's readers", 1, lockCount.get());
         }
     }
 }

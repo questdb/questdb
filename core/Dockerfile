@@ -1,22 +1,31 @@
 FROM debian:bookworm AS builder
 
 ARG tag_name
-ARG GRAAL_JDK_VERSION=25.0.2
+ARG GRAALVM_RELEASE_TAG=graal-25.6.5.1
+ARG GRAALVM_ARCHIVE_VERSION=25i6-25.0.5.1
 ARG TARGETARCH
+# Pinned cargo-deny version used to regenerate THIRD_PARTY_LICENSES.txt.
+ARG CARGO_DENY_VERSION=0.19.8
 
-ENV GOSU_VERSION=1.19-go1.25.9
+ENV GOSU_VERSION=1.19-go1.27.5
 ENV DEBIAN_FRONTEND=noninteractive
 
-# 1) Base tools + Maven
+# 1) Base tools + Maven + build-essential (for native compilation)
 # `git` is required by buildnumber-maven-plugin (core/pom.xml) at build time
 # to embed the HEAD revision; keep it installed even though the sources now
 # come from the build context rather than a `git clone`.
 RUN apt-get update \
     && apt-get install --no-install-recommends -y \
-       git curl wget gnupg2 ca-certificates lsb-release software-properties-common unzip maven \
+       git curl wget gnupg2 ca-certificates lsb-release software-properties-common unzip maven build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-# 2) Download GraalVM CE archive + SHA256, arch-aware
+# 2) Install Rust
+ENV HOME=/root
+RUN curl https://sh.rustup.rs -sSf | sh -s -- -y --no-modify-path --profile minimal
+ENV PATH="$HOME/.cargo/bin:$PATH"
+RUN rustc --version --verbose
+
+# 3) Download GraalVM CE archive + SHA256, arch-aware
 RUN set -eux; \
     : "${TARGETARCH:=amd64}"; \
     case "$TARGETARCH" in \
@@ -25,15 +34,14 @@ RUN set -eux; \
       *) echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
     esac; \
     echo "Building for TARGETARCH=${TARGETARCH}, using GraalVM suffix ${ARCH_SUFFIX}"; \
-    TAG="jdk-${GRAAL_JDK_VERSION}"; \
-    FILENAME="graalvm-community-jdk-${GRAAL_JDK_VERSION}_${ARCH_SUFFIX}_bin.tar.gz"; \
-    BASE_URL="https://github.com/graalvm/graalvm-ce-builds/releases/download/${TAG}"; \
+    FILENAME="graalvm-community-jdk-${GRAALVM_ARCHIVE_VERSION}_${ARCH_SUFFIX}_bin.tar.gz"; \
+    BASE_URL="https://github.com/graalvm/graalvm-ce-builds/releases/download/${GRAALVM_RELEASE_TAG}"; \
     mkdir -p /tmp/graalvm; \
     cd /tmp/graalvm; \
-    curl -L -o "${FILENAME}" "${BASE_URL}/${FILENAME}"; \
-    curl -L -o "${FILENAME}.sha256" "${BASE_URL}/${FILENAME}.sha256"
+    curl -fsSL -o "${FILENAME}" "${BASE_URL}/${FILENAME}"; \
+    curl -fsSL -o "${FILENAME}.sha256" "${BASE_URL}/${FILENAME}.sha256"
 
-# 3) Verify SHA256 and install GraalVM CE
+# 4) Verify SHA256 and install GraalVM CE
 RUN set -eux; \
     : "${TARGETARCH:=amd64}"; \
     case "$TARGETARCH" in \
@@ -42,16 +50,16 @@ RUN set -eux; \
       *) echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
     esac; \
     cd /tmp/graalvm; \
-    FILENAME="graalvm-community-jdk-${GRAAL_JDK_VERSION}_${ARCH_SUFFIX}_bin.tar.gz"; \
+    FILENAME="graalvm-community-jdk-${GRAALVM_ARCHIVE_VERSION}_${ARCH_SUFFIX}_bin.tar.gz"; \
     # .sha256 contains only the hash, so wrap it with filename for sha256sum -c
-    HASH="$(cut -d ' ' -f1 "${FILENAME}.sha256")"; \
+    HASH="$(awk '{sub(/\r$/, "")} NF {print $1; exit}' "${FILENAME}.sha256")"; \
     echo "${HASH}  ${FILENAME}" | sha256sum -c -; \
-    INSTALL_DIR="/usr/lib/jvm/graalvm-community-jdk-${GRAAL_JDK_VERSION}"; \
+    INSTALL_DIR="/usr/lib/jvm/graalvm-community-jdk-${GRAALVM_ARCHIVE_VERSION}"; \
     mkdir -p "${INSTALL_DIR}"; \
     tar -xzf "${FILENAME}" -C "${INSTALL_DIR}" --strip-components=1; \
     rm -rf /tmp/graalvm
 
-ENV JAVA_HOME=/usr/lib/jvm/graalvm-community-jdk-${GRAAL_JDK_VERSION}
+ENV JAVA_HOME=/usr/lib/jvm/graalvm-community-jdk-${GRAALVM_ARCHIVE_VERSION}
 ENV PATH="${JAVA_HOME}/bin:${PATH}"
 
 RUN echo tag_name ${tag_name:-master}
@@ -60,7 +68,28 @@ WORKDIR /build/questdb
 
 COPY . .
 
-RUN mvn clean package -Djdk.lang.Process.launchMechanism=vfork -Dmaven.resolver.transport=wagon -Dmaven.wagon.httpconnectionManager.ttlSeconds=30 -DskipTests -P build-web-console,build-binaries
+# Refresh the bundled Rust third-party license attributions (shipped in the
+# distribution's legal/ dir and questdb.jar's META-INF) before packaging, so
+# they match the crates linked into libquestdbr. Installs cargo-deny if absent.
+RUN CARGO_DENY_VERSION="${CARGO_DENY_VERSION}" bash ci/generate_third_party_licenses.sh
+
+# Auto-detect how the java-questdb-client dependency must be resolved.
+# If core/pom.xml references a -SNAPSHOT client version, that artifact is not
+# published to Maven Central, so we build it from the bundled java-questdb-client
+# submodule by enabling the `local-client` Maven profile. For a released client
+# version we resolve it from Maven Central (no extra profile).
+# NOTE: for the SNAPSHOT path the submodule must be present in the build context
+# (the docker-release pipeline checks it out via `submodules: true`) and its
+# version must match questdb.client.version.
+RUN set -eux; \
+    CLIENT_VERSION="$(sed -n 's/.*<questdb.client.version>\(.*\)<\/questdb.client.version>.*/\1/p' core/pom.xml | head -1)"; \
+    echo "questdb.client.version=${CLIENT_VERSION}"; \
+    CLIENT_PROFILE=""; \
+    case "${CLIENT_VERSION}" in \
+      *-SNAPSHOT) echo "SNAPSHOT client detected, activating local-client profile"; CLIENT_PROFILE=",local-client" ;; \
+      *) echo "Release client detected, resolving from Maven Central" ;; \
+    esac; \
+    mvn clean package -Djdk.lang.Process.launchMechanism=vfork -Dmaven.resolver.transport=wagon -Dmaven.wagon.httpconnectionManager.ttlSeconds=30 -DskipTests -P "build-web-console,build-binaries${CLIENT_PROFILE}"
 
 WORKDIR /build/questdb/core/target
 

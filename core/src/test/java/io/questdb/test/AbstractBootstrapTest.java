@@ -25,18 +25,24 @@
 package io.questdb.test;
 
 import io.questdb.Bootstrap;
+import io.questdb.DynamicPropServerConfiguration;
+import io.questdb.FactoryProviderFactoryImpl;
 import io.questdb.PropBootstrapConfiguration;
 import io.questdb.PropServerConfiguration;
 import io.questdb.PropertyKey;
+import io.questdb.ServerConfiguration;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.TableToken;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.Misc;
 import io.questdb.std.Os;
 import io.questdb.std.str.Path;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.junit.AfterClass;
 import org.junit.Assert;
 import org.junit.BeforeClass;
@@ -52,6 +58,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 import static io.questdb.PropertyKey.*;
 
@@ -90,19 +97,51 @@ public abstract class AbstractBootstrapTest extends AbstractTest {
         return startWithEnvVariables(root, envs);
     }
 
+    /**
+     * As {@link #startWithEnvVariables(String...)}, on the given files facade.
+     */
+    public static TestServerMain startWithEnvVariables(FilesFacade ff, String... envs) {
+        return startWithEnvVariables(root, ff, TestServerMain::new, envs);
+    }
+
     public static TestServerMain startWithEnvVariables(CharSequence root, String... envs) {
+        return startWithEnvVariables(root, null, TestServerMain::new, envs);
+    }
+
+    /**
+     * As {@link #startWithEnvVariables(CharSequence, String...)}, with {@code factory} building the
+     * server from its bootstrap, so a test can start a {@link TestServerMain} subclass.
+     */
+    public static TestServerMain startWithEnvVariables(
+            CharSequence root,
+            Function<Bootstrap, TestServerMain> factory,
+            String... envs
+    ) {
+        return startWithEnvVariables(root, null, factory, envs);
+    }
+
+    private static TestServerMain startWithEnvVariables(
+            CharSequence root,
+            @Nullable FilesFacade ff,
+            Function<Bootstrap, TestServerMain> factory,
+            String... envs
+    ) {
         assert envs.length % 2 == 0;
 
         Map<String, String> envMap = new HashMap<>();
         for (int i = 0; i < envs.length; i += 2) {
+            // PropServerConfiguration ignores QuestDB property paths in the environment map.
+            // Callers must pass recognized QuestDB settings via PropertyKey.getEnvVarName().
+            assert PropertyKey.getByString(envs[i]).isEmpty()
+                    : "QuestDB property path passed as env var; use PropertyKey.getEnvVarName(): " + envs[i];
             envMap.put(envs[i], envs[i + 1]);
         }
-        TestServerMain serverMain = new TestServerMain(newBootstrapWithEnvVariables(root, envMap));
+        TestServerMain serverMain = factory.apply(newBootstrapWithEnvVariables(root, envMap, ff));
         try {
             serverMain.start();
             return serverMain;
         } catch (Throwable th) {
-            serverMain.close();
+            Misc.free(serverMain, th);
             throw th;
         }
     }
@@ -115,10 +154,38 @@ public abstract class AbstractBootstrapTest extends AbstractTest {
     }
 
     protected static void assertMemoryLeak(TestUtils.LeakProneCode code) throws Exception {
-        TestUtils.assertMemoryLeak(() -> {
-            code.run();
-            CLOSEABLE.forEach(Misc::free);
-        });
+        // Snapshotted before the leak check baselines so the failure dump below can flag
+        // thread-local Path births that happened inside the measurement window.
+        final long tlPathBirthBaseline = Path.getThreadLocalBirthCount();
+        try {
+            TestUtils.assertMemoryLeak(() -> {
+                code.run();
+                CLOSEABLE.forEach(Misc::free);
+            });
+        } catch (AssertionError e) {
+            // A leaked native thread-local (e.g. a Path slot held by a straggler thread that
+            // outlived the leak-check baseline) is invisible in the failure message. Append the
+            // live thread names so a CI-only sighting identifies the straggler without a repro.
+            StringBuilder sb = new StringBuilder(e.getMessage() == null ? "" : e.getMessage());
+            sb.append(" [live threads at failure:");
+            Thread.getAllStackTraces().keySet().stream()
+                    .map(Thread::getName)
+                    .sorted()
+                    .forEach(name -> sb.append(' ').append(name).append(';'));
+            sb.append(']');
+            // A still-open thread-local Path whose birth thread is NOT in the live-thread list
+            // above is the leaker: its thread died without running a Path cleaner. The registry
+            // is populated only under -Dquestdb.path.tl.attribution=true (set in the surefire
+            // argLine), so a healthy run pays a registry add/remove and prints nothing.
+            if (sb.indexOf("NATIVE_PATH_THREAD_LOCAL") >= 0) {
+                sb.append(" [live thread-local Paths:")
+                        .append(Path.dumpLiveThreadLocalAttributions(tlPathBirthBaseline))
+                        .append(']');
+            }
+            AssertionError annotated = new AssertionError(sb.toString());
+            annotated.setStackTrace(e.getStackTrace());
+            throw annotated;
+        }
     }
 
     protected static void assertQueryFails(
@@ -195,6 +262,17 @@ public abstract class AbstractBootstrapTest extends AbstractTest {
             writer.println(PG_INSERT_CACHE_ENABLED + "=false");
             writer.println(CAIRO_WAL_ENABLED_DEFAULT + "=false");
             writer.println(METRICS_ENABLED + "=false");
+            // The metrics job creates sys.metrics in the background at an arbitrary point after
+            // start(), which makes any test that lists tables, takes a backup or injects file
+            // faults nondeterministic. Tests that exercise persistence opt in explicitly.
+            writer.println(METRICS_PERSIST_ENABLED + "=false");
+            writer.println(MEMORY_USAGE_LOG_ENABLED + "=false");
+            // The suite's commit mode, or a fuzz test class's own, so the end-to-end suites exercise the same
+            // path as everything else. These classes extend AbstractTest rather than AbstractCairoTest, so they
+            // never pass through Overrides and would otherwise follow the shipped default.
+            // A caller that wants a different mode passes it in `extra`, which is written after this and
+            // wins on a repeated key.
+            writer.println(PropertyKey.CAIRO_COMMIT_MODE.getPropertyPath() + "=" + Overrides.getTestCommitMode());
             writer.println(TELEMETRY_ENABLED + "=" + telemetryEnable);
             writer.println(TELEMETRY_DISABLE_COMPLETELY + "=" + !telemetryEnable);
 
@@ -206,6 +284,8 @@ public abstract class AbstractBootstrapTest extends AbstractTest {
             writer.println(LINE_UDP_BIND_TO + "=0.0.0.0:" + ilpPort);
             writer.println(LINE_UDP_RECEIVE_BUFFER_SIZE + "=" + ILP_BUFFER_SIZE);
             writer.println(HTTP_FROZEN_CLOCK + "=true");
+            // TESTS ONLY: writer invariant checks, see Overrides
+            writer.println(DEBUG_CAIRO_WRITER_INVARIANT_CHECK_ENABLED + "=true");
 
             // Do not configure worker pools, use default values, e.g. 3 shared pools
             writer.println(SHARED_WORKER_COUNT + "=2");
@@ -285,6 +365,14 @@ public abstract class AbstractBootstrapTest extends AbstractTest {
 
     @NotNull
     protected static Bootstrap newBootstrapWithEnvVariables(CharSequence root, Map<String, String> envs) {
+        return newBootstrapWithEnvVariables(root, envs, null);
+    }
+
+    /**
+     * As {@link #newBootstrapWithEnvVariables(CharSequence, Map)}, on the given files facade,
+     * or on the default one when {@code ff} is null.
+     */
+    protected static Bootstrap newBootstrapWithEnvVariables(CharSequence root, Map<String, String> envs, @Nullable FilesFacade ff) {
         Map<String, String> env = new HashMap<>(System.getenv());
         env.putAll(envs);
         env.put(PropertyKey.CAIRO_SQL_COLUMN_ALIAS_EXPRESSION_ENABLED.getEnvVarName(), "false");
@@ -293,6 +381,24 @@ public abstract class AbstractBootstrapTest extends AbstractTest {
                     @Override
                     public Map<String, String> getEnv() {
                         return env;
+                    }
+
+                    @Override
+                    public ServerConfiguration getServerConfiguration(Bootstrap bootstrap) throws Exception {
+                        if (ff == null) {
+                            return super.getServerConfiguration(bootstrap);
+                        }
+                        // as PropBootstrapConfiguration, on the given facade
+                        return new DynamicPropServerConfiguration(
+                                bootstrap.getRootDirectory(),
+                                bootstrap.loadProperties(),
+                                getEnv(),
+                                bootstrap.getLog(),
+                                bootstrap.getBuildInformation(),
+                                ff,
+                                bootstrap.getMicrosecondClock(),
+                                FactoryProviderFactoryImpl.INSTANCE
+                        );
                     }
                 },
                 getServerMainArgs(root)

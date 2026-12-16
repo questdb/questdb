@@ -25,11 +25,12 @@
 package io.questdb.test.cairo.wal;
 
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.ErrorTag;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.wal.CompositeWalListener;
+import io.questdb.cairo.wal.DefaultWalListener;
 import io.questdb.cairo.wal.WalListener;
 import io.questdb.test.AbstractCairoTest;
-import org.junit.After;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -39,22 +40,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class CompositeWalListenerTest extends AbstractCairoTest {
-
-    /**
-     * Belt-and-braces cleanup of the static {@link AbstractCairoTest#engine}'s
-     * legacy-shim listener slot. The {@code testLegacySetWalListener*} tests
-     * use the deprecated {@code setWalListener} API which installs a shim
-     * wrapper; the in-test finally blocks call {@code clearWalListenerLegacyShim}
-     * but any assertion failure before that line would leak the shim to a
-     * sibling test sharing the same static engine. Running it in {@code @After}
-     * makes the cleanup unconditional.
-     */
-    @After
-    public void clearLegacyShimAfter() {
-        if (engine != null) {
-            engine.clearWalListenerLegacyShim();
-        }
-    }
 
     @Test
     public void testAddIsIdempotentByReference() {
@@ -201,6 +186,8 @@ public class CompositeWalListenerTest extends AbstractCairoTest {
         composite.tableDropped(null, 3, 0);
         composite.segmentClosed(null, 4, 1, 0);
         composite.walClosed(null, 5, 1);
+        composite.tableRenamed(null, 6, 0, null);
+        composite.tableSuspendedOnApplyFailure(null, ErrorTag.NONE, "apply failed");
 
         for (CountingWalListener listener : new CountingWalListener[]{a, b, c}) {
             Assert.assertEquals(1, listener.dataTxn.get());
@@ -209,89 +196,47 @@ public class CompositeWalListenerTest extends AbstractCairoTest {
             Assert.assertEquals(1, listener.tableDropped.get());
             Assert.assertEquals(1, listener.segmentClosed.get());
             Assert.assertEquals(1, listener.walClosed.get());
+            Assert.assertEquals(1, listener.tableRenamed.get());
+            Assert.assertEquals(1, listener.tableSuspended.get());
         }
     }
 
     @Test
-    public void testLegacySetWalListenerReplaceSemantics() throws Exception {
-        // Backward-compat shim for the deprecated setWalListener API: each
-        // call must replace any previously installed shim listener so
-        // callers that relied on the single-listener model continue to
-        // observe single-delivery semantics.
-        assertMemoryLeak(() -> {
-            CairoEngine eng = engine;
-            CountingWalListener first = new CountingWalListener();
-            CountingWalListener second = new CountingWalListener();
-            CountingWalListener parallel = new CountingWalListener();
+    public void testFanOutDeliversToPrimaryAndAddedListeners() {
+        CompositeWalListener composite = new CompositeWalListener();
+        Assert.assertSame(DefaultWalListener.INSTANCE, composite.getPrimary());
+        CountingWalListener primary = new CountingWalListener();
+        CountingWalListener added = new CountingWalListener();
+        composite.setPrimary(primary);
+        composite.add(added);
+        Assert.assertSame(primary, composite.getPrimary());
+        Assert.assertEquals("the primary listener must not count as an added listener", 1, composite.size());
 
-            eng.addWalListener(parallel);
-            //noinspection deprecation
-            eng.setWalListener(first);
+        composite.dataTxnCommitted(null, 1, 0, 1, 0, 0);
+        composite.nonDataTxnCommitted(null, 2, 0);
+        composite.tableCreated(null, 0);
+        composite.tableDropped(null, 3, 0);
+        composite.segmentClosed(null, 4, 1, 0);
+        composite.walClosed(null, 5, 1);
+        composite.tableRenamed(null, 6, 0, null);
+        composite.tableSuspendedOnApplyFailure(null, ErrorTag.NONE, "apply failed");
 
-            // simulate one event delivered - both listeners must fire.
-            eng.getWalListener().dataTxnCommitted(null, 1, 0, 1, 0, 0);
-            Assert.assertEquals(1, first.dataTxn.get());
-            Assert.assertEquals(0, second.dataTxn.get());
-            Assert.assertEquals(1, parallel.dataTxn.get());
+        for (CountingWalListener listener : new CountingWalListener[]{primary, added}) {
+            Assert.assertEquals(1, listener.dataTxn.get());
+            Assert.assertEquals(1, listener.nonDataTxn.get());
+            Assert.assertEquals(1, listener.tableCreated.get());
+            Assert.assertEquals(1, listener.tableDropped.get());
+            Assert.assertEquals(1, listener.segmentClosed.get());
+            Assert.assertEquals(1, listener.walClosed.get());
+            Assert.assertEquals(1, listener.tableRenamed.get());
+            Assert.assertEquals(1, listener.tableSuspended.get());
+        }
 
-            //noinspection deprecation
-            eng.setWalListener(second);
-
-            eng.getWalListener().dataTxnCommitted(null, 2, 0, 1, 0, 0);
-            // first must be evicted by the second setWalListener call;
-            // second now receives; parallel (registered via addWalListener)
-            // is independent and continues to receive.
-            Assert.assertEquals("first must not see events after replacement",
-                    1, first.dataTxn.get());
-            Assert.assertEquals(1, second.dataTxn.get());
-            Assert.assertEquals(2, parallel.dataTxn.get());
-
-            eng.removeWalListener(parallel);
-            // Drop the shim wrapper so the next @Test in this class
-            // (which shares AbstractCairoTest's static engine) starts
-            // with a clean composite.
-            eng.clearWalListenerLegacyShim();
-        });
-    }
-
-    @Test
-    public void testLegacySetWalListenerWrapperReferenceDistinct() throws Exception {
-        // The shim wraps the supplied listener so its registration in the
-        // composite is reference-distinct from any registration the caller
-        // made via addWalListener. Without this distinction, the sequence
-        // addWalListener(X) -> setWalListener(Y) -> setWalListener(X) ->
-        // setWalListener(Z) would silently revoke the user's explicit
-        // addWalListener(X) on the last call (composite.remove(X) would
-        // match the user's add). With the wrapper, set/remove operate
-        // strictly on the wrapper instances.
-        assertMemoryLeak(() -> {
-            CairoEngine eng = engine;
-            CountingWalListener x = new CountingWalListener();
-            CountingWalListener y = new CountingWalListener();
-            CountingWalListener z = new CountingWalListener();
-
-            eng.addWalListener(x);
-            //noinspection deprecation
-            eng.setWalListener(y);
-            //noinspection deprecation
-            eng.setWalListener(x);
-            //noinspection deprecation
-            eng.setWalListener(z);
-
-            eng.getWalListener().dataTxnCommitted(null, 1, 0, 1, 0, 0);
-            // x must still receive: the user's addWalListener(x) was never
-            // touched. z is the current shim listener. y was evicted.
-            Assert.assertEquals("addWalListener(x) must survive subsequent setWalListener calls",
-                    1, x.dataTxn.get());
-            Assert.assertEquals(0, y.dataTxn.get());
-            Assert.assertEquals(1, z.dataTxn.get());
-
-            eng.removeWalListener(x);
-            // Drop the shim wrapper so the next @Test in this class
-            // (which shares AbstractCairoTest's static engine) starts
-            // with a clean composite.
-            eng.clearWalListenerLegacyShim();
-        });
+        composite.remove(added);
+        Assert.assertTrue(composite.isEmpty());
+        composite.dataTxnCommitted(null, 7, 0, 1, 0, 0);
+        Assert.assertEquals("removing an added listener must keep the primary", 2, primary.dataTxn.get());
+        Assert.assertEquals(1, added.dataTxn.get());
     }
 
     @Test
@@ -310,6 +255,126 @@ public class CompositeWalListenerTest extends AbstractCairoTest {
         Assert.assertEquals(0, never.dataTxn.get());
     }
 
+    @Test
+    public void testSetWalListenerKeepsAddedRegistration() throws Exception {
+        // The primary listener slot is separate from the registrations made
+        // via addWalListener. Without this separation, the sequence
+        // addWalListener(X) -> setWalListener(Y) -> setWalListener(X) ->
+        // setWalListener(Z) would silently revoke the user's explicit
+        // addWalListener(X) on the last call.
+        assertMemoryLeak(() -> {
+            CairoEngine eng = engine;
+            WalListener previous = eng.getWalListener();
+            CountingWalListener x = new CountingWalListener();
+            CountingWalListener y = new CountingWalListener();
+            CountingWalListener z = new CountingWalListener();
+
+            eng.addWalListener(x);
+            try {
+                eng.setWalListener(y);
+                eng.setWalListener(x);
+                eng.setWalListener(z);
+
+                eng.getWalListeners().dataTxnCommitted(null, 1, 0, 1, 0, 0);
+                // x must still receive: the user's addWalListener(x) was never
+                // touched. z is the current primary listener. y was evicted.
+                Assert.assertEquals("addWalListener(x) must survive subsequent setWalListener calls",
+                        1, x.dataTxn.get());
+                Assert.assertEquals(0, y.dataTxn.get());
+                Assert.assertEquals(1, z.dataTxn.get());
+            } finally {
+                eng.removeWalListener(x);
+                eng.setWalListener(previous);
+            }
+        });
+    }
+
+    @Test
+    public void testSetWalListenerReplaceSemantics() throws Exception {
+        // Each setWalListener call must replace the previous primary listener,
+        // so callers that rely on the single-listener model continue to
+        // observe single-delivery semantics. Listeners added via
+        // addWalListener are independent of the primary slot.
+        assertMemoryLeak(() -> {
+            CairoEngine eng = engine;
+            WalListener previous = eng.getWalListener();
+            CountingWalListener first = new CountingWalListener();
+            CountingWalListener second = new CountingWalListener();
+            CountingWalListener parallel = new CountingWalListener();
+
+            eng.addWalListener(parallel);
+            try {
+                eng.setWalListener(first);
+                Assert.assertSame(first, eng.getWalListener());
+
+                // simulate one event delivered - both listeners must fire.
+                eng.getWalListeners().dataTxnCommitted(null, 1, 0, 1, 0, 0);
+                Assert.assertEquals(1, first.dataTxn.get());
+                Assert.assertEquals(0, second.dataTxn.get());
+                Assert.assertEquals(1, parallel.dataTxn.get());
+
+                eng.setWalListener(second);
+                Assert.assertSame(second, eng.getWalListener());
+
+                eng.getWalListeners().dataTxnCommitted(null, 2, 0, 1, 0, 0);
+                // first must be evicted by the second setWalListener call;
+                // second now receives; parallel (registered via addWalListener)
+                // is independent and continues to receive.
+                Assert.assertEquals("first must not see events after replacement",
+                        1, first.dataTxn.get());
+                Assert.assertEquals(1, second.dataTxn.get());
+                Assert.assertEquals(2, parallel.dataTxn.get());
+            } finally {
+                eng.removeWalListener(parallel);
+                eng.setWalListener(previous);
+            }
+        });
+    }
+
+    @Test
+    public void testSetWalListenerRestoresSavedListener() throws Exception {
+        // Callers save the primary listener, install a wrapper that delegates
+        // to it, and put the saved listener back afterwards. getWalListener()
+        // must return the primary listener, not the fan-out: a wrapper that
+        // delegated to the fan-out would call back into itself.
+        assertMemoryLeak(() -> {
+            CairoEngine eng = engine;
+            WalListener previous = eng.getWalListener();
+            CountingWalListener inner = new CountingWalListener();
+            CountingWalListener parallel = new CountingWalListener();
+            eng.addWalListener(parallel);
+            try {
+                eng.setWalListener(inner);
+                final WalListener saved = eng.getWalListener();
+                Assert.assertSame(inner, saved);
+                CountingWalListener wrapper = new CountingWalListener() {
+                    @Override
+                    public void dataTxnCommitted(TableToken tableToken, long txn, long timestamp,
+                                                 int walId, int segmentId, int segmentTxn) {
+                        super.dataTxnCommitted(tableToken, txn, timestamp, walId, segmentId, segmentTxn);
+                        saved.dataTxnCommitted(tableToken, txn, timestamp, walId, segmentId, segmentTxn);
+                    }
+                };
+                eng.setWalListener(wrapper);
+                Assert.assertSame(wrapper, eng.getWalListener());
+                eng.getWalListeners().dataTxnCommitted(null, 1, 0, 1, 0, 0);
+                Assert.assertEquals(1, wrapper.dataTxn.get());
+                Assert.assertEquals(1, inner.dataTxn.get());
+                Assert.assertEquals(1, parallel.dataTxn.get());
+
+                eng.setWalListener(saved);
+                Assert.assertSame(inner, eng.getWalListener());
+                eng.getWalListeners().dataTxnCommitted(null, 2, 0, 1, 0, 0);
+                Assert.assertEquals(1, wrapper.dataTxn.get());
+                Assert.assertEquals(2, inner.dataTxn.get());
+                Assert.assertEquals(2, parallel.dataTxn.get());
+            } finally {
+                eng.removeWalListener(parallel);
+                eng.setWalListener(previous);
+            }
+        });
+    }
+
     private static class CountingWalListener implements WalListener {
         final AtomicInteger dataTxn = new AtomicInteger();
         final AtomicInteger nonDataTxn = new AtomicInteger();
@@ -317,6 +382,7 @@ public class CompositeWalListenerTest extends AbstractCairoTest {
         final AtomicInteger tableCreated = new AtomicInteger();
         final AtomicInteger tableDropped = new AtomicInteger();
         final AtomicInteger tableRenamed = new AtomicInteger();
+        final AtomicInteger tableSuspended = new AtomicInteger();
         final AtomicInteger walClosed = new AtomicInteger();
 
         @Override
@@ -348,6 +414,11 @@ public class CompositeWalListenerTest extends AbstractCairoTest {
         @Override
         public void tableRenamed(TableToken tableToken, long txn, long timestamp, TableToken oldTableToken) {
             tableRenamed.incrementAndGet();
+        }
+
+        @Override
+        public void tableSuspendedOnApplyFailure(TableToken tableToken, ErrorTag errorTag, CharSequence errorMessage) {
+            tableSuspended.incrementAndGet();
         }
 
         @Override

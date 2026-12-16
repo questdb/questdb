@@ -30,13 +30,16 @@ import io.questdb.cairo.idx.IndexFactory;
 import io.questdb.cairo.idx.IndexFwdNullReader;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.sql.PartitionFormat;
+import io.questdb.cairo.sql.PartitionFrameSource;
+import io.questdb.cairo.sql.PartitionFrameState;
+import io.questdb.cairo.sql.PartitionFrameStateFactory;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.vm.MemoryCMRDetachedImpl;
 import io.questdb.cairo.vm.NullMemoryCMR;
 import io.questdb.cairo.vm.api.MemoryCMR;
 import io.questdb.cairo.vm.api.MemoryCR;
-import io.questdb.cairo.vm.api.MemoryMR;
 import io.questdb.cairo.vm.api.MemoryR;
 import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
 import io.questdb.log.Log;
@@ -47,6 +50,7 @@ import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -71,14 +75,24 @@ public class TableReader implements Closeable, SymbolTableSource {
     private static final int PARTITIONS_SLOT_OFFSET_COLUMN_VERSION = PARTITIONS_SLOT_OFFSET_NAME_TXN + 1;
     private static final int PARTITIONS_SLOT_OFFSET_FORMAT = PARTITIONS_SLOT_OFFSET_COLUMN_VERSION + 1;
     private static final int PARTITIONS_SLOT_OFFSET_ACTIVE_COLUMNS_OPEN = PARTITIONS_SLOT_OFFSET_FORMAT + 1;
+    // _cv version and parquet file size a parquet partition's indexes were last found valid at, see checkParquetIndexes()
+    private static final int PARTITIONS_SLOT_OFFSET_INDEX_CHECK_CV = PARTITIONS_SLOT_OFFSET_ACTIVE_COLUMNS_OPEN + 1;
+    private static final int PARTITIONS_SLOT_OFFSET_INDEX_CHECK_PARQUET_SIZE = PARTITIONS_SLOT_OFFSET_INDEX_CHECK_CV + 1;
     private static final int PARTITIONS_SLOT_SIZE = 8; // must be power of 2
     private static final int PARTITIONS_SLOT_SIZE_MSB = Numbers.msb(PARTITIONS_SLOT_SIZE);
+    // Catalog id of the Delta base an open partition reads, 0 when it was opened without one. It outlives the state.
+    private static final int PARTITION_STATES_SLOT_OFFSET_BASE_ID = 1;
+    private static final int PARTITION_STATES_SLOT_SIZE = 2;
+    // Retries that must pass with no version change before a torn live area counts as terminal rather
+    // than contention. A power of 2. Far longer than any commit's publish window, yet still a short wait.
+    private static final int TORN_DIAGNOSIS_WINDOW = 1 << 16;
     private final BitSet activeColumns = new BitSet();
     private final MillisecondClock clock;
     private final ColumnVersionReader columnVersionReader;
     private final CairoConfiguration configuration;
     private final int dbRootSize;
     private final FilesFacade ff;
+    private final ObjList<HistoricalColumn> historicalColumns = new ObjList<>();
     private final int id;
     private final int maxOpenPartitions;
     private final MessageBus messageBus;
@@ -88,6 +102,7 @@ public class TableReader implements Closeable, SymbolTableSource {
     private final PartitionOverwriteControl partitionOverwriteControl;
     private final Path path;
     private final int rootLen;
+    private final SymbolMapCachePool symbolMapCachePool;
     private final ObjList<SymbolMapReader> symbolMapReaders = new ObjList<>();
     private final int timestampType;
     private final TxReader txFile;
@@ -97,17 +112,30 @@ public class TableReader implements Closeable, SymbolTableSource {
     private LongList columnTops;
     private ObjList<MemoryCMR> columns;
     private boolean hasActiveColumns;
+    private boolean hasParquetPartitions;
     private ObjList<IndexReader> indexes;
+    // Lets a resolved count open a partition without opening its projected columns.
+    private boolean isSkippingPartitionColumns;
+    private @Nullable MemoryTracker memoryTracker;
     private int openPartitionCount;
     private LongList openPartitionInfo;
     private ObjList<ParquetPartitionDecoder> parquetMetaDecoders;
     private ObjList<MemoryCMR> parquetMetadataPartitions;
     private ObjList<MemoryCMR> parquetPartitions;
     private int partitionCount;
+    private PartitionFrameSource partitionFrameSource;
+    private PartitionFrameStateFactory partitionFrameStateFactory;
+    // A reader without Delta partitions holds no list, and all its base ids are 0.
+    private LongList partitionFrameStates;
+    // The lowest partition with a state, so that destroyPartitionFrameStates() walks from it only,
+    // e.g. on each pool return. Integer.MAX_VALUE when no state opened since the last walk.
+    private int partitionFrameStatesLo = Integer.MAX_VALUE;
+    private PartitionGeometry partitionGeometry;
     private long rowCount;
-    // When streaming mode is enabled, partitions are opened with MADV_DONTNEED hint
-    // to release page cache after reading. Used by Parquet export to avoid page cache exhaustion.
-    private boolean streamingMode = false;
+    // Per-checkout scan profile -- controls kernel page-cache hints and
+    // post-checkout partition retention. Reset to DEFAULT by goPassive() on
+    // every pool return so cross-checkout leaks are impossible.
+    private ReaderScanProfile scanProfile = ReaderScanProfile.DEFAULT;
     private TableToken tableToken;
     private long tempMem8b = Unsafe.malloc(8, MemoryTag.NATIVE_TABLE_READER);
     private long txColumnVersion;
@@ -115,6 +143,7 @@ public class TableReader implements Closeable, SymbolTableSource {
     private long txTruncateVersion;
     private long txn = TableUtils.INITIAL_TXN;
     private boolean txnAcquired = false;
+    private long txnScoreboardSeqTxn = TxnScoreboard.UNKNOWN_SEQ_TXN;
 
     public TableReader(
             int id,
@@ -124,12 +153,24 @@ public class TableReader implements Closeable, SymbolTableSource {
         this(id, configuration, tableToken, scoreboardFactory, null, null);
     }
 
+    public TableReader(
+            int id,
+            CairoConfiguration configuration,
+            @NotNull TableToken tableToken,
+            TxnScoreboardPool scoreboardPool,
+            @Nullable MessageBus messageBus,
+            @Nullable PartitionOverwriteControl partitionOverwriteControl
+    ) {
+        this(id, configuration, tableToken, scoreboardPool, null, messageBus, partitionOverwriteControl);
+    }
+
     // Don't forget to change TableReader srcReader overload when changing this constructor.
     public TableReader(
             int id,
             CairoConfiguration configuration,
             @NotNull TableToken tableToken,
             TxnScoreboardPool scoreboardPool,
+            @Nullable SymbolMapCachePool symbolMapCachePool,
             @Nullable MessageBus messageBus,
             @Nullable PartitionOverwriteControl partitionOverwriteControl
     ) {
@@ -140,6 +181,7 @@ public class TableReader implements Closeable, SymbolTableSource {
         this.ff = configuration.getFilesFacade();
         this.tableToken = tableToken;
         this.messageBus = messageBus;
+        this.symbolMapCachePool = symbolMapCachePool;
         try {
             this.path = new Path();
             this.path.of(configuration.getDbRoot());
@@ -175,12 +217,24 @@ public class TableReader implements Closeable, SymbolTableSource {
         }
     }
 
+    public TableReader(
+            int id,
+            CairoConfiguration configuration,
+            TableReader srcReader,
+            TxnScoreboardPool scoreboardPool,
+            @Nullable MessageBus messageBus,
+            @Nullable PartitionOverwriteControl partitionOverwriteControl
+    ) {
+        this(id, configuration, srcReader, scoreboardPool, null, messageBus, partitionOverwriteControl);
+    }
+
     // copyOf constructor.
     public TableReader(
             int id,
             CairoConfiguration configuration,
             TableReader srcReader,
             TxnScoreboardPool scoreboardPool,
+            @Nullable SymbolMapCachePool symbolMapCachePool,
             @Nullable MessageBus messageBus,
             @Nullable PartitionOverwriteControl partitionOverwriteControl
     ) {
@@ -192,6 +246,7 @@ public class TableReader implements Closeable, SymbolTableSource {
         this.ff = configuration.getFilesFacade();
         this.tableToken = srcReader.getTableToken();
         this.messageBus = messageBus;
+        this.symbolMapCachePool = symbolMapCachePool;
         try {
             this.path = new Path();
             this.path.of(configuration.getDbRoot());
@@ -263,13 +318,14 @@ public class TableReader implements Closeable, SymbolTableSource {
             Misc.free(txnScoreboard);
             Misc.free(path);
             Misc.free(columnVersionReader);
+            partitionGeometry = Misc.free(partitionGeometry);
             LOG.debug().$("closed [table=").$(tableToken).I$();
         }
     }
 
     public void closeExcessPartitions() {
         // close all but N latest partitions
-        int keepOpen = streamingMode ? 0 : maxOpenPartitions;
+        int keepOpen = scanProfile == ReaderScanProfile.SEQUENTIAL_EVICT ? 0 : maxOpenPartitions;
         if (PartitionBy.isPartitioned(partitionBy) && openPartitionCount > keepOpen) {
             final int originallyOpen = openPartitionCount;
             int openCount = 0;
@@ -324,17 +380,28 @@ public class TableReader implements Closeable, SymbolTableSource {
      * @return the initialized ParquetPartitionDecoder
      */
     public ParquetPartitionDecoder getAndInitParquetPartitionDecoder(int partitionIndex) {
-        ParquetPartitionDecoder decoder = parquetMetaDecoders.getQuick(partitionIndex);
-        if (decoder == null) {
-            decoder = new ParquetPartitionDecoder();
-            parquetMetaDecoders.setQuick(partitionIndex, decoder);
-        }
+        openPartition(partitionIndex);
+        final ParquetPartitionDecoder decoder = getOrCreatePartitionDecoder(partitionIndex);
         long parquetMetaAddr = getParquetMetadataAddr(partitionIndex);
         long parquetMetaSize = getParquetMetadataSize(partitionIndex);
         long parquetAddr = getParquetAddr(partitionIndex);
         long parquetSize = getParquetFileSize(partitionIndex);
         if (decoder.getParquetMetaAddr() != parquetMetaAddr || decoder.getParquetMetaSize() != parquetMetaSize) {
-            decoder.of(parquetMetaAddr, parquetMetaSize, parquetAddr, parquetSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+            final long timestamp = getPartitionTimestamp(partitionIndex);
+            final long state = getOpenPartitionState(partitionIndex);
+            if (state != 0 && parquetAddr != 0) {
+                parquetMetaReader.of(parquetMetaAddr, parquetMetaSize);
+                try {
+                    parquetMetaReader.resolveLastFooter(false);
+                    decoder.of(parquetMetaReader, parquetAddr, parquetSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                } finally {
+                    parquetMetaReader.clear();
+                }
+            } else {
+                decoder.of(parquetMetaAddr, parquetMetaSize, parquetAddr, parquetSize,
+                        tableToken, partitionBy, timestampType, timestamp,
+                        MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, state);
+            }
         }
         return decoder;
     }
@@ -359,18 +426,105 @@ public class TableReader implements Closeable, SymbolTableSource {
         return columnVersionReader;
     }
 
+    public CairoConfiguration getConfiguration() {
+        return configuration;
+    }
+
     public long getDataVersion() {
         return txFile.getDataVersion();
     }
 
+    /**
+     * Borrowed until the partition closes; never exposes tombstones as query columns.
+     */
+    public HistoricalColumn getHistoricalColumn(int partitionIndex, int columnId, int type) {
+        for (int i = historicalColumns.size() - 1; i >= 0; i--) {
+            final HistoricalColumn column = historicalColumns.getQuick(i);
+            if (column.partitionIndex() == partitionIndex && column.columnId() == columnId) {
+                return column;
+            }
+        }
+        final int writerIndex = metadata.getHistoricalWriterIndex(columnId, type);
+        final long rows = openPartition(partitionIndex);
+        final long partitionTimestamp = getPartitionTimestampByIndex(partitionIndex);
+        final long rawTop = columnVersionReader.getColumnTop(partitionTimestamp, writerIndex);
+        final long top = rawTop < 0 ? rows : Math.min(rawTop, rows);
+        MemoryCMR data = null;
+        MemoryCMR aux = null;
+        try {
+            if (top < rows) {
+                final String name = metadata.getWriterColumnName(writerIndex).toString();
+                final long nameTxn = columnVersionReader.getColumnNameTxn(partitionTimestamp, writerIndex);
+                final long partitionNameTxn = openPartitionInfo.getQuick(partitionIndex * PARTITIONS_SLOT_SIZE + PARTITIONS_SLOT_OFFSET_NAME_TXN);
+                pathGenNativePartition(partitionIndex, partitionNameTxn);
+                final int partitionLen = path.size();
+                TableUtils.dFile(path, name, nameTxn);
+                data = openHistoricalColumnMemory();
+                if (ColumnType.isVarSize(type)) {
+                    TableUtils.iFile(path.trimTo(partitionLen), name, nameTxn);
+                    aux = openHistoricalColumnMemory();
+                }
+            }
+            final HistoricalColumn column = new HistoricalColumn(partitionIndex, columnId, data, aux, top);
+            historicalColumns.add(column);
+            return column;
+        } catch (Throwable th) {
+            Misc.free(data);
+            Misc.free(aux);
+            throw th;
+        } finally {
+            path.trimTo(rootLen);
+        }
+    }
+
     public IndexReader getIndexReader(int partitionIndex, int columnIndex, int direction) {
+        if (txFile.getPartitionHasDelta(partitionIndex)) {
+            openPartition(partitionIndex);
+            if (isDeltaBaseTxnParquet(partitionIndex)) {
+                checkParquetIndexes(partitionIndex, columnIndex);
+            }
+            final long state = getOrOpenPartitionState(partitionIndex);
+            if (state == 0 || partitionFrameStateFactory == null) {
+                throw CairoException.critical(0)
+                        .put("cold delta partition state is unavailable [partitionIndex=")
+                        .put(partitionIndex)
+                        .put(']');
+            }
+            final IndexReader deltaReader = partitionFrameStateFactory.getIndexReader(
+                    this,
+                    state,
+                    partitionIndex,
+                    columnIndex,
+                    direction
+            );
+            if (deltaReader == null) {
+                throw CairoException.critical(0)
+                        .put("cold delta index reader is unavailable [partitionIndex=")
+                        .put(partitionIndex)
+                        .put(", columnIndex=").put(columnIndex)
+                        .put(']');
+            }
+            return deltaReader;
+        }
+        if (getPartitionFormat(partitionIndex) == PartitionFormat.PARQUET) {
+            checkParquetIndexes(partitionIndex, columnIndex);
+        }
         final int columnBase = getColumnBase(partitionIndex);
         final int index = getPrimaryColumnIndex(columnBase, columnIndex);
         final long partitionTimestamp = txFile.getPartitionTimestampByIndex(partitionIndex);
         final long columnNameTxn = columnVersionReader.getColumnNameTxn(partitionTimestamp, metadata.getWriterIndex(columnIndex));
         final long partitionTxn = txFile.getPartitionNameTxn(partitionIndex);
-        IndexReader indexReader = getIndexReaderIfExists(partitionIndex, columnIndex, direction);
+        final IndexReader indexReader = getReusableIndexReader(
+                indexes,
+                direction == IndexReader.DIR_BACKWARD ? index : index + 1,
+                columnIndex,
+                columns.getQuick(index) instanceof NullMemoryCMR
+        );
         if (indexReader != null) {
+            // Single choke point for refreshing the scoreboard pin on cached
+            // readers. TableReader.txn advances through several paths
+            // (goActive / reload / ...); setting it here covers all of them.
+            indexReader.setPinnedTableTxn(txn);
             if (
                     !indexReader.isOpen()
                             || indexReader.getColumnTxn() != columnNameTxn
@@ -400,11 +554,39 @@ public class TableReader implements Closeable, SymbolTableSource {
         return createIndexReaderAt(index, columnBase, columnIndex, columnNameTxn, direction, partitionTxn);
     }
 
-    public IndexReader getIndexReaderIfExists(int partitionIndex, int columnIndex, int direction) {
-        final int columnBase = getColumnBase(partitionIndex);
-        final int index = getPrimaryColumnIndex(columnBase, columnIndex);
-        final int indexIndex = direction == IndexReader.DIR_BACKWARD ? index : index + 1;
-        return indexes.getQuick(indexIndex);
+    /**
+     * Returns the exact logical row count of a Delta partition without Java {@link #openPartition}
+     * or Delta window binding (and without opening base column files for native or remote Parquet
+     * bases), or {@code -1} when the partition has inexact (uncompacted dedup) windows or no Delta
+     * state.
+     */
+    public long getExactDeltaPartitionRowCount(int partitionIndex) {
+        final long state = getOrOpenPartitionState(partitionIndex);
+        if (state == 0 || partitionFrameStateFactory.hasInexactRowCount(state)) {
+            return -1;
+        }
+        return partitionFrameStateFactory.getLogicalRowCount(state);
+    }
+
+    public long getLogicalPartitionRowCount(int partitionIndex, long baseRows) {
+        final long state = getOrOpenPartitionState(partitionIndex);
+        return state == 0 ? baseRows : partitionFrameStateFactory.getLogicalRowCount(state);
+    }
+
+    public long getLogicalRowCount() {
+        long rows = rowCount;
+        if (hasAnyDelta()) {
+            // Late writes land in the newest cold partitions, so the walk starts at the newest
+            // partition and stops after the last of the has_delta partitions that TxReader counts.
+            for (int i = partitionCount - 1, deltaCount = txFile.getPartitionDeltaCount(); i > -1 && deltaCount > 0; i--) {
+                if (txFile.getPartitionHasDelta(i)) {
+                    deltaCount--;
+                    final long baseRows = txFile.getPartitionSize(i);
+                    rows = Math.addExact(rows, getLogicalPartitionRowCount(i, baseRows) - baseRows);
+                }
+            }
+        }
+        return rows;
     }
 
     public long getMaxTimestamp() {
@@ -413,6 +595,10 @@ public class TableReader implements Closeable, SymbolTableSource {
 
     public int getMaxUncommittedRows() {
         return metadata.getMaxUncommittedRows();
+    }
+
+    public @Nullable MemoryTracker getMemoryTracker() {
+        return memoryTracker;
     }
 
     public TableReaderMetadata getMetadata() {
@@ -436,25 +622,50 @@ public class TableReader implements Closeable, SymbolTableSource {
     }
 
     /**
-     * Returns previously open Parquet partition's mmapped address or 0 in case of a native partition.
+     * Binds data windows on first use, before page-frame workers borrow the handle.
      */
-    public long getParquetAddr(int partitionIndex) {
-        return parquetPartitions.getQuick(partitionIndex).addressOf(0);
+    public long getOrOpenPartitionFrameState(int partitionIndex) {
+        final long state = getOrOpenPartitionState(partitionIndex);
+        if (state != 0 && !PartitionFrameState.isBound(state)) {
+            partitionFrameStateFactory.bind(state);
+        }
+        return state;
     }
 
     /**
-     * Returns previously open Parquet partition read size or -1 in case of a native partition.
+     * Returns previously open Parquet partition's mmapped address or 0 in case of a native partition.
+     */
+    public long getParquetAddr(int partitionIndex) {
+        final long state = getOpenPartitionState(partitionIndex);
+        return state != 0 ? PartitionFrameState.getParquetAddr(state) : parquetPartitions.getQuick(partitionIndex).addressOf(0);
+    }
+
+    /**
+     * Returns the extent of the selected Parquet source, including remote sources without a local mapping.
      */
     public long getParquetFileSize(int partitionIndex) {
-        return parquetPartitions.getQuick(partitionIndex).size();
+        final long state = getOrOpenPartitionState(partitionIndex);
+        if (state != 0) {
+            openPartition(partitionIndex);
+            return PartitionFrameState.getParquetFileSize(state);
+        }
+        return txFile.getPartitionParquetFileSize(partitionIndex);
     }
 
     public long getParquetMetadataAddr(int partitionIndex) {
+        final long state = getOpenPartitionState(partitionIndex);
+        if (state != 0) {
+            return PartitionFrameState.getParquetMetadataAddr(state);
+        }
         MemoryCMR mem = parquetMetadataPartitions.getQuick(partitionIndex);
         return mem != null && mem.isOpen() ? mem.addressOf(0) : 0;
     }
 
     public long getParquetMetadataSize(int partitionIndex) {
+        final long state = getOpenPartitionState(partitionIndex);
+        if (state != 0) {
+            return PartitionFrameState.getParquetMetadataSize(state);
+        }
         MemoryCMR mem = parquetMetadataPartitions.getQuick(partitionIndex);
         return mem != null && mem.isOpen() ? mem.size() : 0;
     }
@@ -468,6 +679,9 @@ public class TableReader implements Closeable, SymbolTableSource {
     }
 
     public byte getPartitionFormatFromMetadata(int partitionIndex) {
+        if (getOrOpenPartitionState(partitionIndex) != 0) {
+            return getPartitionFormat(partitionIndex);
+        }
         if (txFile.isPartitionParquet(partitionIndex)) {
             return PartitionFormat.PARQUET;
         }
@@ -531,7 +745,16 @@ public class TableReader implements Closeable, SymbolTableSource {
     }
 
     public long getPartitionRowCountFromMetadata(int partitionIndex) {
-        return txFile.getPartitionSize(partitionIndex);
+        final long state = getOrOpenPartitionState(partitionIndex);
+        return state == 0 ? txFile.getPartitionSize(partitionIndex) : PartitionFrameState.getBasePartitionRowCount(state);
+    }
+
+    /**
+     * Name txn of a partition, that is, which version of the directory this reader sees.
+     */
+    @TestOnly
+    public long getPartitionNameTxnByIndex(int partitionIndex) {
+        return txFile.getPartitionNameTxn(partitionIndex);
     }
 
     public long getPartitionTimestampByIndex(int partitionIndex) {
@@ -540,6 +763,45 @@ public class TableReader implements Closeable, SymbolTableSource {
 
     public int getPartitionedBy() {
         return metadata.getPartitionBy();
+    }
+
+    /**
+     * Returns the rows a full scan of the partition yields. Partitions with exact
+     * row counts use snapshot metadata and are not opened. Inexact partitions open
+     * only the timestamp and dedup-key columns needed to resolve inexact windows.
+     */
+    public long getResolvedPartitionRowCount(int partitionIndex) {
+        return getResolvedPartitionRowCount(partitionIndex, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+    }
+
+    public long getResolvedPartitionRowCount(int partitionIndex, SqlExecutionCircuitBreaker circuitBreaker) {
+        final long state = getOrOpenPartitionState(partitionIndex);
+        if (state == 0) {
+            return txFile.getPartitionSize(partitionIndex);
+        }
+        if (!partitionFrameStateFactory.hasInexactRowCount(state)) {
+            return partitionFrameStateFactory.getLogicalRowCount(state);
+        }
+        openPartitionWithoutColumns(partitionIndex);
+        return partitionFrameStateFactory.getResolvedRowCount(
+                this,
+                state,
+                partitionIndex,
+                circuitBreaker != null ? circuitBreaker : SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER
+        );
+    }
+
+    /**
+     * The rows a full scan of inexact {@code window} of the bound partition state yields, when a
+     * reader resolved them before; {@code -1} otherwise.
+     */
+    public long getResolvedWindowRowCount(long state, int window) {
+        return partitionFrameStateFactory == null ? -1 : partitionFrameStateFactory.getResolvedWindowRowCount(state, window);
+    }
+
+    @TestOnly
+    public ReaderScanProfile getScanProfile() {
+        return scanProfile;
     }
 
     public long getSeqTxn() {
@@ -561,6 +823,28 @@ public class TableReader implements Closeable, SymbolTableSource {
 
     public long getTransientRowCount() {
         return txFile.getTransientRowCount();
+    }
+
+    public PartitionGeometry getGeometry() {
+        if (partitionGeometry == null) {
+            // The root is built afresh rather than trimmed out of `path`.
+            try (Path root = new Path()) {
+                root.of(configuration.getDbRoot()).concat(tableToken.getDirName());
+                partitionGeometry = new PartitionGeometry().of(ff, txFile, root.toString(), timestampType, partitionBy, MemoryTag.NATIVE_TABLE_READER);
+            }
+        }
+        return partitionGeometry;
+    }
+
+    /**
+     * The number of file rows a partition's column files span - {@code E}, the furthest row it has ever held, live or
+     * dead.
+     */
+    public long getPartitionPhysicalRowCount(int partitionIndex) {
+        if (!txFile.isPartitionComposite(partitionIndex)) {
+            return txFile.getPartitionSize(partitionIndex);
+        }
+        return getGeometry().getE(partitionIndex);
     }
 
     public TxReader getTxFile() {
@@ -589,6 +873,7 @@ public class TableReader implements Closeable, SymbolTableSource {
     public void goActiveAtTxn(TableReader srcReader) {
         assert srcReader.isOpen() && srcReader.isActive();
         assert tableToken.equals(srcReader.getTableToken());
+        destroyPartitionFrameStates();
 
         // We may need to downgrade from newer txn to an older one.
         final boolean needsDowngrade = txn > srcReader.txn;
@@ -636,9 +921,14 @@ public class TableReader implements Closeable, SymbolTableSource {
     }
 
     public void goPassive() {
+        if (partitionFrameStateFactory != null) {
+            partitionFrameStateFactory.releaseQueryMemory();
+        }
+        memoryTracker = null;
         if (!isActive()) {
             return;
         }
+        destroyPartitionFrameStates();
         if (partitionOverwriteControl != null) {
             // Mark partitions as unused before releasing txn in scoreboard
             // to avoid false positives in partition overwrite control
@@ -652,16 +942,65 @@ public class TableReader implements Closeable, SymbolTableSource {
         closeExcessPartitions();
         hasActiveColumns = false;
         resetAllColumnsOpenFlag();
-        streamingMode = false;
+        scanProfile = ReaderScanProfile.DEFAULT;
     }
 
-    public boolean hasParquetPartitions() {
-        for (int i = 0; i < partitionCount; i++) {
-            if (txFile.isPartitionParquet(i)) {
-                return true;
+    /**
+     * Returns whether this reader snapshot contains at least one partition with
+     * visible delta rows. The transaction reader maintains the aggregate during loads.
+     */
+    public boolean hasAnyDelta() {
+        return txFile.hasAnyDelta();
+    }
+
+    /**
+     * Returns whether reading this snapshot may yield fewer rows than its partitions
+     * declare: a dedup table with delta partitions whose windows the binding could not
+     * prove duplicate-free (see {@link PartitionFrameState#isExactRowCount(long, int)}).
+     * Row-count shortcuts over declared spans (cursor sizes, skips, LIMIT clamps) must
+     * not be taken while this is true; every such frame must be decoded to be counted.
+     * Binds the delta partition states, exactly as counting their logical rows does.
+     */
+    public boolean hasInexactRowCount() {
+        return hasInexactRowCount(0, partitionCount);
+    }
+
+    /**
+     * {@link #hasInexactRowCount()} over partitions {@code [partitionLo, partitionHi)} only. Binds only the delta
+     * partition states of that range, so a cursor confined to some partitions pays no catalog open for the others.
+     */
+    public boolean hasInexactRowCount(int partitionLo, int partitionHi) {
+        if (!hasAnyDelta()) {
+            return false;
+        }
+        // Recent cold partitions hold uncompacted Runs while older ones are typically compacted;
+        // scan newest-to-oldest so an inexact tail short-circuits before opening older partitions.
+        int deltaCount = partitionLo == 0 && partitionHi == partitionCount
+                ? txFile.getPartitionDeltaCount()
+                : Integer.MAX_VALUE;
+        for (int i = partitionHi - 1; i >= partitionLo && deltaCount > 0; i--) {
+            if (txFile.getPartitionHasDelta(i)) {
+                deltaCount--;
+                final long state = getOrOpenPartitionState(i);
+                if (state != 0 && partitionFrameStateFactory.hasInexactRowCount(state)) {
+                    return true;
+                }
             }
         }
         return false;
+    }
+
+    /**
+     * Returns whether any partition may be Parquet. A Delta partition counts as possibly
+     * Parquet, because resolving its base format needs catalog I/O that a compile must not pay.
+     */
+    public boolean hasParquetPartitions() {
+        return hasParquetPartitions || hasAnyDelta();
+    }
+
+    @TestOnly
+    public boolean hasPartitionFrameStates() {
+        return partitionFrameStates != null;
     }
 
     public boolean isActive() {
@@ -676,9 +1015,58 @@ public class TableReader implements Closeable, SymbolTableSource {
         return tempMem8b != 0;
     }
 
+    @TestOnly
+    public boolean isParquetMetaReaderOpen() {
+        return parquetMetaReader.isOpen();
+    }
+
+    @TestOnly
+    public boolean isPartitionFrameStateOpen(int partitionIndex) {
+        return getOpenPartitionState(partitionIndex) != 0;
+    }
+
     @Override
     public StaticSymbolTable newSymbolTable(int columnIndex) {
         return getSymbolMapReader(columnIndex).newSymbolTableView();
+    }
+
+    /**
+     * Opens one native column required by page-frame execution even when the
+     * query's active-column set did not request it. Custom native decoders use
+     * this to access base columns.
+     */
+    public void openPageFrameColumn(int partitionIndex, int columnIndex) {
+        final int offset = partitionIndex * PARTITIONS_SLOT_SIZE;
+        final long partitionSize = openPartitionInfo.getQuick(offset + PARTITIONS_SLOT_OFFSET_SIZE);
+        if (partitionSize < 0 || getPartitionFormat(partitionIndex) != PartitionFormat.NATIVE) {
+            throw CairoException.critical(0)
+                    .put("cannot open page-frame native column [partitionIndex=").put(partitionIndex)
+                    .put(", columnIndex=").put(columnIndex).put(']');
+        }
+        final int columnBase = getColumnBase(partitionIndex);
+        final int primaryIndex = getPrimaryColumnIndex(columnBase, columnIndex);
+        if (isColumnOpen(primaryIndex, metadata.getColumnType(columnIndex))) {
+            return;
+        }
+        final long nameTxn = openPartitionInfo.getQuick(offset + PARTITIONS_SLOT_OFFSET_NAME_TXN);
+        try {
+            pathGenNativePartition(partitionIndex, nameTxn);
+            reloadColumnAt(
+                    partitionIndex,
+                    path,
+                    columns,
+                    columnTops,
+                    indexes,
+                    columnBase,
+                    columnIndex,
+                    mappedRowCount(partitionIndex, partitionSize)
+            );
+        } catch (Throwable th) {
+            closePartitionColumn(columnBase, columnIndex);
+            throw th;
+        } finally {
+            path.trimTo(rootLen);
+        }
     }
 
     /**
@@ -690,6 +1078,7 @@ public class TableReader implements Closeable, SymbolTableSource {
      * @return partition size in rows
      */
     public long openPartition(int partitionIndex) {
+        getOrOpenPartitionState(partitionIndex);
         final long size = getPartitionRowCount(partitionIndex);
         if (size != -1) {
             final int offset = partitionIndex * PARTITIONS_SLOT_SIZE;
@@ -701,11 +1090,29 @@ public class TableReader implements Closeable, SymbolTableSource {
         return openPartition0(partitionIndex);
     }
 
+    public void readDeltaStats(int partitionIndex, PartitionDeltaStats target) {
+        final long state = getOrOpenPartitionState(partitionIndex);
+        if (state == 0) {
+            target.of(getPartitionRowCountFromMetadata(partitionIndex), Long.MAX_VALUE, Long.MIN_VALUE);
+            target.getBaseSource().clear();
+        } else {
+            partitionFrameStateFactory.readStats(state, target);
+            partitionFrameStateFactory.readSource(state, target.getBaseSource());
+        }
+    }
+
     public boolean reload() {
+        final boolean wasActive = txnAcquired;
         if (acquireTxn()) {
             return false;
         }
+        if (wasActive && partitionOverwriteControl != null) {
+            // readTxnSlow() releases the old txn in the scoreboard; drop the old partition sizes first,
+            // or the control flags a writer that legitimately appends once the scoreboard allows it
+            partitionOverwriteControl.releasePartitions(this);
+        }
         try {
+            destroyPartitionFrameStates();
             reloadSlow(true);
             // partition reload will apply truncate if necessary
             // applyTruncate for non-partitioned tables only
@@ -716,6 +1123,9 @@ public class TableReader implements Closeable, SymbolTableSource {
             txPartitionVersion = txFile.getPartitionTableVersion();
             txColumnVersion = txFile.getColumnVersion();
             txTruncateVersion = txFile.getTruncateVersion();
+            if (wasActive && partitionOverwriteControl != null) {
+                partitionOverwriteControl.acquirePartitions(this);
+            }
 
             // Useful for debugging
             // assert DebugUtils.reconcileColumnTops(PARTITIONS_SLOT_SIZE, openPartitionInfo, columnVersionReader, this);
@@ -745,16 +1155,23 @@ public class TableReader implements Closeable, SymbolTableSource {
         hasActiveColumns = distinctCount < columnCount;
     }
 
+    public void setMemoryTracker(@Nullable MemoryTracker memoryTracker) {
+        if (this.memoryTracker != memoryTracker && partitionFrameStateFactory != null) {
+            partitionFrameStateFactory.releaseQueryMemory();
+        }
+        this.memoryTracker = memoryTracker;
+    }
+
     /**
-     * Enables or disables streaming mode for this reader.
-     * When streaming mode is enabled, partitions are opened with MADV_DONTNEED hint
-     * to release page cache after reading. This is useful for large sequential scans
-     * like Parquet export to avoid page cache exhaustion under memory pressure.
+     * Sets the scan profile for the current checkout. See {@link ReaderScanProfile}
+     * for the meaning of each value. Reset to {@link ReaderScanProfile#DEFAULT}
+     * by {@link #goPassive()} on every pool return, so the profile is always
+     * a per-checkout decision.
      *
-     * @param enabled true to enable streaming mode, false to disable
+     * @param profile the profile to adopt for the current checkout (non-null)
      */
-    public void setStreamingMode(boolean enabled) {
-        this.streamingMode = enabled;
+    public void setScanProfile(ReaderScanProfile profile) {
+        this.scanProfile = profile;
     }
 
     public long size() {
@@ -808,8 +1225,10 @@ public class TableReader implements Closeable, SymbolTableSource {
     private boolean acquireTxn() {
         if (!txnAcquired) {
             try {
-                if (txnScoreboard.acquireTxn(id, txn)) {
+                final long seqTxn = txFile.getSeqTxn();
+                if (txnScoreboard.acquireTxn(id, txn, seqTxn)) {
                     txnAcquired = true;
+                    txnScoreboardSeqTxn = seqTxn;
                 } else {
                     return false;
                 }
@@ -833,6 +1252,84 @@ public class TableReader implements Closeable, SymbolTableSource {
             return txFile.getVersion() == txFile.unsafeReadVersion();
         }
         return false;
+    }
+
+    /**
+     * Fails the query when the index of {@code columnIndex} on a parquet partition does not cover the partition's
+     * data. QuestDB 9.3.4 - 10.0.1 merged O3 rows into parquet partitions without resetting the column tops in
+     * {@code _cv}, and built the index from that stale top: rows inside it are missing from the index (and from the
+     * covered values of a covering index), and the index readers answer them as NULL. {@code PartitionCompactionScanJob}
+     * repairs such a partition: it rebuilds its indexes and zeroes the stale tops.
+     * <p>
+     * Lazy and per partition: runs on the first index use of the partition, checks every indexed column of it, and
+     * remembers a clean result against the {@code _cv} version and the parquet file size. Only the {@code _pm}
+     * statistics are read - a column must hold nothing but NULLs inside its top.
+     */
+    private void checkParquetIndexes(int partitionIndex, int columnIndex) {
+        final int offset = partitionIndex * PARTITIONS_SLOT_SIZE;
+        final long columnVersion = columnVersionReader.getVersion();
+        final long parquetFileSize = txFile.getPartitionParquetFileSize(partitionIndex);
+        if (openPartitionInfo.getQuick(offset + PARTITIONS_SLOT_OFFSET_INDEX_CHECK_CV) == columnVersion
+                && openPartitionInfo.getQuick(offset + PARTITIONS_SLOT_OFFSET_INDEX_CHECK_PARQUET_SIZE) == parquetFileSize) {
+            return;
+        }
+
+        final long partitionTimestamp = txFile.getPartitionTimestampByIndex(partitionIndex);
+        long partitionRowCount = getPartitionRowCount(partitionIndex);
+        if (partitionRowCount < 0) {
+            partitionRowCount = getPartitionRowCountFromMetadata(partitionIndex);
+        }
+        boolean allValid = true;
+        parquetMetaReader.of(getParquetMetadataAddr(partitionIndex), getParquetMetadataSize(partitionIndex));
+        try {
+            if (!parquetMetaReader.resolveFooter(parquetFileSize)) {
+                throw CairoException.critical(0).put("invalid _pm file: failed to resolve footer [table=")
+                        .put(tableToken.getTableName()).put(", parquetFileSize=").put(parquetFileSize).put(']');
+            }
+            for (int i = 0; i < columnCount; i++) {
+                if (!metadata.isColumnIndexed(i)) {
+                    continue;
+                }
+                int staleColumnIndex = hasDataInsideColumnTop(partitionTimestamp, partitionRowCount, i) ? i : -1;
+                final IntList coveredWriterIndices = metadata.getColumnMetadata(i).getCoveringColumnIndices();
+                if (coveredWriterIndices != null) {
+                    for (int c = 0, n = coveredWriterIndices.size(); c < n && staleColumnIndex < 0; c++) {
+                        final int coveredColumnIndex = getColumnIndexByWriterIndex(coveredWriterIndices.getQuick(c));
+                        if (coveredColumnIndex > -1 && hasDataInsideColumnTop(partitionTimestamp, partitionRowCount, coveredColumnIndex)) {
+                            staleColumnIndex = coveredColumnIndex;
+                        }
+                    }
+                }
+                if (staleColumnIndex > -1) {
+                    if (i == columnIndex) {
+                        final CairoException e = CairoException.critical(0).put("index does not cover parquet partition data");
+                        // A cold partition has no local data to rebuild the index from
+                        if (!txFile.isPartitionRemotelyServed(partitionIndex)) {
+                            e.put(", rebuild it with ALTER TABLE ")
+                                    .put(tableToken.getTableName())
+                                    .put(" FORCE REINDEX PARQUET PARTITION LIST '");
+                            formatErrorPartitionDirName(partitionIndex, e.message);
+                            e.put('\'');
+                        }
+                        e.put(" [table=")
+                                .put(tableToken.getTableName())
+                                .put(", partition=");
+                        formatErrorPartitionDirName(partitionIndex, e.message);
+                        e.put(", index=").put(metadata.getColumnName(i))
+                                .put(", column=").put(metadata.getColumnName(staleColumnIndex))
+                                .put(']');
+                        throw e;
+                    }
+                    allValid = false;
+                }
+            }
+        } finally {
+            parquetMetaReader.clear();
+        }
+        if (allValid) {
+            openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_INDEX_CHECK_CV, columnVersion);
+            openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_INDEX_CHECK_PARQUET_SIZE, parquetFileSize);
+        }
     }
 
     private void checkSchedulePurgeO3Partitions() {
@@ -876,9 +1373,13 @@ public class TableReader implements Closeable, SymbolTableSource {
         columnTops.removeIndexBlock(colTopStart, columnSlotSize / 2);
 
         Misc.free(parquetMetaDecoders.get(partitionIndex));
+        destroyPartitionFrameState(partitionIndex);
         Misc.free(parquetMetadataPartitions.get(partitionIndex));
         Misc.free(parquetPartitions.get(partitionIndex));
         parquetMetaDecoders.remove(partitionIndex);
+        if (partitionFrameStates != null) {
+            partitionFrameStates.removeIndexBlock(partitionIndex * PARTITION_STATES_SLOT_SIZE, PARTITION_STATES_SLOT_SIZE);
+        }
         parquetMetadataPartitions.remove(partitionIndex);
         parquetPartitions.remove(partitionIndex);
         openPartitionInfo.removeIndexBlock(offset, PARTITIONS_SLOT_SIZE);
@@ -887,6 +1388,15 @@ public class TableReader implements Closeable, SymbolTableSource {
                 .$(", partitionIndex=").$(partitionIndex)
                 .I$();
         partitionCount--;
+    }
+
+    private void closeHistoricalColumns(int partitionIndex) {
+        for (int i = historicalColumns.size() - 1; i >= 0; i--) {
+            if (historicalColumns.getQuick(i).partitionIndex() == partitionIndex) {
+                Misc.free(historicalColumns.getQuick(i));
+                historicalColumns.remove(i);
+            }
+        }
     }
 
     private void closeIndexReader(int base, int columnIndex) {
@@ -921,7 +1431,7 @@ public class TableReader implements Closeable, SymbolTableSource {
 
     private void closePartitionColumn(int base, int columnIndex) {
         int index = getPrimaryColumnIndex(base, columnIndex);
-        if (streamingMode) {
+        if (scanProfile != ReaderScanProfile.DEFAULT) {
             MemoryCMR mem = columns.get(index);
             if (mem != null) {
                 ff.madvise(mem.addressOf(0), mem.size(), Files.POSIX_MADV_DONTNEED);
@@ -943,6 +1453,7 @@ public class TableReader implements Closeable, SymbolTableSource {
     }
 
     private void closePartitionResources(int partitionIndex, int offset) {
+        closeHistoricalColumns(partitionIndex);
         // we will call this method even if partition has been closed already, or it doesn't exist,
         // hence we ignore the "unknown" format
         final byte format = getPartitionFormat(partitionIndex);
@@ -964,15 +1475,33 @@ public class TableReader implements Closeable, SymbolTableSource {
         }
         openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_SIZE, -1);
         openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_ACTIVE_COLUMNS_OPEN, 0);
+        setPartitionBaseId(partitionIndex, 0);
     }
 
+    /**
+     * Closes the partition's files when the transaction rewrote them, and otherwise returns how many file rows a
+     * re-opened column of it must map - the partition's live file extent, the same number every other open path
+     * uses (see {@link #mappedRowCount}). The live row count would leave every piece a merge parked at the tail off
+     * the end of the mapping.
+     *
+     * @return the mapped row count, or -1 when the caller must re-open the partition from scratch
+     */
     private long closeRewrittenPartitionFiles(int partitionIndex, int oldBase) {
         final int offset = partitionIndex * PARTITIONS_SLOT_SIZE;
         long partitionTs = openPartitionInfo.getQuick(offset);
         long existingPartitionNameTxn = openPartitionInfo.getQuick(offset + PARTITIONS_SLOT_OFFSET_NAME_TXN);
+        // Resolve by TIMESTAMP: a metadata transition runs before reconcileOpenPartitions, so the reader's
+        // partition index need not yet line up with the transaction's.
+        final int txPartitionIndex = txFile.getPartitionIndex(partitionTs);
         long newNameTxn = txFile.getPartitionNameTxnByPartitionTimestamp(partitionTs);
         long newSize = txFile.getPartitionRowCountByTimestamp(partitionTs);
-        if (existingPartitionNameTxn != newNameTxn || newSize < 0) {
+        // A partition mapped before its Delta catalog existed must reopen through the catalog's base, as
+        // reconcileOpenPartitions0 closes it later. The name txn and the _txn row count do not show a base
+        // compaction, and the retired native base's column files are gone by the time a column is remapped.
+        final boolean isCatalogNew = txPartitionIndex > -1
+                && txFile.getPartitionHasDelta(txPartitionIndex)
+                && getPartitionBaseId(partitionIndex) == 0;
+        if (existingPartitionNameTxn != newNameTxn || newSize < 0 || isCatalogNew) {
             LOG.debug().$("close outdated partition files [table=").$(tableToken).$(", ts=")
                     .$ts(ColumnType.getTimestampDriver(timestampType), partitionTs).$(", nameTxn=").$(newNameTxn).$();
             // Close all columns, partition is overwritten. Partition reconciliation process will re-open correct files
@@ -988,10 +1517,9 @@ public class TableReader implements Closeable, SymbolTableSource {
             openPartitionCount--;
             return -1;
         }
-        long nameTxn = openPartitionInfo.getQuick(partitionIndex * PARTITIONS_SLOT_SIZE + PARTITIONS_SLOT_OFFSET_NAME_TXN);
         //noinspection resource
-        pathGenNativePartition(partitionIndex, nameTxn);
-        return newSize;
+        pathGenNativePartition(partitionIndex, existingPartitionNameTxn);
+        return mappedRowCount(txPartitionIndex, newSize);
     }
 
     private void copyColumns(
@@ -1022,6 +1550,23 @@ public class TableReader implements Closeable, SymbolTableSource {
             metadata.close();
             throw th;
         }
+    }
+
+    private boolean isColumnOpen(int primaryIndex, int columnType) {
+        // A variable-size data vector may be empty while its aux vector is live, for example with inline VARCHARs.
+        final int checkIndex = ColumnType.isVarSize(columnType) ? primaryIndex + 1 : primaryIndex;
+        final MemoryCMR mem = columns.getQuick(checkIndex);
+        return mem != null && mem != NullMemoryCMR.INSTANCE && mem.isOpen();
+    }
+
+    /**
+     * Whether {@code reader} is one of the stand-in readers {@link #createIndexReaderAt}
+     * installs for a partition that does not contain the indexed column at all. They
+     * answer the NULL key with every row of the partition and hold no files, so they are
+     * valid only while the column really is absent there.
+     */
+    private static boolean isStandInNullReader(IndexReader reader) {
+        return reader instanceof IndexFwdNullReader || reader instanceof IndexBwdNullReader;
     }
 
     private IndexReader createIndexReaderAt(int globalIndex, int columnBase, int columnIndex, long columnNameTxn, int direction, long partitionTxn) {
@@ -1055,7 +1600,8 @@ public class TableReader implements Closeable, SymbolTableSource {
                         getColumnTop(columnBase, columnIndex),
                         metadata,
                         columnVersionReader,
-                        partitionTimestamp
+                        partitionTimestamp,
+                        txn
                 );
                 if (direction == IndexReader.DIR_BACKWARD) {
                     indexes.setQuick(globalIndex, reader);
@@ -1108,6 +1654,8 @@ public class TableReader implements Closeable, SymbolTableSource {
                 closePartitionColumns(fromBase);
                 openPartitionInfo.setQuick(partitionIndex * PARTITIONS_SLOT_SIZE + PARTITIONS_SLOT_OFFSET_SIZE, -1);
                 Misc.freeObjListIfCloseable(toColumns);
+                // copyColumns() moved these readers out of the indexes list, so nothing else frees them
+                Misc.freeObjList(toIndexReaders, th);
                 throw th;
             } finally {
                 path.trimTo(rootLen);
@@ -1117,6 +1665,45 @@ public class TableReader implements Closeable, SymbolTableSource {
         this.columnTops = toColumnTops;
         this.columnCountShl = columnCountShl;
         this.indexes = toIndexReaders;
+    }
+
+    private void destroyPartitionFrameState(int partitionIndex) {
+        closeHistoricalColumns(partitionIndex);
+        if (partitionFrameStates == null) {
+            return;
+        }
+        final long state = getOpenPartitionState(partitionIndex);
+        if (state != 0 && partitionFrameStateFactory != null) {
+            partitionFrameStateFactory.destroy(state);
+        }
+        partitionFrameStates.setQuick(partitionIndex * PARTITION_STATES_SLOT_SIZE, 0);
+    }
+
+    private void destroyPartitionFrameStates() {
+        if (partitionFrameStateFactory == null || partitionFrameStates == null) {
+            return;
+        }
+        for (int i = partitionFrameStatesLo, n = partitionCount; i < n; i++) {
+            // Stores only to the slots that hold a state, so the walk reads the other slots only.
+            if (getOpenPartitionState(i) != 0) {
+                if (getPartitionRowCount(i) >= 0) {
+                    if (getPartitionFormat(i) == PartitionFormat.PARQUET) {
+                        // The partition's shared base mapping outlives this snapshot. The decoder's
+                        // native reader must not, so it rebinds from the next snapshot's header.
+                        final ParquetPartitionDecoder decoder = parquetMetaDecoders.getQuick(i);
+                        if (decoder != null) {
+                            decoder.close();
+                        }
+                    } else {
+                        // Native base columns are mapped by this reader, so they close with the pin.
+                        closePartitionResources(i, i * PARTITIONS_SLOT_SIZE);
+                        openPartitionCount--;
+                    }
+                }
+                destroyPartitionFrameState(i);
+            }
+        }
+        partitionFrameStatesLo = Integer.MAX_VALUE;
     }
 
     private void formatErrorPartitionDirName(int partitionIndex, Utf16Sink sink) {
@@ -1149,17 +1736,8 @@ public class TableReader implements Closeable, SymbolTableSource {
         );
     }
 
-    private void formatParquetPartitionMetadataFileName(int partitionIndex, Path sink, long nameTxn) {
-        TableUtils.setPathForParquetPartitionMetadata(
-                sink,
-                timestampType,
-                partitionBy,
-                openPartitionInfo.getQuick(partitionIndex * PARTITIONS_SLOT_SIZE),
-                nameTxn
-        );
-    }
-
     private void freeColumns() {
+        Misc.freeObjListAndClear(historicalColumns);
         Misc.freeObjList(columns);
     }
 
@@ -1169,6 +1747,8 @@ public class TableReader implements Closeable, SymbolTableSource {
 
     private void freeParquetPartitions() {
         Misc.freeObjList(parquetMetaDecoders);
+        destroyPartitionFrameStates();
+        partitionFrameStateFactory = Misc.free(partitionFrameStateFactory);
         Misc.freeObjList(parquetMetadataPartitions);
         Misc.freeObjList(parquetPartitions);
     }
@@ -1184,6 +1764,160 @@ public class TableReader implements Closeable, SymbolTableSource {
         if (tempMem8b != 0) {
             tempMem8b = Unsafe.free(tempMem8b, Long.BYTES, MemoryTag.NATIVE_TABLE_READER);
         }
+    }
+
+    private int getColumnIndexByWriterIndex(int writerIndex) {
+        for (int i = 0; i < columnCount; i++) {
+            if (metadata.getWriterIndex(i) == writerIndex) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private long getOpenPartitionState(int partitionIndex) {
+        return partitionFrameStates != null ? partitionFrameStates.getQuick(partitionIndex * PARTITION_STATES_SLOT_SIZE) : 0;
+    }
+
+    private ParquetPartitionDecoder getOrCreatePartitionDecoder(int partitionIndex) {
+        ParquetPartitionDecoder decoder = parquetMetaDecoders.getQuick(partitionIndex);
+        if (decoder == null) {
+            decoder = configuration.newParquetPartitionDecoder();
+            parquetMetaDecoders.setQuick(partitionIndex, decoder);
+        }
+        return decoder;
+    }
+
+    /**
+     * Shares one pinned snapshot between index readers and lazy data-frame binding.
+     */
+    private long getOrOpenPartitionState(int partitionIndex) {
+        final long existing = getOpenPartitionState(partitionIndex);
+        if (existing != 0) {
+            return existing;
+        }
+        if (!txFile.getPartitionHasDelta(partitionIndex)) {
+            return 0;
+        }
+        if (partitionFrameStateFactory == null) {
+            partitionFrameStateFactory = configuration.newPartitionFrameStateFactory(tableToken);
+            if (partitionFrameStateFactory == null) {
+                return 0;
+            }
+        }
+        final long state = partitionFrameStateFactory.open(this, partitionIndex, getSeqTxn());
+        try {
+            if (partitionFrameSource == null) {
+                partitionFrameSource = new PartitionFrameSource();
+            }
+            partitionFrameStateFactory.readSource(state, partitionFrameSource);
+            final boolean isNative = partitionFrameSource.getKind() == PartitionFrameSource.NATIVE;
+            if (!isNative && ((partitionFrameSource.getKind() != PartitionFrameSource.PARQUET
+                    && partitionFrameSource.getKind() != PartitionFrameSource.REMOTE_PARQUET)
+                    || partitionFrameSource.getMetadataCommittedBytes() <= 0)) {
+                throw CairoException.critical(0).put("invalid catalog physical source [partitionIndex=").put(partitionIndex)
+                        .put(", kind=").put(partitionFrameSource.getKind())
+                        .put(", metadataBytes=").put(partitionFrameSource.getMetadataCommittedBytes()).put(']');
+            }
+            final byte format = isNative ? PartitionFormat.NATIVE : PartitionFormat.PARQUET;
+            if (isNative && columnVersionReader.getVersion() < partitionFrameSource.getColumnVersion()) {
+                throw CairoException.critical(0)
+                        .put("native base column version is newer than reader [partitionIndex=").put(partitionIndex)
+                        .put(", sourceVersion=").put(partitionFrameSource.getColumnVersion())
+                        .put(", readerVersion=").put(columnVersionReader.getVersion()).put(']');
+            }
+            // A partition kept open from an earlier snapshot reopens when its base or folder changed.
+            final int offset = partitionIndex * PARTITIONS_SLOT_SIZE;
+            if (openPartitionInfo.getQuick(offset + PARTITIONS_SLOT_OFFSET_SIZE) > -1
+                    && (getPartitionBaseId(partitionIndex) != PartitionFrameState.getBaseId(state)
+                    || openPartitionInfo.getQuick(offset + PARTITIONS_SLOT_OFFSET_NAME_TXN) != partitionFrameSource.getPartitionNameTxn())) {
+                closePartition(partitionIndex);
+            }
+            openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_FORMAT, format);
+            // A reader without Delta partitions holds no list.
+            if (partitionFrameStates == null) {
+                partitionFrameStates = new LongList(partitionCount * PARTITION_STATES_SLOT_SIZE, 0);
+                partitionFrameStates.setAll(partitionCount * PARTITION_STATES_SLOT_SIZE, 0);
+            }
+        } catch (Throwable th) {
+            partitionFrameStateFactory.destroy(state);
+            throw th;
+        }
+        partitionFrameStates.setQuick(partitionIndex * PARTITION_STATES_SLOT_SIZE, state);
+        partitionFrameStatesLo = Math.min(partitionFrameStatesLo, partitionIndex);
+        return state;
+    }
+
+    private long getPartitionBaseId(int partitionIndex) {
+        return partitionFrameStates != null
+                ? partitionFrameStates.getQuick(partitionIndex * PARTITION_STATES_SLOT_SIZE + PARTITION_STATES_SLOT_OFFSET_BASE_ID)
+                : 0;
+    }
+
+    private long getPartitionTimestamp(int partitionIndex) {
+        return openPartitionInfo.getQuick(partitionIndex * PARTITIONS_SLOT_SIZE);
+    }
+
+    /**
+     * Returns the index reader cached in {@code slot} if the column that holds the slot now can reuse it. Otherwise
+     * frees the reader, empties the slot and returns null, and the caller builds the right reader.
+     * <p>
+     * A cached reader can outlive its column: {@link #closeIndexReader} closes the readers of a closed partition or
+     * column and keeps the objects, and a metadata reload moves the slots of open partitions only. A column dropped,
+     * or an index type or column type changed, while a partition is closed leaves the slot with a reader built for
+     * another column or index type. of() rebinds a closed reader to any column, but cannot change its kind: BITMAP
+     * and POSTING readers open different files, and a stand-in null reader would answer the NULL key with every row
+     * of a partition that now holds real values. So the reader must be the kind {@link #createIndexReaderAt} would
+     * build now. A slot serves one direction for good, so only the kind can be wrong.
+     */
+    private IndexReader getReusableIndexReader(ObjList<IndexReader> indexReaders, int slot, int columnIndex, boolean isColumnAbsent) {
+        final IndexReader reader = indexReaders.getQuick(slot);
+        if (reader == null || (isColumnAbsent ? isStandInNullReader(reader) : IndexFactory.isReaderOf(metadata.getColumnIndexType(columnIndex), reader))) {
+            return reader;
+        }
+        Misc.free(indexReaders.getAndSetQuick(slot, null));
+        return null;
+    }
+
+    /**
+     * Whether the parquet column holds a non-NULL value inside its {@code _cv} column top, judged from the {@code _pm}
+     * null counts alone. A column the file does not carry is not judged.
+     */
+    private boolean hasDataInsideColumnTop(long partitionTimestamp, long partitionRowCount, int columnIndex) {
+        final int parquetColumnIndex = parquetMetaReader.getColumnIndexById(metadata.getOriginalWriterIndex(columnIndex));
+        if (parquetColumnIndex < 0) {
+            return false;
+        }
+        long columnTop = columnVersionReader.getColumnTop(partitionTimestamp, metadata.getWriterIndex(columnIndex));
+        if (columnTop < 0 || columnTop > partitionRowCount) {
+            // the column is absent from the partition
+            columnTop = partitionRowCount;
+        }
+        return parquetMetaReader.hasNonNullValuesInsideColumnTop(parquetColumnIndex, columnTop);
+    }
+
+    private boolean hasDelta(long partitionTimestamp) {
+        final int partitionIndex = txFile.getPartitionIndex(partitionTimestamp);
+        return partitionIndex > -1 && txFile.getPartitionHasDelta(partitionIndex);
+    }
+
+    /**
+     * Whether a Delta partition reads the parquet base its {@code _txn} entry names, with the {@code _pm} footer
+     * {@link #checkParquetIndexes} resolves. A base evicted or adopted through the catalog is not that one: its
+     * index files were built from its own rows, and {@code _txn} still describes the partition it replaced.
+     */
+    private boolean isDeltaBaseTxnParquet(int partitionIndex) {
+        if (!txFile.isPartitionParquet(partitionIndex) || getPartitionFormat(partitionIndex) != PartitionFormat.PARQUET) {
+            return false;
+        }
+        final long state = getOrOpenPartitionState(partitionIndex);
+        if (state == 0) {
+            return false;
+        }
+        partitionFrameStateFactory.readSource(state, partitionFrameSource);
+        return partitionFrameSource.getMetadataSlot() == 0
+                && partitionFrameSource.getPartitionNameTxn() == txFile.getPartitionNameTxn(partitionIndex)
+                && PartitionFrameState.getParquetFileSize(state) == txFile.getPartitionParquetFileSize(partitionIndex);
     }
 
     private void init() {
@@ -1203,6 +1937,9 @@ public class TableReader implements Closeable, SymbolTableSource {
         parquetPartitions.setAll(partitionCount, NullMemoryCMR.INSTANCE);
         parquetMetaDecoders = new ObjList<>(partitionCount);
         parquetMetaDecoders.setAll(partitionCount, null);
+        // Sized lazily to partitionCount. A downgrade destroys the states before it gets here.
+        partitionFrameStates = null;
+        partitionFrameStatesLo = Integer.MAX_VALUE;
         columns = new ObjList<>(capacity + 2);
         columns.setPos(capacity + 2);
         columns.setQuick(0, NullMemoryCMR.INSTANCE);
@@ -1211,6 +1948,13 @@ public class TableReader implements Closeable, SymbolTableSource {
         indexes.setPos(capacity + 2);
 
         openPartitionInfo = initOpenPartitionInfo();
+        // Resolve the table-scoped partition registry once for a reader whose
+        // snapshot contains delta. This lets a pre-drop reader lazily open any
+        // of its partitions from the detached table state without another
+        // process-wide table lookup. Pure-base readers retain the zero-JNI path.
+        if (hasAnyDelta()) {
+            partitionFrameStateFactory = configuration.newPartitionFrameStateFactory(tableToken);
+        }
         columnTops = new LongList(capacity / 2);
         columnTops.setPos(capacity / 2);
     }
@@ -1218,18 +1962,22 @@ public class TableReader implements Closeable, SymbolTableSource {
     private @NotNull LongList initOpenPartitionInfo() {
         final LongList openPartitionInfo = new LongList(partitionCount * PARTITIONS_SLOT_SIZE);
         openPartitionInfo.setPos(partitionCount * PARTITIONS_SLOT_SIZE);
+        hasParquetPartitions = false;
         for (int i = 0; i < partitionCount; i++) {
             // ts, number of rows, txn, column version for each partition
             // it is compared to attachedPartitions within the txn file to determine if a partition needs to be reloaded or not
             final int baseOffset = i * PARTITIONS_SLOT_SIZE;
             final long partitionTimestamp = txFile.getPartitionTimestampByIndex(i);
             final boolean isParquet = txFile.isPartitionParquet(i);
+            hasParquetPartitions |= isParquet;
             openPartitionInfo.setQuick(baseOffset, partitionTimestamp);
             openPartitionInfo.setQuick(baseOffset + PARTITIONS_SLOT_OFFSET_SIZE, -1); // -1 means it is not open
             openPartitionInfo.setQuick(baseOffset + PARTITIONS_SLOT_OFFSET_NAME_TXN, txFile.getPartitionNameTxn(i));
             openPartitionInfo.setQuick(baseOffset + PARTITIONS_SLOT_OFFSET_COLUMN_VERSION, columnVersionReader.getMaxPartitionVersion(partitionTimestamp));
             openPartitionInfo.setQuick(baseOffset + PARTITIONS_SLOT_OFFSET_FORMAT, isParquet ? PartitionFormat.PARQUET : PartitionFormat.NATIVE);
             openPartitionInfo.setQuick(baseOffset + PARTITIONS_SLOT_OFFSET_ACTIVE_COLUMNS_OPEN, 0);
+            openPartitionInfo.setQuick(baseOffset + PARTITIONS_SLOT_OFFSET_INDEX_CHECK_CV, -1);
+            openPartitionInfo.setQuick(baseOffset + PARTITIONS_SLOT_OFFSET_INDEX_CHECK_PARQUET_SIZE, -1);
         }
         return openPartitionInfo;
     }
@@ -1244,6 +1992,12 @@ public class TableReader implements Closeable, SymbolTableSource {
         parquetMetadataPartitions.insert(partitionIndex, 1, NullMemoryCMR.INSTANCE);
         parquetPartitions.insert(partitionIndex, 1, NullMemoryCMR.INSTANCE);
         parquetMetaDecoders.insert(partitionIndex, 1, null);
+        if (partitionFrameStates != null) {
+            final int statesOffset = partitionIndex * PARTITION_STATES_SLOT_SIZE;
+            partitionFrameStates.insert(statesOffset, PARTITION_STATES_SLOT_SIZE);
+            partitionFrameStates.setQuick(statesOffset, 0);
+            partitionFrameStates.setQuick(statesOffset + PARTITION_STATES_SLOT_OFFSET_BASE_ID, 0);
+        }
 
         final int topBase = columnBase / 2;
         final int topSlotSize = columnSlotSize / 2;
@@ -1258,6 +2012,8 @@ public class TableReader implements Closeable, SymbolTableSource {
         openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_COLUMN_VERSION, -1);
         openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_FORMAT, -1);
         openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_ACTIVE_COLUMNS_OPEN, 0);
+        openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_INDEX_CHECK_CV, -1);
+        openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_INDEX_CHECK_PARQUET_SIZE, -1);
         partitionCount++;
         LOG.debug().$("inserted partition [index=").$(partitionIndex).$(", table=").$(tableToken)
                 .$(", timestamp=").$ts(ColumnType.getTimestampDriver(timestampType), timestamp).I$();
@@ -1274,8 +2030,18 @@ public class TableReader implements Closeable, SymbolTableSource {
                 path,
                 metadata.getColumnName(columnIndex),
                 columnVersionReader.getSymbolTableNameTxn(metadata.getWriterIndex(columnIndex)),
-                txFile.getSymbolValueCount(symbolColumnIndex)
+                txFile.getSymbolValueCount(symbolColumnIndex),
+                symbolMapCachePool,
+                txFile.getTruncateVersion()
         );
+    }
+
+    private MemoryCMR openHistoricalColumnMemory() {
+        final long size = ff.length(path.$());
+        if (size < 0) {
+            throw CairoException.critical(ff.errno()).put("cannot open historical column [path=").put(path).put(']');
+        }
+        return size == 0 ? null : new MemoryCMRDetachedImpl(ff, path.$(), size, MemoryTag.MMAP_TABLE_READER, false);
     }
 
     private TableReaderMetadata openMetaFile() {
@@ -1298,11 +2064,7 @@ public class TableReader implements Closeable, SymbolTableSource {
                     continue;
                 }
                 final int primaryIndex = getPrimaryColumnIndex(columnBase, i);
-                // For var-size columns the primary (data) pageAddress can be 0 when
-                // all values are inlined in the aux vector, so check the aux column.
-                final int checkIndex = ColumnType.isVarSize(metadata.getColumnType(i)) ? primaryIndex + 1 : primaryIndex;
-                final MemoryCMR mem = columns.getQuick(checkIndex);
-                if (mem != null && mem != NullMemoryCMR.INSTANCE && mem.isOpen()) {
+                if (isColumnOpen(primaryIndex, metadata.getColumnType(i))) {
                     continue; // already mapped
                 }
                 if (!hasNewColumns) {
@@ -1311,6 +2073,8 @@ public class TableReader implements Closeable, SymbolTableSource {
                     pathGenNativePartition(partitionIndex, nameTxn);
                     hasNewColumns = true;
                 }
+                // A column that only now became active can't skip the same E-vs-live-count sizing openPartition0 and
+                // reloadColumnFiles already apply - mapping it to partitionSize (the live count) leaves it short
                 reloadColumnAt(
                         partitionIndex,
                         path,
@@ -1319,7 +2083,7 @@ public class TableReader implements Closeable, SymbolTableSource {
                         indexes,
                         columnBase,
                         i,
-                        partitionSize
+                        mappedRowCount(partitionIndex, partitionSize)
                 );
             }
         } catch (Throwable th) {
@@ -1341,18 +2105,22 @@ public class TableReader implements Closeable, SymbolTableSource {
             ObjList<MemoryCMR> columns,
             int primaryIndex,
             @Nullable MemoryCMR mem,
-            long columnSize,
-            boolean keepFdOpen
+            long columnSize
     ) {
-        // When streaming mode is enabled, use MADV_DONTNEED to hint the kernel
-        // to release page cache after reading, avoiding memory pressure during large scans
-        final int madviseOpts = streamingMode ? Files.POSIX_MADV_SEQUENTIAL : -1;
+        // Sequential scan profiles hint the kernel to read ahead and to
+        // release page cache after reading, avoiding memory pressure during
+        // large scans. closePartitionColumn() applies the matching DONTNEED
+        // hint at unmap time.
+        final int madviseOpts = scanProfile != ReaderScanProfile.DEFAULT ? Files.POSIX_MADV_SEQUENTIAL : -1;
+        // The fd stays open for as long as the mapping stays open (see the caller), so a later,
+        // non-overlapping reader that maps the same file can still find it in the FdCache/MmapCache
+        // and share the mapping instead of creating its own independent one.
         MemoryCMRDetachedImpl memory;
         if (mem != null && mem != NullMemoryCMR.INSTANCE) {
             memory = (MemoryCMRDetachedImpl) mem;
-            memory.of(ff, path.$(), columnSize, columnSize, MemoryTag.MMAP_TABLE_READER, 0, madviseOpts, keepFdOpen);
+            memory.of(ff, path.$(), columnSize, columnSize, MemoryTag.MMAP_TABLE_READER, 0, madviseOpts, true);
         } else {
-            memory = new MemoryCMRDetachedImpl(ff, path.$(), columnSize, MemoryTag.MMAP_TABLE_READER, keepFdOpen, madviseOpts);
+            memory = new MemoryCMRDetachedImpl(ff, path.$(), columnSize, MemoryTag.MMAP_TABLE_READER, true, madviseOpts);
             columns.setQuick(primaryIndex, memory);
         }
         return memory;
@@ -1362,13 +2130,7 @@ public class TableReader implements Closeable, SymbolTableSource {
      * Opens (or remaps) the _pm metadata file for the given partition and
      * returns the parquet file size derived from its footer metadata.
      */
-    private long openParquetMetadata(int partitionIndex, long partitionNameTxn) {
-        final long parquetFileSize = txFile.getPartitionParquetFileSize(partitionIndex);
-        assert parquetFileSize > 0;
-
-        path.trimTo(rootLen);
-        pathGenParquetPartitionMetadata(partitionIndex, partitionNameTxn);
-
+    private long openParquetMetadata(int partitionIndex) {
         MemoryCMRDetachedImpl parquetMetaMem;
         final MemoryCMR existing = parquetMetadataPartitions.getQuick(partitionIndex);
         if (existing != null && existing != NullMemoryCMR.INSTANCE) {
@@ -1379,26 +2141,44 @@ public class TableReader implements Closeable, SymbolTableSource {
         }
         parquetMetaMem.ofWithSizeFromHeader(ff, path.$(), MemoryTag.MMAP_PARQUET_METADATA_READER);
 
-        parquetMetaReader.of(parquetMetaMem.addressOf(0), parquetMetaMem.size());
-        if (!parquetMetaReader.resolveFooter(parquetFileSize)) {
-            throw CairoException.critical(0).put("invalid _pm file: failed to resolve footer [path=").put(path).put(']');
+        try {
+            parquetMetaReader.of(parquetMetaMem.addressOf(0), parquetMetaMem.size());
+            if (!parquetMetaReader.resolveFooter(txFile.getPartitionParquetFileSize(partitionIndex))) {
+                throw CairoException.critical(0).put("invalid _pm file: failed to resolve footer [path=").put(path).put(']');
+            }
+            return parquetMetaReader.getParquetFileSize();
+        } finally {
+            // resolveFooter retains a native reader that borrows parquetMetaMem. This reader is
+            // only needed to resolve the size, so destroy it before any later close or remap can
+            // invalidate the mmap it references.
+            parquetMetaReader.clear();
         }
-        return parquetMetaReader.getParquetFileSize();
     }
 
     private long openPartition0(int partitionIndex) {
         final int offset = partitionIndex * PARTITIONS_SLOT_SIZE;
-        if (txFile.getPartitionCount() < 2 && txFile.getTransientRowCount() == 0) {
+        final long state = getOrOpenPartitionState(partitionIndex);
+        if (state == 0 && txFile.getPartitionCount() < 2 && txFile.getTransientRowCount() == 0) {
             return -1;
         }
 
+        if (state != 0) {
+            partitionFrameStateFactory.readSource(state, partitionFrameSource);
+        }
+        final long partitionNameTxn = state == 0 ? txFile.getPartitionNameTxn(partitionIndex) : partitionFrameSource.getPartitionNameTxn();
+        final boolean isRemoteBase = state != 0 && partitionFrameSource.getKind() == PartitionFrameSource.REMOTE_PARQUET;
+        final boolean isParquet = state == 0 ? txFile.isPartitionParquet(partitionIndex)
+                : isRemoteBase || partitionFrameSource.getKind() == PartitionFrameSource.PARQUET;
+        final int metadataSlot = state != 0 && isParquet ? partitionFrameSource.getMetadataSlot() : 0;
+        final long columnVersion = state == 0 || isParquet
+                ? columnVersionReader.getMaxPartitionVersion(getPartitionTimestamp(partitionIndex)) : partitionFrameSource.getColumnVersion();
+
         try {
             path.trimTo(rootLen);
-            final long partitionNameTxn = txFile.getPartitionNameTxn(partitionIndex);
-
-            if (txFile.isPartitionParquet(partitionIndex)) {
-                Path path = pathGenParquetPartition(partitionIndex, partitionNameTxn);
-                if (ff.exists(path.$())) {
+            if (isParquet) {
+                Path path = pathGenNativePartition(partitionIndex, partitionNameTxn).concat(metadataSlot == 0 ? TableUtils.PARQUET_METADATA_FILE_NAME : TableUtils.PARQUET_METADATA_B_FILE_NAME);
+                // A Delta state without a base mapping found no _pm; it can count rows but not read them.
+                if (state != 0 ? PartitionFrameState.getParquetMetadataAddr(state) != 0 : ff.exists(path.$())) {
                     final long partitionSize = getPartitionRowCountFromMetadata(partitionIndex);
                     if (partitionSize > -1) {
                         LOG.info()
@@ -1409,21 +2189,51 @@ public class TableReader implements Closeable, SymbolTableSource {
                                 .$(", format=parquet")
                                 .I$();
 
-                        final long partitionTimestamp = openPartitionInfo.getQuick(partitionIndex * PARTITIONS_SLOT_SIZE);
                         openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_NAME_TXN, partitionNameTxn);
-                        openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_COLUMN_VERSION, columnVersionReader.getMaxPartitionVersion(partitionTimestamp));
+                        openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_COLUMN_VERSION, columnVersion);
                         openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_FORMAT, PartitionFormat.PARQUET);
+                        setPartitionBaseId(partitionIndex, state != 0 ? PartitionFrameState.getBaseId(state) : 0);
 
-                        final long parquetFileSize = openParquetMetadata(partitionIndex, partitionNameTxn);
+                        // A Delta base is mapped once per partition in Rust and read through the state header.
+                        final long parquetFileSize = state != 0 ? PartitionFrameState.getParquetFileSize(state) : openParquetMetadata(partitionIndex);
+                        final boolean isRemoteSource = isRemoteBase || (txFile.isPartitionRemote(partitionIndex)
+                                && (state == 0 || (partitionNameTxn == txFile.getPartitionNameTxn(partitionIndex)
+                                && metadataSlot == 0 && parquetFileSize == txFile.getPartitionParquetFileSize(partitionIndex))));
                         path.trimTo(rootLen);
                         pathGenParquetPartition(partitionIndex, partitionNameTxn);
-                        MemoryCMR parquetMem = parquetPartitions.getQuick(partitionIndex);
-                        if (parquetMem != null && parquetMem != NullMemoryCMR.INSTANCE) {
-                            parquetMem.of(ff, path.$(), parquetFileSize, parquetFileSize, MemoryTag.MMAP_TABLE_READER);
+                        final long parquetActualLength = state != 0 ? -1 : ff.length(path.$());
+                        if (parquetActualLength >= 0) {
+                            // A remote partition may legitimately have no local data file. For a
+                            // present file, reject a torn extent before mapping the size from _pm.
+                            if (parquetFileSize > parquetActualLength) {
+                                throw CairoException.critical(0)
+                                        .put("parquet partition file too short [expected=").put(parquetFileSize)
+                                        .put(", actual=").put(parquetActualLength).put(", path=").put(path).put(']');
+                            }
+                            MemoryCMR parquetMem = parquetPartitions.getQuick(partitionIndex);
+                            try {
+                                if (parquetMem != null && parquetMem != NullMemoryCMR.INSTANCE) {
+                                    parquetMem.of(ff, path.$(), parquetFileSize, parquetFileSize, MemoryTag.MMAP_TABLE_READER);
+                                } else {
+                                    // Don't keep fd around to close/open reconciled parquet partitions instead of mremap'ping them.
+                                    parquetMem = new MemoryCMRDetachedImpl(ff, path.$(), parquetFileSize, MemoryTag.MMAP_TABLE_READER, false);
+                                    parquetPartitions.setQuick(partitionIndex, parquetMem);
+                                }
+                            } catch (CairoException e) {
+                                if (!isRemoteSource) {
+                                    throw e;
+                                }
+                                LOG.error().$("could not open parquet partition [path=").$(path).$(", err=").$safe(e.getFlyweightMessage()).I$();
+                                Misc.free(parquetPartitions.getQuick(partitionIndex));
+                                parquetPartitions.setQuick(partitionIndex, NullMemoryCMR.INSTANCE);
+                            }
+                        } else if (isRemoteSource || (state != 0 && PartitionFrameState.getParquetAddr(state) != 0)) {
+                            Misc.free(parquetPartitions.getQuick(partitionIndex));
+                            parquetPartitions.setQuick(partitionIndex, NullMemoryCMR.INSTANCE);
                         } else {
-                            // Don't keep fd around to close/open reconciled parquet partitions instead of mremap'ping them.
-                            parquetMem = new MemoryCMRDetachedImpl(ff, path.$(), parquetFileSize, MemoryTag.MMAP_TABLE_READER, false);
-                            parquetPartitions.setQuick(partitionIndex, parquetMem);
+                            // Local parquet partition whose data.parquet vanished. Fail loudly here
+                            // instead of stubbing, which would surface later as an obscure null pointer.
+                            throw CairoException.critical(0).put("parquet partition data file missing [path=").put(path).put(']');
                         }
                         // Initialize columns and index readers for parquet partitions.
                         // reloadColumnAt() sets columns to null (not NullMemoryCMR) for parquet,
@@ -1463,11 +2273,11 @@ public class TableReader implements Closeable, SymbolTableSource {
                                 .$(", format=native")
                                 .I$();
 
-                        final long partitionTimestamp = openPartitionInfo.getQuick(partitionIndex * PARTITIONS_SLOT_SIZE);
                         openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_NAME_TXN, partitionNameTxn);
-                        openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_COLUMN_VERSION, columnVersionReader.getMaxPartitionVersion(partitionTimestamp));
+                        openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_COLUMN_VERSION, columnVersion);
                         openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_FORMAT, PartitionFormat.NATIVE);
-                        openPartitionColumns(partitionIndex, path, getColumnBase(partitionIndex), partitionSize);
+                        // MAP as far as the highest live piece reaches, not the live row count - see mappedRowCount.
+                        openPartitionColumns(partitionIndex, path, getColumnBase(partitionIndex), mappedRowCount(partitionIndex, partitionSize));
                         openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_SIZE, partitionSize);
                         openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_ACTIVE_COLUMNS_OPEN, 1);
                         openPartitionCount++;
@@ -1477,6 +2287,11 @@ public class TableReader implements Closeable, SymbolTableSource {
                 }
             }
             LOG.error().$("open partition failed, partition does not exist on the disk [path=").$(path).I$();
+
+            if (state != 0) {
+                throw CairoException.critical(ff.errno()).put("catalog physical source does not exist [path=").put(path)
+                        .put(", partitionIndex=").put(partitionIndex).put(']');
+            }
 
             if (PartitionBy.isPartitioned(getPartitionedBy())) {
                 CairoException exception = CairoException.critical(0).put("Partition '");
@@ -1493,6 +2308,9 @@ public class TableReader implements Closeable, SymbolTableSource {
                         .put(path)
                         .put(". Restore data on disk or drop the table.");
             }
+        } catch (Throwable th) {
+            closePartition(partitionIndex);
+            throw th;
         } finally {
             path.trimTo(rootLen);
         }
@@ -1501,7 +2319,7 @@ public class TableReader implements Closeable, SymbolTableSource {
     private void openPartitionColumns(int partitionIndex, Path path, int columnBase, long partitionRowCount) {
         try {
             for (int i = 0; i < columnCount; i++) {
-                if (hasActiveColumns && !activeColumns.get(i)) {
+                if (isSkippingPartitionColumns || (hasActiveColumns && !activeColumns.get(i))) {
                     continue;
                 }
                 reloadColumnAt(
@@ -1519,6 +2337,23 @@ public class TableReader implements Closeable, SymbolTableSource {
             closePartitionColumns(columnBase);
             openPartitionInfo.setQuick(partitionIndex * PARTITIONS_SLOT_SIZE + PARTITIONS_SLOT_OFFSET_SIZE, -1);
             throw th;
+        }
+    }
+
+    // Leaves the active-columns flag clear, so a later scan opens its projection.
+    private void openPartitionWithoutColumns(int partitionIndex) {
+        if (getPartitionRowCount(partitionIndex) != -1) {
+            return;
+        }
+        isSkippingPartitionColumns = true;
+        try {
+            openPartition0(partitionIndex);
+        } finally {
+            isSkippingPartitionColumns = false;
+        }
+        final int offset = partitionIndex * PARTITIONS_SLOT_SIZE;
+        if (openPartitionInfo.getQuick(offset + PARTITIONS_SLOT_OFFSET_SIZE) > -1) {
+            openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_ACTIVE_COLUMNS_OPEN, 0);
         }
     }
 
@@ -1544,13 +2379,9 @@ public class TableReader implements Closeable, SymbolTableSource {
         return path;
     }
 
-    private Path pathGenParquetPartitionMetadata(int partitionIndex, long nameTxn) {
-        formatParquetPartitionMetadataFileName(partitionIndex, path.slash(), nameTxn);
-        return path;
-    }
-
     private void readTxnSlow(long deadline) {
         int count = 0;
+        long tornWindowVersion = txFile.unsafeReadVersion();
 
         while (true) {
             if (txFile.unsafeLoadAll()) {
@@ -1575,16 +2406,41 @@ public class TableReader implements Closeable, SymbolTableSource {
             // This is unlucky, sequences have changed while we were reading transaction data
             // We must discard and try again
             count++;
+            // A torn live area is terminal, but one sample cannot tell it from contention, so it counts as
+            // torn only once a whole window of retries passes with the version unchanged. No clock needed.
+            if ((count & (TORN_DIAGNOSIS_WINDOW - 1)) == 0) {
+                final long versionNow = txFile.unsafeReadVersion();
+                if (versionNow == tornWindowVersion && txFile.unsafeIsLiveAreaTorn()) {
+                    throw tornLiveAreaException();
+                }
+                tornWindowVersion = versionNow;
+            }
             if (clock.getTicks() > deadline) {
+                // A reader that cannot advance is normally contention, but not when the live _txn area is
+                // torn: TxReader's fallback carries a txn a live scoreboard refuses, so this loop spins out.
+                // Report the torn _txn by name rather than a timeout.
+                if (txFile.unsafeIsLiveAreaTorn()) {
+                    throw tornLiveAreaException();
+                }
                 throw CairoException.critical(0).put("Transaction read timeout [src=reader, table=").put(tableToken).put(", timeout=").put(configuration.getSpinLockTimeout()).put("ms]");
             }
             Os.pause();
         }
     }
 
+    private CairoException tornLiveAreaException() {
+        return CairoException.txnLiveAreaTorn()
+                .put("_txn live area is torn, reader cannot advance past the previous transaction [src=reader, table=")
+                .put(tableToken).put(", txn=").put(txFile.getTxn()).put(']');
+    }
+
     private void reconcileOpenPartitions(long prevPartitionVersion, long prevColumnVersion, long prevTruncateVersion) {
+        // Partition inserts and deletes shift indexes, so reload() and goPassive() destroy the states first.
+        assert partitionFrameStatesLo == Integer.MAX_VALUE;
         // Reconcile partition full or partial will only update row count of last partition and append new partitions
         boolean truncateHappened = txFile.getTruncateVersion() != prevTruncateVersion;
+        // Every write that installs, changes or clears a partition's geometry ref goes through
+        // TxWriter#setPartitionGeometryRef, which bumps partitionTableVersion in the same transaction.
         if (txFile.getPartitionTableVersion() == prevPartitionVersion && txFile.getColumnVersion() == prevColumnVersion && !truncateHappened) {
             int partitionIndex = Math.max(0, partitionCount - 1);
             final int txPartitionCount = txFile.getPartitionCount();
@@ -1594,9 +2450,9 @@ public class TableReader implements Closeable, SymbolTableSource {
                     final long openPartitionSize = openPartitionInfo.getQuick(offset + PARTITIONS_SLOT_OFFSET_SIZE);
                     // we check that open partition size is non-negative to avoid loading
                     // partition that is not yet in memory
-                    if (openPartitionSize > -1) {
+                    if (openPartitionSize > -1 && !txFile.getPartitionHasDelta(partitionIndex)) {
                         final long openPartitionNameTxn = openPartitionInfo.getQuick(offset + PARTITIONS_SLOT_OFFSET_NAME_TXN);
-                        final long txPartitionSize = getPartitionRowCountFromMetadata(partitionIndex);
+                        final long txPartitionSize = txFile.getPartitionSize(partitionIndex);
                         final long txPartitionNameTxn = txFile.getPartitionNameTxn(partitionIndex);
                         if (openPartitionNameTxn == txPartitionNameTxn) {
                             // We used to skip reloading partition size if the row count is the same and name txn is the same.
@@ -1605,7 +2461,10 @@ public class TableReader implements Closeable, SymbolTableSource {
                             final byte format = getPartitionFormat(partitionIndex);
                             assert format != -1;
                             if (format == PartitionFormat.NATIVE) {
-                                if (reloadColumnFiles(partitionIndex, txPartitionSize)) {
+                                // Size the mapping by the file extent and RECORD the live row count -
+                                // the same split openPartition0 makes. Re-mapping to the live count
+                                // shrinks a composite partition below the pieces that sit above it.
+                                if (reloadColumnFiles(partitionIndex, mappedRowCount(partitionIndex, txPartitionSize), false)) {
                                     openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_SIZE, txPartitionSize);
                                     LOG.debug().$("updated partition size [partition=").$(openPartitionInfo.getQuick(offset)).I$();
                                 } else {
@@ -1624,19 +2483,21 @@ public class TableReader implements Closeable, SymbolTableSource {
                 }
                 for (; partitionIndex < txPartitionCount; partitionIndex++) {
                     insertPartition(partitionIndex, txFile.getPartitionTimestampByIndex(partitionIndex));
+                    hasParquetPartitions |= txFile.isPartitionParquet(partitionIndex);
                 }
                 reloadSymbolMapCounts();
             }
             return;
         }
-        reconcileOpenPartitions0(truncateHappened);
+        reconcileOpenPartitions0(truncateHappened, txFile.getColumnVersion() != prevColumnVersion);
     }
 
-    private void reconcileOpenPartitions0(boolean forceTruncate) {
+    private void reconcileOpenPartitions0(boolean forceTruncate, boolean isColumnVersionChanged) {
         int partitionIndex = 0;
         int txPartitionCount = txFile.getPartitionCount();
         int txPartitionIndex = partitionIndex;
         boolean changed = false;
+        boolean hasParquetPartitions = false;
         while (partitionIndex < partitionCount && txPartitionIndex < txPartitionCount) {
             final int offset = partitionIndex * PARTITIONS_SLOT_SIZE;
             final long txPartTs = txFile.getPartitionTimestampByIndex(txPartitionIndex);
@@ -1649,18 +2510,24 @@ public class TableReader implements Closeable, SymbolTableSource {
             } else if (openPartitionTimestamp > txPartTs) {
                 // Insert partition
                 insertPartition(partitionIndex, txPartTs);
+                hasParquetPartitions |= txFile.isPartitionParquet(txPartitionIndex);
                 changed = true;
                 txPartitionIndex++;
                 partitionIndex++;
             } else {
                 // Refresh partition
+                hasParquetPartitions |= txFile.isPartitionParquet(txPartitionIndex);
                 final long txPartitionSize = txFile.getPartitionSize(txPartitionIndex);
                 final long txPartitionNameTxn = txFile.getPartitionNameTxn(partitionIndex);
                 final long openPartitionSize = openPartitionInfo.getQuick(offset + PARTITIONS_SLOT_OFFSET_SIZE);
                 final long openPartitionNameTxn = openPartitionInfo.getQuick(offset + PARTITIONS_SLOT_OFFSET_NAME_TXN);
                 final long openPartitionColumnVersion = openPartitionInfo.getQuick(offset + PARTITIONS_SLOT_OFFSET_COLUMN_VERSION);
 
-                if (!forceTruncate) {
+                // Delta mappings are reconciled against the next pinned catalog source,
+                // whose format and incarnation can differ from this _txn partition.
+                // Every refreshed partition counts as changed so symbol counts reload.
+                changed = true;
+                if (!forceTruncate && !txFile.getPartitionHasDelta(partitionIndex)) {
                     if (openPartitionNameTxn == txPartitionNameTxn && openPartitionColumnVersion == columnVersionReader.getMaxPartitionVersion(txPartTs)) {
                         // We used to skip reloading partition size if the row count is the same and name txn is the same.
                         // But in case of dedup, the row count can be same, but the data can be overwritten by splitting and squashing the partition back
@@ -1669,7 +2536,10 @@ public class TableReader implements Closeable, SymbolTableSource {
                             final byte format = getPartitionFormat(partitionIndex);
                             assert format != -1;
                             if (format == PartitionFormat.NATIVE) {
-                                if (reloadColumnFiles(partitionIndex, txPartitionSize)) {
+                                // Size the mapping by the file extent and RECORD the live row count -
+                                // the same split openPartition0 makes. Re-mapping to the live count
+                                // shrinks a composite partition below the pieces that sit above it.
+                                if (reloadColumnFiles(partitionIndex, mappedRowCount(txPartitionIndex, txPartitionSize), isColumnVersionChanged)) {
                                     openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_SIZE, txPartitionSize);
                                     LOG.debug().$("updated partition size [partition=").$(openPartitionTimestamp).I$();
                                 } else {
@@ -1691,8 +2561,13 @@ public class TableReader implements Closeable, SymbolTableSource {
                         openPartitionInfo.setQuick(offset + PARTITIONS_SLOT_OFFSET_FORMAT,
                                 txFile.isPartitionParquet(partitionIndex) ? PartitionFormat.PARQUET : PartitionFormat.NATIVE);
                     }
-                    changed = true;
-                } else if (openPartitionSize > -1 && txPartitionSize > -1) { // Don't force re-open if not yet opened
+                } else if (forceTruncate) {
+                    if (openPartitionSize > -1 && txPartitionSize > -1) { // Don't force re-open if not yet opened
+                        closePartition(partitionIndex);
+                    }
+                } else if (openPartitionSize > -1 && getPartitionBaseId(partitionIndex) == 0) {
+                    // This one was mapped before its Delta catalog existed and must reopen through the
+                    // catalog's base. A kept-open base is checked against the next snapshot's base.
                     closePartition(partitionIndex);
                 }
                 txPartitionIndex++;
@@ -1711,8 +2586,11 @@ public class TableReader implements Closeable, SymbolTableSource {
         // inserts new partitions at the end
         for (; partitionIndex < txPartitionCount; partitionIndex++) {
             insertPartition(partitionIndex, txFile.getPartitionTimestampByIndex(partitionIndex));
+            hasParquetPartitions |= txFile.isPartitionParquet(partitionIndex);
             changed = true;
         }
+
+        this.hasParquetPartitions = hasParquetPartitions;
 
         if (forceTruncate) {
             reloadAllSymbols();
@@ -1725,6 +2603,7 @@ public class TableReader implements Closeable, SymbolTableSource {
         if (txnAcquired) {
             long readerCount = txnScoreboard.releaseTxn(id, txn);
             txnAcquired = false;
+            txnScoreboardSeqTxn = TxnScoreboard.UNKNOWN_SEQ_TXN;
             return readerCount == 0;
         }
         return false;
@@ -1734,12 +2613,11 @@ public class TableReader implements Closeable, SymbolTableSource {
         path.trimTo(rootLen);
         for (int columnIndex = 0; columnIndex < columnCount; columnIndex++) {
             if (ColumnType.isSymbol(metadata.getColumnType(columnIndex))) {
-                SymbolMapReader symbolMapReader = symbolMapReaders.getQuick(columnIndex);
-                if (symbolMapReader instanceof SymbolMapReaderImpl) {
+                if (symbolMapReaders.getQuick(columnIndex) instanceof SymbolMapReaderImpl symbolMapReader) {
                     final int writerColumnIndex = metadata.getWriterIndex(columnIndex);
                     final long symbolTableNameTxn = columnVersionReader.getSymbolTableNameTxn(writerColumnIndex);
                     int symbolCount = txFile.getSymbolValueCount(metadata.getDenseSymbolIndex(columnIndex));
-                    ((SymbolMapReaderImpl) symbolMapReader).of(configuration, path, metadata.getColumnName(columnIndex), symbolTableNameTxn, symbolCount);
+                    symbolMapReader.of(configuration, path, metadata.getColumnName(columnIndex), symbolTableNameTxn, symbolCount, symbolMapCachePool, txFile.getTruncateVersion());
                 }
             }
         }
@@ -1748,13 +2626,17 @@ public class TableReader implements Closeable, SymbolTableSource {
     private void reloadAtTxn(TableReader srcReader, boolean reshuffle) {
         releaseTxn();
         final long txn = srcReader.getTxn();
-        if (!txnScoreboard.incrementTxn(id, txn)) {
+        final long seqTxn = srcReader.txnScoreboardSeqTxn;
+        if (!txnScoreboard.incrementTxn(id, txn, seqTxn)) {
             throw CairoException.critical(0).put("could not acquire txn for copy, source reader has to be active [table=")
                     .put(tableToken.getTableName()).put(", txn=").put(txn).put(']');
         }
         this.txn = txn;
         txnAcquired = true;
+        txnScoreboardSeqTxn = seqTxn;
         txFile.loadAllFrom(srcReader.txFile);
+        // The pool keeps this copy, and a checkout at the same txn skips readTxnSlow().
+        rowCount = txFile.getRowCount();
         columnVersionReader.readFrom(srcReader.columnVersionReader);
         reloadMetadataFrom(srcReader.metadata, reshuffle);
     }
@@ -1780,12 +2662,12 @@ public class TableReader implements Closeable, SymbolTableSource {
             int writerIndex = metadata.getWriterIndex(columnIndex);
             final int versionRecordIndex = columnVersionReader.getRecordIndex(partitionTimestamp, writerIndex);
             final long columnTop = versionRecordIndex > -1 ? columnVersionReader.getColumnTopByIndex(versionRecordIndex) : 0;
-            long columnTxn = versionRecordIndex > -1 ? columnVersionReader.getColumnNameTxnByIndex(versionRecordIndex) : -1;
-            if (columnTxn == -1) {
-                // When a column is added, a column version will have txn number for the partition
-                // where it's added. It will also have the txn number in the [default] partition
-                columnTxn = columnVersionReader.getDefaultColumnNameTxn(writerIndex);
-            }
+            // A record of the partition names the version of the column's files there, -1 included: the files of a
+            // column from CREATE TABLE carry no column name txn. Without a record, the partition holds the column's
+            // default version, as the writer resolves it too.
+            final long columnTxn = versionRecordIndex > -1
+                    ? columnVersionReader.getColumnNameTxnByIndex(versionRecordIndex)
+                    : columnVersionReader.getDefaultColumnNameTxn(writerIndex);
             final long columnRowCount = partitionRowCount - columnTop;
 
             // When column is added mid-table existence, the top record is only
@@ -1800,11 +2682,13 @@ public class TableReader implements Closeable, SymbolTableSource {
                     final int columnType = metadata.getColumnType(columnIndex);
 
                     final MemoryCMR dataMem = columns.getQuick(primaryIndex);
-                    // We intend to keep the file handle open only for the last partition. All other
-                    // partitions will have the file handle closed after memory is mapped. The potential knock-on
-                    // effect of that is when user workload is such that it involved appending to non-last partition,
-                    // the reader will incur file-reopen and re-map instead of "realloc" call
-                    boolean lastPartition = partitionIndex == partitionCount - 1;
+                    // Keep the file handle open for as long as the reader keeps the column mapped, for
+                    // every partition, not just the last one. Closing the fd right after mapping (the old
+                    // fd-usage optimisation) evicted the FdCache/MmapCache record immediately, so a second
+                    // reader that later mapped the same historical partition's file always got its own,
+                    // independent mapping instead of sharing the first one. With many long-lived readers
+                    // sweeping the same table, those independent mappings add up and can exhaust the
+                    // process's virtual address space even though each one individually is cheap.
                     if (ColumnType.isVarSize(columnType)) {
                         final ColumnTypeDriver columnTypeDriver = ColumnType.getDriver(columnType);
                         long auxSize = columnTypeDriver.getAuxVectorSize(columnRowCount);
@@ -1812,9 +2696,9 @@ public class TableReader implements Closeable, SymbolTableSource {
                         MemoryCMR auxMem = columns.getQuick(secondaryIndex);
                         // Keep aux files fds open, they are read every time TableReader partition is reopened
                         // to find out what memory to map of the data file.
-                        auxMem = openOrCreateColumnMemory(path, columns, secondaryIndex, auxMem, auxSize, lastPartition);
+                        auxMem = openOrCreateColumnMemory(path, columns, secondaryIndex, auxMem, auxSize);
                         long dataSize = columnTypeDriver.getDataVectorSizeAt(auxMem.addressOf(0), columnRowCount - 1);
-                        if (dataSize < columnTypeDriver.getDataVectorMinEntrySize() || dataSize >= (1L << 40)) {
+                        if (dataSize < columnTypeDriver.getDataVectorMinEntrySize() || dataSize >= TableUtils.MAX_VAR_COLUMN_DATA_SIZE) {
                             LOG.critical().$("Invalid var len column size [column=").$safe(name)
                                     .$(", size=").$(dataSize)
                                     .$(", path=").$(path)
@@ -1824,7 +2708,7 @@ public class TableReader implements Closeable, SymbolTableSource {
                                     .put(']');
                         }
                         TableUtils.dFile(path.trimTo(plen), name, columnTxn);
-                        openOrCreateColumnMemory(path, columns, primaryIndex, dataMem, dataSize, lastPartition);
+                        openOrCreateColumnMemory(path, columns, primaryIndex, dataMem, dataSize);
                     } else {
                         TableUtils.dFile(path.trimTo(plen), name, columnTxn);
                         openOrCreateColumnMemory(
@@ -1832,8 +2716,7 @@ public class TableReader implements Closeable, SymbolTableSource {
                                 columns,
                                 primaryIndex,
                                 dataMem,
-                                columnRowCount << ColumnType.pow2SizeOf(columnType),
-                                lastPartition
+                                columnRowCount << ColumnType.pow2SizeOf(columnType)
                         );
                         Misc.free(columns.getAndSetQuick(secondaryIndex, null));
                     }
@@ -1845,9 +2728,14 @@ public class TableReader implements Closeable, SymbolTableSource {
 
                 columnTops.setQuick(columnBase / 2 + columnIndex, columnTop);
 
-                if (metadata.isColumnIndexed(columnIndex)) {
-                    IndexReader indexReader = indexReaders.getQuick(primaryIndex);
-                    if (indexReader != null) {
+                // getIndexReader() serves a Delta partition's indexes from its catalog, never from this cache. A
+                // reader cached before the partition's first Delta write must not reopen the folder's index files,
+                // which the catalog removes once their base retires. A metadata reload runs before the partitions
+                // are reconciled, so find the partition by its timestamp.
+                if (metadata.isColumnIndexed(columnIndex) && !hasDelta(partitionTimestamp)) {
+                    final IndexReader indexReader = getReusableIndexReader(indexReaders, primaryIndex, columnIndex, false);
+                    // A closed reader is only kept for reuse: getIndexReader() opens it when a query needs the index.
+                    if (indexReader != null && indexReader.isOpen()) {
                         indexReader.of(configuration, path.trimTo(plen), name, columnTxn, partitionTxn, columnTop, metadata, columnVersionReader, partitionTimestamp);
                     }
                 } else {
@@ -1871,18 +2759,47 @@ public class TableReader implements Closeable, SymbolTableSource {
     }
 
     /**
-     * Updates boundaries of all columns in partition.
-     *
-     * @param partitionIndex index of partition
-     * @param rowCount       number of rows in partition
+     * How many file rows a mapping of {@code partitionIndex} must cover: as far as the partition's highest live piece
+     * reaches, NOT {@code E}. Nothing here resolves a row outside a piece, so the dead space above the last one is
+     * bytes this reader can never ask for - and mapping them would make TRIM-FILES, which cuts exactly those bytes,
+     * wait for every reader of the partition's current shape to go.
      */
-    private boolean reloadColumnFiles(int partitionIndex, long rowCount) {
-        int columnBase = getColumnBase(partitionIndex);
+    private long mappedRowCount(int partitionIndex, long liveRowCount) {
+        if (partitionIndex < 0 || !txFile.isPartitionComposite(partitionIndex)) {
+            return liveRowCount;
+        }
+        return getGeometry().getLiveFileExtent(partitionIndex);
+    }
+
+    /**
+     * Updates boundaries of all columns in partition.
+     * <p>
+     * The name txn and the partition's max column name txn the callers compare say nothing about column TOPS: a
+     * {@code _cv} commit can move one in place (MAKE-PLAIN's clamp, a split's trim), and the file then starts at
+     * the new top. So when {@code _cv} moved, each column's cached top is refreshed from its record before the
+     * mapping is sized - one record lookup per column, on the rare commit that changes column versions.
+     *
+     * @param partitionIndex         index of partition
+     * @param rowCount               number of rows in partition
+     * @param isColumnVersionChanged whether {@code _cv} changed since this partition was last reconciled
+     */
+    private boolean reloadColumnFiles(int partitionIndex, long rowCount, boolean isColumnVersionChanged) {
+        final int columnBase = getColumnBase(partitionIndex);
+        final long partitionTimestamp = openPartitionInfo.getQuick(partitionIndex * PARTITIONS_SLOT_SIZE);
         for (int i = 0; i < columnCount; i++) {
             final int index = getPrimaryColumnIndex(columnBase, i);
             MemoryCMR mem1 = columns.getQuick(index);
             if (mem1 == null) {
                 continue; // column was never opened — nothing to grow
+            }
+
+            if (isColumnVersionChanged) {
+                // _cv records are keyed by the WRITER index; a column without a record keeps the top it was
+                // opened with, which reloadColumnAt derived from the column's add time alone.
+                final int recordIndex = columnVersionReader.getRecordIndex(partitionTimestamp, metadata.getWriterIndex(i));
+                if (recordIndex > -1) {
+                    columnTops.setQuick(columnBase / 2 + i, columnVersionReader.getColumnTopByIndex(recordIndex));
+                }
             }
 
             long columnFilesRowCount = rowCount - getColumnTop(columnBase, i);
@@ -1901,10 +2818,24 @@ public class TableReader implements Closeable, SymbolTableSource {
     }
 
     private boolean reloadColumnVersion(long columnVersion, long deadline) {
-        if (columnVersionReader.getVersion() != columnVersion) {
-            columnVersionReader.readSafe(clock, deadline);
+        if (columnVersionReader.getVersion() == columnVersion
+                // Unlike the absolute deadline readTxnSlow()/reloadMetadata() take: a consistent _cv behind the
+                // version _txn names is terminal, and the reader throws it by name without waiting on any clock.
+                || columnVersionReader.readSafe(clock, configuration.getSpinLockTimeout(), columnVersion)) {
+            return true;
         }
-        return columnVersionReader.getVersion() == columnVersion;
+        // _cv is ahead of the _txn record we loaded: a commit in flight has published _cv but not yet _txn.
+        // That one is worth waiting for, on this reload's deadline, then _txn is re-read. The reader loads no
+        // column versions until _txn names them: the commit can still roll back, and the next one reuse its
+        // version number.
+        if (clock.getTicks() > deadline) {
+            throw CairoException.critical(0).put("Column Version read timeout [src=reader, table=").put(tableToken)
+                    .put(", txnColumnVersion=").put(columnVersion)
+                    .put(", cvVersion=").put(columnVersionReader.unsafeGetVersion())
+                    .put(", timeout=").put(configuration.getSpinLockTimeout()).put("ms]");
+        }
+        Os.pause();
+        return false;
     }
 
     private boolean reloadMetadata(int txnMetadataVersion, long deadline, boolean reshuffleColumns) {
@@ -1978,11 +2909,11 @@ public class TableReader implements Closeable, SymbolTableSource {
             final long symbolTableNameTxn = columnVersionReader.getSymbolTableNameTxn(writerColumnIndex);
             String columnName = metadata.getColumnName(columnIndex);
             if (!(reader instanceof SymbolMapReaderImpl symbolMapReader)) {
-                reader = new SymbolMapReaderImpl(configuration, path.trimTo(rootLen), columnName, symbolTableNameTxn, 0);
+                reader = new SymbolMapReaderImpl(configuration, path.trimTo(rootLen), columnName, symbolTableNameTxn, 0, symbolMapCachePool, txFile.getTruncateVersion());
             } else {
                 // Fully reopen the symbol map reader only when necessary
-                if (symbolMapReader.needsReopen(symbolTableNameTxn)) {
-                    symbolMapReader.of(configuration, path.trimTo(rootLen), columnName, symbolTableNameTxn, 0);
+                if (symbolMapReader.needsReopen(symbolTableNameTxn, txFile.getTruncateVersion())) {
+                    symbolMapReader.of(configuration, path.trimTo(rootLen), columnName, symbolTableNameTxn, 0, symbolMapCachePool, txFile.getTruncateVersion());
                 }
             }
         } else {
@@ -2049,8 +2980,10 @@ public class TableReader implements Closeable, SymbolTableSource {
                                 //    on Windows before column can be deleted. In this case, we must check for marker
                                 //    instance and the column from disk
                                 // 2. The column hasn't been altered, and we can skip to the next column.
-                                MemoryMR col = columns.getQuick(getPrimaryColumnIndex(base, i));
-                                if (col instanceof NullMemoryCMR || (col != null && !col.isOpen())) {
+                                final int primaryIndex = getPrimaryColumnIndex(base, i);
+                                final MemoryCMR col = columns.getQuick(primaryIndex);
+                                if (col instanceof NullMemoryCMR
+                                        || (col != null && !isColumnOpen(primaryIndex, metadata.getColumnType(i)))) {
                                     reloadColumnAt(
                                             partitionIndex,
                                             path,
@@ -2113,6 +3046,21 @@ public class TableReader implements Closeable, SymbolTableSource {
                 // new instance
                 renewSymbolMapReader(null, i);
             }
+        }
+    }
+
+    private void setPartitionBaseId(int partitionIndex, long baseId) {
+        if (partitionFrameStates != null) {
+            partitionFrameStates.setQuick(partitionIndex * PARTITION_STATES_SLOT_SIZE + PARTITION_STATES_SLOT_OFFSET_BASE_ID, baseId);
+        }
+    }
+
+    public record HistoricalColumn(int partitionIndex, int columnId, MemoryCMR data, MemoryCMR aux,
+                                   long top) implements Closeable {
+        @Override
+        public void close() {
+            Misc.free(data);
+            Misc.free(aux);
         }
     }
 }

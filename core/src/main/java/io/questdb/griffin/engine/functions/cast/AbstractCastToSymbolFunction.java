@@ -24,7 +24,6 @@
 
 package io.questdb.griffin.engine.functions.cast;
 
-import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTable;
@@ -33,46 +32,33 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.SymbolFunction;
-
-import io.questdb.std.Chars;
-import io.questdb.std.IntIntHashMap;
-import io.questdb.std.ObjList;
+import io.questdb.std.str.DirectString;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * Abstract base class for functions that cast values to symbol.
+ * Abstract base class for functions that cast an int-sized value to symbol. The subclass decodes
+ * the row's value in {@link #getInt(Record)} and mints its key with {@link #getInt0(int)}; text
+ * reads resolve that key, so a row's text always matches its key.
  */
 public abstract class AbstractCastToSymbolFunction extends SymbolFunction implements CastFunction {
-    /**
-     * The function argument to cast.
-     */
     protected final Function arg;
-    /**
-     * Sink for building symbol strings.
-     */
-    protected final StringSink sink = new StringSink();
-    /**
-     * Map for symbol table shortcuts.
-     */
-    protected final IntIntHashMap symbolTableShortcut = new IntIntHashMap();
-    /**
-     * List of symbol values.
-     */
-    protected final ObjList<String> symbols = new ObjList<>();
-    /**
-     * Next symbol index.
-     */
-    protected int next = 1;
+    private final CastToSymbolDictionary dictionary = new CastToSymbolDictionary(true);
+    private final StringSink sink = new StringSink();
+    private final DirectString symbolA = new DirectString();
+    private final DirectString symbolB = new DirectString();
 
-    /**
-     * Constructs a new cast to symbol function.
-     *
-     * @param arg the function argument to cast
-     */
     public AbstractCastToSymbolFunction(Function arg) {
         this.arg = arg;
-        symbols.add(null);
+    }
+
+    @Override
+    public void close() {
+        try {
+            releaseDictionary();
+        } finally {
+            arg.close();
+        }
     }
 
     @Override
@@ -81,17 +67,20 @@ public abstract class AbstractCastToSymbolFunction extends SymbolFunction implem
     }
 
     @Override
+    public CharSequence getSymbol(Record rec) {
+        return valueOf(getInt(rec));
+    }
+
+    @Override
     public CharSequence getSymbolB(Record rec) {
-        return getSymbol(rec);
+        return valueBOf(getInt(rec));
     }
 
     @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+        releaseDictionary();
         arg.init(symbolTableSource, executionContext);
-        symbolTableShortcut.clear();
-        symbols.clear();
-        symbols.add(null);
-        next = 1;
+        dictionary.init(executionContext);
     }
 
     @Override
@@ -100,13 +89,23 @@ public abstract class AbstractCastToSymbolFunction extends SymbolFunction implem
     }
 
     @Override
+    public boolean isThreadSafe() {
+        return false;
+    }
+
+    @Override
     public @Nullable SymbolTable newSymbolTable() {
-        AbstractCastToSymbolFunction copy = newFunc();
-        copy.symbolTableShortcut.putAll(this.symbolTableShortcut);
-        copy.symbols.clear();
-        copy.symbols.addAll(this.symbols);
-        copy.next = this.next;
-        return copy;
+        return new CastToSymbolTable(dictionary);
+    }
+
+    @Override
+    public boolean supportsKeyValueAccess() {
+        // getInt() mints a key with one probe on the already-decoded scalar (see getInt0), never by
+        // hashing the row's text, and valueOf() resolves it with one descriptor read. A key consumer
+        // such as QWP egress should therefore take the key path and encode each distinct value once
+        // rather than re-encoding it per row. Contrast CastStrToSymbolFunctionFactory.Func, whose
+        // getInt() has to hash the row's text to produce a key at all: there the key buys nothing.
+        return true;
     }
 
     @Override
@@ -116,58 +115,40 @@ public abstract class AbstractCastToSymbolFunction extends SymbolFunction implem
 
     @Override
     public CharSequence valueBOf(int key) {
-        return valueOf(key);
+        return dictionary.valueOf(key, symbolB);
     }
 
     @Override
     public CharSequence valueOf(int symbolKey) {
-        return symbols.getQuick(TableUtils.toIndexKey(symbolKey));
+        return dictionary.valueOf(symbolKey, symbolA);
     }
 
     /**
-     * Returns the symbol key for the given int value.
-     *
-     * @param value the int value
-     * @return the symbol key
+     * Returns the symbol key for the given non-null value. A repeated value is found by the value
+     * itself; only a new one is rendered, once, through {@link #symbolOf(int, StringSink)}.
      */
     protected int getInt0(int value) {
-        final int keyIndex = symbolTableShortcut.keyIndex(value);
-        if (keyIndex < 0) {
-            return symbolTableShortcut.valueAt(keyIndex) - 1;
+        final int key = dictionary.keyOf(value);
+        if (key > -1) {
+            return key;
         }
-
-        symbolTableShortcut.putAt(keyIndex, value, next);
         sink.clear();
-        sink.put(value);
-        symbols.add(Chars.toString(sink));
-        return next++ - 1;
+        symbolOf(value, sink);
+        return dictionary.put(value, sink);
     }
 
     /**
-     * Returns the symbol string for the given int value.
-     *
-     * @param value the int value
-     * @return the symbol string
+     * Renders the dictionary text for a value. The value is the cast's input itself only for the
+     * integral casts; CHAR passes the code point and FLOAT the raw bits, so a subclass whose value
+     * is an encoding must decode it here.
      */
-    @Nullable
-    protected String getSymbol0(int value) {
-        final int keyIndex = symbolTableShortcut.keyIndex(value);
-        if (keyIndex < 0) {
-            return symbols.getQuick(symbolTableShortcut.valueAt(keyIndex));
-        }
-
-        symbolTableShortcut.putAt(keyIndex, value, next++);
-        sink.clear();
+    protected void symbolOf(int value, StringSink sink) {
         sink.put(value);
-        final String str = Chars.toString(sink);
-        symbols.add(str);
-        return str;
     }
 
-    /**
-     * Creates a new instance of this function for symbol table copying.
-     *
-     * @return a new function instance
-     */
-    protected abstract AbstractCastToSymbolFunction newFunc();
+    private void releaseDictionary() {
+        dictionary.clear();
+        symbolA.clear();
+        symbolB.clear();
+    }
 }

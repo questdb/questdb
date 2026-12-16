@@ -301,7 +301,9 @@ public class TestHttpClient implements QuietCloseable {
             }
 
             reqToSink(req, sink, username, password, null, null);
-            TestUtils.assertContains(sink.toString(), expectedResponse);
+            if (!Utf8s.containsAscii(sink, expectedResponse)) {
+                Assert.fail("'" + sinkToAsciiString(sink) + "' does not contain: " + expectedResponse);
+            }
         } finally {
             if (!keepConnection) {
                 httpClient.disconnect();
@@ -458,6 +460,15 @@ public class TestHttpClient implements QuietCloseable {
         }
     }
 
+    private static String sinkToAsciiString(Utf8StringSink sink) {
+        StringBuilder sb = new StringBuilder(sink.size());
+        for (int i = 0, n = sink.size(); i < n; i++) {
+            byte b = sink.byteAt(i);
+            sb.append((b >= 0x20 && b < 0x7f) || b == '\n' || b == '\r' || b == '\t' ? (char) b : '?');
+        }
+        return sb.toString();
+    }
+
     private static String toUnicodeEscape(Utf8StringSink sink) {
         // Convert UTF-8 to UTF-16 first (same as assertion does)
         io.questdb.std.str.StringSink utf16 = new io.questdb.std.str.StringSink();
@@ -533,7 +544,8 @@ public class TestHttpClient implements QuietCloseable {
         return statusCode;
     }
 
-    protected void reqToSinkUtf8Params(
+    // returns the status code, as reqToSink() does
+    protected String reqToSinkUtf8Params(
             HttpClient.Request req,
             MutableUtf8Sink sink,
             @Nullable CharSequence username,
@@ -548,7 +560,7 @@ public class TestHttpClient implements QuietCloseable {
             }
         }
 
-        reqToSink0(req, sink, username, password, token);
+        return reqToSink0(req, sink, username, password, token);
     }
 
     protected void toSink0(

@@ -272,10 +272,24 @@ public class SqlValidationProcessor implements HttpRequestProcessor, HttpRequest
                     circuitBreaker.of(context.getFd())
             );
             sqlExecutionContext.setValidationOnly(true);
-            final CompiledQuery cc = compiler.compile(state.getQuery(), sqlExecutionContext);
+            final CompiledQuery cc;
+            // the variables reach this compile and nothing else, as on /exec
+            sqlExecutionContext.setQueryVariables(state.getQueryVariables(), state.getQuery());
+            try {
+                cc = compiler.compile(state.getQuery(), sqlExecutionContext);
+            } finally {
+                sqlExecutionContext.setQueryVariables(null, null);
+            }
             sqlExecutionContext.storeTelemetry(cc.getType(), TelemetryOrigin.HTTP_QUERY_VALIDATE);
             state.setCompilerNanos(nanosecondClock.getTicks() - compilationStart);
             state.setQueryType(cc.getType());
+            // Only SELECT hands the record cursor factory to executeNewSelect/state.of, which
+            // closes it. Every other statement type just confirms its kind and ignores the
+            // factory, so free any factory now to avoid leaking pseudo-select (COPY, BACKUP
+            // DATABASE, CREATE TOKEN, ...), EXPLAIN, or EMPTY factories during validation.
+            if (cc.getType() != CompiledQuery.SELECT) {
+                Misc.free(cc.getRecordCursorFactory());
+            }
             try {
                 switch (state.getQueryType()) {
                     case CompiledQuery.SELECT -> executeNewSelect(state, cc);
@@ -301,6 +315,8 @@ public class SqlValidationProcessor implements HttpRequestProcessor, HttpRequest
                             sendConfirmation(state, configuration.getKeepAliveHeader(), "BACKUP DATABASE");
                     case CompiledQuery.UPDATE -> sendConfirmation(state, configuration.getKeepAliveHeader(), "UPDATE");
                     case CompiledQuery.VACUUM -> sendConfirmation(state, configuration.getKeepAliveHeader(), "VACUUM");
+                    case CompiledQuery.COMPACT ->
+                            sendConfirmation(state, configuration.getKeepAliveHeader(), "COMPACT");
                     case CompiledQuery.BEGIN -> sendConfirmation(state, configuration.getKeepAliveHeader(), "BEGIN");
                     case CompiledQuery.COMMIT -> sendConfirmation(state, configuration.getKeepAliveHeader(), "COMMIT");
                     case CompiledQuery.ROLLBACK ->
@@ -330,6 +346,8 @@ public class SqlValidationProcessor implements HttpRequestProcessor, HttpRequest
                     case CompiledQuery.EMPTY -> sendConfirmation(state, configuration.getKeepAliveHeader(), "EMPTY");
                     case CompiledQuery.CREATE_MAT_VIEW ->
                             sendConfirmation(state, configuration.getKeepAliveHeader(), "CREATE MAT VIEW");
+                    case CompiledQuery.CREATE_LIVE_VIEW ->
+                            sendConfirmation(state, configuration.getKeepAliveHeader(), "CREATE LIVE VIEW");
                     case CompiledQuery.REFRESH_MAT_VIEW ->
                             sendConfirmation(state, configuration.getKeepAliveHeader(), "REFRESH MAT VIEW");
                     case CompiledQuery.CREATE_VIEW ->
@@ -344,6 +362,10 @@ public class SqlValidationProcessor implements HttpRequestProcessor, HttpRequest
                 throw SqlException.$(0, e.getFlyweightMessage());
             }
         } finally {
+            // validationOnly switches the whole security context to a no-op view that bypasses
+            // authorization, so make sure it never outlives this request even though the next
+            // with() call would also reset it.
+            sqlExecutionContext.setValidationOnly(false);
             state.setContainsSecret(sqlExecutionContext.containsSecret());
         }
     }
@@ -456,6 +478,19 @@ public class SqlValidationProcessor implements HttpRequestProcessor, HttpRequest
             state.onResumeBadUtf8(response);
             return false;
         }
+
+        try {
+            state.parseQueryVariables(header);
+        } catch (SqlException e) {
+            state.info().$("invalid variables [msg=").$safe(e.getFlyweightMessage()).I$();
+            final HttpChunkedResponse response = context.getChunkedResponse();
+            state.storeVariablesError(e.getPosition(), e.getFlyweightMessage());
+            JsonQueryProcessor.header(response, context, keepAliveHeader, HTTP_BAD_REQUEST);
+            state.onResumeError(response);
+            return false;
+        }
+        // for the log lines of the statements the request runs; the connection clears them
+        context.getOrCreateSqlExecutionContext(engine, sharedWorkerCount).setRequestVariables(state.getQueryVariables());
         return true;
     }
 

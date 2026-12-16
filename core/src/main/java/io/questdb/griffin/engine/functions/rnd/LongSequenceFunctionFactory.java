@@ -32,19 +32,26 @@ import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
 
 public class LongSequenceFunctionFactory implements FunctionFactory {
     private static final RecordMetadata METADATA;
+
+    public static boolean isLongSequence(RecordCursorFactory factory) {
+        return factory instanceof LongSequenceCursorFactory || factory instanceof SeedingLongSequenceCursorFactory;
+    }
 
     @Override
     public String getSignature() {
@@ -68,9 +75,11 @@ public class LongSequenceFunctionFactory implements FunctionFactory {
 
             if (argCount == 1 && ColumnType.isConvertibleFrom(countFunc.getType(), ColumnType.LONG)) {
                 try {
-                    return new CursorFunction(
-                            new LongSequenceCursorFactory(METADATA, countFunc.getLong(null))
-                    );
+                    final long count = countFunc.getLong(null);
+                    // The result keeps only the value. The argument, such as a cast to SYMBOL,
+                    // may hold native memory from the evaluation.
+                    Misc.freeObjList(args);
+                    return new CursorFunction(new LongSequenceCursorFactory(METADATA, count));
                 } catch (UnsupportedOperationException ex) {
                     throw SqlException.position(position).put("argument type ")
                             .put(ColumnType.nameOf(countFunc.getType())).put(" is not supported");
@@ -83,14 +92,11 @@ public class LongSequenceFunctionFactory implements FunctionFactory {
                             && ColumnType.isSameOrBuiltInWideningCast((seedLoFunc = args.getQuick(1)).getType(), ColumnType.LONG)
                             && ColumnType.isSameOrBuiltInWideningCast((seedHiFunc = args.getQuick(2)).getType(), ColumnType.LONG)
             ) {
-                return new CursorFunction(
-                        new SeedingLongSequenceCursorFactory(
-                                METADATA,
-                                countFunc.getLong(null),
-                                seedLoFunc.getLong(null),
-                                seedHiFunc.getLong(null)
-                        )
-                );
+                final long count = countFunc.getLong(null);
+                final long seedLo = seedLoFunc.getLong(null);
+                final long seedHi = seedHiFunc.getLong(null);
+                Misc.freeObjList(args);
+                return new CursorFunction(new SeedingLongSequenceCursorFactory(METADATA, count, seedLo, seedHi));
             }
         }
         throw SqlException.position(position).put("invalid arguments");
@@ -104,8 +110,15 @@ public class LongSequenceFunctionFactory implements FunctionFactory {
             this.cursor = new LongSequenceRecordCursor(Math.max(0L, recordCount));
         }
 
+        // The produced relation is always 1..N; deterministic by construction.
+        @Override
+        public boolean isNonDeterministic() {
+            return false;
+        }
+
         @Override
         public RecordCursor getCursor(SqlExecutionContext executionContext) {
+            cursor.circuitBreaker = executionContext.getCircuitBreaker();
             cursor.toTop();
             return cursor;
         }
@@ -153,6 +166,7 @@ public class LongSequenceFunctionFactory implements FunctionFactory {
         private final LongSequenceRecord recordA = new LongSequenceRecord();
         private final LongSequenceRecord recordB = new LongSequenceRecord();
         private final long recordCount;
+        private SqlExecutionCircuitBreaker circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
 
         public LongSequenceRecordCursor(long recordCount) {
             this.recordCount = recordCount;
@@ -175,6 +189,7 @@ public class LongSequenceFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean hasNext() {
+            circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
             if (recordA.getValue() < recordCount) {
                 recordA.next();
                 return true;
@@ -215,10 +230,18 @@ public class LongSequenceFunctionFactory implements FunctionFactory {
             this.rnd = new Rnd(this.seedLo = seedLo, this.seedHi = seedHi);
         }
 
+        // The produced relation is always 1..N and the rnd seeds are fixed constructor arguments
+        // reset on every open, so even downstream seeded rnd_* draws are reproducible.
+        @Override
+        public boolean isNonDeterministic() {
+            return false;
+        }
+
         @Override
         public RecordCursor getCursor(SqlExecutionContext executionContext) {
             rnd.reset(this.seedLo, this.seedHi);
             executionContext.setRandom(rnd);
+            cursor.circuitBreaker = executionContext.getCircuitBreaker();
             cursor.toTop();
             return cursor;
         }

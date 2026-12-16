@@ -32,6 +32,9 @@ import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryARW;
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.cairo.wal.seq.TransactionLogCursor;
+import io.questdb.log.Log;
+import io.questdb.log.LogFactory;
+import io.questdb.std.CarrierLocal;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.LongList;
@@ -39,8 +42,8 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.QuietCloseable;
-import io.questdb.std.ThreadLocal;
 import io.questdb.std.Vect;
+import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.str.DirectString;
 import io.questdb.std.str.Path;
 import org.jetbrains.annotations.Nullable;
@@ -51,9 +54,10 @@ import static io.questdb.cairo.wal.WalUtils.*;
 public class WalTxnDetails implements QuietCloseable {
     public static final long FORCE_FULL_COMMIT = Long.MAX_VALUE;
     public static final long LAST_ROW_COMMIT = Long.MAX_VALUE - 1;
-    private static final ThreadLocal<DirectString> DIRECT_STRING = new ThreadLocal<>(DirectString::new);
+    private static final CarrierLocal<DirectString> DIRECT_STRING = new CarrierLocal<>(DirectString::new);
     private static final int FLAG_IS_LAST_SEGMENT_USAGE = 0x2;
     private static final int FLAG_IS_OOO = 0x1;
+    private static final Log LOG = LogFactory.getLog(WalTxnDetails.class);
     private static final int SEQ_TXN_OFFSET = 0;
     private static final int COMMIT_TO_TIMESTAMP_OFFSET = SEQ_TXN_OFFSET + 1;
     private static final int WAL_TXN_ID_WAL_SEG_ID_OFFSET = COMMIT_TO_TIMESTAMP_OFFSET + 1;
@@ -71,14 +75,27 @@ public class WalTxnDetails implements QuietCloseable {
     public static final int TXN_METADATA_LONGS_SIZE = WAL_TXN_MAT_VIEW_PERIOD_HI + 1;
     private static final int SYMBOL_MAP_COLUMN_RECORD_HEADER_INTS = 6;
     private static final int SYMBOL_MAP_RECORD_HEADER_INTS = 4;
+    private final MicrosecondClock clock;
     private final CairoConfiguration config;
     private final long maxLookaheadRows;
     private final SymbolMapDiffCursorImpl symbolMapDiffCursor = new SymbolMapDiffCursorImpl();
     private final LongList transactionMeta = new LongList();
     private final WalEventReader walEventReader;
     WalTxnDetailsSlice txnSlice = new WalTxnDetailsSlice();
+    // Row count of one WAL apply block when cairo.wal.apply.block.size is positive, 0 otherwise.
+    // The look-ahead loads at least this many rows - past the deadline only from the txns visible
+    // when the read started - and sizes lookaheadTxnCount to this many rows.
+    private long blockLookaheadRows;
     private long currentSymbolIndexesStartOffset = 0;
     private long currentSymbolStringMemStartOffset = 0;
+    private long invalidSymbolDiffSeqTxn = Long.MAX_VALUE;
+    // Whether the last calculateInsertTransactionBlock() call stopped at the row limit, i.e. more
+    // transactions were loaded and a bigger limit would have made the block bigger.
+    private boolean isLastBlockCutByRowLimit;
+    // How many txns to load in the first batch of a look-ahead read, and how few loaded txns left over
+    // make the apply job read more. Starts from cairo.wal.apply.look.ahead.txn.count; with
+    // cairo.wal.apply.block.size positive, every read re-sizes it to one block's worth of txns.
+    private int lookaheadTxnCount;
     private long startSeqTxn = 0;
     // Stores all symbol metadata for the stored transactions.
     // The format is 4 int header / SYMBOL_MAP_RECORD_HEADER_INTS
@@ -102,7 +119,13 @@ public class WalTxnDetails implements QuietCloseable {
     public WalTxnDetails(CairoConfiguration configuration, long maxLookaheadRows) {
         walEventReader = new WalEventReader(configuration);
         this.config = configuration;
+        this.clock = configuration.getMicrosecondClock();
         this.maxLookaheadRows = maxLookaheadRows;
+        this.lookaheadTxnCount = configuration.getWalApplyLookAheadTransactionCount();
+    }
+
+    public static byte dedupModeOf(long walTxnTypeAndFlags) {
+        return (byte) (Numbers.decodeLowInt(walTxnTypeAndFlags) >> 24);
     }
 
     public static int loadTxns(TransactionLogCursor transactionLogCursor, int txnCount, DirectLongList txnList) {
@@ -138,6 +161,33 @@ public class WalTxnDetails implements QuietCloseable {
                     .put(", ").put(ex.getFlyweightMessage()).put(']');
         }
         return walEventCursor;
+    }
+
+    /**
+     * Mirrors the sort key capacity check in <code>radixSortManySegmentsIndexAsc</code>
+     * (<code>ooo.cpp</code>). The radix sort packs the timestamp offset from <code>minTs</code>
+     * and the txn index into one 64-bit key, so the bytes needed for both must not exceed 8.
+     * Timestamps are in the table's native unit, so a nanosecond table reaches the limit
+     * with a 1000x narrower time spread than a microsecond one.
+     *
+     * @param minTs    minimum timestamp across the block
+     * @param maxTs    maximum timestamp across the block
+     * @param txnCount number of transactions in the block
+     * @return true when the block cannot be sorted as a whole
+     */
+    public static boolean isTxnBlockSortKeyOverflow(long minTs, long maxTs, long txnCount) {
+        // range_bytes(max_ts - min_ts + 1) + range_bytes(txn_count) > 8
+        return rangeBytes(maxTs - minTs) + rangeBytes(txnCount - 1) > Long.BYTES;
+    }
+
+    public static byte walTxnTypeOf(long walTxnTypeAndFlags) {
+        return (byte) Numbers.decodeHighInt(walTxnTypeAndFlags);
+    }
+
+    // Bytes needed to store values in [0, maxValue], maxValue treated as unsigned.
+    // Same as range_bytes(maxValue + 1) in ooo.h.
+    private static int rangeBytes(long maxValue) {
+        return (Long.SIZE - Long.numberOfLeadingZeros(maxValue) + 7) >> 3;
     }
 
     /**
@@ -248,21 +298,76 @@ public class WalTxnDetails implements QuietCloseable {
      *                            Pass the last partition's max timestamp for native partitions (optimization applies
      *                            only to appending data). Pass Long.MAX_VALUE when the last partition is parquet
      *                            to disable in-order optimization entirely and batch more aggressively.
+     * @param isCommitDedupMode   true when the table applies the block with deduplication, which always sorts it
      * @return the number of transactions to apply in one go, e.g. the block size
      */
-    public int calculateInsertTransactionBlock(long seqTxn, TableWriterPressureControl pressureControl, long maxBlockRecordCount, long inOrderMinTimestamp) {
+    public int calculateInsertTransactionBlock(
+            long seqTxn,
+            TableWriterPressureControl pressureControl,
+            long maxBlockRecordCount,
+            long inOrderMinTimestamp,
+            boolean isCommitDedupMode
+    ) {
+        return calculateInsertTransactionBlock(seqTxn, pressureControl, maxBlockRecordCount, inOrderMinTimestamp, isCommitDedupMode, null);
+    }
+
+    /**
+     * Same as {@link #calculateInsertTransactionBlock(long, TableWriterPressureControl, long, long, boolean)}, and also
+     * ends the block before the first transaction that {@code budget} rejects.
+     */
+    public int calculateInsertTransactionBlock(
+            long seqTxn,
+            TableWriterPressureControl pressureControl,
+            long maxBlockRecordCount,
+            long inOrderMinTimestamp,
+            boolean isCommitDedupMode,
+            @Nullable WalBlockBudget budget
+    ) {
         int blockSize = 1;
+        isLastBlockCutByRowLimit = false;
         long lastSeqTxn = getLastSeqTxn();
         long totalRowCount = getSegmentRowHi(seqTxn) - getSegmentRowLo(seqTxn);
+        // Pressure control can cap the block below the configured row limit. A block that cap ends is not cut
+        // by the row limit, so it must not report one: TableWriter grows the limit after such blocks.
+        final long rowLimit = maxBlockRecordCount;
         maxBlockRecordCount = Math.min(maxBlockRecordCount, pressureControl.getMaxBlockRowCount() - 1);
+        if (budget != null) {
+            budget.begin(getMinTimestamp(seqTxn), getMaxTimestamp(seqTxn), totalRowCount);
+        }
 
         long lastWalSegment = getWalSegment(seqTxn);
         boolean allInOrder = getMinTimestamp(seqTxn) >= inOrderMinTimestamp && getTxnInOrder(seqTxn);
         long minTs = Long.MAX_VALUE;
         long maxTs = Long.MIN_VALUE;
+        // Timestamp spread of the whole block, used to keep the block sortable
+        long blockMinTs = getMinTimestamp(seqTxn);
+        long blockMaxTs = getMaxTimestamp(seqTxn);
+        // Mirrors prepareCopySegments() and the TableWriter gate that skips the sort:
+        // non-dedup, single WAL segment, every txn in order and not overlapping the
+        // txns before it. Once false, it stays false for the rest of the block.
+        boolean isSortFree = !isCommitDedupMode && getTxnInOrder(seqTxn);
+        final long firstWalSegment = getWalSegment(seqTxn);
 
         if (getCommitToTimestamp(seqTxn) != FORCE_FULL_COMMIT && getDedupMode(seqTxn) != WAL_DEDUP_MODE_REPLACE_RANGE) {
             for (long nextTxn = seqTxn + 1; nextTxn <= lastSeqTxn; nextTxn++) {
+                long nextBlockMinTs = Math.min(blockMinTs, getMinTimestamp(nextTxn));
+                long nextBlockMaxTs = Math.max(blockMaxTs, getMaxTimestamp(nextTxn));
+                isSortFree = isSortFree
+                        && getWalSegment(nextTxn) == firstWalSegment
+                        && getTxnInOrder(nextTxn)
+                        && getMinTimestamp(nextTxn) >= blockMaxTs;
+                // TableWriter applies a non-dedup block of in-order, non-overlapping txns from
+                // one WAL segment without the sort, see prepareCopySegments(). Only a sorted
+                // block must fit the sort key. The check covers the whole block, including the
+                // sort-free txns before the first one that requires the sort.
+                if (!isSortFree && isTxnBlockSortKeyOverflow(nextBlockMinTs, nextBlockMaxTs, blockSize + 1)) {
+                    // Adding this txn makes the block impossible to sort in one go,
+                    // it would fail and fall back to 1-by-1 apply
+                    break;
+                }
+                blockMinTs = nextBlockMinTs;
+                blockMaxTs = nextBlockMaxTs;
+
                 long currentWalSegment = getWalSegment(nextTxn);
                 if (allInOrder) {
                     if (currentWalSegment != lastWalSegment) {
@@ -283,6 +388,11 @@ public class WalTxnDetails implements QuietCloseable {
 
                 if (totalRowCount > maxBlockRecordCount) {
                     // Block is too big, commit what we have so far
+                    isLastBlockCutByRowLimit = totalRowCount > rowLimit;
+                    break;
+                }
+                if (budget != null && !budget.tryAdd(getMinTimestamp(nextTxn), getMaxTimestamp(nextTxn), getSegmentRowHi(nextTxn) - getSegmentRowLo(nextTxn))) {
+                    // The block with this transaction would not fit its memory budget
                     break;
                 }
                 if (getCommitToTimestamp(nextTxn) == FORCE_FULL_COMMIT) {
@@ -310,8 +420,19 @@ public class WalTxnDetails implements QuietCloseable {
             }
         }
 
-        // to force switch to 1 by 1 txn commit, uncomment the following line
-        // return 1;
+        // A test that wants a later transaction to MERGE into what an earlier one already put on disk
+        // has to stop the two being folded into one commit, which would sort them together into a
+        // partition that commit creates. Unlimited unless debug.wal.apply.max.txn.block.size says
+        // otherwise; the row count has to shrink with the block or pressure control mis-sizes the next.
+        final int maxBlockSize = config.getDebugWalApplyMaxTxnBlockSize();
+        if (blockSize > maxBlockSize) {
+            long trimmedRowCount = 0;
+            for (long txn = seqTxn, n = seqTxn + maxBlockSize; txn < n; txn++) {
+                trimmedRowCount += getSegmentRowHi(txn) - getSegmentRowLo(txn);
+            }
+            blockSize = maxBlockSize;
+            totalRowCount = trimmedRowCount;
+        }
         pressureControl.updateInflightTxnBlockLength(blockSize, totalRowCount);
         return blockSize;
     }
@@ -336,8 +457,7 @@ public class WalTxnDetails implements QuietCloseable {
     }
 
     public byte getDedupMode(long seqTxn) {
-        int flags = Numbers.decodeLowInt(transactionMeta.get((int) ((seqTxn - startSeqTxn) * TXN_METADATA_LONGS_SIZE + WAL_TXN_ROW_IN_ORDER_DATA_TYPE)));
-        return (byte) (flags >> 24);
+        return dedupModeOf(getWalTxnTypeAndFlags(seqTxn));
     }
 
     public long getFullyCommittedTxn(long fromSeqTxn, long toSeqTxn, long maxCommittedTimestamp) {
@@ -352,6 +472,10 @@ public class WalTxnDetails implements QuietCloseable {
 
     public long getLastSeqTxn() {
         return startSeqTxn + transactionMeta.size() / TXN_METADATA_LONGS_SIZE - 1;
+    }
+
+    public int getLookaheadTxnCount() {
+        return lookaheadTxnCount;
     }
 
     public long getMatViewPeriodHi(long seqTxn) {
@@ -418,7 +542,15 @@ public class WalTxnDetails implements QuietCloseable {
     }
 
     public byte getWalTxnType(long seqTxn) {
-        return (byte) Numbers.decodeHighInt(transactionMeta.get((int) ((seqTxn - startSeqTxn) * TXN_METADATA_LONGS_SIZE + WAL_TXN_ROW_IN_ORDER_DATA_TYPE)));
+        return walTxnTypeOf(getWalTxnTypeAndFlags(seqTxn));
+    }
+
+    public long getWalTxnTypeAndFlags(long seqTxn) {
+        return transactionMeta.get((int) ((seqTxn - startSeqTxn) * TXN_METADATA_LONGS_SIZE + WAL_TXN_ROW_IN_ORDER_DATA_TYPE));
+    }
+
+    public boolean isLastBlockCutByRowLimit() {
+        return isLastBlockCutByRowLimit;
     }
 
     public boolean isLastSegmentUsage(long seqTxn) {
@@ -437,6 +569,13 @@ public class WalTxnDetails implements QuietCloseable {
         boolean isLastSegmentUse = false;
         long roHi = 0;
         long prevRoHi = -1;
+        // Non-overlap in-order check, consistent with the isSortFree check in
+        // calculateInsertTransactionBlock: compare each txn's min against the
+        // aggregate max of the txns BEFORE it, hence the check runs ahead of the
+        // addTxn that folds this txn's own max in. For a single segment the slice
+        // iteration order is txn order == time order, so internally sorted txns
+        // joined without overlap mean the whole row range is already sorted and
+        // block-apply can skip the O3 sort.
         boolean allInOrder = true;
 
         for (int i = 0; i < blockTransactionCount; i++) {
@@ -462,13 +601,15 @@ public class WalTxnDetails implements QuietCloseable {
                 lastSegmentId = segmentId;
             }
 
-            long minTimestamp = sortedBySegmentTxnSlice.getMinTimestamp(i);
-            long maxTimestamp = sortedBySegmentTxnSlice.getMaxTimestamp(i);
             isLastSegmentUse = isLastSegmentUse | sortedBySegmentTxnSlice.isLastSegmentUse(i);
             roHi = sortedBySegmentTxnSlice.getRoHi(i);
             long committedRowsCount = roHi - roLo;
-            copyTasks.addTxn(roLo, relativeSeqTxn, committedRowsCount, copyTaskCount, minTimestamp, maxTimestamp);
+            // A transaction with no rows adds no timestamps to the block. REBASE WAL seeds that older
+            // versions wrote record 0 here.
+            long minTimestamp = committedRowsCount > 0 ? sortedBySegmentTxnSlice.getMinTimestamp(i) : Long.MAX_VALUE;
+            long maxTimestamp = committedRowsCount > 0 ? sortedBySegmentTxnSlice.getMaxTimestamp(i) : Long.MIN_VALUE;
             allInOrder = allInOrder && minTimestamp >= copyTasks.getMaxTimestamp() && sortedBySegmentTxnSlice.isTxnDataInOrder(i);
+            copyTasks.addTxn(roLo, relativeSeqTxn, committedRowsCount, copyTaskCount, minTimestamp, maxTimestamp);
 
             if (prevRoHi != -1 && prevRoHi != roLo) {
                 // In theory it's possible but in practice it should not happen
@@ -485,7 +626,12 @@ public class WalTxnDetails implements QuietCloseable {
         int walId = sortedBySegmentTxnSlice.getWalId(lastIndex);
 
         copyTasks.addSegment(walId, segmentId, segmentLo, roHi, isLastSegmentUse);
-        copyTasks.setAllTxnDataInOrder(allInOrder);
+        // Single segment iff no segment transition occurred (copyTaskCount stays
+        // 0); getSegmentCount() == copyTaskCount + 1. Only the single-segment
+        // fast-copy path (TableWriter, gated on getSegmentCount()==1) consumes this
+        // flag, and the non-overlap check is only meaningful there: multi-segment
+        // iteration is ordered by (wal, segment), not by time.
+        copyTasks.setAllTxnDataInOrder(copyTaskCount == 0 && allInOrder);
     }
 
     public void readObservableTxnMeta(
@@ -493,10 +639,15 @@ public class WalTxnDetails implements QuietCloseable {
             final TransactionLogCursor transactionLogCursor,
             final int rootLen,
             long appliedSeqTxn,
-            final long maxCommittedTimestamp
+            final long maxCommittedTimestamp,
+            final long deadlineMicros
     ) {
         final long lastLoadedSeqTxn = getLastSeqTxn();
         long loadFromSeqTxn = appliedSeqTxn + 1;
+
+        if (invalidSymbolDiffSeqTxn <= loadFromSeqTxn) {
+            invalidSymbolDiffSeqTxn = Long.MAX_VALUE;
+        }
 
         if (lastLoadedSeqTxn >= loadFromSeqTxn && startSeqTxn <= loadFromSeqTxn) {
             int shift = (int) (loadFromSeqTxn - startSeqTxn);
@@ -529,26 +680,52 @@ public class WalTxnDetails implements QuietCloseable {
             totalRowsLoadedToApply = 0;
         }
 
-        int maxLookaheadTxn = config.getWalApplyLookAheadTransactionCount();
+        // The cursor auto-extends on hasNext(), so loading "until there is a block" could chase a WAL
+        // that keeps growing by a few rows. Only the transactions visible now may be loaded past the deadline.
+        final long visibleMaxTxn = transactionLogCursor.getMaxTxn();
+        int maxLookaheadTxn = lookaheadTxnCount;
         int txnLoadCount = maxLookaheadTxn;
         long rowsToLoad;
 
         int initialSize = transactionMeta.size();
         do {
+            if (loadFromSeqTxn >= invalidSymbolDiffSeqTxn) {
+                break;
+            }
             long rowsLoaded = loadTransactionDetails(tempPath, transactionLogCursor, loadFromSeqTxn, rootLen, txnLoadCount);
             totalRowsLoadedToApply += rowsLoaded;
             loadFromSeqTxn = getLastSeqTxn() + 1;
 
-            rowsToLoad = maxLookaheadRows - totalRowsLoadedToApply;
+            rowsToLoad = Math.max(maxLookaheadRows, blockLookaheadRows) - totalRowsLoadedToApply;
             if (totalRowsLoadedToApply > 0 && rowsToLoad > 0) {
-                // Estimate how many transactions to load to reach maxLookaheadRows
+                // Estimate how many transactions to load to reach the look-ahead row target
                 long loadedTxn = transactionMeta.size() / TXN_METADATA_LONGS_SIZE;
-                txnLoadCount = (int) Math.max(
-                        rowsToLoad * loadedTxn / totalRowsLoadedToApply,
-                        maxLookaheadTxn
+                // Clamped: many zero-row txns (ALTER, SQL) per loaded row can push the estimate past int range,
+                // and a wrapped negative count would load nothing while the loop keeps going past the deadline
+                txnLoadCount = (int) Math.min(
+                        Integer.MAX_VALUE,
+                        Math.max(rowsToLoad * loadedTxn / totalRowsLoadedToApply, maxLookaheadTxn)
                 );
             }
-        } while (rowsToLoad > 0 && getLastSeqTxn() < transactionLogCursor.getMaxTxn());
+        } while (rowsToLoad > 0
+                && getLastSeqTxn() < transactionLogCursor.getMaxTxn()
+                && (clock.getTicks() < deadlineMicros
+                || (totalRowsLoadedToApply < blockLookaheadRows && getLastSeqTxn() < visibleMaxTxn)));
+
+        long lastSeqTxn = getLastSeqTxn();
+        if (invalidSymbolDiffSeqTxn <= lastSeqTxn) {
+            if (invalidSymbolDiffSeqTxn == appliedSeqTxn + 1) {
+                throwInvalidSymbolDiff();
+            }
+            long trimmedRows = 0;
+            for (long seqTxn = invalidSymbolDiffSeqTxn; seqTxn <= lastSeqTxn; seqTxn++) {
+                trimmedRows += getSegmentRowHi(seqTxn) - getSegmentRowLo(seqTxn);
+            }
+            totalRowsLoadedToApply -= trimmedRows;
+            transactionMeta.setPos((int) ((invalidSymbolDiffSeqTxn - startSeqTxn) * TXN_METADATA_LONGS_SIZE));
+        }
+
+        updateLookaheadTxnCount();
 
         if (transactionMeta.size() == initialSize) {
             // No transactions loaded, no need to do anything
@@ -582,6 +759,14 @@ public class WalTxnDetails implements QuietCloseable {
                 transactionMeta.set(i + COMMIT_TO_TIMESTAMP_OFFSET, Long.MIN_VALUE);
             }
         }
+    }
+
+    /**
+     * Sets the row count of one WAL apply block, see {@code cairo.wal.apply.block.size}. The look-ahead
+     * then loads at least this many rows and sizes its txn count to them. 0 disables both.
+     */
+    public void setBlockLookaheadRows(long blockLookaheadRows) {
+        this.blockLookaheadRows = blockLookaheadRows;
     }
 
     public void setIncrementRowsCommitted(long rowsCommitted) {
@@ -714,7 +899,7 @@ public class WalTxnDetails implements QuietCloseable {
                             }
                             flags |= (commitInfo.getDedupMode() << 24);
                             transactionMeta.set(txnMetaOffset + WAL_TXN_ROW_IN_ORDER_DATA_TYPE, Numbers.encodeLowHighInts(flags, walTxnType));
-                            transactionMeta.set(txnMetaOffset + WAL_TXN_SYMBOL_DIFF_OFFSET, saveSymbols(commitInfo, seqTxn));
+                            transactionMeta.set(txnMetaOffset + WAL_TXN_SYMBOL_DIFF_OFFSET, saveSymbols(commitInfo, seqTxn, walId, segmentId));
                             if (walTxnType == WalTxnType.MAT_VIEW_DATA) {
                                 WalEventCursor.MatViewDataInfo matViewDataInfo = walEventCursor.getMatViewDataInfo();
                                 transactionMeta.set(txnMetaOffset + WAL_TXN_MAT_VIEW_REFRESH_TXN, matViewDataInfo.getLastRefreshBaseTableTxn());
@@ -760,7 +945,7 @@ public class WalTxnDetails implements QuietCloseable {
         return totalRowsLoaded;
     }
 
-    private long saveSymbols(SymbolMapDiffCursor commitInfo, long seqTxn) {
+    private long saveSymbols(SymbolMapDiffCursor commitInfo, long seqTxn, int walId, int segmentId) {
         var symbolMem = getSymbolMem();
         SymbolMapDiff symbolMapDiff;
         int symbolCount = 0;
@@ -792,8 +977,19 @@ public class WalTxnDetails implements QuietCloseable {
             long symbolValueOffset = symbolMem.getAppendOffset() + currentSymbolStringMemStartOffset;
 
             while ((entry = symbolMapDiff.nextEntry()) != null) {
-                final int key = entry.getKey() - cleanSymbolCount;
-                assert key == symbolIndex;
+                final int actualKey = entry.getKey();
+                final int expectedKey = cleanSymbolCount + symbolIndex;
+                if (actualKey != expectedKey && seqTxn < invalidSymbolDiffSeqTxn) {
+                    invalidSymbolDiffSeqTxn = seqTxn;
+                    LOG.critical().$("invalid WAL symbol diff key [seqTxn=").$(seqTxn)
+                            .$(", walId=").$(walId)
+                            .$(", segmentId=").$(segmentId)
+                            .$(", columnIndex=").$(symbolMapDiff.getColumnIndex())
+                            .$(", cleanSymbolCount=").$(cleanSymbolCount)
+                            .$(", expectedKey=").$(expectedKey)
+                            .$(", actualKey=").$(actualKey)
+                            .I$();
+                }
                 symbolIndex++;
                 entry.appendSymbolTo(symbolMem);
             }
@@ -837,6 +1033,28 @@ public class WalTxnDetails implements QuietCloseable {
     private WalTxnDetailsSlice sortSliceByWalAndSegment(long startSeqTxn, int blockTransactionCount) {
         assert blockTransactionCount > 1;
         return txnSlice.of(startSeqTxn, blockTransactionCount);
+    }
+
+    private void throwInvalidSymbolDiff() {
+        throw CairoException.critical(0)
+                .put("invalid WAL symbol diff key [seqTxn=").put(invalidSymbolDiffSeqTxn)
+                .put(", walId=").put(getWalId(invalidSymbolDiffSeqTxn))
+                .put(", segmentId=").put(getSegmentId(invalidSymbolDiffSeqTxn))
+                .put(']');
+    }
+
+    /**
+     * With {@code cairo.wal.apply.block.size} positive, sizes the look-ahead txn count to one block: block rows
+     * (block size / record size) over the average rows per txn of the loaded, not yet applied txns, rounded
+     * up. Keeps the previous count when nothing with rows is loaded.
+     */
+    private void updateLookaheadTxnCount() {
+        final long loadedTxnCount = transactionMeta.size() / TXN_METADATA_LONGS_SIZE;
+        if (blockLookaheadRows > 0 && loadedTxnCount > 0 && totalRowsLoadedToApply > 0) {
+            final double txnsPerBlock = Math.ceil((double) blockLookaheadRows * loadedTxnCount / totalRowsLoadedToApply);
+            // At least 1: the ceiling of a positive ratio
+            lookaheadTxnCount = (int) Math.min(txnsPerBlock, Integer.MAX_VALUE);
+        }
     }
 
     private class SymbolMapDiffCursorImpl implements SymbolMapDiffCursor {

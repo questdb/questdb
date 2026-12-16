@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.GeoHashes;
+import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.arr.ArrayTypeDriver;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
@@ -43,6 +44,8 @@ import io.questdb.cutlass.http.HttpRequestHeader;
 import io.questdb.cutlass.http.HttpResponseArrayWriteState;
 import io.questdb.cutlass.text.Utf8Exception;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionOwner;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -67,6 +70,7 @@ import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import java.io.Closeable;
 
@@ -93,7 +97,9 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     static final int QUERY_INSERT_CONFIRMATION = QUERY_CONFIRMATION + 1; // 15
     static final int QUERY_UPDATE_CONFIRMATION = QUERY_INSERT_CONFIRMATION + 1; // 16
     private static final byte DEFAULT_API_VERSION = 1;
-    private static final Log LOG = LogFactory.getLog(JsonQueryProcessorState.class);
+    // Tests swap this logger via reflection through LogFactory.enableGuaranteedLogging().
+    @SuppressWarnings("FieldMayBeFinal")
+    private static Log LOG = LogFactory.getLog(JsonQueryProcessorState.class);
     private final HttpResponseArrayWriteState arrayState = new HttpResponseArrayWriteState();
     private final StringSink columnNameSink = new StringSink();
     private final ObjList<String> columnNames = new ObjList<>();
@@ -106,9 +112,14 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     private final CharSequence keepAliveHeader;
     private final Clock nanosecondClock;
     private final StringSink query = new StringSink();
+    private final QueryVariablesParameter queryVariables = new QueryVariablesParameter();
     private final ObjList<StateResumeAction> resumeActions = new ObjList<>();
-    private final long statementTimeout;
+    private final StringSink selectCacheKeySink = new StringSink();
+    private final SqlExecutionOwner sqlExecutionOwner = new SqlExecutionOwner();
     private byte apiVersion = DEFAULT_API_VERSION;
+    private long clientWaitAccumNanos;
+    // -1 when not parked; doubles as the isParked flag.
+    private long clientWaitStartNanos = -1;
     private int columnCount;
     private int columnIndex;
     // indicates to the state machine that the column value was fully sent to
@@ -138,6 +149,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     private long recordCountNanos;
     private RecordCursorFactory recordCursorFactory;
     private Rnd rnd;
+    private CharSequence selectCacheKey;
     private long skip;
     private long stop;
     private boolean timings = false;
@@ -166,49 +178,67 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         resumeActions.extendAndSet(QUERY_INSERT_CONFIRMATION, (response, _) -> onResumeInsertConfirmation(response));
         resumeActions.extendAndSet(QUERY_UPDATE_CONFIRMATION, (response, _) -> onResumeUpdateConfirmation(response));
         this.nanosecondClock = nanosecondClock;
-        this.statementTimeout = httpConnectionContext.getRequestHeader().getStatementTimeout();
         this.keepAliveHeader = keepAliveHeader;
     }
 
     @Override
     public void clear() {
-        apiVersion = DEFAULT_API_VERSION;
-        columnCount = 0;
-        columnSkewList.clear();
-        columnTypesAndFlags.clear();
-        columnNames.clear();
-        queryTimestampIndex = -1;
-        cursor = Misc.free(cursor);
-        record = null;
-        if (recordCursorFactory != null) {
-            if (queryCacheable) {
-                httpConnectionContext.getSelectCache().put(query, recordCursorFactory);
-            } else {
-                recordCursorFactory.close();
+        try {
+            apiVersion = DEFAULT_API_VERSION;
+            columnCount = 0;
+            columnSkewList.clear();
+            columnTypesAndFlags.clear();
+            columnNames.clear();
+            queryTimestampIndex = -1;
+            cursor = Misc.free(cursor);
+            record = null;
+            // End the owner before the factory goes back to the select cache. Ending it releases the
+            // execution's resources, which include state of the factory's functions, and another
+            // connection can take the factory from the shared cache as soon as it is there.
+            Throwable ownerEndFailure = null;
+            try {
+                sqlExecutionOwner.end();
+            } catch (Throwable th) {
+                ownerEndFailure = th;
             }
-            recordCursorFactory = null;
+            if (recordCursorFactory != null) {
+                if (queryCacheable && ownerEndFailure == null) {
+                    assert selectCacheKey != null;
+                    httpConnectionContext.getSelectCache().put(selectCacheKey, recordCursorFactory);
+                } else {
+                    recordCursorFactory.close();
+                }
+                recordCursorFactory = null;
+            }
+            selectCacheKey = null;
+            query.clear();
+            queryVariables.clear();
+            columnNameSink.clear();
+            queryState = QUERY_SETUP_FIRST_RECORD;
+            columnIndex = 0;
+            columnValueFullySent = true;
+            arrayState.clear();
+            countRows = false;
+            explain = false;
+            noMeta = false;
+            timings = false;
+            pausedQuery = false;
+            quoteLargeNum = false;
+            queryJitCompiled = false;
+            operationFuture = Misc.free(operationFuture);
+            skip = 0;
+            count = 0;
+            counter.clear();
+            stop = 0;
+            containsSecret = false;
+            errorMessage.clear();
+            updateRecords = 0;
+            clientWaitAccumNanos = 0;
+            clientWaitStartNanos = -1;
+            CairoException.rethrowCleanupFailure(ownerEndFailure);
+        } finally {
+            sqlExecutionOwner.end();
         }
-        query.clear();
-        columnNameSink.clear();
-        queryState = QUERY_SETUP_FIRST_RECORD;
-        columnIndex = 0;
-        columnValueFullySent = true;
-        arrayState.clear();
-        countRows = false;
-        explain = false;
-        noMeta = false;
-        timings = false;
-        pausedQuery = false;
-        quoteLargeNum = false;
-        queryJitCompiled = false;
-        operationFuture = Misc.free(operationFuture);
-        skip = 0;
-        count = 0;
-        counter.clear();
-        stop = 0;
-        containsSecret = false;
-        errorMessage.clear();
-        updateRecords = 0;
     }
 
     public void clearFactory() {
@@ -219,9 +249,13 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
 
     @Override
     public void close() {
-        cursor = Misc.free(cursor);
-        clearFactory();
-        freeAsyncOperation();
+        try {
+            cursor = Misc.free(cursor);
+            clearFactory();
+            freeAsyncOperation();
+        } finally {
+            sqlExecutionOwner.end();
+        }
     }
 
     public void configure(
@@ -236,6 +270,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
                 throw Utf8Exception.INSTANCE;
             }
         }
+        queryVariables.clear();
         this.skip = skip;
         this.stop = stop;
         count = 0L;
@@ -305,12 +340,29 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         return queryType;
     }
 
+    /**
+     * Returns the variables the client declared for the query: the assignments of a DECLARE
+     * block, see {@link SqlExecutionContext#getQueryVariables()}, empty without the variables
+     * parameter. Valid after {@link #parseQueryVariables(HttpRequestHeader)}.
+     */
+    public CharSequence getQueryVariables() {
+        return queryVariables.getText();
+    }
+
     public Rnd getRnd() {
         return rnd;
     }
 
+    /**
+     * Prepares the lookup key. Both the query and the key sink stay intact until clear() returns the factory.
+     */
+    public CharSequence getSelectCacheKey(SecurityContext securityContext) {
+        selectCacheKey = httpConnectionContext.getSelectCacheKey(securityContext, query, queryVariables.getText(), selectCacheKeySink);
+        return selectCacheKey;
+    }
+
     public long getStatementTimeout() {
-        return statementTimeout;
+        return httpConnectionContext.getRequestHeader().getStatementTimeout();
     }
 
     public LogRecord info() {
@@ -321,17 +373,35 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         return pausedQuery;
     }
 
+    public boolean isSqlExecutionOwnerStarted() {
+        return sqlExecutionOwner.isStarted();
+    }
+
     public void logBufferTooSmall() {
         info().$("response buffer is too small, state=").$(queryState).$();
     }
 
     public void logTimings() {
-        info().$("timings ")
+        final long executeNanos = nanosecondClock.getTicks() - executeStartNanos;
+        final LogRecord log = info().$("timings ")
                 .$("[compiler: ").$(compilerNanos)
                 .$(", count: ").$(recordCountNanos)
-                .$(", execute: ").$(nanosecondClock.getTicks() - executeStartNanos)
-                .$(", q=`").$safe(getQueryOrHidden())
-                .$("`]").$();
+                .$(", execute: ").$(executeNanos)
+                .$(", q=`").$safe(getQueryOrHidden()).$('`');
+        queryVariables.putLog(log);
+        log.$(']').$();
+    }
+
+    public void beginSqlExecutionOwner(
+            CharSequence query,
+            SqlExecutionContext executionContext,
+            short compiledQueryType
+    ) {
+        sqlExecutionOwner.begin(query, executionContext, compiledQueryType);
+    }
+
+    public void mountSqlExecutionOwner() {
+        sqlExecutionOwner.mount();
     }
 
     public void onResumeConfirmation(HttpChunkedResponse response) throws PeerIsSlowToReadException, PeerDisconnectedException {
@@ -365,6 +435,48 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         response.sendChunk(true);
     }
 
+    public void publishSqlExecutionOwner(boolean containsSecret) {
+        sqlExecutionOwner.publish(query, containsSecret);
+    }
+
+    public void parkSqlExecutionOwner() {
+        try {
+            suspendExecutionTimer();
+        } finally {
+            // Releasing admission must not depend on timer instrumentation
+            // succeeding. The ordering is still timer first, owner second.
+            unmountSqlExecutionOwner();
+        }
+    }
+
+    /**
+     * Decodes the variables parameter of the request. The parser reads the text when it compiles
+     * the query.
+     */
+    public void parseQueryVariables(HttpRequestHeader request) throws SqlException {
+        queryVariables.of(request);
+    }
+
+    public void resumeExecutionTimer() {
+        if (clientWaitStartNanos != -1) {
+            clientWaitAccumNanos += nanosecondClock.getTicks() - clientWaitStartNanos;
+            clientWaitStartNanos = -1;
+        }
+        if (cursor != null) {
+            cursor.resumeTimer();
+        }
+    }
+
+    public void resumeSqlExecutionOwner() {
+        resumeExecutionTimer();
+        // A cursor means resumeSend can still pull/serialize query results. Confirmation and error
+        // responses have no query work left, so flushing them must not re-admit an already-completed
+        // CTAS/INSERT AS SELECT (or an unmanaged control statement).
+        if (cursor != null && queryState != QUERY_ERROR) {
+            mountSqlExecutionOwner();
+        }
+    }
+
     public void setCompilerNanos(long compilerNanos) {
         this.compilerNanos = compilerNanos;
     }
@@ -375,6 +487,12 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
 
     public void setCursor(RecordCursor cursor) {
         this.cursor = cursor;
+    }
+
+    @TestOnly
+    public void setFactoryForTest(RecordCursorFactory factory, boolean queryCacheable) {
+        this.recordCursorFactory = factory;
+        this.queryCacheable = queryCacheable;
     }
 
     public void setOperation(Operation operation) {
@@ -397,8 +515,11 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         this.rnd = rnd;
     }
 
+
     public void startExecutionTimer() {
         this.executeStartNanos = nanosecondClock.getTicks();
+        clientWaitAccumNanos = 0;
+        clientWaitStartNanos = -1;
     }
 
     public void storeConfirmation() {
@@ -409,16 +530,21 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         queryState = QUERY_EMPTY_QUERY;
     }
 
+    /**
+     * Stores an error at a position in what the query was compiled from. An error in the
+     * variables the client declared then reports the position in the variables parameter, see
+     * {@link QueryVariablesParameter#locateError(int)}.
+     */
     public void storeError(int errorPosition, CharSequence errorMessage) {
         this.queryState = QUERY_ERROR;
-        this.errorPosition = errorPosition;
+        this.errorPosition = queryVariables.locateError(errorPosition);
         this.errorMessage.clear();
         this.errorMessage.put(errorMessage);
     }
 
     public void storeError(CharSequence errorMessage) {
         this.queryState = QUERY_ERROR;
-        this.errorPosition = Numbers.INT_NULL;
+        this.errorPosition = queryVariables.locateError(Numbers.INT_NULL);
         this.errorMessage.clear();
         this.errorMessage.put(errorMessage);
     }
@@ -430,6 +556,30 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     public void storeUpdateConfirmation(long updateRecords) {
         queryState = QUERY_UPDATE_CONFIRMATION;
         this.updateRecords = updateRecords;
+    }
+
+    /**
+     * Stores an error in the variables parameter itself, at a position in its text.
+     */
+    public void storeVariablesError(int errorPosition, CharSequence errorMessage) {
+        this.queryState = QUERY_ERROR;
+        queryVariables.markError();
+        this.errorPosition = errorPosition;
+        this.errorMessage.clear();
+        this.errorMessage.put(errorMessage);
+    }
+
+    public void suspendExecutionTimer() {
+        if (clientWaitStartNanos == -1) {
+            clientWaitStartNanos = nanosecondClock.getTicks();
+        }
+        if (cursor != null) {
+            cursor.suspendTimer();
+        }
+    }
+
+    public void unmountSqlExecutionOwner() {
+        sqlExecutionOwner.unmount();
     }
 
     private static byte parseApiVersion(HttpRequestHeader header) {
@@ -454,9 +604,22 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         char c = rec.getChar(col);
         if (c == 0) {
             response.putAscii("\"\"");
-        } else {
-            response.putAscii('"').put(c).putAscii('"');
+            return;
         }
+        // Emit the char as a JSON string literal. Mirrors Utf8Sink.escapeJsonStr
+        // for a single char: control chars (< 0x20) get a backslash-u escape
+        // (or short \b/\f/\n/\r/\t form); double quote and backslash get a
+        // backslash prefix; everything else is forwarded verbatim through
+        // put(char), which handles UTF-8 for the non-ASCII range.
+        response.putAscii('"');
+        if (c < 0x20) {
+            response.escapeJsonStrChar(c);
+        } else if (c == '"' || c == '\\') {
+            response.putAscii('\\').putAscii(c);
+        } else {
+            response.put(c);
+        }
+        response.putAscii('"');
     }
 
     private static void putDateValue(HttpChunkedResponse response, Record rec, int col) {
@@ -1227,6 +1390,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         if (errorPosition != Numbers.INT_NULL) {
             response.putAscii(',').putAsciiQuoted("position").putAscii(':').put(errorPosition);
         }
+        queryVariables.putErrorSource(response);
 
         response.putAscii('}');
         queryState = QUERY_DONE;
@@ -1263,7 +1427,8 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
                 response.putAscii(',')
                         .putAsciiQuoted("error").putAscii(':')
                         .putQuote().escapeJsonStr(message != null ? message : "Internal server error").putQuote()
-                        .putAscii(", \"errorPos\"").putAscii(':').put(messagePosition);
+                        .putAscii(", \"errorPos\"").putAscii(':').put(queryVariables.locateError(messagePosition));
+                queryVariables.putErrorSource(response);
             }
             if (timings) {
                 response.putAscii(',').putAsciiQuoted("timings").putAscii(':')
@@ -1271,7 +1436,8 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
                         .putAsciiQuoted("authentication").putAscii(':').put(httpConnectionContext.getAuthenticationNanos()).putAscii(',')
                         .putAsciiQuoted("compiler").putAscii(':').put(compilerNanos).putAscii(',')
                         .putAsciiQuoted("execute").putAscii(':').put(nanosecondClock.getTicks() - executeStartNanos).putAscii(',')
-                        .putAsciiQuoted("count").putAscii(':').put(recordCountNanos)
+                        .putAsciiQuoted("count").putAscii(':').put(recordCountNanos).putAscii(',')
+                        .putAsciiQuoted("clientWait").putAscii(':').put(clientWaitAccumNanos)
                         .putAscii('}');
             }
             if (explain) {

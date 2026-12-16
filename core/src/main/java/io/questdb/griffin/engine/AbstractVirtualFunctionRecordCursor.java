@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine;
 
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.SymbolTable;
@@ -33,6 +34,7 @@ import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 public abstract class AbstractVirtualFunctionRecordCursor implements RecordCursor {
     protected final VirtualRecord recordA;
@@ -113,8 +115,37 @@ public abstract class AbstractVirtualFunctionRecordCursor implements RecordCurso
     }
 
     @Override
+    public void setParquetDecodeHint(ParquetDecodeHint hint) {
+        if (baseCursor != null) {
+            baseCursor.setParquetDecodeHint(hint);
+        }
+    }
+
+    @Override
+    public void setRecordAtRows(@Nullable RecordCursor.RowIdSource source) {
+        if (baseCursor != null) {
+            baseCursor.setRecordAtRows(source);
+        }
+    }
+
+    @Override
+    public boolean isSizeCheap() {
+        return baseCursor == null || baseCursor.isSizeCheap();
+    }
+
+    @Override
     public long size() {
         return baseCursor != null ? baseCursor.size() : -1;
+    }
+
+    @Override
+    public long sizeEstimate() {
+        return isSizeCheap() ? size() : (baseCursor != null ? baseCursor.sizeEstimate() : -1);
+    }
+
+    @Override
+    public long sizeUpperBound() {
+        return isSizeCheap() ? sizeEstimate() : (baseCursor != null ? baseCursor.sizeUpperBound() : -1);
     }
 
     @Override

@@ -251,7 +251,7 @@ public class DdlListenerTest extends AbstractCairoTest {
             execute("CREATE TABLE tab1 (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("CREATE TABLE tab2 (ts TIMESTAMP, y DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
             drainWalQueue();
-            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, avg(x) FROM tab1 SAMPLE BY 1m) PARTITION BY DAY");
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, avg(x) AS avg FROM tab1 SAMPLE BY 1m) PARTITION BY DAY");
             drainWalQueue();
             execute("CREATE VIEW v AS (SELECT ts, avg(x) FROM tab1 SAMPLE BY 1m)");
             drainWalQueue();
@@ -501,6 +501,73 @@ public class DdlListenerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDdlListenerWithLiveView() throws Exception {
+        assertMemoryLeak(() -> {
+            engine.setDdlListener(DefaultDdlListener.INSTANCE);
+
+            execute("CREATE TABLE tab(ts TIMESTAMP, x LONG, y BYTE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            drainWalQueue();
+
+            final int[] callbackCounters = new int[6];
+
+            engine.setDdlListener(new DefaultDdlListener() {
+                @Override
+                public void onColumnAdded(SecurityContext securityContext, TableToken tableToken, CharSequence columnName) {
+                    callbackCounters[0]++;
+                }
+
+                @Override
+                public void onColumnDropped(TableToken tableToken, CharSequence columnName) {
+                    callbackCounters[1]++;
+                }
+
+                @Override
+                public void onColumnRenamed(TableToken tableToken, CharSequence oldColumnName, CharSequence newColumnName) {
+                    callbackCounters[2]++;
+                }
+
+                @Override
+                public void onTableOrViewOrMatViewDropped(TableToken tableToken) {
+                    assertEquals("lv", tableToken.getTableName());
+                    callbackCounters[3]++;
+                }
+
+                @Override
+                public void onTableOrViewOrMatViewCreated(SecurityContext securityContext, TableToken tableToken, int tableKind) {
+                    assertEquals("admin", securityContext.getPrincipal());
+                    assertEquals("lv", tableToken.getTableName());
+                    // TABLE_KIND_REGULAR_TABLE is used for tables, views, mat views and live views too
+                    // table kind only distinguishes between regular vs. temp parquet export tables
+                    Assert.assertEquals(TableUtils.TABLE_KIND_REGULAR_TABLE, tableKind);
+                    callbackCounters[4]++;
+                }
+
+                @Override
+                public void onTableRenamed(TableToken oldTableToken, TableToken newTableToken) {
+                    callbackCounters[5]++;
+                }
+            });
+
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS (SELECT ts, x, count(*) OVER (PARTITION BY x ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn FROM tab)");
+            drainWalQueue();
+            execute("DROP LIVE VIEW lv");
+            drainWalQueue();
+
+            Assert.assertEquals(0, callbackCounters[0]);
+            Assert.assertEquals(0, callbackCounters[1]);
+            Assert.assertEquals(0, callbackCounters[2]);
+            Assert.assertEquals(1, callbackCounters[3]);
+            Assert.assertEquals(1, callbackCounters[4]);
+            Assert.assertEquals(0, callbackCounters[5]);
+
+            // cleanup
+            engine.setDdlListener(DefaultDdlListener.INSTANCE);
+            execute("DROP TABLE tab");
+            drainWalQueue();
+        });
+    }
+
+    @Test
     public void testDdlListenerWithMatView() throws Exception {
         assertMemoryLeak(() -> {
             engine.setDdlListener(DefaultDdlListener.INSTANCE);
@@ -548,7 +615,7 @@ public class DdlListenerTest extends AbstractCairoTest {
                 }
             });
 
-            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, avg(x) FROM tab SAMPLE BY 1m) PARTITION BY DAY");
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, avg(x) AS avg FROM tab SAMPLE BY 1m) PARTITION BY DAY");
             drainWalQueue();
             execute("DROP MATERIALIZED VIEW mv");
             drainWalQueue();
@@ -743,7 +810,7 @@ public class DdlListenerTest extends AbstractCairoTest {
 
             execute("CREATE TABLE IF NOT EXISTS tab(ts TIMESTAMP, x LONG, y BYTE) TIMESTAMP(ts) PARTITION BY DAY WAL");
             drainWalQueue();
-            execute("CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS (SELECT ts, avg(x) FROM tab SAMPLE BY 1m) PARTITION BY DAY");
+            execute("CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS (SELECT ts, avg(x) AS avg FROM tab SAMPLE BY 1m) PARTITION BY DAY");
             drainWalQueue();
             execute("CREATE VIEW IF NOT EXISTS v AS (SELECT ts, avg(x) FROM tab SAMPLE BY 1m)");
             drainWalQueue();
@@ -865,7 +932,7 @@ public class DdlListenerTest extends AbstractCairoTest {
 
             execute("CREATE TABLE IF NOT EXISTS tab(ts TIMESTAMP, x LONG, y BYTE) TIMESTAMP(ts) PARTITION BY DAY WAL");
             drainWalQueue();
-            execute("CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS (SELECT ts, avg(x) FROM tab SAMPLE BY 1m) PARTITION BY DAY");
+            execute("CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS (SELECT ts, avg(x) AS avg FROM tab SAMPLE BY 1m) PARTITION BY DAY");
             drainWalQueue();
             execute("CREATE VIEW IF NOT EXISTS v AS (SELECT ts, avg(x) FROM tab SAMPLE BY 1m)");
             drainWalQueue();
@@ -883,7 +950,7 @@ public class DdlListenerTest extends AbstractCairoTest {
             // second time should not fire
             execute("CREATE TABLE IF NOT EXISTS tab(ts TIMESTAMP, x LONG, y BYTE) TIMESTAMP(ts) PARTITION BY DAY WAL");
             drainWalQueue();
-            execute("CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS (SELECT ts, avg(x) FROM tab SAMPLE BY 1m) PARTITION BY DAY");
+            execute("CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS (SELECT ts, avg(x) AS avg FROM tab SAMPLE BY 1m) PARTITION BY DAY");
             drainWalQueue();
             execute("CREATE VIEW IF NOT EXISTS v AS (SELECT ts, avg(x) FROM tab SAMPLE BY 1m)");
             drainWalQueue();

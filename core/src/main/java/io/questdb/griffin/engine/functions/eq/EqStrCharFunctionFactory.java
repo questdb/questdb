@@ -36,9 +36,12 @@ import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.ConstantFunction;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 
 public class EqStrCharFunctionFactory implements FunctionFactory {
+
     @Override
     public String getSignature() {
         return "=(SA)";
@@ -50,7 +53,13 @@ public class EqStrCharFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
+    public Function newInstance(
+            int position,
+            @Transient ObjList<Function> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            SqlExecutionContext sqlExecutionContext
+    ) {
         // there are optimisation opportunities
         // 1. when one of args is constant null comparison can boil down to checking
         //    length of non-constant (must be -1)
@@ -65,18 +74,32 @@ public class EqStrCharFunctionFactory implements FunctionFactory {
 
         if (strFunc.isConstant() && !charFunc.isConstant()) {
             CharSequence str = strFunc.getStrA(null);
-            if (str == null || str.length() != 1) {
+            if (str == null) {
+                // CHAR(0) routed here through the supportImplicitCastCharToStr
+                // exact-match overload arrives as a null string. Keep parity with
+                // Chars.equalsNc, which treats a null string as equal to CHAR(0).
+                Misc.free(strFunc);
+                return new ConstStrFunc(charFunc, (char) 0);
+            }
+            if (str.length() != 1) {
+                Misc.freeObjList(args);
                 return new NegatedAwareBooleanConstantFunc();
             }
-            return new ConstStrFunc(charFunc, str.charAt(0));
+            final char chrConst = str.charAt(0);
+            Misc.free(strFunc);
+            return new ConstStrFunc(charFunc, chrConst);
         }
 
         if (!strFunc.isConstant() && charFunc.isConstant()) {
-            return new ConstChrFunc(strFunc, charFunc.getChar(null));
+            final char chrConst = charFunc.getChar(null);
+            Misc.free(charFunc);
+            return new ConstChrFunc(strFunc, chrConst);
         }
 
         if (strFunc.isConstant() && charFunc.isConstant()) {
-            return new ConstStrConstChrFunc(Chars.equalsNc(strFunc.getStrA(null), charFunc.getChar(null)));
+            final boolean equals = Chars.equalsNc(strFunc.getStrA(null), charFunc.getChar(null));
+            Misc.freeObjList(args);
+            return new ConstStrConstChrFunc(equals);
         }
 
         return new Func(strFunc, charFunc);

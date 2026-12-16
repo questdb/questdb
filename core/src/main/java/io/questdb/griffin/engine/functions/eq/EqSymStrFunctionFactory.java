@@ -39,6 +39,7 @@ import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class EqSymStrFunctionFactory implements FunctionFactory {
@@ -79,6 +80,7 @@ public class EqSymStrFunctionFactory implements FunctionFactory {
     private Function createHalfConstantFunc(Function constFunc, Function varFunc) {
         CharSequence constValue = constFunc.getStrA(null);
         SymbolFunction func = (SymbolFunction) varFunc;
+        Misc.free(constFunc);
         if (func.getStaticSymbolTable() != null) {
             return new ConstCheckColumnFunc(func, constValue);
         } else {
@@ -184,11 +186,11 @@ public class EqSymStrFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
-            // important to compare A and B strings in case
-            // these are columns of the same record
-            // records have re-usable character sequences
+            // Read the two sides through distinct A/B flyweights. Both may resolve through the
+            // same symbol table, e.g. first(a) = last(a) over a UNION, and a non-static table
+            // (UNION, NOCACHE, ::symbol) reuses one view per flyweight slot.
             final CharSequence a = left.getSymbol(rec);
-            final CharSequence b = right.getStrA(rec);
+            final CharSequence b = right.getStrB(rec);
 
             if (a == null) {
                 return negated != (b == null);

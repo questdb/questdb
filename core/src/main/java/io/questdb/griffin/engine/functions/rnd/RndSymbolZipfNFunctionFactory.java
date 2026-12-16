@@ -36,6 +36,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.std.DoubleList;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
@@ -89,7 +90,9 @@ public class RndSymbolZipfNFunctionFactory implements FunctionFactory {
             throw SqlException.$(argPositions.getQuick(1), "alpha must be positive");
         }
 
-        return new Func(symbolCount, alpha);
+        final Function result = new Func(symbolCount, alpha);
+        Misc.freeObjList(args);
+        return result;
     }
 
     private static final class Func extends SymbolFunction implements Function {
@@ -171,18 +174,39 @@ public class RndSymbolZipfNFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean shouldMemoize() {
+            // Every accessor draws a fresh value, so getInt() and getSymbol() on one row disagree.
+            // A consumer that reads both - an all-symbol UNION resolves the re-symbolised key
+            // against the row's own text - would otherwise see two different values for one row.
+            return true;
+        }
+
+        @Override
+        public boolean supportsKeyValueAccess() {
+            // The dictionary is a fixed list built once per cursor, so getInt() returns an index
+            // and valueOf() resolves it without touching text. A key consumer (QWP egress) should
+            // therefore take the key path and encode each distinct value once, not once per row.
+            return true;
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val("rnd_symbol_zipf(").val(count).val(',').val(alpha).val(')');
         }
 
         @Override
         public CharSequence valueBOf(int key) {
-            return valueOf(key);
+            if (key < 0) {
+                return null;
+            }
+            sinkB.clear();
+            sinkB.put("sym").put(key);
+            return sinkB;
         }
 
         @Override
         public CharSequence valueOf(int symbolKey) {
-            if (symbolKey == -1) {
+            if (symbolKey < 0) {
                 return null;
             }
             sinkA.clear();

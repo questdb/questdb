@@ -31,13 +31,16 @@ import io.questdb.cairo.ColumnVersionReader;
 import io.questdb.cairo.IndexFrameCursor;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.RowCursor;
+import io.questdb.std.DirectBitSet;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Path;
 
 public class IndexFwdNullReader implements IndexReader {
+    private final AllMatchFrameCursor allMatchFrameCursor = new AllMatchFrameCursor();
     private final ObjList<NullCursor> freeCursors = new ObjList<>();
     private long columnTxn;
+    private long operatingThreadId = -1L;
     private long partitionTxn;
 
     public IndexFwdNullReader(long columnTxn, long partitionTxn) {
@@ -48,6 +51,18 @@ public class IndexFwdNullReader implements IndexReader {
     @Override
     public void close() {
         Misc.clear(freeCursors);
+    }
+
+    // The reader stands in for a partition that does not hold the column: every row of it reads as NULL, key 0. Callers
+    // ask only about partitions that hold rows.
+    @Override
+    public int collectDistinctKeys(DirectBitSet foundKeys) {
+        return foundKeys.getAndSet(0) ? 0 : 1;
+    }
+
+    @Override
+    public int collectDistinctKeysInRange(DirectBitSet foundKeys, long rowLo, long rowHi) {
+        return rowLo > rowHi || foundKeys.getAndSet(0) ? 0 : 1;
     }
 
     @Override
@@ -62,20 +77,28 @@ public class IndexFwdNullReader implements IndexReader {
 
     @Override
     public RowCursor getCursor(int key, long minValue, long maxValue) {
+        stampOperatingThread();
         NullCursor c;
         if (freeCursors.size() > 0) {
             c = freeCursors.popLast();
             c.isPooled = false;
         } else {
-            c = new NullCursor(this.freeCursors);
+            c = new NullCursor();
         }
         c.maxValue = key == 0 ? maxValue - minValue + 1 : 0;
         c.value = 0;
         return c;
     }
 
+    public long estimateMatches(int key, long minValue, long maxValue) {
+        return key == 0 && maxValue >= minValue ? maxValue - minValue + 1 : 0;
+    }
+
     @Override
     public IndexFrameCursor getFrameCursor(int key, long minValue, long maxValue) {
+        if (key == 0 && minValue <= maxValue) {
+            return allMatchFrameCursor.reset();
+        }
         return NullIndexFrameCursor.INSTANCE;
     }
 
@@ -132,21 +155,44 @@ public class IndexFwdNullReader implements IndexReader {
         // no-op
     }
 
+    // See AbstractBitmapIndexReader.isOperatingThread(): re-pool the NullCursor
+    // only on the reader's operating thread so the plain freeCursors ObjList
+    // mutation stays serialized with getCursor(). Fail-safe on mismatch.
+    private boolean isOperatingThread() {
+        return operatingThreadId == Thread.currentThread().threadId();
+    }
 
-    private static class NullCursor implements RowCursor {
-        private final ObjList<NullCursor> pool;
+    private void stampOperatingThread() {
+        operatingThreadId = Thread.currentThread().threadId();
+    }
+
+    private static final class AllMatchFrameCursor implements IndexFrameCursor {
+        private boolean ready;
+
+        @Override
+        public IndexFrame nextIndexFrame() {
+            if (ready) {
+                ready = false;
+                return IndexFrame.ALL_MATCH;
+            }
+            return IndexFrame.NULL_INSTANCE;
+        }
+
+        private AllMatchFrameCursor reset() {
+            ready = true;
+            return this;
+        }
+    }
+
+    private class NullCursor implements RowCursor {
         private boolean isPooled;
         private long maxValue;
         private long value;
 
-        NullCursor(ObjList<NullCursor> freeCursors) {
-            this.pool = freeCursors;
-        }
-
         @Override
         public void close() {
-            if (!isPooled && pool.size() < MAX_CACHED_FREE_CURSORS) {
-                pool.add(this);
+            if (!isPooled && isOperatingThread() && freeCursors.size() < MAX_CACHED_FREE_CURSORS) {
+                freeCursors.add(this);
                 isPooled = true;
             }
         }

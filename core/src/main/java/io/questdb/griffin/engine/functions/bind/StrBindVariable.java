@@ -95,6 +95,12 @@ public class StrBindVariable extends StrFunction implements Mutable {
     }
 
     @Override
+    public boolean isStableWithinExecution() {
+        // the bound value is set before execution starts and is immutable while it runs
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return true;
     }
@@ -112,10 +118,10 @@ public class StrBindVariable extends StrFunction implements Mutable {
 
     public void setUuidValue(long lo, long hi) {
         utf16Sink.clear();
-        if (SqlUtil.implicitCastUuidAsStr(lo, hi, utf16Sink)) {
+        isNull = !SqlUtil.implicitCastUuidAsStr(lo, hi, utf16Sink);
+        if (!isNull) {
             utf8Sink.clear();
             Numbers.appendUuid(lo, hi, utf8Sink);
-            isNull = false;
         }
     }
 

@@ -28,6 +28,8 @@ import io.questdb.MessageBus;
 import io.questdb.MessageBusImpl;
 import io.questdb.ServerMain;
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CommitMode;
+import io.questdb.cairo.DurableEpochManifest;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
@@ -37,6 +39,7 @@ import io.questdb.cairo.DefaultLifecycleManager;
 import io.questdb.cairo.LogRecordSinkAdapter;
 import io.questdb.cairo.MetadataCacheReader;
 import io.questdb.cairo.O3PartitionJob;
+import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableReaderMetadata;
@@ -45,6 +48,8 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TimestampDriver;
+import io.questdb.cairo.TxReader;
+import io.questdb.cairo.WriterInvariantChecker;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.sql.BindVariableService;
@@ -54,6 +59,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.StatefulAtom;
 import io.questdb.cairo.view.ViewState;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
@@ -67,6 +73,8 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.PerWorkerLockOwner;
+import io.questdb.griffin.engine.PerWorkerLocks;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.griffin.engine.functions.str.SizePrettyFunctionFactory;
 import io.questdb.griffin.engine.ops.Operation;
@@ -75,12 +83,16 @@ import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.log.LogRecord;
 import io.questdb.mp.WorkerPool;
+import io.questdb.mp.WorkerPoolConfiguration;
+import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.WorkerPoolUtils;
 import io.questdb.network.Net;
 import io.questdb.network.NetworkFacade;
 import io.questdb.network.NetworkFacadeImpl;
 import io.questdb.std.BinarySequence;
+import io.questdb.std.CarrierLocal;
 import io.questdb.std.Chars;
+import io.questdb.std.CpuTopology;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Files;
@@ -99,7 +111,6 @@ import io.questdb.std.ObjObjHashMap;
 import io.questdb.std.Os;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Rnd;
-import io.questdb.std.ThreadLocal;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.DirectUtf8Sink;
@@ -124,6 +135,8 @@ import io.questdb.test.std.TestFilesFacadeImpl;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
+import org.junit.Assume;
+import org.junit.AssumptionViolatedException;
 
 import java.io.BufferedInputStream;
 import java.io.File;
@@ -131,6 +144,10 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadMXBean;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.net.URISyntaxException;
 import java.net.URL;
 import java.nio.file.Paths;
@@ -139,16 +156,25 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Timestamp;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
+import java.util.function.BooleanSupplier;
+import java.util.function.IntConsumer;
 
 import static io.questdb.cairo.TableUtils.*;
 import static io.questdb.test.AbstractTest.CLOSEABLE;
@@ -158,7 +184,19 @@ public final class TestUtils {
     public static final boolean INVALID = true;
     public static final boolean VALID = false;
     private static final Log LOG = LogFactory.getLog(TestUtils.class);
-    private static final ThreadLocal<StringSink> tlSink = new ThreadLocal<>(StringSink::new);
+    private static final long THREAD_JOIN_CLEANUP_TIMEOUT_MILLIS = 1_000;
+    private static final long THREAD_JOIN_TIMEOUT_MILLIS = 20_000;
+    // per nest of classes, the Rnds generateRandom(Log) seeded from the clock or from -Dfuzz.s0
+    // and -Dfuzz.s1 for the code of the nest
+    private static final ConcurrentHashMap<Class<?>, AtomicLong> generatedRandomCounts = new ConcurrentHashMap<>();
+    private static final StackWalker stackWalker = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+    private static final Object threadAllocationLock = new Object();
+    private static final Object threadCpuTimeLock = new Object();
+    private static final CarrierLocal<StringSink> tlSink = new CarrierLocal<>(StringSink::new);
+    private static boolean isThreadAllocationInitiallyEnabled;
+    private static boolean isThreadCpuTimeInitiallyEnabled;
+    private static int threadAllocationScopeCount;
+    private static int threadCpuTimeScopeCount;
 
     private TestUtils() {
     }
@@ -175,13 +213,17 @@ public final class TestUtils {
     }
 
     public static void assertAsciiCompliance(@Nullable Utf8Sequence utf8Sequence) {
-        if (utf8Sequence != null && utf8Sequence.isAscii() && !Utf8s.isAscii(utf8Sequence)) {
-            // isAscii()=true but value is not actually ASCII — this is always wrong.
-            // isAscii()=false is conservatively valid even for ASCII values (e.g. Parquet
-            // VarcharSlice uses column-level metadata and may not know per-value).
-            Utf8StringSink sink = new Utf8StringSink();
-            sink.put("ascii flag set to 'true' for non-ASCII value '").put(utf8Sequence).put("'. ");
-            Assert.fail(sink.toString());
+        if (utf8Sequence != null && utf8Sequence.isAscii()) {
+            for (int i = 0, n = utf8Sequence.size(); i < n; i++) {
+                if (utf8Sequence.byteAt(i) < 0) {
+                    // isAscii()=true but value is not actually ASCII — this is always wrong.
+                    // isAscii()=false is conservatively valid even for ASCII values (e.g. Parquet
+                    // VarcharSlice uses column-level metadata and may not know per-value).
+                    Utf8StringSink sink = new Utf8StringSink();
+                    sink.put("ascii flag set to 'true' for non-ASCII value '").put(utf8Sequence).put("'. ");
+                    Assert.fail(sink.toString());
+                }
+            }
         }
     }
 
@@ -294,6 +336,9 @@ public final class TestUtils {
                 Assert.fail("Actual cursor does not have record at " + rowIndex);
             }
             rowIndex++;
+            // Before a row can be stashed: the stash compares rows as printed, and printing ignores the flag.
+            assertVarcharAsciiCompliance(metadataActual, l);
+            assertVarcharAsciiCompliance(metadataExpected, r);
             if (timestampValue != -1) {
                 // we are or were stashing record with the same timestamp
                 long tsL = l.getTimestamp(timestampIndex);
@@ -705,11 +750,23 @@ public final class TestUtils {
         assertEventually(assertion, 60);
     }
 
+    /**
+     * Runs {@code assertion} until it completes, for up to 30 seconds, retrying the failures
+     * of {@code exceptionTypesToCatch} and of {@link AssertionError}. It leaves the caller's
+     * set as it was.
+     */
     public static void assertEventually(EventualCode assertion, Set<Class<?>> exceptionTypesToCatch) throws Exception {
-        exceptionTypesToCatch.add(AssertionError.class);
-        assertEventually(assertion, 30, exceptionTypesToCatch);
+        final Set<Class<?>> types = new HashSet<>(exceptionTypesToCatch);
+        types.add(AssertionError.class);
+        assertEventually(assertion, 30, types);
     }
 
+    /**
+     * Runs {@code assertion} until it completes, for up to {@code timeoutSeconds}. A failure of
+     * one of {@code exceptionTypesToCatch}, or of a subclass, makes it try again; that includes
+     * errors such as {@link AssertionError} when the caller lists them. Any other failure, and
+     * the last one when the time is up, goes to the caller.
+     */
     public static void assertEventually(EventualCode assertion, int timeoutSeconds, Set<Class<?>> exceptionTypesToCatch) throws Exception {
         long maxSleepingTimeMillis = 1000;
         long nextSleepingTimeMillis = 10;
@@ -719,11 +776,8 @@ public final class TestUtils {
             try {
                 assertion.run();
                 return;
-            } catch (Exception error) {
-                if (!exceptionTypesToCatch.contains(error.getClass())) {
-                    throw error;
-                }
-                if (System.nanoTime() >= deadline) {
+            } catch (Throwable error) {
+                if (!isInstanceOfAny(exceptionTypesToCatch, error) || System.nanoTime() >= deadline) {
                     throw error;
                 }
             }
@@ -817,6 +871,26 @@ public final class TestUtils {
         Assert.fail("SQL statement should have failed");
     }
 
+    /**
+     * Asserts that the factory tree, walked down the base factories, contains an instance of the
+     * expected class. Pinning the factory keeps a test honest: the reduce phase follows from the
+     * factory the optimizer picks, so a query that quietly moved to a different one would still
+     * run, still pass, and cover nothing.
+     */
+    public static void assertFactoryInTree(RecordCursorFactory factory, Class<?> expected) {
+        assertFactoryInTree(factory, expected, null);
+    }
+
+    public static void assertFactoryInTree(RecordCursorFactory factory, Class<?> expected, @Nullable CharSequence context) {
+        for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
+            if (expected.isInstance(f)) {
+                return;
+            }
+        }
+        Assert.fail("expected " + expected.getSimpleName() + " in the factory tree, but top was "
+                + factory.getClass().getSimpleName() + (context != null ? ": " + context : ""));
+    }
+
     public static void assertFileContentsEquals(Path expected, Path actual) throws IOException {
         try (BufferedInputStream expectedStream = new BufferedInputStream(new FileInputStream(expected.toString()));
              BufferedInputStream actualStream = new BufferedInputStream(new FileInputStream(actual.toString()))
@@ -855,13 +929,127 @@ public final class TestUtils {
         }
     }
 
+    public static void assertInterruptedWaitDoesNotSpin(
+            String operation,
+            Runnable wait,
+            @NotNull Object waitBlocker,
+            Runnable release
+    ) throws Exception {
+        assertInterruptedWaitDoesNotSpin(operation, wait, waitBlocker, null, release);
+    }
+
+    public static void assertInterruptedWaitDoesNotSpin(
+            String operation,
+            Runnable wait,
+            @NotNull Object waitBlocker,
+            @Nullable EventualCode waitReady,
+            Runnable release
+    ) throws Exception {
+        assertWaitDoesNotSpin(operation, wait, waitBlocker, waitReady, release, true);
+    }
+
+    public static void assertInterruptedWaitTimesOutWithoutSpin(
+            String operation,
+            long timeoutNanos,
+            BooleanSupplier timedWait,
+            BooleanSupplier releasedWait,
+            Runnable release
+    ) throws Exception {
+        try (ThreadMetricsScope<ThreadMXBean> scope = threadCpuTimeScope()) {
+            assertInterruptedWaitTimesOutWithoutSpin0(
+                    scope.getBean(),
+                    operation,
+                    timeoutNanos,
+                    timedWait,
+                    releasedWait,
+                    release
+            );
+        }
+    }
+
+    // When the runnable throws, LeakCheck.close() still runs and try-with-resources
+    // attaches any leak assertion to the original exception as suppressed (JLS 14.20.3),
+    // so a failing test surfaces failure-path leaks without masking the original error.
     public static void assertMemoryLeak(LeakProneCode runnable) throws Exception {
-        try (LeakCheck ignore = new LeakCheck()) {
-            try {
-                runnable.run();
-            } catch (Throwable e) {
-                ignore.skipChecks();
-                throw e;
+        try (LeakCheck check = new LeakCheck()) {
+            runnable.run();
+        }
+    }
+
+    public static void assertNonInterruptedWaitDoesNotSpin(
+            String operation,
+            Runnable wait,
+            @NotNull Object waitBlocker,
+            Runnable release
+    ) throws Exception {
+        assertWaitDoesNotSpin(operation, wait, waitBlocker, null, release, false);
+    }
+
+    /**
+     * Asserts that the first parallel factory in the tree holds no per-worker slots. Call it once
+     * the cursor is closed, so the frame sequence has been awaited and no worker is inside a locked
+     * section. A reducer that acquires a slot and then throws before entering the try that releases
+     * it leaves the slot held forever: {@link io.questdb.griffin.engine.PerWorkerLocks} has no reset
+     * and the atom belongs to the factory, so every later execution of the same cached factory finds
+     * one slot fewer, until the workers spin for a slot nobody will release.
+     * <p>
+     * An atom that holds no locks at all reports -1 and fails here rather than passing for the wrong
+     * reason.
+     *
+     * @param factory the compiled factory, executed at least once and with its cursor closed
+     * @param context what is being asserted, for the failure message
+     */
+    public static void assertNoSlotLeak(RecordCursorFactory factory, CharSequence context) {
+        Assert.assertEquals(
+                "worker slot leaked: " + context,
+                0,
+                findPerWorkerLocks(factory, context).getAcquiredSlotCount()
+        );
+    }
+
+    /**
+     * Compiles the query once and executes the same factory twice. A worker must acquire a slot
+     * before the owner can reduce, and both executions must report the expected memory breach. Each execution verifies exact slot balance after close; the second also observes that the cached
+     * factory remains reusable after the first failure without depending on a concrete factory class.
+     */
+    public static void assertNoSlotLeakOnBreach(
+            SqlCompiler compiler,
+            SqlExecutionContext ctx,
+            String query
+    ) throws SqlException {
+        try (RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()) {
+            final PerWorkerLocks locks = findPerWorkerLocks(factory, query);
+            for (int i = 0; i < 2; i++) {
+                // A fresh latch per execution, so the acquisition it records is this execution's.
+                // An atom that owns no locks never reaches here, which is what stops a plan that
+                // quietly stopped cloning per-worker state from passing.
+                final CountDownLatch acquired = new CountDownLatch(1);
+                locks.setTestAcquireLatch(acquired);
+                try {
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        //noinspection StatementWithEmptyBody
+                        while (cursor.hasNext()) {
+                            // drain until breach
+                        }
+                        Assert.fail("expected per-query memory breach for: " + query);
+                    } catch (CairoException e) {
+                        Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
+                        assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                    }
+                    assertNoSlotLeak(factory, query);
+                    // The latch is the tally: a worker counts it down as it takes a slot, so a
+                    // latch still standing means no worker ever entered the path under test and the
+                    // zero above would be zero for the wrong reason. It also catches a pool trimmed
+                    // below the work-stealing threshold, where the owner reduces every frame itself
+                    // and no worker ever gets a chance to take a slot.
+                    Assert.assertEquals(
+                            "no worker acquired a slot for: " + query,
+                            0,
+                            acquired.getCount()
+                    );
+                } finally {
+                    locks.setTestAcquireLatch(null);
+                }
             }
         }
     }
@@ -907,6 +1095,97 @@ public final class TestUtils {
             formatted = message + " ";
         }
         Assert.fail(formatted + "Expected sequence <" + sequence + "> to NOT contain term <" + term + "> but it did.");
+    }
+
+    /**
+     * Asserts that {@code configurationClass}, a wrapper around another
+     * {@link WorkerPoolConfiguration}, overrides every method of that interface, so that no
+     * method falls back to the interface default and drops the delegate's value. A method the
+     * class inherits from a superclass counts as an override. {@code isLegacy()} is exempt: its
+     * default derives from {@code getWorkerPoolMode()}.
+     */
+    public static void assertOverridesWorkerPoolConfiguration(Class<? extends WorkerPoolConfiguration> configurationClass) {
+        final ArrayList<String> notOverridden = new ArrayList<>();
+        for (Method method : WorkerPoolConfiguration.class.getMethods()) {
+            if (Modifier.isStatic(method.getModifiers()) || method.getName().equals("isLegacy")) {
+                continue;
+            }
+            final Method resolved;
+            try {
+                resolved = configurationClass.getMethod(method.getName(), method.getParameterTypes());
+            } catch (NoSuchMethodException e) {
+                throw new AssertionError(e);
+            }
+            if (resolved.getDeclaringClass().isInterface()) {
+                notOverridden.add(method.getName());
+            }
+        }
+        notOverridden.sort(null);
+        Assert.assertEquals(
+                configurationClass.getName() + " leaves WorkerPoolConfiguration methods to interface defaults",
+                "[]",
+                notOverridden.toString()
+        );
+    }
+
+    /**
+     * Cross-checks every WAL table's reported physical row count against its designated timestamp
+     * column's actual on-disk file length. {@link TableReader#getPartitionPhysicalRowCount} is pure
+     * {@code _geometry}/{@code _txn} bookkeeping - never itself read back from the files a commit wrote -
+     * so a bug that mis-publishes it (an undergrown commit, a stale carry-forward after a rewrite) leaves
+     * the file the writer actually produced as the only independent witness. The timestamp column is
+     * fixed-width and always present, so its file length in rows is an exact floor: a shorter file than
+     * the row count claims means the claim is wrong. Skips non-WAL and non-partitioned tables, and any
+     * partition already converted to parquet - this bookkeeping only exists on the native, composite
+     * write path, and a parquet partition's native column files are gone by design.
+     */
+    public static void assertPhysicalRowCountsMatchFiles(CairoEngine engine) {
+        final ObjHashSet<TableToken> tableTokens = new ObjHashSet<>();
+        engine.getTableTokens(tableTokens, false);
+        final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+        for (int i = 0, n = tableTokens.size(); i < n; i++) {
+            final TableToken tableToken = tableTokens.get(i);
+            if (!tableToken.isWal()) {
+                continue;
+            }
+            try (TableReader reader = engine.getReader(tableToken)) {
+                if (!PartitionBy.isPartitioned(reader.getPartitionedBy())) {
+                    continue;
+                }
+                final TableReaderMetadata metadata = reader.getMetadata();
+                final int timestampIndex = metadata.getTimestampIndex();
+                if (timestampIndex < 0) {
+                    continue;
+                }
+                final CharSequence columnName = metadata.getColumnName(timestampIndex);
+                final int writerIndex = metadata.getWriterIndex(timestampIndex);
+                for (int p = 0, partitionCount = reader.getPartitionCount(); p < partitionCount; p++) {
+                    if (reader.getTxFile().isPartitionParquet(p)) {
+                        continue;
+                    }
+                    final long physicalRowCount = reader.getPartitionPhysicalRowCount(p);
+                    if (physicalRowCount <= 0) {
+                        continue;
+                    }
+                    final long partitionTimestamp = reader.getTxFile().getPartitionTimestampByIndex(p);
+                    final long partitionNameTxn = reader.getTxFile().getPartitionNameTxn(p);
+                    final long columnNameTxn = reader.getColumnVersionReader().getColumnNameTxn(partitionTimestamp, writerIndex);
+                    final Path path = Path.getThreadLocal(engine.getConfiguration().getDbRoot()).concat(tableToken);
+                    TableUtils.setPathForNativePartition(
+                            path, metadata.getTimestampType(), reader.getPartitionedBy(), partitionTimestamp, partitionNameTxn
+                    );
+                    final long fileSize = ff.length(TableUtils.dFile(path, columnName, columnNameTxn));
+                    final long minBytes = physicalRowCount * Long.BYTES;
+                    Assert.assertTrue(
+                            "physical row count exceeds ts column file size [table=" + tableToken.getTableName() +
+                                    ", partitionIndex=" + p + ", partitionTimestamp=" + partitionTimestamp +
+                                    ", physicalRowCount=" + physicalRowCount + ", minBytes=" + minBytes +
+                                    ", fileSize=" + fileSize + ']',
+                            fileSize >= minBytes
+                    );
+                }
+            }
+        }
     }
 
     public static void assertReader(CharSequence expected, TableReader reader, MutableUtf16Sink sink) {
@@ -986,29 +1265,6 @@ public final class TestUtils {
         }
     }
 
-    public static void assertSql(
-            CairoEngine engine,
-            SqlExecutionContext sqlExecutionContext,
-            CharSequence sql,
-            MutableUtf16Sink sink,
-            CharSequence expected
-    ) throws SqlException {
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            assertSql(compiler, sqlExecutionContext, sql, sink, expected);
-        }
-    }
-
-    public static void assertSql(
-            SqlCompiler compiler,
-            SqlExecutionContext sqlExecutionContext,
-            CharSequence sql,
-            MutableUtf16Sink sink,
-            CharSequence expected
-    ) throws SqlException {
-        printSql(compiler, sqlExecutionContext, sql, sink);
-        assertEquals(expected, sink);
-    }
-
     public static void assertSqlCursors(
             CairoEngine engine,
             SqlExecutionContext sqlExecutionContext,
@@ -1067,20 +1323,9 @@ public final class TestUtils {
                         RecordCursor expectedCursor = factory.getCursor(sqlExecutionContext);
                         RecordCursor actualCursor = factory2.getCursor(sqlExecutionContext)
                 ) {
-                    log.xDebugW().$();
-
-                    LogRecordSinkAdapter recordSinkAdapter = new LogRecordSinkAdapter();
-                    LogRecord record = log.xDebugW().$("java.lang.AssertionError: expected:<");
-                    CursorPrinter.printHeader(factory.getMetadata(), recordSinkAdapter.of(record));
-                    record.$();
-                    CursorPrinter.println(expectedCursor, factory.getMetadata(), false, log);
-
-                    record = log.xDebugW().$("> but was:<");
-                    CursorPrinter.printHeader(factory2.getMetadata(), recordSinkAdapter.of(record));
-                    record.$();
-
-                    CursorPrinter.println(actualCursor, factory2.getMetadata(), false, log);
-                    log.xDebugW().$(">").$();
+                    logCursors(log, expectedCursor, factory.getMetadata(), actualCursor, factory2.getMetadata());
+                } catch (Throwable th) {
+                    e.addSuppressed(th);
                 }
                 throw e;
             }
@@ -1116,20 +1361,9 @@ public final class TestUtils {
                                 RecordCursor expectedCursor = factory.getCursor(node.getSqlExecutionContext());
                                 RecordCursor actualCursor = factory2.getCursor(dbNode.getSqlExecutionContext())
                         ) {
-                            log.xDebugW().$();
-
-                            LogRecordSinkAdapter recordSinkAdapter = new LogRecordSinkAdapter();
-                            LogRecord record = log.xDebugW().$("java.lang.AssertionError: expected:<");
-                            CursorPrinter.printHeader(factory.getMetadata(), recordSinkAdapter.of(record));
-                            record.$();
-                            CursorPrinter.println(expectedCursor, factory.getMetadata(), false, log);
-
-                            record = log.xDebugW().$("> but was:<");
-                            CursorPrinter.printHeader(factory2.getMetadata(), recordSinkAdapter.of(record));
-                            record.$();
-
-                            CursorPrinter.println(actualCursor, factory2.getMetadata(), false, log);
-                            log.xDebugW().$(">").$();
+                            logCursors(log, expectedCursor, factory.getMetadata(), actualCursor, factory2.getMetadata());
+                        } catch (Throwable th) {
+                            e.addSuppressed(th);
                         }
                         throw e;
                     }
@@ -1149,6 +1383,15 @@ public final class TestUtils {
         assertEquals(expected, sink);
     }
 
+    // A VARCHAR value flagged ASCII must be ASCII.
+    public static void assertVarcharAsciiCompliance(RecordMetadata metadata, Record record) {
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            if (metadata.getColumnType(i) == ColumnType.VARCHAR) {
+                assertAsciiCompliance(record.getVarcharA(i));
+            }
+        }
+    }
+
     public static void assertViewState(boolean expectedInvalid, ViewState viewState) {
         assertNotNull(viewState);
         try {
@@ -1157,6 +1400,21 @@ public final class TestUtils {
         } finally {
             viewState.unlockAfterRead();
         }
+    }
+
+    /**
+     * Skips the calling test unless {@link #runOnOneCpu(LeakProneCode)} lowers the CPU count a
+     * thread sees from at least {@code minCpuCount} to 1. Thread CPU sets apply on Linux only, and
+     * both the calling thread's CPU set and the JVM's CPU count must hold {@code minCpuCount} CPUs:
+     * a CPU quota caps the JVM's count below the CPU set.
+     */
+    public static void assumeRestrictableToOneCpu(int minCpuCount) throws IOException {
+        Assume.assumeTrue("thread CPU sets apply on Linux only", Os.isLinux());
+        Assume.assumeTrue("needs at least " + minCpuCount + " allowed CPUs", getThreadAllowedCpus().length >= minCpuCount);
+        Assume.assumeTrue(
+                "needs a JVM CPU count of at least " + minCpuCount,
+                Runtime.getRuntime().availableProcessors() >= minCpuCount
+        );
     }
 
     public static void await(CyclicBarrier barrier) {
@@ -1249,6 +1507,26 @@ public final class TestUtils {
                 while ((len = stream.read(buffer)) > 0) {
                     fos.write(buffer, 0, len);
                 }
+            }
+        }
+    }
+
+    /**
+     * Copies the section of {@code fileName} ({@code _txn}, {@code _cv} or {@code _meta}) saved in a table's
+     * save point generation into the file {@code dst}, which the file readers can load.
+     */
+    public static void copySavePointSection(FilesFacade ff, CharSequence dbRoot, TableToken tt, int generation, String fileName, LPSZ dst) {
+        try (Path p = new Path()) {
+            final long[] section = savePointSection(ff, p, dbRoot, tt, generation, fileName);
+            final long srcFd = ff.openRO(p.$());
+            final long dstFd = ff.openRW(dst, CairoConfiguration.O_NONE);
+            try {
+                Assert.assertTrue("must open " + p + " and " + dst, srcFd > -1 && dstFd > -1);
+                Assert.assertTrue(ff.truncate(dstFd, 0));
+                Assert.assertEquals(section[1], ff.copyData(srcFd, dstFd, section[0], 0, section[1]));
+            } finally {
+                ff.close(dstFd);
+                ff.close(srcFd);
             }
         }
     }
@@ -1466,10 +1744,28 @@ public final class TestUtils {
         }
         path.of(engine.getConfiguration().getDbRoot()).concat(token);
         TableUtils.createTable(engine.getConfiguration(), memory, engine.getTelemetry(), path, structure, ColumnType.VERSION, tableId, token.getDirName());
-        engine.registerTableToken(token);
+        // Publish the generation-zero epoch anchor, as CairoEngine's create path does before it registers
+        // the sequencer. Otherwise only TableWriter writes the anchor, so a table built here and never written
+        // to has none, and RecoveryCoordinator refuses to fall back to live state for an adaptive table without
+        // a save point: the whole engine fails on the next startup, not just that table.
+        if (structure.isWalEnabled() && !structure.isView()) {
+            final CairoConfiguration configuration = engine.getConfiguration();
+            if (configuration.getCommitMode() == CommitMode.ADAPTIVE) {
+                final int timestampIndex = structure.getTimestampIndex();
+                final int timestampType = timestampIndex < 0 ? ColumnType.TIMESTAMP : structure.getColumnType(timestampIndex);
+                DurableEpochManifest.publishInitial(
+                        configuration,
+                        token,
+                        timestampType,
+                        structure.getPartitionBy()
+                );
+            }
+        }
         if (structure.isWalEnabled()) {
             engine.getTableSequencerAPI().registerTable(tableId, structure, token);
         }
+        // Last, as in CairoEngine: once the name resolves, the WAL apply job can open the table and its sequencer.
+        engine.registerTableToken(token);
         return token;
     }
 
@@ -1517,9 +1813,12 @@ public final class TestUtils {
     }
 
     public static void drainWalQueue(CairoEngine engine) {
-        try (final ApplyWal2TableJob walApplyJob = new ApplyWal2TableJob(engine, 0)) {
+        try (
+                final ApplyWal2TableJob walApplyJob = new ApplyWal2TableJob(engine, 0);
+                final CheckWalTransactionsJob checkWalTransactionsJob = new CheckWalTransactionsJob(engine)
+        ) {
             walApplyJob.drain(0);
-            new CheckWalTransactionsJob(engine).run(0);
+            checkWalTransactionsJob.run();
             // run once again as there might be notifications to handle now
             walApplyJob.drain(0);
         }
@@ -1576,7 +1875,7 @@ public final class TestUtils {
                 runnable.run(engine, compiler, sqlExecutionContext);
             } finally {
                 if (pool != null) {
-                    pool.halt();
+                    pool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
                 }
             }
             Assert.assertEquals(0, engine.getBusyWriterCount());
@@ -1602,9 +1901,56 @@ public final class TestUtils {
         }
     }
 
+    /**
+     * Returns the first atom found walking down the factory tree, failing when there is none.
+     */
+    public static StatefulAtom findAtom(RecordCursorFactory factory, CharSequence context) {
+        StatefulAtom atom = null;
+        for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
+            atom = f.getAtom();
+            if (atom != null) {
+                break;
+            }
+        }
+        Assert.assertNotNull(
+                "no parallel factory with an atom in the tree, top was " + factory.getClass().getSimpleName() + ": " + context,
+                atom
+        );
+        return atom;
+    }
+
+    /**
+     * Returns the per-worker locks of the first atom in the factory tree, failing when the atom
+     * guards no per-worker state. An atom that holds no locks can neither take a slot nor leak one,
+     * so asserting slot balance against it would pass for the wrong reason.
+     */
+    public static PerWorkerLocks findPerWorkerLocks(RecordCursorFactory factory, CharSequence context) {
+        final StatefulAtom atom = findAtom(factory, context);
+        Assert.assertTrue(
+                atom.getClass().getSimpleName() + " owns no per-worker locks, so this query cannot"
+                        + " exercise the slot-leak path: " + context,
+                atom instanceof PerWorkerLockOwner
+        );
+        final PerWorkerLocks locks = ((PerWorkerLockOwner) atom).getPerWorkerLocks();
+        Assert.assertNotNull(
+                atom.getClass().getSimpleName() + " built no per-worker locks, so this query cannot"
+                        + " exercise the slot-leak path: " + context,
+                locks
+        );
+        return locks;
+    }
+
     @NotNull
     public static Rnd generateRandom(Log log) {
-        return generateRandom(log, System.nanoTime(), System.currentTimeMillis());
+        // only the clock readings go through mixSeed(): -Dfuzz.s0 and -Dfuzz.s1, set to the printed seeds,
+        // reproduce the run
+        final Rnd rnd = generateRandom(
+                log,
+                seedOf("fuzz.s0", mixSeed(System.nanoTime())),
+                seedOf("fuzz.s1", mixSeed(System.currentTimeMillis()))
+        );
+        generatedRandomCounts.computeIfAbsent(stackWalker.getCallerClass().getNestHost(), _ -> new AtomicLong()).incrementAndGet();
+        return rnd;
     }
 
     @NotNull
@@ -1623,6 +1969,19 @@ public final class TestUtils {
 
     public static String getCsvRoot() {
         return getTestResourcePath("/csv");
+    }
+
+    /**
+     * Returns how many Rnds {@link #generateRandom(Log)} has seeded in this JVM for the code of the
+     * nest of {@code cls}: its top-level class and every class nested in that one. Each of them
+     * logs seeds of its own, which {@code -Dfuzz.s0} and {@code -Dfuzz.s1} replace with one pair
+     * for all, so a test that must replay from the one pair it logged checks that its code seeded
+     * no other Rnd. {@link #generateRandom(Log, long, long)} takes its seeds from the caller and
+     * does not count.
+     */
+    public static long getGeneratedRandomCount(Class<?> cls) {
+        final AtomicLong count = generatedRandomCounts.get(cls.getNestHost());
+        return count != null ? count.get() : 0;
     }
 
     public static int getJavaVersion() {
@@ -1713,12 +2072,28 @@ public final class TestUtils {
         }
     }
 
+    /**
+     * The CPUs the calling thread may run on, from {@code /proc/thread-self/status}. Linux only.
+     */
+    public static int[] getThreadAllowedCpus() throws IOException {
+        for (String line : java.nio.file.Files.readAllLines(Paths.get("/proc/thread-self/status"))) {
+            if (line.startsWith("Cpus_allowed_list:")) {
+                return CpuTopology.parseCpuList(line.substring("Cpus_allowed_list:".length()));
+            }
+        }
+        throw new AssertionError("no Cpus_allowed_list in /proc/thread-self/status");
+    }
+
     public static TestTimestampType getTimestampType() {
         return getTimestampType(generateRandom(LOG));
     }
 
     public static TestTimestampType getTimestampType(Rnd rnd) {
         return rnd.nextBoolean() ? TestTimestampType.MICRO : TestTimestampType.NANO;
+    }
+
+    public static WorkerPoolMode getWorkerPoolMode(Rnd rnd) {
+        return rnd.nextBoolean() ? WorkerPoolMode.FIBER_HOST : WorkerPoolMode.LEGACY;
     }
 
     public static TableWriter getWriter(CairoEngine engine, CharSequence tableName) {
@@ -1840,6 +2215,66 @@ public final class TestUtils {
 
     public static boolean isWal(Rnd rnd) {
         return rnd.nextInt(100) < 80;
+    }
+
+    /**
+     * Loads a second copy of {@link SqlException} with assertions disabled for it, so that
+     * {@code position()} returns the carrier-local flyweight instead of the fresh instance its
+     * {@code assert} allocates under {@code -ea}. Only that class is defined here; everything it
+     * refers to still comes from the parent loader.
+     */
+    public static Class<?> loadSqlExceptionWithAssertionsDisabled() throws Exception {
+        final String className = SqlException.class.getName();
+        final byte[] bytes;
+        try (InputStream is = SqlException.class.getResourceAsStream("SqlException.class")) {
+            Assert.assertNotNull("SqlException.class must be readable as a resource", is);
+            bytes = is.readAllBytes();
+        }
+        final ClassLoader loader = new ClassLoader(SqlException.class.getClassLoader()) {
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                if (!className.equals(name)) {
+                    return super.loadClass(name, resolve);
+                }
+                Class<?> loaded = findLoadedClass(name);
+                if (loaded == null) {
+                    loaded = defineClass(name, bytes, 0, bytes.length);
+                }
+                if (resolve) {
+                    resolveClass(loaded);
+                }
+                return loaded;
+            }
+        };
+        loader.setClassAssertionStatus(className, false);
+        return loader.loadClass(className);
+    }
+
+    /**
+     * Logs the cursors of a failed comparison at DEBUG level, from where they are. The caller adds whatever this
+     * throws to its assertion as suppressed, so that a failure to read or log the rows cannot replace the assertion.
+     */
+    public static void logCursors(
+            Log log,
+            RecordCursor expectedCursor,
+            RecordMetadata expectedMetadata,
+            RecordCursor actualCursor,
+            RecordMetadata actualMetadata
+    ) {
+        log.xDebugW().$();
+
+        LogRecordSinkAdapter recordSinkAdapter = new LogRecordSinkAdapter();
+        LogRecord record = log.xDebugW().$("java.lang.AssertionError: expected:<");
+        CursorPrinter.printHeader(expectedMetadata, recordSinkAdapter.of(record));
+        record.$();
+        CursorPrinter.println(expectedCursor, expectedMetadata, false, log);
+
+        record = log.xDebugW().$("> but was:<");
+        CursorPrinter.printHeader(actualMetadata, recordSinkAdapter.of(record));
+        record.$();
+
+        CursorPrinter.println(actualCursor, actualMetadata, false, log);
+        log.xDebugW().$(">").$();
     }
 
     public static int maxDayOfMonth(int month) {
@@ -2012,6 +2447,37 @@ public final class TestUtils {
         return sink.toString();
     }
 
+    /**
+     * Reads the {@code seqTxn} stamped into the footer of the {@code _pm}
+     * snapshot identified by {@code parquetFileSize} (the MVCC version token
+     * from {@code _txn} field 3), opening and mapping the file for the
+     * duration of the call. Returns {@code -1} when the file is missing or
+     * unreadable, when no footer in the chain matches {@code parquetFileSize},
+     * or when the matched footer carries no {@code seqTxn}.
+     */
+    public static long readSeqTxnForVersion(FilesFacade ff, LPSZ path, long parquetFileSize) {
+        final ParquetMetaFileReader reader = new ParquetMetaFileReader();
+        long addr = 0;
+        long size = 0;
+        try {
+            addr = ParquetMetaFileReader.openAndMapRO(ff, path, reader);
+            if (addr == 0) {
+                return -1;
+            }
+            // Capture the mapping size before clear() zeros it; needed for munmap.
+            size = reader.getFileSize();
+            if (!reader.resolveFooter(parquetFileSize)) {
+                return -1;
+            }
+            return reader.getResolvedSeqTxn();
+        } finally {
+            reader.clear();
+            if (addr != 0) {
+                ff.munmap(addr, size, MemoryTag.MMAP_PARQUET_METADATA_READER);
+            }
+        }
+    }
+
     public static String readStringFromFile(File file) {
         try {
             try (FileInputStream fis = new FileInputStream(file)) {
@@ -2044,10 +2510,21 @@ public final class TestUtils {
             path.of(root);
             FilesFacade ff = TestFilesFacadeImpl.INSTANCE;
             path.slash();
-            if (ff.exists(path.$()) && !Files.rmdir(path, true)) {
-                StringSink dir = new StringSink();
-                dir.put(path.$());
-                Assert.fail("Test dir " + dir + " cleanup error: " + Os.errno());
+            // Eager deletion (haltOnFail=false): some tests intentionally leave background worker threads
+            // running into teardown -- e.g. BackupTest.testBackupShutdownTimeout forces a backup-shutdown
+            // timeout that abandons its native upload/compression threads, "relying on process shutdown". Those
+            // threads race this cleanup and delete tree entries concurrently. haltOnFail=true aborts on the
+            // first already-gone entry (a benign "does not exist", errno 2/3 on Windows) and leaves the rest of
+            // the tree behind; eager mode keeps deleting and only fails if the root cannot ultimately be emptied.
+            if (ff.exists(path.$()) && !Files.rmdir(path, false)) {
+                final int errno = Os.errno();
+                // The racing deleter may have removed the root from under us -- treat "does not exist" as success.
+                // A genuine leak (an open file handle) instead leaves the root non-empty and still surfaces here.
+                if (errno != CairoException.ERRNO_FILE_DOES_NOT_EXIST && errno != CairoException.ERRNO_FILE_DOES_NOT_EXIST_WIN) {
+                    StringSink dir = new StringSink();
+                    dir.put(path.$());
+                    Assert.fail("Test dir " + dir + " cleanup error: " + errno);
+                }
             }
 
             path.parent().concat(RESTORE_FROM_CHECKPOINT_TRIGGER_FILE_NAME);
@@ -2077,6 +2554,7 @@ public final class TestUtils {
             StringSink sink
     ) {
         ObjObjHashMap<String, Long> sizes = findPartitionSizes(root, tableName, engine, sink);
+        ObjObjHashMap<String, Long> seqTxns = findPartitionSeqTxns(root, tableName, engine);
         String[] lines = expected.split("\n");
         sink.clear();
         sink.put(lines[0]).put('\n');
@@ -2089,9 +2567,28 @@ public final class TestUtils {
             SizePrettyFunctionFactory.toSizePretty(auxSink, size);
             line = line.replaceAll("SIZE", String.valueOf(size));
             line = line.replaceAll("HUMAN", auxSink.toString());
+            // no seqTxn (non-WAL/legacy native, or a detached/attachable row absent from the
+            // live _txn) renders null; only a real stamp (> 0) shows a number.
+            Long st = seqTxns.get(nameColumn);
+            line = line.replaceAll("SEQTXN", st != null && st > 0 ? String.valueOf(st) : "null");
             sink.put(line).put('\n');
         }
         return sink.toString();
+    }
+
+    /**
+     * Rethrows the first worker failure collected by {@link #runConcurrently}, preserving its message and
+     * stack trace.
+     * <p>
+     * Exposed for the shape {@code runConcurrently} cannot express: readers that spin until told to stop while
+     * the calling thread drives a disturbance. Collect into an {@link AtomicReference} with
+     * {@code compareAndSet(null, th)}, join the workers with {@link #joinThreads}, then call this.
+     */
+    public static void rethrowFirst(AtomicReference<Throwable> firstError) {
+        final Throwable error = firstError.get();
+        if (error != null) {
+            throw new AssertionError("a worker thread failed: " + error, error);
+        }
     }
 
     // Useful for debugging
@@ -2105,9 +2602,186 @@ public final class TestUtils {
         return new String(sb);
     }
 
+    /**
+     * Runs {@code worker} on {@code threadCount} threads released together by a barrier, joins them, and
+     * rethrows the first failure any of them hit. Workers use ordinary JUnit assertions.
+     * <p>
+     * The rethrow is the point. An AssertionError thrown on a spawned thread is otherwise swallowed, and
+     * counting failures instead reports them as "expected:&lt;0&gt; but was:&lt;3&gt;" -- no message, no stack
+     * trace, no failing value.
+     */
+    public static void runConcurrently(int threadCount, IntConsumer worker) throws Exception {
+        final CyclicBarrier barrier = new CyclicBarrier(threadCount);
+        final AtomicReference<Throwable> firstError = new AtomicReference<>();
+        final Thread[] threads = new Thread[threadCount];
+        for (int t = 0; t < threadCount; t++) {
+            final int index = t;
+            final Thread thread = new Thread(() -> {
+                try {
+                    barrier.await();
+                    worker.accept(index);
+                } catch (Throwable th) {
+                    firstError.compareAndSet(null, th);
+                }
+            }, "concurrent-test-worker-" + t);
+            thread.setDaemon(true);
+            threads[t] = thread;
+            thread.start();
+        }
+        joinThreads(threads);
+        rethrowFirst(firstError);
+    }
+
+    /**
+     * Runs {@code code} on a new thread restricted to the first CPU the calling thread may use, once
+     * {@link Runtime#availableProcessors()} reports that single CPU to it, the way a worker of a
+     * network pool split by CPU socket runs on its socket's CPUs. A failure on that thread fails the
+     * calling test through {@link #rethrowFirst(AtomicReference)}. Linux only.
+     */
+    public static void runOnOneCpu(LeakProneCode code) throws Exception {
+        final int cpu = getThreadAllowedCpus()[0];
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+        final Thread thread = new Thread(() -> {
+            try {
+                Assert.assertEquals(0, Os.setCurrentThreadCpus(new int[]{cpu}));
+                // in a container, the JVM caches the CPU count across threads for a few milliseconds
+                final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                int cpuCount;
+                while ((cpuCount = Runtime.getRuntime().availableProcessors()) != 1 && System.nanoTime() < deadline) {
+                    Os.pause();
+                }
+                Assert.assertEquals("the restricted thread sees only its own CPU", 1, cpuCount);
+                code.run();
+            } catch (Throwable th) {
+                failure.set(th);
+            }
+        });
+        thread.start();
+        thread.join();
+        rethrowFirst(failure);
+    }
+
+    /**
+     * Joins all workers against one bounded deadline. Workers still alive at the deadline are interrupted and
+     * given a short bounded cleanup window before the method fails.
+     */
+    public static void joinThreads(Thread... threads) throws InterruptedException {
+        joinThreads(THREAD_JOIN_TIMEOUT_MILLIS, threads);
+    }
+
+    static void joinThreads(long timeoutMillis, Thread... threads) throws InterruptedException {
+        final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        boolean timedOut = false;
+        try {
+            for (int i = 0, n = threads.length; i < n; i++) {
+                final Thread thread = threads[i];
+                final long remainingNanos = deadline - System.nanoTime();
+                if (thread.isAlive() && remainingNanos > 0) {
+                    joinNanos(thread, remainingNanos);
+                }
+                timedOut |= thread.isAlive();
+            }
+        } finally {
+            for (int i = 0, n = threads.length; i < n; i++) {
+                final Thread thread = threads[i];
+                if (thread.isAlive()) {
+                    thread.interrupt();
+                }
+            }
+
+            final long cleanupDeadline = System.nanoTime()
+                    + TimeUnit.MILLISECONDS.toNanos(THREAD_JOIN_CLEANUP_TIMEOUT_MILLIS);
+            for (int i = 0, n = threads.length; i < n; i++) {
+                final Thread thread = threads[i];
+                final long remainingNanos = cleanupDeadline - System.nanoTime();
+                if (thread.isAlive() && remainingNanos > 0) {
+                    joinNanos(thread, remainingNanos);
+                }
+            }
+        }
+
+        for (int i = 0, n = threads.length; i < n; i++) {
+            final Thread thread = threads[i];
+            Assert.assertFalse("worker thread did not terminate after interruption: " + thread.getName(), thread.isAlive());
+        }
+        Assert.assertFalse("worker threads did not finish within " + timeoutMillis + "ms", timedOut);
+    }
+
+    private static void joinNanos(Thread thread, long timeoutNanos) throws InterruptedException {
+        final long timeoutMillis = TimeUnit.NANOSECONDS.toMillis(timeoutNanos);
+        final int remainderNanos = (int) (timeoutNanos - TimeUnit.MILLISECONDS.toNanos(timeoutMillis));
+        thread.join(timeoutMillis, remainderNanos);
+    }
+
+    /**
+     * Points {@code p} at a table's save point file for {@code generation} and returns the offset and length of
+     * the section that holds {@code fileName} ({@code _txn}, {@code _cv} or {@code _meta}): the sections follow
+     * the header in that order, and the header records their sizes at 48, 64 and 80.
+     */
+    public static long[] savePointSection(FilesFacade ff, Path p, CharSequence dbRoot, TableToken tt, int generation, String fileName) {
+        p.of(dbRoot).concat(tt).concat(DurableEpochManifest.FILE_NAME).put('.').put(generation);
+        final long fd = ff.openRO(p.$());
+        Assert.assertTrue("must open " + p, fd > -1);
+        final long txnSize = ff.readNonNegativeLong(fd, 48);
+        final long cvSize = ff.readNonNegativeLong(fd, 64);
+        final long metaSize = ff.readNonNegativeLong(fd, 80);
+        ff.close(fd);
+        final long header = DurableEpochManifest.FILE_SIZE;
+        return switch (fileName) {
+            case TableUtils.TXN_FILE_NAME -> new long[]{header, txnSize};
+            case TableUtils.COLUMN_VERSION_FILE_NAME -> new long[]{header + txnSize, cvSize};
+            case TableUtils.META_FILE_NAME -> new long[]{header + txnSize + cvSize, metaSize};
+            default -> throw new IllegalArgumentException(fileName);
+        };
+    }
+
     public static void setupWorkerPool(WorkerPool workerPool, CairoEngine cairoEngine) throws SqlException {
-        WorkerPoolUtils.setupQueryJobs(workerPool, cairoEngine);
+        WorkerPoolUtils.setupQueryJobs(workerPool, cairoEngine, true);
         WorkerPoolUtils.setupWriterJobs(workerPool, cairoEngine);
+    }
+
+    /**
+     * Enables the JVM-wide thread-allocation counter, or skips the calling test when
+     * the JVM does not support it. Closing the returned scope restores the setting
+     * that the first overlapping scope observed.
+     */
+    public static ThreadMetricsScope<com.sun.management.ThreadMXBean> threadAllocationScope() {
+        if (!(ManagementFactory.getThreadMXBean() instanceof com.sun.management.ThreadMXBean bean)) {
+            throw new AssumptionViolatedException("thread allocation measurement not supported");
+        }
+        Assume.assumeTrue("thread allocation measurement not supported", bean.isThreadAllocatedMemorySupported());
+        synchronized (threadAllocationLock) {
+            if (threadAllocationScopeCount == 0) {
+                isThreadAllocationInitiallyEnabled = bean.isThreadAllocatedMemoryEnabled();
+                if (!isThreadAllocationInitiallyEnabled) {
+                    bean.setThreadAllocatedMemoryEnabled(true);
+                }
+            }
+            Assume.assumeTrue("thread allocation measurement not enabled", bean.isThreadAllocatedMemoryEnabled());
+            threadAllocationScopeCount++;
+        }
+        return new ThreadMetricsScope<>(bean, () -> releaseThreadAllocationScope(bean));
+    }
+
+    /**
+     * Enables the JVM-wide thread CPU-time counter, or skips the calling test when
+     * the JVM does not support it. Closing the returned scope restores the setting
+     * that the first overlapping scope observed.
+     */
+    public static ThreadMetricsScope<ThreadMXBean> threadCpuTimeScope() {
+        ThreadMXBean bean = ManagementFactory.getThreadMXBean();
+        Assume.assumeTrue("current thread CPU time measurement not supported", bean.isCurrentThreadCpuTimeSupported());
+        synchronized (threadCpuTimeLock) {
+            if (threadCpuTimeScopeCount == 0) {
+                isThreadCpuTimeInitiallyEnabled = bean.isThreadCpuTimeEnabled();
+                if (!isThreadCpuTimeInitiallyEnabled) {
+                    bean.setThreadCpuTimeEnabled(true);
+                }
+            }
+            Assume.assumeTrue("thread CPU time measurement not enabled", bean.isThreadCpuTimeEnabled());
+            threadCpuTimeScopeCount++;
+        }
+        return new ThreadMetricsScope<>(bean, () -> releaseThreadCpuTimeScope(bean));
     }
 
     public static long toMemory(CharSequence sequence) {
@@ -2367,11 +3041,94 @@ public final class TestUtils {
         }
     }
 
+    private static void assertInterruptedWaitTimesOutWithoutSpin0(
+            ThreadMXBean bean,
+            String operation,
+            long timeoutNanos,
+            BooleanSupplier timedWait,
+            BooleanSupplier releasedWait,
+            Runnable release
+    ) throws Exception {
+        // Resolve Os native and FFM bindings before the measured thread starts.
+        Os.sleep(1);
+
+        final AtomicLong cpuNanos = new AtomicLong(-1);
+        final AtomicLong elapsedNanos = new AtomicLong(-1);
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+        final AtomicBoolean hasCompletedAfterRelease = new AtomicBoolean();
+        final AtomicBoolean hasTimedOut = new AtomicBoolean();
+        final AtomicBoolean isInterruptedAfter = new AtomicBoolean();
+        final AtomicBoolean isInterruptedAfterTimeout = new AtomicBoolean();
+        final CountDownLatch timeoutComplete = new CountDownLatch(1);
+        final Thread waiter = new Thread(() -> {
+            try {
+                Thread.currentThread().interrupt();
+                final long cpuBefore = bean.getCurrentThreadCpuTime();
+                final long startNanos = System.nanoTime();
+                Assert.assertTrue("CPU time measurement is disabled", cpuBefore >= 0);
+                hasTimedOut.set(!timedWait.getAsBoolean());
+                elapsedNanos.set(System.nanoTime() - startNanos);
+                final long cpuAfter = bean.getCurrentThreadCpuTime();
+                Assert.assertTrue("CPU time moved backwards", cpuAfter >= cpuBefore);
+                cpuNanos.set(cpuAfter - cpuBefore);
+                isInterruptedAfterTimeout.set(Thread.currentThread().isInterrupted());
+                timeoutComplete.countDown();
+                hasCompletedAfterRelease.set(releasedWait.getAsBoolean());
+            } catch (Throwable th) {
+                failure.set(th);
+                timeoutComplete.countDown();
+            } finally {
+                isInterruptedAfter.set(Thread.currentThread().isInterrupted());
+            }
+        }, "interrupted-timed-waiter");
+        waiter.setDaemon(true);
+        waiter.start();
+
+        final boolean isTimeoutComplete;
+        try {
+            isTimeoutComplete = timeoutComplete.await(10, TimeUnit.SECONDS);
+        } finally {
+            try {
+                release.run();
+            } finally {
+                LockSupport.unpark(waiter);
+                waiter.join(TimeUnit.SECONDS.toMillis(10));
+            }
+        }
+
+        if (failure.get() != null) {
+            throw new AssertionError(operation + " waiter failed", failure.get());
+        }
+        Assert.assertTrue(operation + " timeout did not complete", isTimeoutComplete);
+        Assert.assertFalse(operation + " waiter did not stop", waiter.isAlive());
+        Assert.assertTrue(operation + " did not time out", hasTimedOut.get());
+        Assert.assertTrue(operation + " did not complete after release", hasCompletedAfterRelease.get());
+        Assert.assertTrue(operation + " did not restore the interrupt flag on timeout", isInterruptedAfterTimeout.get());
+        Assert.assertTrue(operation + " did not preserve the interrupt flag", isInterruptedAfter.get());
+        Assert.assertTrue(
+                operation + " returned after " + elapsedNanos.get() + "ns, before the " + timeoutNanos + "ns timeout",
+                elapsedNanos.get() >= timeoutNanos
+        );
+        Assert.assertTrue(operation + " CPU time was not recorded", cpuNanos.get() >= 0);
+        Assert.assertTrue(
+                operation + " burned " + cpuNanos.get() + "ns of CPU time",
+                cpuNanos.get() < TimeUnit.MILLISECONDS.toNanos(100)
+        );
+    }
+
     private static void assertStringEquals(
             RecordMetadata metaL, RecordMetadata metaR, Record lr, Record rr, boolean genericStringMatch, int col
     ) {
         int colTypeL = metaL.getColumnType(col);
         int colTypeR = metaR.getColumnType(col);
+        // Two values of equal bytes compare equal whatever their ASCII flags say, and a wrong flag
+        // makes string functions return wrong results.
+        if (colTypeL == ColumnType.VARCHAR) {
+            assertAsciiCompliance(lr.getVarcharA(col));
+        }
+        if (colTypeR == ColumnType.VARCHAR) {
+            assertAsciiCompliance(rr.getVarcharA(col));
+        }
         if (genericStringMatch && colTypeL != colTypeR) {
             if (colTypeL != ColumnType.VARCHAR && colTypeR != ColumnType.VARCHAR) {
                 CharSequence left = readAsCharSequence(colTypeL, lr, col);
@@ -2410,6 +3167,110 @@ public final class TestUtils {
         }
     }
 
+    private static void assertWaitDoesNotSpin(
+            String operation,
+            Runnable wait,
+            @NotNull Object waitBlocker,
+            @Nullable EventualCode waitReady,
+            Runnable release,
+            boolean isInitiallyInterrupted
+    ) throws Exception {
+        try (ThreadMetricsScope<ThreadMXBean> scope = threadCpuTimeScope()) {
+            assertWaitDoesNotSpin0(
+                    scope.getBean(),
+                    operation,
+                    wait,
+                    waitBlocker,
+                    waitReady,
+                    release,
+                    isInitiallyInterrupted
+            );
+        }
+    }
+
+    private static void assertWaitDoesNotSpin0(
+            ThreadMXBean bean,
+            String operation,
+            Runnable wait,
+            @NotNull Object waitBlocker,
+            @Nullable EventualCode waitReady,
+            Runnable release,
+            boolean isInitiallyInterrupted
+    ) throws Exception {
+        // Resolve Os native and FFM bindings before the measured thread starts.
+        Os.sleep(1);
+
+        final AtomicLong cpuNanos = new AtomicLong(-1);
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+        final AtomicBoolean isInterruptedAfter = new AtomicBoolean();
+        final AtomicBoolean isWaitComplete = new AtomicBoolean();
+        final CountDownLatch waiterStarted = new CountDownLatch(1);
+        final Thread waiter = new Thread(() -> {
+            if (isInitiallyInterrupted) {
+                Thread.currentThread().interrupt();
+            }
+            final long cpuBefore = bean.getCurrentThreadCpuTime();
+            waiterStarted.countDown();
+            try {
+                Assert.assertTrue("CPU time measurement is disabled", cpuBefore >= 0);
+                wait.run();
+                isWaitComplete.set(true);
+                final long cpuAfter = bean.getCurrentThreadCpuTime();
+                Assert.assertTrue("CPU time moved backwards", cpuAfter >= cpuBefore);
+                cpuNanos.set(cpuAfter - cpuBefore);
+            } catch (Throwable th) {
+                failure.set(th);
+            } finally {
+                isInterruptedAfter.set(Thread.currentThread().isInterrupted());
+            }
+        }, "waiter");
+        waiter.setDaemon(true);
+        waiter.start();
+
+        try {
+            Assert.assertTrue(
+                    operation + " waiter did not start",
+                    waiterStarted.await(10, TimeUnit.SECONDS)
+            );
+            assertEventually(
+                    () -> Assert.assertSame(
+                            operation + " waiter did not enter the target park",
+                            waitBlocker,
+                            LockSupport.getBlocker(waiter)
+                    ),
+                    5
+            );
+            if (waitReady != null) {
+                assertEventually(waitReady, 5);
+            }
+            Thread.sleep(500);
+            Assert.assertFalse(operation + " returned before release", isWaitComplete.get());
+        } finally {
+            try {
+                release.run();
+            } finally {
+                LockSupport.unpark(waiter);
+                waiter.join(TimeUnit.SECONDS.toMillis(10));
+            }
+        }
+
+        Assert.assertFalse(operation + " waiter did not stop", waiter.isAlive());
+        if (failure.get() != null) {
+            throw new AssertionError(operation + " waiter failed", failure.get());
+        }
+        Assert.assertTrue(operation + " did not complete", isWaitComplete.get());
+        Assert.assertEquals(
+                operation + " changed the interrupt flag",
+                isInitiallyInterrupted,
+                isInterruptedAfter.get()
+        );
+        Assert.assertTrue(operation + " CPU time was not recorded", cpuNanos.get() >= 0);
+        Assert.assertTrue(
+                operation + " burned " + cpuNanos.get() + "ns of CPU time",
+                cpuNanos.get() < TimeUnit.MILLISECONDS.toNanos(100)
+        );
+    }
+
     private static Object[][] cartesianProduct(Object[][] values, int offset) {
         Object[] currentLvlValues = values[offset];
         if (currentLvlValues.length == 0) {
@@ -2435,6 +3296,50 @@ public final class TestUtils {
             }
         }
         return res;
+    }
+
+    // Independent oracle for the SHOW PARTITIONS / table_partitions() seqTxn column: reads
+    // each live partition's seqTxn straight from _txn (native) or the _pm footer (parquet),
+    // never via the factory under test. Keyed by the rendered partition name. Absent names
+    // (detached/attachable rows) resolve to -1 in the substitution loop, matching the factory.
+    private static ObjObjHashMap<String, Long> findPartitionSeqTxns(
+            Utf8Sequence root,
+            String tableName,
+            CairoEngine engine
+    ) {
+        ObjObjHashMap<String, Long> seqTxns = new ObjObjHashMap<>();
+        TableToken tableToken = engine.verifyTableName(tableName);
+        FilesFacade ff = engine.getConfiguration().getFilesFacade();
+        StringSink nameSink = new StringSink();
+        try (
+                TableReader reader = engine.getReader(tableToken);
+                Path path = new Path().of(root).concat(tableToken)
+        ) {
+            int rootLen = path.size();
+            TxReader txReader = reader.getTxFile();
+            int partitionBy = reader.getPartitionedBy();
+            int timestampType = reader.getMetadata().getTimestampType();
+            for (int i = 0, n = txReader.getPartitionCount(); i < n; i++) {
+                long timestamp = txReader.getPartitionTimestampByIndex(i);
+                nameSink.clear();
+                PartitionBy.setSinkForPartition(nameSink, timestampType, partitionBy, timestamp);
+                long seqTxn;
+                if (txReader.isPartitionParquet(i)) {
+                    // _txn field 3 holds the parquet file size; the seqTxn is in the _pm footer.
+                    path.trimTo(rootLen);
+                    TableUtils.setPathForNativePartition(path, timestampType, partitionBy, timestamp, txReader.getPartitionNameTxn(i));
+                    seqTxn = readSeqTxnForVersion(
+                            ff,
+                            path.concat(TableUtils.PARQUET_METADATA_FILE_NAME).$(),
+                            txReader.getPartitionParquetFileSize(i)
+                    );
+                } else {
+                    seqTxn = txReader.getNativePartitionSeqTxn(i);
+                }
+                seqTxns.put(nameSink.toString(), seqTxn);
+            }
+        }
+        return seqTxns;
     }
 
     private static ObjObjHashMap<String, Long> findPartitionSizes(
@@ -2481,6 +3386,15 @@ public final class TestUtils {
         StringSink ss = tlSink.get();
         ss.clear();
         return ss;
+    }
+
+    private static boolean isInstanceOfAny(Set<Class<?>> types, Throwable error) {
+        for (Class<?> type : types) {
+            if (type.isInstance(error)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static long partitionIncrement(TimestampDriver driver, int partitionBy, long fromTimestamp, int totalRows, int partitionCount) {
@@ -2540,6 +3454,24 @@ public final class TestUtils {
         return sink.toString();
     }
 
+    private static void releaseThreadAllocationScope(com.sun.management.ThreadMXBean bean) {
+        synchronized (threadAllocationLock) {
+            assert threadAllocationScopeCount > 0;
+            if (--threadAllocationScopeCount == 0 && !isThreadAllocationInitiallyEnabled) {
+                bean.setThreadAllocatedMemoryEnabled(false);
+            }
+        }
+    }
+
+    private static void releaseThreadCpuTimeScope(ThreadMXBean bean) {
+        synchronized (threadCpuTimeLock) {
+            assert threadCpuTimeScopeCount > 0;
+            if (--threadCpuTimeScopeCount == 0 && !isThreadCpuTimeInitiallyEnabled) {
+                bean.setThreadCpuTimeEnabled(false);
+            }
+        }
+    }
+
     private static CharSequence reverseLines(CharSequence expected) {
         String[] lines = expected.toString().split("\n");
         StringSink sink = new StringSink(expected.length());
@@ -2547,6 +3479,25 @@ public final class TestUtils {
             sink.put(lines[n - i - 1]).put('\n');
         }
         return sink;
+    }
+
+    /**
+     * Reads a seed override off a system property, falling back to the clock-derived
+     * default. A failing fuzz run prints its seeds; passing them back through
+     * {@code -Dfuzz.s0=<s0> -Dfuzz.s1=<s1>} replays the same draw, which is what makes a
+     * CI fuzz failure actionable at all. Without an override the seeds stay clock-derived,
+     * so ordinary runs keep exploring new cases.
+     */
+    private static long seedOf(String propertyName, long defaultSeed) {
+        final String value = System.getProperty(propertyName);
+        if (value == null) {
+            return defaultSeed;
+        }
+        try {
+            return Numbers.parseLong(value);
+        } catch (NumericException e) {
+            throw new IllegalArgumentException("invalid seed override [" + propertyName + "=" + value + ']');
+        }
     }
 
     private static String toHexString(Long256 expected) {
@@ -2589,6 +3540,18 @@ public final class TestUtils {
         return DriverManager.getConnection(getPgConnectionUri(pgPort), properties);
     }
 
+    /**
+     * Spreads a clock reading over all 64 bits of a seed: returns the first value of SplitMix64 seeded with it. Rnd
+     * carries the bits of its seeds into the high bits of its values slowly, so Rnds seeded with close raw readings,
+     * such as those of tests that start close together, draw nearly the same first values.
+     */
+    static long mixSeed(long value) {
+        long z = value + 0x9e3779b97f4a7c15L;
+        z = (z ^ (z >>> 30)) * 0xbf58476d1ce4e5b9L;
+        z = (z ^ (z >>> 27)) * 0x94d049bb133111ebL;
+        return z ^ (z >>> 31);
+    }
+
     public interface CheckedIntFunction {
         int get() throws Throwable;
     }
@@ -2619,9 +3582,10 @@ public final class TestUtils {
         private final long mem;
         private final long[] memoryUsageByTag = new long[MemoryTag.SIZE];
         private final int sockAddrCount;
-        private boolean skipChecksOnClose;
+        private final long writerInvariantViolationCount;
 
         public LeakCheck() {
+            writerInvariantViolationCount = WriterInvariantChecker.getViolationCount();
             Files.getMmapCache().asyncMunmap();
             Path.clearThreadLocals();
             Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
@@ -2646,13 +3610,14 @@ public final class TestUtils {
 
         @Override
         public void close() {
-            if (skipChecksOnClose) {
-                return;
-            }
-
             Path.clearThreadLocals();
             Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
             CLOSEABLE.forEach(Misc::free);
+            final long writerInvariantViolations = WriterInvariantChecker.getViolationCount() - writerInvariantViolationCount;
+            if (writerInvariantViolations > 0) {
+                Assert.fail("writer invariant violated " + writerInvariantViolations + " time(s), last: "
+                        + WriterInvariantChecker.getLastViolation());
+            }
             if (cachedFileCount != Files.getOpenCachedFileCount() || fileCount != Files.getOpenFileCount()) {
                 Assert.fail(
                         "expected: cached file descriptors: " + cachedFileCount +
@@ -2669,26 +3634,37 @@ public final class TestUtils {
             // Checks that the same tag used for allocation and freeing native memory
             long memAfter = Unsafe.getMemUsed();
             long memNativeSqlCompilerDiff = 0;
+            long memNativeMemoryTrackerDiff = 0;
             Assert.assertTrue(memAfter > -1);
             if (mem != memAfter) {
                 for (int i = MemoryTag.MMAP_DEFAULT; i < MemoryTag.SIZE; i++) {
                     long actualMemByTag = Unsafe.getMemUsedByTag(i);
                     if (memoryUsageByTag[i] != actualMemByTag) {
-                        if (i != MemoryTag.NATIVE_SQL_COMPILER) {
+                        if (i == MemoryTag.NATIVE_SQL_COMPILER) {
+                            // SqlCompiler memory is not released immediately as compilers are pooled
+                            Assert.assertTrue(actualMemByTag >= memoryUsageByTag[i]);
+                            memNativeSqlCompilerDiff = actualMemByTag - memoryUsageByTag[i];
+                        } else if (i == MemoryTag.NATIVE_MEMORY_TRACKER) {
+                            // A deficit is legitimate: a nested leak check can baseline a tracker the
+                            // enclosing scope pooled, then the teardown's engine.clear() drains it. A
+                            // surplus, by contrast, is a tracker acquired and never released - a leak.
+                            Assert.assertTrue(
+                                    "Memory usage by tag: " + MemoryTag.nameOf(i)
+                                            + ", difference: " + (actualMemByTag - memoryUsageByTag[i]),
+                                    actualMemByTag <= memoryUsageByTag[i]
+                            );
+                            memNativeMemoryTrackerDiff = actualMemByTag - memoryUsageByTag[i];
+                        } else {
                             Assert.assertEquals(
                                     "Memory usage by tag: " + MemoryTag.nameOf(i)
                                             + ", difference: " + (actualMemByTag - memoryUsageByTag[i]),
                                     memoryUsageByTag[i], actualMemByTag
                             );
                             Assert.assertTrue(actualMemByTag > -1);
-                        } else {
-                            // SqlCompiler memory is not released immediately as compilers are pooled
-                            Assert.assertTrue(actualMemByTag >= memoryUsageByTag[i]);
-                            memNativeSqlCompilerDiff = actualMemByTag - memoryUsageByTag[i];
                         }
                     }
                 }
-                Assert.assertEquals(mem + memNativeSqlCompilerDiff, memAfter);
+                Assert.assertEquals(mem + memNativeSqlCompilerDiff + memNativeMemoryTrackerDiff, memAfter);
             }
 
             int addrInfoCountAfter = Net.getAllocatedAddrInfoCount();
@@ -2705,9 +3681,28 @@ public final class TestUtils {
                         + ", after the test: " + sockAddrCountAfter);
             }
         }
+    }
 
-        public void skipChecks() {
-            skipChecksOnClose = true;
+    public static final class ThreadMetricsScope<T extends ThreadMXBean> implements AutoCloseable {
+        private final T bean;
+        private final Runnable release;
+        private boolean isClosed;
+
+        private ThreadMetricsScope(T bean, Runnable release) {
+            this.bean = bean;
+            this.release = release;
+        }
+
+        @Override
+        public void close() {
+            if (!isClosed) {
+                isClosed = true;
+                release.run();
+            }
+        }
+
+        public T getBean() {
+            return bean;
         }
     }
 }

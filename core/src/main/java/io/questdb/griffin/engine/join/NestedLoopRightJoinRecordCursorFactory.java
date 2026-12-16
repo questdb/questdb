@@ -24,8 +24,10 @@
 
 package io.questdb.griffin.engine.join;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -43,8 +45,8 @@ import org.jetbrains.annotations.NotNull;
  * and returns all row pairs matching filter plus all unmatched rows from slave factory.
  */
 public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory {
-    private final NestedLoopRightRecordCursor cursor;
-    private final Function filter;
+    private NestedLoopRightRecordCursor cursor;
+    private Function filter;
 
     public NestedLoopRightJoinRecordCursorFactory(
             RecordMetadata metadata,
@@ -69,6 +71,7 @@ public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCu
         RecordCursor masterCursor = masterFactory.getCursor(executionContext);
         RecordCursor slaveCursor = null;
         try {
+            masterCursor.setParquetDecodeHint(ParquetDecodeHint.SCATTERED);
             slaveCursor = slaveFactory.getCursor(executionContext);
             cursor.of(masterCursor, slaveCursor, executionContext);
             return cursor;
@@ -104,15 +107,20 @@ public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCu
 
     @Override
     protected void _close() {
-        Misc.freeIfCloseable(getMetadata());
-        Misc.free(masterFactory);
-        Misc.free(slaveFactory);
-        Misc.free(filter);
-        Misc.free(cursor);
+        final NestedLoopRightRecordCursor cursor = this.cursor;
+        this.cursor = null;
+        final Function filter = this.filter;
+        this.filter = null;
+        Throwable failure = closeJoinOwnersBestEffort();
+        // the cursor releases the filter's cursor state on close, so it closes before the filter
+        failure = Misc.freeBestEffort(failure, cursor);
+        failure = Misc.freeBestEffort(failure, filter);
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     private static class NestedLoopRightRecordCursor extends AbstractJoinCursor {
         private final Function filter;
+        private final JoinSymbolTableSource filterSymbolTableSource;
         private final RightOuterJoinRecord record;
         private SqlExecutionCircuitBreaker circuitBreaker;
         private boolean isMatch;
@@ -123,7 +131,14 @@ public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCu
             super(columnSplit);
             this.record = new RightOuterJoinRecord(columnSplit, nullRecord);
             this.filter = filter;
+            this.filterSymbolTableSource = new JoinSymbolTableSource(columnSplit);
             this.isMatch = false;
+        }
+
+        @Override
+        public void close() {
+            super.close();
+            filter.cursorClosed();
         }
 
         @Override
@@ -134,7 +149,7 @@ public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCu
         @Override
         public boolean hasNext() {
             while (true) {
-                circuitBreaker.statefulThrowExceptionIfTripped();
+                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                 if (isSlaveHasNextPending) {
                     slaveHasNext = slaveCursor.hasNext();
                     isSlaveHasNextPending = false;
@@ -145,7 +160,7 @@ public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCu
                 }
 
                 while (masterCursor.hasNext()) {
-                    circuitBreaker.statefulThrowExceptionIfTripped();
+                    circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                     if (filter.getBool(record)) {
                         isMatch = true;
                         return true;
@@ -186,12 +201,16 @@ public class NestedLoopRightJoinRecordCursorFactory extends AbstractJoinRecordCu
         }
 
         void of(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionContext executionContext) throws SqlException {
-            this.masterCursor = masterCursor;
-            this.slaveCursor = slaveCursor;
-            filter.init(this, executionContext);
+            // filter.init() resolves symbols through a source over the master/slave cursors. Adopt the
+            // cursors last so an init() throw leaves them unset: the getCursor() catch closes them, and
+            // close() must not close them again after the child factories freed their functions.
+            filterSymbolTableSource.of(masterCursor, slaveCursor);
+            filter.init(filterSymbolTableSource, executionContext);
             record.of(masterCursor.getRecord(), slaveCursor.getRecord());
             isSlaveHasNextPending = true;
             circuitBreaker = executionContext.getCircuitBreaker();
+            this.masterCursor = masterCursor;
+            this.slaveCursor = slaveCursor;
         }
     }
 }

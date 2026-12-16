@@ -89,7 +89,7 @@ public class WalTxnDetailsFuzzTest extends AbstractCairoTest {
 
         try (TableWriter writer = getWriter(tableToken)) {
             try (TransactionLogCursor cursor = engine.getTableSequencerAPI().getCursor(tableToken, writer.getAppliedSeqTxn())) {
-                writer.readWalTxnDetails(cursor);
+                readWalTxnDetailsFuzzy(writer, cursor);
                 int startTxn = (int) writer.getAppliedSeqTxn();
                 WalTxnDetails walTnxDetails = writer.getWalTnxDetails();
 
@@ -118,7 +118,7 @@ public class WalTxnDetailsFuzzTest extends AbstractCairoTest {
 
         try (TableWriter writer = getWriter(tableToken)) {
             try (TransactionLogCursor cursor = engine.getTableSequencerAPI().getCursor(tableToken, writer.getAppliedSeqTxn())) {
-                writer.readWalTxnDetails(cursor);
+                readWalTxnDetailsFuzzy(writer, cursor);
                 long startTxn = writer.getAppliedSeqTxn();
 
                 WalTxnDetails walTnxDetails = writer.getWalTnxDetails();
@@ -190,7 +190,7 @@ public class WalTxnDetailsFuzzTest extends AbstractCairoTest {
 
         try (TableWriter writer = getWriter(tableToken)) {
             try (TransactionLogCursor cursor = engine.getTableSequencerAPI().getCursor(tableToken, writer.getAppliedSeqTxn())) {
-                writer.readWalTxnDetails(cursor);
+                readWalTxnDetailsFuzzy(writer, cursor);
                 int startTxn = (int) writer.getAppliedSeqTxn();
                 WalTxnDetails walTnxDetails = writer.getWalTnxDetails();
                 for (int i = 0; i < startTxn + txnCount; i++) {
@@ -222,8 +222,9 @@ public class WalTxnDetailsFuzzTest extends AbstractCairoTest {
 
     @Test
     public void testLastCommitToTimestampIncremental() {
-        // Force 1 by 1 commit application
+        // Force 1 by 1 commit application: the lag-derived block size, not the adaptive one
         setProperty(PropertyKey.CAIRO_MAX_UNCOMMITTED_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_BLOCK_SIZE, 0);
         setProperty(PropertyKey.CAIRO_WAL_SQUASH_UNCOMMITTED_ROWS_MULTIPLIER, 1);
         setProperty(PropertyKey.CAIRO_WAL_APPLY_TABLE_TIME_QUOTA, 0);
 
@@ -243,7 +244,7 @@ public class WalTxnDetailsFuzzTest extends AbstractCairoTest {
             startTxn = (int) writer.getAppliedSeqTxn();
 
             try (TransactionLogCursor cursor = engine.getTableSequencerAPI().getCursor(tableToken, writer.getAppliedSeqTxn())) {
-                writer.readWalTxnDetails(cursor);
+                readWalTxnDetailsFuzzy(writer, cursor);
                 WalTxnDetails walTnxDetails = writer.getWalTnxDetails();
 
                 Assert.assertEquals(Long.MIN_VALUE, walTnxDetails.getCommitToTimestamp(startTxn + 1));
@@ -258,12 +259,12 @@ public class WalTxnDetailsFuzzTest extends AbstractCairoTest {
         commitWalRows(tableToken, 200, "2022-02-24T15", "2022-02-24T18");
         try (ApplyWal2TableJob walApplyJob = createWalApplyJob(engine)) {
             // Force 1 by 1 commit application
-            walApplyJob.run(0);
+            walApplyJob.run();
         }
 
         try (TableWriter writer = getWriter(tableToken)) {
             try (TransactionLogCursor cursor = engine.getTableSequencerAPI().getCursor(tableToken, writer.getAppliedSeqTxn() + 5)) {
-                writer.readWalTxnDetails(cursor);
+                readWalTxnDetailsFuzzy(writer, cursor);
 
                 WalTxnDetails walTnxDetails = writer.getWalTnxDetails();
                 Assert.assertEquals(Long.MIN_VALUE, walTnxDetails.getCommitToTimestamp(startTxn + 2));
@@ -293,7 +294,7 @@ public class WalTxnDetailsFuzzTest extends AbstractCairoTest {
             int startTxn = (int) writer.getAppliedSeqTxn();
 
             try (TransactionLogCursor cursor = engine.getTableSequencerAPI().getCursor(tableToken, writer.getAppliedSeqTxn())) {
-                writer.readWalTxnDetails(cursor);
+                readWalTxnDetailsFuzzy(writer, cursor);
                 WalTxnDetails walTnxDetails = writer.getWalTnxDetails();
 
                 Assert.assertEquals(Long.MIN_VALUE, walTnxDetails.getCommitToTimestamp(startTxn + 1));
@@ -308,7 +309,7 @@ public class WalTxnDetailsFuzzTest extends AbstractCairoTest {
             commitWalRows(tableToken, 200, "2022-02-24T15", "2022-02-24T18");
 
             try (TransactionLogCursor cursor = engine.getTableSequencerAPI().getCursor(tableToken, writer.getAppliedSeqTxn() + 5)) {
-                writer.readWalTxnDetails(cursor);
+                readWalTxnDetailsFuzzy(writer, cursor);
 
                 WalTxnDetails walTnxDetails = writer.getWalTnxDetails();
                 Assert.assertEquals(Long.MIN_VALUE, walTnxDetails.getCommitToTimestamp(startTxn + 1));
@@ -378,6 +379,23 @@ public class WalTxnDetailsFuzzTest extends AbstractCairoTest {
 
         TableModel model = defaultModel(tableName);
         return TestUtils.createTable(engine, model);
+    }
+
+    private void readWalTxnDetailsFuzzy(TableWriter writer, TransactionLogCursor cursor) {
+        if (rnd.nextBoolean()) {
+            writer.readWalTxnDetails(cursor);
+            return;
+        }
+        // Force the deadline branch with random jitter. Loop until everything is loaded
+        // so deterministic assertions are unaffected by partial loads.
+        long maxTxn = cursor.getMaxTxn();
+        int safety = 10_000;
+        do {
+            if (--safety < 0) {
+                throw new AssertionError("readWalTxnDetails did not finish loading");
+            }
+            writer.readWalTxnDetails(cursor, configuration.getMicrosecondClock().getTicks() + rnd.nextLong(50));
+        } while (writer.getWalTnxDetails().getLastSeqTxn() < maxTxn);
     }
 
     public enum SequencerType {

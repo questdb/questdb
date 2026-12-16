@@ -29,6 +29,7 @@ import io.questdb.cairo.idx.PostingIndexChainHeader;
 import io.questdb.cairo.idx.PostingIndexChainPicker;
 import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.vm.MemoryCARWImpl;
+import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import org.junit.After;
@@ -36,6 +37,7 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -64,44 +66,6 @@ public class PostingIndexChainTest {
     @After
     public void tearDown() {
         mem = Misc.free(mem);
-    }
-
-    @Test
-    public void testInitialiseEmpty() {
-        PostingIndexChainHeader.initialiseEmpty(mem);
-
-        PostingIndexChainHeader.Snapshot snapshot = new PostingIndexChainHeader.Snapshot();
-        boolean ok = PostingIndexChainHeader.readUnderSeqlock(mem, snapshot);
-        Assert.assertTrue(ok);
-        Assert.assertEquals(PostingIndexUtils.V2_FORMAT_VERSION, snapshot.formatVersion);
-        Assert.assertEquals(PostingIndexUtils.V2_NO_HEAD, snapshot.headEntryOffset);
-        Assert.assertEquals(0, snapshot.entryCount);
-        Assert.assertEquals(PostingIndexUtils.V2_ENTRY_REGION_BASE, snapshot.regionBase);
-        Assert.assertEquals(PostingIndexUtils.V2_ENTRY_REGION_BASE, snapshot.regionLimit);
-        // Default initialiseEmpty leaves genCounter at -1 so the first
-        // appendNewEntry can use sealTxn=0 (matches .pv.0 naming).
-        Assert.assertEquals(-1L, snapshot.generationCounter);
-        Assert.assertTrue(snapshot.isEmpty());
-    }
-
-    @Test
-    public void testInitialiseEmptyWithExplicitStartSealTxn() {
-        PostingIndexChainHeader.initialiseEmpty(mem, /* startSealTxn */ 7L);
-
-        PostingIndexChainHeader.Snapshot snapshot = new PostingIndexChainHeader.Snapshot();
-        Assert.assertTrue(PostingIndexChainHeader.readUnderSeqlock(mem, snapshot));
-        Assert.assertEquals(6L, snapshot.generationCounter);
-    }
-
-    @Test
-    public void testPickerEmptyChain() {
-        PostingIndexChainHeader.initialiseEmpty(mem);
-
-        PostingIndexChainHeader.Snapshot header = new PostingIndexChainHeader.Snapshot();
-        PostingIndexChainEntry.Snapshot entry = new PostingIndexChainEntry.Snapshot();
-        int result = PostingIndexChainPicker.pick(mem, /* pinnedTxn */ 100L, header, entry);
-
-        Assert.assertEquals(PostingIndexChainPicker.RESULT_EMPTY_CHAIN, result);
     }
 
     @Test
@@ -136,6 +100,23 @@ public class PostingIndexChainTest {
         Assert.assertEquals(3, entry.sealTxn);
     }
 
+    @Test
+    public void testCircularChainDetected() {
+        PostingIndexChainHeader.initialiseEmpty(mem);
+        long off1 = PostingIndexUtils.V2_ENTRY_REGION_BASE;
+        long off2 = off1 + PostingIndexChainEntry.entrySize(1);
+
+        PostingIndexChainEntry.writeHeader(mem, off1, 1, 10, 0, 0, 0, 1, 64, 0, off2);
+        PostingIndexChainEntry.writeHeader(mem, off2, 2, 20, 0, 0, 0, 1, 64, 0, off1);
+        publishHead(off2, /* count */ 2, 2, off2 + PostingIndexChainEntry.entrySize(1));
+
+        PostingIndexChainHeader.Snapshot header = new PostingIndexChainHeader.Snapshot();
+        PostingIndexChainEntry.Snapshot entry = new PostingIndexChainEntry.Snapshot();
+
+        Assert.assertEquals(PostingIndexChainPicker.RESULT_HEADER_UNREADABLE,
+                PostingIndexChainPicker.pick(mem, 5L, header, entry));
+    }
+
     /**
      * NOTE: an in-memory concurrency stress test was attempted here but
      * MemoryCARWImpl is not designed for concurrent access (its
@@ -148,8 +129,8 @@ public class PostingIndexChainTest {
     public void testConcurrentReaderObservesConsistentSnapshot() throws Exception {
         PostingIndexChainHeader.initialiseEmpty(mem);
         long off1 = PostingIndexUtils.V2_ENTRY_REGION_BASE;
-        PostingIndexChainEntry.writeHeader(mem, off1, 1, 10, 0, 0, 0, 0, 64, 0, PostingIndexUtils.V2_NO_HEAD);
-        long limit = off1 + PostingIndexChainEntry.entrySize(0);
+        PostingIndexChainEntry.writeHeader(mem, off1, 1, 10, 0, 0, 0, 1, 64, 0, PostingIndexUtils.V2_NO_HEAD);
+        long limit = off1 + PostingIndexChainEntry.entrySize(1);
         publishHead(off1, 1, 1, limit);
 
         AtomicBoolean stop = new AtomicBoolean(false);
@@ -166,18 +147,18 @@ public class PostingIndexChainTest {
                 long nextOffset = limit;
                 long sealTxn = 1;
                 long entryCount = 1;
-                long bufferEnd = 64 * 1024 - PostingIndexChainEntry.entrySize(0);
+                long bufferEnd = 64 * 1024 - PostingIndexChainEntry.entrySize(1);
                 while (!stop.get() && nextOffset < bufferEnd) {
                     sealTxn++;
                     long txnAtSeal = sealTxn * 10;
                     PostingIndexChainEntry.writeHeader(
-                            mem, nextOffset, sealTxn, txnAtSeal, 0, 0, 0, 0, 64, 0, prevOffset
+                            mem, nextOffset, sealTxn, txnAtSeal, 0, 0, 0, 1, 64, 0, prevOffset
                     );
                     long thisOffset = nextOffset;
-                    nextOffset += PostingIndexChainEntry.entrySize(0);
+                    nextOffset += PostingIndexChainEntry.entrySize(1);
                     entryCount++;
                     activePage = PostingIndexChainHeader.publish(
-                            mem, activePage, thisOffset, entryCount,
+                            mem, activePage, PostingIndexUtils.V2_FORMAT_VERSION, thisOffset, entryCount,
                             PostingIndexUtils.V2_ENTRY_REGION_BASE, nextOffset, sealTxn
                     );
                     prevOffset = thisOffset;
@@ -250,45 +231,108 @@ public class PostingIndexChainTest {
                 0, inconsistencies.get());
     }
 
+    /**
+     * Picker pre-validates entry.LEN against mappedLimit before invoking
+     * read(). A torn or corrupted LEN that overruns the mapping must be
+     * caught up front - never produce a SEGV inside read().
+     */
     @Test
-    public void testMultiEntryPicker() {
+    public void testCorruptedLenExceedingMappingDetected() {
         PostingIndexChainHeader.initialiseEmpty(mem);
-        long off1 = appendEntry(1, 10, PostingIndexUtils.V2_NO_HEAD);
-        long off2 = appendEntry(2, 20, off1);
-        long off3 = appendEntry(3, 30, off2);
-        publishHead(off3, /* count */ 3, /* genCounter */ 3);
+        long entryOffset = PostingIndexUtils.V2_ENTRY_REGION_BASE;
+        PostingIndexChainEntry.writeHeader(
+                mem, entryOffset,
+                1, 10, 0, 0, 0, 1, 64, 0,
+                PostingIndexUtils.V2_NO_HEAD
+        );
+        // Stomp LEN to a wildly out-of-range value.
+        mem.putLong(entryOffset + PostingIndexUtils.V2_ENTRY_OFFSET_LEN, 99_999_999L);
+        publishHead(entryOffset, 1, 1, entryOffset + PostingIndexChainEntry.entrySize(1));
+
+        PostingIndexChainHeader.Snapshot header = new PostingIndexChainHeader.Snapshot();
+        PostingIndexChainEntry.Snapshot entry = new PostingIndexChainEntry.Snapshot();
+        Assert.assertEquals(PostingIndexChainPicker.RESULT_HEADER_UNREADABLE,
+                PostingIndexChainPicker.pick(mem, 100L, /* coverCount */ 1, header, entry));
+    }
+
+    @Test
+    public void testCorruptedPrevPointerDetected() {
+        PostingIndexChainHeader.initialiseEmpty(mem);
+        long entryOffset = PostingIndexUtils.V2_ENTRY_REGION_BASE;
+        PostingIndexChainEntry.writeHeader(
+                mem, entryOffset,
+                1, 10, 0, 0, 0, 1, 64, 0,
+                /* prevEntryOffset */ 999_999L
+        );
+        publishHead(entryOffset, 1, 1, entryOffset + PostingIndexChainEntry.entrySize(1));
 
         PostingIndexChainHeader.Snapshot header = new PostingIndexChainHeader.Snapshot();
         PostingIndexChainEntry.Snapshot entry = new PostingIndexChainEntry.Snapshot();
 
-        Assert.assertEquals(PostingIndexChainPicker.RESULT_OK,
-                PostingIndexChainPicker.pick(mem, 30L, header, entry));
-        Assert.assertEquals(3, entry.sealTxn);
-
-        Assert.assertEquals(PostingIndexChainPicker.RESULT_OK,
-                PostingIndexChainPicker.pick(mem, 100L, header, entry));
-        Assert.assertEquals(3, entry.sealTxn);
-
-        // Pin at 25 → picks middle (sealTxn=2 with txnAtSeal=20).
-        Assert.assertEquals(PostingIndexChainPicker.RESULT_OK,
-                PostingIndexChainPicker.pick(mem, 25L, header, entry));
-        Assert.assertEquals(2, entry.sealTxn);
-        Assert.assertEquals(20, entry.txnAtSeal);
-
-        // Pin at exactly 20 → still picks middle.
-        Assert.assertEquals(PostingIndexChainPicker.RESULT_OK,
-                PostingIndexChainPicker.pick(mem, 20L, header, entry));
-        Assert.assertEquals(2, entry.sealTxn);
-
-        // Pin at 19 → picks oldest.
-        Assert.assertEquals(PostingIndexChainPicker.RESULT_OK,
-                PostingIndexChainPicker.pick(mem, 19L, header, entry));
-        Assert.assertEquals(1, entry.sealTxn);
-        Assert.assertEquals(10, entry.txnAtSeal);
-
-        // Pin below all entries.
-        Assert.assertEquals(PostingIndexChainPicker.RESULT_NO_VISIBLE_ENTRY,
+        Assert.assertEquals(PostingIndexChainPicker.RESULT_HEADER_UNREADABLE,
                 PostingIndexChainPicker.pick(mem, 5L, header, entry));
+    }
+
+    /**
+     * Regression for the same bug, scoped to PostingIndexChainEntry.read()
+     * directly: with the entry hugging the end of the mapping, an over-eager
+     * cover-footer loop would step past the entry's LEN. The clamp must keep
+     * reads inside [entryOffset, entryOffset + entry.len).
+     */
+    @Test
+    public void testEntryReadClampsCoverFooterToEntryLen() {
+        PostingIndexChainHeader.initialiseEmpty(mem);
+        long entryOffset = PostingIndexUtils.V2_ENTRY_REGION_BASE;
+        PostingIndexChainEntry.writeHeader(
+                mem, entryOffset,
+                /* sealTxn */ 1, /* txnAtSeal */ 5,
+                0, 0, 0, /* genCount */ 1, 64, 0,
+                PostingIndexUtils.V2_NO_HEAD, /* coverEndOffsets */ null
+        );
+        // Sentinel bytes immediately past the entry: if the clamp regresses,
+        // the cover loop would read these as cover end-offset values.
+        long pastEntry = entryOffset + PostingIndexChainEntry.entrySize(1, 0);
+        mem.putLong(pastEntry, 0xDEAD_BEEFL);
+        mem.putLong(pastEntry + 8, 0xCAFE_BABEL);
+
+        PostingIndexChainEntry.Snapshot entry = new PostingIndexChainEntry.Snapshot();
+        long endOffset = PostingIndexChainEntry.read(mem, entryOffset, /* coverCount */ 3, entry);
+
+        Assert.assertEquals(104, entry.len);
+        Assert.assertEquals(entryOffset + entry.len, endOffset);
+        Assert.assertEquals(3, entry.coverFileEndOffsets.size());
+        Assert.assertEquals(0L, entry.coverFileEndOffsets.getQuick(0));
+        Assert.assertEquals(0L, entry.coverFileEndOffsets.getQuick(1));
+        Assert.assertEquals(0L, entry.coverFileEndOffsets.getQuick(2));
+    }
+
+    /**
+     * When the entry was sealed with the same coverCount the reader expects,
+     * the existing footer round-trips correctly. Guards the clamp against
+     * regressing the happy path.
+     */
+    @Test
+    public void testEntryReadReturnsWrittenCoverEndOffsets() {
+        PostingIndexChainHeader.initialiseEmpty(mem);
+        long entryOffset = PostingIndexUtils.V2_ENTRY_REGION_BASE;
+        LongList covers = new LongList();
+        covers.add(111L);
+        covers.add(222L);
+        PostingIndexChainEntry.writeHeader(
+                mem, entryOffset,
+                /* sealTxn */ 1, /* txnAtSeal */ 5,
+                0, 0, 0, /* genCount */ 1, 64, 0,
+                PostingIndexUtils.V2_NO_HEAD, covers
+        );
+        publishHead(entryOffset, 1, 1, entryOffset + PostingIndexChainEntry.entrySize(1, 2));
+
+        PostingIndexChainHeader.Snapshot header = new PostingIndexChainHeader.Snapshot();
+        PostingIndexChainEntry.Snapshot entry = new PostingIndexChainEntry.Snapshot();
+        Assert.assertEquals(PostingIndexChainPicker.RESULT_OK,
+                PostingIndexChainPicker.pick(mem, 100L, /* coverCount */ 2, header, entry));
+        Assert.assertEquals(2, entry.coverFileEndOffsets.size());
+        Assert.assertEquals(111L, entry.coverFileEndOffsets.getQuick(0));
+        Assert.assertEquals(222L, entry.coverFileEndOffsets.getQuick(1));
     }
 
     @Test
@@ -348,52 +392,356 @@ public class PostingIndexChainTest {
 
     @Test
     public void testEntrySizeIsAlignedToEightBytes() {
-        Assert.assertEquals(64, PostingIndexChainEntry.entrySize(0));
-        Assert.assertEquals(96, PostingIndexChainEntry.entrySize(1)); // 64+28=92 → 96
-        Assert.assertEquals(120, PostingIndexChainEntry.entrySize(2)); // 64+56=120
-        Assert.assertEquals(152, PostingIndexChainEntry.entrySize(3)); // 64+84=148 → 152
+        Assert.assertEquals(56, PostingIndexChainEntry.entrySize(0));
+        Assert.assertEquals(104, PostingIndexChainEntry.entrySize(1)); // 56+44=100 → 104
+        Assert.assertEquals(144, PostingIndexChainEntry.entrySize(2)); // 56+88=144
+        Assert.assertEquals(192, PostingIndexChainEntry.entrySize(3)); // 56+132=188 → 192
         for (int n = 0; n < 50; n++) {
             int sz = PostingIndexChainEntry.entrySize(n);
             Assert.assertEquals("entry size for genCount=" + n + " must be 8-aligned",
                     0, sz & 7);
-            Assert.assertTrue(sz >= 64 + n * 28);
-            Assert.assertTrue(sz < 64 + n * 28 + 8);
+            Assert.assertTrue(sz >= 56 + n * 44);
+            Assert.assertTrue(sz < 56 + n * 44 + 8);
         }
     }
 
     @Test
-    public void testCorruptedPrevPointerDetected() {
+    public void testFindVisibleBySealTxn() {
+        // sealTxns 1, 2 and 4 along the walk from head: 4 -> 2 -> 1, which pick() returns from txn 40, 20 to 39
+        // and 10 to 19
+        PostingIndexChainHeader.initialiseEmpty(mem);
+        long off1 = appendEntry(1, 10, PostingIndexUtils.V2_NO_HEAD);
+        long off2 = appendEntry(2, 20, off1);
+        long off4 = appendEntry(4, 40, off2);
+        publishHead(off4, /* count */ 3, /* genCounter */ 4);
+
+        PostingIndexChainHeader.Snapshot header = new PostingIndexChainHeader.Snapshot();
+        PostingIndexChainEntry.Snapshot entry = new PostingIndexChainEntry.Snapshot();
+        // {sealTxn, minPinnedTableTxn, txnAtSeal}: bounds below and at the txnAtSeal of each entry, and at the last
+        // txn that picks it
+        final long[][] visible = {
+                {4, Long.MIN_VALUE, 40}, {4, 0, 40}, {4, 40, 40}, {4, Long.MAX_VALUE - 1, 40},
+                {2, 0, 20}, {2, 20, 20}, {2, 39, 20},
+                {1, 0, 10}, {1, 19, 10}
+        };
+        for (long[] c : visible) {
+            Assert.assertEquals("sealTxn " + c[0] + ", min " + c[1], PostingIndexChainPicker.RESULT_OK,
+                    PostingIndexChainPicker.findVisibleBySealTxn(mem, c[0], c[1], header, entry));
+            Assert.assertEquals(c[0], entry.sealTxn);
+            Assert.assertEquals(c[2], entry.txnAtSeal);
+        }
+        // bounds at the first txn that picks a later entry, or past every txn, and sealTxns no entry names: above
+        // the head, between two entries, and below the oldest one, which walks off the chain
+        final long[][] invisible = {
+                {4, Long.MAX_VALUE}, {2, 40}, {2, 41}, {1, 20}, {1, Long.MAX_VALUE},
+                {5, 0}, {3, 0}, {0, 0}
+        };
+        for (long[] c : invisible) {
+            Assert.assertEquals("sealTxn " + c[0] + ", min " + c[1], PostingIndexChainPicker.RESULT_NO_VISIBLE_ENTRY,
+                    PostingIndexChainPicker.findVisibleBySealTxn(mem, c[0], c[1], header, entry));
+        }
+    }
+
+    @Test
+    public void testFindVisibleBySealTxnAgreesWithPick() {
+        // pick() is the reference: an entry is visible at or above a txn when pick() returns it for a txn at or above
+        // it. The shapes include entries of one txnAtSeal, the later of which hides the earlier at every txn, and
+        // an entry after one of a higher txnAtSeal, which hides it as well.
+        final long[][] txnAtSealsOfShapes = {
+                {5},
+                {0, 3, 3, 7},
+                {2, 4, 6, 8, 10},
+                {10, 30, 20, 40},
+                {1, 1, 1},
+                {5, 9, 6, 6, 12}
+        };
+        PostingIndexChainHeader.Snapshot header = new PostingIndexChainHeader.Snapshot();
+        PostingIndexChainEntry.Snapshot entry = new PostingIndexChainEntry.Snapshot();
+        PostingIndexChainEntry.Snapshot picked = new PostingIndexChainEntry.Snapshot();
+        for (long[] txnAtSeals : txnAtSealsOfShapes) {
+            PostingIndexChainHeader.initialiseEmpty(mem);
+            long offset = PostingIndexUtils.V2_NO_HEAD;
+            long maxTxnAtSeal = 0;
+            for (int i = 0; i < txnAtSeals.length; i++) {
+                // sealTxns 2, 4, 6, ...: the gaps are sealTxns that no entry names
+                offset = appendEntry(2L * (i + 1), txnAtSeals[i], offset);
+                maxTxnAtSeal = Math.max(maxTxnAtSeal, txnAtSeals[i]);
+            }
+            publishHead(offset, txnAtSeals.length, 2L * txnAtSeals.length);
+
+            for (long sealTxn = 0; sealTxn <= 2L * txnAtSeals.length + 1; sealTxn++) {
+                for (long minTxn = -1; minTxn <= maxTxnAtSeal + 1; minTxn++) {
+                    boolean isPicked = false;
+                    // above the highest txnAtSeal, pick() returns what it returns at it
+                    for (long txn = Math.max(minTxn, 0); txn <= maxTxnAtSeal + 1 && !isPicked; txn++) {
+                        isPicked = PostingIndexChainPicker.pick(mem, txn, header, picked) == PostingIndexChainPicker.RESULT_OK
+                                && picked.sealTxn == sealTxn;
+                    }
+                    final String message = "txnAtSeals " + Arrays.toString(txnAtSeals) + ", sealTxn " + sealTxn + ", min " + minTxn;
+                    final int result = PostingIndexChainPicker.findVisibleBySealTxn(mem, sealTxn, minTxn, header, entry);
+                    Assert.assertEquals(message, isPicked ? PostingIndexChainPicker.RESULT_OK : PostingIndexChainPicker.RESULT_NO_VISIBLE_ENTRY, result);
+                    if (isPicked) {
+                        Assert.assertEquals(message, sealTxn, entry.sealTxn);
+                        Assert.assertEquals(message, txnAtSeals[(int) (sealTxn / 2 - 1)], entry.txnAtSeal);
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testFindVisibleBySealTxnCircularChainDetected() {
+        PostingIndexChainHeader.initialiseEmpty(mem);
+        long off1 = PostingIndexUtils.V2_ENTRY_REGION_BASE;
+        long off2 = off1 + PostingIndexChainEntry.entrySize(1);
+        PostingIndexChainEntry.writeHeader(mem, off1, 1, 10, 0, 0, 0, 1, 64, 0, off2);
+        PostingIndexChainEntry.writeHeader(mem, off2, 2, 20, 0, 0, 0, 1, 64, 0, off1);
+        publishHead(off2, /* count */ 2, 2, off2 + PostingIndexChainEntry.entrySize(1));
+
+        PostingIndexChainHeader.Snapshot header = new PostingIndexChainHeader.Snapshot();
+        PostingIndexChainEntry.Snapshot entry = new PostingIndexChainEntry.Snapshot();
+        Assert.assertEquals(PostingIndexChainPicker.RESULT_HEADER_UNREADABLE,
+                PostingIndexChainPicker.findVisibleBySealTxn(mem, 0, 0, header, entry));
+    }
+
+    @Test
+    public void testFindVisibleBySealTxnCorruptedLenDetected() {
+        PostingIndexChainHeader.Snapshot header = new PostingIndexChainHeader.Snapshot();
+        PostingIndexChainEntry.Snapshot entry = new PostingIndexChainEntry.Snapshot();
+        for (long len : new long[]{0L, -8L, 99_999_999L}) {
+            PostingIndexChainHeader.initialiseEmpty(mem);
+            long entryOffset = PostingIndexUtils.V2_ENTRY_REGION_BASE;
+            PostingIndexChainEntry.writeHeader(mem, entryOffset, 1, 10, 0, 0, 0, 1, 64, 0, PostingIndexUtils.V2_NO_HEAD);
+            mem.putLong(entryOffset + PostingIndexUtils.V2_ENTRY_OFFSET_LEN, len);
+            publishHead(entryOffset, 1, 1, entryOffset + PostingIndexChainEntry.entrySize(1));
+            Assert.assertEquals("len " + len, PostingIndexChainPicker.RESULT_HEADER_UNREADABLE,
+                    PostingIndexChainPicker.findVisibleBySealTxn(mem, 1, 0, header, entry));
+        }
+    }
+
+    @Test
+    public void testFindVisibleBySealTxnCorruptedPrevPointerDetected() {
+        PostingIndexChainHeader.Snapshot header = new PostingIndexChainHeader.Snapshot();
+        PostingIndexChainEntry.Snapshot entry = new PostingIndexChainEntry.Snapshot();
+        // past the end of the entry region, and into the header pages before it
+        for (long prevEntryOffset : new long[]{999_999L, 64L}) {
+            PostingIndexChainHeader.initialiseEmpty(mem);
+            long entryOffset = PostingIndexUtils.V2_ENTRY_REGION_BASE;
+            PostingIndexChainEntry.writeHeader(mem, entryOffset, 2, 20, 0, 0, 0, 1, 64, 0, prevEntryOffset);
+            publishHead(entryOffset, 1, 2, entryOffset + PostingIndexChainEntry.entrySize(1));
+            Assert.assertEquals("prev " + prevEntryOffset, PostingIndexChainPicker.RESULT_HEADER_UNREADABLE,
+                    PostingIndexChainPicker.findVisibleBySealTxn(mem, 1, 0, header, entry));
+        }
+    }
+
+    @Test
+    public void testFindVisibleBySealTxnEmptyChain() {
+        PostingIndexChainHeader.initialiseEmpty(mem);
+
+        PostingIndexChainHeader.Snapshot header = new PostingIndexChainHeader.Snapshot();
+        PostingIndexChainEntry.Snapshot entry = new PostingIndexChainEntry.Snapshot();
+        Assert.assertEquals(PostingIndexChainPicker.RESULT_EMPTY_CHAIN,
+                PostingIndexChainPicker.findVisibleBySealTxn(mem, 1, 0, header, entry));
+    }
+
+    @Test
+    public void testFindVisibleBySealTxnEntryPastMappingDetected() {
+        // a head that a writer published past the end of the reader's mapping
+        PostingIndexChainHeader.initialiseEmpty(mem);
+        final long headOffset = mem.size() - 16;
+        publishHead(headOffset, 1, 1, mem.size() + 4096);
+
+        PostingIndexChainHeader.Snapshot header = new PostingIndexChainHeader.Snapshot();
+        PostingIndexChainEntry.Snapshot entry = new PostingIndexChainEntry.Snapshot();
+        Assert.assertEquals(PostingIndexChainPicker.RESULT_HEADER_UNREADABLE,
+                PostingIndexChainPicker.findVisibleBySealTxn(mem, 1, 0, header, entry));
+    }
+
+    @Test
+    public void testFindVisibleBySealTxnLenChangedAfterPeekDetected() {
+        // a writer that extends the head between the peek of its LEN and the read of the entry
+        final long[] lenOffset = {-1};
+        final int[] lenReads = {0};
+        mem = Misc.free(mem);
+        mem = new MemoryCARWImpl(64 * 1024, 4, MemoryTag.NATIVE_DEFAULT) {
+            @Override
+            public long getLong(long offset) {
+                final long value = super.getLong(offset);
+                return offset == lenOffset[0] && ++lenReads[0] == 2 ? value + 8 : value;
+            }
+        };
+        mem.jumpTo(64 * 1024);
+        for (long o = 0; o < 64 * 1024; o += 8) {
+            mem.putLong(o, 0L);
+        }
+        PostingIndexChainHeader.initialiseEmpty(mem);
+        long off1 = appendEntry(1, 10, PostingIndexUtils.V2_NO_HEAD);
+        publishHead(off1, 1, 1);
+        lenOffset[0] = off1 + PostingIndexUtils.V2_ENTRY_OFFSET_LEN;
+
+        PostingIndexChainHeader.Snapshot header = new PostingIndexChainHeader.Snapshot();
+        PostingIndexChainEntry.Snapshot entry = new PostingIndexChainEntry.Snapshot();
+        Assert.assertEquals(PostingIndexChainPicker.RESULT_HEADER_UNREADABLE,
+                PostingIndexChainPicker.findVisibleBySealTxn(mem, 1, 0, header, entry));
+        Assert.assertEquals(2, lenReads[0]);
+    }
+
+    @Test
+    public void testFindVisibleBySealTxnUnreadableHeader() {
+        PostingIndexChainHeader.initialiseEmpty(mem);
+        long off1 = appendEntry(1, 10, PostingIndexUtils.V2_NO_HEAD);
+        publishHead(off1, 1, 1);
+        // a publish in flight on both header pages: odd sequences that never settle
+        mem.putLong(PostingIndexUtils.PAGE_A_OFFSET + PostingIndexUtils.V2_HEADER_OFFSET_SEQUENCE_START, 3);
+        mem.putLong(PostingIndexUtils.PAGE_B_OFFSET + PostingIndexUtils.V2_HEADER_OFFSET_SEQUENCE_START, 5);
+
+        PostingIndexChainHeader.Snapshot header = new PostingIndexChainHeader.Snapshot();
+        PostingIndexChainEntry.Snapshot entry = new PostingIndexChainEntry.Snapshot();
+        Assert.assertEquals(PostingIndexChainPicker.RESULT_HEADER_UNREADABLE,
+                PostingIndexChainPicker.findVisibleBySealTxn(mem, 1, 0, header, entry));
+    }
+
+    @Test
+    public void testInitialiseEmpty() {
+        PostingIndexChainHeader.initialiseEmpty(mem);
+
+        PostingIndexChainHeader.Snapshot snapshot = new PostingIndexChainHeader.Snapshot();
+        boolean ok = PostingIndexChainHeader.readUnderSeqlock(mem, snapshot);
+        Assert.assertTrue(ok);
+        Assert.assertEquals(PostingIndexUtils.V2_FORMAT_VERSION, snapshot.formatVersion);
+        Assert.assertEquals(PostingIndexUtils.V2_NO_HEAD, snapshot.headEntryOffset);
+        Assert.assertEquals(0, snapshot.entryCount);
+        Assert.assertEquals(PostingIndexUtils.V2_ENTRY_REGION_BASE, snapshot.regionBase);
+        Assert.assertEquals(PostingIndexUtils.V2_ENTRY_REGION_BASE, snapshot.regionLimit);
+        // Default initialiseEmpty leaves genCounter at -1 so the first
+        // appendNewEntry can use sealTxn=0 (matches .pv.0 naming).
+        Assert.assertEquals(-1L, snapshot.generationCounter);
+        Assert.assertTrue(snapshot.isEmpty());
+    }
+
+    @Test
+    public void testInitialiseEmptyWithExplicitStartSealTxn() {
+        PostingIndexChainHeader.initialiseEmpty(mem, /* startSealTxn */ 7L);
+
+        PostingIndexChainHeader.Snapshot snapshot = new PostingIndexChainHeader.Snapshot();
+        Assert.assertTrue(PostingIndexChainHeader.readUnderSeqlock(mem, snapshot));
+        Assert.assertEquals(6L, snapshot.generationCounter);
+    }
+
+    @Test
+    public void testMultiEntryPicker() {
+        PostingIndexChainHeader.initialiseEmpty(mem);
+        long off1 = appendEntry(1, 10, PostingIndexUtils.V2_NO_HEAD);
+        long off2 = appendEntry(2, 20, off1);
+        long off3 = appendEntry(3, 30, off2);
+        publishHead(off3, /* count */ 3, /* genCounter */ 3);
+
+        PostingIndexChainHeader.Snapshot header = new PostingIndexChainHeader.Snapshot();
+        PostingIndexChainEntry.Snapshot entry = new PostingIndexChainEntry.Snapshot();
+
+        Assert.assertEquals(PostingIndexChainPicker.RESULT_OK,
+                PostingIndexChainPicker.pick(mem, 30L, header, entry));
+        Assert.assertEquals(3, entry.sealTxn);
+
+        Assert.assertEquals(PostingIndexChainPicker.RESULT_OK,
+                PostingIndexChainPicker.pick(mem, 100L, header, entry));
+        Assert.assertEquals(3, entry.sealTxn);
+
+        // Pin at 25 → picks middle (sealTxn=2 with txnAtSeal=20).
+        Assert.assertEquals(PostingIndexChainPicker.RESULT_OK,
+                PostingIndexChainPicker.pick(mem, 25L, header, entry));
+        Assert.assertEquals(2, entry.sealTxn);
+        Assert.assertEquals(20, entry.txnAtSeal);
+
+        // Pin at exactly 20 → still picks middle.
+        Assert.assertEquals(PostingIndexChainPicker.RESULT_OK,
+                PostingIndexChainPicker.pick(mem, 20L, header, entry));
+        Assert.assertEquals(2, entry.sealTxn);
+
+        // Pin at 19 → picks oldest.
+        Assert.assertEquals(PostingIndexChainPicker.RESULT_OK,
+                PostingIndexChainPicker.pick(mem, 19L, header, entry));
+        Assert.assertEquals(1, entry.sealTxn);
+        Assert.assertEquals(10, entry.txnAtSeal);
+
+        // Pin below all entries.
+        Assert.assertEquals(PostingIndexChainPicker.RESULT_NO_VISIBLE_ENTRY,
+                PostingIndexChainPicker.pick(mem, 5L, header, entry));
+    }
+
+    /**
+     * A non-positive LEN (zero or negative) is also a corruption signal -
+     * the picker rejects it without invoking read().
+     */
+    @Test
+    public void testNonPositiveLenDetected() {
         PostingIndexChainHeader.initialiseEmpty(mem);
         long entryOffset = PostingIndexUtils.V2_ENTRY_REGION_BASE;
         PostingIndexChainEntry.writeHeader(
                 mem, entryOffset,
-                1, 10, 0, 0, 0, 0, 64, 0,
-                /* prevEntryOffset */ 999_999L
+                1, 10, 0, 0, 0, 1, 64, 0,
+                PostingIndexUtils.V2_NO_HEAD
         );
-        publishHead(entryOffset, 1, 1, entryOffset + PostingIndexChainEntry.entrySize(0));
+        mem.putLong(entryOffset + PostingIndexUtils.V2_ENTRY_OFFSET_LEN, 0L);
+        publishHead(entryOffset, 1, 1, entryOffset + PostingIndexChainEntry.entrySize(1));
 
         PostingIndexChainHeader.Snapshot header = new PostingIndexChainHeader.Snapshot();
         PostingIndexChainEntry.Snapshot entry = new PostingIndexChainEntry.Snapshot();
-
         Assert.assertEquals(PostingIndexChainPicker.RESULT_HEADER_UNREADABLE,
-                PostingIndexChainPicker.pick(mem, 5L, header, entry));
+                PostingIndexChainPicker.pick(mem, 100L, header, entry));
     }
 
     @Test
-    public void testCircularChainDetected() {
+    public void testPickerEmptyChain() {
         PostingIndexChainHeader.initialiseEmpty(mem);
-        long off1 = PostingIndexUtils.V2_ENTRY_REGION_BASE;
-        long off2 = off1 + PostingIndexChainEntry.entrySize(0);
 
-        PostingIndexChainEntry.writeHeader(mem, off1, 1, 10, 0, 0, 0, 0, 64, 0, off2);
-        PostingIndexChainEntry.writeHeader(mem, off2, 2, 20, 0, 0, 0, 0, 64, 0, off1);
-        publishHead(off2, /* count */ 2, 2, off2 + PostingIndexChainEntry.entrySize(0));
+        PostingIndexChainHeader.Snapshot header = new PostingIndexChainHeader.Snapshot();
+        PostingIndexChainEntry.Snapshot entry = new PostingIndexChainEntry.Snapshot();
+        int result = PostingIndexChainPicker.pick(mem, /* pinnedTxn */ 100L, header, entry);
+
+        Assert.assertEquals(PostingIndexChainPicker.RESULT_EMPTY_CHAIN, result);
+    }
+
+    /**
+     * Regression for the GraalVM crash in the WAL fast-lag bench: the writer
+     * sealed an entry with coverCount=0 (no .pcN footer) but the reader's
+     * .pci sidecar reported coverCount>0, so the cover-footer loop in
+     * PostingIndexChainEntry.read() would step past the entry's LEN. When
+     * the entry hugged the end of the mmap, that stepped past the mapping
+     * itself and SIGSEGV'd. The clamp must zero-fill the missing slots
+     * instead of dereferencing past the entry.
+     */
+    @Test
+    public void testPickerHandlesEntryWrittenWithFewerCoversThanReaderExpects() {
+        PostingIndexChainHeader.initialiseEmpty(mem);
+        long entryOffset = PostingIndexUtils.V2_ENTRY_REGION_BASE;
+        // genCount=1, coverEndOffsets=null - entry is written with no cover
+        // footer (LEN = entrySize(1, 0) = 104).
+        PostingIndexChainEntry.writeHeader(
+                mem, entryOffset,
+                /* sealTxn */ 1, /* txnAtSeal */ 5,
+                /* valueMemSize */ 0, /* maxValue */ 0,
+                /* keyCount */ 0, /* genCount */ 1,
+                /* blockCapacity */ 64, /* coveringFormat */ 0,
+                /* prevEntryOffset */ PostingIndexUtils.V2_NO_HEAD,
+                /* coverEndOffsets */ null
+        );
+        long entryLen = PostingIndexChainEntry.entrySize(1, 0);
+        Assert.assertEquals(104, entryLen);
+        publishHead(entryOffset, 1, 1, entryOffset + entryLen);
 
         PostingIndexChainHeader.Snapshot header = new PostingIndexChainHeader.Snapshot();
         PostingIndexChainEntry.Snapshot entry = new PostingIndexChainEntry.Snapshot();
 
-        Assert.assertEquals(PostingIndexChainPicker.RESULT_HEADER_UNREADABLE,
-                PostingIndexChainPicker.pick(mem, 5L, header, entry));
+        // Reader passes coverCount=2 even though the entry has zero cover
+        // slots. The picker must succeed and the snapshot's
+        // coverFileEndOffsets must be zero-filled - never dereference the
+        // missing footer bytes.
+        Assert.assertEquals(PostingIndexChainPicker.RESULT_OK,
+                PostingIndexChainPicker.pick(mem, /* pinnedTxn */ 100L, /* coverCount */ 2, header, entry));
+        Assert.assertEquals(2, entry.coverFileEndOffsets.size());
+        Assert.assertEquals(0L, entry.coverFileEndOffsets.getQuick(0));
+        Assert.assertEquals(0L, entry.coverFileEndOffsets.getQuick(1));
     }
 
     @Test
@@ -409,14 +757,16 @@ public class PostingIndexChainTest {
         PostingIndexChainEntry.Snapshot entry = new PostingIndexChainEntry.Snapshot();
 
         for (int i = 1; i <= 64; i++) {
+            // genCount=1 so writeHeader populates slot[0].TXN_AT_SEAL; the
+            // entry-level txnAtSeal sourced by read() comes from slot[0].
             PostingIndexChainEntry.writeHeader(
                     mem, offset, /* sealTxn */ i, /* txnAtSeal */ i * 7L,
-                    0, 0, 0, 0, 64, 0, prevOffset
+                    0, 0, 0, /* genCount */ 1, 64, 0, prevOffset
             );
-            long entryLen = PostingIndexChainEntry.entrySize(0);
+            long entryLen = PostingIndexChainEntry.entrySize(1);
             entryCount++;
             activePage = PostingIndexChainHeader.publish(
-                    mem, activePage, offset, entryCount,
+                    mem, activePage, PostingIndexUtils.V2_FORMAT_VERSION, offset, entryCount,
                     PostingIndexUtils.V2_ENTRY_REGION_BASE, offset + entryLen, i
             );
 
@@ -467,9 +817,12 @@ public class PostingIndexChainTest {
         } else {
             offset = prevOffset + PostingIndexChainEntry.entrySize(readGenCount(prevOffset));
         }
+        // genCount=1 so writeHeader populates slot[0].TXN_AT_SEAL (the
+        // single on-disk source of entry-level visibility). Tests that read
+        // entry.txnAtSeal back need an actual slot to source it from.
         PostingIndexChainEntry.writeHeader(
                 mem, offset, sealTxn, txnAtSeal, /* valueMemSize */ 0,
-                /* maxValue */ 0, /* keyCount */ 0, 0,
+                /* maxValue */ 0, /* keyCount */ 0, /* genCount */ 1,
                 /* blockCapacity */ 64, /* coveringFormat */ 0, prevOffset
         );
         return offset;
@@ -489,6 +842,7 @@ public class PostingIndexChainTest {
         PostingIndexChainHeader.publish(
                 mem,
                 snap.pageOffset,
+                PostingIndexUtils.V2_FORMAT_VERSION,
                 headOffset,
                 entryCount,
                 PostingIndexUtils.V2_ENTRY_REGION_BASE,

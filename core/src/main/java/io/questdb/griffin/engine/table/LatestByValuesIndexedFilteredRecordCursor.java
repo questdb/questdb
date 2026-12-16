@@ -29,6 +29,7 @@ import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
+import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.RowCursor;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -37,21 +38,19 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntHashSet;
+import io.questdb.std.IntList;
 import io.questdb.std.Rows;
 import org.jetbrains.annotations.NotNull;
-import org.jetbrains.annotations.Nullable;
 
 class LatestByValuesIndexedFilteredRecordCursor extends AbstractPageFrameRecordCursor {
     private final int columnIndex;
-    private final IntHashSet deferredSymbolKeys;
     private final Function filter;
-    private final IntHashSet found = new IntHashSet();
+    private final IntList remainingKeys = new IntList();
     private final DirectLongList rows;
     private final IntHashSet symbolKeys;
     private SqlExecutionCircuitBreaker circuitBreaker;
     private long index;
     private boolean isTreeMapBuilt;
-    private int keyCount;
     private long lim;
 
     public LatestByValuesIndexedFilteredRecordCursor(
@@ -60,19 +59,26 @@ class LatestByValuesIndexedFilteredRecordCursor extends AbstractPageFrameRecordC
             int columnIndex,
             DirectLongList rows,
             @NotNull IntHashSet symbolKeys,
-            @Nullable IntHashSet deferredSymbolKeys,
             Function filter
     ) {
         super(configuration, metadata);
         this.rows = rows;
         this.columnIndex = columnIndex;
         this.symbolKeys = symbolKeys;
-        this.deferredSymbolKeys = deferredSymbolKeys;
         this.filter = filter;
     }
 
     @Override
+    public void close() {
+        filter.cursorClosed();
+        // Free the shared rows list under the per-query tracker bound in of().
+        rows.close();
+        super.close();
+    }
+
+    @Override
     public boolean hasNext() {
+        circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
         if (!isTreeMapBuilt) {
             buildTreeMap();
             isTreeMapBuilt = true;
@@ -95,12 +101,13 @@ class LatestByValuesIndexedFilteredRecordCursor extends AbstractPageFrameRecordC
         recordB.of(pageFrameCursor);
         filter.init(pageFrameCursor, executionContext);
         circuitBreaker = executionContext.getCircuitBreaker();
-        rows.clear();
-        found.clear();
-        keyCount = -1;
+        frameMemoryPool.setCircuitBreaker(circuitBreaker);
+        rows.setMemoryTracker(executionContext.getMemoryTracker());
+        rows.reopen();
+        remainingKeys.clear();
         isTreeMapBuilt = false;
         // prepare for page frame iteration
-        super.init();
+        super.init(executionContext.getMemoryTracker());
     }
 
     @Override
@@ -125,55 +132,75 @@ class LatestByValuesIndexedFilteredRecordCursor extends AbstractPageFrameRecordC
         filter.toTop();
     }
 
-    private void addFoundKey(int symbolKey, IndexReader indexReader, int frameIndex, long partitionLo, long partitionHi) {
-        int index = found.keyIndex(symbolKey);
-        if (index > -1) {
-            try (RowCursor cursor = indexReader.getCursor(symbolKey, partitionLo, partitionHi)) {
-                while (cursor.hasNext()) {
-                    final long row = cursor.next();
-                    recordA.setRowIndex(row - partitionLo);
-                    if (filter.getBool(recordA)) {
-                        rows.add(Rows.toRowID(frameIndex, row - partitionLo));
-                        found.addAt(index, symbolKey);
-                        break;
-                    }
+    private boolean addFoundKey(
+            int symbolKey,
+            IndexReader indexReader,
+            int invertedFrameIndex,
+            long indexRowLo,
+            long indexRowHi,
+            PageFrameMemory frameMemory
+    ) {
+        try (RowCursor cursor = indexReader.getCursor(
+                symbolKey,
+                indexRowLo,
+                indexRowHi,
+                null,
+                frameMemory.getSourceRowResolver()
+        )) {
+            while (cursor.hasNext()) {
+                // Per the IndexReader.getCursor(key, minValue, maxValue) contract, returned rows are
+                // already relative to minValue == indexRowLo here, so cursor.next() is already
+                // frame-relative. Do not subtract indexRowLo again, or the record is positioned
+                // indexRowLo rows too early when indexRowLo > 0. For a COMPOSITE partition indexRowLo
+                // carries the piece's file-row shift, which is exactly the shift the frame's page
+                // addresses carry, so the un-subtracted row lines up there too.
+                final long row = cursor.next();
+                recordA.setRowIndex(row);
+                if (filter.getBool(recordA)) {
+                    rows.add(Rows.toRowID(invertedFrameIndex, row));
+                    return true;
                 }
             }
         }
+        return false;
     }
 
     private void buildTreeMap() {
-        if (keyCount < 0) {
-            keyCount = symbolKeys.size();
-            if (deferredSymbolKeys != null) {
-                keyCount += deferredSymbolKeys.size();
-            }
+        remainingKeys.clear();
+        for (int i = 0, n = symbolKeys.size(); i < n; i++) {
+            remainingKeys.add(symbolKeys.get(i));
         }
 
         PageFrame frame;
-        while ((frame = frameCursor.next()) != null && found.size() < keyCount) {
-            circuitBreaker.statefulThrowExceptionIfTripped();
+        while (remainingKeys.size() > 0 && (frame = frameCursor.next()) != null) {
+            circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
             final int frameIndex = frameCount;
             final IndexReader indexReader = frame.getIndexReader(columnIndex, IndexReader.DIR_BACKWARD);
-            final long partitionLo = frame.getPartitionLo();
-            final long partitionHi = frame.getPartitionHi() - 1;
+            final long indexRowLo = frame.getIndexRowLo();
+            final long indexRowHi = frame.getIndexRowHi() - 1;
 
-            frameAddressCache.add(frameCount, frame);
-            frameMemoryPool.navigateTo(frameCount++, recordA);
+            frameAddressCache.add(frameIndex, frame);
+            final PageFrameMemory frameMemory = frameMemoryPool.navigateTo(frameCount++);
+            recordA.init(frameMemory);
 
             // Invert page frame indexes, so that they grow asc in time order.
             // That's to be able to do post-processing (sorting) of the result set.
             final int invertedFrameIndex = Rows.MAX_SAFE_PARTITION_INDEX - frameIndex;
-            for (int i = 0, n = symbolKeys.size(); i < n; i++) {
-                int symbolKey = symbolKeys.get(i);
-                addFoundKey(symbolKey, indexReader, invertedFrameIndex, partitionLo, partitionHi);
-            }
-            if (deferredSymbolKeys != null) {
-                for (int i = 0, n = deferredSymbolKeys.size(); i < n; i++) {
-                    int symbolKey = deferredSymbolKeys.get(i);
-                    if (!symbolKeys.contains(symbolKey)) {
-                        addFoundKey(symbolKey, indexReader, invertedFrameIndex, partitionLo, partitionHi);
-                    }
+            // Iterate backward with swap-remove: a found key is replaced by the current last entry and
+            // the list shrinks, so the next (older) frame only probes keys that are still unresolved.
+            for (int i = remainingKeys.size() - 1; i >= 0; i--) {
+                int symbolKey = remainingKeys.getQuick(i);
+                if (addFoundKey(
+                        symbolKey,
+                        indexReader,
+                        invertedFrameIndex,
+                        indexRowLo,
+                        indexRowHi,
+                        frameMemory
+                )) {
+                    int last = remainingKeys.size() - 1;
+                    remainingKeys.setQuick(i, remainingKeys.getQuick(last));
+                    remainingKeys.setPos(last);
                 }
             }
         }

@@ -24,6 +24,7 @@
 
 package io.questdb.cairo.sql;
 
+import io.questdb.cairo.ReaderScanProfile;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
 
@@ -61,6 +62,10 @@ public interface PageFrameCursor extends QuietCloseable, SymbolTableSource {
      * @see #size()
      */
     void calculateSize(RecordCursor.Counter counter);
+
+    default void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, RecordCursor.Counter counter) {
+        calculateSize(counter);
+    }
 
     /**
      * Returns column mapping that bundles local (query) column indexes
@@ -102,6 +107,41 @@ public interface PageFrameCursor extends QuietCloseable, SymbolTableSource {
     StaticSymbolTable getSymbolTable(int columnIndex);
 
     /**
+     * Returns true when the cursor drops whole parquet row groups up front using pushed-down filter
+     * conditions, so its iteration is not a 1:1 pass over the physical partition rows.
+     * <p>
+     * Partition-level metadata counts ({@link #size()} and {@link #calculateSize(RecordCursor.Counter)})
+     * include physical rows from pruned row groups, so callers must instead sum the frames
+     * {@link #next()} returns (pruning drops whole row groups and a frame never spans two, so every
+     * frame holds only rows the scan yields) and report an unknown upfront size. {@link #next(long)}
+     * itself respects pushdown pruning and never collapses a Parquet partition into a physical-row
+     * skip skeleton while a pushdown filter is active. Defaults to false for cursors without pushdown.
+     */
+    default boolean hasActivePushdownFilter() {
+        return false;
+    }
+
+    /**
+     * Returns true when a frame of this cursor can be custom: a frame with a non-zero
+     * {@link PageFrame#getPartitionFrameState()}. Such a frame has no readable raw page
+     * addresses; only {@link PageFrameMemoryPool} can materialize it. Zero-copy consumers,
+     * such as the parquet exporters, must read these cursors row by row.
+     */
+    default boolean hasCustomFrames() {
+        return false;
+    }
+
+    /**
+     * Returns true when this cursor may produce a frame whose row count is inexact, i.e.
+     * one that decodes to fewer rows than its declared span (see
+     * {@link PageFrame#isExactRowCount()}). Metadata-only shortcuts that trust declared
+     * spans (sizes, skipping, LIMIT clamps) must not be taken on such a cursor.
+     */
+    default boolean hasInexactFrames() {
+        return false;
+    }
+
+    /**
      * Returns true if the cursor belongs to an external parquet file, false in case of table partition files.
      */
     boolean isExternal();
@@ -134,6 +174,11 @@ public interface PageFrameCursor extends QuietCloseable, SymbolTableSource {
      * This is a lightweight frame, which should be calculated purely from metadata, e.g. to avoid lifting any of the
      * table's data.
      * <p>
+     * A lightweight frame may span what a readable scan would cut into SEVERAL frames, as long as its row span stays
+     * within the skip target: the caller only charges the span against the skip. An implementation is free to collapse
+     * a whole run of about-to-be-discarded frames into one, and the native cursors do exactly that - a composite
+     * partition would otherwise hand the caller one frame per piece.
+     * <p>
      * When partition size is over the skip target, even partially - a fully populated object must be produced.
      *
      * @param skipTarget the number of rows user wants to skip over in a limit SQL query
@@ -142,29 +187,88 @@ public interface PageFrameCursor extends QuietCloseable, SymbolTableSource {
     @Nullable
     PageFrame next(long skipTarget);
 
+    /**
+     * Tells the cursor that the caller holds no pointer into the memory of any frame
+     * {@link #next(long)} has returned so far, the most recent one included, and never
+     * reads those frames again. A cursor that materializes frames into native memory it
+     * owns may then free that memory or reuse it for the frames it returns next.
+     * Partitions stay open: unlike {@link #releaseOpenPartitions()}, this does not unmap
+     * partition files, which the reader keeps or drops by its scan profile (see
+     * {@link #setScanProfile}).
+     * <p>
+     * A caller that reads frames one at a time and copies what it keeps, such as QWP
+     * egress, calls this before each {@link #next(long)}. A caller that collects frames
+     * before it reads them, such as the async page-frame sequences, must not call it.
+     */
+    default void releaseConsumedFrames() {
+        // no-op by default
+    }
+
+    /**
+     * Releases the partitions of every frame returned before the most recent one. The
+     * caller holds no pointer into the memory of those frames and never reads them again;
+     * it may still read the most recent frame. A cursor that materializes frames into
+     * native memory it owns frees the memory of those frames too.
+     */
     default void releaseOpenPartitions() {
         // no-op by default
     }
 
     /**
-     * Enables or disables streaming mode for the cursor.
-     * When streaming mode is enabled, underlying resources (e.g., partitions) are opened
-     * with hints to release page cache after reading. This is useful for large sequential
-     * scans like Parquet export to avoid page cache exhaustion under memory pressure.
+     * Sets the scan profile of the underlying reader (kernel page-cache
+     * hints, partition retention on pool return). See
+     * {@link io.questdb.cairo.ReaderScanProfile} for the meaning of each
+     * value.
      * <p>
-     * Default implementation is a no-op. Subclasses backed by TableReader should override
-     * this method to delegate to the TableReader's streaming mode setting.
+     * Default implementation is a no-op for cursors that are not backed by a
+     * {@link io.questdb.cairo.TableReader}; backed cursors delegate to
+     * {@link io.questdb.cairo.TableReader#setScanProfile}.
      *
-     * @param enabled true to enable streaming mode, false to disable
+     * @param profile the profile to adopt (non-null)
      */
-    default void setStreamingMode(boolean enabled) {
+    default void setScanProfile(ReaderScanProfile profile) {
         // no-op by default
+    }
+
+    /**
+     * Notifies the cursor that the consumer stops pulling rows for reasons
+     * unrelated to query execution, such as network backpressure or a
+     * suspended PGWire portal. Timing-aware cursors exclude the interval
+     * until {@link #resumeTimer()} from active execution time. No-op by
+     * default. Both methods are idempotent.
+     */
+    default void suspendTimer() {
+    }
+
+    /**
+     * Ends the wait interval started by {@link #suspendTimer()}. No-op by
+     * default and when the cursor is not suspended.
+     */
+    default void resumeTimer() {
     }
 
     /**
      * @return number of rows in all page frames
      */
     long size();
+
+    /**
+     * Returns a cheap O(1) row-count estimate from already-loaded metadata without opening
+     * partitions or binding Delta Runs, or -1 if unavailable. May over- or under-count on
+     * cold Delta tables; callers that need an exact count must use {@link #size()}.
+     */
+    default long sizeEstimate() {
+        return size();
+    }
+
+    /**
+     * Returns a row-count upper bound (never less than the rows yielded), or -1 if unavailable.
+     * May open Delta partition catalogs on cold Delta tables to include late Run rows, unlike
+     * {@link #sizeEstimate()} which stays O(1) on already-loaded metadata.
+     */
+    default long sizeUpperBound() {
+        return sizeEstimate();
+    }
 
     /**
      * @return true if cursor supports fast size calculation,

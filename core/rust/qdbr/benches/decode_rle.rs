@@ -40,7 +40,7 @@ impl BenchAllocator {
     fn new() -> Self {
         let mem_tracking = Box::new(MemTracking::new());
         let tagged_used = Box::new(AtomicUsize::new(0));
-        let allocator = QdbAllocator::new(&*mem_tracking, &*tagged_used, 65);
+        let allocator = QdbAllocator::new(&*mem_tracking, std::ptr::null(), &*tagged_used, 65);
         Self {
             _mem_tracking: mem_tracking,
             _tagged_used: tagged_used,
@@ -320,7 +320,16 @@ fn decode_page_ref(
         num_values: d.num_values,
         is_sorted: d.is_sorted,
     });
-    decode_page(black_box(&pg), dp.as_ref(), bufs, col_info, row_lo, row_hi).expect("decode_page");
+    decode_page(
+        black_box(&pg),
+        dp.as_ref(),
+        bufs,
+        col_info,
+        row_lo,
+        row_hi,
+        None,
+    )
+    .expect("decode_page");
 }
 
 fn bench_decode_rle(c: &mut Criterion) {
@@ -345,6 +354,7 @@ fn bench_decode_rle(c: &mut Criterion) {
                 column_top: 0,
                 format: None,
                 ascii: None,
+                id: None,
             };
 
             group.throughput(Throughput::Elements(ROW_COUNT as u64));

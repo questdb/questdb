@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.orderby;
 
 import io.questdb.cairo.AbstractRecordCursorFactory;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -38,10 +39,10 @@ import io.questdb.std.Misc;
  */
 public class LongTopKRecordCursorFactory extends AbstractRecordCursorFactory {
     private final boolean ascending;
-    private final RecordCursorFactory base;
     private final int columnIndex;
-    private final LongTopKRecordCursor cursor;
     private final int lo;
+    private RecordCursorFactory base;
+    private LongTopKRecordCursor cursor;
 
     public LongTopKRecordCursorFactory(
             RecordMetadata metadata,
@@ -65,6 +66,17 @@ public class LongTopKRecordCursorFactory extends AbstractRecordCursorFactory {
         return base;
     }
 
+    // Top-K selection re-orders/trims the base rows without introducing value sources.
+    @Override
+    public boolean isNonDeterministic() {
+        return base.isNonDeterministic();
+    }
+
+    @Override
+    public boolean isStableWithinExecution() {
+        return base.isStableWithinExecution();
+    }
+
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         final RecordCursor baseCursor = base.getCursor(executionContext);
@@ -80,6 +92,16 @@ public class LongTopKRecordCursorFactory extends AbstractRecordCursorFactory {
     @Override
     public int getScanDirection() {
         return ascending ? SCAN_DIRECTION_FORWARD : SCAN_DIRECTION_BACKWARD;
+    }
+
+    // A top K orders its rows by its one key itself, in the direction it reports.
+    @Override
+    public boolean hasTableScanTimestamp() {
+        final int timestampIndex = getMetadata().getTimestampIndex();
+        return timestampIndex > -1
+                && columnIndex == timestampIndex
+                && timestampIndex == base.getMetadata().getTimestampIndex()
+                && base.hasTableScanTimestamp();
     }
 
     @Override
@@ -120,7 +142,12 @@ public class LongTopKRecordCursorFactory extends AbstractRecordCursorFactory {
 
     @Override
     protected void _close() {
-        Misc.free(base);
-        Misc.free(cursor);
+        final RecordCursorFactory base = this.base;
+        this.base = null;
+        final LongTopKRecordCursor cursor = this.cursor;
+        this.cursor = null;
+        Throwable failure = Misc.freeBestEffort(null, base);
+        failure = Misc.freeBestEffort(failure, cursor);
+        CairoException.rethrowCleanupFailure(failure);
     }
 }

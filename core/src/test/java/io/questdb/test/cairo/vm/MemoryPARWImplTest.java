@@ -29,8 +29,10 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.vm.MemoryPARWImpl;
 import io.questdb.cairo.vm.Vm;
+import io.questdb.griffin.engine.LimitOverflowException;
 import io.questdb.log.LogFactory;
 import io.questdb.std.*;
+import io.questdb.std.str.DirectUtf8String;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.cairo.TestRecord;
 import io.questdb.test.tools.TestUtils;
@@ -355,6 +357,36 @@ public class MemoryPARWImplTest {
                 mem.extend(pageSize * 5);
                 Assert.assertEquals(0, mem.getAppendOffset());
                 Assert.assertEquals(5, mem.getPageCount());
+            }
+        });
+    }
+
+    @Test
+    public void testFailedPageAllocationKeepsAppendOffset() throws Exception {
+        // The memory may not take a second page: a long across the end of the first one fails after its bytes that
+        // fit. The memory keeps the append offset and the page, and a jump back into the page writes there.
+        // The failed allocation must not leak, and closing the memory frees the page it keeps.
+        TestUtils.assertMemoryLeak(() -> {
+            final int pageSize = 1024;
+            try (MemoryPARWImpl mem = new MemoryPARWImpl(pageSize, 1, MemoryTag.NATIVE_DEFAULT)) {
+                for (int i = 0; i < pageSize / Long.BYTES - 1; i++) {
+                    mem.putLong(i);
+                }
+                mem.putInt(7);
+                Assert.assertEquals(pageSize - Integer.BYTES, mem.getAppendOffset());
+                try {
+                    mem.putLong(-1);
+                    Assert.fail();
+                } catch (LimitOverflowException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "Maximum number of pages (1) breached");
+                }
+                Assert.assertEquals(pageSize, mem.getAppendOffset());
+                Assert.assertEquals(1, mem.getPageCount());
+                mem.jumpTo(pageSize - Long.BYTES);
+                mem.putLong(42);
+                Assert.assertEquals(pageSize, mem.getAppendOffset());
+                Assert.assertEquals(pageSize / Long.BYTES - 2, mem.getLong(pageSize - 2 * Long.BYTES));
+                Assert.assertEquals(42, mem.getLong(pageSize - Long.BYTES));
             }
         });
     }
@@ -891,6 +923,13 @@ public class MemoryPARWImplTest {
     }
 
     @Test
+    public void testMalformedUtf8IsRejectedAtomically() {
+        // 64/0 takes the floating-sink path, 8/1 the split-page path
+        assertMalformedUtf8IsRejected(64, 0);
+        assertMalformedUtf8IsRejected(8, 1);
+    }
+
+    @Test
     public void testMaxPages() {
         int pageSize = 256;
         int maxPages = 3;
@@ -1042,6 +1081,35 @@ public class MemoryPARWImplTest {
         Assert.assertEquals(10, Vm.getStorageLength("xyz"));
         assertEquals(4, Vm.getStorageLength(""));
         assertEquals(4, Vm.getStorageLength(null));
+    }
+
+    private static void assertMalformedUtf8IsRejected(int pageSize, int prefixSize) {
+        final long ptr = Unsafe.malloc(2, MemoryTag.NATIVE_DEFAULT);
+        try {
+            Unsafe.putByte(ptr, (byte) '1');
+            Unsafe.putByte(ptr + 1, (byte) 0xC3);
+
+            try (MemoryPARWImpl mem = new MemoryPARWImpl(pageSize, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT)) {
+                for (int i = 0; i < prefixSize; i++) {
+                    mem.putByte((byte) 0);
+                }
+
+                final long rejectedOffset = mem.getAppendOffset();
+                try {
+                    mem.putStrUtf8(new DirectUtf8String().of(ptr, ptr + 2));
+                    Assert.fail("expected the malformed value to be rejected");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "invalid UTF8 in value for");
+                }
+                // the rejected value consumed no space, so the next write lands where it would have
+                Assert.assertEquals(rejectedOffset, mem.getAppendOffset());
+
+                mem.putStr("next");
+                TestUtils.assertEquals("next", mem.getStrA(rejectedOffset));
+            }
+        } finally {
+            Unsafe.free(ptr, 2, MemoryTag.NATIVE_DEFAULT);
+        }
     }
 
     private void testStrRnd(long offset, long pageSize) {

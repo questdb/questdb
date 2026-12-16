@@ -28,12 +28,14 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnVersionReader;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.RowCursor;
+import io.questdb.std.DirectBitSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Path;
 
 public class IndexBwdNullReader implements IndexReader {
     private final ObjList<NullCursor> freeCursors = new ObjList<>();
     private long columnTxn;
+    private long operatingThreadId = -1L;
     private long partitionTxn;
 
     public IndexBwdNullReader(long columnTxn, long partitionTxn) {
@@ -44,6 +46,18 @@ public class IndexBwdNullReader implements IndexReader {
     @Override
     public void close() {
         freeCursors.clear();
+    }
+
+    // The reader stands in for a partition that does not hold the column: every row of it reads as NULL, key 0. Callers
+    // ask only about partitions that hold rows.
+    @Override
+    public int collectDistinctKeys(DirectBitSet foundKeys) {
+        return foundKeys.getAndSet(0) ? 0 : 1;
+    }
+
+    @Override
+    public int collectDistinctKeysInRange(DirectBitSet foundKeys, long rowLo, long rowHi) {
+        return rowLo > rowHi || foundKeys.getAndSet(0) ? 0 : 1;
     }
 
     @Override
@@ -58,12 +72,13 @@ public class IndexBwdNullReader implements IndexReader {
 
     @Override
     public RowCursor getCursor(int key, long minValue, long maxValue) {
+        stampOperatingThread();
         NullCursor c;
         if (freeCursors.size() > 0) {
             c = freeCursors.popLast();
             c.isPooled = false;
         } else {
-            c = new NullCursor(this.freeCursors);
+            c = new NullCursor();
         }
         c.value = key == 0 ? maxValue - minValue : -1;
         return c;
@@ -122,20 +137,25 @@ public class IndexBwdNullReader implements IndexReader {
         // no-op
     }
 
+    // See AbstractBitmapIndexReader.isOperatingThread(): re-pool the NullCursor
+    // only on the reader's operating thread so the plain freeCursors ObjList
+    // mutation stays serialized with getCursor(). Fail-safe on mismatch.
+    private boolean isOperatingThread() {
+        return operatingThreadId == Thread.currentThread().threadId();
+    }
 
-    private static class NullCursor implements RowCursor {
-        private final ObjList<NullCursor> pool;
+    private void stampOperatingThread() {
+        operatingThreadId = Thread.currentThread().threadId();
+    }
+
+    private class NullCursor implements RowCursor {
         private boolean isPooled;
         private long value;
 
-        NullCursor(ObjList<NullCursor> freeCursors) {
-            this.pool = freeCursors;
-        }
-
         @Override
         public void close() {
-            if (pool.size() < MAX_CACHED_FREE_CURSORS && !isPooled) {
-                pool.add(this);
+            if (!isPooled && isOperatingThread() && freeCursors.size() < MAX_CACHED_FREE_CURSORS) {
+                freeCursors.add(this);
                 isPooled = true;
             }
         }

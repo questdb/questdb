@@ -106,6 +106,82 @@ public class QwpTableHeaderTest {
     }
 
     @Test
+    public void testColumnCountWithSignBitSet() {
+        long columnCount = 0x8000000001000000L;
+        byte[] buf = encodeTableHeader("test", 0, columnCount);
+
+        long address = copyToDirectMemory(buf);
+        try {
+            QwpTableHeader header = new QwpTableHeader();
+            header.parse(address, buf.length);
+            Assert.fail("Expected exception for unsigned column count exceeding max");
+        } catch (QwpParseException e) {
+            Assert.assertEquals(QwpParseException.ErrorCode.COLUMN_COUNT_EXCEEDED, e.getErrorCode());
+            Assert.assertTrue(e.getMessage().contains(Long.toUnsignedString(columnCount)));
+        } finally {
+            Unsafe.free(address, buf.length, MemoryTag.NATIVE_DEFAULT);
+        }
+    }
+
+    @Test
+    public void testNameLengthBoundsCheckDoesNotOverflowInt() {
+        byte[] buf = new byte[16];
+        int offset = QwpVarint.encode(buf, 0, Integer.MAX_VALUE);
+        buf[offset++] = 1; // row count
+        buf[offset++] = 1; // column count
+        long address = copyToDirectMemory(buf);
+        try {
+            QwpTableHeader header = new QwpTableHeader(10, Integer.MAX_VALUE);
+            header.parse(address, offset);
+            Assert.fail("Expected HEADER_TOO_SHORT for truncated Integer.MAX_VALUE name length");
+        } catch (QwpParseException e) {
+            Assert.assertEquals(QwpParseException.ErrorCode.HEADER_TOO_SHORT, e.getErrorCode());
+        } finally {
+            Unsafe.free(address, buf.length, MemoryTag.NATIVE_DEFAULT);
+        }
+    }
+
+    @Test
+    public void testNameLengthLimitMustBePositive() {
+        try {
+            new QwpTableHeader(10, 0);
+            Assert.fail("Expected IllegalArgumentException");
+        } catch (IllegalArgumentException e) {
+            Assert.assertEquals("maxNameLength must be positive", e.getMessage());
+        }
+    }
+
+    @Test
+    public void testNameLengthRespectsConfiguredLimit() throws QwpParseException {
+        // The server passes cairo.max.file.name.length; names longer than the
+        // default 127 bytes must parse when the limit is raised.
+        final int maxNameLength = 255;
+        final String acceptedName = "a".repeat(maxNameLength);
+        byte[] accepted = encodeTableHeader(acceptedName, 1, 1);
+        long acceptedAddress = copyToDirectMemory(accepted);
+        try {
+            QwpTableHeader header = new QwpTableHeader(10, maxNameLength);
+            header.parse(acceptedAddress, accepted.length);
+            Assert.assertEquals(acceptedName, header.getTableName());
+        } finally {
+            Unsafe.free(acceptedAddress, accepted.length, MemoryTag.NATIVE_DEFAULT);
+        }
+
+        byte[] rejected = encodeTableHeader("a".repeat(maxNameLength + 1), 1, 1);
+        long rejectedAddress = copyToDirectMemory(rejected);
+        try {
+            QwpTableHeader header = new QwpTableHeader(10, maxNameLength);
+            header.parse(rejectedAddress, rejected.length);
+            Assert.fail("Expected exception for table name over the configured limit");
+        } catch (QwpParseException e) {
+            Assert.assertEquals(QwpParseException.ErrorCode.INVALID_TABLE_NAME, e.getErrorCode());
+            Assert.assertTrue(e.getMessage(), e.getMessage().contains("table name too long: 256 bytes (max 255)"));
+        } finally {
+            Unsafe.free(rejectedAddress, rejected.length, MemoryTag.NATIVE_DEFAULT);
+        }
+    }
+
+    @Test
     public void testParseMultipleTableHeaders() throws QwpParseException {
         // Create buffer with two consecutive table headers
         byte[] header1 = encodeTableHeader("table1", 100, 5);
@@ -310,6 +386,24 @@ public class QwpTableHeaderTest {
     }
 
     @Test
+    public void testRowCountWithSignBitSet() {
+        long rowCount = 0x8000000080000000L;
+        byte[] buf = encodeTableHeader("test", rowCount, 1);
+
+        long address = copyToDirectMemory(buf);
+        try {
+            QwpTableHeader header = new QwpTableHeader();
+            header.parse(address, buf.length);
+            Assert.fail("Expected exception for unsigned row count exceeding max");
+        } catch (QwpParseException e) {
+            Assert.assertEquals(QwpParseException.ErrorCode.ROW_COUNT_EXCEEDED, e.getErrorCode());
+            Assert.assertTrue(e.getMessage().contains(Long.toUnsignedString(rowCount)));
+        } finally {
+            Unsafe.free(address, buf.length, MemoryTag.NATIVE_DEFAULT);
+        }
+    }
+
+    @Test
     public void testRowCountZero() throws QwpParseException {
         byte[] buf = encodeTableHeader("test", 0, 5);
 
@@ -459,7 +553,7 @@ public class QwpTableHeaderTest {
         return address;
     }
 
-    private byte[] encodeTableHeader(String tableName, long rowCount, int columnCount) {
+    private byte[] encodeTableHeader(String tableName, long rowCount, long columnCount) {
         byte[] nameBytes = tableName.getBytes(StandardCharsets.UTF_8);
         int size = QwpVarint.encodedLength(nameBytes.length) +
                 nameBytes.length +

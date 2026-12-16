@@ -32,6 +32,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.MetadataCacheReader;
+import io.questdb.cairo.RowExpiryUtil;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
@@ -50,20 +51,28 @@ import io.questdb.std.Misc;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8Sink;
 import io.questdb.std.str.Utf8StringSink;
 import org.jetbrains.annotations.NotNull;
 
 public class ShowCreateTableRecordCursorFactory extends AbstractRecordCursorFactory {
     public static final int N_DDL_COL = 0;
     private static final RecordMetadata METADATA;
+    // the view a SHOW written in a view reads the table through, see SqlExecutionContext.isTableFunctionVisible()
+    protected final SqlExecutionContext.TableFunctionView tableFunctionView;
     protected final TableToken tableToken;
     protected final int tokenPosition;
-    private final ShowCreateTableCursor cursor = new ShowCreateTableCursor();
+    private ShowCreateTableCursor cursor = new ShowCreateTableCursor();
 
-    public ShowCreateTableRecordCursorFactory(TableToken tableToken, int tokenPosition) {
+    public ShowCreateTableRecordCursorFactory(
+            TableToken tableToken,
+            int tokenPosition,
+            SqlExecutionContext.TableFunctionView tableFunctionView
+    ) {
         super(METADATA);
         this.tableToken = tableToken;
         this.tokenPosition = tokenPosition;
+        this.tableFunctionView = tableFunctionView;
     }
 
     public static void inVolumeToSink(CairoConfiguration configuration, CairoTable table, CharSink<?> sink) {
@@ -85,6 +94,41 @@ public class ShowCreateTableRecordCursorFactory extends AbstractRecordCursorFact
             } else {
                 sink.put(alias);
             }
+        }
+    }
+
+    public static void expireToSink(CharSequence predicate, long cleanupIntervalMicros, CharSink<?> sink) {
+        if (predicate == null || predicate.length() == 0) {
+            return;
+        }
+        sink.putAscii(" EXPIRE ROWS ");
+        RowExpiryUtil.appendExpireClause(sink, predicate);
+        // Only print CLEANUP EVERY when it differs from the (shared) default cadence.
+        if (cleanupIntervalMicros > 0 && cleanupIntervalMicros != RowExpiryUtil.DEFAULT_CLEANUP_INTERVAL_MICROS) {
+            sink.putAscii(" CLEANUP EVERY ");
+            RowExpiryUtil.appendCleanupEvery(sink, cleanupIntervalMicros);
+        }
+    }
+
+    // Emits a stored view/mat-view body with surrounding whitespace removed. The body is always a
+    // complete SELECT, where leading/trailing whitespace is never significant, so this only normalizes
+    // the dump's indentation; a trailing string or identifier literal ends in a quote (> ' '), so no
+    // character inside a literal is ever stripped.
+    public static void putTrimmed(Utf8Sink sink, CharSequence text) {
+        int lo = 0;
+        int hi = text.length();
+        while (lo < hi && text.charAt(lo) <= ' ') {
+            lo++;
+        }
+        while (hi > lo && text.charAt(hi - 1) <= ' ') {
+            hi--;
+        }
+        sink.put(text, lo, hi);
+    }
+
+    public static void tableFormatToSink(int format, CharSink<?> sink) {
+        if (format == TableUtils.TABLE_FORMAT_PARQUET) {
+            sink.putAscii(" FORMAT PARQUET");
         }
     }
 
@@ -119,7 +163,8 @@ public class ShowCreateTableRecordCursorFactory extends AbstractRecordCursorFact
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-        return cursor.of(executionContext, tableToken, tokenPosition);
+        executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+        return cursor.of(executionContext, tableToken, tokenPosition, tableFunctionView);
     }
 
     @Override
@@ -135,8 +180,16 @@ public class ShowCreateTableRecordCursorFactory extends AbstractRecordCursorFact
 
     @Override
     protected void _close() {
-        super._close();
-        Misc.free(cursor);
+        final ShowCreateTableCursor cursor = this.cursor;
+        this.cursor = null;
+        Throwable failure = null;
+        try {
+            super._close();
+        } catch (Throwable th) {
+            failure = th;
+        }
+        failure = Misc.freeBestEffort(failure, cursor);
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     public static class ShowCreateTableCursor implements NoRandomAccessRecordCursor {
@@ -173,10 +226,22 @@ public class ShowCreateTableRecordCursorFactory extends AbstractRecordCursorFact
         public ShowCreateTableCursor of(
                 SqlExecutionContext executionContext,
                 TableToken tableToken,
-                int tokenPosition
+                int tokenPosition,
+                SqlExecutionContext.TableFunctionView tableFunctionView
         ) throws SqlException {
+            // Compilation already hid the table from a principal who may not see it, but the
+            // factory can come from a select cache that another principal populated.
+            if (!executionContext.isTableFunctionVisible(tableToken, tableFunctionView)) {
+                throw SqlException.tableDoesNotExist(tokenPosition, tableToken.getTableName());
+            }
             this.tableToken = tableToken;
             this.executionContext = executionContext;
+            // The token is resolved from the synchronously loaded registry, but the
+            // metadata cache is hydrated lazily; hydrate this table on demand so we do
+            // not report a registered-but-not-yet-cached table as non-existent during
+            // the startup hydration window (or before any catalogue query has warmed an
+            // embedded engine).
+            executionContext.getCairoEngine().getMetadataCache().hydrateTableOnDemand(tableToken);
             try (MetadataCacheReader metadataRO = executionContext.getCairoEngine().getMetadataCache().readLock()) {
                 this.table = metadataRO.getTable(tableToken);
                 if (this.table == null) {
@@ -186,6 +251,9 @@ public class ShowCreateTableRecordCursorFactory extends AbstractRecordCursorFact
                     throw TableReferenceOutOfDateException.of(this.tableToken);
                 }
             }
+            // SHOW CREATE TABLE rejects regular, materialized and live views during parsing
+            // (see SqlParserCallback.getTableToken); guard against any future caller that bypasses it.
+            assert !tableToken.isView() && !tableToken.isMatView() && !tableToken.isLiveView();
 
             toTop();
             return this;
@@ -219,20 +287,18 @@ public class ShowCreateTableRecordCursorFactory extends AbstractRecordCursorFact
                 putPartitionBy();
                 // TTL n unit
                 ttlToSink(sink);
+                // FORMAT PARQUET (only emitted when not the default NATIVE)
+                tableFormatToSink(table.getTableFormat(), sink);
                 // (BYPASS) WAL
                 putWal();
+                // EXPIRE ROWS WHEN <pred> [CLEANUP EVERY <dur>]
+                expireToSink(sink);
             }
             // IN VOLUME OTHER_VOLUME
             putInVolume(config);
-            // DEDUP UPSERT(key1, key2)
+            // DEDUP UPSERT|SKIP KEYS(key1, key2)
             putDedup();
-            // placeholder
-            putAdditional();
             sink.putAscii(';');
-        }
-
-        // placeholder, do not remove!
-        protected void putAdditional() {
         }
 
         protected void putColumn(CairoColumn column) {
@@ -336,7 +402,7 @@ public class ShowCreateTableRecordCursorFactory extends AbstractRecordCursorFact
             if (table.hasDedup()) {
                 boolean afterFirst = false;
                 sink.putAscii('\n');
-                sink.putAscii("DEDUP UPSERT KEYS(");
+                sink.putAscii(table.getDedupMode() == TableUtils.DEDUP_MODE_SKIP ? "DEDUP SKIP KEYS(" : "DEDUP UPSERT KEYS(");
                 for (int i = 0, n = table.getColumnCount(); i < n; i++) {
                     final CairoColumn column = table.getColumnQuiet(i);
                     if (column.isDedupKey()) {
@@ -376,6 +442,12 @@ public class ShowCreateTableRecordCursorFactory extends AbstractRecordCursorFact
         // overridden in ent, do not remove!
         protected void ttlToSink(CharSink<?> sink) {
             ShowCreateTableRecordCursorFactory.ttlToSink(table.getTtlHoursOrMonths(), sink);
+        }
+
+        // protected extension point (parallel to ttlToSink); ent may override, but currently does not --
+        // EXPIRE ROWS renders identically in OSS and ent. Keep it protected so an override stays possible.
+        protected void expireToSink(CharSink<?> sink) {
+            ShowCreateTableRecordCursorFactory.expireToSink(table.getExpiryPredicate(), table.getExpiryCleanupIntervalMicros(), sink);
         }
 
         private static int countCoveringSurvivors(IntList coveringCols, CairoTable table) {

@@ -28,13 +28,21 @@ import io.questdb.metrics.Counter;
 import io.questdb.metrics.CounterWithOneLabel;
 import io.questdb.metrics.CounterWithTwoLabels;
 import io.questdb.metrics.LongGauge;
+import io.questdb.metrics.MetricSnapshotVisitor;
+import io.questdb.metrics.MetricType;
 import io.questdb.metrics.MetricsRegistry;
 import io.questdb.metrics.MetricsRegistryImpl;
 import io.questdb.metrics.NullMetricsRegistry;
 import io.questdb.metrics.Target;
+import io.questdb.metrics.WorkerMetrics;
+import io.questdb.std.Numbers;
 import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.ArrayList;
+import java.util.List;
 
 public class MetricsRegistryTest {
 
@@ -116,6 +124,107 @@ public class MetricsRegistryTest {
     }
 
     @Test
+    public void testGaugeWithNullValueScrapesAsNaN() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            MetricsRegistry metricsRegistry = new MetricsRegistryImpl();
+            LongGauge gauge = metricsRegistry.newLongGauge("gauge");
+
+            gauge.setValue(Numbers.LONG_NULL);
+            assertScrapable(gauge, """
+                    # TYPE questdb_gauge gauge
+                    questdb_gauge NaN
+                    
+                    """);
+
+            gauge.setValue(Long.MIN_VALUE + 1);
+            assertScrapable(gauge, """
+                    # TYPE questdb_gauge gauge
+                    questdb_gauge -9223372036854775807
+                    
+                    """);
+
+            gauge.setValue(Long.MAX_VALUE);
+            assertScrapable(gauge, """
+                    # TYPE questdb_gauge gauge
+                    questdb_gauge 9223372036854775807
+                    
+                    """);
+
+            gauge.setValue(0);
+            assertScrapable(gauge, """
+                    # TYPE questdb_gauge gauge
+                    questdb_gauge 0
+                    
+                    """);
+        });
+    }
+
+    @Test
+    public void testEveryRegisteredMetricIsEnumerable() {
+        MetricsRegistry metricsRegistry = new MetricsRegistryImpl();
+        metricsRegistry.newAtomicLongGauge("atomic").setValue(1);
+        metricsRegistry.newCounter("counter").add(2);
+        CounterWithOneLabel oneLabel = metricsRegistry.newCounter(
+                "one_label",
+                "label",
+                new CharSequence[]{"a", "b"}
+        );
+        oneLabel.inc((short) 1);
+        CounterWithTwoLabels twoLabels = metricsRegistry.newCounter(
+                "two_labels",
+                "label0",
+                new CharSequence[]{"a"},
+                "label1",
+                new CharSequence[]{"x", "y"}
+        );
+        twoLabels.inc((short) 0, (short) 1);
+        metricsRegistry.newDoubleGauge("double").setValue(3.5);
+        metricsRegistry.newLongGauge("long").setValue(4);
+        metricsRegistry.newVirtualGauge("virtual", () -> 5);
+
+        final List<String> values = new ArrayList<>();
+        metricsRegistry.snapshot(new MetricSnapshotVisitor() {
+            @Override
+            public void visitDouble(CharSequence name, double value) {
+                values.add(name + ":DOUBLE_GAUGE:" + value);
+            }
+
+            @Override
+            public void visitLong(CharSequence name, MetricType type, long value) {
+                values.add(name + ":" + type + ":" + value);
+            }
+
+            @Override
+            public void visitLong(CharSequence name, MetricType type, CharSequence labelValue0, long value) {
+                values.add(name + "__" + labelValue0 + ":" + type + ":" + value);
+            }
+
+            @Override
+            public void visitLong(
+                    CharSequence name,
+                    MetricType type,
+                    CharSequence labelValue0,
+                    CharSequence labelValue1,
+                    long value
+            ) {
+                values.add(name + "__" + labelValue0 + "__" + labelValue1 + ":" + type + ":" + value);
+            }
+        });
+
+        Assert.assertEquals(List.of(
+                "atomic:LONG_GAUGE:1",
+                "counter:COUNTER:2",
+                "one_label__a:COUNTER:0",
+                "one_label__b:COUNTER:1",
+                "two_labels__a__x:COUNTER:0",
+                "two_labels__a__y:COUNTER:1",
+                "double:DOUBLE_GAUGE:3.5",
+                "long:LONG_GAUGE:4",
+                "virtual:VIRTUAL_LONG_GAUGE:5"
+        ), values);
+    }
+
+    @Test
     public void testNullCounter() {
         MetricsRegistry metricsRegistry = new NullMetricsRegistry();
         Counter counter = metricsRegistry.newCounter("counter");
@@ -137,10 +246,50 @@ public class MetricsRegistryTest {
         assetNull(gauge);
     }
 
+    @Test
+    public void testWorkerMetricsTrackRangeAfterNoSampleState() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            MetricsRegistryImpl metricsRegistry = new MetricsRegistryImpl();
+            WorkerMetrics metrics = new WorkerMetrics(metricsRegistry);
+            assertWorkerMetrics(metrics, metricsRegistry, Numbers.LONG_NULL, Numbers.LONG_NULL, "NaN", "NaN");
+
+            metrics.update(5, 7);
+            assertWorkerMetrics(metrics, metricsRegistry, 5, 7, "5", "7");
+
+            // values inside the observed range leave it unchanged
+            metrics.update(6, 6);
+            assertWorkerMetrics(metrics, metricsRegistry, 5, 7, "5", "7");
+
+            metrics.update(3, 9);
+            assertWorkerMetrics(metrics, metricsRegistry, 3, 9, "3", "9");
+
+            metrics.clear();
+            assertWorkerMetrics(metrics, metricsRegistry, Numbers.LONG_NULL, Numbers.LONG_NULL, "NaN", "NaN");
+        });
+    }
+
     private static void assertScrapable(Target target, CharSequence expected) {
         try (DirectUtf8Sink sink = new DirectUtf8Sink(32)) {
             target.scrapeIntoPrometheus(sink);
             TestUtils.assertEquals(expected, sink.toString());
+        }
+    }
+
+    private static void assertWorkerMetrics(
+            WorkerMetrics metrics,
+            MetricsRegistry metricsRegistry,
+            long expectedMin,
+            long expectedMax,
+            String expectedScrapedMin,
+            String expectedScrapedMax
+    ) {
+        Assert.assertEquals(expectedMin, metrics.getMinElapsedMicros());
+        Assert.assertEquals(expectedMax, metrics.getMaxElapsedMicros());
+        try (DirectUtf8Sink sink = new DirectUtf8Sink(256)) {
+            metricsRegistry.scrapeIntoPrometheus(sink);
+            final String scraped = sink.toString();
+            TestUtils.assertContains(scraped, "questdb_workers_job_start_micros_min " + expectedScrapedMin + '\n');
+            TestUtils.assertContains(scraped, "questdb_workers_job_start_micros_max " + expectedScrapedMax + '\n');
         }
     }
 

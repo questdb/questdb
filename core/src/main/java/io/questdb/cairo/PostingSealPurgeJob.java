@@ -38,11 +38,13 @@ import io.questdb.mp.SynchronizedJob;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Rows;
 import io.questdb.std.Unsafe;
 import io.questdb.std.WeakMutableObjectPool;
 import io.questdb.std.datetime.MicrosecondClock;
+import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.Path;
 import io.questdb.tasks.PostingSealPurgeTask;
 import org.jetbrains.annotations.TestOnly;
@@ -53,8 +55,6 @@ import java.util.PriorityQueue;
 public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
 
     private static final int COLUMN_NAME_COLUMN = 3;
-    private static final int FROM_TABLE_TXN_COLUMN = 9;
-    private static final Log LOG = LogFactory.getLog(PostingSealPurgeJob.class);
     // Hitting this many consecutive errors switches the job into throttled
     // mode: subsequent iterations are skipped until ERROR_BACKOFF_MICROS
     // elapses, at which point one more attempt is allowed. A clean
@@ -62,6 +62,12 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
     // disabled — that would leak orphan sidecar files for the rest of the
     // process lifetime.
     private static final long ERROR_BACKOFF_MICROS = 60L * 1_000_000L;
+    private static final int FROM_TABLE_TXN_COLUMN = 9;
+    private static final Log LOG = LogFactory.getLog(PostingSealPurgeJob.class);
+    // The reopen of the log after a log failure waits a delay that starts at 0, then 1 s, and doubles up to 60 s, as
+    // MetricsPersistenceJob waits to reopen its writer
+    private static final long LOG_RETRY_DELAY_MAX_MICROS = Micros.MINUTE_MICROS;
+    private static final long LOG_RETRY_DELAY_START_MICROS = Micros.SECOND_MICROS;
     private static final int MAX_ERRORS = 11;
     private static final int PARTITION_BY_COLUMN = 8;
     private static final int PARTITION_NAME_TXN_COLUMN = 7;
@@ -74,7 +80,7 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
     private static final int TO_TABLE_TXN_COLUMN = 10;
     private final MicrosecondClock clock;
     private final Path completedPath;
-    private final int completedWriterIndex;
+    private final CairoEngine engine;
     private final FilesFacade ff;
     private final RingQueue<PostingSealPurgeTask> inQueue;
     private final SCSequence inSubSequence;
@@ -86,7 +92,15 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
     private final TableToken tableToken;
     private long completedFd = -1;
     private long completedFdPartitionTimestamp = Long.MIN_VALUE;
+    private int completedWriterIndex;
     private int errorCount;
+    // the clock at the reopen of the log writer the job holds
+    private long logReopenTimestamp;
+    // The delay of the reopen after the next log failure. A commit that saves rows through a writer held since its
+    // reopen for at least this delay resets it to 0.
+    private long logRetryDelay;
+    // the clock from which the job reopens the log, after a log failure
+    private long logRetryTimestamp;
     private long longBuf;
     private long nextErrorRetryAtMicros;
     private PostingSealPurgeOperator operator;
@@ -96,6 +110,7 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
 
     public PostingSealPurgeJob(CairoEngine engine) throws SqlException {
         try {
+            this.engine = engine;
             CairoConfiguration configuration = engine.getConfiguration();
             this.clock = configuration.getMicrosecondClock();
             this.ff = configuration.getFilesFacade();
@@ -116,37 +131,49 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
                     null,
                     null
             );
-            String tableName = configuration.getSystemTableNamePrefix() + "posting_seal_purge_log";
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                this.tableToken = compiler.query()
-                        .$("CREATE TABLE IF NOT EXISTS \"")
-                        .$(tableName)
-                        .$("\" (" +
-                                "ts timestamp, " +
-                                "table_name symbol, " +
-                                "table_id int, " +
-                                "column_name symbol, " +
-                                "posting_column_name_txn long, " +
-                                "seal_txn long, " +
-                                "partition_timestamp timestamp, " +
-                                "partition_name_txn long, " +
-                                "partition_by int, " +
-                                "from_table_txn long, " +
-                                "to_table_txn long, " +
-                                "timestamp_type int, " +
-                                "completed timestamp" +
-                                ") timestamp(ts) partition by MONTH BYPASS WAL"
-                        )
-                        .createTable(sqlExecutionContext);
+                this.tableToken = createLogTable(configuration, compiler, sqlExecutionContext);
             }
-            this.writer = engine.getWriter(tableToken, "QuestDB system");
+            this.writer = engine.getWriter(tableToken, TableUtils.SYSTEM_WRITER_LOCK_REASON);
             this.completedWriterIndex = writer.getMetadata().getColumnIndex("completed");
             this.operator = new PostingSealPurgeOperator(engine);
             recoverOpenTasks(engine);
+            reopenLogWriterIfDue();
         } catch (Throwable th) {
             close();
             throw th;
         }
+    }
+
+    public static boolean persistReadyTasksDirect(
+            CairoEngine engine,
+            ObjList<PostingSealPurgeTask> tasks,
+            int lo,
+            int hi,
+            long currentTableTxn
+    ) {
+        if (tasks == null || hi <= lo) {
+            return true;
+        }
+        boolean hasReadyTask = false;
+        for (int i = lo, n = Math.min(hi, tasks.size()); i < n; i++) {
+            PostingSealPurgeTask task = tasks.getQuick(i);
+            if (task == null || task.isEmpty()) {
+                continue;
+            }
+            long toTxn = task.getToTableTxn();
+            if (toTxn == Long.MAX_VALUE) {
+                logUnclampedSentinel(task);
+                return false;
+            }
+            if (toTxn <= currentTableTxn) {
+                hasReadyTask = true;
+            }
+        }
+        if (!hasReadyTask) {
+            return true;
+        }
+        return persistTasksDirect0(engine, tasks, lo, hi, currentTableTxn);
     }
 
     @Override
@@ -164,13 +191,13 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
     }
 
     @TestOnly
-    public String getLogTableName() {
-        return tableToken == null ? null : tableToken.getTableName();
+    public int getErrorCountForTesting() {
+        return errorCount;
     }
 
     @TestOnly
-    public int getErrorCountForTesting() {
-        return errorCount;
+    public String getLogTableName() {
+        return tableToken == null ? null : tableToken.getTableName();
     }
 
     @TestOnly
@@ -180,10 +207,10 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
 
     @TestOnly
     public boolean isJobAliveForTesting() {
-        // Returns true while the job is still attempting work. Before the
-        // fix, hitting MAX_ERRORS called close() and made this false
-        // forever; after the fix, error overflow only throttles via a
-        // backoff window and the job remains alive.
+        // Whether the job holds its log writer. Error overflow only throttles
+        // the job via a backoff window, and never closes it. The job also
+        // drains and purges without the log writer, which it reopens on a
+        // retry schedule after a log failure, see reopenLogWriterIfDue().
         return writer != null;
     }
 
@@ -192,8 +219,112 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
         errorCount = v;
     }
 
+    private static long appendTask(TableWriter writer, PostingSealPurgeTask task, long scheduledAt) {
+        TableToken tok = task.getTableToken();
+        TableWriter.Row row = writer.newRow(scheduledAt);
+        row.putSym(TABLE_NAME_COLUMN, tok.getDirName());
+        row.putInt(TABLE_ID_COLUMN, tok.getTableId());
+        row.putSym(COLUMN_NAME_COLUMN, task.getIndexColumnName());
+        row.putLong(POSTING_COLUMN_NAME_TXN_COLUMN, task.getPostingColumnNameTxn());
+        row.putLong(SEAL_TXN_COLUMN, task.getSealTxn());
+        row.putTimestamp(PARTITION_TIMESTAMP_COLUMN, task.getPartitionTimestamp());
+        row.putLong(PARTITION_NAME_TXN_COLUMN, task.getPartitionNameTxn());
+        row.putInt(PARTITION_BY_COLUMN, task.getPartitionBy());
+        row.putLong(FROM_TABLE_TXN_COLUMN, task.getFromTableTxn());
+        row.putLong(TO_TABLE_TXN_COLUMN, task.getToTableTxn());
+        row.putInt(TIMESTAMP_TYPE_COLUMN, task.getTimestampType());
+        row.append();
+        return Rows.toRowID(writer.getPartitionCount() - 1, writer.getTransientRowCount() - 1);
+    }
+
+    private static void closeDirectPersistResource(Closeable resource) {
+        if (resource != null) {
+            try {
+                resource.close();
+            } catch (Throwable th) {
+                LOG.error().$("posting seal purge: direct persist cleanup failed [err=").$(th).I$();
+            }
+        }
+    }
+
     private static int compareRetry(RetryEntry a, RetryEntry b) {
         return Long.compare(a.nextRunTime, b.nextRunTime);
+    }
+
+    private static TableToken createLogTable(
+            CairoConfiguration configuration,
+            SqlCompiler compiler,
+            SqlExecutionContextImpl sqlExecutionContext
+    ) throws SqlException {
+        String tableName = configuration.getSystemTableNamePrefix() + "posting_seal_purge_log";
+        return compiler.query()
+                .$("CREATE TABLE IF NOT EXISTS \"")
+                .$(tableName)
+                .$("\" (" +
+                        "ts timestamp, " +
+                        "table_name symbol, " +
+                        "table_id int, " +
+                        "column_name symbol, " +
+                        "posting_column_name_txn long, " +
+                        "seal_txn long, " +
+                        "partition_timestamp timestamp, " +
+                        "partition_name_txn long, " +
+                        "partition_by int, " +
+                        "from_table_txn long, " +
+                        "to_table_txn long, " +
+                        "timestamp_type int, " +
+                        "completed timestamp" +
+                        ") timestamp(ts) partition by MONTH BYPASS WAL"
+                )
+                .createTable(sqlExecutionContext);
+    }
+
+    private static void logUnclampedSentinel(PostingSealPurgeTask task) {
+        LOG.error().$("posting seal purge: refusing to persist unclamped sentinel toTxn [table=")
+                .$(task.getTableToken())
+                .$(", column=").$(task.getIndexColumnName())
+                .$(", sealTxn=").$(task.getSealTxn())
+                .I$();
+    }
+
+    private static boolean persistTasksDirect0(
+            CairoEngine engine,
+            ObjList<PostingSealPurgeTask> tasks,
+            int lo,
+            int hi,
+            long currentTableTxn
+    ) {
+        TableWriter logWriter = null;
+        SqlExecutionContextImpl sqlExecutionContext = null;
+        try {
+            CairoConfiguration configuration = engine.getConfiguration();
+            sqlExecutionContext = new SqlExecutionContextImpl(engine, 1);
+            sqlExecutionContext.with(
+                    configuration.getFactoryProvider().getSecurityContextFactory().getRootContext(),
+                    null,
+                    null
+            );
+            TableToken logTableToken;
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                logTableToken = createLogTable(configuration, compiler, sqlExecutionContext);
+            }
+            logWriter = engine.getWriter(logTableToken, TableUtils.SYSTEM_WRITER_LOCK_REASON);
+            long scheduledAt = configuration.getMicrosecondClock().getTicks();
+            for (int i = lo, n = Math.min(hi, tasks.size()); i < n; i++) {
+                PostingSealPurgeTask task = tasks.getQuick(i);
+                if (task != null && !task.isEmpty() && task.getToTableTxn() <= currentTableTxn) {
+                    appendTask(logWriter, task, scheduledAt);
+                }
+            }
+            logWriter.commit();
+            return true;
+        } catch (Throwable th) {
+            LOG.error().$("posting seal purge: direct task batch persist failed [err=").$(th).I$();
+            return false;
+        } finally {
+            closeDirectPersistResource(logWriter);
+            closeDirectPersistResource(sqlExecutionContext);
+        }
     }
 
     private void calculateNextRunTime(RetryEntry entry, long now) {
@@ -212,11 +343,14 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
     private void commit() {
         if (writer != null) {
             try {
+                final boolean isSavingRows = writer.getUncommittedRowCount() > 0;
                 writer.commit();
+                // the log took rows through a writer that the job has held for the retry delay since its reopen
+                if (isSavingRows && logRetryDelay > 0 && clock.getTicks() - logReopenTimestamp >= logRetryDelay) {
+                    logRetryDelay = 0;
+                }
             } catch (Throwable th) {
-                LOG.error().$("posting seal purge: log commit failed, disabling writer [err=").$(th).I$();
-                errorCount++;
-                writer = Misc.free(writer);
+                releaseLogWriter("could not commit", th);
             }
         }
     }
@@ -287,37 +421,25 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
         }
     }
 
+    // Without the log writer the entry keeps its row id, -1 for an entry the job drains then, and markCompleted() uses
+    // none until the reopen writes the entry back.
     private void persistTask(RetryEntry entry) {
         if (writer == null) {
             return;
         }
         try {
-            TableToken tok = entry.getTableToken();
-            TableWriter.Row row = writer.newRow(entry.scheduledAt);
-            row.putSym(TABLE_NAME_COLUMN, tok.getDirName());
-            row.putInt(TABLE_ID_COLUMN, tok.getTableId());
-            row.putSym(COLUMN_NAME_COLUMN, entry.getIndexColumnName());
-            row.putLong(POSTING_COLUMN_NAME_TXN_COLUMN, entry.getPostingColumnNameTxn());
-            row.putLong(SEAL_TXN_COLUMN, entry.getSealTxn());
-            row.putTimestamp(PARTITION_TIMESTAMP_COLUMN, entry.getPartitionTimestamp());
-            row.putLong(PARTITION_NAME_TXN_COLUMN, entry.getPartitionNameTxn());
-            row.putInt(PARTITION_BY_COLUMN, entry.getPartitionBy());
-            row.putLong(FROM_TABLE_TXN_COLUMN, entry.getFromTableTxn());
-            row.putLong(TO_TABLE_TXN_COLUMN, entry.getToTableTxn());
-            row.putInt(TIMESTAMP_TYPE_COLUMN, entry.getTimestampType());
-            row.append();
-            entry.logRowId = Rows.toRowID(writer.getPartitionCount() - 1, writer.getTransientRowCount() - 1);
+            // At or after the last row of the log, where rows of one timestamp keep the order of their appends: an
+            // out-of-order append would move the rows whose ids the queued entries keep.
+            entry.logRowId = appendTask(writer, entry, Math.max(entry.scheduledAt, writer.getMaxTimestamp()));
         } catch (Throwable th) {
-            LOG.error().$("posting seal purge: failed to persist task, log writer disabled [err=").$(th).I$();
-            errorCount++;
-            writer = Misc.free(writer);
+            releaseLogWriter("could not save purge task", th);
         }
     }
 
     private boolean processInQueue() {
         boolean useful = false;
         long now = clock.getTicks();
-        while (writer != null) {
+        while (true) {
             long cursor = inSubSequence.next();
             if (cursor < -1) {
                 Os.pause();
@@ -339,13 +461,16 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
         if (useful) {
             commit();
         }
+        reopenLogWriterIfDue();
         return useful;
     }
 
     private boolean processRetryQueue() {
         boolean useful = false;
         long now = clock.getTicks();
-        while (!retryQueue.isEmpty()) {
+        // A purge attempt can outlast another task's backoff. Bound this pass to the initial queue size,
+        // otherwise pinned tasks can rotate through the queue forever and monopolize the worker.
+        for (int remaining = retryQueue.size(); remaining > 0 && !retryQueue.isEmpty(); remaining--) {
             RetryEntry head = retryQueue.peek();
             if (head.nextRunTime > now) {
                 return useful;
@@ -354,7 +479,7 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
             useful = true;
             boolean done;
             try {
-                done = operator.purge(head);
+                done = operator.purge(head, false);
             } catch (Throwable th) {
                 LOG.error().$("posting seal purge: operator threw, re-queuing [err=").$(th).I$();
                 done = false;
@@ -418,7 +543,7 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
                     );
                     boolean done;
                     try {
-                        done = operator.purge(entry);
+                        done = operator.purge(entry, true);
                     } catch (Throwable th) {
                         LOG.error().$("posting seal purge: recovery purge failed [err=").$(th).I$();
                         done = false;
@@ -447,8 +572,57 @@ public class PostingSealPurgeJob extends SynchronizedJob implements Closeable {
             try {
                 writer.truncate();
             } catch (Throwable th) {
-                LOG.error().$("posting seal purge: failed to truncate log table [err=").$(th).I$();
+                releaseLogWriter("could not truncate", th);
             }
+        }
+    }
+
+    // Gives the log writer up after a log failure, and sets the reopen a retry delay ahead. The failure left the writer
+    // in an unknown state, so the job marks it distressed and the pool closes it: the pool keeps a writer whose failed
+    // row was the first since its last commit, see TableWriter.rollback(). The job drains and purges without the log
+    // meanwhile, and marks nothing. Log failures do not count as errors: the retry schedule paces them.
+    private void releaseLogWriter(CharSequence reason, Throwable cause) {
+        final TableWriter releasedWriter = writer;
+        writer = null;
+        closeCompletedFd();
+        logRetryTimestamp = clock.getTicks() + logRetryDelay;
+        logRetryDelay = logRetryDelay == 0 ? LOG_RETRY_DELAY_START_MICROS : Math.min(LOG_RETRY_DELAY_MAX_MICROS, 2 * logRetryDelay);
+        if (releasedWriter != null) {
+            releasedWriter.markDistressed();
+            Misc.free(releasedWriter, cause);
+        }
+        LOG.error().$("posting seal purge: log failed, purging without it until it reopens [table=").$(tableToken)
+                .$(", reason=").$(reason)
+                .$(", retryAt=").$ts(logRetryTimestamp)
+                .$(", error=").$(cause)
+                .I$();
+    }
+
+    // Reopens the log once the retry delay after a log failure has passed, and writes every queued entry back to it at
+    // fresh timestamps: the rows that the job wrote before may be gone or moved, so their ids name no entry any more.
+    private void reopenLogWriterIfDue() {
+        if (writer != null) {
+            return;
+        }
+        final long now = clock.getTicks();
+        if (now < logRetryTimestamp) {
+            return;
+        }
+        try {
+            writer = engine.getWriter(tableToken, TableUtils.SYSTEM_WRITER_LOCK_REASON);
+            logReopenTimestamp = now;
+            completedWriterIndex = writer.getMetadata().getColumnIndex("completed");
+            for (RetryEntry entry : retryQueue) {
+                entry.scheduledAt = now;
+                persistTask(entry);
+                if (writer == null) {
+                    // persistTask() gave the writer up
+                    return;
+                }
+            }
+            commit();
+        } catch (Throwable th) {
+            releaseLogWriter("could not reopen", th);
         }
     }
 

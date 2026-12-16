@@ -30,7 +30,6 @@ import java.io.Closeable;
 
 public interface IODispatcher<C extends IOContext<C>> extends Closeable, Job {
     int DISCONNECT_REASON_KEEPALIVE_OFF = 1;
-    int DISCONNECT_REASON_KEEPALIVE_OFF_RECV = 4;
     int DISCONNECT_REASON_KICKED_OUT_AT_EXTRA_BYTES = 13;
     int DISCONNECT_REASON_KICKED_OUT_AT_RECV = 5;
     int DISCONNECT_REASON_KICKED_OUT_AT_RERUN = 2;
@@ -48,6 +47,7 @@ public interface IODispatcher<C extends IOContext<C>> extends Closeable, Job {
      * Unexpected server error caused connection disconnect (to avoid client working with potentially corrupt server state).
      */
     int DISCONNECT_REASON_SERVER_ERROR = 17;
+    int DISCONNECT_REASON_SERVER_SHUTDOWN = 19;
     int DISCONNECT_REASON_TEST = 16;
     int DISCONNECT_REASON_TLS_SESSION_INIT_FAILED = 18;
     int DISCONNECT_REASON_UNKNOWN_OPERATION = 0;
@@ -62,6 +62,10 @@ public interface IODispatcher<C extends IOContext<C>> extends Closeable, Job {
     int getConnectionCount();
 
     int getPort();
+
+    default boolean hasPendingIOEvents() {
+        return true;
+    }
 
     boolean isListening();
 

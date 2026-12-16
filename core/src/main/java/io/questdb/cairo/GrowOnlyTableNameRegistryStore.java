@@ -61,6 +61,18 @@ public class GrowOnlyTableNameRegistryStore implements Closeable {
         tableNameMemory.sync(false);
     }
 
+    /**
+     * Records a table swap: drops {@code oldToken} and registers {@code newToken} under the same name in one
+     * durable step. Both records are appended and then made durable by one {@code sync}, so a crash cannot
+     * persist the drop without the add. REMOVE is written first so replay folds it before the ADD, matching
+     * {@code reloadFromTablesFile}'s same-name repoint order.
+     */
+    public synchronized void logSwapTable(final TableToken oldToken, final TableToken newToken) {
+        writeEntry(oldToken, OPERATION_REMOVE);
+        writeEntry(newToken, OPERATION_ADD);
+        tableNameMemory.sync(false);
+    }
+
     public GrowOnlyTableNameRegistryStore of(Path rootPath, int version) {
         rootPath.concat(TABLE_REGISTRY_NAME_FILE).putAscii('.').put(version);
         tableNameMemory.smallFile(ff, rootPath.$(), MemoryTag.MMAP_DEFAULT);
@@ -74,10 +86,11 @@ public class GrowOnlyTableNameRegistryStore implements Closeable {
         tableNameMemory.putStr(tableToken.getDirName());
         tableNameMemory.putInt(tableToken.getTableId());
         final int tableType =
-                tableToken.isView() ? TABLE_TYPE_VIEW
-                        : tableToken.isMatView() ? TABLE_TYPE_MAT
-                          : tableToken.isWal() ? TABLE_TYPE_WAL
-                            : TABLE_TYPE_NON_WAL;
+                tableToken.isLiveView() ? TABLE_TYPE_LIVE_VIEW
+                        : tableToken.isView() ? TABLE_TYPE_VIEW
+                          : tableToken.isMatView() ? TABLE_TYPE_MAT
+                            : tableToken.isWal() ? TABLE_TYPE_WAL
+                              : TABLE_TYPE_NON_WAL;
         tableNameMemory.putInt(tableType);
 
         if (operation != OPERATION_REMOVE) {

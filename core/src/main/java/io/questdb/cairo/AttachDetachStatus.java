@@ -27,6 +27,7 @@ package io.questdb.cairo;
 public enum AttachDetachStatus {
     OK(false),
     DETACH_ERR_ACTIVE(false),
+    DETACH_ERR_REMOTE(false),
     DETACH_ERR_MISSING_PARTITION(false),
     DETACH_ERR_MISSING_PARTITION_DIR,
     DETACH_ERR_COPY_META,
@@ -34,15 +35,19 @@ public enum AttachDetachStatus {
     DETACH_ERR_COPY,
     DETACH_ERR_ALREADY_DETACHED(false),
     DETACH_ERR_MKDIR,
+    DETACH_ERR_DELTA(false),
     ATTACH_ERR_PARTITION_EXISTS(false),
     ATTACH_ERR_RENAME,
     ATTACH_ERR_COPY,
     ATTACH_ERR_MISSING_PARTITION(false),
-    ATTACH_ERR_DIR_EXISTS(false),
+    ATTACH_ERR_MISSING_PARQUET_DATA(false),
+    ATTACH_ERR_DIR_EXISTS,
     ATTACH_ERR_EMPTY_PARTITION(false),
+    ATTACH_ERR_DELTA(false),
     ATTACH_ERR_READ_PARTITION,
     ATTACH_ERR_CREATE_PM_FILE,
-    ATTACH_ERR_GENERATE_PM_FILE;
+    ATTACH_ERR_GENERATE_PM_FILE,
+    ATTACH_ERR_STAMP_PM_FILE(false);
 
     private final boolean isCritical;
 

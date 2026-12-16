@@ -33,8 +33,12 @@ import io.questdb.std.Rnd;
 
 import java.util.concurrent.atomic.AtomicLong;
 
+import static io.questdb.cairo.ColumnType.BYTE;
 import static io.questdb.cairo.ColumnType.DOUBLE;
 import static io.questdb.cairo.ColumnType.FLOAT;
+import static io.questdb.cairo.ColumnType.INT;
+import static io.questdb.cairo.ColumnType.LONG;
+import static io.questdb.cairo.ColumnType.SHORT;
 
 public class TableData {
     private final IntLongSortedList index = new IntLongSortedList();
@@ -61,6 +65,17 @@ public class TableData {
         rows.clear();
         index.clear();
         writePermits.set(0);
+    }
+
+    // Takes out a line that the table refused after addLine(), as when the server refuses the request it came in.
+    public synchronized void removeLine(LineData line) {
+        final int lineIndex = rows.indexOf(line);
+        assert lineIndex > -1 : "the line was not added";
+        rows.remove(lineIndex);
+        index.clear();
+        for (int i = 0, n = rows.size(); i < n; i++) {
+            index.add(i, rows.getQuick(i).getTimestamp());
+        }
     }
 
     public synchronized CharSequence generateRows(TableReaderMetadata metadata) {
@@ -137,8 +152,14 @@ public class TableData {
     }
 
     private String getDefaultValue(short colType) {
+        // NULL renderings must match CursorPrinter.printColumn for each type:
+        // - DOUBLE/FLOAT NULL: "null"
+        // - INT/LONG NULL: Numbers.append() prints "null"
+        // - BYTE/SHORT: no NULL sentinel; cursor renders the stored 0 as "0"
+        // - CHAR/UUID/LONG256/TIMESTAMP and string-like types: empty
         return switch (colType) {
-            case DOUBLE, FLOAT -> "null";
+            case DOUBLE, FLOAT, INT, LONG -> "null";
+            case BYTE, SHORT -> "0";
             default -> "";
         };
     }

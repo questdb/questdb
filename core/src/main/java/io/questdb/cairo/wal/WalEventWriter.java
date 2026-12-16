@@ -31,6 +31,7 @@ import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.VarcharTypeDriver;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.griffin.SqlExecutionContext;
@@ -66,6 +67,8 @@ class WalEventWriter implements Closeable {
     private final MemoryMARW eventMem = Vm.getCMARWInstance();
     private final FilesFacade ff;
     private final StringSink sink = new StringSink();
+    // A record was appended since the files were last flushed at the grade a power-loss-durable mode needs.
+    private boolean hasUnflushedRecords;
     private AtomicIntList initialSymbolCounts;
     // used to test older mat view format
     private boolean legacyMatViewFormat;
@@ -86,8 +89,12 @@ class WalEventWriter implements Closeable {
     }
 
     public void close(boolean truncate, byte truncateMode) {
-        eventMem.close(truncate, truncateMode);
-        eventIndexMem.close(truncate, truncateMode);
+        // Close both memories even if the first throws, so a throw from eventMem cannot leak eventIndexMem's mapping.
+        try {
+            eventMem.close(truncate, truncateMode);
+        } finally {
+            eventIndexMem.close(truncate, truncateMode);
+        }
     }
 
     @TestOnly
@@ -225,6 +232,8 @@ class WalEventWriter implements Closeable {
 
     private void appendIndex(long value) {
         eventIndexMem.putLong(value);
+        // Every record ends with its index entry, so this marks every record type, present and future.
+        hasUnflushedRecords = true;
     }
 
     private void init() {
@@ -264,6 +273,20 @@ class WalEventWriter implements Closeable {
         eventMem.putInt(SymbolMapDiffImpl.END_OF_SYMBOL_DIFFS);
     }
 
+    int appendCustomEvent(byte txnType, WalEventPayloadWriter payload) {
+        assert WalTxnType.isDownstreamType(txnType) : "custom event types must be in reserved range 64..127, got: " + txnType;
+        startOffset = eventMem.getAppendOffset() - Integer.BYTES;
+        eventMem.putLong(txn);
+        eventMem.putByte(txnType);
+        payload.write(eventMem);
+        eventMem.putInt(startOffset, (int) (eventMem.getAppendOffset() - startOffset));
+        eventMem.putInt(-1);
+
+        appendIndex(eventMem.getAppendOffset() - Integer.BYTES);
+        eventMem.putInt(WALE_MAX_TXN_OFFSET_32, txn);
+        return txn++;
+    }
+
     /**
      * Append data to the WAL. This method is used for both regular and materialized view data.
      * The method takes various parameters to specify the data range, timestamps, and other options.
@@ -294,7 +317,8 @@ class WalEventWriter implements Closeable {
             long replaceRangeHiTs,
             byte dedupMode
     ) {
-        assert txnType == WalTxnType.MAT_VIEW_DATA || txnType == WalTxnType.DATA : "unexpected txn type: " + txnType;
+        assert txnType == WalTxnType.MAT_VIEW_DATA || txnType == WalTxnType.DATA || txnType == WalTxnType.LIVE_VIEW_DATA
+                : "unexpected txn type: " + txnType;
         startOffset = eventMem.getAppendOffset() - Integer.BYTES;
         eventMem.putLong(txn);
         eventMem.putByte(txnType);
@@ -307,6 +331,11 @@ class WalEventWriter implements Closeable {
             assert lastRefreshBaseTxn != Numbers.LONG_NULL;
             eventMem.putLong(lastRefreshBaseTxn);
             eventMem.putLong(lastRefreshTimestamp);
+        } else if (txnType == WalTxnType.LIVE_VIEW_DATA) {
+            // Reuses the lastRefreshBaseTxn slot to carry the live view's
+            // maxBaseSeqTxnInBlock (highest base sequencer txn this commit reflects).
+            assert lastRefreshBaseTxn != Numbers.LONG_NULL;
+            eventMem.putLong(lastRefreshBaseTxn);
         }
 
         if (dedupMode == WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE) {
@@ -345,7 +374,36 @@ class WalEventWriter implements Closeable {
         eventMem.putInt(WALE_MAX_TXN_OFFSET_32, txn);
         if (txnType == WalTxnType.MAT_VIEW_DATA) {
             eventMem.putInt(WAL_FORMAT_OFFSET_32, WALE_MAT_VIEW_FORMAT_VERSION);
+        } else if (txnType == WalTxnType.LIVE_VIEW_DATA) {
+            eventMem.putInt(WAL_FORMAT_OFFSET_32, WALE_LIVE_VIEW_FORMAT_VERSION);
         }
+        return txn++;
+    }
+
+    // The event of ALTER MATERIALIZED VIEW ... AS: the base table name the statement validated against, the SQL text,
+    // whether the statement changed the base table, and the id and column structure version of the base table that
+    // the statement validated against.
+    int appendMatViewDefinition(
+            @NotNull CharSequence baseTableName,
+            @NotNull CharSequence matViewSql,
+            boolean isBaseTableChange,
+            int baseTableId,
+            long baseStructureVersion
+    ) {
+        startOffset = eventMem.getAppendOffset() - Integer.BYTES;
+        eventMem.putLong(txn);
+        eventMem.putByte(WalTxnType.MAT_VIEW_DEFINITION);
+        eventMem.putStr(baseTableName);
+        eventMem.putStr(matViewSql);
+        eventMem.putBool(isBaseTableChange);
+        eventMem.putInt(baseTableId);
+        eventMem.putLong(baseStructureVersion);
+        eventMem.putInt(startOffset, (int) (eventMem.getAppendOffset() - startOffset));
+        eventMem.putInt(-1);
+
+        appendIndex(eventMem.getAppendOffset() - Integer.BYTES);
+        eventMem.putInt(WALE_MAX_TXN_OFFSET_32, txn);
+        eventMem.putInt(WAL_FORMAT_OFFSET_32, WALE_MAT_VIEW_FORMAT_VERSION);
         return txn++;
     }
 
@@ -356,7 +414,9 @@ class WalEventWriter implements Closeable {
             @Nullable CharSequence invalidationReason,
             long lastPeriodHi,
             @Nullable LongList refreshIntervals,
-            long refreshIntervalsBaseTxn
+            long refreshIntervalsBaseTxn,
+            int baseTableId,
+            @Nullable CharSequence backlogLostReason
     ) {
         startOffset = eventMem.getAppendOffset() - Integer.BYTES;
         eventMem.putLong(txn);
@@ -376,6 +436,9 @@ class WalEventWriter implements Closeable {
             } else {
                 eventMem.putInt(-1);
             }
+            // Trailing fields: older readers stop at the record's length, which the size prefix gives.
+            eventMem.putInt(baseTableId);
+            eventMem.putStr(backlogLostReason);
         }
         eventMem.putInt(startOffset, (int) (eventMem.getAppendOffset() - startOffset));
         eventMem.putInt(-1);
@@ -408,7 +471,8 @@ class WalEventWriter implements Closeable {
 
     int appendViewDefinition(
             @NotNull String viewSql,
-            @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies
+            @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies,
+            int formatVersion
     ) {
         startOffset = eventMem.getAppendOffset() - Integer.BYTES;
         eventMem.putLong(txn);
@@ -432,6 +496,13 @@ class WalEventWriter implements Closeable {
                     eventMem.putStr(key);
                 }
             }
+        }
+
+        // The format version trails the event, which a reader that predates it does not read. A definition of the
+        // initial version leaves it out, so its event is the one an earlier release writes, see
+        // ViewDefinition.append().
+        if (formatVersion > ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL) {
+            eventMem.putInt(formatVersion);
         }
 
         eventMem.putInt(startOffset, (int) (eventMem.getAppendOffset() - startOffset));
@@ -486,11 +557,92 @@ class WalEventWriter implements Closeable {
     }
 
     void sync() {
-        int commitMode = configuration.getCommitMode();
+        // Local WAL events keep the configured grade; a replica does not upload them.
+        sync(configuration.getCommitMode());
+    }
+
+    /**
+     * Flush the WAL events files at the given commit mode's grade, with an fdatasync barrier for ADAPTIVE
+     * at W=0. The data commit path (WalWriter.syncIfRequired0) does not call it under ADAPTIVE: it flushes
+     * the files itself through {@link #barrierFsync()}. The other callers pass the mode they act on.
+     */
+    void sync(int commitMode) {
         if (commitMode != CommitMode.NOSYNC) {
-            eventMem.sync(commitMode == CommitMode.ASYNC);
-            eventIndexMem.sync(commitMode == CommitMode.ASYNC);
+            // With a group window only the shared sequencer flush is batched (an async sync here, which writes
+            // nothing back, and barrierFsync() in syncBeforeSequencing); ADAPTIVE with no window takes MS_SYNC
+            // plus the barrier below.
+            final boolean deferDeviceFlush = commitMode == CommitMode.ADAPTIVE
+                    && configuration.getAdaptiveCommitGroupWindowUs() > 0;
+            final boolean async = commitMode == CommitMode.ASYNC || deferDeviceFlush;
+            eventMem.sync(async);
+            eventIndexMem.sync(async);
+            // The barrier puts the events data and the inode size on the medium before the sequencer record,
+            // in the order data, events, sequencer. Only ordering is needed here: the sequencer flush at the
+            // commit point is the full device flush. MS_SYNC above has written the mapped pages into the files,
+            // so the barrier alone follows it, not barrierFsync()'s flushFile().
+            if (commitMode == CommitMode.ADAPTIVE && !deferDeviceFlush) {
+                if (eventMem.isOpen()) {
+                    ff.barrierFsync(eventMem.getFd());
+                }
+                if (eventIndexMem.isOpen()) {
+                    ff.barrierFsync(eventIndexMem.getFd());
+                }
+                hasUnflushedRecords = false;
+            } else if (commitMode == CommitMode.SYNC) {
+                // MS_SYNC is a range fsync: the records are on the device.
+                hasUnflushedRecords = false;
+            }
         }
+    }
+
+    /**
+     * Orders the WAL event and index files ahead of the sequencer record (see
+     * {@link io.questdb.std.Files#barrierFsync(long)}). It is an ordering barrier, not a durability barrier:
+     * the sequencer flush at the commit point is the full device-cache flush that makes everything ordered
+     * before it durable. For records not msynced with MS_SYNC: off Linux it first writes the mapped pages into
+     * the files (see {@link io.questdb.cairo.vm.api.MemoryMA#flushFile(boolean)}).
+     */
+    void barrierFsync() {
+        if (eventMem.isOpen()) {
+            eventMem.flushFile(true);
+        }
+        if (eventIndexMem.isOpen()) {
+            eventIndexMem.flushFile(true);
+        }
+        hasUnflushedRecords = false;
+    }
+
+    /**
+     * Makes every record appended since the last flush durable before the sequencer names it, at the grade the
+     * mode promises across a power loss, and does nothing when the caller's path has flushed already. Each WAL
+     * writer calls it right before it sequences, so a path that appends a record without its own flush cannot
+     * get a sequencer record ahead of its _event entry.
+     */
+    void syncBeforeSequencing(int commitMode) {
+        if (hasUnflushedRecords && CommitMode.isPowerLossDurable(commitMode)) {
+            sync(commitMode);
+            if (hasUnflushedRecords) {
+                // A group window leaves sync() at an async sync, which writes nothing back.
+                barrierFsync();
+            }
+        }
+    }
+
+    /**
+     * Advisory writeback drain, the wait: waits for the writeback {@link #syncFlushKick()} started. No device
+     * flush, no metadata journalled: the caller's per-file {@code fdatasync} is still the barrier.
+     */
+    void syncFlushDrain() {
+        eventMem.syncFlushDrain();
+        eventIndexMem.syncFlushDrain();
+    }
+
+    /**
+     * Advisory writeback drain, the start: starts writeback of both files and returns without waiting.
+     */
+    void syncFlushKick() {
+        eventMem.syncFlushKick();
+        eventIndexMem.syncFlushKick();
     }
 
     /**
@@ -499,6 +651,9 @@ class WalEventWriter implements Closeable {
      * in addColumn). The method jumps back to the start of the last event, resets
      * the index entry, and rewrites the event so that the updated symbolMapNullFlags
      * are included in the symbol map diffs.
+     * <p>
+     * The rewrite is durable when this returns, in SYNC and ADAPTIVE. The record must not be sequenced yet:
+     * the caller sequences it afterwards.
      */
     int rewriteLastDataRecord(
             byte txnType,
@@ -528,12 +683,20 @@ class WalEventWriter implements Closeable {
         // Decrement txn because appendData will increment it.
         txn--;
 
-        return appendData(
+        final int segmentTxn = appendData(
                 txnType, startRowID, endRowID,
                 minTimestamp, maxTimestamp, outOfOrder,
                 lastRefreshBaseTxn, lastRefreshTimestamp, lastPeriodHi,
                 replaceRangeLowTs, replaceRangeHiTs, dedupMode
         );
+        // Flush the replaced record before the caller sequences it: the record and its index entry are
+        // replaced in place in two files the kernel writes back independently, and nothing names the record
+        // until it is sequenced, so flushing both here in any order is enough.
+        // Local WAL events keep the configured grade; a replica does not upload them.
+        if (CommitMode.isPowerLossDurable(configuration.getCommitMode())) {
+            barrierFsync();
+        }
+        return segmentTxn;
     }
 
     int truncate() {

@@ -38,6 +38,7 @@ import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.SingleCharCharSequence;
 
@@ -70,6 +71,7 @@ public class EqSymCharFunctionFactory implements FunctionFactory {
 
         if (chrFunc.isConstant()) {
             final char constValue = chrFunc.getChar(null);
+            Misc.free(chrFunc);
             if (symFunc.getStaticSymbolTable() != null) {
                 return new ConstCheckColumnFunc(symFunc, constValue);
             } else {

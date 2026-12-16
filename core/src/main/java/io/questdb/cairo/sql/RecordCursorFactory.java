@@ -42,6 +42,7 @@ import io.questdb.std.str.CharSink;
 import io.questdb.std.str.Sinkable;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import java.io.Closeable;
 
@@ -72,6 +73,26 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
     int SCAN_DIRECTION_BACKWARD = 2;
     int SCAN_DIRECTION_FORWARD = 1;
     int SCAN_DIRECTION_OTHER = 0;
+
+    /**
+     * Returns true if this factory may be peeled by the parallel top-K gate, so the
+     * page-frame leaf below it can be wrapped by {@code AsyncTopKRecordCursorFactory}
+     * and this factory rebuilt over that top-K.
+     * <p>
+     * Implementations that return {@code true} must also override
+     * {@link #translateOrderByColumnToBase(int)} to map ORDER BY indices into the
+     * base metadata, and {@link #rewrapOverTopK(RecordCursorFactory, RecordMetadata)}
+     * to reconstruct the wrapper over the new top-K factory. The default returns
+     * {@code false}, which keeps non-projecting factories and projecting factories
+     * that cannot safely splice a top-K below themselves (e.g.
+     * {@code ExtraNullColumnCursorFactory}, whose null-column splice has no base
+     * counterpart) on the generic Sort light path.
+     *
+     * @return true if the factory participates in parallel top-K peeling
+     */
+    default boolean canPeelForTopK() {
+        return false;
+    }
 
     /**
      * Changes the page frame sizes for this factory.
@@ -116,6 +137,19 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
      */
     default boolean fragmentedSymbolTables() {
         return false;
+    }
+
+    /**
+     * Returns the atom holding this factory's shared, per-worker execution state, if any.
+     * Parallel factories keep the atom on the factory, so it outlives the cursor and stays
+     * observable after the frame sequence has been awaited. Tests use it to assert that a
+     * reduce phase released everything it acquired.
+     *
+     * @return the atom, or null if the factory drives no parallel execution state
+     */
+    @TestOnly
+    default @Nullable StatefulAtom getAtom() {
+        return null;
     }
 
     /**
@@ -268,6 +302,26 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
     }
 
     /**
+     * Returns true unless this factory can PROVE its result is stable across two cursor opens.
+     * The contract is fail-safe: the default is {@code true} ("assume unstable") and a factory
+     * asserts determinism by overriding this to return {@code false} only when every value source
+     * it evaluates (projected/aggregate functions, retained filter, interval model, row cursor,
+     * child factories) is itself deterministic. A factory that does not override merely loses
+     * determinism-dependent optimizations; it can never cause wrong results.
+     * <p>
+     * Compile-time consumers (for example scalar-subquery timestamp bounds in
+     * {@code WhereClauseParser}) use this to avoid pruning optimizations that would re-open the
+     * cursor and observe a different value (for example {@code rnd_*} or {@code systimestamp()}).
+     * Returning {@code false} for a factory whose value is genuinely unstable across opens leads
+     * to silently dropped rows, which is why unknown shapes must report {@code true}.
+     *
+     * @return true if two cursor opens can yield different values or stability cannot be proven
+     */
+    default boolean isNonDeterministic() {
+        return true;
+    }
+
+    /**
      * Returns true if the factory stands for nothing more but a projection, so that
      * the above factory (e.g. a parallel GROUP BY one) can steal the projection.
      * <p>
@@ -278,6 +332,89 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
      * @see #getBaseColumnName(int)
      */
     default boolean isProjection() {
+        return false;
+    }
+
+    /**
+     * Returns true if {@code toTop()} on this factory's cursor reruns a stream GROUP BY. A factory
+     * with an input that {@link #getBaseFactory()} does not expose must combine its inputs.
+     */
+    default boolean isRewindRecomputing() {
+        if (recordCursorSupportsRandomAccess()) {
+            return false;
+        }
+        final RecordCursorFactory base = getBaseFactory();
+        return base != null && base.isRewindRecomputing();
+    }
+
+    /**
+     * Returns true if this factory is guaranteed to produce the same result for every cursor
+     * open within a single query execution (same {@code SqlExecutionContext}). This is a weaker
+     * property than {@code !isNonDeterministic()}: a factory projecting {@code now()} or a bind
+     * variable is non-deterministic across executions, yet stable within one, because those
+     * functions re-initialize to the same execution-scoped snapshot on every open.
+     * <p>
+     * Fail-safe like {@link #isNonDeterministic()}: the default claims stability only for
+     * provably deterministic factories, so unknown shapes never enable stability-dependent
+     * optimizations (for example scalar-subquery timestamp pruning in {@code WhereClauseParser}).
+     * Overriding factories must prove that every value source they evaluate is itself stable
+     * within the execution.
+     *
+     * @return true if every cursor open within one execution yields the same result
+     */
+    default boolean isStableWithinExecution() {
+        return !isNonDeterministic();
+    }
+
+    /**
+     * Returns true if this factory reads data from outside the database, i.e. from a source whose
+     * contents QuestDB neither owns nor tracks transactionally (currently {@code read_parquet()}).
+     * <p>
+     * <b>Polarity matters, and it is the opposite of {@link #isNonDeterministic()}.</b> This
+     * property is <i>fail-open</i>: the default is {@code false}, meaning "not external unless a
+     * factory says so". It exists to answer a question of <i>semantic legality</i> (may this query
+     * be persisted as a materialized view?), where a wrong {@code true} rejects SQL that users
+     * already run successfully and permanently invalidates deployed views.
+     * {@link #isNonDeterministic()} answers a question of <i>optimizer safety</i> (may we prune?),
+     * where a wrong {@code true} merely forgoes an optimization. Those two questions have opposite
+     * safe defaults, so they must never share a property: consulting the fail-safe determinism
+     * flag from a rejection gate makes every factory that simply never overrode it illegal by
+     * accident.
+     * <p>
+     * Delegates to the base factory so wrapping factories (projection, filter, sort, limit,
+     * group-by, set operations) report their underlying scan.
+     *
+     * @return true if this factory, or any factory beneath it, reads an external data source
+     */
+    default boolean usesExternalDataSource() {
+        final RecordCursorFactory base = getBaseFactory();
+        return base != null && base.usesExternalDataSource();
+    }
+
+    /**
+     * Returns true if this factory may read a Parquet-format partition storing a column whose
+     * type was later changed by {@code ALTER COLUMN TYPE} (decoded in its source type and
+     * converted lazily, so raw-address readers would misread it). Delegates to the base
+     * factory so wrapping factories report their underlying scan.
+     */
+    default boolean hasParquetConvertedColumns(SqlExecutionContext executionContext) {
+        final RecordCursorFactory base = getBaseFactory();
+        return base != null && base.hasParquetConvertedColumns(executionContext);
+    }
+
+    /**
+     * Returns true when the column that this factory's metadata marks as its timestamp holds, in every row, the
+     * designated timestamp of the table row that the factory read, unchanged, and the rows follow the direction that
+     * {@link #getScanDirection()} reports: ascending for {@link #SCAN_DIRECTION_FORWARD}, descending for
+     * {@link #SCAN_DIRECTION_BACKWARD} ({@link #SCAN_DIRECTION_OTHER} promises no order). A table rejects NULL in its
+     * designated timestamp, so that column holds no NULL. Table scans and their row and index filters, LIMIT, sorts
+     * whose first key is that column, and projections and views that keep it answer true. A Parquet export of a
+     * lazily type-converted column streams such a plan and writes that column as the file's designated timestamp.
+     * <p>
+     * Fail-safe: a factory that cannot prove both facts answers false, the default, and such an export goes through a
+     * temp table.
+     */
+    default boolean hasTableScanTimestamp() {
         return false;
     }
 
@@ -320,7 +457,35 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
     default void revertFromSampleByIndexPageFrameCursorFactory() {
     }
 
+    /**
+     * Re-wraps a freshly-built top-K factory so this factory's output shape is preserved.
+     * Default is a pass-through — factories that do not project simply return the top-K.
+     * Projection wrappers override to re-create themselves over the new base.
+     * <p>
+     * Ownership: after this call the caller must not close the original wrapper; its
+     * state has either transferred to the returned factory or been dropped on the floor,
+     * matching the AsOf/LatestBy peel precedent.
+     *
+     * @param topK            newly-built top-K factory over the page-frame leaf
+     * @param orderedMetadata projected output metadata for the re-wrapped factory
+     * @return re-wrapped factory, or {@code topK} unchanged for non-projecting factories
+     */
+    default RecordCursorFactory rewrapOverTopK(RecordCursorFactory topK, RecordMetadata orderedMetadata) {
+        return topK;
+    }
+
     default void setPushdownFilterCondition(ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions) {
+    }
+
+    /**
+     * Returns true if {@link #newTimeFrameCursor()} returns a cursor that parallel WINDOW and HORIZON
+     * JOINs can read: one whose records and timestamps come from the frames of
+     * {@link #getPageFrameCursor}. Implies {@link #supportsTimeFrameCursor()}.
+     *
+     * @return true if the factory supports concurrent time frames
+     */
+    default boolean supportsConcurrentTimeFrameCursor() {
+        return supportsTimeFrameCursor();
     }
 
     /**
@@ -343,6 +508,41 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
     }
 
     /**
+     * Returns true if {@link #getPageFrameCursor(SqlExecutionContext, int)} produces the exact
+     * same rows as {@link #getCursor(SqlExecutionContext)} in both
+     * {@link PartitionFrameCursorFactory#ORDER_ASC} and
+     * {@link PartitionFrameCursorFactory#ORDER_DESC}, with no row-level filter or index lookup
+     * omitted. Used by {@code LimitRecordCursorFactory} to serve negative limits by scanning
+     * page frames from the end when {@code base.size()} is unknown.
+     */
+    default boolean supportsReversePageFrameScan() {
+        return false;
+    }
+
+    /**
+     * Returns true when this factory's page-frame cursor ({@link #getPageFrameCursor})
+     * yields frames whose column page addresses are fully materialized — a raw
+     * page-frame consumer that reads {@code frame.getPageAddress(col)} directly (the
+     * parquet {@code /exp} / {@code COPY} DIRECT_PAGE_FRAME export, QWP egress) sees
+     * real data.
+     * <p>
+     * The covering-index single-key scan ({@code sym = 'x'}) instead produces
+     * METADATA-ONLY frames: the covered columns are decoded lazily on the async reduce
+     * workers (via {@code PageFrameMemoryPool#patchCoveredFrameMemory}) and the raw
+     * frame addresses are placeholders, so a direct reader would export all-null
+     * covered columns. Such factories return false, and those consumers route them
+     * through the row-wise cursor path, which reads the covered columns the same way
+     * the serial query path does. Delegates to the base factory so a wrapper over a
+     * metadata-only scan reports the same.
+     *
+     * @return true if raw page-frame addresses are directly readable
+     */
+    default boolean producesMaterializedPageFrames() {
+        final RecordCursorFactory base = getBaseFactory();
+        return base == null || base.producesMaterializedPageFrames();
+    }
+
+    /**
      * Returns true if this factory supports multiple independent cursors
      * over the same materialized data. When true,
      * {@link #getSharedCursor(SqlExecutionContext, int)} can be called with
@@ -356,8 +556,8 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
      * Time frames are supported only for full table scan cursors, i.e. "x" queries.
      *
      * @return true if the factory supports time frames
-     * and {@link #getTimeFrameCursor(SqlExecutionContext)}
-     * or {@link #newTimeFrameCursor()} can be safely called.
+     * and {@link #getTimeFrameCursor(SqlExecutionContext)} can be safely called;
+     * {@link #supportsConcurrentTimeFrameCursor()} governs {@link #newTimeFrameCursor()}.
      */
     default boolean supportsTimeFrameCursor() {
         return false;
@@ -383,6 +583,22 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
 
     default void toSink(@NotNull CharSink<?> sink) {
         throw new UnsupportedOperationException("Unsupported for: " + getClass());
+    }
+
+    /**
+     * Translates an ORDER BY column index expressed in this factory's output metadata
+     * to the corresponding column index in the base (page-frame) metadata.
+     * <p>
+     * Returns the input unchanged for factories that do not re-arrange or hide base
+     * columns. Returns a negative value if the projected column cannot be resolved
+     * to a base column (for example, a computed {@code VirtualRecord} column); the
+     * caller must fall back to the generic sort path in that case.
+     *
+     * @param projectedIndex column index in this factory's output metadata
+     * @return column index in the base metadata, or a negative value if unresolvable
+     */
+    default int translateOrderByColumnToBase(int projectedIndex) {
+        return projectedIndex;
     }
 
     /**

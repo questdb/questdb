@@ -38,6 +38,7 @@ import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.ConstantFunction;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -66,8 +67,11 @@ public class ToTimestampVCFunctionFactory implements FunctionFactory {
             throw SqlException.$(argPositions.getQuick(1), "pattern is required");
         }
         if (arg.isConstant()) {
-            return evaluateConstant(arg, pattern, configuration.getDefaultDateLocale(), ColumnType.TIMESTAMP_MICRO);
+            final Function result = evaluateConstant(arg, pattern, configuration.getDefaultDateLocale(), ColumnType.TIMESTAMP_MICRO);
+            Misc.freeObjList(args);
+            return result;
         } else {
+            Misc.free(args.getQuick(1));
             return new Func(arg, pattern, configuration.getDefaultDateLocale(), ColumnType.TIMESTAMP_MICRO, NAME);
         }
     }

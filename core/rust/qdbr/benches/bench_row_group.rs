@@ -2,6 +2,7 @@ use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use parquet2::compression::CompressionOptions;
 use parquet2::write::Version;
 use qdb_core::col_type::{ColumnType, ColumnTypeTag};
+use qdb_parquet_meta::SeqTxn;
 use questdbr::parquet_write::bench::{
     create_row_group_from_partitions, to_compressions, to_encodings, to_parquet_schema, Column,
     Partition, WriteOptions, DEFAULT_BLOOM_FILTER_FPP,
@@ -95,7 +96,8 @@ fn bench_row_group(c: &mut Criterion) {
     {
         let data = PartitionData::new(ROW_COUNT, 0);
         let partition = data.to_partition();
-        let (schema, _meta) = to_parquet_schema(&partition, false, -1).expect("schema");
+        let (schema, _meta) =
+            to_parquet_schema(&partition, false, -1, SeqTxn::UNSET).expect("schema");
         let encodings = to_encodings(&partition);
         let compressions = to_compressions(&partition);
         let bloom_cols = HashSet::new();
@@ -103,7 +105,7 @@ fn bench_row_group(c: &mut Criterion) {
         group.throughput(Throughput::Elements(ROW_COUNT as u64));
         group.bench_function("mixed_single_partition", |b| {
             b.iter(|| {
-                let (row_group, _bloom) = create_row_group_from_partitions(
+                let (row_group, _bloom, _) = create_row_group_from_partitions(
                     &[&partition],
                     0,
                     data.rows(),
@@ -112,6 +114,7 @@ fn bench_row_group(c: &mut Criterion) {
                     options,
                     &compressions,
                     &bloom_cols,
+                    false,
                     false,
                 )
                 .expect("row group");
@@ -130,7 +133,8 @@ fn bench_row_group(c: &mut Criterion) {
             .collect();
         let partitions: Vec<Partition> = parts.iter().map(|p| p.to_partition()).collect();
         let partition_refs: Vec<&Partition> = partitions.iter().collect();
-        let (schema, _meta) = to_parquet_schema(&partitions[0], false, -1).expect("schema");
+        let (schema, _meta) =
+            to_parquet_schema(&partitions[0], false, -1, SeqTxn::UNSET).expect("schema");
         let encodings = to_encodings(&partitions[0]);
         let compressions = to_compressions(&partitions[0]);
         let bloom_cols = HashSet::new();
@@ -139,7 +143,7 @@ fn bench_row_group(c: &mut Criterion) {
         group.throughput(Throughput::Elements(ROW_COUNT as u64));
         group.bench_function("mixed_4_partitions", |b| {
             b.iter(|| {
-                let (row_group, _bloom) = create_row_group_from_partitions(
+                let (row_group, _bloom, _) = create_row_group_from_partitions(
                     &partition_refs,
                     0,
                     last_end,
@@ -148,6 +152,7 @@ fn bench_row_group(c: &mut Criterion) {
                     options,
                     &compressions,
                     &bloom_cols,
+                    false,
                     false,
                 )
                 .expect("row group");

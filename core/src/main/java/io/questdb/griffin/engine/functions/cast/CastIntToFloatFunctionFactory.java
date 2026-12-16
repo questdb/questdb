@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
@@ -41,6 +42,7 @@ public class CastIntToFloatFunctionFactory implements FunctionFactory {
 
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
+        Misc.free(args.getQuick(1));
         return new Func(args.getQuick(0));
     }
 
@@ -51,6 +53,7 @@ public class CastIntToFloatFunctionFactory implements FunctionFactory {
 
         @Override
         public float getFloat(Record rec) {
+            // IntFunction.getFloat() reads getInt(), so this cast wraps too. See CastIntToDouble.
             final int value = arg.getInt(rec);
             return value != Numbers.INT_NULL ? value : Float.NaN;
         }

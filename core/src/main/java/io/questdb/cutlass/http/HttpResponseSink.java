@@ -46,6 +46,7 @@ import io.questdb.std.bytes.Bytes;
 import io.questdb.std.datetime.millitime.DateFormatUtils;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.ex.ZLibException;
+import io.questdb.std.str.DirectString;
 import io.questdb.std.str.StdoutSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8Sink;
@@ -53,6 +54,7 @@ import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import java.io.Closeable;
 
@@ -83,6 +85,7 @@ public class HttpResponseSink implements Closeable, Mutable {
     private final HttpRawSocketImpl rawSocket = new HttpRawSocketImpl();
     private final SimpleResponseImpl simpleResponse = new SimpleResponseImpl();
     private final ResponseSinkImpl sink = new ResponseSinkImpl();
+    private long asciiJsonWordCount;
     private boolean chunkedRequestDone;
     private boolean compressedHeaderDone;
     private boolean compressedOutputReady;
@@ -90,6 +93,8 @@ public class HttpResponseSink implements Closeable, Mutable {
     private int crc = 0;
     private boolean deflateBeforeSend = false;
     private boolean headersSent;
+    // true when the client of the current request asked to close the connection after the response
+    private boolean isConnectionCloseRequested;
     private Socket socket;
     private long total = 0;
     private long totalBytesSent = 0;
@@ -115,6 +120,8 @@ public class HttpResponseSink implements Closeable, Mutable {
         totalBytesSent = 0;
         headersSent = false;
         chunkedRequestDone = false;
+        deflateBeforeSend = false;
+        isConnectionCloseRequested = false;
         simpleResponse.clear();
         resetZip();
     }
@@ -159,6 +166,14 @@ public class HttpResponseSink implements Closeable, Mutable {
                 break;
             }
         }
+    }
+
+    /**
+     * Tells whether the client of the current request asked to close the connection after
+     * the response, which then carries the Connection: close header.
+     */
+    public void setConnectionCloseRequested(boolean isConnectionCloseRequested) {
+        this.isConnectionCloseRequested = isConnectionCloseRequested;
     }
 
     public void setDeflateBeforeSend(boolean deflateBeforeSend, long bufferSize) {
@@ -310,6 +325,11 @@ public class HttpResponseSink implements Closeable, Mutable {
         sendBuf.clearAndPrepareToWriteToBuffer();
     }
 
+    @TestOnly
+    long getAsciiJsonWordCount() {
+        return asciiJsonWordCount;
+    }
+
     HttpResponseHeader getHeader() {
         return headerImpl;
     }
@@ -334,6 +354,7 @@ public class HttpResponseSink implements Closeable, Mutable {
     }
 
     private class ChunkUtf8Sink implements Utf8Sink, Closeable, Mutable {
+
         // the last chunk is a chunk with size zero. it happens to have exactly 8 ascii chars so it fits to long nicely: \r\n00\r\n\r\n
         private static final long EOF_CHUNK_LONG = (long) '\r' << 56 | (long) '\n' << 48 | (long) '0' << 40 | (long) '0' << 32 | (long) '\r' << 24 | (long) '\n' << 16 | (long) '\r' << 8 | (long) '\n';
         private static final long EOF_CHUNK_LONG_BE = Numbers.bswap(EOF_CHUNK_LONG);
@@ -343,6 +364,7 @@ public class HttpResponseSink implements Closeable, Mutable {
         private long bufSize;
         private long bufStart;
         private long bufStartOfData;
+        private int[] ryuE10;
 
         private ChunkUtf8Sink(int bufSize) {
             this.bufSize = bufSize;
@@ -397,6 +419,14 @@ public class HttpResponseSink implements Closeable, Mutable {
                 bufStartOfData = bufStart + MAX_CHUNK_HEADER_SIZE;
                 clear();
             }
+        }
+
+        @Override
+        public int[] ryuScratch() {
+            if (ryuE10 == null) {
+                ryuE10 = new int[1];
+            }
+            return ryuE10;
         }
 
         void clearAndPrepareToWriteToBuffer() {
@@ -574,6 +604,7 @@ public class HttpResponseSink implements Closeable, Mutable {
         private final MillisecondClock clock;
         private boolean chunked;
         private int code;
+        private int[] ryuE10;
 
         public HttpResponseHeaderImpl(MillisecondClock clock) {
             this.clock = clock;
@@ -618,6 +649,14 @@ public class HttpResponseSink implements Closeable, Mutable {
         }
 
         @Override
+        public int[] ryuScratch() {
+            if (ryuE10 == null) {
+                ryuE10 = new int[1];
+            }
+            return ryuE10;
+        }
+
+        @Override
         public void send() throws PeerDisconnectedException, PeerIsSlowToReadException {
             headerImpl.prepareToSend();
             flushSingle();
@@ -653,7 +692,7 @@ public class HttpResponseSink implements Closeable, Mutable {
                 putAscii("Content-Type: ").put(contentType).putEOL();
             }
 
-            if (connectionCloseHeader) {
+            if (connectionCloseHeader || isConnectionCloseRequested) {
                 putAscii("Connection: close").putEOL();
             }
         }
@@ -666,6 +705,34 @@ public class HttpResponseSink implements Closeable, Mutable {
     }
 
     private class ResponseSinkImpl implements Utf8Sink {
+
+        private int[] ryuE10;
+
+        @Override
+        public Utf8Sink escapeJsonStr(@NotNull CharSequence cs, int lo, int hi) {
+            if (hi - (long) lo < 4 || !DirectString.isRawView(cs)
+                    || lo < 0 || hi > cs.length() || hi - (long) lo > buffer.getWriteNAvailable()) {
+                return Utf8Sink.super.escapeJsonStr(cs, lo, hi);
+            }
+            long source = ((DirectString) cs).lo() + ((long) lo << 1);
+            long destination = buffer._wptr;
+            assert destination != 0;
+            int i = lo;
+            while (i <= hi - 4) {
+                final long word = Unsafe.getLong(source);
+                if (!Utf8s.isAsciiJsonUtf16(word)) {
+                    break;
+                }
+                final long packed = (word | (word >>> 8)) & 0x0000ffff0000ffffL;
+                Unsafe.putInt(destination, (int) (packed | (packed >>> 16)));
+                source += Long.BYTES;
+                destination += Integer.BYTES;
+                i += 4;
+            }
+            buffer._wptr = destination;
+            asciiJsonWordCount += (i - lo) >> 2;
+            return Utf8Sink.super.escapeJsonStr(cs, i, hi);
+        }
 
         @Override
         public Utf8Sink put(@Nullable Utf8Sequence us) {
@@ -701,6 +768,14 @@ public class HttpResponseSink implements Closeable, Mutable {
         public Utf8Sink putNonAscii(long lo, long hi) {
             buffer.putNonAscii(lo, hi);
             return this;
+        }
+
+        @Override
+        public int[] ryuScratch() {
+            if (ryuE10 == null) {
+                ryuE10 = new int[1];
+            }
+            return ryuE10;
         }
 
         public void status(int status, CharSequence contentType) {
@@ -744,8 +819,7 @@ public class HttpResponseSink implements Closeable, Mutable {
 
         public void sendStatusNoContent(int code, @Nullable CharSequence header) throws PeerDisconnectedException, PeerIsSlowToReadException {
             if (!headerSent) {
-                buffer.clearAndPrepareToWriteToBuffer();
-                headerImpl.status(httpVersion, code, null, -2L);
+                initNoContentHeader(code);
                 if (header != null) {
                     headerImpl.put(header).put(Misc.EOL);
                 }
@@ -757,8 +831,7 @@ public class HttpResponseSink implements Closeable, Mutable {
 
         public void sendStatusNoContent(int code, @NotNull Utf8Sequence header) throws PeerDisconnectedException, PeerIsSlowToReadException {
             if (!headerSent) {
-                buffer.clearAndPrepareToWriteToBuffer();
-                headerImpl.status(httpVersion, code, null, -2L);
+                initNoContentHeader(code);
                 headerImpl.put(header).put(Misc.EOL);
                 prepareHeaderSink();
                 headerSent = true;
@@ -821,6 +894,15 @@ public class HttpResponseSink implements Closeable, Mutable {
             socket.shutdown(Net.SHUT_WR);
         }
 
+        private void initNoContentHeader(int code) {
+            buffer.clearAndPrepareToWriteToBuffer();
+            headerImpl.status(httpVersion, code, null, -2L);
+            // 1xx/204 prohibit Content-Length; 304 would require the selected representation's length.
+            if (code >= 200 && code != HTTP_NO_CONTENT && code != HTTP_NOT_MODIFIED) {
+                headerImpl.put("Content-Length: 0").put(Misc.EOL);
+            }
+        }
+
         private void sendStatusWithContent(
                 String contentType,
                 int code,
@@ -880,6 +962,7 @@ public class HttpResponseSink implements Closeable, Mutable {
 
     static {
         httpStatusMap.put(HTTP_OK, new Utf8String("OK"));
+        httpStatusMap.put(HTTP_ACCEPTED, new Utf8String("Accepted"));
         httpStatusMap.put(HTTP_NO_CONTENT, new Utf8String("OK"));
         httpStatusMap.put(HTTP_PARTIAL, new Utf8String("Partial content"));
         httpStatusMap.put(HTTP_MOVED_PERM, new Utf8String("Moved Permanently"));

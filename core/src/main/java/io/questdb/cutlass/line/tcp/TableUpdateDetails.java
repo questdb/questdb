@@ -46,6 +46,8 @@ import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.wal.MetadataService;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.log.LogRecord;
+import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.std.BitSet;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
@@ -66,6 +68,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
+import java.util.concurrent.locks.Lock;
 
 import static io.questdb.cairo.TableUtils.ANY_TABLE_VERSION;
 import static io.questdb.cairo.TableUtils.TXN_FILE_NAME;
@@ -80,10 +83,7 @@ public class TableUpdateDetails implements Closeable {
     private final CairoEngine engine;
     private final ThreadLocalDetails[] localDetailsArray;
     private final MillisecondClock millisecondClock;
-    // Set only for WAL tables, i.e. when writerThreadId == -1.
-    private final SecurityContext ownSecurityContext;
     private final Utf8String tableNameUtf8;
-    private final TableToken tableToken;
     private final TimestampDriver timestampDriver;
     private final int timestampIndex;
     private final long writerTickRowsCountMod;
@@ -98,6 +98,11 @@ public class TableUpdateDetails implements Closeable {
     private MetadataService metadataService;
     private int networkIOOwnerCount = 0;
     private long nextCommitTime;
+    // Set only for WAL tables, i.e. when writerThreadId == -1. Identifies who the commit is
+    // authorized as; rebound by updateSecurityContext() on paths where one cached entry can
+    // serve requests that authenticate separately (ILP over HTTP).
+    private SecurityContext ownSecurityContext;
+    private TableToken tableToken;
     private volatile boolean writerInError;
     private int writerThreadId;
 
@@ -181,6 +186,16 @@ public class TableUpdateDetails implements Closeable {
         }
     }
 
+    /**
+     * Throws when this entry's identity may not insert into the table, the check every
+     * commit of the entry's rows runs. QWP also runs it when a table joins a commit batch.
+     */
+    public void authorizeCommit() {
+        if (ownSecurityContext != null) {
+            ownSecurityContext.authorizeInsert(tableToken);
+        }
+    }
+
     @Override
     public void close() {
         synchronized (this) {
@@ -202,12 +217,20 @@ public class TableUpdateDetails implements Closeable {
             if (writerAPI != null) {
                 try {
                     if (commitOnClose) {
-                        authorizeCommit();
-                        writerAPI.commit();
+                        final Lock lock = engine.getRoleSwitchReadLock();
+                        lock.lock();
+                        try {
+                            if (!engine.isReadOnlyMode()) {
+                                authorizeCommit();
+                                writerAPI.commit();
+                            }
+                        } finally {
+                            lock.unlock();
+                        }
                     }
                 } catch (CairoException ex) {
                     if (!ex.isTableDropped()) {
-                        LOG.error().$("cannot commit writer transaction, rolling back before releasing it [table=").$(tableToken).$(",ex=").$((Throwable) ex).I$();
+                        putCommitFailure(LOG.error().$("cannot commit writer transaction, rolling back before releasing it [table=").$(tableToken).$(",ex="), ex).I$();
                     }
                 } catch (Throwable ex) {
                     LOG.error().$("cannot commit writer transaction, rolling back before releasing it [table=").$(tableToken).$(",ex=").$(ex).I$();
@@ -223,25 +246,80 @@ public class TableUpdateDetails implements Closeable {
 
     public void commit(boolean withLag) throws CommitFailedException {
         if (writerAPI.getUncommittedRowCount() > 0) {
+            // Cheap early-out: if the node is already read-only before we attempt to
+            // acquire the lock, skip the lock acquire entirely. This is NOT the
+            // authoritative refusal -- the in-lock re-check below is.
+            if (engine.isReadOnlyMode()) {
+                throw CairoException.readOnlyAccess();
+            }
+            // Hold the role-switch lock across the authoritative re-check and the
+            // actual commit. The role-flip path in EntCairoEngine acquires the same
+            // lock around the REPLICA flag publish, so either:
+            //   (a) the flip runs first: we see REPLICA on the in-lock re-check and
+            //       refuse without committing; or
+            //   (b) we run first: we commit as PRIMARY and the flip waits; when the
+            //       flip publishes REPLICA afterwards the row is already safely committed
+            //       on the (still-PRIMARY-at-that-moment) node.
+            // This closes the TOCTOU window between the gate-read and writerAPI.commit().
+            final Lock lock = engine.getRoleSwitchReadLock();
+            lock.lock();
             try {
-                authorizeCommit();
-                if (withLag) {
-                    writerAPI.ic();
-                } else {
-                    writerAPI.commit();
+                // Authoritative in-lock re-check. The read-only refusal is thrown from outside
+                // the commit try/catch below so it propagates as-is (ILP-TCP disconnects, ILP-HTTP
+                // returns SECURITY_ERROR) and is never confused with a genuine ACL denial from
+                // authorizeCommit(): a real authorization failure must still roll back the writer
+                // and surface as a wrapped CommitFailedException, exactly as before this gate existed.
+                if (engine.isReadOnlyMode()) {
+                    throw CairoException.readOnlyAccess();
                 }
-            } catch (CairoException ex) {
-                if (!ex.isTableDropped()) {
+                try {
+                    authorizeCommit();
+                    if (withLag) {
+                        writerAPI.ic();
+                    } else {
+                        writerAPI.commit();
+                    }
+                } catch (CairoException ex) {
+                    if (!ex.isTableDropped()) {
+                        handleCommitException(ex);
+                    }
+                    throw CommitFailedException.instance(ex, ex.isTableDropped());
+                } catch (Throwable ex) {
                     handleCommitException(ex);
+                    throw CommitFailedException.instance(ex, false);
                 }
-                throw CommitFailedException.instance(ex, ex.isTableDropped());
-            } catch (Throwable ex) {
-                handleCommitException(ex);
-                throw CommitFailedException.instance(ex, false);
+            } finally {
+                lock.unlock();
             }
         }
         if (isWal() && tableToken != engine.getTableTokenIfExists(tableToken.getTableName())) {
             setWriterInError();
+        }
+    }
+
+    /**
+     * {@link #commit(boolean)} without lag for a caller that already holds the role-switch
+     * read lock and checked {@link CairoEngine#isReadOnlyMode()} under it, as a QWP commit
+     * batch does once for all its tables: the role cannot change while the lock is held, so
+     * this skips the lock and the re-check. It also skips the renamed-table check that marks
+     * this entry's writer in error, which only the commit loops of the table caches act on.
+     * The writer holds rows to commit, as a commit batch's table always does. Authorizes the
+     * commit and reports a failure like {@code commit(false)}.
+     */
+    public void commitUnderRoleSwitchFence() throws CommitFailedException {
+        assert SuspensionScope.hasAnyRoleSwitchLock() : "the caller must hold the role-switch read lock";
+        assert writerAPI.getUncommittedRowCount() > 0 : "a fenced commit has no rows to commit";
+        try {
+            authorizeCommit();
+            writerAPI.commit();
+        } catch (CairoException ex) {
+            if (!ex.isTableDropped()) {
+                handleCommitException(ex);
+            }
+            throw CommitFailedException.instance(ex, ex.isTableDropped());
+        } catch (Throwable ex) {
+            handleCommitException(ex);
+            throw CommitFailedException.instance(ex, false);
         }
     }
 
@@ -267,6 +345,18 @@ public class TableUpdateDetails implements Closeable {
 
     public int getWalId() {
         return writerAPI != null ? writerAPI.getWalId() : -1;
+    }
+
+    /**
+     * The uncommitted row count at which {@link #commitIfMaxUncommittedRowsCountReached()}
+     * commits. Callers that must keep the commit from firing compare against this value,
+     * never a configuration value of their own.
+     */
+    public long getMetaMaxUncommittedRows() {
+        if (metadataService != null) {
+            return metadataService.getMetaMaxUncommittedRows();
+        }
+        return defaultMaxUncommittedRows;
     }
 
     public MillisecondClock getMillisecondClock() {
@@ -369,22 +459,49 @@ public class TableUpdateDetails implements Closeable {
         }
     }
 
-    private void authorizeCommit() {
-        if (ownSecurityContext != null) {
-            ownSecurityContext.authorizeInsert(tableToken);
-        }
+    /**
+     * Rebinds the identity this entry's commits are authorized as. ILP-over-HTTP caches one
+     * entry per table for the lifetime of a keep-alive TCP connection, while every HTTP
+     * request on that connection authenticates on its own, so the identity captured when the
+     * entry was created can differ from the identity whose rows are about to be written.
+     * Without this rebind, {@link #authorizeCommit()} would keep checking the first identity
+     * and let a later, possibly less privileged, request inherit its INSERT permission.
+     * <p>
+     * Safe to call only when the entry holds no uncommitted rows from another identity, which
+     * is what the ILP-over-HTTP lifecycle guarantees: rows are committed when the request
+     * completes, and anything left over is rolled back before the next request starts.
+     */
+    public void updateSecurityContext(@Nullable SecurityContext securityContext) {
+        this.ownSecurityContext = securityContext;
     }
 
-    private long getMetaMaxUncommittedRows() {
-        if (metadataService != null) {
-            return metadataService.getMetaMaxUncommittedRows();
+    /**
+     * Rebinds this entry's table token. Called by QWP salvage after
+     * {@code goActive()} replayed a RENAME into the writer: the salvage commit
+     * and its insert authorization must run under the renamed table's identity,
+     * not the name this entry was cached under. The entry is evicted right
+     * after the salvage, so the rebound token never serves another lookup.
+     */
+    public void updateTableToken(TableToken tableToken) {
+        this.tableToken = tableToken;
+    }
+
+    protected CairoEngine getEngine() {
+        return engine;
+    }
+
+    // A clean row refusal is the sender's bad data: the record takes its message alone. Any other failure takes its stack
+    // trace too.
+    private static LogRecord putCommitFailure(LogRecord record, Throwable ex) {
+        if (isCleanRowRefusal(ex)) {
+            return record.$safe(((CairoException) ex).getFlyweightMessage());
         }
-        return defaultMaxUncommittedRows;
+        return record.$(ex);
     }
 
     private void handleCommitException(Throwable ex) {
         setWriterInError();
-        LOG.error().$("could not commit [table=").$(tableToken).$(", e=").$(ex).I$();
+        putCommitFailure(LOG.error().$("could not commit [table=").$(tableToken).$(", e="), ex).I$();
         try {
             writerAPI.rollback();
         } catch (Throwable th) {
@@ -441,6 +558,19 @@ public class TableUpdateDetails implements Closeable {
         tick();
     }
 
+    /**
+     * Whether a commit failed only because the table refused the sender's rows, and WalWriter rolled them back: a
+     * materialized view refuses a backfill row past its frozen zone, every row once its REFRESH LIMIT is gone, and
+     * every row while a new limit waits in its WAL. That is the sender's bad data. When the rollback fails, WalWriter
+     * attaches the fault to the refusal as suppressed, and the writer is distressed, which is a server fault, so a
+     * refusal that carries a suppressed failure is not a clean one.
+     */
+    static boolean isCleanRowRefusal(Throwable ex) {
+        return ex instanceof CairoException e
+                && (e.isSchemaMismatch() || e.isManagedZoneRefusal())
+                && e.getSuppressed().length == 0;
+    }
+
     ThreadLocalDetails getThreadLocalDetails(int workerId) {
         lastMeasurementMillis = millisecondClock.getTicks();
         return localDetailsArray[workerId];
@@ -459,8 +589,16 @@ public class TableUpdateDetails implements Closeable {
             try {
                 if (commit) {
                     LOG.debug().$("release commit [table=").$(tableToken).I$();
-                    authorizeCommit();
-                    writerAPI.commit();
+                    final Lock lock = engine.getRoleSwitchReadLock();
+                    lock.lock();
+                    try {
+                        if (!engine.isReadOnlyMode()) {
+                            authorizeCommit();
+                            writerAPI.commit();
+                        }
+                    } finally {
+                        lock.unlock();
+                    }
                 }
             } catch (Throwable ex) {
                 LOG.error().$("writer commit failed, force closing it [table=").$(tableToken).$(",ex=").$(ex).I$();

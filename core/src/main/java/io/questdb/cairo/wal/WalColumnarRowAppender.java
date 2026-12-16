@@ -98,6 +98,7 @@ public class WalColumnarRowAppender implements ColumnarRowAppender, QuietCloseab
 
     @Override
     public void beginColumnarWrite(int rowCount) {
+        walWriter.throwIfCommitPrepared("begin a columnar write");
         walWriter.checkDistressed();
         if (inColumnarWrite) {
             throw CairoException.nonCritical().put("already in columnar write mode");
@@ -105,6 +106,11 @@ public class WalColumnarRowAppender implements ColumnarRowAppender, QuietCloseab
         // Handle pending segment roll, similar to what newRow() does.
         // This is needed when columns are added while rollSegmentOnNextRow is true,
         // since addColumn defers opening column files until the segment is rolled.
+        // The roll opens an empty segment without copying rows, so it must never
+        // find uncommitted rows: the flag is set only after a commit and by
+        // rollUncommittedToNewSegment with nothing uncommitted. QWP commit batching
+        // keeps rows uncommitted across blocks and relies on this.
+        assert !walWriter.rollSegmentOnNextRow || walWriter.getUncommittedRowCount() == 0;
         try {
             if (walWriter.rollSegmentOnNextRow) {
                 walWriter.rollSegment();
@@ -197,6 +203,27 @@ public class WalColumnarRowAppender implements ColumnarRowAppender, QuietCloseab
                 }
 
                 ArrayTypeDriver.appendValue(auxMem, dataMem, reusableArray);
+            }
+        }
+
+        walWriter.setRowValueNotNullColumnar(columnIndex, startRowId + rowCount - 1);
+    }
+
+    @Override
+    public void putBinaryColumn(int columnIndex, QwpStringColumnCursor cursor, int rowCount) throws QwpParseException {
+        checkInColumnarWrite();
+
+        MemoryMA dataMem = walWriter.getDataColumn(columnIndex);
+        MemoryMA auxMem = walWriter.getAuxColumn(columnIndex);
+
+        cursor.resetRowPosition();
+        for (int row = 0; row < rowCount; row++) {
+            cursor.advanceRow();
+            if (cursor.isNull()) {
+                auxMem.putLong(dataMem.putNullBin());
+            } else {
+                DirectUtf8Sequence value = cursor.getUtf8Value();
+                auxMem.putLong(dataMem.putBin(value.ptr(), value.size()));
             }
         }
 
@@ -499,114 +526,16 @@ public class WalColumnarRowAppender implements ColumnarRowAppender, QuietCloseab
     public void putFixedColumn(
             int columnIndex, long valuesAddress, int valueCount, int valueSize, long nullBitmapAddress, int rowCount
     ) {
+        // Kept small so the JIT can inline it into its callers' per-column loops;
+        // the null-expanding switch lives in putFixedColumnWithNulls.
         checkInColumnarWrite();
-
-        MemoryMA dataMem = walWriter.getDataColumn(columnIndex);
-        int columnType = walWriter.getMetadata().getColumnType(columnIndex);
-
         if (nullBitmapAddress == 0) {
-            // Fast path: no nulls, direct memory copy
-            dataMem.putBlockOfBytes(valuesAddress, (long) valueCount * valueSize);
+            // No nulls: a direct copy.
+            walWriter.getDataColumn(columnIndex).putBlockOfBytes(valuesAddress, (long) valueCount * valueSize);
+            walWriter.setRowValueNotNullColumnar(columnIndex, startRowId + rowCount - 1);
         } else {
-            // Expand sparse to dense, inserting null sentinels
-            int valueIdx = 0;
-            switch (ColumnType.tagOf(columnType)) {
-                case ColumnType.BYTE -> {
-                    for (int row = 0; row < rowCount; row++) {
-                        if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
-                            dataMem.putByte((byte) 0);
-                        } else {
-                            dataMem.putByte(Unsafe.getByte(valuesAddress + valueIdx));
-                            valueIdx++;
-                        }
-                    }
-                }
-                case ColumnType.SHORT, ColumnType.CHAR -> {
-                    for (int row = 0; row < rowCount; row++) {
-                        if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
-                            dataMem.putShort((short) 0);
-                        } else {
-                            dataMem.putShort(Unsafe.getShort(valuesAddress + (long) valueIdx * 2));
-                            valueIdx++;
-                        }
-                    }
-                }
-                case ColumnType.INT -> {
-                    for (int row = 0; row < rowCount; row++) {
-                        if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
-                            dataMem.putInt(Numbers.INT_NULL);
-                        } else {
-                            dataMem.putInt(Unsafe.getInt(valuesAddress + (long) valueIdx * 4));
-                            valueIdx++;
-                        }
-                    }
-                }
-                case ColumnType.FLOAT -> {
-                    for (int row = 0; row < rowCount; row++) {
-                        if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
-                            dataMem.putFloat(Float.NaN);
-                        } else {
-                            dataMem.putFloat(Unsafe.getFloat(valuesAddress + (long) valueIdx * 4));
-                            valueIdx++;
-                        }
-                    }
-                }
-                case ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP -> {
-                    for (int row = 0; row < rowCount; row++) {
-                        if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
-                            dataMem.putLong(Numbers.LONG_NULL);
-                        } else {
-                            dataMem.putLong(Unsafe.getLong(valuesAddress + (long) valueIdx * 8));
-                            valueIdx++;
-                        }
-                    }
-                }
-                case ColumnType.DOUBLE -> {
-                    for (int row = 0; row < rowCount; row++) {
-                        if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
-                            dataMem.putDouble(Double.NaN);
-                        } else {
-                            dataMem.putDouble(Unsafe.getDouble(valuesAddress + (long) valueIdx * 8));
-                            valueIdx++;
-                        }
-                    }
-                }
-                case ColumnType.UUID, ColumnType.LONG128 -> {
-                    for (int row = 0; row < rowCount; row++) {
-                        if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
-                            dataMem.putLong128(Numbers.LONG_NULL, Numbers.LONG_NULL);
-                        } else {
-                            long addr = valuesAddress + (long) valueIdx * 16;
-                            dataMem.putLong128(
-                                    Unsafe.getLong(addr),
-                                    Unsafe.getLong(addr + 8)
-                            );
-                            valueIdx++;
-                        }
-                    }
-                }
-                case ColumnType.LONG256 -> {
-                    for (int row = 0; row < rowCount; row++) {
-                        if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
-                            dataMem.putLong256(Numbers.LONG_NULL, Numbers.LONG_NULL, Numbers.LONG_NULL, Numbers.LONG_NULL);
-                        } else {
-                            long addr = valuesAddress + (long) valueIdx * 32;
-                            dataMem.putLong256(
-                                    Unsafe.getLong(addr),
-                                    Unsafe.getLong(addr + 8),
-                                    Unsafe.getLong(addr + 16),
-                                    Unsafe.getLong(addr + 24)
-                            );
-                            valueIdx++;
-                        }
-                    }
-                }
-                default -> throw CairoException.nonCritical()
-                        .put("unsupported column type for direct copy: ").put(ColumnType.nameOf(columnType));
-            }
+            putFixedColumnWithNulls(columnIndex, valuesAddress, nullBitmapAddress, rowCount);
         }
-
-        walWriter.setRowValueNotNullColumnar(columnIndex, startRowId + rowCount - 1);
     }
 
     @Override
@@ -818,6 +747,22 @@ public class WalColumnarRowAppender implements ColumnarRowAppender, QuietCloseab
     }
 
     @Override
+    public void putIntToIPv4Column(int columnIndex, QwpFixedWidthColumnCursor cursor, int rowCount) {
+        checkInColumnarWrite();
+        MemoryMA dataMem = walWriter.getDataColumn(columnIndex);
+        cursor.resetRowPosition();
+        for (int row = 0; row < rowCount; row++) {
+            cursor.advanceRow();
+            if (cursor.isNull()) {
+                dataMem.putInt(Numbers.IPv4_NULL);
+            } else {
+                dataMem.putInt((int) cursor.getLong());
+            }
+        }
+        walWriter.setRowValueNotNullColumnar(columnIndex, startRowId + rowCount - 1);
+    }
+
+    @Override
     public void putFloatToDecimalColumn(
             int columnIndex,
             QwpFixedWidthColumnCursor cursor,
@@ -846,7 +791,7 @@ public class WalColumnarRowAppender implements ColumnarRowAppender, QuietCloseab
                         putFloatToDecimal256Loop(dataMem, cursor, rowCount, columnType, columnPrecision, columnScale, columnIndex);
             }
         } catch (QwpParseException e) {
-            throw CairoException.nonCritical().put("failed to convert float column to decimal");
+            throw CairoException.schemaMismatch().put("failed to convert float column to decimal");
         }
         walWriter.setRowValueNotNullColumnar(columnIndex, startRowId + rowCount - 1);
     }
@@ -1210,22 +1155,14 @@ public class WalColumnarRowAppender implements ColumnarRowAppender, QuietCloseab
                     } else if (b == '0') {
                         dataMem.putByte((byte) 0);
                     } else {
-                        throw CairoException.nonCritical()
-                                .put("cannot parse boolean from string [value=")
-                                .put(value)
-                                .put(", column=").put(walWriter.getMetadata().getColumnName(columnIndex))
-                                .put(']');
+                        throw stringParseError("boolean", value, columnIndex);
                     }
                 } else if (size == 4 && Utf8s.equalsIgnoreCaseAscii("true", value)) {
                     dataMem.putByte((byte) 1);
                 } else if (size == 5 && Utf8s.equalsIgnoreCaseAscii("false", value)) {
                     dataMem.putByte((byte) 0);
                 } else {
-                    throw CairoException.nonCritical()
-                            .put("cannot parse boolean from string [value=")
-                            .put(value)
-                            .put(", column=").put(walWriter.getMetadata().getColumnName(columnIndex))
-                            .put(']');
+                    throw stringParseError("boolean", value, columnIndex);
                 }
             }
         }
@@ -1348,11 +1285,7 @@ public class WalColumnarRowAppender implements ColumnarRowAppender, QuietCloseab
                 DirectUtf8Sequence value = cursor.getUtf8Value();
                 Long256Impl result = Numbers.parseLong256(value, long256);
                 if (Long256Impl.isNull(result)) {
-                    throw CairoException.nonCritical()
-                            .put("cannot parse long256 from string [value=")
-                            .put(value)
-                            .put(", column=").put(walWriter.getMetadata().getColumnName(columnIndex))
-                            .put(']');
+                    throw stringParseError("long256", value, columnIndex);
                 }
                 dataMem.putLong256(result.getLong0(), result.getLong1(), result.getLong2(), result.getLong3());
             }
@@ -1520,7 +1453,7 @@ public class WalColumnarRowAppender implements ColumnarRowAppender, QuietCloseab
                     long micros = MicrosFormatUtils.parseTimestamp(value.asAsciiCharSequence());
                     if (columnIsNanos) {
                         if (micros > Long.MAX_VALUE / 1000 || micros < Long.MIN_VALUE / 1000) {
-                            throw CairoException.nonCritical()
+                            throw CairoException.schemaMismatch()
                                     .put("timestamp overflow converting micros to nanos: ").put(micros);
                         }
                         dataMem.putLong(micros * 1000);
@@ -1528,11 +1461,7 @@ public class WalColumnarRowAppender implements ColumnarRowAppender, QuietCloseab
                         dataMem.putLong(micros);
                     }
                 } catch (NumericException e) {
-                    throw CairoException.nonCritical()
-                            .put("cannot parse timestamp from string [value=")
-                            .put(value)
-                            .put(", column=").put(walWriter.getMetadata().getColumnName(columnIndex))
-                            .put(']');
+                    throw stringParseError("timestamp", value, columnIndex);
                 }
             }
         }
@@ -1557,11 +1486,7 @@ public class WalColumnarRowAppender implements ColumnarRowAppender, QuietCloseab
                     long hi = Uuid.parseHi(value, 0);
                     dataMem.putLong128(lo, hi);
                 } catch (NumericException e) {
-                    throw CairoException.nonCritical()
-                            .put("cannot parse UUID from string [value=")
-                            .put(value)
-                            .put(", column=").put(walWriter.getMetadata().getColumnName(columnIndex))
-                            .put(']');
+                    throw stringParseError("UUID", value, columnIndex);
                 }
             }
         }
@@ -1797,7 +1722,7 @@ public class WalColumnarRowAppender implements ColumnarRowAppender, QuietCloseab
                 } else if (!wireIsNanos && columnIsNanos) {
                     // Wire is micros, column is nanos: multiply by 1000
                     if (timestamp > Long.MAX_VALUE / 1000 || timestamp < Long.MIN_VALUE / 1000) {
-                        throw CairoException.nonCritical()
+                        throw CairoException.schemaMismatch()
                                 .put("timestamp overflow converting micros to nanos: ").put(timestamp);
                     }
                     timestamp = timestamp * 1000;
@@ -1897,11 +1822,17 @@ public class WalColumnarRowAppender implements ColumnarRowAppender, QuietCloseab
             case TYPE_TIMESTAMP -> MicrosFormatUtils.appendDateTime(sink, cursor.getTimestamp());
             case TYPE_TIMESTAMP_NANOS -> MicrosFormatUtils.appendDateTime(sink, cursor.getTimestamp() / 1000);
             case TYPE_CHAR -> sink.putAscii((char) cursor.getShort());
+            // The IPv4 NULL sentinel (bit pattern 0) is filtered upstream by
+            // cursor.isNull() in the calling per-row loop (added together
+            // with the IPv4 arm in isCurrentValueSentinelNull); this arm
+            // only fires for non-null IPv4 values. Numbers.intToIPv4Sink
+            // would render 0 as "0.0.0.0" if called for a NULL row, but
+            // that path is unreachable here.
+            case TYPE_IPV4 -> Numbers.intToIPv4Sink(sink, (int) cursor.getLong());
             default -> throw CairoException.nonCritical()
                     .put("unsupported wire type for string conversion: ").put(ilpType);
         }
     }
-
 
     /**
      * Writes the appropriate null sentinel value for the given decimal column type.
@@ -1925,7 +1856,7 @@ public class WalColumnarRowAppender implements ColumnarRowAppender, QuietCloseab
     private long checkDoubleToInteger(double value, int columnIndex, int columnType) {
         long longValue = (long) value;
         if ((double) longValue != value) {
-            throw CairoException.nonCritical()
+            throw CairoException.schemaMismatch()
                     .put("double value ").put(value)
                     .put(" loses precision when converted to ")
                     .put(ColumnType.nameOf(columnType))
@@ -1943,7 +1874,7 @@ public class WalColumnarRowAppender implements ColumnarRowAppender, QuietCloseab
 
     private void checkIntegerRange(long value, long min, long max, int columnIndex, int columnType) {
         if (value < min || value > max) {
-            throw CairoException.nonCritical()
+            throw CairoException.schemaMismatch()
                     .put("integer value ").put(value)
                     .put(" out of range for ").put(ColumnType.nameOf(columnType))
                     .put(" [column=").put(walWriter.getMetadata().getColumnName(columnIndex))
@@ -1954,7 +1885,7 @@ public class WalColumnarRowAppender implements ColumnarRowAppender, QuietCloseab
     }
 
     private CairoException doubleToDecimalConversionError(double value, int columnType, int columnIndex, int columnScale) {
-        return CairoException.nonCritical()
+        return CairoException.schemaMismatch()
                 .put("double value ").put(value)
                 .put(" cannot be converted to ")
                 .put(ColumnType.nameOf(columnType))
@@ -1963,10 +1894,126 @@ public class WalColumnarRowAppender implements ColumnarRowAppender, QuietCloseab
                 .put(']');
     }
 
-    private CairoException geoHashParseError(DirectUtf8Sequence value, int columnIndex) {
-        return CairoException.nonCritical()
-                .put("cannot parse geohash from string [value=")
-                .put(value)
+    private QwpParseException geoHashParseError(DirectUtf8Sequence value, int columnIndex) {
+        return stringParseError("geohash", value, columnIndex);
+    }
+
+    private void putFixedColumnWithNulls(int columnIndex, long valuesAddress, long nullBitmapAddress, int rowCount) {
+        // Expand sparse to dense, inserting null sentinels
+        MemoryMA dataMem = walWriter.getDataColumn(columnIndex);
+        int valueIdx = 0;
+        final int columnType = walWriter.getMetadata().getColumnType(columnIndex);
+        switch (ColumnType.tagOf(columnType)) {
+            case ColumnType.BYTE -> {
+                for (int row = 0; row < rowCount; row++) {
+                    if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
+                        dataMem.putByte((byte) 0);
+                    } else {
+                        dataMem.putByte(Unsafe.getByte(valuesAddress + valueIdx));
+                        valueIdx++;
+                    }
+                }
+            }
+            case ColumnType.SHORT, ColumnType.CHAR -> {
+                for (int row = 0; row < rowCount; row++) {
+                    if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
+                        dataMem.putShort((short) 0);
+                    } else {
+                        dataMem.putShort(Unsafe.getShort(valuesAddress + (long) valueIdx * 2));
+                        valueIdx++;
+                    }
+                }
+            }
+            case ColumnType.INT -> {
+                for (int row = 0; row < rowCount; row++) {
+                    if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
+                        dataMem.putInt(Numbers.INT_NULL);
+                    } else {
+                        dataMem.putInt(Unsafe.getInt(valuesAddress + (long) valueIdx * 4));
+                        valueIdx++;
+                    }
+                }
+            }
+            case ColumnType.IPv4 -> {
+                for (int row = 0; row < rowCount; row++) {
+                    if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
+                        dataMem.putInt(Numbers.IPv4_NULL);
+                    } else {
+                        dataMem.putInt(Unsafe.getInt(valuesAddress + (long) valueIdx * 4));
+                        valueIdx++;
+                    }
+                }
+            }
+            case ColumnType.FLOAT -> {
+                for (int row = 0; row < rowCount; row++) {
+                    if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
+                        dataMem.putFloat(Float.NaN);
+                    } else {
+                        dataMem.putFloat(Unsafe.getFloat(valuesAddress + (long) valueIdx * 4));
+                        valueIdx++;
+                    }
+                }
+            }
+            case ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP -> {
+                for (int row = 0; row < rowCount; row++) {
+                    if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
+                        dataMem.putLong(Numbers.LONG_NULL);
+                    } else {
+                        dataMem.putLong(Unsafe.getLong(valuesAddress + (long) valueIdx * 8));
+                        valueIdx++;
+                    }
+                }
+            }
+            case ColumnType.DOUBLE -> {
+                for (int row = 0; row < rowCount; row++) {
+                    if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
+                        dataMem.putDouble(Double.NaN);
+                    } else {
+                        dataMem.putDouble(Unsafe.getDouble(valuesAddress + (long) valueIdx * 8));
+                        valueIdx++;
+                    }
+                }
+            }
+            case ColumnType.UUID, ColumnType.LONG128 -> {
+                for (int row = 0; row < rowCount; row++) {
+                    if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
+                        dataMem.putLong128(Numbers.LONG_NULL, Numbers.LONG_NULL);
+                    } else {
+                        long addr = valuesAddress + (long) valueIdx * 16;
+                        dataMem.putLong128(
+                                Unsafe.getLong(addr),
+                                Unsafe.getLong(addr + 8)
+                        );
+                        valueIdx++;
+                    }
+                }
+            }
+            case ColumnType.LONG256 -> {
+                for (int row = 0; row < rowCount; row++) {
+                    if (QwpNullBitmap.isNull(nullBitmapAddress, row)) {
+                        dataMem.putLong256(Numbers.LONG_NULL, Numbers.LONG_NULL, Numbers.LONG_NULL, Numbers.LONG_NULL);
+                    } else {
+                        long addr = valuesAddress + (long) valueIdx * 32;
+                        dataMem.putLong256(
+                                Unsafe.getLong(addr),
+                                Unsafe.getLong(addr + 8),
+                                Unsafe.getLong(addr + 16),
+                                Unsafe.getLong(addr + 24)
+                        );
+                        valueIdx++;
+                    }
+                }
+            }
+            default -> throw CairoException.nonCritical()
+                    .put("unsupported column type for direct copy: ").put(ColumnType.nameOf(columnType));
+        }
+
+        walWriter.setRowValueNotNullColumnar(columnIndex, startRowId + rowCount - 1);
+    }
+
+    private QwpParseException stringParseError(CharSequence typeName, DirectUtf8Sequence value, int columnIndex) {
+        return QwpParseException.instance(QwpParseException.ErrorCode.SCHEMA_MISMATCH)
+                .put("cannot parse ").put(typeName).put(" from string [value=").put(value)
                 .put(", column=").put(walWriter.getMetadata().getColumnName(columnIndex))
                 .put(']');
     }
@@ -2410,16 +2457,12 @@ public class WalColumnarRowAppender implements ColumnarRowAppender, QuietCloseab
         }
     }
 
-    private CairoException stringToDecimalConversionError(DirectUtf8Sequence value, int columnIndex) {
-        return CairoException.nonCritical()
-                .put("cannot parse decimal from string [value=")
-                .put(value)
-                .put(", column=").put(walWriter.getMetadata().getColumnName(columnIndex))
-                .put(']');
+    private QwpParseException stringToDecimalConversionError(DirectUtf8Sequence value, int columnIndex) {
+        return stringParseError("decimal", value, columnIndex);
     }
 
     private void throwDecimalOverflow(Decimal256 decimal, int columnType, int columnIndex) {
-        throw CairoException.nonCritical()
+        throw CairoException.schemaMismatch()
                 .put("decimal value overflows ")
                 .put(ColumnType.nameOf(columnType))
                 .put(" [column=").put(walWriter.getMetadata().getColumnName(columnIndex))
@@ -2428,7 +2471,7 @@ public class WalColumnarRowAppender implements ColumnarRowAppender, QuietCloseab
     }
 
     private void throwDecimalPrecisionLoss(Decimal256 decimal, int columnType, int columnIndex) {
-        throw CairoException.nonCritical()
+        throw CairoException.schemaMismatch()
                 .put("decimal value causes precision loss converting to ")
                 .put(ColumnType.nameOf(columnType))
                 .put(" [column=").put(walWriter.getMetadata().getColumnName(columnIndex))

@@ -166,6 +166,9 @@ public class FdCache {
                 sink.put(',');
             }
             sink.put(key);
+            if (value != null && value.path != null) {
+                sink.put('=').put(value.path);
+            }
         });
         return sink.toString();
     }
@@ -223,8 +226,26 @@ public class FdCache {
      * @return 0 on success, -1 on failure
      */
     public synchronized int rename(LPSZ oldName, LPSZ newName) {
+        return rename0(oldName, newName, false);
+    }
+
+    /**
+     * Renames file in the filesystem with a durable rename and updates cache. See
+     * {@link Files#renameDurable(LPSZ, LPSZ)}.
+     *
+     * @param oldName Old file name
+     * @param newName New file name
+     * @return 0 on success, -1 on failure
+     */
+    public synchronized int renameDurable(LPSZ oldName, LPSZ newName) {
+        return rename0(oldName, newName, true);
+    }
+
+    private int rename0(LPSZ oldName, LPSZ newName, boolean isDurable) {
         int keyIndex = openFdMapByPath.keyIndex(oldName);
-        int result = Files.rename(oldName.ptr(), newName.ptr());
+        int result = isDurable
+                ? Files.renameDurable0(oldName.ptr(), newName.ptr())
+                : Files.rename(oldName.ptr(), newName.ptr());
         if (result == 0 && keyIndex < 0) {
             FdCacheRecord record = openFdMapByPath.valueAt(keyIndex);
             openFdMapByPath.removeAt(keyIndex);
@@ -294,7 +315,9 @@ public class FdCache {
                 Utf8String path = Utf8String.newInstance(lpsz);
                 holder = createFdCacheRecord(path, mmapKeyGenerator.getAndIncrement());
                 holder.osFd = osFd;
-                openFdMapByPath.putAt(keyIndex, lpsz, holder);
+                // Reuse the same Utf8String for the map key so putAt picks the
+                // Utf8String overload and skips its own newInstance() copy.
+                openFdMapByPath.putAt(keyIndex, path, holder);
             }
         } else {
             holder = openFdMapByPath.valueAtQuick(keyIndex);

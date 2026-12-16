@@ -76,15 +76,12 @@ public class TestOs {
             } catch (URISyntaxException e) {
                 throw new RuntimeException(e);
             }
+            // toURI().getPath() returns null for jar:file:... URIs - happens when
+            // the test runs against the OSS test-jar pulled from the local m2 cache
+            // (as every Enterprise test does). The dev-path overwrite probe below
+            // is for source-tree iteration; with no on-disk path to compare against,
+            // load the precompiled lib straight from the classpath resource stream.
             if (absolutePathPreCompiled == null) {
-                // The resource is packaged inside a jar (e.g. running with
-                // mvn -pl <other-module> where this module's test-classes
-                // are pulled in via questdb-tests.jar from the local m2
-                // cache). URI.getPath() returns null for the opaque
-                // {@code jar:file:/...!/...} URL, so we cannot compute a
-                // filesystem-relative dev-build path. Stream the lib
-                // straight out of the jar instead and let
-                // {@code Os.loadLib} unpack it to a temp file.
                 try (InputStream is = resource.openStream()) {
                     Os.loadLib(rustLibName, is);
                 } catch (IOException e) {
@@ -95,7 +92,13 @@ public class TestOs {
                     // Remove forward /
                     absolutePathPreCompiled = absolutePathPreCompiled.substring(1);
                 }
-                String sourcesPath = absolutePathPreCompiled.substring(0, absolutePathPreCompiled.indexOf("/target/"));
+                int targetIndex = absolutePathPreCompiled.indexOf("/target/");
+                String sourcesPath;
+                if (targetIndex == -1) {
+                    sourcesPath = System.getProperty("user.dir");
+                } else {
+                    sourcesPath = absolutePathPreCompiled.substring(0, targetIndex);
+                }
                 Path absoluteDevReleasePath = Paths.get(sourcesPath + "/rust/qdb-sqllogictest/target/release/" + rustLibName).toAbsolutePath();
                 Path absoluteDevDebugPath = Paths.get(sourcesPath + "/rust/qdb-sqllogictest/target/debug/" + rustLibName).toAbsolutePath();
                 Path absolutePrdPath = Paths.get(absolutePathPreCompiled);
@@ -115,8 +118,11 @@ public class TestOs {
                     rustLibPath = absolutePrdPath;
                 }
 
+                // Os.loadLib uses its first argument only to name the temp copy, and splits it at
+                // the first dot. Pass the bare file name: a dotted checkout directory (for example
+                // .claude/worktrees/...) would otherwise put a path separator into the suffix.
                 try (InputStream is = Files.newInputStream(rustLibPath)) {
-                    Os.loadLib(rustLibPath.toString(), is);
+                    Os.loadLib(rustLibName, is);
                 } catch (IOException e) {
                     throw new RuntimeException(e);
                 }

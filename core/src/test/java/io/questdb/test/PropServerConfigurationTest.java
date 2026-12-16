@@ -33,15 +33,21 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitMode;
+import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.SampleBySortStrategy;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cutlass.http.HttpFullFatServerConfiguration;
+import io.questdb.cutlass.http.HttpServerConfiguration;
 import io.questdb.cutlass.pgwire.DefaultPGConfiguration;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.mp.WorkerPool;
+import io.questdb.mp.WorkerPoolConfiguration;
+import io.questdb.mp.WorkerPoolMode;
 import io.questdb.network.EpollFacadeImpl;
 import io.questdb.network.IOOperation;
 import io.questdb.network.NetworkFacadeImpl;
@@ -81,9 +87,12 @@ import org.junit.ClassRule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Properties;
@@ -116,6 +125,8 @@ public class PropServerConfigurationTest {
         PropServerConfiguration configuration = newPropServerConfiguration(properties);
         FilesFacade ff = configuration.getCairoConfiguration().getFilesFacade();
 
+        Assert.assertEquals(60_000L, configuration.getCairoConfiguration().getAdaptiveEpochIntervalMs());
+        Assert.assertEquals(5_000_000L, configuration.getCairoConfiguration().getAdaptiveEpochMaxRows());
         Assert.assertFalse(configuration.getCairoConfiguration().getLogLevelVerbose());
         Assert.assertEquals("Z", configuration.getCairoConfiguration().getLogTimestampTimezone());
         Assert.assertEquals(500, configuration.getHttpServerConfiguration().getAcceptLoopTimeout());
@@ -198,18 +209,31 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(Long.MAX_VALUE, configuration.getHttpServerConfiguration().getJsonQueryProcessorConfiguration().getMaxQueryResponseRowLimit());
         Assert.assertTrue(configuration.getCairoConfiguration().getCircuitBreakerConfiguration().isEnabled());
         Assert.assertEquals(2_000_000, configuration.getCairoConfiguration().getCircuitBreakerConfiguration().getCircuitBreakerThrottle());
-        Assert.assertEquals(64, configuration.getCairoConfiguration().getCircuitBreakerConfiguration().getBufferSize());
 
         Assert.assertTrue(configuration.getCairoConfiguration().getLogSqlQueryProgressExe());
 
+        // The shipped default, which the whole product reads through CommitMode.DEFAULT. The test suite
+        // picks its own mode (adaptive unless a run names another), so this assertion is about what a
+        // user gets, not what the tests exercise.
         Assert.assertEquals(CommitMode.NOSYNC, configuration.getCairoConfiguration().getCommitMode());
+        Assert.assertEquals(CommitMode.DEFAULT, configuration.getCairoConfiguration().getCommitMode());
+        // Out of the box every table is locked against older releases; the way down is opt-in.
+        Assert.assertFalse(configuration.getCairoConfiguration().isCommitModeAdaptiveDowngrade());
+        // RPO of the adaptive group commit out of the box.
+        Assert.assertEquals(50_000L, configuration.getCairoConfiguration().getAdaptiveCommitGroupWindowUs());
         Assert.assertEquals(2097152, configuration.getCairoConfiguration().getSqlCopyBufferSize());
         Assert.assertEquals(32, configuration.getCairoConfiguration().getCopyPoolCapacity());
         Assert.assertEquals(5, configuration.getCairoConfiguration().getCreateAsSelectRetryCount());
         Assert.assertEquals(8, configuration.getCairoConfiguration().getViewLexerPoolCapacity());
+        // the server and the embedded default retry a view compile that met a table lock after 1 s
+        Assert.assertEquals(1_000, configuration.getCairoConfiguration().getViewCompileBusyRetryTimeout());
+        Assert.assertEquals(1_000, new DefaultCairoConfiguration(root).getViewCompileBusyRetryTimeout());
         Assert.assertTrue(configuration.getCairoConfiguration().isMatViewEnabled());
+        Assert.assertTrue(configuration.getCairoConfiguration().isMatViewRowExpiryCleanupEnabled());
+        Assert.assertEquals(16_384, configuration.getCairoConfiguration().getMatViewRowExpiryCleanupMaxCachedPartitions());
+        Assert.assertEquals(0.5, configuration.getCairoConfiguration().getMatViewRowExpiryCleanupMinExpiredFraction(), 0.000001);
+        Assert.assertFalse(configuration.getCairoConfiguration().isMatViewCoveringIndexEnabled());
         Assert.assertEquals(10, configuration.getCairoConfiguration().getMatViewMaxRefreshRetries());
-        Assert.assertEquals(200, configuration.getCairoConfiguration().getMatViewRefreshOomRetryTimeout());
         Assert.assertEquals(1_000_000, configuration.getCairoConfiguration().getMatViewInsertAsSelectBatchSize());
         Assert.assertEquals(1_000_000, configuration.getCairoConfiguration().getMatViewRowsPerQueryEstimate());
         Assert.assertEquals(100, configuration.getCairoConfiguration().getMatViewMaxRefreshIntervals());
@@ -221,13 +245,14 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(300000, configuration.getCairoConfiguration().getIdleCheckInterval());
         Assert.assertEquals(10000, configuration.getCairoConfiguration().getInactiveReaderMaxOpenPartitions());
         Assert.assertEquals(120_000, configuration.getCairoConfiguration().getInactiveReaderTTL());
+        Assert.assertEquals(268_435_456, configuration.getCairoConfiguration().getSymbolCacheMaxSize());
         Assert.assertEquals(600_000, configuration.getCairoConfiguration().getInactiveWriterTTL());
         Assert.assertEquals(256, configuration.getCairoConfiguration().getIndexValueBlockSize());
         Assert.assertEquals(30, configuration.getCairoConfiguration().getMaxSwapFileCount());
         Assert.assertEquals(509, configuration.getCairoConfiguration().getMkDirMode());
         Assert.assertEquals(509, configuration.getCairoConfiguration().getDetachedMkDirMode());
         Assert.assertEquals(8, configuration.getCairoConfiguration().getBindVariablePoolSize());
-        Assert.assertEquals(32, configuration.getCairoConfiguration().getQueryRegistryPoolSize());
+        Assert.assertEquals(256, configuration.getCairoConfiguration().getQueryRegistryPoolSize());
         Assert.assertEquals(3, configuration.getCairoConfiguration().getCountDistinctCapacity());
         Assert.assertEquals(0.7, configuration.getCairoConfiguration().getCountDistinctLoadFactor(), 0.000001);
 
@@ -248,10 +273,11 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(32, configuration.getCairoConfiguration().getSqlUnorderedMapMaxEntrySize());
         Assert.assertEquals(1024, configuration.getCairoConfiguration().getSqlModelPoolCapacity());
         Assert.assertEquals(10_000, configuration.getCairoConfiguration().getSqlMaxNegativeLimit());
+        Assert.assertEquals(4096, configuration.getCairoConfiguration().getSqlMaxGroupingSets());
         Assert.assertEquals(128 * 1024, configuration.getCairoConfiguration().getSqlSortKeyPageSize());
-        Assert.assertEquals(Integer.MAX_VALUE, configuration.getCairoConfiguration().getSqlSortKeyMaxPages());
+        Assert.assertEquals(Long.MAX_VALUE, configuration.getCairoConfiguration().getSqlSortKeyMaxBytes());
         Assert.assertEquals(128 * 1024, configuration.getCairoConfiguration().getSqlSortLightValuePageSize());
-        Assert.assertEquals(Integer.MAX_VALUE, configuration.getCairoConfiguration().getSqlSortLightValueMaxPages());
+        Assert.assertEquals(Long.MAX_VALUE, configuration.getCairoConfiguration().getSqlSortLightValueMaxBytes());
         Assert.assertEquals(16 * 1024 * 1024, configuration.getCairoConfiguration().getSqlHashJoinValuePageSize());
         Assert.assertEquals(Integer.MAX_VALUE, configuration.getCairoConfiguration().getSqlHashJoinValueMaxPages());
         Assert.assertEquals(131_072, configuration.getCairoConfiguration().getSqlHorizonJoinBwdScanAbsoluteThreshold());
@@ -264,8 +290,9 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(64, configuration.getCairoConfiguration().getSqlAsOfJoinLookAhead());
         Assert.assertEquals(10_000_000, configuration.getCairoConfiguration().getSqlAsOfJoinMapEvacuationThreshold());
         Assert.assertEquals(10_000_000, configuration.getCairoConfiguration().getSqlAsOfJoinShortCircuitCacheCapacity());
+        Assert.assertEquals(1_000_000, configuration.getCairoConfiguration().getSqlJoinSymbolTranslationCacheCapacity());
         Assert.assertEquals(16 * 1024 * 1024, configuration.getCairoConfiguration().getSqlSortValuePageSize());
-        Assert.assertEquals(Integer.MAX_VALUE, configuration.getCairoConfiguration().getSqlSortValueMaxPages());
+        Assert.assertEquals(Long.MAX_VALUE, configuration.getCairoConfiguration().getSqlSortValueMaxBytes());
         Assert.assertEquals(10000, configuration.getCairoConfiguration().getWorkStealTimeoutNanos());
         Assert.assertTrue(configuration.getCairoConfiguration().isParallelIndexingEnabled());
         Assert.assertEquals(16 * 1024, configuration.getCairoConfiguration().getSqlJoinMetadataPageSize());
@@ -273,11 +300,12 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(64, configuration.getCairoConfiguration().getWindowColumnPoolCapacity());
         Assert.assertEquals(128, configuration.getCairoConfiguration().getSqlWindowMaxRecursion());
         Assert.assertEquals(512 * 1024, configuration.getCairoConfiguration().getSqlWindowTreeKeyPageSize());
-        Assert.assertEquals(Integer.MAX_VALUE, configuration.getCairoConfiguration().getSqlWindowTreeKeyMaxPages());
+        Assert.assertEquals(Long.MAX_VALUE, configuration.getCairoConfiguration().getSqlWindowTreeKeyMaxBytes());
         Assert.assertEquals(1024 * 1024, configuration.getCairoConfiguration().getSqlWindowStorePageSize());
         Assert.assertEquals(Integer.MAX_VALUE, configuration.getCairoConfiguration().getSqlWindowStoreMaxPages());
+        Assert.assertEquals(Long.MAX_VALUE, configuration.getCairoConfiguration().getSqlWindowCacheMaxBytes());
         Assert.assertEquals(512 * 1024, configuration.getCairoConfiguration().getSqlWindowRowIdPageSize());
-        Assert.assertEquals(Integer.MAX_VALUE, configuration.getCairoConfiguration().getSqlWindowRowIdMaxPages());
+        Assert.assertEquals(Long.MAX_VALUE, configuration.getCairoConfiguration().getSqlWindowRowIdMaxBytes());
         Assert.assertEquals(128, configuration.getCairoConfiguration().getWithClauseModelPoolCapacity());
         Assert.assertEquals(16, configuration.getCairoConfiguration().getRenameTableModelPoolCapacity());
         Assert.assertEquals(64, configuration.getCairoConfiguration().getInsertModelPoolCapacity());
@@ -310,11 +338,18 @@ public class PropServerConfigurationTest {
         Assert.assertTrue(configuration.getCairoConfiguration().isSqlParallelTopKEnabled());
         Assert.assertTrue(configuration.getCairoConfiguration().isSqlParallelWindowJoinEnabled());
         Assert.assertTrue(configuration.getCairoConfiguration().isSqlParallelGroupByEnabled());
+        Assert.assertTrue(configuration.getCairoConfiguration().isSqlParallelHashJoinGroupByEnabled());
+        Assert.assertTrue(configuration.getCairoConfiguration().isSqlStreamGroupByEnabled());
+        Assert.assertEquals(300_000, configuration.getCairoConfiguration().getSqlParallelHashJoinGroupByBuildParallelMinRows());
+        Assert.assertEquals(32_768, configuration.getCairoConfiguration().getSqlParallelHashJoinGroupByBuildRowsPerPartition());
+        Assert.assertEquals(128 * Numbers.SIZE_1MB, configuration.getCairoConfiguration().getSqlParallelHashJoinGroupByPayloadCopyMaxSize());
+        Assert.assertEquals(0.4, configuration.getCairoConfiguration().getSqlParallelHashJoinGroupByPayloadCopyMinProbeRatio(), 0.000001);
+        Assert.assertEquals(0.125, configuration.getCairoConfiguration().getSqlParallelHashJoinGroupByPayloadCopyParallelMinProbeRatio(), 0.000001);
         Assert.assertTrue(configuration.getCairoConfiguration().isSqlParallelReadParquetEnabled());
         Assert.assertTrue(configuration.getCairoConfiguration().isSqlParquetRowGroupPruningEnabled());
+        Assert.assertEquals(256L * Numbers.SIZE_1MB, configuration.getCairoConfiguration().getSqlParquetCacheMemorySize());
         Assert.assertEquals(16, configuration.getCairoConfiguration().getSqlParallelWorkStealingThreshold());
         Assert.assertEquals(50_000, configuration.getCairoConfiguration().getSqlParallelWorkStealingSpinTimeout());
-        Assert.assertEquals(8, configuration.getCairoConfiguration().getSqlParquetFrameCacheCapacity());
         Assert.assertEquals(1_000_000, configuration.getCairoConfiguration().getSqlPageFrameMaxRows());
         Assert.assertEquals(100_000, configuration.getCairoConfiguration().getSqlPageFrameMinRows());
         Assert.assertEquals(256, configuration.getCairoConfiguration().getPageFrameReduceRowIdListCapacity());
@@ -330,6 +365,7 @@ public class PropServerConfigurationTest {
 
         Assert.assertEquals(SqlJitMode.JIT_MODE_ENABLED, configuration.getCairoConfiguration().getSqlJitMode());
         Assert.assertEquals(8192, configuration.getCairoConfiguration().getSqlJitIRMemoryPageSize());
+        Assert.assertTrue(configuration.getCairoConfiguration().isSqlLatestByJitEnabled());
         Assert.assertEquals(8, configuration.getCairoConfiguration().getSqlJitIRMemoryMaxPages());
         Assert.assertEquals(4096, configuration.getCairoConfiguration().getSqlJitBindVarsMemoryPageSize());
         Assert.assertEquals(8, configuration.getCairoConfiguration().getSqlJitBindVarsMemoryMaxPages());
@@ -346,7 +382,6 @@ public class PropServerConfigurationTest {
         Assert.assertSame(NetworkFacadeImpl.INSTANCE, configuration.getHttpServerConfiguration().getNetworkFacade());
         Assert.assertSame(EpollFacadeImpl.INSTANCE, configuration.getHttpServerConfiguration().getEpollFacade());
         Assert.assertSame(SelectFacadeImpl.INSTANCE, configuration.getHttpServerConfiguration().getSelectFacade());
-        Assert.assertEquals(64, configuration.getHttpServerConfiguration().getTestConnectionBufferSize());
         Assert.assertTrue(FilesFacadeImpl.class.isAssignableFrom(configuration.getCairoConfiguration().getFilesFacade().getClass()));
         Assert.assertSame(MillisecondClockImpl.INSTANCE, configuration.getCairoConfiguration().getMillisecondClock());
         Assert.assertSame(MicrosecondClockImpl.INSTANCE, configuration.getCairoConfiguration().getMicrosecondClock());
@@ -382,7 +417,6 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(5000, configuration.getLineTcpReceiverConfiguration().getQueueTimeout());
         Assert.assertEquals(256, configuration.getLineTcpReceiverConfiguration().getInterestQueueCapacity());
         Assert.assertEquals(256, configuration.getLineTcpReceiverConfiguration().getListenBacklog());
-        Assert.assertEquals(64, configuration.getLineTcpReceiverConfiguration().getTestConnectionBufferSize());
         Assert.assertEquals(8, configuration.getLineTcpReceiverConfiguration().getConnectionPoolInitialCapacity());
         Assert.assertEquals(CommonUtils.TIMESTAMP_UNIT_NANOS, configuration.getLineTcpReceiverConfiguration().getTimestampUnit());
         Assert.assertEquals(131072, configuration.getLineTcpReceiverConfiguration().getRecvBufferSize());
@@ -408,7 +442,7 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(500, configuration.getLineTcpReceiverConfiguration().getWriterIdleTimeout());
         Assert.assertEquals(0, configuration.getCairoConfiguration().getSampleByIndexSearchPageSize());
         Assert.assertTrue(configuration.getCairoConfiguration().getSampleByDefaultAlignmentCalendar());
-        Assert.assertEquals(32, configuration.getCairoConfiguration().getWriterCommandQueueCapacity());
+        Assert.assertEquals(256, configuration.getCairoConfiguration().getWriterCommandQueueCapacity());
         Assert.assertEquals(2048, configuration.getCairoConfiguration().getWriterCommandQueueSlotSize());
         Assert.assertEquals(500, configuration.getCairoConfiguration().getWriterAsyncCommandBusyWaitTimeout());
         Assert.assertEquals(30_000, configuration.getCairoConfiguration().getWriterAsyncCommandMaxTimeout());
@@ -428,6 +462,15 @@ public class PropServerConfigurationTest {
         Assert.assertEquals("unknown", configuration.getCairoConfiguration().getBuildInformation().getCommitHash());
 
         Assert.assertFalse(configuration.getMetricsConfiguration().isEnabled());
+        Assert.assertTrue(configuration.getMetricsConfiguration().isPersistEnabled());
+        Assert.assertFalse(configuration.getMetrics().isScrapeEnabled());
+        Assert.assertEquals(1_000_000, configuration.getMetricsConfiguration().getPersistIntervalMicros());
+        Assert.assertEquals(-1, configuration.getMetricsConfiguration().getPersistSyncIntervalMicros());
+        Assert.assertEquals(60_000_000, configuration.getMetricsConfiguration().getPersistVirtualIntervalMicros());
+        Assert.assertTrue(configuration.getMetricsConfiguration().isPersistParquetEnabled());
+        TestUtils.assertEquals("1 WEEK", configuration.getMetricsConfiguration().getPersistTtl());
+        Assert.assertTrue(configuration.getMemoryConfiguration().isMemoryUsageLogEnabled());
+        Assert.assertEquals(60_000, configuration.getMemoryConfiguration().getMemoryUsageLogInterval());
         Assert.assertFalse(configuration.getCairoConfiguration().isQueryTracingEnabled());
 
         Assert.assertEquals(4, configuration.getCairoConfiguration().getQueryCacheEventQueueCapacity());
@@ -447,7 +490,6 @@ public class PropServerConfigurationTest {
         // PG wire
         Assert.assertEquals(64, configuration.getPGWireConfiguration().getLimit());
         Assert.assertEquals(500, configuration.getPGWireConfiguration().getAcceptLoopTimeout());
-        Assert.assertEquals(64, configuration.getPGWireConfiguration().getTestConnectionBufferSize());
         Assert.assertEquals(2, configuration.getPGWireConfiguration().getBinParamCountCapacity());
         Assert.assertTrue(configuration.getPGWireConfiguration().isSelectCacheEnabled());
         Assert.assertEquals(32, configuration.getPGWireConfiguration().getConcurrentCacheConfiguration().getBlocks());
@@ -494,6 +536,10 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(10_000, configuration.getWalApplyPoolConfiguration().getSleepThreshold());
         Assert.assertEquals(1000, configuration.getWalApplyPoolConfiguration().getYieldThreshold());
         Assert.assertEquals(200, configuration.getCairoConfiguration().getWalApplyLookAheadTransactionCount());
+        Assert.assertEquals(25, configuration.getCairoConfiguration().getWalApplyBlockMemoryPercent());
+        Assert.assertEquals(configuration.getWalApplyPoolConfiguration().getWorkerCount(), configuration.getCairoConfiguration().getWalApplyWorkerCount());
+        Assert.assertEquals(75 * Numbers.SIZE_1MB, configuration.getCairoConfiguration().getWalApplyBlockSize());
+        Assert.assertEquals(100_000_000, configuration.getCairoConfiguration().getWalApplyBlockMaxRows());
         Assert.assertEquals(4, configuration.getCairoConfiguration().getO3LagCalculationWindowsSize());
         Assert.assertEquals(200_000, configuration.getCairoConfiguration().getWalSegmentRolloverRowCount());
         Assert.assertEquals(20.0d, configuration.getCairoConfiguration().getWalLagRowsMultiplier(), 0.00001);
@@ -506,6 +552,10 @@ public class PropServerConfigurationTest {
         Assert.assertTrue(configuration.getCairoConfiguration().isWalApplyParallelSqlEnabled());
 
         Assert.assertEquals(20, configuration.getCairoConfiguration().getO3LastPartitionMaxSplits());
+        Assert.assertEquals(20, configuration.getCairoConfiguration().getO3PartitionMaxSplits());
+        Assert.assertTrue(configuration.getCairoConfiguration().isO3PartitionMergeAppendEnabled());
+        Assert.assertTrue(new DefaultCairoConfiguration(root).isO3PartitionMergeAppendEnabled());
+        Assert.assertEquals(0.5, configuration.getCairoConfiguration().getPartitionCompactionTablePressureDeadRatio(), 0.0);
         Assert.assertEquals(50 * Numbers.SIZE_1MB, configuration.getCairoConfiguration().getPartitionO3SplitMinSize());
         Assert.assertFalse(configuration.getCairoConfiguration().getTextConfiguration().isUseLegacyStringDefault());
 
@@ -531,6 +581,20 @@ public class PropServerConfigurationTest {
     }
 
     @Test
+    public void testInvalidCairoCommitModeFailsClosed() throws Exception {
+        final Properties properties = new Properties();
+        properties.setProperty(PropertyKey.CAIRO_COMMIT_MODE.getPropertyPath(), "adaptve");
+        try {
+            newPropServerConfiguration(properties);
+            Assert.fail("a commit-mode typo must not silently downgrade the database to nosync");
+        } catch (ServerConfigurationException expected) {
+            TestUtils.assertContains(expected.getMessage(), "invalid configuration value");
+            TestUtils.assertContains(expected.getMessage(), PropertyKey.CAIRO_COMMIT_MODE.getPropertyPath());
+            TestUtils.assertContains(expected.getMessage(), "adaptve");
+        }
+    }
+
+    @Test
     public void testCommitIntervalDefault() throws Exception {
         Properties properties = new Properties();
         properties.setProperty("line.tcp.commit.interval.default", "0");
@@ -544,6 +608,87 @@ public class PropServerConfigurationTest {
         properties.setProperty("line.tcp.commit.interval.default", "1000");
         configuration = newPropServerConfiguration(properties);
         Assert.assertEquals(1000, configuration.getLineTcpReceiverConfiguration().getCommitIntervalDefault());
+    }
+
+    @Test
+    public void testCommitModeAdaptiveDowngrade() throws Exception {
+        // NOSYNC takes the downgrade setting: named, in upper case, or as the default mode.
+        for (String mode : new String[]{null, "nosync", "NOSYNC"}) {
+            final Properties properties = new Properties();
+            if (mode != null) {
+                properties.setProperty(PropertyKey.CAIRO_COMMIT_MODE.getPropertyPath(), mode);
+            }
+            Assert.assertFalse(mode, newPropServerConfiguration(properties).getCairoConfiguration().isCommitModeAdaptiveDowngrade());
+            properties.setProperty(PropertyKey.CAIRO_COMMIT_MODE_ADAPTIVE_DOWNGRADE.getPropertyPath(), "false");
+            Assert.assertFalse(mode, newPropServerConfiguration(properties).getCairoConfiguration().isCommitModeAdaptiveDowngrade());
+            properties.setProperty(PropertyKey.CAIRO_COMMIT_MODE_ADAPTIVE_DOWNGRADE.getPropertyPath(), "true");
+            final CairoConfiguration configuration = newPropServerConfiguration(properties).getCairoConfiguration();
+            Assert.assertTrue(mode, configuration.isCommitModeAdaptiveDowngrade());
+            Assert.assertEquals(mode, CommitMode.NOSYNC, configuration.getCommitMode());
+        }
+
+        // The setting off, every other mode starts as before.
+        for (String mode : new String[]{"async", "sync", "adaptive"}) {
+            final Properties properties = new Properties();
+            properties.setProperty(PropertyKey.CAIRO_COMMIT_MODE.getPropertyPath(), mode);
+            properties.setProperty(PropertyKey.CAIRO_COMMIT_MODE_ADAPTIVE_DOWNGRADE.getPropertyPath(), "false");
+            final CairoConfiguration configuration = newPropServerConfiguration(properties).getCairoConfiguration();
+            Assert.assertEquals(mode, CommitMode.fromString(mode), configuration.getCommitMode());
+            Assert.assertFalse(mode, configuration.isCommitModeAdaptiveDowngrade());
+        }
+    }
+
+    @Test
+    public void testCommitModeAdaptiveDowngradeRefusedOutsideNosync() throws Exception {
+        // The start that unlocks the tables for an older release runs NOSYNC only: the server must not start
+        // with the setting in any other mode.
+        for (String mode : new String[]{"async", "sync", "adaptive", "ADAPTIVE"}) {
+            final Properties properties = new Properties();
+            properties.setProperty(PropertyKey.CAIRO_COMMIT_MODE.getPropertyPath(), mode);
+            properties.setProperty(PropertyKey.CAIRO_COMMIT_MODE_ADAPTIVE_DOWNGRADE.getPropertyPath(), "true");
+            try {
+                newPropServerConfiguration(properties);
+                Assert.fail("the downgrade setting must not start under " + mode);
+            } catch (ServerConfigurationException expected) {
+                Assert.assertEquals(
+                        "cairo.commit.mode.adaptive.downgrade=true requires cairo.commit.mode=nosync [mode=" + mode.toLowerCase() + ']',
+                        expected.getMessage()
+                );
+            }
+        }
+    }
+
+    @Test
+    public void testBatchedColumnSyncForceDisable() throws Exception {
+        // cairo.adaptive.epoch.column.sync.batched=false disables the batched save point column flush.
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.CAIRO_ADAPTIVE_EPOCH_COLUMN_SYNC_BATCHED.getPropertyPath(), "false");
+        PropServerConfiguration configuration = newPropServerConfiguration(properties);
+        Assert.assertFalse(configuration.getCairoConfiguration().isAdaptiveEpochColumnSyncBatched());
+    }
+
+    @Test
+    public void testBrowserTlsTerminationEnabled() throws Exception {
+        // both HTTP servers compare the Origin of a browser with Host, so both read the setting
+        assertBrowserTlsTerminationEnabled(false, new Properties(), null);
+
+        final Properties properties = new Properties();
+        properties.setProperty(PropertyKey.BROWSER_TLS_TERMINATION_ENABLED.getPropertyPath(), "true");
+        assertBrowserTlsTerminationEnabled(true, properties, null);
+
+        // the deprecated name still enables it, and the new name wins over it
+        final Properties deprecated = new Properties();
+        deprecated.setProperty(PropertyKey.QWP_BROWSER_TLS_TERMINATION_ENABLED.getPropertyPath(), "true");
+        assertBrowserTlsTerminationEnabled(true, deprecated, null);
+        deprecated.setProperty(PropertyKey.BROWSER_TLS_TERMINATION_ENABLED.getPropertyPath(), "false");
+        assertBrowserTlsTerminationEnabled(false, deprecated, null);
+
+        final Map<String, String> env = new HashMap<>();
+        env.put(PropertyKey.BROWSER_TLS_TERMINATION_ENABLED.getEnvVarName(), "true");
+        assertBrowserTlsTerminationEnabled(true, new Properties(), env);
+        env.clear();
+        env.put(PropertyKey.QWP_BROWSER_TLS_TERMINATION_ENABLED.getEnvVarName(), "true");
+        assertBrowserTlsTerminationEnabled(true, new Properties(), env);
     }
 
     @Test
@@ -756,6 +901,28 @@ public class PropServerConfigurationTest {
     }
 
     @Test
+    public void testDeprecatedMatViewOomRetryTimeoutKey() throws Exception {
+        // cairo.mat.view.refresh.oom.retry.timeout is a removed live setting kept as a deprecated no-op
+        // so that an existing server.conf carrying it still validates and starts, even under strict
+        // validation. It must not throw and must not affect the live busy-retry backoff that supersedes it.
+        Properties properties = new Properties();
+        properties.setProperty("config.validation.strict", "true");
+        properties.setProperty("cairo.mat.view.refresh.oom.retry.timeout", "200");
+        properties.setProperty("cairo.mat.view.refresh.busy.retry.timeout", "5000");
+
+        PropServerConfiguration configuration = newPropServerConfiguration(properties);
+        // The deprecated key is inert: only the live busy-retry timeout takes effect.
+        Assert.assertEquals(5000, configuration.getCairoConfiguration().getMatViewRefreshBusyRetryTimeout());
+
+        PropServerConfiguration.ValidationResult result = validate(properties);
+        Assert.assertNotNull(result);
+        Assert.assertFalse(result.isError());
+        Assert.assertNotEquals(-1, result.message().indexOf("Deprecated settings"));
+        Assert.assertNotEquals(-1, result.message().indexOf("cairo.mat.view.refresh.oom.retry.timeout"));
+        Assert.assertNotEquals(-1, result.message().indexOf("`cairo.mat.view.refresh.busy.retry.timeout`"));
+    }
+
+    @Test
     public void testDeprecatedValidationResult() {
         Properties properties = new Properties();
         properties.setProperty("http.net.rcv.buf.size", "10000");
@@ -765,6 +932,531 @@ public class PropServerConfigurationTest {
         Assert.assertNotEquals(-1, result.message().indexOf("Deprecated settings"));
         Assert.assertNotEquals(-1, result.message().indexOf(
                 "Replaced by `http.min.net.connection.rcvbuf` and `http.net.connection.rcvbuf`"));
+    }
+
+    @Test
+    public void testDeprecatedMaxPagesDerivesMaxBytes() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty("cairo.sql.sort.key.page.size", "128k");
+        properties.setProperty("cairo.sql.sort.key.max.pages", "10");
+        // The older analytic.* aliases still derive the new max.bytes defaults too.
+        properties.setProperty("cairo.sql.window.tree.page.size", "512k");
+        properties.setProperty("cairo.sql.analytic.tree.max.pages", "200");
+        properties.setProperty("cairo.sql.window.rowid.page.size", "256k");
+        properties.setProperty("cairo.sql.analytic.rowid.max.pages", "50");
+
+        CairoConfiguration cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+
+        Assert.assertEquals(10L * 128 * 1024, cairo.getSqlSortKeyMaxBytes());
+        Assert.assertEquals(200L * 512 * 1024, cairo.getSqlWindowTreeKeyMaxBytes());
+        Assert.assertEquals(50L * 256 * 1024, cairo.getSqlWindowRowIdMaxBytes());
+        // Keys whose deprecated max.pages remained unset stay uncapped.
+        Assert.assertEquals(Long.MAX_VALUE, cairo.getSqlSortValueMaxBytes());
+        Assert.assertEquals(Long.MAX_VALUE, cairo.getSqlWindowCacheMaxBytes());
+    }
+
+    @Test
+    public void testDeprecatedMaxPagesAndAliasBothExplicitMainWins() throws Exception {
+        // When both the modern deprecated key (cairo.sql.window.tree.max.pages) and the
+        // older analytic.* alias are set with conflicting values, the modern key wins.
+        // This matches the pre-PR behaviour where the alias only served as a default for
+        // the modern key.
+        Properties properties = new Properties();
+        properties.setProperty("cairo.sql.window.tree.page.size", "512k");
+        properties.setProperty("cairo.sql.analytic.tree.max.pages", "100");
+        properties.setProperty("cairo.sql.window.tree.max.pages", "200");
+
+        CairoConfiguration cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+
+        Assert.assertEquals(200L * 512 * 1024, cairo.getSqlWindowTreeKeyMaxBytes());
+    }
+
+    @Test
+    public void testDeprecatedMaxPagesHonorsExplicitIntegerMaxValue() throws Exception {
+        // An explicit deprecated *.max.pages value must carry over as a byte cap rather than
+        // collapsing back to the uncapped default.
+        Properties properties = new Properties();
+        properties.setProperty("cairo.sql.sort.key.page.size", "128k");
+        properties.setProperty("cairo.sql.sort.key.max.pages", Integer.toString(Integer.MAX_VALUE));
+
+        CairoConfiguration cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+
+        Assert.assertEquals(128L * 1024 * Integer.MAX_VALUE, cairo.getSqlSortKeyMaxBytes());
+    }
+
+    @Test
+    public void testDeprecatedMaxPagesAcceptsSizeSuffix() throws Exception {
+        // The deprecated sort.* max.pages keys were historically read with getIntSize, so size-suffixed
+        // values like "2k" parsed. The byte-cap derivation must preserve that, else a previously valid
+        // config fails to start.
+        Properties properties = new Properties();
+        properties.setProperty("cairo.sql.sort.key.page.size", "128k");
+        properties.setProperty("cairo.sql.sort.key.max.pages", "2k");
+
+        CairoConfiguration cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+
+        // 2k (2048) pages of 128k.
+        Assert.assertEquals(2048L * 128 * 1024, cairo.getSqlSortKeyMaxBytes());
+    }
+
+    @Test
+    public void testDeprecatedMaxPagesAcceptsUnderscore() throws Exception {
+        // The deprecated window.* max.pages keys were historically read with getInt, so underscore-
+        // separated values like "1_000_000" parsed. The byte-cap derivation must preserve that.
+        Properties properties = new Properties();
+        properties.setProperty("cairo.sql.window.tree.page.size", "512k");
+        properties.setProperty("cairo.sql.window.tree.max.pages", "1_000");
+
+        CairoConfiguration cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+
+        Assert.assertEquals(1_000L * 512 * 1024, cairo.getSqlWindowTreeKeyMaxBytes());
+    }
+
+    @Test
+    public void testDeprecatedMaxPagesNegativeValueDerivesNegativeBytes() throws Exception {
+        // A legacy *.max.pages=-1 (historically a pathological "fail fast" probe) parses to -1 and
+        // derives a negative byte cap. The config layer accepts it; downstream consumers floor the
+        // negative cap to one page (or throw a clean LimitOverflowException), never crashing. Pins
+        // that contract, which lost its only coverage when the SampleByFillTest probe was rewritten.
+        Properties properties = new Properties();
+        properties.setProperty("cairo.sql.sort.key.page.size", "128k");
+        properties.setProperty("cairo.sql.sort.key.max.pages", "-1");
+
+        CairoConfiguration cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+
+        Assert.assertEquals(128L * 1024 * -1, cairo.getSqlSortKeyMaxBytes());
+    }
+
+    @Test
+    public void testDeprecatedParquetFrameCacheCapacityAcceptedButIgnored() throws Exception {
+        // cairo.sql.parquet.frame.cache.capacity is deprecated in favour of the byte budget
+        // cairo.sql.parquet.cache.memory.size. Supplying the old key alone must parse without a
+        // ServerConfigurationException, even under strict validation, yet no longer affect
+        // behaviour: the byte budget stays at its 256 MB default.
+        Properties properties = new Properties();
+        properties.setProperty("config.validation.strict", "true");
+        properties.setProperty("http.min.bind.to", "0.0.0.0:0");
+        properties.setProperty("cairo.sql.parquet.frame.cache.capacity", "8");
+
+        CairoConfiguration cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+        Assert.assertEquals(256L * Numbers.SIZE_1MB, cairo.getSqlParquetCacheMemorySize());
+    }
+
+    @Test
+    public void testDeprecatedParquetFrameCacheCapacityYieldsToByteBudget() throws Exception {
+        // The deprecated count key and the new byte-budget key may both be present; the new key
+        // controls behaviour and the old one is silently ignored.
+        Properties properties = new Properties();
+        properties.setProperty("cairo.sql.parquet.frame.cache.capacity", "8");
+        properties.setProperty("cairo.sql.parquet.cache.memory.size", "64m");
+
+        CairoConfiguration cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+        Assert.assertEquals(64L * Numbers.SIZE_1MB, cairo.getSqlParquetCacheMemorySize());
+    }
+
+    @Test
+    public void testDeprecatedQwpBrowserTlsTerminationKey() throws Exception {
+        // qwp.browser.tls.termination.enabled shipped before the setting applied to every HTTP
+        // endpoint, so a server.conf that carries it still starts under strict validation
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.CONFIG_VALIDATION_STRICT.getPropertyPath(), "true");
+        properties.setProperty(PropertyKey.QWP_BROWSER_TLS_TERMINATION_ENABLED.getPropertyPath(), "true");
+        Assert.assertTrue(newPropServerConfiguration(properties).getHttpServerConfiguration().isBrowserTlsTerminationEnabled());
+
+        PropServerConfiguration.ValidationResult result = validate(properties);
+        Assert.assertNotNull(result);
+        Assert.assertFalse(result.isError());
+        TestUtils.assertContains(result.message(), "Deprecated settings");
+        TestUtils.assertContains(result.message(), "qwp.browser.tls.termination.enabled: Replaced by `browser.tls.termination.enabled`");
+    }
+
+    @Test
+    public void testLiveViewConfigKeysAreDocumentedInDefaultConf() throws Exception {
+        // conf/server.conf is the only place an operator meets a key before setting it, and
+        // cairo.live.view.checkpoint.repair.sparse.publication.enabled is the one that cannot
+        // wait: CREATE reads it once and the view carries the resulting dedup keys - and the
+        // forward commits they stop coalescing - for its lifetime, so an operator who wants it
+        // off has to learn it exists before creating the view, not after.
+        // The guard covers cairo.live.view.* only. Other prefixes carry pre-existing
+        // undocumented keys, and documenting them is a separate piece of work.
+        final ObjList<String> lines = readShippedServerConfLines();
+        final ObjList<String> undocumented = new ObjList<>();
+        int matched = 0;
+        for (PropertyKey key : PropertyKey.values()) {
+            final String path = key.getPropertyPath();
+            if (path.startsWith("cairo.live.view.")) {
+                matched++;
+                if (!isKeyDocumentedIn(lines, path)) {
+                    undocumented.add(path);
+                }
+            }
+        }
+        // The failure below fires only on a NON-EMPTY list, so an empty filter passes it
+        // silently: rename the prefix, or change the shape PropertyKey reports paths in, and
+        // this test guards nothing while still claiming to guard the template. Pin the
+        // population first. The floor sits below the 27 keys the prefix carries today, so a
+        // retired key does not turn the guard into a chore, and far above the zero a rename
+        // would leave behind.
+        Assert.assertTrue(
+                "the cairo.live.view. filter matched " + matched + " keys: the prefix or the way"
+                        + " PropertyKey reports paths has moved, and this test no longer guards"
+                        + " conf/server.conf",
+                matched >= 20
+        );
+        if (undocumented.size() > 0) {
+            Assert.fail("live view keys missing from conf/server.conf: " + undocumented);
+        }
+    }
+
+    @Test
+    public void testLiveViewDefaults() throws Exception {
+        // Pin every live-view default through the real parser. Tests that set these keys
+        // on a test configuration object never exercise PropServerConfiguration, so an
+        // ignored key or a getter wired to the wrong field would go unnoticed there.
+        CairoConfiguration cairo = newPropServerConfiguration(new Properties()).getCairoConfiguration();
+
+        Assert.assertTrue(cairo.isLiveViewCheckpointAdaptiveCadenceEnabled());
+        Assert.assertTrue(cairo.isLiveViewCheckpointRepairIsolatedRuntimeEnabled());
+        Assert.assertEquals(5 * Micros.MINUTE_MICROS, cairo.getLiveViewCheckpointMaxDurationMicros());
+        Assert.assertEquals(1_000_000L, cairo.getLiveViewCheckpointRows());
+        Assert.assertTrue(cairo.isLiveViewEnabled());
+        Assert.assertEquals(5, cairo.getLiveViewFlushRetryMax());
+        Assert.assertEquals(60 * Micros.SECOND_MICROS, cairo.getLiveViewFlushRetryMaxDurationMicros());
+        Assert.assertEquals(16L * 1024 * 1024, cairo.getLiveViewInMemoryBufferGrowthBytes());
+        Assert.assertEquals(64L * 1024, cairo.getLiveViewInMemoryBufferInitialBytes());
+        Assert.assertEquals(60 * Micros.MINUTE_MICROS, cairo.getLiveViewInMemoryMaxMicros());
+        Assert.assertEquals(50, cairo.getLiveViewPartitionCompactStalePercent());
+        Assert.assertEquals(100_000, cairo.getLiveViewPartitionCompactThreshold());
+        Assert.assertEquals(0L, cairo.getLiveViewRefreshMemoryLimitBytes());
+        Assert.assertEquals(64, cairo.getLiveViewRefreshTurnMaxCommits());
+        Assert.assertEquals(50_000L, cairo.getLiveViewRefreshTurnMaxDurationMicros());
+    }
+
+    @Test
+    public void testLiveViewEnvOverrides() throws Exception {
+        // The environment must win over server.conf on the live-view keys, and the
+        // duration/size units must convert on the env path too.
+        final Properties properties = new Properties();
+        final Map<String, String> env = new HashMap<>();
+
+        properties.setProperty("cairo.live.view.checkpoint.adaptive.cadence.enabled", "true");
+        env.put("QDB_CAIRO_LIVE_VIEW_CHECKPOINT_ADAPTIVE_CADENCE_ENABLED", "false");
+
+        properties.setProperty("cairo.live.view.checkpoint.rows", "250000");
+        env.put("QDB_CAIRO_LIVE_VIEW_CHECKPOINT_ROWS", "777000");
+
+        properties.setProperty("cairo.live.view.enabled", "true");
+        env.put("QDB_CAIRO_LIVE_VIEW_ENABLED", "false");
+
+        properties.setProperty("cairo.live.view.in.memory.max", "45m");
+        env.put("QDB_CAIRO_LIVE_VIEW_IN_MEMORY_MAX", "90m");
+
+        properties.setProperty("cairo.live.view.in.memory.buffer.growth.bytes", "32M");
+        env.put("QDB_CAIRO_LIVE_VIEW_IN_MEMORY_BUFFER_GROWTH_BYTES", "64M");
+
+        CairoConfiguration cairo = newPropServerConfiguration(root, properties, env, new BuildInformationHolder())
+                .getCairoConfiguration();
+
+        Assert.assertFalse(cairo.isLiveViewCheckpointAdaptiveCadenceEnabled());
+        Assert.assertEquals(777_000L, cairo.getLiveViewCheckpointRows());
+        Assert.assertFalse(cairo.isLiveViewEnabled());
+        Assert.assertEquals(90 * Micros.MINUTE_MICROS, cairo.getLiveViewInMemoryMaxMicros());
+        Assert.assertEquals(64L * 1024 * 1024, cairo.getLiveViewInMemoryBufferGrowthBytes());
+    }
+
+    @Test
+    public void testLiveViewInMemoryBufferGrowthBytesAcceptsZero() throws Exception {
+        // Zero (and negative) growth budget is a supported "compact on every publish" sentinel
+        // (LiveViewRefreshJob.isCompactionWorthwhile treats growthBudget <= 0 that way), so it must
+        // parse cleanly rather than being rejected. Locks the contract so the initial-bytes minimum
+        // is never mistakenly extended to the growth budget.
+        final Properties properties = new Properties();
+        properties.setProperty("cairo.live.view.in.memory.buffer.growth.bytes", "0");
+        CairoConfiguration cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+        Assert.assertEquals(0, cairo.getLiveViewInMemoryBufferGrowthBytes());
+    }
+
+    @Test
+    public void testLiveViewInMemoryBufferInitialBytesRejectsNonPositive() throws Exception {
+        // A zero or negative in-memory buffer initial size reaches MemoryCARWImpl.setPageSize as
+        // Numbers.msb(ceilPow2(size)) -- a negative shift -- corrupting the first refresh instead of
+        // failing the server start. Reject it at config parse time with a message naming the key.
+        for (String value : new String[]{"0", "-1"}) {
+            final Properties properties = new Properties();
+            properties.setProperty("cairo.live.view.in.memory.buffer.initial.bytes", value);
+            try {
+                newPropServerConfiguration(properties);
+                Assert.fail("expected rejection for initial.bytes=" + value);
+            } catch (ServerConfigurationException e) {
+                TestUtils.assertContains(e.getMessage(), "cairo.live.view.in.memory.buffer.initial.bytes");
+            }
+        }
+    }
+
+    @Test
+    public void testLiveViewPartitionCompactStalePercentAcceptsBothEndpoints() throws Exception {
+        // 0 and 100 are the two values the trigger gives their own meaning to - 0 leaves the
+        // percentage arm satisfied by anything, 100 satisfies it only when every entry in the
+        // map is stale - so both have to survive parse time. Only the values outside the range
+        // are rejected, and the sibling case below is what pins that.
+        for (String value : new String[]{"0", "100"}) {
+            final Properties properties = new Properties();
+            properties.setProperty("cairo.live.view.partition.compact.stale.percent", value);
+            final CairoConfiguration cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+            Assert.assertEquals(Integer.parseInt(value), cairo.getLiveViewPartitionCompactStalePercent());
+        }
+    }
+
+    @Test
+    public void testLiveViewPartitionCompactStalePercentRejectsOutOfRange() throws Exception {
+        // It is a share of the anchor map and stalePartitionCount counts entries of that same
+        // map, so only 0..100 means anything. Parse time is where a value outside the range
+        // fails, with the key named, rather than reaching the trigger.
+        for (String value : new String[]{"-1", "101"}) {
+            final Properties properties = new Properties();
+            properties.setProperty("cairo.live.view.partition.compact.stale.percent", value);
+            try {
+                newPropServerConfiguration(properties);
+                Assert.fail("expected rejection for stale.percent=" + value);
+            } catch (ServerConfigurationException e) {
+                TestUtils.assertContains(e.getMessage(), "cairo.live.view.partition.compact.stale.percent");
+            }
+        }
+    }
+
+    @Test
+    public void testLiveViewMalformedDurationRejected() throws Exception {
+        // A duration key that cannot be parsed must fail the server start with a message
+        // naming the offending key, not fall back to the default.
+        final Properties properties = new Properties();
+        properties.setProperty("cairo.live.view.refresh.turn.max.duration.micros", "not-a-duration");
+        try {
+            newPropServerConfiguration(properties);
+            Assert.fail();
+        } catch (ServerConfigurationException e) {
+            TestUtils.assertContains(e.getMessage(), "cairo.live.view.refresh.turn.max.duration.micros");
+        }
+    }
+
+    @Test
+    public void testLiveViewNonDefaults() throws Exception {
+        // Every live-view key gets a value that differs from its default AND from every
+        // other key's parsed value, so a key that is ignored, misspelled or swapped with
+        // its neighbour cannot satisfy these assertions. The duration and size keys carry
+        // unit suffixes, exercising the getMicros()/getLongSize() conversions.
+        Properties properties = new Properties();
+        properties.setProperty("cairo.live.view.checkpoint.adaptive.cadence.enabled", "false");
+        properties.setProperty("cairo.live.view.checkpoint.max.duration.micros", "90s");
+        properties.setProperty("cairo.live.view.checkpoint.rows", "640000");
+        properties.setProperty("cairo.live.view.enabled", "false");
+        properties.setProperty("cairo.live.view.flush.retry.max", "9");
+        properties.setProperty("cairo.live.view.flush.retry.max.duration.micros", "2m");
+        properties.setProperty("cairo.live.view.in.memory.buffer.growth.bytes", "32M");
+        properties.setProperty("cairo.live.view.in.memory.buffer.initial.bytes", "128k");
+        properties.setProperty("cairo.live.view.in.memory.max", "45m");
+        properties.setProperty("cairo.live.view.partition.compact.stale.percent", "25");
+        properties.setProperty("cairo.live.view.partition.compact.threshold", "333000");
+        properties.setProperty("cairo.live.view.refresh.turn.max.commits", "128");
+        properties.setProperty("cairo.live.view.refresh.turn.max.duration.micros", "250ms");
+
+        CairoConfiguration cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+
+        Assert.assertFalse(cairo.isLiveViewCheckpointAdaptiveCadenceEnabled());
+        Assert.assertEquals(90 * Micros.SECOND_MICROS, cairo.getLiveViewCheckpointMaxDurationMicros());
+        Assert.assertEquals(640_000L, cairo.getLiveViewCheckpointRows());
+        Assert.assertFalse(cairo.isLiveViewEnabled());
+        Assert.assertEquals(9, cairo.getLiveViewFlushRetryMax());
+        Assert.assertEquals(2 * Micros.MINUTE_MICROS, cairo.getLiveViewFlushRetryMaxDurationMicros());
+        Assert.assertEquals(32L * 1024 * 1024, cairo.getLiveViewInMemoryBufferGrowthBytes());
+        Assert.assertEquals(128L * 1024, cairo.getLiveViewInMemoryBufferInitialBytes());
+        Assert.assertEquals(45 * Micros.MINUTE_MICROS, cairo.getLiveViewInMemoryMaxMicros());
+        Assert.assertEquals(25, cairo.getLiveViewPartitionCompactStalePercent());
+        Assert.assertEquals(333_000, cairo.getLiveViewPartitionCompactThreshold());
+        Assert.assertEquals(128, cairo.getLiveViewRefreshTurnMaxCommits());
+        Assert.assertEquals(250_000L, cairo.getLiveViewRefreshTurnMaxDurationMicros());
+    }
+
+    @Test
+    public void testMaxBytesBelowPageSizeAccepted() throws Exception {
+        // The implementation floors each operator's effective cap at one *.page.size, so a
+        // *.max.bytes below the page size is silently raised at runtime. The config layer
+        // accepts the value (the floor produces a valid cap), and stores it verbatim in the
+        // field; an advisory log entry is emitted at init so the operator knows.
+        Properties properties = new Properties();
+        properties.setProperty("cairo.sql.sort.key.page.size", "128k");
+        properties.setProperty("cairo.sql.sort.key.max.bytes", "1024");
+        properties.setProperty("cairo.sql.window.store.page.size", "1m");
+        properties.setProperty("cairo.sql.window.cache.max.bytes", "100");
+        properties.setProperty("cairo.sql.window.tree.page.size", "512k");
+        properties.setProperty("cairo.sql.window.tree.max.bytes", "4096");
+
+        CairoConfiguration cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+
+        Assert.assertEquals(1024L, cairo.getSqlSortKeyMaxBytes());
+        Assert.assertEquals(100L, cairo.getSqlWindowCacheMaxBytes());
+        Assert.assertEquals(4096L, cairo.getSqlWindowTreeKeyMaxBytes());
+        // CachedWindow resolved cap goes through Math.max(1L, bytes/pageSize), so it floors at
+        // 1 page even with the sub-page bytes value above.
+        Assert.assertEquals(1, cairo.getSqlWindowCacheMaxPagesResolved());
+    }
+
+    @Test
+    public void testPageSizeAboveCompressedOffsetCeilingRejected() throws Exception {
+        // These three heaps are addressed by 32-bit compressed offsets, and the initial page is
+        // allocated before any growth guard runs, so a page above the encoding ceiling truncates the
+        // offset of everything in its top region. The key heap and the map heap scale offsets by 8
+        // and cap at (2^32 - 2) * 8; the value chain scales by 4 and caps at half that. Only these
+        // three read their page size with getLongSize() - every other page size here goes through
+        // getIntSize() and so cannot reach 2GB, let alone either ceiling.
+        assertPageSizeRejected("cairo.sql.small.map.page.size", "34359738360");
+        assertPageSizeRejected("cairo.sql.sort.key.page.size", "34359738360");
+        assertPageSizeRejected("cairo.sql.sort.light.value.page.size", "17179869180");
+
+        // The two ceilings differ, so a page between them is legal for the 8-byte-scaled heaps and
+        // not for the value chain. Without that split one bound would silently cover both.
+        Properties properties = new Properties();
+        properties.setProperty("cairo.sql.small.map.page.size", "34359738352");
+        properties.setProperty("cairo.sql.sort.key.page.size", "34359738352");
+        properties.setProperty("cairo.sql.sort.light.value.page.size", "17179869176");
+        newPropServerConfiguration(properties); // exactly at each ceiling must build
+        assertPageSizeRejected("cairo.sql.sort.light.value.page.size", "34359738352");
+    }
+
+    @Test
+    public void testPageSizeAtMinimumAccepted() throws Exception {
+        // Exactly at each minimum must build (off-by-one guard). window.rowid (>=12, ceilPow2 -> 16)
+        // and window.tree (>=24, ceilPow2 -> 32) are rounded up by the config's ceilPow2.
+        Properties properties = new Properties();
+        properties.setProperty("cairo.sql.sort.key.page.size", "64");
+        properties.setProperty("cairo.sql.sort.light.value.page.size", "12");
+        properties.setProperty("cairo.sql.hash.join.light.value.page.size", "12");
+        properties.setProperty("cairo.sql.small.map.page.size", "4");
+        properties.setProperty("cairo.sql.join.metadata.page.size", "4");
+        properties.setProperty("cairo.sql.window.store.page.size", "64");
+        properties.setProperty("cairo.sql.window.rowid.page.size", "16");
+        properties.setProperty("cairo.sql.window.tree.page.size", "32");
+
+        newPropServerConfiguration(properties); // must not throw
+    }
+
+    @Test
+    public void testPageSizeBelowBlockSizeRejected() throws Exception {
+        // Heap operators need a page holding one fixed-size block: sort.key -> RecordTreeChain
+        // MemoryPages (41B node, ceilPow2 -> 64), window.tree -> 24B node, value chains -> 12B entry,
+        // window.store -> 64 (store/RECORD_SIZE widest 40, and store >> 4). A sub-block page.size is
+        // rejected at startup rather than corrupting the heap at query time. The window keys ceilPow2,
+        // so e.g. 16 stays 16 and 32 stays 32.
+        assertPageSizeRejected("cairo.sql.sort.key.page.size", "0");
+        assertPageSizeRejected("cairo.sql.sort.key.page.size", "32");
+        assertPageSizeRejected("cairo.sql.window.tree.page.size", "0");
+        assertPageSizeRejected("cairo.sql.window.tree.page.size", "16");
+        assertPageSizeRejected("cairo.sql.sort.light.value.page.size", "0");
+        assertPageSizeRejected("cairo.sql.sort.light.value.page.size", "8");
+        assertPageSizeRejected("cairo.sql.window.rowid.page.size", "0");
+        assertPageSizeRejected("cairo.sql.window.rowid.page.size", "8");
+        assertPageSizeRejected("cairo.sql.window.store.page.size", "0");
+        assertPageSizeRejected("cairo.sql.window.store.page.size", "32");
+        assertPageSizeRejected("cairo.sql.hash.join.light.value.page.size", "0");
+        assertPageSizeRejected("cairo.sql.hash.join.light.value.page.size", "8");
+        // small.map sizes OrderedMap's heap. The floor is only the map's structural bound, which
+        // asserts heapSize > 3; anything above it that a query cannot fit is rejected per query by
+        // the map's own check, which names the property. Values between the two - 24 bytes against a
+        // LONG key plus a LONG value, say - run their queries, so the floor must not reject them:
+        // OrderedMapTest.testHeapSizeBetweenStructuralMinimumAndEntrySize pins the accepted side.
+        assertPageSizeRejected("cairo.sql.small.map.page.size", "0");
+        assertPageSizeRejected("cairo.sql.small.map.page.size", "3");
+        // join.metadata sizes the other configured OrderedMap - two STRING keys and one INT value.
+        // Below four bytes the map's own assertion fired while SQL compilation built join metadata,
+        // so a configuration mistake surfaced as an AssertionError out of the compiler with nothing
+        // naming the property. It takes small.map's floor for the same reason small.map has one.
+        assertPageSizeRejected("cairo.sql.join.metadata.page.size", "0");
+        assertPageSizeRejected("cairo.sql.join.metadata.page.size", "3");
+    }
+
+    @Test
+    public void testParquetExportTablePrefixNonBlankLoads() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.CAIRO_PARQUET_EXPORT_TABLE_PREFIX.getPropertyPath(), "qdb.export.");
+        PropServerConfiguration configuration = newPropServerConfiguration(properties);
+        TestUtils.assertEquals("qdb.export.", configuration.getCairoConfiguration().getParquetExportTableNamePrefix());
+    }
+
+    @Test
+    public void testHashJoinValuePageSizeClampedToOne() throws Exception {
+        // hash.join.value.page.size is a RecordChain page like sort.value.page.size, which runs at 1 byte
+        // and has no fixed block. A page of 0 never extends, so its first write lands outside the chain.
+        Properties properties = new Properties();
+        properties.setProperty("cairo.sql.hash.join.value.page.size", "0");
+
+        CairoConfiguration cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+
+        Assert.assertEquals(1, cairo.getSqlHashJoinValuePageSize());
+    }
+
+    @Test
+    public void testSortValuePageSizeClampedToOne() throws Exception {
+        // sort.value.page.size is a divisor-only RecordChain page (no fixed block), so 0 clamps to 1
+        // rather than being rejected - see testPageSizeBelowBlockSizeRejected for the heap-backed keys.
+        Properties properties = new Properties();
+        properties.setProperty("cairo.sql.sort.value.page.size", "0");
+
+        CairoConfiguration cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+
+        Assert.assertEquals(1, cairo.getSqlSortValuePageSize());
+    }
+
+    @Test
+    public void testWindowCacheResolvedDefault() throws Exception {
+        Properties properties = new Properties();
+
+        CairoConfiguration cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+
+        // No explicit keys: uncapped, saturating to Integer.MAX_VALUE pages; the error message
+        // names the new bytes key.
+        Assert.assertEquals(Integer.MAX_VALUE, cairo.getSqlWindowCacheMaxPagesResolved());
+        Assert.assertEquals("cairo.sql.window.cache.max.bytes", cairo.getSqlWindowCacheMaxPagesConfigKey());
+    }
+
+    @Test
+    public void testWindowCacheResolvedExplicitBytesWinsOverExplicitStorePages() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty("cairo.sql.window.store.page.size", "1m");
+        properties.setProperty("cairo.sql.window.store.max.pages", "64");
+        properties.setProperty("cairo.sql.window.cache.max.bytes", "8m");
+
+        CairoConfiguration cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+
+        // Both explicit: the new bytes key wins, error names it.
+        Assert.assertEquals(8, cairo.getSqlWindowCacheMaxPagesResolved());
+        Assert.assertEquals("cairo.sql.window.cache.max.bytes", cairo.getSqlWindowCacheMaxPagesConfigKey());
+    }
+
+    @Test
+    public void testWindowCacheResolvedLegacyAnalyticStorePagesWins() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty("cairo.sql.window.store.page.size", "1m");
+        // Legacy analytic.* alias is the only explicit cap.
+        properties.setProperty("cairo.sql.analytic.store.max.pages", "32");
+
+        CairoConfiguration cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+
+        // Bytes unset: the legacy alias drives the cap and the error names the legacy pages key.
+        Assert.assertEquals(32, cairo.getSqlWindowCacheMaxPagesResolved());
+        Assert.assertEquals("cairo.sql.window.store.max.pages", cairo.getSqlWindowCacheMaxPagesConfigKey());
+    }
+
+    @Test
+    public void testWindowCacheResolvedLegacyStorePagesWinsWhenBytesUnset() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty("cairo.sql.window.store.page.size", "1m");
+        properties.setProperty("cairo.sql.window.store.max.pages", "64");
+
+        CairoConfiguration cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+
+        // Bytes unset: the legacy pages key drives the cap and the error message names it,
+        // matching what the user would actually need to raise.
+        Assert.assertEquals(64, cairo.getSqlWindowCacheMaxPagesResolved());
+        Assert.assertEquals("cairo.sql.window.store.max.pages", cairo.getSqlWindowCacheMaxPagesConfigKey());
     }
 
     @Test
@@ -861,6 +1553,83 @@ public class PropServerConfigurationTest {
         properties = new Properties();
         propConf = newPropServerConfiguration(root, properties, null, new BuildInformationHolder());
         Assert.assertEquals(300_000, propConf.getHttpServerConfiguration().getJsonQueryProcessorConfiguration().getExportTimeout());
+    }
+
+    @Test
+    public void testHttpAllowedHosts() throws Exception {
+        Properties properties = new Properties();
+        PropServerConfiguration configuration = newPropServerConfiguration(properties);
+        // both HTTP servers serve the names public DNS cannot point at them, and no other
+        for (HttpServerConfiguration httpConfiguration : new HttpServerConfiguration[]{
+                configuration.getHttpServerConfiguration(),
+                configuration.getHttpMinServerConfiguration()
+        }) {
+            Assert.assertTrue(httpConfiguration.getAllowedHosts().isAllowed(new Utf8String("localhost:9000")));
+            Assert.assertFalse(httpConfiguration.getAllowedHosts().isAllowed(new Utf8String("questdb.example.com:9000")));
+        }
+
+        properties.setProperty(PropertyKey.HTTP_ALLOWED_HOSTS.getPropertyPath(), "questdb.example.com");
+        configuration = newPropServerConfiguration(properties);
+        for (HttpServerConfiguration httpConfiguration : new HttpServerConfiguration[]{
+                configuration.getHttpServerConfiguration(),
+                configuration.getHttpMinServerConfiguration()
+        }) {
+            Assert.assertTrue(httpConfiguration.getAllowedHosts().isAllowed(new Utf8String("questdb.example.com:9000")));
+            Assert.assertFalse(httpConfiguration.getAllowedHosts().isAllowed(new Utf8String("rebind.example.com:9000")));
+        }
+    }
+
+    @Test
+    public void testHttpAllowedHostsRejectsInvalidEntry() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.HTTP_ALLOWED_HOSTS.getPropertyPath(), "questdb.example.com:9000");
+        try {
+            newPropServerConfiguration(properties);
+            Assert.fail();
+        } catch (ServerConfigurationException e) {
+            TestUtils.assertEquals(
+                    "http.allowed.hosts: expected comma-separated host names, domains written with a leading dot such as .example.com, or *; host names are listed without a port: questdb.example.com:9000",
+                    e.getMessage()
+            );
+        }
+    }
+
+    @Test
+    public void testHttpBrowserAllowedOrigins() throws Exception {
+        Properties properties = new Properties();
+        PropServerConfiguration configuration = newPropServerConfiguration(properties);
+        for (HttpServerConfiguration httpConfiguration : new HttpServerConfiguration[]{
+                configuration.getHttpServerConfiguration(),
+                configuration.getHttpMinServerConfiguration()
+        }) {
+            Assert.assertFalse(httpConfiguration.getBrowserAllowedOrigins().isAllowed(new Utf8String("https://app.example.com")));
+        }
+
+        properties.setProperty(PropertyKey.HTTP_BROWSER_ALLOWED_ORIGINS.getPropertyPath(), "https://app.example.com");
+        configuration = newPropServerConfiguration(properties);
+        for (HttpServerConfiguration httpConfiguration : new HttpServerConfiguration[]{
+                configuration.getHttpServerConfiguration(),
+                configuration.getHttpMinServerConfiguration()
+        }) {
+            Assert.assertTrue(httpConfiguration.getBrowserAllowedOrigins().isAllowed(new Utf8String("https://app.example.com")));
+            Assert.assertFalse(httpConfiguration.getBrowserAllowedOrigins().isAllowed(new Utf8String("https://other.example.com")));
+        }
+        // the QWP WebSocket allowlist is a separate setting
+        Assert.assertFalse(configuration.getHttpServerConfiguration().getQwpBrowserAllowedOrigins().isAllowed(
+                new Utf8String("https://app.example.com")));
+    }
+
+    @Test
+    public void testHttpBrowserAllowedOriginsRejectsInvalidEntry() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.HTTP_BROWSER_ALLOWED_ORIGINS.getPropertyPath(), "https://app.example.com/");
+        try {
+            newPropServerConfiguration(properties);
+            Assert.fail();
+        } catch (ServerConfigurationException e) {
+            TestUtils.assertContains(e.getMessage(), "http.browser.allowed.origins: expected comma-separated http(s) origins");
+            TestUtils.assertContains(e.getMessage(), ": https://app.example.com/");
+        }
     }
 
     @Test
@@ -1069,6 +1838,36 @@ public class PropServerConfigurationTest {
         newPropServerConfiguration(properties);
     }
 
+    @Test
+    public void testInvalidBoolean() throws Exception {
+        final Properties properties = new Properties();
+        properties.setProperty("pg.enabled", "tru");
+        // Without strict validation a malformed boolean reads as false.
+        Assert.assertFalse(newPropServerConfiguration(properties).getPGWireConfiguration().isEnabled());
+
+        properties.setProperty("config.validation.strict", "true");
+        properties.setProperty("pg.enabled", "FALSE");
+        Assert.assertFalse(newPropServerConfiguration(properties).getPGWireConfiguration().isEnabled());
+        properties.setProperty("pg.enabled", "True");
+        Assert.assertTrue(newPropServerConfiguration(properties).getPGWireConfiguration().isEnabled());
+
+        properties.setProperty("pg.enabled", "tru");
+        TestUtils.assertContains(
+                Assert.assertThrows(ServerConfigurationException.class, () -> newPropServerConfiguration(properties)).getMessage(),
+                "invalid configuration value [key=pg.enabled, value=tru, expected true or false]"
+        );
+
+        // An environment override is checked the same way.
+        properties.setProperty("pg.enabled", "true");
+        final Map<String, String> env = new HashMap<>();
+        env.put("QDB_PG_ENABLED", "1");
+        TestUtils.assertContains(
+                Assert.assertThrows(ServerConfigurationException.class,
+                        () -> newPropServerConfiguration(root, properties, env, new BuildInformationHolder())).getMessage(),
+                "invalid configuration value [key=pg.enabled, value=1, expected true or false]"
+        );
+    }
+
     @Test(expected = ServerConfigurationException.class)
     public void testInvalidConfigKeys() throws Exception {
         try (InputStream inputStream = PropServerConfigurationTest.class.getResourceAsStream("/server.conf")) {
@@ -1161,6 +1960,32 @@ public class PropServerConfigurationTest {
     }
 
     @Test
+    public void testInvalidParquetExportTablePrefixBlank() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.CAIRO_PARQUET_EXPORT_TABLE_PREFIX.getPropertyPath(), "");
+        try {
+            newPropServerConfiguration(properties);
+            Assert.fail();
+        } catch (ServerConfigurationException e) {
+            TestUtils.assertContains(e.getMessage(), "cairo.parquet.export.table.prefix");
+            TestUtils.assertContains(e.getMessage(), "prefix must not be blank");
+        }
+    }
+
+    @Test
+    public void testInvalidParquetExportTablePrefixWhitespace() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.CAIRO_PARQUET_EXPORT_TABLE_PREFIX.getPropertyPath(), "   ");
+        try {
+            newPropServerConfiguration(properties);
+            Assert.fail();
+        } catch (ServerConfigurationException e) {
+            TestUtils.assertContains(e.getMessage(), "cairo.parquet.export.table.prefix");
+            TestUtils.assertContains(e.getMessage(), "prefix must not be blank");
+        }
+    }
+
+    @Test
     public void testInvalidTimestampLocale() throws Exception {
         Properties properties = new Properties();
         properties.setProperty("log.timestamp.locale", "jp");
@@ -1182,6 +2007,67 @@ public class PropServerConfigurationTest {
         } catch (ServerConfigurationException e) {
             TestUtils.assertEquals("Invalid log timezone: 'HKK'", e.getMessage());
         }
+    }
+
+    @Test
+    public void testInvalidWalApplyBlockMaxRows() throws Exception {
+        for (String value : new String[]{"0", "-1", "2_000_000_001", "abc"}) {
+            Properties properties = new Properties();
+            properties.setProperty("cairo.wal.apply.block.max.rows", value);
+            try {
+                newPropServerConfiguration(properties);
+                Assert.fail("expected failure for " + value);
+            } catch (ServerConfigurationException e) {
+                TestUtils.assertContains(e.getMessage(), "cairo.wal.apply.block.max.rows");
+            }
+        }
+        Properties properties = new Properties();
+        properties.setProperty("cairo.wal.apply.block.max.rows", "2_000_000_000");
+        Assert.assertEquals(2_000_000_000L, newPropServerConfiguration(properties).getCairoConfiguration().getWalApplyBlockMaxRows());
+    }
+
+    @Test(expected = ServerConfigurationException.class)
+    public void testInvalidWalApplyBlockMemoryPercent() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty("cairo.wal.apply.block.memory.percent", "101");
+        newPropServerConfiguration(properties);
+    }
+
+    @Test(expected = ServerConfigurationException.class)
+    public void testInvalidWalApplyBlockSizeNegative() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty("cairo.wal.apply.block.size", "-1");
+        newPropServerConfiguration(properties);
+    }
+
+    @Test(expected = ServerConfigurationException.class)
+    public void testInvalidWalMaxLagSizeNegative() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty("cairo.wal.max.lag.size", "-1");
+        newPropServerConfiguration(properties);
+    }
+
+    @Test
+    public void testWalApplyWorkerCountFallsBackToSharedWritePool() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty("wal.apply.worker.count", "0");
+        properties.setProperty("shared.worker.count", "5");
+        PropServerConfiguration configuration = newPropServerConfiguration(properties);
+        Assert.assertFalse(configuration.getWalApplyPoolConfiguration().isEnabled());
+        Assert.assertEquals(configuration.getSharedWorkerPoolWriteConfiguration().getWorkerCount(), configuration.getCairoConfiguration().getWalApplyWorkerCount());
+
+        properties.setProperty("wal.apply.worker.count", "3");
+        Assert.assertEquals(3, newPropServerConfiguration(properties).getCairoConfiguration().getWalApplyWorkerCount());
+    }
+
+    @Test
+    public void testWalMaxLagSizeZeroAccepted() throws Exception {
+        // 0 is the minimum accepted value (the guard rejects only negatives), so it must pass and
+        // round-trip unchanged. Guards against a > vs >= regression in getLongSize(..., minValue).
+        Properties properties = new Properties();
+        properties.setProperty("cairo.wal.max.lag.size", "0");
+        PropServerConfiguration configuration = newPropServerConfiguration(properties);
+        Assert.assertEquals(0, configuration.getCairoConfiguration().getWalMaxLagSize());
     }
 
     @Test
@@ -1256,6 +2142,42 @@ public class PropServerConfigurationTest {
     }
 
     @Test
+    public void testMatViewRowExpiryCleanupMaxCachedPartitionsAcceptsZero() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.CAIRO_MAT_VIEW_ROW_EXPIRY_CLEANUP_MAX_CACHED_PARTITIONS.getPropertyPath(), "0");
+        PropServerConfiguration configuration = newPropServerConfiguration(properties);
+        Assert.assertEquals(0, configuration.getCairoConfiguration().getMatViewRowExpiryCleanupMaxCachedPartitions());
+    }
+
+    @Test
+    public void testMatViewRowExpiryCleanupMaxCachedPartitionsRejectsNegative() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.CAIRO_MAT_VIEW_ROW_EXPIRY_CLEANUP_MAX_CACHED_PARTITIONS.getPropertyPath(), "-1");
+        assertInvalidConfiguration(properties, PropertyKey.CAIRO_MAT_VIEW_ROW_EXPIRY_CLEANUP_MAX_CACHED_PARTITIONS);
+    }
+
+    @Test
+    public void testMatViewRowExpiryCleanupMinExpiredFractionRejectsAboveOne() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.CAIRO_MAT_VIEW_ROW_EXPIRY_CLEANUP_MIN_EXPIRED_FRACTION.getPropertyPath(), "1.1");
+        assertInvalidConfiguration(properties, PropertyKey.CAIRO_MAT_VIEW_ROW_EXPIRY_CLEANUP_MIN_EXPIRED_FRACTION);
+    }
+
+    @Test
+    public void testMatViewRowExpiryCleanupMinExpiredFractionRejectsNaN() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.CAIRO_MAT_VIEW_ROW_EXPIRY_CLEANUP_MIN_EXPIRED_FRACTION.getPropertyPath(), "NaN");
+        assertInvalidConfiguration(properties, PropertyKey.CAIRO_MAT_VIEW_ROW_EXPIRY_CLEANUP_MIN_EXPIRED_FRACTION);
+    }
+
+    @Test
+    public void testMatViewRowExpiryCleanupMinExpiredFractionRejectsNegative() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.CAIRO_MAT_VIEW_ROW_EXPIRY_CLEANUP_MIN_EXPIRED_FRACTION.getPropertyPath(), "-0.1");
+        assertInvalidConfiguration(properties, PropertyKey.CAIRO_MAT_VIEW_ROW_EXPIRY_CLEANUP_MIN_EXPIRED_FRACTION);
+    }
+
+    @Test
     public void testMinimum2SharedWorkers() throws Exception {
         final Properties properties = new Properties();
         final PropServerConfiguration configuration = newPropServerConfiguration(properties);
@@ -1267,6 +2189,64 @@ public class PropServerConfigurationTest {
 
         Assert.assertEquals("shared-write", configuration.getSharedWorkerPoolWriteConfiguration().getPoolName());
         Assert.assertTrue("must be minimum of 2 shared workers", configuration.getSharedWorkerPoolWriteConfiguration().getWorkerCount() >= 2);
+    }
+
+    @Test
+    public void testNetworkPoolFiberHostFollowsSharedProtocolFlags() throws Exception {
+        final Properties properties = new Properties();
+        properties.setProperty(PropertyKey.PG_WORKER_FIBER_ENABLED.getPropertyPath(), "false");
+        properties.setProperty(PropertyKey.HTTP_WORKER_FIBER_ENABLED.getPropertyPath(), "false");
+        Assert.assertEquals(
+                WorkerPoolMode.LEGACY,
+                newPropServerConfiguration(properties).getSharedWorkerPoolNetworkConfiguration().getWorkerPoolMode()
+        );
+
+        properties.setProperty(PropertyKey.PG_WORKER_FIBER_ENABLED.getPropertyPath(), "true");
+        Assert.assertEquals(
+                WorkerPoolMode.FIBER_HOST,
+                newPropServerConfiguration(properties).getSharedWorkerPoolNetworkConfiguration().getWorkerPoolMode()
+        );
+
+        properties.setProperty(PropertyKey.PG_WORKER_FIBER_ENABLED.getPropertyPath(), "false");
+        properties.setProperty(PropertyKey.HTTP_WORKER_FIBER_ENABLED.getPropertyPath(), "true");
+        Assert.assertEquals(
+                WorkerPoolMode.FIBER_HOST,
+                newPropServerConfiguration(properties).getSharedWorkerPoolNetworkConfiguration().getWorkerPoolMode()
+        );
+
+        properties.setProperty(PropertyKey.HTTP_ENABLED.getPropertyPath(), "false");
+        Assert.assertEquals(
+                WorkerPoolMode.LEGACY,
+                newPropServerConfiguration(properties).getSharedWorkerPoolNetworkConfiguration().getWorkerPoolMode()
+        );
+
+        properties.clear();
+        properties.setProperty(PropertyKey.SHARED_NETWORK_WORKER_FIBER_ENABLED.getPropertyPath(), "false");
+        Assert.assertEquals(
+                WorkerPoolMode.LEGACY,
+                newPropServerConfiguration(properties).getSharedWorkerPoolNetworkConfiguration().getWorkerPoolMode()
+        );
+
+        properties.setProperty(PropertyKey.PG_WORKER_FIBER_ENABLED.getPropertyPath(), "false");
+        properties.setProperty(PropertyKey.HTTP_WORKER_FIBER_ENABLED.getPropertyPath(), "false");
+        properties.setProperty(PropertyKey.SHARED_NETWORK_WORKER_FIBER_ENABLED.getPropertyPath(), "true");
+        Assert.assertEquals(
+                WorkerPoolMode.FIBER_HOST,
+                newPropServerConfiguration(properties).getSharedWorkerPoolNetworkConfiguration().getWorkerPoolMode()
+        );
+    }
+
+    @Test
+    public void testNewMaxBytesWinsOverDeprecatedMaxPages() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty("cairo.sql.window.tree.page.size", "512k");
+        properties.setProperty("cairo.sql.window.tree.max.pages", "200");
+        properties.setProperty("cairo.sql.window.tree.max.bytes", "1g");
+
+        CairoConfiguration cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+
+        // The new key takes precedence over the deprecated alias.
+        Assert.assertEquals(Numbers.SIZE_1GB, cairo.getSqlWindowTreeKeyMaxBytes());
     }
 
     @Test
@@ -1395,6 +2375,146 @@ public class PropServerConfigurationTest {
     }
 
     @Test
+    public void testO3UnifiedSplitCapAndLegacyAliases() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            Properties properties = new Properties();
+            properties.setProperty(PropertyKey.CAIRO_O3_LAST_PARTITION_MAX_SPLITS.getPropertyPath(), "7");
+            Assert.assertEquals(7, newPropServerConfiguration(properties).getCairoConfiguration().getO3PartitionMaxSplits());
+            properties.setProperty(PropertyKey.CAIRO_O3_PARTITION_MAX_SPLITS.getPropertyPath(), "3");
+            Assert.assertEquals(3, newPropServerConfiguration(properties).getCairoConfiguration().getO3PartitionMaxSplits());
+            // The mid cap is independent of the unified cap: it applies only to non-WAL tables.
+            Assert.assertEquals(1, newPropServerConfiguration(properties).getCairoConfiguration().getO3MidPartitionMaxSplits());
+            properties.setProperty(PropertyKey.CAIRO_O3_MID_PARTITION_MAX_SPLITS.getPropertyPath(), "1000");
+            Assert.assertEquals(3, newPropServerConfiguration(properties).getCairoConfiguration().getO3PartitionMaxSplits());
+            Assert.assertEquals(1000, newPropServerConfiguration(properties).getCairoConfiguration().getO3MidPartitionMaxSplits());
+        });
+    }
+
+    @Test
+    public void testPartitionCompactionPressureRatio() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            Properties properties = new Properties();
+            properties.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_ROWS_RATIO.getPropertyPath(), "0.2");
+            properties.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_TABLE_PRESSURE_DEAD_RATIO.getPropertyPath(), "0.1");
+            Assert.assertEquals(0.1, newPropServerConfiguration(properties).getCairoConfiguration().getPartitionCompactionTablePressureDeadRatio(), 0.0);
+        });
+    }
+
+    @Test
+    public void testPartitionCompactionPressureRatioDefaultsBelowDeadRowsRatio() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            Properties properties = new Properties();
+            Assert.assertEquals(0.5, newPropServerConfiguration(properties).getCairoConfiguration().getPartitionCompactionTablePressureDeadRatio(), 0.0);
+            // Only the waste ratio is set: the pressure ratio follows it down rather than failing startup.
+            properties.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_ROWS_RATIO.getPropertyPath(), "0.5");
+            Assert.assertEquals(0.25, newPropServerConfiguration(properties).getCairoConfiguration().getPartitionCompactionTablePressureDeadRatio(), 0.0);
+            properties.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_ROWS_RATIO.getPropertyPath(), "0.2");
+            Assert.assertEquals(0.1, newPropServerConfiguration(properties).getCairoConfiguration().getPartitionCompactionTablePressureDeadRatio(), 0.0);
+            properties.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_ROWS_RATIO.getPropertyPath(), "3");
+            Assert.assertEquals(0.5, newPropServerConfiguration(properties).getCairoConfiguration().getPartitionCompactionTablePressureDeadRatio(), 0.0);
+        });
+    }
+
+    @Test
+    public void testPartitionCompactionPressureRatioRejectsInvalidValues() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            Properties properties = new Properties();
+            for (String value : new String[]{"0", "-0.1", "NaN", "Infinity", "1", "1.1"}) {
+                properties.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_TABLE_PRESSURE_DEAD_RATIO.getPropertyPath(), value);
+                try {
+                    newPropServerConfiguration(properties);
+                    Assert.fail("accepted invalid pressure ratio: " + value);
+                } catch (ServerConfigurationException e) {
+                    TestUtils.assertContains(e.getMessage(), PropertyKey.CAIRO_PARTITION_COMPACTION_TABLE_PRESSURE_DEAD_RATIO.getPropertyPath());
+                }
+            }
+            properties.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_TABLE_PRESSURE_DEAD_RATIO.getPropertyPath(), "0.5");
+            properties.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_ROWS_RATIO.getPropertyPath(), "NaN");
+            try {
+                newPropServerConfiguration(properties);
+                Assert.fail("a pressure ratio cannot be below NaN");
+            } catch (ServerConfigurationException e) {
+                TestUtils.assertContains(e.getMessage(), PropertyKey.CAIRO_PARTITION_COMPACTION_TABLE_PRESSURE_DEAD_RATIO.getPropertyPath());
+            }
+        });
+    }
+
+    @Test
+    public void testPartitionCompactionTuning() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            Properties properties = new Properties();
+            CairoConfiguration cfg = newPropServerConfiguration(properties).getCairoConfiguration();
+            Assert.assertEquals(Micros.MINUTE_MICROS, cfg.getO3PartitionClusterBinWidth());
+            Assert.assertEquals(4096, cfg.getO3PartitionClusterMaxBins());
+            Assert.assertEquals(2, cfg.getO3PartitionPreSplitMinPieceMultiple());
+            Assert.assertEquals(Micros.MINUTE_MICROS, cfg.getPartitionCompactionDeclineBackoffMin());
+            Assert.assertEquals(2, cfg.getPartitionCompactionDeclineBackoffMultiplier());
+            Assert.assertEquals(2, cfg.getPartitionCompactionIoCostMultiplier());
+            Assert.assertEquals(10, cfg.getPartitionCompactionMoveTailDeadRowsPercent());
+            Assert.assertEquals(1_000, cfg.getPartitionCompactionMoveTailPieceThreshold());
+            Assert.assertEquals(2, cfg.getPartitionCompactionMoveTailPrefixMultiple());
+            Assert.assertEquals(4, cfg.getPartitionCompactionSquashTargetSizeMultiple());
+            Assert.assertEquals(30 * Micros.MINUTE_MICROS, cfg.getPartitionCompactionSwapTimeout());
+            Assert.assertEquals(50, cfg.getPartitionCompactionTableDeadStopTriggerPercent());
+
+            properties.setProperty(PropertyKey.CAIRO_O3_PARTITION_CLUSTER_BIN_WIDTH.getPropertyPath(), "5s");
+            properties.setProperty(PropertyKey.CAIRO_O3_PARTITION_CLUSTER_MAX_BINS.getPropertyPath(), "100");
+            properties.setProperty(PropertyKey.CAIRO_O3_PARTITION_PRESPLIT_MIN_PIECE_MULTIPLE.getPropertyPath(), "3");
+            properties.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DECLINE_BACKOFF_MIN.getPropertyPath(), "10s");
+            properties.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DECLINE_BACKOFF_MULTIPLIER.getPropertyPath(), "4");
+            properties.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_IO_COST_MULTIPLIER.getPropertyPath(), "3");
+            properties.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_MOVE_TAIL_DEAD_ROWS_PERCENT.getPropertyPath(), "25");
+            properties.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_MOVE_TAIL_PIECE_THRESHOLD.getPropertyPath(), "500");
+            properties.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_MOVE_TAIL_PREFIX_MULTIPLE.getPropertyPath(), "5");
+            properties.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_SQUASH_TARGET_SIZE_MULTIPLE.getPropertyPath(), "8");
+            properties.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_SWAP_TIMEOUT.getPropertyPath(), "5m");
+            properties.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_TABLE_DEAD_STOP_TRIGGER_PERCENT.getPropertyPath(), "25");
+            cfg = newPropServerConfiguration(properties).getCairoConfiguration();
+            Assert.assertEquals(5 * Micros.SECOND_MICROS, cfg.getO3PartitionClusterBinWidth());
+            Assert.assertEquals(100, cfg.getO3PartitionClusterMaxBins());
+            Assert.assertEquals(3, cfg.getO3PartitionPreSplitMinPieceMultiple());
+            Assert.assertEquals(10 * Micros.SECOND_MICROS, cfg.getPartitionCompactionDeclineBackoffMin());
+            Assert.assertEquals(4, cfg.getPartitionCompactionDeclineBackoffMultiplier());
+            Assert.assertEquals(3, cfg.getPartitionCompactionIoCostMultiplier());
+            Assert.assertEquals(25, cfg.getPartitionCompactionMoveTailDeadRowsPercent());
+            Assert.assertEquals(500, cfg.getPartitionCompactionMoveTailPieceThreshold());
+            Assert.assertEquals(5, cfg.getPartitionCompactionMoveTailPrefixMultiple());
+            Assert.assertEquals(8, cfg.getPartitionCompactionSquashTargetSizeMultiple());
+            Assert.assertEquals(5 * Micros.MINUTE_MICROS, cfg.getPartitionCompactionSwapTimeout());
+            Assert.assertEquals(25, cfg.getPartitionCompactionTableDeadStopTriggerPercent());
+
+            // Out-of-range values are clamped rather than rejected...
+            properties.setProperty(PropertyKey.CAIRO_O3_PARTITION_CLUSTER_MAX_BINS.getPropertyPath(), "100000000");
+            properties.setProperty(PropertyKey.CAIRO_O3_PARTITION_PRESPLIT_MIN_PIECE_MULTIPLE.getPropertyPath(), "0");
+            properties.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DECLINE_BACKOFF_MIN.getPropertyPath(), "2h");
+            properties.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DECLINE_BACKOFF_MULTIPLIER.getPropertyPath(), "0");
+            properties.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_IO_COST_MULTIPLIER.getPropertyPath(), "-1");
+            properties.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_MOVE_TAIL_PIECE_THRESHOLD.getPropertyPath(), "-1");
+            properties.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_MOVE_TAIL_PREFIX_MULTIPLE.getPropertyPath(), "0");
+            properties.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_SQUASH_TARGET_SIZE_MULTIPLE.getPropertyPath(), "-1");
+            cfg = newPropServerConfiguration(properties).getCairoConfiguration();
+            Assert.assertEquals(1 << 20, cfg.getO3PartitionClusterMaxBins());
+            Assert.assertEquals(1, cfg.getO3PartitionPreSplitMinPieceMultiple());
+            // The minimum back-off never exceeds the maximum.
+            Assert.assertEquals(cfg.getPartitionCompactionDeclineBackoffMax(), cfg.getPartitionCompactionDeclineBackoffMin());
+            Assert.assertEquals(1, cfg.getPartitionCompactionDeclineBackoffMultiplier());
+            Assert.assertEquals(1, cfg.getPartitionCompactionIoCostMultiplier());
+            Assert.assertEquals(0, cfg.getPartitionCompactionMoveTailPieceThreshold());
+            Assert.assertEquals(1, cfg.getPartitionCompactionMoveTailPrefixMultiple());
+            Assert.assertEquals(0, cfg.getPartitionCompactionSquashTargetSizeMultiple());
+
+            // ...except the stop-trigger percentage, which must be a percentage.
+            properties.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_TABLE_DEAD_STOP_TRIGGER_PERCENT.getPropertyPath(), "101");
+            try {
+                newPropServerConfiguration(properties);
+                Assert.fail("accepted a stop-trigger percentage above 100");
+            } catch (ServerConfigurationException e) {
+                TestUtils.assertContains(e.getMessage(), PropertyKey.CAIRO_PARTITION_COMPACTION_TABLE_DEAD_STOP_TRIGGER_PERCENT.getPropertyPath());
+            }
+        });
+    }
+
+    @Test
     public void testPartitionBy() throws Exception {
         Properties properties = new Properties();
         PropServerConfiguration configuration = newPropServerConfiguration(properties);
@@ -1426,6 +2546,40 @@ public class PropServerConfigurationTest {
         configuration = newPropServerConfiguration(properties);
         Assert.assertEquals(PartitionBy.YEAR, configuration.getLineTcpReceiverConfiguration().getDefaultPartitionBy());
         Assert.assertEquals(PartitionBy.YEAR, configuration.getLineUdpReceiverConfiguration().getDefaultPartitionBy());
+
+        properties.setProperty("line.default.partition.by", "15 MINUTES");
+        configuration = newPropServerConfiguration(properties);
+        Assert.assertEquals(PartitionBy.MINUTE_15, configuration.getLineTcpReceiverConfiguration().getDefaultPartitionBy());
+        Assert.assertEquals(PartitionBy.MINUTE_15, configuration.getLineUdpReceiverConfiguration().getDefaultPartitionBy());
+
+        properties.setProperty("line.default.partition.by", "5minute");
+        configuration = newPropServerConfiguration(properties);
+        Assert.assertEquals(PartitionBy.MINUTE_5, configuration.getLineTcpReceiverConfiguration().getDefaultPartitionBy());
+
+        // an unsupported size falls back to DAY
+        properties.setProperty("line.default.partition.by", "7 MINUTES");
+        configuration = newPropServerConfiguration(properties);
+        Assert.assertEquals(PartitionBy.DAY, configuration.getLineTcpReceiverConfiguration().getDefaultPartitionBy());
+    }
+
+    @Test
+    public void testQwpBrowserAllowedOrigins() throws Exception {
+        Properties properties = new Properties();
+        PropServerConfiguration configuration = newPropServerConfiguration(properties);
+        Assert.assertFalse(configuration.getHttpServerConfiguration().getQwpBrowserAllowedOrigins().isAllowed(
+                new Utf8String("https://app.example.com")));
+
+        properties.setProperty(PropertyKey.QWP_BROWSER_ALLOWED_ORIGINS.getPropertyPath(), "https://app.example.com");
+        configuration = newPropServerConfiguration(properties);
+        Assert.assertTrue(configuration.getHttpServerConfiguration().getQwpBrowserAllowedOrigins().isAllowed(
+                new Utf8String("https://app.example.com")));
+    }
+
+    @Test(expected = ServerConfigurationException.class)
+    public void testQwpBrowserAllowedOriginsRejectsInvalidEntry() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.QWP_BROWSER_ALLOWED_ORIGINS.getPropertyPath(), "https://app.example.com/*");
+        newPropServerConfiguration(properties);
     }
 
     @Test
@@ -1478,10 +2632,244 @@ public class PropServerConfigurationTest {
     }
 
     @Test
+    public void testQwpMinIdleMsBeforeWriterRelease() throws Exception {
+        Properties properties = new Properties();
+        PropServerConfiguration configuration = newPropServerConfiguration(properties);
+        Assert.assertEquals(
+                30_000,
+                configuration.getHttpServerConfiguration().getLineHttpProcessorConfiguration().getQwpMinIdleMsBeforeWriterRelease()
+        );
+
+        properties.setProperty(PropertyKey.QWP_MIN_IDLE_MS_BEFORE_WRITER_RELEASE.getPropertyPath(), "5s");
+        configuration = newPropServerConfiguration(properties);
+        Assert.assertEquals(
+                5_000,
+                configuration.getHttpServerConfiguration().getLineHttpProcessorConfiguration().getQwpMinIdleMsBeforeWriterRelease()
+        );
+
+        properties.setProperty(PropertyKey.QWP_MIN_IDLE_MS_BEFORE_WRITER_RELEASE.getPropertyPath(), "0");
+        configuration = newPropServerConfiguration(properties);
+        Assert.assertEquals(
+                0,
+                configuration.getHttpServerConfiguration().getLineHttpProcessorConfiguration().getQwpMinIdleMsBeforeWriterRelease()
+        );
+    }
+
+    @Test
+    public void testMemoryUsageLogConfiguration() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.MEMORY_USAGE_LOG_ENABLED.getPropertyPath(), "false");
+        properties.setProperty(PropertyKey.MEMORY_USAGE_LOG_INTERVAL.getPropertyPath(), "5s");
+
+        PropServerConfiguration configuration = newPropServerConfiguration(properties);
+        Assert.assertFalse(configuration.getMemoryConfiguration().isMemoryUsageLogEnabled());
+        Assert.assertEquals(5_000, configuration.getMemoryConfiguration().getMemoryUsageLogInterval());
+    }
+
+    @Test
+    public void testMetricsPersistenceConfiguration() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty("metrics.persist.enabled", "true");
+        properties.setProperty("metrics.persist.exclude", "foo.*");
+        properties.setProperty("metrics.persist.interval", "2s");
+        properties.setProperty("metrics.persist.parquet.enabled", "false");
+        properties.setProperty("metrics.persist.sync.interval", "5m");
+        properties.setProperty("metrics.persist.ttl", "2 DAYS");
+        properties.setProperty("metrics.persist.virtual.interval", "3m");
+
+        final PropServerConfiguration configuration = newPropServerConfiguration(properties);
+        Assert.assertFalse(configuration.getMetricsConfiguration().isEnabled());
+        Assert.assertTrue(configuration.getMetrics().isEnabled());
+        Assert.assertFalse(configuration.getMetrics().isScrapeEnabled());
+        Assert.assertTrue(configuration.getMetricsConfiguration().isPersistEnabled());
+        Assert.assertFalse(configuration.getMetricsConfiguration().isPersistParquetEnabled());
+        Assert.assertEquals(2_000_000, configuration.getMetricsConfiguration().getPersistIntervalMicros());
+        Assert.assertEquals(300_000_000, configuration.getMetricsConfiguration().getPersistSyncIntervalMicros());
+        Assert.assertEquals(180_000_000, configuration.getMetricsConfiguration().getPersistVirtualIntervalMicros());
+        TestUtils.assertEquals("foo.*", configuration.getMetricsConfiguration().getPersistExclude());
+        TestUtils.assertEquals("2 DAYS", configuration.getMetricsConfiguration().getPersistTtl());
+    }
+
+    @Test
+    public void testMetricsPersistenceExcludeAcceptsEmptyValue() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.METRICS_PERSIST_ENABLED.getPropertyPath(), "true");
+        properties.setProperty(PropertyKey.METRICS_PERSIST_EXCLUDE.getPropertyPath(), "");
+
+        final PropServerConfiguration configuration = newPropServerConfiguration(properties);
+        TestUtils.assertEquals("", configuration.getMetricsConfiguration().getPersistExclude());
+    }
+
+    @Test
+    public void testMetricsPersistenceExcludeRejectsInvalidEnvironmentValue() throws Exception {
+        final Map<String, String> env = new HashMap<>();
+        env.put(PropertyKey.METRICS_PERSIST_EXCLUDE.getEnvVarName(), "worker_pool_fiber_(");
+        try {
+            newPropServerConfiguration(root, new Properties(), env, new BuildInformationHolder());
+            Assert.fail("expected ServerConfigurationException");
+        } catch (ServerConfigurationException e) {
+            TestUtils.assertContains(e.getMessage(), PropertyKey.METRICS_PERSIST_EXCLUDE.getPropertyPath());
+        }
+    }
+
+    @Test
+    public void testMetricsPersistenceExcludeRejectsInvalidValues() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.METRICS_PERSIST_EXCLUDE.getPropertyPath(), "worker_pool_fiber_(");
+        assertInvalidConfiguration(properties, PropertyKey.METRICS_PERSIST_EXCLUDE);
+        properties.setProperty(PropertyKey.METRICS_PERSIST_EXCLUDE.getPropertyPath(), "[");
+        assertInvalidConfiguration(properties, PropertyKey.METRICS_PERSIST_EXCLUDE);
+        properties.setProperty(PropertyKey.METRICS_PERSIST_ENABLED.getPropertyPath(), "true");
+        properties.setProperty(PropertyKey.METRICS_PERSIST_EXCLUDE.getPropertyPath(), "*foo");
+        assertInvalidConfiguration(properties, PropertyKey.METRICS_PERSIST_EXCLUDE);
+    }
+
+    @Test
+    public void testMetricsPersistenceSyncInterval() throws Exception {
+        final Properties properties = new Properties();
+        properties.setProperty(PropertyKey.METRICS_PERSIST_SYNC_INTERVAL.getPropertyPath(), "-5s");
+        Assert.assertEquals(-1, newPropServerConfiguration(properties).getMetricsConfiguration().getPersistSyncIntervalMicros());
+
+        properties.setProperty(PropertyKey.METRICS_PERSIST_SYNC_INTERVAL.getPropertyPath(), "0");
+        Assert.assertEquals(0, newPropServerConfiguration(properties).getMetricsConfiguration().getPersistSyncIntervalMicros());
+
+        properties.setProperty(PropertyKey.METRICS_PERSIST_SYNC_INTERVAL.getPropertyPath(), "5m");
+        Assert.assertEquals(300_000_000, newPropServerConfiguration(properties).getMetricsConfiguration().getPersistSyncIntervalMicros());
+    }
+
+    @Test
+    public void testMetricsPersistenceTtlRejectsInvalidEnvironmentValue() throws Exception {
+        final Map<String, String> env = new HashMap<>();
+        env.put(PropertyKey.METRICS_PERSIST_TTL.getEnvVarName(), "7 DAYZ");
+        try {
+            newPropServerConfiguration(root, new Properties(), env, new BuildInformationHolder());
+            Assert.fail("expected ServerConfigurationException");
+        } catch (ServerConfigurationException e) {
+            TestUtils.assertContains(e.getMessage(), PropertyKey.METRICS_PERSIST_TTL.getPropertyPath());
+        }
+    }
+
+    @Test
+    public void testMetricsPersistenceTtlRejectsInvalidValues() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.METRICS_PERSIST_TTL.getPropertyPath(), "7 DAYZ");
+        assertInvalidConfiguration(properties, PropertyKey.METRICS_PERSIST_TTL);
+        properties.setProperty(PropertyKey.METRICS_PERSIST_TTL.getPropertyPath(), "1 HOUR");
+        assertInvalidConfiguration(properties, PropertyKey.METRICS_PERSIST_TTL);
+        properties.setProperty(PropertyKey.METRICS_PERSIST_TTL.getPropertyPath(), "1 DAY extra");
+        assertInvalidConfiguration(properties, PropertyKey.METRICS_PERSIST_TTL);
+    }
+
+    @Test
+    public void testMemoryUsageLogIntervalAcceptsMax() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.MEMORY_USAGE_LOG_INTERVAL.getPropertyPath(), "86_400_000");
+
+        PropServerConfiguration configuration = newPropServerConfiguration(properties);
+        Assert.assertEquals(86_400_000, configuration.getMemoryConfiguration().getMemoryUsageLogInterval());
+    }
+
+    @Test
+    public void testMemoryUsageLogIntervalRejectsZero() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.MEMORY_USAGE_LOG_INTERVAL.getPropertyPath(), "0");
+        assertInvalidConfiguration(properties, PropertyKey.MEMORY_USAGE_LOG_INTERVAL);
+    }
+
+    @Test
+    public void testMemoryUsageLogIntervalRejectsAboveMax() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.MEMORY_USAGE_LOG_INTERVAL.getPropertyPath(), "86_400_001");
+        assertInvalidConfiguration(properties, PropertyKey.MEMORY_USAGE_LOG_INTERVAL);
+    }
+
+    @Test
+    public void testMemoryUsageLogIntervalRejectsNegative() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.MEMORY_USAGE_LOG_INTERVAL.getPropertyPath(), "-1");
+        assertInvalidConfiguration(properties, PropertyKey.MEMORY_USAGE_LOG_INTERVAL);
+    }
+
+    @Test
+    public void testStreamGroupByPropertyAndEnvironment() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty("cairo.sql.stream.groupby.enabled", "false");
+        Assert.assertFalse(newPropServerConfiguration(properties).getCairoConfiguration().isSqlStreamGroupByEnabled());
+        Map<String, String> env = new HashMap<>();
+        env.put("QDB_CAIRO_SQL_STREAM_GROUPBY_ENABLED", "true");
+        Assert.assertTrue(newPropServerConfiguration(root, properties, env, new BuildInformationHolder())
+                .getCairoConfiguration().isSqlStreamGroupByEnabled());
+    }
+
+    @Test
     public void testQwpUdpCommitIntervalRejectsZero() throws Exception {
         Properties properties = new Properties();
         properties.setProperty(PropertyKey.QWP_UDP_COMMIT_INTERVAL.getPropertyPath(), "0");
         assertInvalidConfiguration(properties, PropertyKey.QWP_UDP_COMMIT_INTERVAL);
+    }
+
+    @Test
+    public void testParallelHashJoinGroupByPropertyAndEnvironment() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty("cairo.sql.parallel.hash.join.groupby.enabled", "false");
+        Assert.assertFalse(newPropServerConfiguration(properties).getCairoConfiguration().isSqlParallelHashJoinGroupByEnabled());
+        Map<String, String> env = new HashMap<>();
+        env.put("QDB_CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_ENABLED", "true");
+        Assert.assertTrue(newPropServerConfiguration(root, properties, env, new BuildInformationHolder())
+                .getCairoConfiguration().isSqlParallelHashJoinGroupByEnabled());
+        properties.clear();
+        env.put("QDB_CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_ENABLED", "false");
+        Assert.assertFalse(newPropServerConfiguration(root, properties, env, new BuildInformationHolder())
+                .getCairoConfiguration().isSqlParallelHashJoinGroupByEnabled());
+    }
+
+    @Test
+    public void testParallelHashJoinGroupByBuild() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty("cairo.sql.parallel.hash.join.groupby.build.parallel.min.rows", "250000");
+        properties.setProperty("cairo.sql.parallel.hash.join.groupby.build.rows.per.partition", "4096");
+        CairoConfiguration configuration = newPropServerConfiguration(properties).getCairoConfiguration();
+        Assert.assertEquals(250_000, configuration.getSqlParallelHashJoinGroupByBuildParallelMinRows());
+        Assert.assertEquals(4096, configuration.getSqlParallelHashJoinGroupByBuildRowsPerPartition());
+        Map<String, String> env = new HashMap<>();
+        env.put("QDB_CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS", "0");
+        env.put("QDB_CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_ROWS_PER_PARTITION", "1");
+        configuration = newPropServerConfiguration(root, properties, env, new BuildInformationHolder()).getCairoConfiguration();
+        Assert.assertEquals(0, configuration.getSqlParallelHashJoinGroupByBuildParallelMinRows());
+        Assert.assertEquals(1, configuration.getSqlParallelHashJoinGroupByBuildRowsPerPartition());
+        properties.setProperty("cairo.sql.parallel.hash.join.groupby.build.parallel.min.rows", "-1");
+        assertInvalidConfiguration(properties, PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS);
+        properties.setProperty("cairo.sql.parallel.hash.join.groupby.build.parallel.min.rows", "250000");
+        properties.setProperty("cairo.sql.parallel.hash.join.groupby.build.rows.per.partition", "0");
+        assertInvalidConfiguration(properties, PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_ROWS_PER_PARTITION);
+    }
+
+    @Test
+    public void testParallelHashJoinGroupByPayloadCopy() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty("cairo.sql.parallel.hash.join.groupby.payload.copy.max.size", "8M");
+        properties.setProperty("cairo.sql.parallel.hash.join.groupby.payload.copy.min.probe.ratio", "1.5");
+        properties.setProperty("cairo.sql.parallel.hash.join.groupby.payload.copy.parallel.min.probe.ratio", "0.25");
+        CairoConfiguration configuration = newPropServerConfiguration(properties).getCairoConfiguration();
+        Assert.assertEquals(8 * Numbers.SIZE_1MB, configuration.getSqlParallelHashJoinGroupByPayloadCopyMaxSize());
+        Assert.assertEquals(1.5, configuration.getSqlParallelHashJoinGroupByPayloadCopyMinProbeRatio(), 0.000001);
+        Assert.assertEquals(0.25, configuration.getSqlParallelHashJoinGroupByPayloadCopyParallelMinProbeRatio(), 0.000001);
+        Map<String, String> env = new HashMap<>();
+        env.put("QDB_CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_MAX_SIZE", "0");
+        env.put("QDB_CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_MIN_PROBE_RATIO", "0");
+        env.put("QDB_CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_PARALLEL_MIN_PROBE_RATIO", "0");
+        configuration = newPropServerConfiguration(root, properties, env, new BuildInformationHolder()).getCairoConfiguration();
+        Assert.assertEquals(0, configuration.getSqlParallelHashJoinGroupByPayloadCopyMaxSize());
+        Assert.assertEquals(0, configuration.getSqlParallelHashJoinGroupByPayloadCopyMinProbeRatio(), 0.000001);
+        Assert.assertEquals(0, configuration.getSqlParallelHashJoinGroupByPayloadCopyParallelMinProbeRatio(), 0.000001);
+        properties.setProperty("cairo.sql.parallel.hash.join.groupby.payload.copy.max.size", "-1");
+        assertInvalidConfiguration(properties, PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_MAX_SIZE);
+        properties.setProperty("cairo.sql.parallel.hash.join.groupby.payload.copy.max.size", "8M");
+        properties.setProperty("cairo.sql.parallel.hash.join.groupby.payload.copy.min.probe.ratio", "-0.5");
+        assertInvalidConfiguration(properties, PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_MIN_PROBE_RATIO);
+        properties.setProperty("cairo.sql.parallel.hash.join.groupby.payload.copy.min.probe.ratio", "1.5");
+        properties.setProperty("cairo.sql.parallel.hash.join.groupby.payload.copy.parallel.min.probe.ratio", "NaN");
+        assertInvalidConfiguration(properties, PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_PARALLEL_MIN_PROBE_RATIO);
     }
 
     @Test
@@ -1554,6 +2942,18 @@ public class PropServerConfigurationTest {
     }
 
     @Test
+    public void testRepeatMigrationFromVersionDefault() throws Exception {
+        // The default must never equal ColumnType.VERSION. When it does, EngineMigration
+        // resets currentMigrationVersion to the table version (EngineMigration.java:110) and
+        // never short-circuits, so every forward-compatible migration registered above VERSION
+        // re-runs on every startup instead of once. -1 disables forced repeats by default.
+        Properties properties = new Properties();
+        PropServerConfiguration configuration = newPropServerConfiguration(properties);
+        Assert.assertEquals(-1, configuration.getCairoConfiguration().getRepeatMigrationsFromVersion());
+        Assert.assertNotEquals(ColumnType.VERSION, configuration.getCairoConfiguration().getRepeatMigrationsFromVersion());
+    }
+
+    @Test
     public void testSetAllFromFile() throws Exception {
         try (InputStream is = PropServerConfigurationTest.class.getResourceAsStream("/server.conf")) {
             Properties properties = new Properties();
@@ -1603,7 +3003,6 @@ public class PropServerConfigurationTest {
             Assert.assertEquals(90002, configuration.getHttpMinServerConfiguration().getNapThreshold());
             Assert.assertEquals(100002, configuration.getHttpMinServerConfiguration().getSleepThreshold());
             Assert.assertEquals(1002, configuration.getHttpMinServerConfiguration().getSleepTimeout());
-            Assert.assertEquals(16, configuration.getHttpMinServerConfiguration().getTestConnectionBufferSize());
             Assert.assertEquals(4, configuration.getHttpMinServerConfiguration().getWorkerCount());
             Assert.assertEquals(750, configuration.getHttpMinServerConfiguration().getAcceptLoopTimeout());
 
@@ -1627,7 +3026,6 @@ public class PropServerConfigurationTest {
             Assert.assertEquals(4194304, configuration.getHttpServerConfiguration().getNetSendBufferSize());
             Assert.assertEquals(8192, configuration.getHttpServerConfiguration().getRecvBufferSize());
             Assert.assertEquals(8388608, configuration.getHttpServerConfiguration().getNetRecvBufferSize());
-            Assert.assertEquals(16, configuration.getHttpServerConfiguration().getTestConnectionBufferSize());
             Assert.assertEquals(168101918, configuration.getHttpServerConfiguration().getBindIPv4Address());
             Assert.assertEquals(9900, configuration.getHttpServerConfiguration().getBindPort());
             Assert.assertEquals(2_000, configuration.getHttpServerConfiguration().getJsonQueryProcessorConfiguration().getConnectionCheckFrequency());
@@ -1659,7 +3057,6 @@ public class PropServerConfigurationTest {
             Assert.assertEquals(1_002, configuration.getLineTcpReceiverConfiguration().getQueueTimeout());
             Assert.assertEquals(64, configuration.getLineTcpReceiverConfiguration().getInterestQueueCapacity());
             Assert.assertEquals(11, configuration.getLineTcpReceiverConfiguration().getListenBacklog());
-            Assert.assertEquals(16, configuration.getLineTcpReceiverConfiguration().getTestConnectionBufferSize());
             Assert.assertEquals(32, configuration.getLineTcpReceiverConfiguration().getConnectionPoolInitialCapacity());
             Assert.assertEquals(CommonUtils.TIMESTAMP_UNIT_MICROS, configuration.getLineTcpReceiverConfiguration().getTimestampUnit());
             Assert.assertEquals(2049, configuration.getLineTcpReceiverConfiguration().getRecvBufferSize());
@@ -1693,13 +3090,17 @@ public class PropServerConfigurationTest {
             Assert.assertEquals(1.5, configuration.getHttpServerConfiguration().getWaitProcessorConfiguration().getExponentialWaitMultiplier(), 0.00001);
 
             Assert.assertTrue(configuration.getMetricsConfiguration().isEnabled());
+            Assert.assertTrue(configuration.getMetrics().isScrapeEnabled());
 
             Assert.assertFalse(configuration.getCairoConfiguration().isMatViewEnabled());
+            Assert.assertFalse(configuration.getCairoConfiguration().isMatViewRowExpiryCleanupEnabled());
+            Assert.assertEquals(1000, configuration.getCairoConfiguration().getMatViewRowExpiryCleanupMaxCachedPartitions());
+            Assert.assertEquals(0.25, configuration.getCairoConfiguration().getMatViewRowExpiryCleanupMinExpiredFraction(), 0.000001);
             Assert.assertEquals(100, configuration.getCairoConfiguration().getMatViewMaxRefreshRetries());
-            Assert.assertEquals(10, configuration.getCairoConfiguration().getMatViewRefreshOomRetryTimeout());
             Assert.assertEquals(1000, configuration.getCairoConfiguration().getMatViewInsertAsSelectBatchSize());
             Assert.assertEquals(10000, configuration.getCairoConfiguration().getMatViewRowsPerQueryEstimate());
             Assert.assertFalse(configuration.getCairoConfiguration().isMatViewParallelSqlEnabled());
+            Assert.assertTrue(configuration.getCairoConfiguration().isMatViewCoveringIndexEnabled());
             Assert.assertEquals(10, configuration.getCairoConfiguration().getMatViewMaxRefreshIntervals());
             Assert.assertEquals(4200, configuration.getCairoConfiguration().getMatViewRefreshIntervalsUpdatePeriod());
             Assert.assertEquals(1_000_000, configuration.getCairoConfiguration().getMatViewMaxRefreshStepUs());
@@ -1718,7 +3119,6 @@ public class PropServerConfigurationTest {
             Assert.assertTrue(configuration.getPGWireConfiguration().isReadOnlyUserEnabled());
             Assert.assertEquals("my_quest_ro", configuration.getPGWireConfiguration().getReadOnlyPassword());
             Assert.assertEquals("my_user", configuration.getPGWireConfiguration().getReadOnlyUsername());
-            Assert.assertEquals(16, configuration.getPGWireConfiguration().getTestConnectionBufferSize());
             Assert.assertEquals(new DefaultPGConfiguration().getServerVersion(), configuration.getPGWireConfiguration().getServerVersion());
             Assert.assertEquals(10, configuration.getPGWireConfiguration().getNamedStatementLimit());
             Assert.assertEquals(250, configuration.getPGWireConfiguration().getAcceptLoopTimeout());
@@ -1802,7 +3202,6 @@ public class PropServerConfigurationTest {
             Assert.assertEquals(33554432, configuration.getHttpMinServerConfiguration().getNetSendBufferSize());
             Assert.assertEquals(16384, configuration.getHttpMinServerConfiguration().getRecvBufferSize());
             Assert.assertEquals(16777216, configuration.getHttpMinServerConfiguration().getNetRecvBufferSize());
-            Assert.assertEquals(64, configuration.getHttpMinServerConfiguration().getTestConnectionBufferSize());
             Assert.assertTrue(configuration.getHttpMinServerConfiguration().getHint());
 
             // ILP/TCP
@@ -1837,6 +3236,61 @@ public class PropServerConfigurationTest {
     }
 
     @Test
+    public void testSampleByFillSortStrategy() throws Exception {
+        // Absent property falls back to the default (separate code path
+        // from the empty-string fallback below).
+        {
+            PropServerConfiguration cfg = newPropServerConfiguration(new Properties());
+            Assert.assertEquals(SampleBySortStrategy.LIGHT_ENCODED,
+                    cfg.getCairoConfiguration().getSampleByFillSortStrategy());
+        }
+
+        Properties properties = new Properties();
+
+        // Empty value falls back to the LIGHT_ENCODED default.
+        properties.setProperty("cairo.sql.sampleby.fill.sort.strategy", "");
+        PropServerConfiguration configuration = newPropServerConfiguration(properties);
+        Assert.assertEquals(SampleBySortStrategy.LIGHT_ENCODED, configuration.getCairoConfiguration().getSampleByFillSortStrategy());
+
+        properties.setProperty("cairo.sql.sampleby.fill.sort.strategy", "light_encoded");
+        configuration = newPropServerConfiguration(properties);
+        Assert.assertEquals(SampleBySortStrategy.LIGHT_ENCODED, configuration.getCairoConfiguration().getSampleByFillSortStrategy());
+
+        properties.setProperty("cairo.sql.sampleby.fill.sort.strategy", "full_encoded");
+        configuration = newPropServerConfiguration(properties);
+        Assert.assertEquals(SampleBySortStrategy.FULL_ENCODED, configuration.getCairoConfiguration().getSampleByFillSortStrategy());
+
+        properties.setProperty("cairo.sql.sampleby.fill.sort.strategy", "light_recordchain");
+        configuration = newPropServerConfiguration(properties);
+        Assert.assertEquals(SampleBySortStrategy.LIGHT_RECORDCHAIN, configuration.getCairoConfiguration().getSampleByFillSortStrategy());
+
+        properties.setProperty("cairo.sql.sampleby.fill.sort.strategy", "full_recordchain");
+        configuration = newPropServerConfiguration(properties);
+        Assert.assertEquals(SampleBySortStrategy.FULL_RECORDCHAIN, configuration.getCairoConfiguration().getSampleByFillSortStrategy());
+
+        // Case-insensitivity: the parser lowercases both operands via
+        // Chars.equalsLowerCaseAscii, so user-facing config files can use
+        // mixed-case values.
+        properties.setProperty("cairo.sql.sampleby.fill.sort.strategy", "FULL_ENCODED");
+        configuration = newPropServerConfiguration(properties);
+        Assert.assertEquals(SampleBySortStrategy.FULL_ENCODED, configuration.getCairoConfiguration().getSampleByFillSortStrategy());
+
+        properties.setProperty("cairo.sql.sampleby.fill.sort.strategy", "Light_RecordChain");
+        configuration = newPropServerConfiguration(properties);
+        Assert.assertEquals(SampleBySortStrategy.LIGHT_RECORDCHAIN, configuration.getCairoConfiguration().getSampleByFillSortStrategy());
+
+        // Strict validation: any unknown value fails fast.
+        properties.setProperty("cairo.sql.sampleby.fill.sort.strategy", "bogus");
+        try {
+            newPropServerConfiguration(properties);
+            Assert.fail("Expected ServerConfigurationException for invalid strategy");
+        } catch (ServerConfigurationException e) {
+            TestUtils.assertContains(e.getMessage(), "cairo.sql.sampleby.fill.sort.strategy");
+            TestUtils.assertContains(e.getMessage(), "bogus");
+        }
+    }
+
+    @Test
     public void testSqlJitMode() throws Exception {
         Properties properties = new Properties();
         properties.setProperty("cairo.sql.jit.mode", "");
@@ -1858,6 +3312,15 @@ public class PropServerConfigurationTest {
         properties.setProperty("cairo.sql.jit.mode", "foobar");
         configuration = newPropServerConfiguration(properties);
         Assert.assertEquals(SqlJitMode.JIT_MODE_ENABLED, configuration.getCairoConfiguration().getSqlJitMode());
+    }
+
+    @Test
+    public void testSqlLatestByJitEnabled() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty("cairo.sql.latest.by.jit.enabled", "false");
+        Assert.assertFalse(newPropServerConfiguration(properties).getCairoConfiguration().isSqlLatestByJitEnabled());
+        properties.setProperty("cairo.sql.latest.by.jit.enabled", "true");
+        Assert.assertTrue(newPropServerConfiguration(properties).getCairoConfiguration().isSqlLatestByJitEnabled());
     }
 
     @Test
@@ -1920,6 +3383,38 @@ public class PropServerConfigurationTest {
         properties.setProperty("this.will.not.throw", "Test");
         properties.setProperty("this.will.also.not", "throw");
         newPropServerConfiguration(properties);
+    }
+
+    @Test
+    public void testViewCompileBusyRetryTimeoutAcceptsZeroAndLongMax() throws Exception {
+        final Properties properties = new Properties();
+        properties.setProperty(PropertyKey.CAIRO_VIEW_COMPILE_BUSY_RETRY_TIMEOUT.getPropertyPath(), "0");
+        Assert.assertEquals(0, newPropServerConfiguration(properties).getCairoConfiguration().getViewCompileBusyRetryTimeout());
+        properties.setProperty(PropertyKey.CAIRO_VIEW_COMPILE_BUSY_RETRY_TIMEOUT.getPropertyPath(), "9_223_372_036_854_775_807");
+        Assert.assertEquals(Long.MAX_VALUE, newPropServerConfiguration(properties).getCairoConfiguration().getViewCompileBusyRetryTimeout());
+    }
+
+    @Test
+    public void testViewCompileBusyRetryTimeoutRejectsInvalidValues() throws Exception {
+        final String key = PropertyKey.CAIRO_VIEW_COMPILE_BUSY_RETRY_TIMEOUT.getPropertyPath();
+        final String[][] valuesAndErrors = {
+                // a negative delay, in milliseconds or with a unit
+                {"-1", key + " must not be negative"},
+                {"-1s", key + " must not be negative"},
+                // one past the largest value, and a value that does not parse
+                {"9223372036854775808", "invalid configuration value [key=" + key + ", value=9223372036854775808]"},
+                {"1.5s", "invalid configuration value [key=" + key + ", value=1.5s]"}
+        };
+        for (String[] valueAndError : valuesAndErrors) {
+            final Properties properties = new Properties();
+            properties.setProperty(key, valueAndError[0]);
+            try {
+                newPropServerConfiguration(properties);
+                Assert.fail("expected ServerConfigurationException for " + valueAndError[0]);
+            } catch (ServerConfigurationException e) {
+                TestUtils.assertEquals(valueAndError[1], e.getMessage());
+            }
+        }
     }
 
     @Test
@@ -2021,6 +3516,345 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(webConsolePath + "/index.html", redirectMap.get(new Utf8String(webConsolePath + "/")).toString());
     }
 
+    @Test
+    public void testLineTcpRequiresWorkersForSharedPools() throws Exception {
+        final Properties networkProperties = new Properties();
+        networkProperties.setProperty(PropertyKey.SHARED_NETWORK_WORKER_COUNT.getPropertyPath(), "0");
+        assertInvalidConfiguration(networkProperties, PropertyKey.SHARED_NETWORK_WORKER_COUNT);
+        networkProperties.setProperty(PropertyKey.LINE_TCP_IO_WORKER_COUNT.getPropertyPath(), "1");
+        Assert.assertEquals(
+                1,
+                newPropServerConfiguration(networkProperties)
+                        .getLineTcpReceiverConfiguration()
+                        .getNetworkWorkerPoolConfiguration()
+                        .getWorkerCount()
+        );
+
+        final Properties writeProperties = new Properties();
+        writeProperties.setProperty(PropertyKey.SHARED_WRITE_WORKER_COUNT.getPropertyPath(), "0");
+        assertInvalidConfiguration(writeProperties, PropertyKey.SHARED_WRITE_WORKER_COUNT);
+        writeProperties.setProperty(PropertyKey.LINE_TCP_WRITER_WORKER_COUNT.getPropertyPath(), "1");
+        Assert.assertEquals(
+                1,
+                newPropServerConfiguration(writeProperties)
+                        .getLineTcpReceiverConfiguration()
+                        .getWriterWorkerPoolConfiguration()
+                        .getWorkerCount()
+        );
+    }
+
+    @Test
+    public void testLineTcpRequiresWorkersForSharedPoolsWithDedicatedHttpAndPg() throws Exception {
+        final Properties networkProperties = new Properties();
+        networkProperties.setProperty(PropertyKey.SHARED_NETWORK_WORKER_COUNT.getPropertyPath(), "0");
+        networkProperties.setProperty(PropertyKey.HTTP_WORKER_COUNT.getPropertyPath(), "4");
+        networkProperties.setProperty(PropertyKey.PG_WORKER_COUNT.getPropertyPath(), "4");
+        assertInvalidConfiguration(networkProperties, PropertyKey.SHARED_NETWORK_WORKER_COUNT);
+        networkProperties.setProperty(PropertyKey.LINE_TCP_IO_WORKER_COUNT.getPropertyPath(), "2");
+        Assert.assertEquals(
+                2,
+                newPropServerConfiguration(networkProperties)
+                        .getLineTcpReceiverConfiguration()
+                        .getNetworkWorkerPoolConfiguration()
+                        .getWorkerCount()
+        );
+
+        final Properties writeProperties = new Properties();
+        writeProperties.setProperty(PropertyKey.SHARED_WRITE_WORKER_COUNT.getPropertyPath(), "0");
+        writeProperties.setProperty(PropertyKey.HTTP_WORKER_COUNT.getPropertyPath(), "4");
+        writeProperties.setProperty(PropertyKey.PG_WORKER_COUNT.getPropertyPath(), "4");
+        assertInvalidConfiguration(writeProperties, PropertyKey.SHARED_WRITE_WORKER_COUNT);
+        writeProperties.setProperty(PropertyKey.LINE_TCP_WRITER_WORKER_COUNT.getPropertyPath(), "2");
+        Assert.assertEquals(
+                2,
+                newPropServerConfiguration(writeProperties)
+                        .getLineTcpReceiverConfiguration()
+                        .getWriterWorkerPoolConfiguration()
+                        .getWorkerCount()
+        );
+    }
+
+    @Test
+    public void testLineTcpWorkerCheckSkippedWhenLineTcpCannotRun() throws Exception {
+        final Properties disabled = new Properties();
+        disabled.setProperty(PropertyKey.SHARED_NETWORK_WORKER_COUNT.getPropertyPath(), "0");
+        disabled.setProperty(PropertyKey.SHARED_WRITE_WORKER_COUNT.getPropertyPath(), "0");
+        disabled.setProperty(PropertyKey.LINE_TCP_ENABLED.getPropertyPath(), "false");
+        Assert.assertFalse(newPropServerConfiguration(disabled).getLineTcpReceiverConfiguration().isEnabled());
+
+        final Properties readOnly = new Properties();
+        readOnly.setProperty(PropertyKey.SHARED_NETWORK_WORKER_COUNT.getPropertyPath(), "0");
+        readOnly.setProperty(PropertyKey.SHARED_WRITE_WORKER_COUNT.getPropertyPath(), "0");
+        readOnly.setProperty(PropertyKey.READ_ONLY_INSTANCE.getPropertyPath(), "true");
+        Assert.assertTrue(newPropServerConfiguration(readOnly).getCairoConfiguration().isReadOnlyInstance());
+    }
+
+    @Test
+    public void testMatViewRefreshWorkerCountZeroDisablesRefresh() throws Exception {
+        final Properties properties = new Properties();
+        properties.setProperty(PropertyKey.MAT_VIEW_REFRESH_WORKER_COUNT.getPropertyPath(), "0");
+        final PropServerConfiguration configuration = newPropServerConfiguration(properties);
+
+        Assert.assertEquals(0, configuration.getMatViewRefreshPoolConfiguration().getWorkerCount());
+        Assert.assertFalse(configuration.getMatViewRefreshPoolConfiguration().isEnabled());
+    }
+
+    @Test
+    public void testWorkerPoolFiberCapacityDerivedDefaults() throws Exception {
+        assertDerivedFiberDefaults(workerPoolConfiguration(1), 64, 16);
+        assertDerivedFiberDefaults(workerPoolConfiguration(8), 64, 16);
+        assertDerivedFiberDefaults(workerPoolConfiguration(9), 72, 18);
+        assertDerivedFiberDefaults(workerPoolConfiguration(16), 128, 32);
+
+        // Zero-valued properties must select the same derive branch through the prop configuration.
+        final Properties properties = new Properties();
+        properties.setProperty(PropertyKey.SHARED_NETWORK_WORKER_FIBER_MAX_LIVE.getPropertyPath(), "0");
+        properties.setProperty(PropertyKey.SHARED_NETWORK_WORKER_FIBER_MAX_RETAINED.getPropertyPath(), "0");
+        properties.setProperty(PropertyKey.SHARED_QUERY_WORKER_FIBER_MAX_LIVE.getPropertyPath(), "0");
+        properties.setProperty(PropertyKey.SHARED_QUERY_WORKER_FIBER_MAX_RETAINED.getPropertyPath(), "0");
+        final PropServerConfiguration configuration = newPropServerConfiguration(properties);
+        assertDerivedFiberDefaults(configuration.getSharedWorkerPoolNetworkConfiguration());
+        assertDerivedFiberDefaults(configuration.getSharedWorkerPoolQueryConfiguration());
+    }
+
+    @Test
+    public void testWorkerPoolFiberCapacityProperties() throws Exception {
+        final Properties properties = new Properties();
+        properties.setProperty(PropertyKey.SHARED_NETWORK_WORKER_FIBER_MAX_LIVE.getPropertyPath(), "37");
+        properties.setProperty(PropertyKey.SHARED_NETWORK_WORKER_FIBER_MAX_RETAINED.getPropertyPath(), "11");
+        properties.setProperty(PropertyKey.SHARED_NETWORK_WORKER_FIBER_MOUNT_BUDGET.getPropertyPath(), "5");
+        final PropServerConfiguration configuration = newPropServerConfiguration(properties);
+
+        assertWorkerPoolFiberConfiguration(configuration.getSharedWorkerPoolNetworkConfiguration(), 37, 11, 5);
+    }
+
+    @Test
+    public void testWorkerPoolFiberCapacityPropertiesAreIsolated() throws Exception {
+        final Properties properties = new Properties();
+        properties.setProperty("http.worker.fiber.max.live", "101");
+        properties.setProperty("http.worker.fiber.max.retained", "11");
+        properties.setProperty("http.worker.fiber.mount.budget", "21");
+        properties.setProperty("pg.worker.fiber.max.live", "102");
+        properties.setProperty("pg.worker.fiber.max.retained", "12");
+        properties.setProperty("pg.worker.fiber.mount.budget", "22");
+        properties.setProperty("shared.network.worker.fiber.max.live", "103");
+        properties.setProperty("shared.network.worker.fiber.max.retained", "13");
+        properties.setProperty("shared.network.worker.fiber.mount.budget", "23");
+        properties.setProperty("shared.query.worker.fiber.max.live", "104");
+        properties.setProperty("shared.query.worker.fiber.max.retained", "14");
+        properties.setProperty("shared.query.worker.fiber.mount.budget", "24");
+        properties.setProperty("mat.view.refresh.worker.fiber.max.live", "106");
+        properties.setProperty("mat.view.refresh.worker.fiber.max.retained", "16");
+        properties.setProperty("mat.view.refresh.worker.fiber.mount.budget", "26");
+
+        final PropServerConfiguration configuration = newPropServerConfiguration(properties);
+
+        assertWorkerPoolFiberConfiguration(configuration.getHttpServerConfiguration(), 101, 11, 21);
+        assertWorkerPoolFiberConfiguration(configuration.getPGWireConfiguration(), 102, 12, 22);
+        assertWorkerPoolFiberConfiguration(configuration.getSharedWorkerPoolNetworkConfiguration(), 103, 13, 23);
+        assertWorkerPoolFiberConfiguration(configuration.getSharedWorkerPoolQueryConfiguration(), 104, 14, 24);
+        assertWorkerPoolFiberConfiguration(configuration.getMatViewRefreshPoolConfiguration(), 106, 16, 26);
+    }
+
+    @Test
+    public void testWorkerPoolFiberGlobalPropertiesHaveNoFallback() throws Exception {
+        final Properties properties = new Properties();
+        properties.setProperty("worker.fiber.max.live", "17");
+        properties.setProperty("worker.fiber.max.retained", "7");
+        properties.setProperty("worker.fiber.mount.budget", "3");
+
+        Assert.assertTrue(PropertyKey.getByString("worker.fiber.max.live").isEmpty());
+        Assert.assertTrue(PropertyKey.getByString("worker.fiber.max.retained").isEmpty());
+        Assert.assertTrue(PropertyKey.getByString("worker.fiber.mount.budget").isEmpty());
+
+        final PropServerConfiguration configuration = newPropServerConfiguration(properties);
+        assertDerivedFiberDefaults(configuration.getHttpServerConfiguration());
+        assertDerivedFiberDefaults(configuration.getPGWireConfiguration());
+        assertDerivedFiberDefaults(configuration.getSharedWorkerPoolNetworkConfiguration());
+        assertDerivedFiberDefaults(configuration.getSharedWorkerPoolQueryConfiguration());
+        assertDerivedFiberDefaults(configuration.getSharedWorkerPoolWriteConfiguration());
+        assertDerivedFiberDefaults(configuration.getMatViewRefreshPoolConfiguration());
+    }
+
+    @Test
+    public void testWorkerPoolFiberHttpMinPropertyIsRemoved() throws Exception {
+        final Properties properties = new Properties();
+        properties.setProperty("http.min.worker.fiber.enabled", "true");
+
+        Assert.assertTrue(PropertyKey.getByString("http.min.worker.fiber.enabled").isEmpty());
+        final WorkerPoolConfiguration configuration = newPropServerConfiguration(properties).getHttpMinServerConfiguration();
+        Assert.assertEquals(
+                WorkerPoolMode.LEGACY,
+                configuration.getWorkerPoolMode()
+        );
+        try (WorkerPool workerPool = new WorkerPool(configuration)) {
+            Assert.assertFalse(workerPool.isFiberHost());
+            Assert.assertThrows(IllegalStateException.class, workerPool::getFiberRuntime);
+        }
+    }
+
+    @Test
+    public void testWorkerPoolFiberCapacityValidation() throws Exception {
+        assertFiberPropertyRejected(PropertyKey.SHARED_NETWORK_WORKER_FIBER_MAX_LIVE, "-1");
+        assertFiberPropertyRejected(PropertyKey.SHARED_NETWORK_WORKER_FIBER_MAX_LIVE, "1_073_741_825");
+        assertFiberPropertyRejected(PropertyKey.SHARED_NETWORK_WORKER_FIBER_MAX_RETAINED, "-1");
+        assertFiberPropertyRejected(PropertyKey.SHARED_NETWORK_WORKER_FIBER_MAX_RETAINED, "1_073_741_825");
+        assertFiberPropertyRejected(PropertyKey.SHARED_NETWORK_WORKER_FIBER_MOUNT_BUDGET, "0");
+        assertFiberPropertyRejected(PropertyKey.SHARED_NETWORK_WORKER_FIBER_MOUNT_BUDGET, "1_073_741_825");
+
+        final Properties properties = new Properties();
+        properties.setProperty(PropertyKey.SHARED_NETWORK_WORKER_FIBER_MAX_LIVE.getPropertyPath(), "4");
+        properties.setProperty(PropertyKey.SHARED_NETWORK_WORKER_FIBER_MAX_RETAINED.getPropertyPath(), "5");
+        assertWorkerPoolFiberConfiguration(
+                newPropServerConfiguration(properties).getSharedWorkerPoolNetworkConfiguration(),
+                4,
+                4,
+                64
+        );
+    }
+
+    @Test
+    public void testWorkerPoolFiberModeDefaults() throws Exception {
+        final PropServerConfiguration configuration = newPropServerConfiguration(new Properties());
+
+        Assert.assertEquals(WorkerPoolMode.LEGACY, configuration.getExportPoolConfiguration().getWorkerPoolMode());
+        Assert.assertEquals(WorkerPoolMode.LEGACY, configuration.getHttpMinServerConfiguration().getWorkerPoolMode());
+        Assert.assertEquals(WorkerPoolMode.FIBER_HOST, configuration.getHttpServerConfiguration().getWorkerPoolMode());
+        Assert.assertEquals(
+                WorkerPoolMode.LEGACY,
+                configuration.getLineTcpReceiverConfiguration().getNetworkWorkerPoolConfiguration().getWorkerPoolMode()
+        );
+        Assert.assertEquals(
+                WorkerPoolMode.LEGACY,
+                configuration.getLineTcpReceiverConfiguration().getWriterWorkerPoolConfiguration().getWorkerPoolMode()
+        );
+        Assert.assertEquals(WorkerPoolMode.FIBER_HOST, configuration.getMatViewRefreshPoolConfiguration().getWorkerPoolMode());
+        Assert.assertEquals(WorkerPoolMode.FIBER_HOST, configuration.getPGWireConfiguration().getWorkerPoolMode());
+        Assert.assertEquals(WorkerPoolMode.FIBER_HOST, configuration.getSharedWorkerPoolNetworkConfiguration().getWorkerPoolMode());
+        Assert.assertEquals(WorkerPoolMode.FIBER_HOST, configuration.getSharedWorkerPoolQueryConfiguration().getWorkerPoolMode());
+        Assert.assertEquals(WorkerPoolMode.LEGACY, configuration.getSharedWorkerPoolWriteConfiguration().getWorkerPoolMode());
+        Assert.assertEquals(WorkerPoolMode.LEGACY, configuration.getViewCompilerPoolConfiguration().getWorkerPoolMode());
+        Assert.assertEquals(WorkerPoolMode.LEGACY, configuration.getWalApplyPoolConfiguration().getWorkerPoolMode());
+    }
+
+    @Test
+    public void testWorkerPoolFiberModeProperties() throws Exception {
+        assertWorkerPoolModeProperty(
+                PropertyKey.HTTP_WORKER_FIBER_ENABLED,
+                PropServerConfiguration::getHttpServerConfiguration
+        );
+        assertWorkerPoolModeProperty(
+                PropertyKey.SHARED_NETWORK_WORKER_FIBER_ENABLED,
+                PropServerConfiguration::getSharedWorkerPoolNetworkConfiguration
+        );
+        assertWorkerPoolModeProperty(
+                PropertyKey.SHARED_QUERY_WORKER_FIBER_ENABLED,
+                PropServerConfiguration::getSharedWorkerPoolQueryConfiguration
+        );
+        assertWorkerPoolModeProperty(
+                PropertyKey.MAT_VIEW_REFRESH_WORKER_FIBER_ENABLED,
+                PropServerConfiguration::getMatViewRefreshPoolConfiguration
+        );
+        assertWorkerPoolModeProperty(
+                PropertyKey.PG_WORKER_FIBER_ENABLED,
+                PropServerConfiguration::getPGWireConfiguration
+        );
+    }
+
+    @Test
+    public void testWorkerPoolFiberDerivedLiveClampsExplicitRetained() throws Exception {
+        final Properties properties = new Properties();
+        properties.setProperty(PropertyKey.SHARED_NETWORK_WORKER_FIBER_MAX_RETAINED.getPropertyPath(), "1_000_000");
+        final PropServerConfiguration configuration = newPropServerConfiguration(properties);
+
+        assertFiberRetainedClampedToLive(configuration.getSharedWorkerPoolNetworkConfiguration());
+    }
+
+    @Test
+    public void testWorkerPoolFiberNoArgConfigurationsUseDefaultMountBudget() throws Exception {
+        final PropServerConfiguration configuration = newPropServerConfiguration(new Properties());
+
+        Assert.assertEquals(
+                64,
+                configuration.new PropHttpMinServerConfiguration().getFiberMountBudget()
+        );
+        Assert.assertEquals(
+                64,
+                configuration.new PropHttpServerConfiguration().getFiberMountBudget()
+        );
+    }
+
+    @Test
+    public void testWorkerPoolFiberRetainedCountClampedToDerivedLiveCount() throws Exception {
+        final Properties properties = new Properties();
+        properties.setProperty(PropertyKey.SHARED_WORKER_COUNT.getPropertyPath(), "32");
+        properties.setProperty(PropertyKey.SHARED_NETWORK_WORKER_FIBER_MAX_RETAINED.getPropertyPath(), "300");
+        final PropServerConfiguration configuration = newPropServerConfiguration(properties);
+
+        // derived live limit is max(64, 8 * 32) = 256, so the explicit 300 is clamped
+        Assert.assertEquals(256, configuration.getSharedWorkerPoolNetworkConfiguration().getFiberRetainedCount());
+    }
+
+    @Test
+    public void testWritePoolStaysLegacy() throws Exception {
+        final Properties properties = new Properties();
+        Assert.assertEquals(
+                WorkerPoolMode.LEGACY,
+                newPropServerConfiguration(properties).getSharedWorkerPoolWriteConfiguration().getWorkerPoolMode()
+        );
+
+        properties.setProperty("shared.write.worker.fiber.enabled", "true");
+        Assert.assertTrue(PropertyKey.getByString("shared.write.worker.fiber.enabled").isEmpty());
+        Assert.assertEquals(
+                WorkerPoolMode.LEGACY,
+                newPropServerConfiguration(properties).getSharedWorkerPoolWriteConfiguration().getWorkerPoolMode()
+        );
+    }
+
+    private static void assertDerivedFiberDefaults(WorkerPoolConfiguration configuration) {
+        final int workerCount = configuration.getWorkerCount();
+        assertDerivedFiberDefaults(
+                configuration,
+                Math.max(64, 8 * workerCount),
+                Math.max(16, 2 * workerCount)
+        );
+    }
+
+    private static void assertDerivedFiberDefaults(
+            WorkerPoolConfiguration configuration,
+            int expectedMaxLiveCount,
+            int expectedRetainedCount
+    ) {
+        Assert.assertEquals(configuration.getPoolName(), expectedMaxLiveCount, configuration.getFiberMaxLiveCount());
+        Assert.assertEquals(configuration.getPoolName(), expectedRetainedCount, configuration.getFiberRetainedCount());
+        Assert.assertEquals(configuration.getPoolName(), 64, configuration.getFiberMountBudget());
+    }
+
+    private static WorkerPoolConfiguration workerPoolConfiguration(int workerCount) {
+        return new WorkerPoolConfiguration() {
+            @Override
+            public String getPoolName() {
+                return "testing";
+            }
+
+            @Override
+            public int getWorkerCount() {
+                return workerCount;
+            }
+        };
+    }
+
+    private static void assertWorkerPoolFiberConfiguration(
+            WorkerPoolConfiguration configuration,
+            int maxLiveCount,
+            int retainedCount,
+            int mountBudget
+    ) {
+        Assert.assertEquals(configuration.getPoolName(), maxLiveCount, configuration.getFiberMaxLiveCount());
+        Assert.assertEquals(configuration.getPoolName(), retainedCount, configuration.getFiberRetainedCount());
+        Assert.assertEquals(configuration.getPoolName(), mountBudget, configuration.getFiberMountBudget());
+    }
+
     private static @NotNull ObjList<FuzzItem> getFuzzItemObjList() {
         final ObjList<FuzzItem> pathsThatCanBePinned = new ObjList<>();
         pathsThatCanBePinned.add(
@@ -2073,6 +3907,51 @@ public class PropServerConfigurationTest {
         return pathsThatCanBePinned;
     }
 
+    /**
+     * Reports whether the template declares {@code key} as a key, commented out or not.
+     * Matches the whole text left of the first {@code =} so that a prose line naming a key
+     * in passing - "the same shape as cairo.live.view.enabled=false" - does not pass for a
+     * declaration, and so that one key does not answer for another that ends with its name.
+     */
+    private static boolean isKeyDocumentedIn(ObjList<String> lines, String key) {
+        for (int i = 0, n = lines.size(); i < n; i++) {
+            String line = lines.getQuick(i).trim();
+            while (line.startsWith("#")) {
+                line = line.substring(1).trim();
+            }
+            final int equalsIndex = line.indexOf('=');
+            if (equalsIndex > 0 && key.equals(line.substring(0, equalsIndex).trim())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Reads the server.conf template off the classpath - the same resource
+     * {@code Bootstrap.extractConfDir()} copies into a fresh root directory, so the guard
+     * reads what an operator actually receives rather than a source path.
+     */
+    private static ObjList<String> readShippedServerConfLines() throws IOException {
+        final ObjList<String> lines = new ObjList<>();
+        try (InputStream is = PropServerConfigurationTest.class.getResourceAsStream("/io/questdb/site/conf/server.conf")) {
+            Assert.assertNotNull("conf/server.conf is not on the test classpath", is);
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    lines.add(line);
+                }
+            }
+        }
+        return lines;
+    }
+
+    private void assertBrowserTlsTerminationEnabled(boolean expected, Properties properties, Map<String, String> env) throws Exception {
+        final PropServerConfiguration configuration = newPropServerConfiguration(root, properties, env, new BuildInformationHolder());
+        Assert.assertEquals(expected, configuration.getHttpServerConfiguration().isBrowserTlsTerminationEnabled());
+        Assert.assertEquals(expected, configuration.getHttpMinServerConfiguration().isBrowserTlsTerminationEnabled());
+    }
+
     private void assertInputWorkRootCantBeSetTo(Properties properties, String value) throws Exception {
         try {
             properties.setProperty(PropertyKey.CAIRO_SQL_COPY_ROOT.getPropertyPath(), value);
@@ -2091,6 +3970,32 @@ public class PropServerConfigurationTest {
         } catch (ServerConfigurationException e) {
             TestUtils.assertContains(e.getMessage(), key.getPropertyPath());
         }
+    }
+
+    private void assertPageSizeRejected(String key, String value) throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty(key, value);
+        try {
+            newPropServerConfiguration(properties);
+            Assert.fail("expected ServerConfigurationException for " + key + '=' + value);
+        } catch (ServerConfigurationException expected) {
+            TestUtils.assertContains(expected.getMessage(), key);
+        }
+    }
+
+    private void assertFiberPropertyRejected(PropertyKey key, String value) throws Exception {
+        final Properties properties = new Properties();
+        properties.setProperty(key.getPropertyPath(), value);
+        try {
+            newPropServerConfiguration(properties);
+            Assert.fail("expected ServerConfigurationException for " + key.getPropertyPath() + '=' + value);
+        } catch (ServerConfigurationException expected) {
+            TestUtils.assertContains(expected.getMessage(), key.getPropertyPath());
+        }
+    }
+
+    private void assertFiberRetainedClampedToLive(WorkerPoolConfiguration configuration) {
+        Assert.assertEquals(configuration.getFiberMaxLiveCount(), configuration.getFiberRetainedCount());
     }
 
     private void assertTimestampTimezone(
@@ -2113,6 +4018,26 @@ public class PropServerConfigurationTest {
         String timestampTimezone = configuration.getCairoConfiguration().getLogTimestampTimezone();
         timestampFormat.format(epoch + timestampTimezoneRules.getOffset(epoch), timestampLocale, timestampTimezone, sink);
         TestUtils.assertEquals(expected, sink);
+    }
+
+    private void assertWorkerPoolModeProperty(
+            PropertyKey propertyKey,
+            Function<PropServerConfiguration, WorkerPoolConfiguration> configurationGetter
+    ) throws Exception {
+        final Properties properties = new Properties();
+        properties.setProperty(propertyKey.getPropertyPath(), "false");
+        Assert.assertEquals(
+                propertyKey.getPropertyPath(),
+                WorkerPoolMode.LEGACY,
+                configurationGetter.apply(newPropServerConfiguration(properties)).getWorkerPoolMode()
+        );
+
+        properties.setProperty(propertyKey.getPropertyPath(), "true");
+        Assert.assertEquals(
+                propertyKey.getPropertyPath(),
+                WorkerPoolMode.FIBER_HOST,
+                configurationGetter.apply(newPropServerConfiguration(properties)).getWorkerPoolMode()
+        );
     }
 
     private String getRelativePath(String path) {
@@ -2140,7 +4065,6 @@ public class PropServerConfigurationTest {
 
         Assert.assertFalse(configuration.getCircuitBreakerConfiguration().isEnabled());
         Assert.assertEquals(500, configuration.getCircuitBreakerConfiguration().getCircuitBreakerThrottle());
-        Assert.assertEquals(16, configuration.getCircuitBreakerConfiguration().getBufferSize());
 
         Assert.assertEquals(32, configuration.getTextConfiguration().getDateAdapterPoolCapacity());
         Assert.assertEquals(65536, configuration.getTextConfiguration().getJsonCacheLimit());
@@ -2160,8 +4084,18 @@ public class PropServerConfigurationTest {
         Assert.assertFalse(configuration.isCheckpointRecoveryEnabled());
 
         Assert.assertEquals(CommitMode.ASYNC, configuration.getCommitMode());
+        Assert.assertFalse(configuration.isCommitModeAdaptiveDowngrade());
+        // Adaptive settings, checked here so the CairoConfigurationWrapper arm proves the wrapper delegates
+        // them: every one of these is a default method on CairoConfiguration, so a missed delegation compiles.
+        Assert.assertEquals(12345, configuration.getAdaptiveEpochIntervalMs());
+        Assert.assertEquals(123456, configuration.getAdaptiveEpochMaxRows());
+        Assert.assertEquals(7777, configuration.getAdaptiveCommitGroupWindowUs());
+        Assert.assertFalse(configuration.isAdaptiveEpochFlushOnClose());
+        Assert.assertFalse(configuration.isAdaptiveEpochColumnSyncBatched());
         Assert.assertEquals(12, configuration.getCreateAsSelectRetryCount());
         Assert.assertEquals(16, configuration.getViewLexerPoolCapacity());
+        // 2s
+        Assert.assertEquals(2_000, configuration.getViewCompileBusyRetryTimeout());
         Assert.assertFalse(configuration.isMatViewEnabled());
         Assert.assertTrue(configuration.getDefaultSymbolCacheFlag());
         Assert.assertEquals(512, configuration.getDefaultSymbolCapacity());
@@ -2169,6 +4103,7 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(20_000, configuration.getIdleCheckInterval());
         Assert.assertEquals(42, configuration.getInactiveReaderMaxOpenPartitions());
         Assert.assertEquals(600_000, configuration.getInactiveReaderTTL());
+        Assert.assertEquals(67_108_864, configuration.getSymbolCacheMaxSize());
         Assert.assertEquals(400_000, configuration.getInactiveWriterTTL());
         Assert.assertEquals(1024, configuration.getIndexValueBlockSize());
         Assert.assertEquals(23, configuration.getMaxSwapFileCount());
@@ -2192,9 +4127,10 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(256, configuration.getSqlModelPoolCapacity());
         Assert.assertEquals(42, configuration.getSqlMaxNegativeLimit());
         Assert.assertEquals(10 * 1024 * 1024, configuration.getSqlSortKeyPageSize());
-        Assert.assertEquals(256, configuration.getSqlSortKeyMaxPages());
+        // New max.bytes key wins over the deprecated max.pages alias.
+        Assert.assertEquals(123L * 1024 * 1024, configuration.getSqlSortKeyMaxBytes());
         Assert.assertEquals(3 * 1024 * 1024, configuration.getSqlSortLightValuePageSize());
-        Assert.assertEquals(1027, configuration.getSqlSortLightValueMaxPages());
+        Assert.assertEquals(321L * 1024 * 1024, configuration.getSqlSortLightValueMaxBytes());
         Assert.assertEquals(8 * 1024 * 1024, configuration.getSqlHashJoinValuePageSize());
         Assert.assertEquals(1024, configuration.getSqlHashJoinValueMaxPages());
         Assert.assertEquals(65_536, configuration.getSqlHorizonJoinBwdScanAbsoluteThreshold());
@@ -2207,8 +4143,9 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(42, configuration.getSqlAsOfJoinLookAhead());
         Assert.assertEquals(1000, configuration.getSqlAsOfJoinShortCircuitCacheCapacity());
         Assert.assertEquals(1000, configuration.getSqlAsOfJoinMapEvacuationThreshold());
+        Assert.assertEquals(2000, configuration.getSqlJoinSymbolTranslationCacheCapacity());
         Assert.assertEquals(4 * 1024 * 1024, configuration.getSqlSortValuePageSize());
-        Assert.assertEquals(1028, configuration.getSqlSortValueMaxPages());
+        Assert.assertEquals(678L * 1024 * 1024, configuration.getSqlSortValueMaxBytes());
         Assert.assertEquals(1000000, configuration.getWorkStealTimeoutNanos());
         Assert.assertFalse(configuration.isParallelIndexingEnabled());
         Assert.assertEquals(8 * 1024, configuration.getSqlJoinMetadataPageSize());
@@ -2221,11 +4158,12 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(256, configuration.getWindowColumnPoolCapacity());
         Assert.assertEquals(256, configuration.getSqlWindowMaxRecursion());
         Assert.assertEquals(512 * 1024, configuration.getSqlWindowTreeKeyPageSize());
-        Assert.assertEquals(1031, configuration.getSqlWindowTreeKeyMaxPages());
+        Assert.assertEquals(456L * 1024 * 1024, configuration.getSqlWindowTreeKeyMaxBytes());
         Assert.assertEquals(1024 * 1024, configuration.getSqlWindowStorePageSize());
         Assert.assertEquals(1029, configuration.getSqlWindowStoreMaxPages());
+        Assert.assertEquals(234L * 1024 * 1024, configuration.getSqlWindowCacheMaxBytes());
         Assert.assertEquals(524288, configuration.getSqlWindowRowIdPageSize());
-        Assert.assertEquals(1030, configuration.getSqlWindowRowIdMaxPages());
+        Assert.assertEquals(345L * 1024 * 1024, configuration.getSqlWindowRowIdMaxBytes());
         Assert.assertEquals(1024, configuration.getWithClauseModelPoolCapacity());
         Assert.assertEquals(512, configuration.getRenameTableModelPoolCapacity());
         Assert.assertEquals(128, configuration.getInsertModelPoolCapacity());
@@ -2258,10 +4196,10 @@ public class PropServerConfigurationTest {
         Assert.assertFalse(configuration.isSqlParallelWindowJoinEnabled());
         Assert.assertFalse(configuration.isSqlParallelGroupByEnabled());
         Assert.assertFalse(configuration.isSqlParallelReadParquetEnabled());
+        Assert.assertEquals(128L * Numbers.SIZE_1MB, configuration.getSqlParquetCacheMemorySize());
         Assert.assertFalse(configuration.isSqlOrderBySortEnabled());
         Assert.assertEquals(32, configuration.getSqlParallelWorkStealingThreshold());
         Assert.assertEquals(100_000, configuration.getSqlParallelWorkStealingSpinTimeout());
-        Assert.assertEquals(42, configuration.getSqlParquetFrameCacheCapacity());
         Assert.assertEquals(1000, configuration.getSqlPageFrameMaxRows());
         Assert.assertEquals(100, configuration.getSqlPageFrameMinRows());
         Assert.assertEquals(128, configuration.getPageFrameReduceShardCount());
@@ -2321,6 +4259,9 @@ public class PropServerConfigurationTest {
         Assert.assertTrue(configuration.getWalEnabledDefault());
         Assert.assertFalse(configuration.isWalApplyEnabled());
         Assert.assertEquals(23, configuration.getWalApplyLookAheadTransactionCount());
+        Assert.assertEquals(33, configuration.getWalApplyBlockMemoryPercent());
+        Assert.assertEquals(2 * Numbers.SIZE_1GB, configuration.getWalApplyBlockSize());
+        Assert.assertEquals(5_000_000, configuration.getWalApplyBlockMaxRows());
         Assert.assertFalse(configuration.isTableTypeConversionEnabled());
         Assert.assertEquals(Files.POSIX_MADV_RANDOM, configuration.getWalWriterMadviseMode());
         Assert.assertEquals(100, configuration.getWalWriterPoolMaxSegments());
@@ -2341,6 +4282,51 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(50, configuration.getWalMaxSegmentFileDescriptorsCache());
     }
 
+    @Test
+    public void testSubsampleMaxRowsDefaultAndOverride() throws Exception {
+        Properties properties = new Properties();
+        Assert.assertEquals(100_000_000L, newPropServerConfiguration(properties).getCairoConfiguration().getSubsampleMaxRows());
+
+        properties.setProperty(PropertyKey.CAIRO_SQL_SUBSAMPLE_MAX_ROWS.getPropertyPath(), "42");
+        Assert.assertEquals(42L, newPropServerConfiguration(properties).getCairoConfiguration().getSubsampleMaxRows());
+    }
+
+    @Test
+    public void testSubsampleMaxRowsRejectsAboveIntMax() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.CAIRO_SQL_SUBSAMPLE_MAX_ROWS.getPropertyPath(), "2147483648");
+        try {
+            newPropServerConfiguration(properties);
+            Assert.fail();
+        } catch (ServerConfigurationException e) {
+            TestUtils.assertContains(e.getMessage(), "must be between 1 and");
+        }
+    }
+
+    @Test
+    public void testSubsampleMaxRowsRejectsNegative() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.CAIRO_SQL_SUBSAMPLE_MAX_ROWS.getPropertyPath(), "-1");
+        try {
+            newPropServerConfiguration(properties);
+            Assert.fail();
+        } catch (ServerConfigurationException e) {
+            TestUtils.assertContains(e.getMessage(), "must be between 1 and");
+        }
+    }
+
+    @Test
+    public void testSubsampleMaxRowsRejectsZero() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.CAIRO_SQL_SUBSAMPLE_MAX_ROWS.getPropertyPath(), "0");
+        try {
+            newPropServerConfiguration(properties);
+            Assert.fail();
+        } catch (ServerConfigurationException e) {
+            TestUtils.assertContains(e.getMessage(), "must be between 1 and");
+        }
+    }
+
     private PropServerConfiguration.ValidationResult validate(Properties properties) {
         return new PropServerConfiguration.PropertyValidator().validate(properties);
     }
@@ -2358,7 +4344,8 @@ public class PropServerConfigurationTest {
                     if (!key.contains(".") || key.startsWith("http.redirect") || key.contains(" ")
                             || key.startsWith("replication") || key.startsWith("acl") || key.contains("tls")
                             || key.startsWith("cold.storage") || key.startsWith("native.")
-                            || key.startsWith("backup.") || key.startsWith("checkpoint.history.")) { // Enterprise confs
+                            || key.startsWith("backup.") || key.startsWith("checkpoint.history.")
+                            || key.startsWith("storage.policy.")) { // Enterprise confs
                         continue;
                     }
                     properties.clear();

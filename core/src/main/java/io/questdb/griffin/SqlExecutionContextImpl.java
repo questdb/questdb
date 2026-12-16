@@ -31,29 +31,39 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.SecurityContext;
+import io.questdb.cairo.TableReader;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TimestampDriver;
+import io.questdb.cairo.pool.ResourcePoolSupervisor;
 import io.questdb.cairo.security.DenyAllSecurityContext;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.VirtualRecord;
+import io.questdb.cairo.sql.async.PageFrameSequence;
 import io.questdb.griffin.engine.functions.rnd.SharedRandom;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowContextImpl;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
+import io.questdb.mp.continuation.CancellationBinding;
+import io.questdb.mp.continuation.Fiber;
+import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimal64;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntStack;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.ObjStack;
 import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
 import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.datetime.NanosecondClock;
 import io.questdb.std.str.CharSink;
+import io.questdb.std.str.StringSink;
 import io.questdb.tasks.TelemetryTask;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -69,26 +79,45 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private final Decimal64 decimal64 = new Decimal64();
     private final int defaultPageFrameMaxRows;
     private final int defaultPageFrameMinRows;
+    private final ExecutionState executionState;
     private final IntStack hasIntervalStack = new IntStack();
     private final ObjStack<RuntimeIntrinsicIntervalModel> intervalModelObjStack = new ObjStack<>();
     private final MicrosecondClock microClock;
     private final NanosecondClock nanoClock;
+    private final ObjList<PageFrameSequence<?>> pageFrameSequences = new ObjList<>();
+    // see getRequestVariables(), empty for none
+    private final StringSink requestVariables = new StringSink();
     private final int sharedQueryWorkerCount;
     private final AtomicBooleanCircuitBreaker simpleCircuitBreaker;
     private final Telemetry<TelemetryTask> telemetry;
     private final TelemetryFacade telemetryFacade;
     private final IntStack timestampRequiredStack = new IntStack();
-    private final WindowContextImpl windowContext = new WindowContextImpl();
+    private final ObjList<WindowContextImpl> windowContexts = new ObjList<>();
     protected BindVariableService bindVariableService;
     protected SecurityContext securityContext;
+    private boolean allowBareNoArgFunctionCalls = true;
     private boolean allowNonDeterministicFunction = true;
     private boolean cacheHit;
     private SqlExecutionCircuitBreaker circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
     private boolean clockUseNow = false;
     private boolean cloneSymbolTables;
     private boolean containsSecret;
+    private SqlExecutionResources executionResources;
+    private CharSequence expiryMaterializingViewName;
+    private TableToken expiryRawReadTable;
+    private ExpiryReadPolicy expiryReadPolicy = ExpiryReadPolicy.FILTER;
+    // See hasViewSqlGeneratedColumnNames(): true, positional copy, until the parser reports.
+    private boolean hasViewSqlGeneratedColumnNames = true;
     private int intervalFunctionType;
+    private long intervalPlanGeneration;
+    private long intervalPlanGenerationCounter;
+    private boolean isMetadataProbe;
+    private boolean isViewCompile;
+    private boolean isViewMetadataSubquery;
+    private boolean isViewSqlCompile;
     private int jitMode;
+    private boolean liveViewCompile;
+    private MemoryTracker memoryTracker;
     private long nowMicros;
     private long nowNanos;
     // Timestamp type only for now() function, used by NowFunctionFactory
@@ -97,16 +126,26 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private int pageFrameMinRows;
     private boolean parallelFilterEnabled;
     private boolean parallelGroupByEnabled;
+    private boolean parallelHashJoinGroupByEnabled;
     private boolean parallelReadParquetEnabled;
     private boolean parquetRowGroupPruningEnabled;
     private boolean parallelTopKEnabled;
     private boolean parallelHorizonJoinEnabled;
     private boolean parallelWindowJoinEnabled;
+    private long queryRegistryOwnerId = -1;
     private QueryFutureUpdateListener queryFutureUpdateListener = QueryFutureUpdateListener.EMPTY;
+    private CharSequence queryVariables;
+    private CharSequence queryVariablesSqlText;
     private Rnd random;
+    private ResourcePoolSupervisor<TableReader> readerPoolSupervisor;
     private long requestFd = -1;
+    private boolean streamGroupByEnabled;
+    private TableFunctionView tableFunctionView;
     private boolean useSimpleCircuitBreaker;
     private boolean validationOnly = false;
+    private SecurityContext validationSecurityContext;
+    private WindowContextImpl windowContext = new WindowContextImpl();
+    private int windowContextDepth;
 
     public SqlExecutionContextImpl(CairoEngine cairoEngine, int sharedQueryWorkerCount) {
         assert sharedQueryWorkerCount >= 0;
@@ -116,15 +155,18 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         cairoConfiguration = cairoEngine.getConfiguration();
         microClock = cairoConfiguration.getMicrosecondClock();
         nanoClock = cairoConfiguration.getNanosecondClock();
+        executionState = cairoEngine.createExecutionState();
         securityContext = DenyAllSecurityContext.INSTANCE;
         jitMode = cairoConfiguration.getSqlJitMode();
         parallelFilterEnabled = cairoConfiguration.isSqlParallelFilterEnabled() && sharedQueryWorkerCount > 0;
         parallelGroupByEnabled = cairoConfiguration.isSqlParallelGroupByEnabled() && sharedQueryWorkerCount > 0;
+        parallelHashJoinGroupByEnabled = cairoConfiguration.isSqlParallelHashJoinGroupByEnabled();
         parallelTopKEnabled = cairoConfiguration.isSqlParallelTopKEnabled() && sharedQueryWorkerCount > 0;
         parallelHorizonJoinEnabled = cairoConfiguration.isSqlParallelHorizonJoinEnabled() && sharedQueryWorkerCount > 0;
         parallelWindowJoinEnabled = cairoConfiguration.isSqlParallelWindowJoinEnabled() && sharedQueryWorkerCount > 0;
         parallelReadParquetEnabled = cairoConfiguration.isSqlParallelReadParquetEnabled() && sharedQueryWorkerCount > 0;
         parquetRowGroupPruningEnabled = cairoConfiguration.isSqlParquetRowGroupPruningEnabled();
+        streamGroupByEnabled = cairoConfiguration.isSqlStreamGroupByEnabled();
         telemetry = cairoEngine.getTelemetry();
         telemetryFacade = telemetry.isEnabled() ? this::doStoreTelemetry : this::storeTelemetryNoOp;
         // default set to micro
@@ -137,6 +179,12 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         this.defaultPageFrameMinRows = cairoConfiguration.getSqlPageFrameMinRows();
         this.pageFrameMaxRows = defaultPageFrameMaxRows;
         this.pageFrameMinRows = defaultPageFrameMinRows;
+        windowContexts.add(windowContext);
+    }
+
+    @Override
+    public boolean allowBareNoArgFunctionCalls() {
+        return allowBareNoArgFunctionCalls;
     }
 
     @Override
@@ -145,9 +193,28 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public void awaitPageFrameSequences() {
+        for (int i = 0, n = pageFrameSequences.size(); i < n; i++) {
+            pageFrameSequences.getQuick(i).awaitReduced();
+        }
+    }
+
+    @Override
     public void changePageFrameSizes(int minRows, int maxRows) {
         this.pageFrameMinRows = minRows;
         this.pageFrameMaxRows = maxRows;
+    }
+
+    @Override
+    public synchronized void clearCancelledFlag(AtomicBoolean expected) {
+        circuitBreaker.clearCancelledFlag(expected);
+        simpleCircuitBreaker.clearCancelledFlag(expected);
+    }
+
+    @Override
+    public synchronized void clearCancelledFlag(AtomicBoolean expected, long expectedGeneration) {
+        circuitBreaker.clearCancelledFlag(expected, expectedGeneration);
+        simpleCircuitBreaker.clearCancelledFlag(expected, expectedGeneration);
     }
 
     @Override
@@ -168,16 +235,18 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
             long rowsLo,
             char rowsLoUnit,
             int rowsLoExprPos,
+            int rowsLoKindPos,
             long rowsHi,
             char rowsHiUnit,
             int rowsHiExprPos,
+            int rowsHiKindPos,
             int exclusionKind,
             int exclusionKindPos,
             int timestampIndex,
             int timestampType,
             boolean ignoreNulls,
             int nullsDescPos
-    ) {
+    ) throws SqlException {
         windowContext.of(
                 partitionByRecord,
                 partitionBySink,
@@ -189,9 +258,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
                 rowsLo,
                 rowsLoUnit,
                 rowsLoExprPos,
+                rowsLoKindPos,
                 rowsHi,
                 rowsHiUnit,
                 rowsHiExprPos,
+                rowsHiKindPos,
                 exclusionKind,
                 exclusionKindPos,
                 timestampIndex,
@@ -199,6 +270,12 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
                 ignoreNulls,
                 nullsDescPos
         );
+        // Re-stamp the live-view flag on every configuration: the code generator
+        // clears the window context after each window function it compiles (and
+        // clear() resets the flag), while setLiveViewCompile scopes the flag to
+        // the whole statement - so a multi-window-function live view must have
+        // the flag re-applied per function, not rely on the first stamp surviving.
+        windowContext.setLiveView(liveViewCompile);
     }
 
     @Override
@@ -209,6 +286,24 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     @Override
     public void containsSecret(boolean containsSecret) {
         this.containsSecret = containsSecret;
+    }
+
+    @Override
+    public synchronized void copyCancelledFlagsTo(CancellationBinding circuitBreakerTarget, CancellationBinding simpleCircuitBreakerTarget) {
+        circuitBreaker.copyCancelledFlagTo(circuitBreakerTarget);
+        simpleCircuitBreaker.copyCancelledFlagTo(simpleCircuitBreakerTarget);
+    }
+
+    @Override
+    public Rnd getAsyncRandom() {
+        if (SuspensionScope.getMode() == SuspensionScope.Mode.FIBER) {
+            final Fiber fiber = Fiber.current();
+            if (fiber == null || !Fiber.isMounted()) {
+                throw new IllegalStateException("fiber async random requires a mounted fiber");
+            }
+            return fiber.getAsyncRandom(nanoClock, microClock);
+        }
+        return SharedRandom.getAsyncRandom(cairoConfiguration);
     }
 
     @Override
@@ -248,13 +343,33 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public @Nullable SqlExecutionResources getExecutionResources() {
+        return executionResources;
+    }
+
+    @Override
+    public @Nullable ExecutionState getExecutionState() {
+        return executionState;
+    }
+
+    @Override
     public int getIntervalFunctionType() {
         return intervalFunctionType;
     }
 
     @Override
+    public long getIntervalPlanGeneration() {
+        return intervalPlanGeneration;
+    }
+
+    @Override
     public int getJitMode() {
         return jitMode;
+    }
+
+    @Override
+    public @Nullable MemoryTracker getMemoryTracker() {
+        return memoryTracker;
     }
 
     @Override
@@ -278,6 +393,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public long getQueryRegistryOwnerId() {
+        return queryRegistryOwnerId;
+    }
+
+    @Override
     public int getNowTimestampType() {
         return nowTimestampType;
     }
@@ -298,8 +418,33 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public @Nullable CharSequence getQueryVariables() {
+        return queryVariables;
+    }
+
+    @Override
+    public @Nullable CharSequence getQueryVariablesSqlText() {
+        return queryVariablesSqlText;
+    }
+
+    @Override
     public Rnd getRandom() {
-        return random != null ? random : SharedRandom.getRandom(cairoConfiguration);
+        if (random != null) {
+            return random;
+        }
+        if (SuspensionScope.getMode() == SuspensionScope.Mode.FIBER) {
+            final Fiber fiber = Fiber.current();
+            if (fiber == null || !Fiber.isMounted()) {
+                throw new IllegalStateException("fiber random requires a mounted fiber");
+            }
+            return fiber.getRandom(nanoClock, microClock);
+        }
+        return SharedRandom.getRandom(cairoConfiguration);
+    }
+
+    @Override
+    public ResourcePoolSupervisor<TableReader> getReaderPoolSupervisor() {
+        return readerPoolSupervisor;
     }
 
     @Override
@@ -308,8 +453,13 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public @Nullable CharSequence getRequestVariables() {
+        return requestVariables.length() > 0 ? requestVariables : null;
+    }
+
+    @Override
     public @NotNull SecurityContext getSecurityContext() {
-        return securityContext;
+        return validationOnly ? validationSecurityContext : securityContext;
     }
 
     @Override
@@ -318,8 +468,13 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
-    public SqlExecutionCircuitBreaker getSimpleCircuitBreaker() {
+    public @NotNull SqlExecutionCircuitBreaker getSimpleCircuitBreaker() {
         return simpleCircuitBreaker;
+    }
+
+    @Override
+    public TableFunctionView getTableFunctionView() {
+        return tableFunctionView;
     }
 
     @Override
@@ -333,13 +488,60 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public boolean hasViewSqlGeneratedColumnNames() {
+        return hasViewSqlGeneratedColumnNames;
+    }
+
+    @Override
     public void initNow() {
         this.nowNanos = nanoClock.getTicks();
         this.nowMicros = microClock.getTicks();
+        if (executionState != null) {
+            executionState.onExecutionStart(this);
+        }
     }
 
     public boolean isCacheHit() {
         return cacheHit;
+    }
+
+    @Override
+    public boolean isExpiryReadFilterEnabled() {
+        return expiryReadPolicy == ExpiryReadPolicy.FILTER;
+    }
+
+    @Override
+    public CharSequence getExpiryMaterializingViewName() {
+        return expiryMaterializingViewName;
+    }
+
+    @Override
+    public @Nullable TableToken getExpiryRawReadTable() {
+        return expiryRawReadTable;
+    }
+
+    @Override
+    public ExpiryReadPolicy getExpiryReadPolicy() {
+        return expiryReadPolicy;
+    }
+
+    @Override
+    public ExpiryReadPolicy getExpiryReadPolicy(TableToken tableToken) {
+        // The raw table overrides only a filtered read: a materializing compile in REJECT mode keeps
+        // rejecting every policied table.
+        return expiryReadPolicy == ExpiryReadPolicy.FILTER && tableToken.equals(expiryRawReadTable)
+                ? ExpiryReadPolicy.RAW
+                : expiryReadPolicy;
+    }
+
+    @Override
+    public boolean isLiveViewCompile() {
+        return liveViewCompile;
+    }
+
+    @Override
+    public boolean isMetadataProbe() {
+        return isMetadataProbe;
     }
 
     @Override
@@ -350,6 +552,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     @Override
     public boolean isParallelGroupByEnabled() {
         return parallelGroupByEnabled;
+    }
+
+    @Override
+    public boolean isParallelHashJoinGroupByEnabled() {
+        return parallelHashJoinGroupByEnabled && isParallelGroupByEnabled() && sharedQueryWorkerCount > 0;
     }
 
     @Override
@@ -378,6 +585,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public boolean isStreamGroupByEnabled() {
+        return streamGroupByEnabled;
+    }
+
+    @Override
     public boolean isTimestampRequired() {
         return timestampRequiredStack.notEmpty() && timestampRequiredStack.peek() == 1;
     }
@@ -388,8 +600,31 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public boolean isViewCompile() {
+        return isViewCompile;
+    }
+
+    @Override
+    public boolean isViewMetadataSubquery() {
+        return isViewMetadataSubquery;
+    }
+
+    @Override
+    public boolean isViewSqlCompile() {
+        return isViewSqlCompile;
+    }
+
+    @Override
     public boolean isWalApplication() {
         return false;
+    }
+
+    @Override
+    public long nextIntervalPlanGeneration() {
+        if (intervalPlanGenerationCounter == Long.MAX_VALUE) {
+            intervalPlanGenerationCounter = 0;
+        }
+        return intervalPlanGeneration = -(++intervalPlanGenerationCounter);
     }
 
     @Override
@@ -413,6 +648,15 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public void popWindowContext() {
+        assert windowContextDepth > 0;
+        // Contexts only borrow the compiled functions and sinks. Drop those references, but
+        // leave resource cleanup to the factories and the code generator that own them.
+        windowContext.clear();
+        windowContext = windowContexts.getQuick(--windowContextDepth);
+    }
+
+    @Override
     public void pushHasInterval(int hasInterval) {
         hasIntervalStack.push(hasInterval);
     }
@@ -428,22 +672,52 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public void pushWindowContext() {
+        final int depth = windowContextDepth + 1;
+        WindowContextImpl next = windowContexts.getQuiet(depth);
+        if (next == null) {
+            next = new WindowContextImpl();
+            windowContexts.extendAndSet(depth, next);
+        }
+        assert next.isEmpty();
+        windowContext = next;
+        windowContextDepth = depth;
+    }
+
+    @Override
+    public void registerPageFrameSequence(PageFrameSequence<?> frameSequence) {
+        pageFrameSequences.add(frameSequence);
+    }
+
+    @Override
     public void reset() {
-        this.containsSecret = false;
-        this.useSimpleCircuitBreaker = false;
-        this.cacheHit = false;
-        this.allowNonDeterministicFunction = true;
-        this.validationOnly = false;
-        this.timestampRequiredStack.clear();
-        this.hasIntervalStack.clear();
-        this.intervalModelObjStack.clear();
-        Misc.clear(securityContext);
+        checkNoMountedQueryOwner();
+        resetState();
+    }
+
+    @Override
+    public synchronized void restoreCancelledFlag(
+            AtomicBoolean expected,
+            CancellationBinding circuitBreakerPrevious,
+            CancellationBinding simpleCircuitBreakerPrevious
+    ) {
+        if (circuitBreaker.getCancelledFlag() == expected) {
+            circuitBreaker.setCancelledFlag(circuitBreakerPrevious);
+        }
+        if (simpleCircuitBreaker.getCancelledFlag() == expected) {
+            simpleCircuitBreaker.setCancelledFlag(simpleCircuitBreakerPrevious);
+        }
     }
 
     @Override
     public void restoreToDefaultPageFrameSizes() {
         this.pageFrameMinRows = defaultPageFrameMinRows;
         this.pageFrameMaxRows = defaultPageFrameMaxRows;
+    }
+
+    @Override
+    public void setAllowBareNoArgFunctionCalls(boolean value) {
+        this.allowBareNoArgFunctionCalls = value;
     }
 
     @Override
@@ -457,9 +731,21 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
-    public void setCancelledFlag(AtomicBoolean cancelled) {
+    public synchronized void setCancelledFlag(AtomicBoolean cancelled) {
         circuitBreaker.setCancelledFlag(cancelled);
         simpleCircuitBreaker.setCancelledFlag(cancelled);
+    }
+
+    @Override
+    public synchronized void setCancelledFlag(CancellationBinding source) {
+        circuitBreaker.setCancelledFlag(source);
+        simpleCircuitBreaker.setCancelledFlag(source);
+    }
+
+    @Override
+    public synchronized void setCancelledFlag(AtomicBoolean cancelled, long generation) {
+        circuitBreaker.setCancelledFlag(cancelled, generation);
+        simpleCircuitBreaker.setCancelledFlag(cancelled, generation);
     }
 
     @Override
@@ -468,13 +754,61 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public void setExpiryRawReadTable(@Nullable TableToken tableToken) {
+        this.expiryRawReadTable = tableToken;
+    }
+
+    @Override
+    public void setExpiryReadFilterEnabled(boolean enabled) {
+        this.expiryReadPolicy = enabled ? ExpiryReadPolicy.FILTER : ExpiryReadPolicy.RAW;
+        this.expiryMaterializingViewName = null;
+    }
+
+    @Override
+    public void setExpiryReadPolicy(ExpiryReadPolicy policy, @Nullable CharSequence materializingViewName) {
+        this.expiryReadPolicy = policy;
+        this.expiryMaterializingViewName = materializingViewName;
+    }
+
+    @Override
     public void setIntervalFunctionType(int intervalType) {
         this.intervalFunctionType = intervalType;
     }
 
     @Override
+    public void setIntervalPlanGeneration(long generation) {
+        this.intervalPlanGeneration = generation;
+    }
+
+    @Override
     public void setJitMode(int jitMode) {
         this.jitMode = jitMode;
+    }
+
+    @Override
+    public void setLiveViewCompile(boolean value) {
+        this.liveViewCompile = value;
+        this.windowContext.setLiveView(value);
+    }
+
+    @Override
+    public void setExecutionResources(@Nullable SqlExecutionResources resources) {
+        this.executionResources = resources;
+    }
+
+    @Override
+    public void setMemoryTracker(@Nullable MemoryTracker tracker) {
+        this.memoryTracker = tracker;
+    }
+
+    @Override
+    public void setMetadataProbe(boolean value) {
+        this.isMetadataProbe = value;
+    }
+
+    @Override
+    public void setQueryRegistryOwnerId(long queryRegistryOwnerId) {
+        this.queryRegistryOwnerId = queryRegistryOwnerId;
     }
 
     @Override
@@ -498,6 +832,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     @Override
     public void setParallelGroupByEnabled(boolean parallelGroupByEnabled) {
         this.parallelGroupByEnabled = parallelGroupByEnabled;
+    }
+
+    @Override
+    public void setParallelHashJoinGroupByEnabled(boolean isEnabled) {
+        this.parallelHashJoinGroupByEnabled = isEnabled;
     }
 
     @Override
@@ -525,9 +864,50 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         this.parallelWindowJoinEnabled = parallelWindowJoinEnabled;
     }
 
+    /**
+     * Sets the variables the client declared outside the text of the statement it sent, and that
+     * text, or {@code null} for both without variables, see {@link #getQueryVariables()}. Empty
+     * variables declare none as well, with or without the text. The parser reads them only
+     * where it parses that text, not in the other SQL a compile of it parses, such as a stored
+     * definition. The caller sets them around the compiles of the text and clears them after, so
+     * they never reach another statement on the connection.
+     */
+    public void setQueryVariables(@Nullable CharSequence queryVariables, @Nullable CharSequence sqlText) {
+        this.queryVariables = queryVariables;
+        this.queryVariablesSqlText = sqlText;
+    }
+
     @Override
     public void setRandom(Rnd rnd) {
         this.random = rnd;
+    }
+
+    @Override
+    public void setReaderPoolSupervisor(@Nullable ResourcePoolSupervisor<TableReader> supervisor) {
+        this.readerPoolSupervisor = supervisor;
+    }
+
+    /**
+     * Sets the variables the client sent with the request this context runs, or {@code null} for
+     * none, see {@link #getRequestVariables()}. The context keeps a copy. Rebinding the context
+     * to another statement of the same request keeps them, so the caller clears them when the
+     * request ends.
+     */
+    public void setRequestVariables(@Nullable CharSequence requestVariables) {
+        this.requestVariables.clear();
+        if (requestVariables != null) {
+            this.requestVariables.put(requestVariables);
+        }
+    }
+
+    @Override
+    public void setStreamGroupByEnabled(boolean isEnabled) {
+        this.streamGroupByEnabled = isEnabled;
+    }
+
+    @Override
+    public void setTableFunctionView(TableFunctionView view) {
+        this.tableFunctionView = view;
     }
 
     @Override
@@ -537,6 +917,38 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
 
     public void setValidationOnly(boolean validationOnly) {
         this.validationOnly = validationOnly;
+        if (validationOnly) {
+            // During validation the compiler must check syntax only, not authorization.
+            // Route all authorization through a no-op view of the security context.
+            validationSecurityContext = securityContext.asValidationContext();
+        }
+    }
+
+    @Override
+    public void setViewCompile(boolean value) {
+        isViewCompile = value;
+    }
+
+    @Override
+    public void setViewMetadataSubquery(boolean value) {
+        isViewMetadataSubquery = value;
+    }
+
+    @Override
+    public void setViewSqlCompile(boolean isViewSqlCompile) {
+        this.isViewSqlCompile = isViewSqlCompile;
+    }
+
+    @Override
+    public void setViewSqlGeneratedColumnNames(boolean hasViewSqlGeneratedColumnNames) {
+        this.hasViewSqlGeneratedColumnNames = hasViewSqlGeneratedColumnNames;
+    }
+
+    @Override
+    public boolean shouldLogSql() {
+        // Validation only compiles the SQL to check it; suppress query progress logging
+        // so the validation endpoint does not pollute the log with every validated statement.
+        return !validationOnly;
     }
 
     @Override
@@ -544,29 +956,49 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         telemetryFacade.store(event, origin);
     }
 
+    /**
+     * Temporarily replaces only the authorization view for a trusted nested operation. Unlike
+     * {@link #with(SecurityContext)}, this deliberately preserves the mounted query owner and all
+     * execution-scoped accounting. The caller must restore the returned context in a finally block.
+     */
+    public SecurityContext swapSecurityContext(@NotNull SecurityContext securityContext) {
+        final SecurityContext previous = this.securityContext;
+        this.securityContext = securityContext;
+        return previous;
+    }
+
     @Override
     public void toSink(@NotNull CharSink<?> sink) {
         sink.putAscii("principal=").put(securityContext.getPrincipal()).putAscii(", cache=").put(isCacheHit());
     }
 
+    @Override
+    public void unregisterPageFrameSequence(PageFrameSequence<?> frameSequence) {
+        pageFrameSequences.remove(frameSequence);
+    }
+
     public SqlExecutionContextImpl with(@NotNull SecurityContext securityContext, @Nullable BindVariableService bindVariableService, @Nullable Rnd rnd) {
+        checkNoMountedQueryOwner();
         this.securityContext = securityContext;
         this.bindVariableService = bindVariableService;
         this.random = rnd;
-        reset();
+        resetState();
         return this;
     }
 
     public void with(long requestFd) {
+        checkNoMountedQueryOwner();
         this.requestFd = requestFd;
-        reset();
+        resetState();
     }
 
     public void with(BindVariableService bindVariableService) {
+        checkNoMountedQueryOwner();
         this.bindVariableService = bindVariableService;
     }
 
     public SqlExecutionContext with(SqlExecutionCircuitBreaker circuitBreaker) {
+        checkNoMountedQueryOwner();
         this.circuitBreaker = circuitBreaker;
         return this;
     }
@@ -586,6 +1018,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
             long requestFd,
             @Nullable SqlExecutionCircuitBreaker circuitBreaker
     ) {
+        checkNoMountedQueryOwner();
         this.securityContext = securityContext;
         this.bindVariableService = bindVariableService;
         this.random = rnd;
@@ -593,8 +1026,18 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         this.circuitBreaker = circuitBreaker == null ? SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER : circuitBreaker;
         this.pageFrameMaxRows = defaultPageFrameMaxRows;
         this.pageFrameMinRows = defaultPageFrameMinRows;
-        reset();
+        resetState();
         return this;
+    }
+
+    private void checkNoMountedQueryOwner() {
+        if (queryRegistryOwnerId > -1) {
+            throw new IllegalStateException(
+                    "cannot rebind SQL execution context while a query owner is mounted [ownerId="
+                            + queryRegistryOwnerId
+                            + ']'
+            );
+        }
     }
 
     private void doStoreTelemetry(short event, short origin) {
@@ -602,6 +1045,45 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
             return;
         }
         TelemetryTask.store(telemetry, origin, event);
+    }
+
+    private void resetState() {
+        this.containsSecret = false;
+        this.useSimpleCircuitBreaker = false;
+        this.cacheHit = false;
+        this.allowBareNoArgFunctionCalls = true;
+        this.allowNonDeterministicFunction = true;
+        this.intervalPlanGeneration = 0;
+        this.validationOnly = false;
+        this.validationSecurityContext = null;
+        this.isViewSqlCompile = false;
+        this.hasViewSqlGeneratedColumnNames = true;
+        // Defensive: production callers arm live-view compile mode inside a try/finally
+        // that disarms it, so this is currently a backstop rather than a reachable leak,
+        // but a reused per-connection context must never inherit a stale live-view flag.
+        // setLiveViewCompile also clears the mirrored windowContext flag.
+        setLiveViewCompile(false);
+        this.tableFunctionView = null;
+        isMetadataProbe = false;
+        isViewCompile = false;
+        isViewMetadataSubquery = false;
+        // QueryRegistry owns the tracker lifecycle; null it defensively so an error
+        // unwinding between register() and unregister() cannot leak it into reuse.
+        this.executionResources = null;
+        this.memoryTracker = null;
+        this.queryRegistryOwnerId = -1;
+        // Defensive: a query reusing this per-connection context must never inherit a
+        // stale supervisor from a prior query. QueryProgress restores it in the finally of
+        // cursor open; reset() is a backstop for reused per-connection contexts if that
+        // restore is ever bypassed.
+        this.readerPoolSupervisor = null;
+        this.clockUseNow = false;
+        this.nowTimestampType = ColumnType.TIMESTAMP_MICRO;
+        this.intervalFunctionType = IntervalUtils.getIntervalType(nowTimestampType);
+        this.timestampRequiredStack.clear();
+        this.hasIntervalStack.clear();
+        this.intervalModelObjStack.clear();
+        Misc.clear(securityContext);
     }
 
     private void storeTelemetryNoOp(short event, short origin) {

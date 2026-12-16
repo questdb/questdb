@@ -28,9 +28,11 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.MetadataCacheWriter;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.pool.ex.EntryLockedException;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableMetadata;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -57,14 +59,18 @@ public class ViewCompilerJob implements Job, QuietCloseable {
     private final ViewCompilerTask compilerTask = new ViewCompilerTask();
     private final CairoEngine engine;
     private final ObjList<TableToken> invalidateViewsSink = new ObjList<>();
+    private final int sharedQueryWorkerCount;
     private final ViewStateStore stateStore;
     private final ViewGraph viewGraph;
-    private final int workerId;
 
     public ViewCompilerJob(int workerId, CairoEngine engine, int sharedQueryWorkerCount) {
+        this(engine, sharedQueryWorkerCount);
+    }
+
+    public ViewCompilerJob(CairoEngine engine, int sharedQueryWorkerCount) {
         try {
-            this.workerId = workerId;
             this.engine = engine;
+            this.sharedQueryWorkerCount = sharedQueryWorkerCount;
             this.compilerExecutionContext = engine.createViewCompilerContext(sharedQueryWorkerCount);
             this.viewGraph = engine.getViewGraph();
             this.stateStore = engine.getViewStateStore();
@@ -76,7 +82,7 @@ public class ViewCompilerJob implements Job, QuietCloseable {
 
     @TestOnly
     public ViewCompilerJob(int workerId, CairoEngine engine) {
-        this(workerId, engine, 1);
+        this(engine, 1);
     }
 
     /**
@@ -88,6 +94,10 @@ public class ViewCompilerJob implements Job, QuietCloseable {
             SqlExecutionContext executionContext,
             ObjList<TableToken> tempSink
     ) {
+        // One run for the whole pass, so that a DDL that waits for the run, which holds its table,
+        // locks no table between two views of the pass.
+        final ViewStateStore stateStore = engine.getViewStateStore();
+        stateStore.startCompileRun();
         try {
             final ObjHashSet<TableToken> tableTokens = new ObjHashSet<>();
             engine.getTableTokens(tableTokens, false);
@@ -105,20 +115,29 @@ public class ViewCompilerJob implements Job, QuietCloseable {
             LogRecord l = e.isCritical() ? LOG.critical() : LOG.error();
             l.$safe(e.getFlyweightMessage()).$();
         } finally {
+            stateStore.finishCompileRun();
             Path.clearThreadLocals();
         }
     }
 
     @Override
+    public Job cloneInstance() {
+        return new ViewCompilerJob(engine, sharedQueryWorkerCount);
+    }
+
+    @Override
     public void close() {
-        LOG.debug().$("view compiler job closing [workerId=").$(workerId).I$();
+        LOG.debug().$("view compiler job closing").$();
         Misc.free(compilerExecutionContext);
     }
 
     @Override
-    public boolean run(int workerId, @NotNull RunStatus runStatus) {
-        // there is job instance per thread, the worker id must never change for this job
-        assert this.workerId == workerId;
+    public void closeInstance() {
+        close();
+    }
+
+    @Override
+    public boolean run(@NotNull WorkerContext workerContext) {
         return processNotifications();
     }
 
@@ -139,15 +158,54 @@ public class ViewCompilerJob implements Job, QuietCloseable {
         }
 
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            final ExecutionModel executionModel = compiler.generateExecutionModel(viewDefinition.getViewSql(), executionContext);
+            final ViewMetadata viewMetadata = compileViewMetadata(engine, executionContext, viewToken, viewDefinition.getViewSql(), compiler);
             // view went from invalid to valid state
             // we should also update view metadata, if there was a change
-            final ViewMetadata viewMetadata = getUpdatedViewMetadata(executionContext, viewToken, compiler, executionModel);
             reset(engine, viewToken, viewMetadata, updateTimestamp);
         } catch (SqlException | CairoException e) {
-            invalidate(engine, viewToken, e.getFlyweightMessage(), updateTimestamp, invalidateViewsSink);
+            if (isTableLocked(e)) {
+                // The lock of a table the view reads tells nothing about the view: keep the state
+                // of the view and of the views over it, and compile the view again later.
+                final long retryTimestamp = engine.getViewStateStore().scheduleCompileBusyRetry(viewToken, updateTimestamp);
+                LOG.info().$("view compile met a table lock [view=").$safe(viewToken.getTableName())
+                        .$(", reason=").$safe(e.getFlyweightMessage())
+                        .$(", updateTimestamp=").$(updateTimestamp)
+                        .$(", retryTimestamp=").$(retryTimestamp)
+                        .I$();
+            } else {
+                invalidate(engine, viewToken, e.getFlyweightMessage(), updateTimestamp, invalidateViewsSink);
+            }
         } catch (Throwable e) {
             invalidate(engine, viewToken, e.getMessage(), updateTimestamp, invalidateViewsSink);
+        }
+    }
+
+    // Compiles the view SQL and returns the view metadata if it changed, otherwise null.
+    // A table the view reads can change while the view compiles. The compiler retries an
+    // out-of-date table that code generation finds, but not one that execution model generation
+    // finds, where the optimiser opens table readers and runs PIVOT IN sub-queries. This method
+    // recompiles the view's own SQL on such an exception, up to the compiler's recompile limit,
+    // so that the race does not mark the view and its dependent views invalid.
+    private static @Nullable ViewMetadata compileViewMetadata(
+            CairoEngine engine,
+            SqlExecutionContext executionContext,
+            TableToken viewToken,
+            CharSequence viewSql,
+            SqlCompiler compiler
+    ) throws SqlException {
+        final int maxRecompileAttempts = engine.getConfiguration().getMaxSqlRecompileAttempts();
+        for (int retries = 0; ; retries++) {
+            try {
+                final ExecutionModel executionModel = compiler.generateExecutionModel(viewSql, executionContext);
+                return getUpdatedViewMetadata(executionContext, viewToken, compiler, executionModel);
+            } catch (TableReferenceOutOfDateException e) {
+                if (retries == maxRecompileAttempts) {
+                    throw e;
+                }
+                LOG.info().$("retrying view compilation [view=").$(viewToken)
+                        .$(", reason=").$safe(e.getFlyweightMessage())
+                        .I$();
+            }
         }
     }
 
@@ -219,6 +277,12 @@ public class ViewCompilerJob implements Job, QuietCloseable {
         }
     }
 
+    // Another thread holds, or is taking, the lock of a table the view reads: the reader pool
+    // reports it, or the optimiser wraps the pool's report.
+    private static boolean isTableLocked(Throwable e) {
+        return e instanceof EntryLockedException || (e instanceof SqlException sqlException && sqlException.isTableLocked());
+    }
+
     private static void reset(CairoEngine engine, TableToken tableToken, @Nullable ViewMetadata viewMetadata, long updateTimestamp) {
         if (tableToken == null || !tableToken.isView()) {
             LOG.error().$("cannot reset view state, not a view token [token=").$(tableToken).I$();
@@ -259,7 +323,18 @@ public class ViewCompilerJob implements Job, QuietCloseable {
                 return;
             }
 
-            LOG.info().$("updating view state [view=").$safe(viewToken.getTableName())
+            // A view flipping to invalid is an outage for everything that reads it, and this is the
+            // only line that records it -- compileView's catch blocks route the exception straight to
+            // invalidate() without logging it. Log the flip at ERROR so an operator watching for ERROR
+            // (e.g. across an upgrade) sees it instead of having to poll view_status.
+            //
+            // Only the flip. This method also runs on RE-assertion of an already-invalid state, and
+            // that is not a rare event: SqlCompilerImpl.compileExecutionModel enqueues a recompile from
+            // its catch-all, so every failed query that merely names a broken view lands here again.
+            // Promoting those too turned one broken view polled at 1 Hz into ~86k ERROR lines a day.
+            // isInvalid() is read before updateState below, so it still describes the prior state.
+            final LogRecord log = invalid && !viewState.isInvalid() ? LOG.error() : LOG.info();
+            log.$("updating view state [view=").$safe(viewToken.getTableName())
                     .$(", invalid=").$(invalid)
                     .$(", reason=").$safe(invalidationReason)
                     .$(", updateTimestamp=").$(updateTimestamp)
@@ -276,7 +351,12 @@ public class ViewCompilerJob implements Job, QuietCloseable {
         }
     }
 
-    private void compile(TableToken tableToken, long updateTimestamp) {
+    private void compile(TableToken tableToken, long updateTimestamp, boolean isBusyRetry) {
+        if (isBusyRetry) {
+            // the views over the view got compiles of their own from the request that met the lock
+            compileView(engine, compilerExecutionContext, tableToken, updateTimestamp, invalidateViewsSink);
+            return;
+        }
         compileDependentViews(tableToken, updateTimestamp);
         if (tableToken.isView()) {
             compileView(engine, compilerExecutionContext, tableToken, updateTimestamp, invalidateViewsSink);
@@ -293,8 +373,22 @@ public class ViewCompilerJob implements Job, QuietCloseable {
     }
 
     private boolean processNotifications() {
-        while (stateStore.tryDequeueCompilerTask(compilerTask)) {
-            compile(compilerTask.tableToken, compilerTask.updateTimestamp);
+        // Only before the first task: a drain never runs a busy retry that it scheduled, so it ends
+        // while the lock it met lasts, also on the thread that holds the lock.
+        stateStore.enqueueDueCompileBusyRetries();
+        if (!stateStore.tryDequeueCompilerTask(compilerTask)) {
+            return false;
+        }
+        // One run for the whole drain, so that the run stays running between the two borrows of
+        // a table that one view compile makes, and between views. A DDL that waits for a run,
+        // which holds its table, then never locks the table in the middle of the drain.
+        stateStore.startCompileRun();
+        try {
+            do {
+                compile(compilerTask.tableToken, compilerTask.updateTimestamp, compilerTask.isBusyRetry);
+            } while (stateStore.tryDequeueCompilerTask(compilerTask));
+        } finally {
+            stateStore.finishCompileRun();
         }
         return false;
     }

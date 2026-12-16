@@ -24,16 +24,21 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CommitMode;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.SymbolMapReader;
 import io.questdb.cairo.TableReader;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
+import io.questdb.std.Files;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.std.TestFilesFacadeImpl;
@@ -109,16 +114,14 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
                             n\tSTRING\tfalse\t0\tfalse\t0\t0\tfalse\tfalse\t\t
                             """;
 
-                    assertQueryNoLeakCheck(
-                            isWal
+                    assertQuery("show columns from x")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .returns(isWal
                                     ? originalColumns
                                     : originalColumns +
                                       "mycol\tINT\tfalse\t256\tfalse\t0\t0\tfalse\tfalse\t\t\n" +
-                                      "mycol2\tINT\tfalse\t256\tfalse\t0\t0\tfalse\tfalse\t\t\n",
-                            "show columns from x",
-                            null,
-                            false
-                    );
+                                      "mycol2\tINT\tfalse\t256\tfalse\t0\t0\tfalse\tfalse\t\t\n");
                 }
         );
     }
@@ -195,8 +198,10 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
                     execute("alter table x add column mycol int");
                     drainWalQueue();
 
-                    assertQueryNoLeakCheck(
-                            """
+                    assertQuery("select c, mycol from x")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
                                     c\tmycol
                                     XYZ\tnull
                                     ABC\tnull
@@ -208,9 +213,7 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
                                     ABC\tnull
                                     \tnull
                                     XYZ\tnull
-                                    """,
-                            "select c, mycol from x"
-                    );
+                                    """);
                 }
         );
     }
@@ -263,8 +266,10 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
                     execute("alter table x add \"mycol\" int not null");
                     drainWalQueue();
 
-                    assertQueryNoLeakCheck(
-                            """
+                    assertQuery("select c, mycol from x")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
                                     c\tmycol
                                     XYZ\tnull
                                     ABC\tnull
@@ -276,9 +281,7 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
                                     ABC\tnull
                                     \tnull
                                     XYZ\tnull
-                                    """,
-                            "select c, mycol from x"
-                    );
+                                    """);
                 }
         );
     }
@@ -292,8 +295,10 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
                     execute("alter table x add column \"mycol\" int not null");
                     drainWalQueue();
 
-                    assertQueryNoLeakCheck(
-                            """
+                    assertQuery("select c, mycol from x")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
                                     c\tmycol
                                     XYZ\tnull
                                     ABC\tnull
@@ -305,9 +310,7 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
                                     ABC\tnull
                                     \tnull
                                     XYZ\tnull
-                                    """,
-                            "select c, mycol from x"
-                    );
+                                    """);
                 }
         );
     }
@@ -321,8 +324,10 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
                     execute("alter table x add \"spa ce\" string");
                     drainWalQueue();
 
-                    assertQueryNoLeakCheck(
-                            """
+                    assertQuery("select c, \"spa ce\" from x")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
                                     c\tspa ce
                                     XYZ\t
                                     ABC\t
@@ -334,9 +339,7 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
                                     ABC\t
                                     \t
                                     XYZ\t
-                                    """,
-                            "select c, \"spa ce\" from x"
-                    );
+                                    """);
                 }
         );
     }
@@ -350,8 +353,10 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
                     execute("alter table x add mycol int");
                     drainWalQueue();
 
-                    assertQueryNoLeakCheck(
-                            """
+                    assertQuery("select c, mycol from x")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
                                     c\tmycol
                                     XYZ\tnull
                                     ABC\tnull
@@ -363,9 +368,7 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
                                     ABC\tnull
                                     \tnull
                                     XYZ\tnull
-                                    """,
-                            "select c, mycol from x"
-                    );
+                                    """);
                 }
         );
     }
@@ -379,8 +382,10 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
                     execute("alter table x add mycol int not null");
                     drainWalQueue();
 
-                    assertQueryNoLeakCheck(
-                            """
+                    assertQuery("select c, mycol from x")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
                                     c\tmycol
                                     XYZ\tnull
                                     ABC\tnull
@@ -392,9 +397,7 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
                                     ABC\tnull
                                     \tnull
                                     XYZ\tnull
-                                    """,
-                            "select c, mycol from x"
-                    );
+                                    """);
                 }
         );
     }
@@ -408,8 +411,10 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
                     execute("alter table x add mycol int null");
                     drainWalQueue();
 
-                    assertQueryNoLeakCheck(
-                            """
+                    assertQuery("select c, mycol from x")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
                                     c\tmycol
                                     XYZ\tnull
                                     ABC\tnull
@@ -421,9 +426,7 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
                                     ABC\tnull
                                     \tnull
                                     XYZ\tnull
-                                    """,
-                            "select c, mycol from x"
-                    );
+                                    """);
                 }
         );
     }
@@ -460,8 +463,10 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
 
             drainWalQueue();
 
-            assertQuery(
-                    """
+            assertQuery("x")
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             ts\tdec8\tdec16\tdec32\tdec64\tdec128\tdec256
                             2024-01-01T00:00:00.000000Z\t\t\t\t\t\t
                             2024-01-02T00:00:00.000000Z\t\t\t\t\t\t
@@ -473,12 +478,7 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
                             2024-01-04T00:00:00.000000Z\t12\t123.4\t\t\t\t
                             2024-01-04T00:00:00.000000Z\t12\t123.4\t123456.78\t12345678.901\t\t
                             2024-01-04T00:00:00.000000Z\t12\t123.4\t123456.78\t12345678.901\t1234567890.1234\t1234567890123.45678
-                            """,
-                    "x",
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
         });
     }
 
@@ -496,16 +496,13 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
 
             drainWalQueue();
 
-            assertQuery(
-                    """
+            assertQuery("x")
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             ts\tdec
                             2024-01-01T00:00:00.000000Z\t123.456
-                            """,
-                    "x",
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
         });
     }
 
@@ -520,8 +517,10 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
         execute("alter table x add column a int");
         execute("alter table x add column if not exists a int");
 
-        assertException("alter table x add column if not exists a hohoho", 41, "unsupported column type: hohoho");
-        assertException("alter table x add column if not exists a long", 41, "column already exists with a different column type [current type=INT, requested type=LONG]");
+        assertQuery("alter table x add column if not exists a hohoho")
+                .fails(41, "unsupported column type: hohoho");
+        assertQuery("alter table x add column if not exists a long")
+                .fails(41, "column already exists with a different column type [current type=INT, requested type=LONG]");
     }
 
     @Test
@@ -532,11 +531,8 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
         execute("alter table x add column if not exists arr_col double[]");
 
         // different dimensionality — should fail
-        assertException(
-                "alter table x add column if not exists arr_col double[][]",
-                47,
-                "column already exists with a different column type"
-        );
+        assertQuery("alter table x add column if not exists arr_col double[][]")
+                .fails(47, "column already exists with a different column type");
     }
 
     @Test
@@ -544,11 +540,8 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
         createX();
         execute("alter table x add column int_col int");
         // INT[] is not a supported array type — should fail with the same error as normal ADD COLUMN
-        assertException(
-                "alter table x add column if not exists int_col int[]",
-                47,
-                "unsupported array element type [type=INT]"
-        );
+        assertQuery("alter table x add column if not exists int_col int[]")
+                .fails(47, "unsupported array element type [type=INT]");
     }
 
     @Test
@@ -559,11 +552,8 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
         execute("alter table x add column if not exists dec_col decimal(48, 18)");
 
         // different precision/scale — should fail
-        assertException(
-                "alter table x add column if not exists dec_col decimal(18, 3)",
-                47,
-                "column already exists with a different column type"
-        );
+        assertQuery("alter table x add column if not exists dec_col decimal(18, 3)")
+                .fails(47, "column already exists with a different column type");
     }
 
     @Test
@@ -582,22 +572,16 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
         execute("alter table x add column if not exists geo_col geohash(5c)");
 
         // different precision — should fail
-        assertException(
-                "alter table x add column if not exists geo_col geohash(3c)",
-                47,
-                "column already exists with a different column type"
-        );
+        assertQuery("alter table x add column if not exists geo_col geohash(3c)")
+                .fails(47, "column already exists with a different column type");
     }
 
     @Test
     public void testAddDuplicateColumnIfNotExistsUnmatchedBracket() throws Exception {
         createX();
         execute("alter table x add column d_col double");
-        assertException(
-                "alter table x add column if not exists d_col double]",
-                45,
-                "has an unmatched `]` - were you trying to define an array?"
-        );
+        assertQuery("alter table x add column if not exists d_col double]")
+                .fails(45, "has an unmatched `]` - were you trying to define an array?");
     }
 
     @Test
@@ -608,13 +592,13 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
             // 'a_col' already exists — should be skipped; 'b_col' should be added
             execute("alter table x add column if not exists a_col int, b_col long");
             drainWalQueue();
-            assertSql(
-                    """
+            assertQuery("table_columns('x') where column = 'b_col'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
                             column\ttype\tindexed\tindexBlockCapacity\tsymbolCached\tsymbolCapacity\tsymbolTableSize\tdesignated\tupsertKey\tindexType\tindexInclude
                             b_col\tLONG\tfalse\t256\tfalse\t0\t0\tfalse\tfalse\t\t
-                            """,
-                    "table_columns('x') where column = 'b_col'"
-            );
+                            """);
         });
     }
 
@@ -634,11 +618,9 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
             createX();
             execute("alter table x add column a_col int");
             // trailing garbage after the type should be rejected, not silently consumed
-            assertExceptionNoLeakCheck(
-                    "alter table x add column if not exists a_col int FOOBAR",
-                    49,
-                    "',' expected"
-            );
+            assertQuery("alter table x add column if not exists a_col int FOOBAR")
+                    .noLeakCheck()
+                    .fails(49, "',' expected");
         });
     }
 
@@ -654,11 +636,9 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
             // same type — should be a no-op
             execute("alter table x add column if not exists \"d\" double");
             // different type — should fail
-            assertExceptionNoLeakCheck(
-                    "alter table x add column if not exists \"d\" int",
-                    43,
-                    "column already exists with a different column type [current type=DOUBLE, requested type=INT]"
-            );
+            assertQuery("alter table x add column if not exists \"d\" int")
+                    .noLeakCheck()
+                    .fails(43, "column already exists with a different column type [current type=DOUBLE, requested type=INT]");
         });
     }
 
@@ -819,6 +799,100 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAddSymbolIndexToNonEmptyPartitionFreshReaders() throws Exception {
+        // The first commit after adding an indexed symbol column to a partition that has rows rolls the empty index
+        // back to the column top. At the smallest value page the OS allows (4 KiB on Linux x86, 16 KiB on macOS arm64,
+        // 64 KiB on Windows), index blocks of a sixteenth of a page of values put a page boundary inside the index's
+        // second block, so a reader opened after each commit, and on a WAL table the apply job's index writer reopen,
+        // meet any value size the writer published before the value file covered it.
+        final long pageSize = Files.PAGE_SIZE;
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        node1.setProperty(PropertyKey.CAIRO_WRITER_DATA_INDEX_VALUE_APPEND_PAGE_SIZE, pageSize);
+        assertMemoryLeak(() -> {
+            Assert.assertEquals(CommitMode.NOSYNC, configuration.getCommitMode());
+            Assert.assertEquals(pageSize, configuration.getDataIndexValueAppendPageSize());
+            execute("create table y (ts timestamp, v long) timestamp(ts) partition by day" + (isWal ? " wal" : " bypass wal"));
+            execute("insert into y select '2024-01-01'::timestamp + x, x from long_sequence(10)");
+            drainWalQueue();
+            execute("alter table y add column s symbol index capacity " + pageSize / 16);
+            drainWalQueue();
+            final TableToken tableToken = engine.verifyTableName("y");
+            final long dayStart = MicrosTimestampDriver.floor("2024-01-01");
+            for (int i = 0; i < 40; i++) {
+                execute("insert into y values (" + (dayStart + 1_000 + i) + "::timestamp, " + i + ", 'c" + i + "')");
+                drainWalQueue();
+                if (isWal) {
+                    Assert.assertFalse("table suspended after insert " + i, engine.getTableSequencerAPI().isSuspended(tableToken));
+                }
+                engine.releaseAllReaders();
+                assertQuery("select count() from y where s = 'c" + i + "'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n1\n");
+            }
+            engine.releaseAllReaders();
+            assertQuery("select count(), count_distinct(s) from y")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\tcount_distinct\n50\t40\n");
+        });
+    }
+
+    @Test
+    public void testAddSymbolIndexToNonEmptyPartitionRollback() throws Exception {
+        // A rollback closes the active partition's index without truncating it and reopens it. Right after the first
+        // commit into a partition with rows, at the smallest value page the OS allows and index blocks of a sixteenth
+        // of a page of values, the index's value size must already be covered by its value file, or the reopen fails,
+        // the writer is distressed and the partition cannot be opened again.
+        Assume.assumeFalse(isWal);
+        final long pageSize = Files.PAGE_SIZE;
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        node1.setProperty(PropertyKey.CAIRO_WRITER_DATA_INDEX_VALUE_APPEND_PAGE_SIZE, pageSize);
+        assertMemoryLeak(() -> {
+            Assert.assertEquals(CommitMode.NOSYNC, configuration.getCommitMode());
+            Assert.assertEquals(pageSize, configuration.getDataIndexValueAppendPageSize());
+            execute("create table y (ts timestamp, v long) timestamp(ts) partition by day bypass wal");
+            execute("insert into y select '2024-01-01'::timestamp + x, x from long_sequence(10)");
+            execute("alter table y add column s symbol index capacity " + pageSize / 16);
+            final long ts = MicrosTimestampDriver.floor("2024-01-01T00:00:01");
+            try (TableWriter writer = getWriter("y")) {
+                TableWriter.Row row = writer.newRow(ts);
+                row.putLong(1, 1);
+                row.putSym(2, "c0");
+                row.append();
+                writer.commit();
+
+                row = writer.newRow(ts + 1);
+                row.putLong(1, 2);
+                row.putSym(2, "c1");
+                row.append();
+                writer.rollback();
+
+                row = writer.newRow(ts + 2);
+                row.putLong(1, 3);
+                row.putSym(2, "c0");
+                row.append();
+                writer.commit();
+            }
+            engine.releaseAllReaders();
+            assertQuery("select count() from y where s = 'c0'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n2\n");
+            execute("insert into y values ('2024-01-01T00:00:02', 4, 'c0')");
+            engine.releaseAllReaders();
+            assertQuery("select count() from y where s = 'c0'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n3\n");
+        });
+    }
+
+    @Test
     public void testAddSymbolInvalidIndexCapacity() throws Exception {
         assertFailure("alter table x add column abc symbol index capacity a0", 51, "numeric capacity expected");
     }
@@ -939,7 +1013,10 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
                     execute("alter table x add column nscol timestamp_ns");
                     drainWalQueue();
 
-                    assertSql("ddl\n" +
+                    assertQuery("show create table x;")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .returns("ddl\n" +
                                     "CREATE TABLE 'x' ( \n" +
                                     "\ti INT,\n" +
                                     "\tsym SYMBOL,\n" +
@@ -958,11 +1035,12 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
                                     "\tm BINARY,\n" +
                                     "\tn STRING,\n" +
                                     "\tnscol TIMESTAMP_NS\n" +
-                                    ") timestamp(timestamp) PARTITION BY DAY" + (isWal ? "" : " BYPASS WAL") + ";\n",
-                            "show create table x;");
+                                    ") timestamp(timestamp) PARTITION BY DAY" + (isWal ? "" : " BYPASS WAL") + ";\n");
 
-                    assertQueryNoLeakCheck(
-                            """
+                    assertQuery("select c, nscol from x")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
                                     c\tnscol
                                     XYZ\t
                                     ABC\t
@@ -974,9 +1052,7 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
                                     ABC\t
                                     \t
                                     XYZ\t
-                                    """,
-                            "select c, nscol from x"
-                    );
+                                    """);
                 }
         );
     }
@@ -1023,16 +1099,14 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
                             n\tSTRING\tfalse\t0\tfalse\t0\t0\tfalse\tfalse\t\t
                             """;
 
-                    assertQueryNoLeakCheck(
-                            isWal
+                    assertQuery("show columns from x")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .returns(isWal
                                     ? originalColumns
                                     : originalColumns +
                                       "mycol\tINT\tfalse\t256\tfalse\t0\t0\tfalse\tfalse\t\t\n" +
-                                      "second\tSYMBOL\tfalse\t256\ttrue\t128\t1\tfalse\tfalse\t\t\n",
-                            "show columns from x",
-                            null,
-                            false
-                    );
+                                      "second\tSYMBOL\tfalse\t256\ttrue\t128\t1\tfalse\tfalse\t\t\n");
                 }
         );
     }
@@ -1052,8 +1126,10 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
                     execute("alter table x add column second symbol;");
                     drainWalQueue();
 
-                    assertQueryNoLeakCheck(
-                            """
+                    assertQuery("select c, mycol, second from x")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
                                     c\tmycol\tsecond
                                     XYZ\tnull\t
                                     ABC\tnull\t
@@ -1065,9 +1141,7 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
                                     ABC\tnull\t
                                     \tnull\t
                                     XYZ\tnull\t
-                                    """,
-                            "select c, mycol, second from x"
-                    );
+                                    """);
                 }
         );
     }
@@ -1081,7 +1155,10 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
 
             drainWalQueue();
 
-            assertSql("ddl\n" +
+            assertQuery("show create table x;")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("ddl\n" +
                             "CREATE TABLE 'x' ( \n" +
                             "\ti INT,\n" +
                             "\tsym SYMBOL,\n" +
@@ -1099,9 +1176,8 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
                             "\tl BYTE,\n" +
                             "\tm BINARY,\n" +
                             "\tn STRING,\n" +
-                            "\tarr DOUBLE[]\n" + // <-- array should be present
-                            ") timestamp(timestamp) PARTITION BY DAY" + (isWal ? "" : " BYPASS WAL") + ";\n",
-                    "show create table x;");
+                            "\tarr DOUBLE[]\n" +
+                            ") timestamp(timestamp) PARTITION BY DAY" + (isWal ? "" : " BYPASS WAL") + ";\n");
         });
     }
 
@@ -1109,7 +1185,8 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
     public void testAlterTableAddArrayColumnWithInvalidArrayType() throws Exception {
         assertMemoryLeak(() -> {
             createX();
-            assertException("alter table x add column arr varchar[];", 29, "unsupported array element type [type=VARCHAR]");
+            assertQuery("alter table x add column arr varchar[];")
+                    .fails(29, "unsupported array element type [type=VARCHAR]");
         });
     }
 
@@ -1117,10 +1194,14 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
     public void testAlterTableAddArrayColumnWithMismatchedBrackets() throws Exception {
         assertMemoryLeak(() -> {
             createX();
-            assertException("alter table x add column arr double[;", 35, "syntax error at column type definition, expected array type: 'DOUBLE[]...', but found: 'double['");
-            assertException("alter table x add column arr double[][;", 37, "syntax error at column type definition, expected array type: 'DOUBLE[][]...', but found: 'double[]['");
-            assertException("alter table x add column arr double];", 29, "arr has an unmatched `]` - were you trying to define an array?");
-            assertException("alter table x add column arr double[]];", 29, "arr has an unmatched `]` - were you trying to define an array?");
+            assertQuery("alter table x add column arr double[;")
+                    .fails(35, "syntax error at column type definition, expected array type: 'DOUBLE[]...', but found: 'double['");
+            assertQuery("alter table x add column arr double[][;")
+                    .fails(37, "syntax error at column type definition, expected array type: 'DOUBLE[][]...', but found: 'double[]['");
+            assertQuery("alter table x add column arr double];")
+                    .fails(29, "arr has an unmatched `]` - were you trying to define an array?");
+            assertQuery("alter table x add column arr double[]];")
+                    .fails(29, "arr has an unmatched `]` - were you trying to define an array?");
         });
     }
 
@@ -1131,12 +1212,12 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
 
     @Test
     public void testExpectTableKeyword() throws Exception {
-        assertFailure("alter x", 6, "'table' or 'materialized' or 'view' expected");
+        assertFailure("alter x", 6, "'table' or 'materialized' or 'live' or 'view' expected");
     }
 
     @Test
     public void testExpectTableKeyword2() throws Exception {
-        assertFailure("alter", 5, "'table' or 'materialized' or 'view' expected");
+        assertFailure("alter", 5, "'table' or 'materialized' or 'live' or 'view' expected");
     }
 
     @Test
@@ -1166,8 +1247,9 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
                             " ('2025-01-07', 'B'), " +
                             "('2025-02-01', 'A')");
                     drainWalQueue();
-                    assertQuery(
-                            """
+                    assertQuery("select sym, ts from x order by  sym")
+                            .expectSize()
+                            .returns("""
                                     sym\tts
                                     \t2025-01-01T00:00:00.000000Z
                                     \t2025-01-02T00:00:00.000000Z
@@ -1177,12 +1259,7 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
                                     A\t2025-02-01T00:00:00.000000Z
                                     B\t2025-01-06T00:00:00.000000Z
                                     B\t2025-01-07T00:00:00.000000Z
-                                    """,
-                            "select sym, ts from x order by  sym",
-                            null,
-                            true,
-                            true
-                    );
+                                    """);
                 }
         );
     }
@@ -1193,9 +1270,10 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
             execute("create table x as (select x id, from long_sequence(3))");
             execute("alter table x add column a_varchar varchar");
             execute("insert into x values (4, 'added-1'), (5, 'added-2')");
-            assertQuery("a_varchar\n\n\n\nadded-1\nadded-2\n",
-                    "select a_varchar from x", null, null, true, true
-            );
+            assertQuery("select a_varchar from x")
+                    .ddl(null)
+                    .expectSize()
+                    .returns("a_varchar\n\n\n\nadded-1\nadded-2\n");
         });
     }
 
@@ -1207,7 +1285,9 @@ public class AlterTableAddColumnTest extends AbstractCairoTest {
     private void assertFailure(String sql, int position, String message) throws Exception {
         assertMemoryLeak(() -> {
             createX();
-            assertExceptionNoLeakCheck(sql, position, message);
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .fails(position, message);
         });
     }
 

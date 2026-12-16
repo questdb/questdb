@@ -24,6 +24,8 @@
 
 package io.questdb.cutlass.qwp.server.egress;
 
+import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameAddressCache;
@@ -32,6 +34,7 @@ import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cutlass.http.ConnectionAware;
 import io.questdb.cutlass.http.HttpException;
@@ -40,19 +43,24 @@ import io.questdb.cutlass.qwp.codec.QwpEgressConnSymbolDict;
 import io.questdb.cutlass.qwp.codec.QwpEgressMsgKind;
 import io.questdb.cutlass.qwp.codec.QwpResultBatchBuffer;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
+import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionOwner;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.SCSequence;
+import io.questdb.std.AssociativeCache;
 import io.questdb.std.Chars;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
-import io.questdb.std.Utf8SequenceIntHashMap;
 import io.questdb.std.Zstd;
-import io.questdb.std.str.Utf8StringSink;
+import io.questdb.std.datetime.NanosecondClock;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 import java.util.concurrent.atomic.AtomicLong;
@@ -68,12 +76,11 @@ import java.util.concurrent.atomic.AtomicLong;
 public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware {
 
     /**
-     * Returned by {@link #findOrAllocateSchemaId} when the per-connection
-     * schema id cap (see {@link QwpConstants#DEFAULT_MAX_SCHEMAS_PER_CONNECTION})
-     * has been hit with a new schema shape. Existing shapes keep returning their
-     * cached id even in this state; only net-new schemas are refused.
+     * Most rows a page-frame stream copies into the batch at a time, so that it
+     * can check the batch's SYMBOL dictionary size between slices. A backward
+     * stream also reads ahead and checks the circuit breaker before each slice.
      */
-    public static final int SCHEMA_ID_EXHAUSTED = -1;
+    public static final int PAGE_FRAME_SLICE_ROWS = 1_024;
     private static final Log LOG = LogFactory.getLog(QwpEgressProcessorState.class);
     // Test-only default overrides for the CACHE_RESET soft caps. Set these
     // before opening a connection so every new {@link QwpEgressProcessorState}
@@ -84,10 +91,11 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     public static volatile int defaultMaxDictEntriesOverrideForTest = -1;
     @TestOnly
     public static volatile int defaultMaxDictHeapBytesOverrideForTest = -1;
-    @TestOnly
-    public static volatile int defaultMaxSchemasOverrideForTest = -1;
+    // Reads the frames of a backward stream ahead of the walk down; bound in beginStreamingPageFrame.
+    private final QwpBackwardReadAhead backwardReadAhead;
     private final QwpResultBatchBuffer batchBuffer = new QwpResultBatchBuffer();
     private final BindVariableServiceImpl bindVariableService;
+    private final CairoConfiguration cairoConfiguration;
     private final ObjList<QwpEgressColumnDef> columnDefsPool = new ObjList<>();
     // Connection-scoped SYMBOL dictionary shared across all queries on this connection.
     // Holds the concatenated UTF-8 bytes of every unique symbol value and a parallel
@@ -101,16 +109,11 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     // DDL operations. Subscribed to the engine's message bus on first use;
     // cleared between queries (the sequence object itself is reused).
     private final SCSequence eventSubSequence = new SCSequence();
-    // Reused scratch sink that accumulates the binary fingerprint bytes for
-    // one schema. Cleared at the start of each findOrAllocateSchemaId call.
-    private final Utf8StringSink schemaFingerprintScratch = new Utf8StringSink();
-    // Connection-scoped schema content -> schema id map. Queries with the same
-    // column shape reuse the same id on the wire, so the client's schemaRegistry
-    // only grows by *distinct* schemas rather than by query count. Keyed on the
-    // binary fingerprint built in {@link #buildSchemaFingerprint}; the cap
-    // (DEFAULT_MAX_SCHEMAS_PER_CONNECTION) matches the client decoder's
-    // hard rejection threshold so the two stay in lockstep.
-    private final Utf8SequenceIntHashMap schemaFingerprintToId = new Utf8SequenceIntHashMap();
+    // Measures the QUERY_FLAG_STATS durations. The egress processor passes the
+    // HTTP clock, the one /exec times its queries with.
+    private final NanosecondClock nanosecondClock;
+    // Receives the rows calculateSize() counts past the end of a row window.
+    private final RecordCursor.Counter rowCounter = new RecordCursor.Counter();
     /**
      * Remaining send-ahead credit in bytes, under byte-based flow control.
      * <p>
@@ -123,6 +126,7 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
      * streaming turns both sites into true data races. The atomic makes the
      * fix durable regardless of which dispatcher variant is active.
      */
+    private final SqlExecutionOwner sqlExecutionOwner = new SqlExecutionOwner();
     private final AtomicLong streamingCreditRemaining = new AtomicLong();
     // Compression negotiated at handshake time. codec == COMPRESSION_NONE (default)
     // sends RESULT_BATCH bytes raw; COMPRESSION_ZSTD compresses the region after
@@ -141,17 +145,25 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
      * fragmented send buffer.
      */
     private boolean handshakeFlushPending;
-    // Side-channel return from {@link #findOrAllocateSchemaId}: true when the
-    // just-returned id came from the dedup cache (schema shape seen before on
-    // this connection), false when the id is freshly allocated. Callers forward
-    // the flag to beginStreaming{,PageFrame} so the first batch of a reused
-    // schema emits SCHEMA_MODE_REFERENCE instead of re-transmitting the full
-    // schema the client already has.
-    private boolean lastSchemaIdWasReuse;
+    /**
+     * True when the current query carried a per-query timeout
+     * ({@code QwpEgressMsgKind#QUERY_FLAG_TIMEOUT}). Such a client understands
+     * {@code STATUS_QUERY_TIMEOUT}, so the processor reports a timeout of its
+     * query with that status rather than {@code STATUS_LIMIT_EXCEEDED}.
+     * {@code handleQueryRequest} sets it per {@code QUERY_REQUEST}, and it lasts
+     * until the next one, so the error paths of a streaming continuation
+     * ({@code resumeSend}, a {@code CREDIT} resume) still see it.
+     */
+    private boolean hasQueryTimeout;
+    // Whether the current query's filter is JIT-compiled, for QUERY_FLAG_STATS.
+    // Kept and cleared with the per-query details below.
+    private boolean isQueryJitCompiled;
+    // True while a page-frame stream reads its frames backward; see beginStreamingPageFrame.
+    private boolean isStreamingPageFrameBackward;
     // Effective per-batch row cap for this connection: the minimum of the
     // server's hard cap ({@code QwpEgressUpgradeProcessor.MAX_ROWS_PER_BATCH})
-    // and any client-requested limit sent via {@code X-QWP-Max-Batch-Rows} at
-    // handshake time. Defaults to the server's cap when no header is sent.
+    // and any client-requested limit sent via {@code X-QWP-Max-Batch-Rows} or
+    // browser URL negotiation at handshake time. Defaults to the server's cap.
     // Set once per handshake from {@link #setMaxBatchRows}; read on every
     // iteration of the streamResults emit loop.
     private int maxBatchRows;
@@ -161,16 +173,46 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     // callers never set these.
     private int maxDictEntriesOverride;
     private int maxDictHeapBytesOverride;
-    private int maxSchemasOverride;
-    private byte negotiatedVersion = QwpConstants.VERSION_1;
-    private int nextSchemaId;
+    private byte negotiatedVersion = QwpConstants.VERSION;
     // Page-frame iteration scaffolding. Allocated lazily on first page-frame query and
     // reused across queries on the same connection; per-query binding happens in
-    // beginStreamingPageFrame. None of these are freed on endStreaming -- only the
-    // per-query streamingPageFrameCursor is.
+    // beginStreamingPageFrame. endStreaming abandons every per-query binding and releases
+    // decoded resources, but keeps these reusable wrapper objects alive.
     private PageFrameAddressCache pageFrameAddressCache;
     private PageFrameMemoryPool pageFrameMemoryPool;
     private PageFrameMemoryRecord pageFrameMemoryRecord;
+    /**
+     * Cache-reset bitmask the upcoming query applies locally on the server
+     * but has NOT yet emitted on the wire. Set by
+     * {@code applyCacheResetForUpcomingQuery} in handleQueryRequest before
+     * the cursor is opened; consumed by {@code emitPendingCacheReset} at
+     * the top of streamResults, after {@code state.beginStreaming} has
+     * flipped {@code streamingActive=true}.
+     * <p>
+     * Splitting "apply locally" from "emit on the wire" lets the wire-send
+     * sit inside a streaming-active region. If the send parks on
+     * {@code PeerIsSlowToReadException} under a small send fragmentation
+     * cap, {@code resumeSend} can re-enter {@code streamResults} and the
+     * query continues; emitting from {@code handleQueryRequest} (the
+     * earlier shape) abandoned the query because {@code resumeSend} saw
+     * {@code streamingActive=false} and returned.
+     */
+    private byte pendingCacheResetMask;
+    /**
+     * True between a CLOSE-frame send that parked on
+     * {@code PeerIsSlowToReadException} (either the {@code handleClose} echo
+     * or a {@code sendFatalClose} diagnostic) and the {@code resumeSend} that
+     * finishes flushing the residual bytes. While true, {@code resumeSend}
+     * runs {@code gracefulCloseAndDisconnect} after the deferred flush
+     * completes, instead of attempting to continue streaming.
+     * <p>
+     * Without this flag, the catch-and-swallow pattern that used to live in
+     * {@code handleClose} / {@code sendFatalClose} tore the connection down
+     * before the rest of the CLOSE frame left the box, so the client saw EOF
+     * mid-frame and reported "peer disconnect" instead of the close code we
+     * promised.
+     */
+    private boolean pendingDisconnectAfterFlush;
     /**
      * Byte count of the WebSocket 101 handshake response written by
      * {@code onHeadersReady} but not yet committed. {@code onRequestComplete}
@@ -179,7 +221,28 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
      * framework park + resume the remainder properly.
      */
     private int pendingHandshakeBytes;
+    // Per-query details: the query_flags of the request being served, the row
+    // window, and what QUERY_FLAG_STATS and QUERY_FLAG_COUNT_ROWS report. Reset
+    // by beginQuery() when a QUERY_REQUEST is accepted, and kept past
+    // endStreaming(), because the terminator frames are written after the
+    // cursor is released. Cleared with the connection.
+    private long queryClientWaitNanos;
+    // Start of the open client-wait interval, -1 when the query is not parked.
+    private long queryClientWaitStartNanos = -1;
+    private long queryCompileNanos;
+    private long queryCountNanos;
+    private long queryFlags;
+    // Rows in the whole result set, -1 until counted.
+    private long queryRowCount = -1;
+    private long queryStartNanos;
     private int recvBufferLen;
+    // Rows the stream has taken from the cursor, into the batch buffer.
+    private long rowWindowAppended;
+    // Rows the stream may still take from the cursor before the row window
+    // ends: max_rows minus rowWindowAppended.
+    private long rowWindowRemaining = Long.MAX_VALUE;
+    // Rows skipped at the start of the result set.
+    private long rowWindowSkipped;
     private SecurityContext securityContext;
     /**
      * Streaming-state for an in-flight query. Populated when the query starts; cleared
@@ -236,19 +299,21 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     // PageFrame streaming state. streamingPageFrameCursor is the per-query cursor
     // (freed on endStreaming). streamingPageFrameIndex counts frames consumed since
     // the query started - used to key PageFrameAddressCache entries. row/rowHi track
-    // the iteration position inside the current frame; when row == rowHi we advance
-    // to the next frame or finish.
+    // the iteration position inside the current frame: row counts the rows already
+    // emitted from it, rowHi is its row count; when row == rowHi we advance to the
+    // next frame or finish. A forward scan emits a frame's rows from its first row
+    // up, a backward scan from its last row down, so row counts from that end.
     // The currently-loaded page frame. Kept around across batch boundaries so
-    // callers can emit column-at-a-time over the slice [streamingPageFrameRow,
-    // streamingPageFrameRowHi). Cleared on {@link #endStreaming}.
+    // callers can emit column-at-a-time over the rows it has left. Cleared on
+    // {@link #endStreaming}.
     private PageFrame streamingCurrentPageFrame;
     private RecordCursor streamingCursor;
     private RecordCursorFactory streamingFactory;
-    private boolean streamingFullSchemaSent;
     private PageFrameCursor streamingPageFrameCursor;
     private int streamingPageFrameIndex;
     private long streamingPageFrameRow;
     private long streamingPageFrameRowHi;
+    private boolean streamingFactoryCacheable;
     /**
      * {@code volatile}: the CANCEL handler compares the current request id
      * against the incoming target; see the note on {@link #streamingActive}.
@@ -260,7 +325,6 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
      * server's view of the full result matches the row count it observed.
      */
     private long streamingRowsEmitted;
-    private int streamingSchemaId;
     /**
      * Immutable copy of the SQL text that produced the current streaming factory.
      * Captured at {@code beginStreaming*} time and used on the success path to
@@ -283,14 +347,28 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     private long zstdCompressScratchAddr;
     private int zstdCompressScratchCapacity;
 
-    public QwpEgressProcessorState(io.questdb.cairo.CairoConfiguration cairoConfiguration) {
+    public QwpEgressProcessorState(CairoConfiguration cairoConfiguration) {
+        this(cairoConfiguration, cairoConfiguration.getNanosecondClock());
+    }
+
+    public QwpEgressProcessorState(CairoConfiguration cairoConfiguration, NanosecondClock nanosecondClock) {
+        this.cairoConfiguration = cairoConfiguration;
+        this.nanosecondClock = nanosecondClock;
+        this.backwardReadAhead = new QwpBackwardReadAhead(cairoConfiguration.getFilesFacade());
         this.bindVariableService = new BindVariableServiceImpl(cairoConfiguration);
         // Pick up any test-only default overrides active at construction time
         // so tests that need tiny soft caps don't have to reach into every
         // per-connection state instance.
         this.maxDictEntriesOverride = defaultMaxDictEntriesOverrideForTest;
         this.maxDictHeapBytesOverride = defaultMaxDictHeapBytesOverrideForTest;
-        this.maxSchemasOverride = defaultMaxSchemasOverrideForTest;
+    }
+
+    /**
+     * Adds the time one compilation of the current query took. A query that
+     * recompiles after a stale plan pays for every compilation.
+     */
+    public void addQueryCompileNanos(long nanos) {
+        queryCompileNanos += nanos;
     }
 
     /**
@@ -328,8 +406,11 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
      * cursor and returns it. Returns {@code null} when the cursor is drained.
      * <p>
      * After a non-null return, callers may read {@link #getStreamingPageFrameRow}
-     * / {@link #getStreamingPageFrameRowHi} for the unconsumed-row range and
-     * call {@link #consumePageFrameRows} after emitting rows from that slice.
+     * (rows emitted from the frame so far) and {@link #getStreamingPageFrameRowHi}
+     * (its row count) and call {@link #consumePageFrameRows} after emitting rows.
+     * The unconsumed rows are {@code [row, rowHi)} of the frame on a forward scan
+     * and {@code [0, rowHi - row)} on a backward one, see
+     * {@link #isStreamingPageFrameBackward}.
      * <p>
      * Used by the columnar emit path in
      * {@link io.questdb.cutlass.qwp.codec.QwpResultBatchBuffer#appendPageFrame}.
@@ -337,30 +418,39 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     public PageFrame advanceToPageFrame() {
         // Skip zero-row frames (iteratively, to keep the stack bounded).
         while (streamingPageFrameRow >= streamingPageFrameRowHi) {
+            if (streamingPageFrameIndex > 0) {
+                // Every row of the frames returned so far sits in a batch, which copied it,
+                // and the stream never goes back to them, so the cursor may free their
+                // memory before it builds the next frame.
+                streamingPageFrameCursor.releaseConsumedFrames();
+            }
             PageFrame frame = streamingPageFrameCursor.next();
             if (frame == null) {
                 streamingCurrentPageFrame = null;
                 return null;
             }
             pageFrameAddressCache.add(streamingPageFrameIndex, frame);
-            pageFrameMemoryPool.navigateTo(streamingPageFrameIndex, pageFrameMemoryRecord);
+            // Stream the decoded rows: an inexact frame holds fewer rows than its declared span.
+            streamingPageFrameRowHi = pageFrameMemoryPool.navigateToAndCount(streamingPageFrameIndex, pageFrameMemoryRecord);
             streamingCurrentPageFrame = frame;
             streamingPageFrameRow = 0;
-            streamingPageFrameRowHi = frame.getPartitionHi() - frame.getPartitionLo();
             streamingPageFrameIndex++;
+            if (isStreamingPageFrameBackward) {
+                backwardReadAhead.ofFrame(frame, streamingPageFrameRowHi);
+            }
         }
         return streamingCurrentPageFrame;
     }
 
     /**
      * Clears the connection-scoped caches indicated by {@code resetMask}
-     * (bitwise OR of {@link QwpEgressMsgKind#RESET_MASK_DICT} and
-     * {@link QwpEgressMsgKind#RESET_MASK_SCHEMAS}). Caller must have emitted a
-     * {@code CACHE_RESET} frame carrying the same mask before calling this, so
-     * the client's view of the caches stays in lockstep with the server's.
+     * (currently only {@link QwpEgressMsgKind#RESET_MASK_DICT}). Caller must
+     * have emitted a {@code CACHE_RESET} frame carrying the same mask before
+     * calling this, so the client's view of the caches stays in lockstep with
+     * the server's.
      * <p>
      * The dict bit also clears every per-column scratch's native-key to
-     * conn-id cache via {@link QwpResultBatchBuffer#resetForNewQuery()} --
+     * conn-id cache via {@link QwpResultBatchBuffer#clearConnKeyMaps()} --
      * without that, a cached key would resolve to an id the reset dict has
      * already dropped, and the next batch's row payload would reference an id
      * the client was never taught.
@@ -368,12 +458,27 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     public void applyCacheReset(byte resetMask) {
         if ((resetMask & QwpEgressMsgKind.RESET_MASK_DICT) != 0) {
             connSymbolDict.clear();
-            batchBuffer.resetForNewQuery();
+            batchBuffer.clearConnKeyMaps();
         }
-        if ((resetMask & QwpEgressMsgKind.RESET_MASK_SCHEMAS) != 0) {
-            schemaFingerprintToId.clear();
-            nextSchemaId = 0;
-        }
+    }
+
+    /**
+     * Starts the per-query details of a newly accepted {@code QUERY_REQUEST}:
+     * starts its execution clock and drops the previous query's flags, row
+     * window, statistics and row count. Must not run for a request that is
+     * rejected while another query streams: that query still needs its own.
+     */
+    public void beginQuery() {
+        clearQueryDetails();
+        queryStartNanos = nanosecondClock.getTicks();
+    }
+
+    public void beginSqlExecutionOwner(
+            CharSequence query,
+            SqlExecutionContext executionContext,
+            short compiledQueryType
+    ) {
+        sqlExecutionOwner.begin(query, executionContext, compiledQueryType);
     }
 
     public void beginStreaming(
@@ -381,10 +486,10 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
             RecordCursorFactory factory,
             RecordCursor cursor,
             int columnCount,
-            int schemaId,
-            boolean schemaAlreadyKnown,
             long initialCredit,
-            CharSequence sqlText
+            CharSequence sqlText,
+            short compiledQueryType,
+            boolean queryCacheable
     ) {
         // Defence in depth: if a caller forgets to check isStreamingActive(), free the
         // previous factory/cursor before overwriting. The primary gate lives in
@@ -397,19 +502,14 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         this.streamingFactory = factory;
         this.streamingCursor = cursor;
         this.streamingColumnCount = columnCount;
-        this.streamingSchemaId = schemaId;
         this.streamingBatchSeq = 0;
         this.streamingBatchSeqCommitted = false;
         this.streamingCancelRequested = false;
         this.streamingCreditInitial = initialCredit;
         this.streamingCreditRemaining.set(initialCredit);
         this.streamingCreditSuspended = false;
-        // Reused schema id: client already has the schema registered under this
-        // id from an earlier query, so the first batch we send must advertise
-        // SCHEMA_MODE_REFERENCE. Prime the flag so onStreamingBatchSent's
-        // "write-full-on-first-batch" branch skips straight to reference mode.
-        this.streamingFullSchemaSent = schemaAlreadyKnown;
         this.streamingRowsEmitted = 0;
+        this.streamingFactoryCacheable = compiledQueryType == CompiledQuery.SELECT && queryCacheable;
         this.streamingSqlText = sqlText != null ? Chars.toString(sqlText) : null;
         this.streamingActive = true;
         // Native symbol keys are per-cursor: clear the per-column native-key -> conn-id
@@ -425,49 +525,61 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
      * {@link PageFrameMemoryRecord}) on first call and rebinds them to the new
      * query. The cursor is owned by the state from this point on and is freed by
      * {@link #endStreaming}.
+     * <p>
+     * The factory's page frames must carry their column data, see
+     * {@link RecordCursorFactory#producesMaterializedPageFrames()}: the columnar emit
+     * path reads the frames' page addresses directly.
+     * <p>
+     * {@code isBackward} tells the state that {@code pageFrameCursor} scans
+     * backward: it hands out frames newest first, and the stream must emit each
+     * frame's rows from its last row down.
      */
     public void beginStreamingPageFrame(
             long requestId,
             RecordCursorFactory factory,
             PageFrameCursor pageFrameCursor,
+            boolean isBackward,
+            @Nullable MemoryTracker memoryTracker,
             int columnCount,
-            int schemaId,
-            boolean schemaAlreadyKnown,
             long initialCredit,
-            CharSequence sqlText
+            CharSequence sqlText,
+            short compiledQueryType,
+            boolean queryCacheable
     ) {
+        assert factory.producesMaterializedPageFrames() : "page-frame streaming over metadata-only page frames";
         if (streamingActive) {
             endStreaming();
         }
         if (pageFrameAddressCache == null) {
             pageFrameAddressCache = new PageFrameAddressCache();
-            pageFrameMemoryPool = new PageFrameMemoryPool(1);
+            pageFrameMemoryPool = new PageFrameMemoryPool(cairoConfiguration, 0L);
             pageFrameMemoryRecord = new PageFrameMemoryRecord();
         }
-        pageFrameAddressCache.of(
-                factory.getMetadata(),
-                pageFrameCursor.getColumnMapping(),
-                pageFrameCursor.isExternal()
-        );
+        pageFrameAddressCache.of(factory.getMetadata(), pageFrameCursor);
+        pageFrameMemoryPool.setMemoryTracker(memoryTracker);
         pageFrameMemoryPool.of(pageFrameAddressCache);
         pageFrameMemoryRecord.of(pageFrameCursor);
         this.streamingRequestId = requestId;
         this.streamingFactory = factory;
         this.streamingPageFrameCursor = pageFrameCursor;
         this.streamingColumnCount = columnCount;
-        this.streamingSchemaId = schemaId;
         this.streamingBatchSeq = 0;
         this.streamingBatchSeqCommitted = false;
         this.streamingCancelRequested = false;
         this.streamingCreditInitial = initialCredit;
         this.streamingCreditRemaining.set(initialCredit);
         this.streamingCreditSuspended = false;
-        // See beginStreaming: reused schema id must not re-emit the full schema.
-        this.streamingFullSchemaSent = schemaAlreadyKnown;
         this.streamingRowsEmitted = 0;
+        this.streamingFactoryCacheable = compiledQueryType == CompiledQuery.SELECT && queryCacheable;
         this.streamingPageFrameIndex = 0;
         this.streamingPageFrameRow = 0;
         this.streamingPageFrameRowHi = 0;
+        this.isStreamingPageFrameBackward = isBackward;
+        if (isBackward) {
+            backwardReadAhead.of(factory.getMetadata());
+        } else {
+            backwardReadAhead.clear();
+        }
         this.streamingSqlText = sqlText != null ? Chars.toString(sqlText) : null;
         this.streamingActive = true;
         batchBuffer.resetForNewQuery();
@@ -497,20 +609,17 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         recvBufferLen = 0;
         wsHandshakeSent = false;
         handshakeFlushPending = false;
+        hasQueryTimeout = false;
+        pendingCacheResetMask = 0;
+        pendingDisconnectAfterFlush = false;
         pendingHandshakeBytes = 0;
         fd = -1;
         securityContext = null;
-        negotiatedVersion = QwpConstants.VERSION_1;
+        negotiatedVersion = QwpConstants.VERSION;
         maxBatchRows = 0;  // reset to "unset"; will be set per-connection in onHeadersReady
-        nextSchemaId = 0;
-        // Fingerprint cache is connection-scoped and must be cleared with the
-        // id counter. Reusing it across connections would let a stale entry
-        // return an id the client no longer has registered.
-        schemaFingerprintToId.clear();
-        schemaFingerprintScratch.clear();
-        lastSchemaIdWasReuse = false;
         batchBuffer.reset();
         bindVariableService.clear();
+        clearQueryDetails();
         // Connection dropped/reset -- client cannot reuse the delta dict on a
         // new connection so we discard it too. On a clean close() this is idempotent.
         connSymbolDict.clear();
@@ -545,33 +654,67 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
 
     /**
      * Returns which connection-scoped caches have outgrown their soft caps and
-     * should be flushed via a {@code CACHE_RESET} frame. Computed as the
-     * bitwise OR of {@link QwpEgressMsgKind#RESET_MASK_DICT} (when the
-     * SYMBOL dict exceeds {@link QwpConstants#DEFAULT_MAX_EGRESS_DICT_ENTRIES}
-     * or {@link QwpConstants#DEFAULT_MAX_EGRESS_DICT_HEAP_BYTES}) and
-     * {@link QwpEgressMsgKind#RESET_MASK_SCHEMAS} (when the schema-fingerprint
-     * cache exceeds {@link QwpConstants#DEFAULT_MAX_EGRESS_SCHEMAS_PER_CONNECTION}).
-     * Zero means no cache is over cap.
+     * should be flushed via a {@code CACHE_RESET} frame. Currently only
+     * {@link QwpEgressMsgKind#RESET_MASK_DICT}, set when the SYMBOL dict exceeds
+     * {@link QwpConstants#DEFAULT_MAX_EGRESS_DICT_ENTRIES} or
+     * {@link QwpConstants#DEFAULT_MAX_EGRESS_DICT_HEAP_BYTES}. Zero means no
+     * cache is over cap.
      * <p>
      * Bounds apply per connection. The caller -- typically {@code
      * QwpEgressUpgradeProcessor} at a query boundary -- decides when it is
      * safe to emit the frame; this method has no side effects.
      */
     public byte computeCacheResetMask() {
+        return computeCacheResetMask(false);
+    }
+
+    /**
+     * As {@link #computeCacheResetMask()}, plus a forced SYMBOL dict reset when
+     * {@code forceDictReset} is set and the dict is non-empty (an empty dict
+     * needs no {@code CACHE_RESET} frame).
+     */
+    public byte computeCacheResetMask(boolean forceDictReset) {
         byte mask = 0;
         int dictEntriesCap = maxDictEntriesOverride >= 0
                 ? maxDictEntriesOverride : QwpConstants.DEFAULT_MAX_EGRESS_DICT_ENTRIES;
         int dictHeapCap = maxDictHeapBytesOverride >= 0
                 ? maxDictHeapBytesOverride : QwpConstants.DEFAULT_MAX_EGRESS_DICT_HEAP_BYTES;
-        int schemasCap = maxSchemasOverride >= 0
-                ? maxSchemasOverride : QwpConstants.DEFAULT_MAX_EGRESS_SCHEMAS_PER_CONNECTION;
-        if (connSymbolDict.size() >= dictEntriesCap || connSymbolDict.heapBytes() >= dictHeapCap) {
+        boolean capExceeded = connSymbolDict.size() >= dictEntriesCap || connSymbolDict.heapBytes() >= dictHeapCap;
+        if (capExceeded || (forceDictReset && connSymbolDict.size() > 0)) {
             mask |= QwpEgressMsgKind.RESET_MASK_DICT;
         }
-        if (nextSchemaId >= schemasCap) {
-            mask |= QwpEgressMsgKind.RESET_MASK_SCHEMAS;
-        }
         return mask;
+    }
+
+    /**
+     * Counts the rows of the whole result set for
+     * {@link QwpEgressMsgKind#QUERY_FLAG_COUNT_ROWS} once the stream has taken
+     * its last row from the cursor. A drained cursor yielded every row, so the
+     * count is what was skipped plus what was streamed, and nothing is left to
+     * count: the count time stays 0, as on /exec. A row window that ended first
+     * leaves rows in the cursor, and this times their count: the cursor's size
+     * when it knows it, otherwise what was skipped and streamed plus the rows
+     * {@code calculateSize} counts from the current position. The row window is
+     * only open on the {@link RecordCursor} path, see
+     * {@code QwpEgressUpgradeProcessor.handleQueryRequest}.
+     */
+    public void computeQueryRowCount(boolean isCursorDrained, SqlExecutionCircuitBreaker circuitBreaker) {
+        if (isCursorDrained) {
+            queryRowCount = rowWindowSkipped + rowWindowAppended;
+            return;
+        }
+        final long startNanos = nanosecondClock.getTicks();
+        final RecordCursor cursor = streamingCursor;
+        assert cursor != null : "row window ended on the page-frame path";
+        final long size = cursor.size();
+        if (size > -1) {
+            queryRowCount = size;
+        } else {
+            rowCounter.clear();
+            cursor.calculateSize(circuitBreaker, rowCounter);
+            queryRowCount = rowWindowSkipped + rowWindowAppended + rowCounter.get();
+        }
+        queryCountNanos = nanosecondClock.getTicks() - startNanos;
     }
 
     /**
@@ -610,76 +753,122 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     }
 
     /**
-     * Removes the current streaming factory reference from this state and
-     * returns it. {@link #endStreaming} will no longer free it -- ownership
-     * transfers to the caller, typically to put the factory back into the
-     * compile cache for reuse.
+     * Releases the in-flight cursor + factory and marks streaming inactive.
+     * A page-frame query may have transferred opaque decode resources (for
+     * example, an enterprise cold-storage chunk lease) into the memory pool's
+     * final cached frame. Abandon the record and current-frame aliases first,
+     * then release the pool-local decoders and clear the address cache while
+     * their cursor-owned metadata mappings are still valid. Only after that is
+     * it safe to close the page-frame cursor. The wrapper objects themselves
+     * remain connection-scoped and are rebound by the next query.
      * <p>
-     * Returns {@code null} if streaming isn't active or the factory has
-     * already been detached; callers should null-check before caching.
+     * Idempotent -- safe to call from completion, error, or disconnect paths.
      */
-    public RecordCursorFactory detachStreamingFactory() {
-        RecordCursorFactory detached = streamingFactory;
-        streamingFactory = null;
-        return detached;
+    public void endSqlExecutionOwner() {
+        sqlExecutionOwner.end();
+    }
+
+    public void endStreaming() {
+        endStreaming(null);
     }
 
     /**
-     * Releases the in-flight cursor + factory and marks streaming inactive.
-     * Idempotent -- safe to call from completion, error, or disconnect paths.
+     * Ends streaming like {@link #endStreaming()}, but puts a cacheable streaming factory into
+     * {@code selectCache}, keyed by the query's SQL text, instead of freeing it. The factory goes
+     * there only after the cursor is closed and the execution owner has ended: ending the owner
+     * releases the execution's resources, which include state of the factory's functions, and
+     * another connection can take the factory from the shared cache as soon as it is there.
+     * <p>
+     * The caller passes its own cache on every call rather than the state keeping one: a
+     * connection can outlive the processor that started its query (a fiber-limit reload closes
+     * processors while connections are parked), and a factory put into a closed cache leaks.
+     * A null {@code selectCache} frees the factory.
      */
-    public void endStreaming() {
+    public void endStreaming(@Nullable AssociativeCache<RecordCursorFactory> selectCache) {
         streamingActive = false;
-        streamingCursor = Misc.free(streamingCursor);
-        streamingPageFrameCursor = Misc.free(streamingPageFrameCursor);
-        streamingFactory = Misc.free(streamingFactory);
+        streamingCurrentPageFrame = null;
+        backwardReadAhead.clear();
+        final RecordCursor streamingCursor = this.streamingCursor;
+        this.streamingCursor = null;
+        final PageFrameCursor streamingPageFrameCursor = this.streamingPageFrameCursor;
+        this.streamingPageFrameCursor = null;
+        final RecordCursorFactory streamingFactory = this.streamingFactory;
+        this.streamingFactory = null;
+        final AssociativeCache<RecordCursorFactory> streamingFactoryCache =
+                streamingFactoryCacheable && streamingFactory != null ? selectCache : null;
+        final String streamingSqlText = this.streamingSqlText;
+
+        Throwable cleanupFailure = null;
+        if (pageFrameMemoryRecord != null) {
+            try {
+                // of(null) also drops the record's borrowed SymbolTableSource; clear()
+                // alone only abandons its page-address aliases.
+                pageFrameMemoryRecord.of(null);
+            } catch (Throwable th) {
+                cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, th);
+            }
+        }
+        if (pageFrameMemoryPool != null) {
+            try {
+                pageFrameMemoryPool.releaseQueryResources();
+            } catch (Throwable th) {
+                cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, th);
+            }
+        }
+        if (pageFrameAddressCache != null) {
+            try {
+                pageFrameAddressCache.clear();
+            } catch (Throwable th) {
+                cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, th);
+            }
+        }
+        cleanupFailure = Misc.freeBestEffort(cleanupFailure, streamingCursor);
+        cleanupFailure = Misc.freeBestEffort(cleanupFailure, streamingPageFrameCursor);
+        if (streamingFactoryCache == null) {
+            cleanupFailure = Misc.freeBestEffort(cleanupFailure, streamingFactory);
+        }
+
         streamingColumnCount = 0;
-        streamingSchemaId = 0;
         streamingBatchSeq = 0;
         streamingBatchSeqCommitted = false;
         streamingCancelRequested = false;
         streamingCreditInitial = 0;
         streamingCreditRemaining.set(0);
         streamingCreditSuspended = false;
-        streamingFullSchemaSent = false;
+        streamingFactoryCacheable = false;
         streamingPageFrameIndex = 0;
         streamingPageFrameRow = 0;
         streamingPageFrameRowHi = 0;
-        streamingCurrentPageFrame = null;
-        streamingSqlText = null;
+        isStreamingPageFrameBackward = false;
+        this.streamingSqlText = null;
+        boolean isOwnerEnded = false;
+        try {
+            endSqlExecutionOwner();
+            isOwnerEnded = true;
+        } catch (Throwable th) {
+            cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, th);
+        }
+        if (streamingFactoryCache != null) {
+            // Only after the owner has ended: see endStreaming(AssociativeCache).
+            if (isOwnerEnded && streamingSqlText != null) {
+                try {
+                    streamingFactoryCache.put(streamingSqlText, streamingFactory);
+                } catch (Throwable th) {
+                    cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, th);
+                }
+            } else {
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, streamingFactory);
+            }
+        }
+        CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 
     /**
-     * Returns a schema id for the given result-set column shape, allocating a new
-     * one (and caching the fingerprint) if this shape has not been seen before on
-     * this connection. After the call, {@link #wasLastSchemaIdReuse} reports whether
-     * the returned id came from the cache.
-     * <p>
-     * Returns {@link #SCHEMA_ID_EXHAUSTED} when the shape is new AND the per-connection
-     * id counter has reached {@link QwpConstants#DEFAULT_MAX_SCHEMAS_PER_CONNECTION}
-     * (the client's hard rejection threshold). The caller must convert that into a
-     * QUERY_ERROR rather than proceeding with streaming. Existing shapes keep
-     * returning their cached id even in the exhausted state -- there is no reason
-     * to refuse a query the client is already prepared to receive.
+     * The read-ahead of a backward page-frame stream, bound to the frame
+     * {@link #advanceToPageFrame} returned last.
      */
-    public int findOrAllocateSchemaId(ObjList<QwpEgressColumnDef> columnDefs) {
-        schemaFingerprintScratch.clear();
-        buildSchemaFingerprint(schemaFingerprintScratch, columnDefs);
-        int keyIndex = schemaFingerprintToId.keyIndex(schemaFingerprintScratch);
-        if (keyIndex < 0) {
-            lastSchemaIdWasReuse = true;
-            return schemaFingerprintToId.valueAtQuick(keyIndex);
-        }
-        if (nextSchemaId >= QwpConstants.DEFAULT_MAX_SCHEMAS_PER_CONNECTION) {
-            lastSchemaIdWasReuse = false;
-            return SCHEMA_ID_EXHAUSTED;
-        }
-        int id = nextSchemaId++;
-        // putAt copies the probe's bytes into a freshly allocated Utf8String --
-        // one heap allocation per *unique* schema on the connection, not per query.
-        schemaFingerprintToId.putAt(keyIndex, schemaFingerprintScratch, id);
-        lastSchemaIdWasReuse = false;
-        return id;
+    public QwpBackwardReadAhead getBackwardReadAhead() {
+        return backwardReadAhead;
     }
 
     public QwpResultBatchBuffer getBatchBuffer() {
@@ -737,12 +926,50 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         return negotiatedVersion;
     }
 
+    public byte getPendingCacheResetMask() {
+        return pendingCacheResetMask;
+    }
+
     public int getPendingHandshakeBytes() {
         return pendingHandshakeBytes;
     }
 
+    public long getQueryClientWaitNanos() {
+        return queryClientWaitNanos;
+    }
+
+    public long getQueryCompileNanos() {
+        return queryCompileNanos;
+    }
+
+    public long getQueryCountNanos() {
+        return queryCountNanos;
+    }
+
+    /**
+     * Time since {@link #beginQuery()} accepted the current request.
+     */
+    public long getQueryElapsedNanos() {
+        return nanosecondClock.getTicks() - queryStartNanos;
+    }
+
+    /**
+     * Rows in the whole result set, counted by {@link #computeQueryRowCount};
+     * -1 until then.
+     */
+    public long getQueryRowCount() {
+        return queryRowCount;
+    }
+
     public int getRecvBufferLen() {
         return recvBufferLen;
+    }
+
+    /**
+     * Rows the stream may still take from the cursor before the row window ends.
+     */
+    public long getRowWindowRemaining() {
+        return rowWindowRemaining;
     }
 
     public SecurityContext getSecurityContext() {
@@ -790,10 +1017,6 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         return streamingRowsEmitted;
     }
 
-    public int getStreamingSchemaId() {
-        return streamingSchemaId;
-    }
-
     /**
      * Returns the stable SQL text string captured when the current streaming
      * query started, or {@code null} if streaming isn't active. Callers use
@@ -812,12 +1035,64 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         return streamingPageFrameCursor != null ? streamingPageFrameCursor : streamingCursor;
     }
 
+    public boolean hasQueryTimeout() {
+        return hasQueryTimeout;
+    }
+
+    /**
+     * True when the current request set {@link QwpEgressMsgKind#QUERY_FLAG_ERROR_POSITION}.
+     */
+    public boolean isErrorPositionRequested() {
+        return (queryFlags & QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION) != 0;
+    }
+
     public boolean isHandshakeFlushPending() {
         return handshakeFlushPending;
     }
 
+    /**
+     * True between a CLOSE-frame send that parked on
+     * {@code PeerIsSlowToReadException} and the {@code resumeSend} that
+     * finishes flushing the residual bytes. {@code resumeSend} consumes the
+     * flag and triggers {@code gracefulCloseAndDisconnect} once the deferred
+     * flush completes.
+     */
+    public boolean isPendingDisconnectAfterFlush() {
+        return pendingDisconnectAfterFlush;
+    }
+
+    public boolean isQueryJitCompiled() {
+        return isQueryJitCompiled;
+    }
+
+    /**
+     * True when the current request asked for the row count and the stream has
+     * not counted it yet.
+     */
+    public boolean isRowCountPending() {
+        return isRowCountRequested() && queryRowCount < 0;
+    }
+
+    /**
+     * True when the current request set {@link QwpEgressMsgKind#QUERY_FLAG_COUNT_ROWS}.
+     */
+    public boolean isRowCountRequested() {
+        return (queryFlags & QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS) != 0;
+    }
+
+    /**
+     * True when the current request set {@link QwpEgressMsgKind#QUERY_FLAG_STATS}.
+     */
+    public boolean isStatsRequested() {
+        return (queryFlags & QwpEgressMsgKind.QUERY_FLAG_STATS) != 0;
+    }
+
     public boolean isStreamingActive() {
         return streamingActive;
+    }
+
+    public boolean isSqlExecutionOwnerStarted() {
+        return sqlExecutionOwner.isStarted();
     }
 
     /**
@@ -845,8 +1120,8 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         return streamingCreditSuspended;
     }
 
-    public boolean isStreamingFullSchemaSent() {
-        return streamingFullSchemaSent;
+    public boolean isStreamingFactoryCacheable() {
+        return streamingFactoryCacheable;
     }
 
     /**
@@ -855,6 +1130,14 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
      */
     public boolean isStreamingPageFrame() {
         return streamingPageFrameCursor != null;
+    }
+
+    /**
+     * True if the active page-frame stream scans backward, see
+     * {@link #beginStreamingPageFrame}. False for a forward or record-cursor stream.
+     */
+    public boolean isStreamingPageFrameBackward() {
+        return isStreamingPageFrameBackward;
     }
 
     public boolean isWsHandshakeSent() {
@@ -877,6 +1160,20 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         streamingCreditSuspended = true;
     }
 
+    /**
+     * OR-merges {@code additionalBits} into the staged {@code CACHE_RESET}
+     * mask. Used by the egress processor when a soft cap trips and a fresh
+     * mask must accumulate on top of any bits already staged by an earlier
+     * query whose {@code emitPendingCacheReset} never ran (non-SELECT path
+     * via {@code executeNonSelect}, or a SELECT that failed before
+     * {@code emitPendingCacheReset} ran).
+     * Plain assignment would silently drop the prior bits and let the client
+     * fall out of sync with the server's already-cleared caches.
+     */
+    public void mergePendingCacheResetMask(byte additionalBits) {
+        pendingCacheResetMask |= additionalBits;
+    }
+
     public void of(long fd, SecurityContext securityContext) {
         this.fd = fd;
         this.securityContext = securityContext;
@@ -884,6 +1181,22 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
 
     public void onDisconnected() {
         clear();
+    }
+
+    /**
+     * Records rows the stream took from the cursor into the batch buffer, and
+     * narrows the row window by as many.
+     */
+    public void onRowWindowRowsAppended(int rows) {
+        rowWindowAppended += rows;
+        rowWindowRemaining -= rows;
+    }
+
+    /**
+     * Records how many rows the cursor skipped at the start of the result set.
+     */
+    public void onRowWindowRowsSkipped(long rows) {
+        rowWindowSkipped = rows;
     }
 
     /**
@@ -900,9 +1213,53 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
                     .put(']');
         }
         streamingBatchSeq++;
-        streamingFullSchemaSent = true;
         streamingRowsEmitted += rowsEmittedInBatch;
         streamingBatchSeqCommitted = true;
+    }
+
+    public void parkSqlExecutionOwner() {
+        // The query now waits for the client: to read the parked bytes or to
+        // grant credit. QUERY_FLAG_STATS reports that time as client_wait_ns.
+        if (queryClientWaitStartNanos == -1) {
+            queryClientWaitStartNanos = nanosecondClock.getTicks();
+        }
+        try {
+            suspendStreamingTimer();
+        } finally {
+            sqlExecutionOwner.unmount();
+        }
+        // Any worker can resume the stream: a backward one compares the major
+        // faults of this thread before it leaves, see QwpBackwardReadAhead.park().
+        backwardReadAhead.park();
+    }
+
+    public void publishSqlExecutionOwner(CharSequence query, boolean containsSecret) {
+        sqlExecutionOwner.publish(query, containsSecret);
+    }
+
+    public void resumeSqlExecutionOwner() {
+        if (queryClientWaitStartNanos != -1) {
+            queryClientWaitNanos += nanosecondClock.getTicks() - queryClientWaitStartNanos;
+            queryClientWaitStartNanos = -1;
+        }
+        resumeStreamingTimer();
+        sqlExecutionOwner.mount();
+        // before the stream reads a row on this thread, see QwpBackwardReadAhead.resume()
+        backwardReadAhead.resume();
+    }
+
+    /**
+     * Forwards a consumer-resume notification to the retained streaming cursor.
+     * Deferred QWP sends flush before callers invoke this method, so query progress
+     * excludes only completed client/network wait intervals from active time.
+     */
+    public void resumeStreamingTimer() {
+        if (streamingCursor != null) {
+            streamingCursor.resumeTimer();
+        }
+        if (streamingPageFrameCursor != null) {
+            streamingPageFrameCursor.resumeTimer();
+        }
     }
 
     /**
@@ -910,14 +1267,12 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
      * resets at low entry counts without stuffing the connection with millions
      * of rows. Any argument set to {@code -1} restores the corresponding
      * production default ({@link QwpConstants#DEFAULT_MAX_EGRESS_DICT_ENTRIES},
-     * {@link QwpConstants#DEFAULT_MAX_EGRESS_DICT_HEAP_BYTES},
-     * {@link QwpConstants#DEFAULT_MAX_EGRESS_SCHEMAS_PER_CONNECTION}).
+     * {@link QwpConstants#DEFAULT_MAX_EGRESS_DICT_HEAP_BYTES}).
      */
     @TestOnly
-    public void setCacheResetCapsForTest(int maxDictEntries, int maxDictHeapBytes, int maxSchemas) {
+    public void setCacheResetCapsForTest(int maxDictEntries, int maxDictHeapBytes) {
         this.maxDictEntriesOverride = maxDictEntries;
         this.maxDictHeapBytesOverride = maxDictHeapBytes;
-        this.maxSchemasOverride = maxSchemas;
     }
 
     /**
@@ -934,10 +1289,22 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         this.handshakeFlushPending = pending;
     }
 
+    public void setHasQueryTimeout(boolean hasQueryTimeout) {
+        this.hasQueryTimeout = hasQueryTimeout;
+    }
+
+    public void setPendingCacheResetMask(byte mask) {
+        this.pendingCacheResetMask = mask;
+    }
+
+    public void setPendingDisconnectAfterFlush(boolean pending) {
+        this.pendingDisconnectAfterFlush = pending;
+    }
+
     /**
      * Called from {@code onHeadersReady} with the client's parsed
-     * {@code X-QWP-Max-Batch-Rows} preference, already clamped to the server's
-     * hard cap. See {@link #getMaxBatchRows}.
+     * {@code X-QWP-Max-Batch-Rows} or browser URL preference, already clamped
+     * to the server's hard cap. See {@link #getMaxBatchRows}.
      */
     public void setMaxBatchRows(int rows) {
         this.maxBatchRows = rows;
@@ -951,6 +1318,20 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         this.pendingHandshakeBytes = bytes;
     }
 
+    /**
+     * Takes the {@code query_flags} and the row-window limit of the decoded
+     * request. Until this runs, {@link #beginQuery()} leaves the flags at 0, so
+     * a request that fails to decode is answered with the baseline frames.
+     */
+    public void setQueryDetails(long queryFlags, long maxRows) {
+        this.queryFlags = queryFlags;
+        this.rowWindowRemaining = maxRows;
+    }
+
+    public void setQueryJitCompiled(boolean isJitCompiled) {
+        this.isQueryJitCompiled = isJitCompiled;
+    }
+
     public void setRecvBufferLen(int recvBufferLen) {
         this.recvBufferLen = recvBufferLen;
     }
@@ -960,13 +1341,16 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     }
 
     /**
-     * Reports whether the most recent {@link #findOrAllocateSchemaId} call
-     * reused a cached id (true) or allocated a fresh one (false). Callers
-     * forward this into {@link #beginStreaming} / {@link #beginStreamingPageFrame}
-     * so the first batch of a reused schema ships in SCHEMA_MODE_REFERENCE.
+     * Forwards a consumer-suspension notification to the retained streaming cursor.
+     * Both cursor kinds are retained by this state across credit and socket parks.
      */
-    public boolean wasLastSchemaIdReuse() {
-        return lastSchemaIdWasReuse;
+    public void suspendStreamingTimer() {
+        if (streamingCursor != null) {
+            streamingCursor.suspendTimer();
+        }
+        if (streamingPageFrameCursor != null) {
+            streamingPageFrameCursor.suspendTimer();
+        }
     }
 
     /**
@@ -1017,41 +1401,17 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         return zstdCompressScratchAddr;
     }
 
-    /**
-     * Serialises the result-set column shape into {@code sink} as a dense
-     * binary fingerprint. The exact byte layout is opaque -- the only contract
-     * is that two schemas with identical ordered (name, questdbColumnType)
-     * tuples produce the same bytes and different schemas produce different
-     * bytes (collisions must be unreachable, not just unlikely, because a
-     * collision would silently map one schema's wire id to another's layout).
-     * <p>
-     * Fingerprint layout: {@code col_count (4B LE) | [ type (4B LE) | name_len
-     * (4B LE) | name_utf8 ]*}. Column names are capped at
-     * {@link QwpConstants#MAX_COLUMN_NAME_LENGTH} upstream, so the name_len
-     * field could be narrower -- 4 bytes leaves headroom without changing cost.
-     */
-    private static void buildSchemaFingerprint(Utf8StringSink sink, ObjList<QwpEgressColumnDef> columnDefs) {
-        int columnCount = columnDefs.size();
-        putIntLe(sink, columnCount);
-        for (int i = 0; i < columnCount; i++) {
-            QwpEgressColumnDef def = columnDefs.getQuick(i);
-            putIntLe(sink, def.getQuestdbColumnType());
-            byte[] nameUtf8 = def.getNameUtf8();
-            putIntLe(sink, nameUtf8.length);
-            // putAny (not put) because the name bytes are arbitrary UTF-8 -- put(byte)
-            // asserts non-ASCII, which would abort on typical ASCII column names.
-            for (int j = 0, n = nameUtf8.length; j < n; j++) {
-                sink.putAny(nameUtf8[j]);
-            }
-        }
-    }
-
-    private static void putIntLe(Utf8StringSink sink, int value) {
-        // Same reason as above: some bytes of the int are always going to land in
-        // the ASCII range, so we cannot use the assert-non-ASCII put(byte) path.
-        sink.putAny((byte) (value & 0xFF));
-        sink.putAny((byte) ((value >>> 8) & 0xFF));
-        sink.putAny((byte) ((value >>> 16) & 0xFF));
-        sink.putAny((byte) ((value >>> 24) & 0xFF));
+    private void clearQueryDetails() {
+        queryFlags = 0;
+        queryStartNanos = 0;
+        queryCompileNanos = 0;
+        queryCountNanos = 0;
+        queryClientWaitNanos = 0;
+        queryClientWaitStartNanos = -1;
+        isQueryJitCompiled = false;
+        queryRowCount = -1;
+        rowWindowAppended = 0;
+        rowWindowRemaining = Long.MAX_VALUE;
+        rowWindowSkipped = 0;
     }
 }

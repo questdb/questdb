@@ -30,6 +30,9 @@ import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnPurgeJob;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ColumnVersionReader;
+import io.questdb.cairo.ColumnVersionWriter;
+import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.GeoHashes;
@@ -43,7 +46,6 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TimestampDriver;
-import io.questdb.cairo.TxWriter;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Record;
@@ -54,13 +56,14 @@ import io.questdb.cairo.vm.api.MemoryARW;
 import io.questdb.cairo.vm.api.MemoryCMARW;
 import io.questdb.cairo.vm.api.MemoryMA;
 import io.questdb.cairo.vm.api.MemoryMARW;
+import io.questdb.cairo.wal.TableWriterPressureControl;
+import io.questdb.cairo.wal.WalTxnDetails;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.seq.TableTransactionLogFile;
 import io.questdb.cairo.wal.seq.TableTransactionLogV1;
+import io.questdb.cairo.wal.seq.TransactionLogCursor;
 import io.questdb.griffin.engine.ops.AlterOperation;
 import io.questdb.griffin.engine.ops.AlterOperationBuilder;
-import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
-import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Chars;
@@ -72,12 +75,15 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import io.questdb.std.Os;
 import io.questdb.std.Rnd;
 import io.questdb.std.Rows;
 import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.DateFormat;
 import io.questdb.std.datetime.DateLocale;
 import io.questdb.std.datetime.DateLocaleFactory;
+import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.std.str.DirectUtf8String;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Sinkable;
@@ -86,6 +92,7 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.CreateTableTestUtils;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
@@ -509,6 +516,149 @@ public class TableWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAddColumnActualDirectoryFsyncFailurePoisonsEngine() throws Exception {
+        // TableWriter takes no table-directory fsync on Windows (there are no directory handles to
+        // fsync), so the fault this facade arms is never reached there and addColumn succeeds.
+        // The test is POSIX-only by the shape of the product code.
+        org.junit.Assume.assumeFalse("table directory fsync seam is POSIX-only", Os.isWindows());
+        // The engine decides the stop from the instance's mode, so pin it too, not only the writer's.
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "adaptive");
+        try {
+            assertMemoryLeak(() -> {
+                populateTable();
+                final class TableDirSyncFailureFacade extends TestFilesFacadeImpl {
+                    private boolean isArmed;
+                    private boolean isCounting;
+                    private int syncFailureCount;
+                    private long tableDirFd = -1;
+
+                    @Override
+                    public void fsyncAndClose(long fd) {
+                        if (isCounting && fd == tableDirFd) {
+                            syncFailureCount++;
+                            if (isArmed) {
+                                isArmed = false;
+                                super.close(fd);
+                                throw CairoException.dataSyncFailure(this, 5, "fsyncAndClose", "injected metadata directory fsync failure");
+                            }
+                        }
+                        super.fsyncAndClose(fd);
+                    }
+
+                    @Override
+                    public long openRONoCache(LPSZ name) {
+                        final long fd = super.openRONoCache(name);
+                        if (isCounting && Utf8s.endsWithAscii(name, PRODUCT_FS)) {
+                            tableDirFd = fd;
+                        }
+                        return fd;
+                    }
+                }
+                final TableDirSyncFailureFacade ff = new TableDirSyncFailureFacade();
+                final CairoConfiguration testConfiguration = new DefaultTestCairoConfiguration(root) {
+                    @Override
+                    public int getCommitMode() {
+                        // The swap-time table-dir fsyncs this facade targets are skipped under NOSYNC. Pin a
+                        // mode that takes them, so the test still runs under a nosync sweep.
+                        return CommitMode.ADAPTIVE;
+                    }
+
+                    @Override
+                    public @NotNull FilesFacade getFilesFacade() {
+                        return ff;
+                    }
+                };
+
+                try (TableWriter writer = newOffPoolWriter(testConfiguration, PRODUCT)) {
+                    ff.isCounting = true;
+                    ff.isArmed = true;
+                    try {
+                        writer.addColumn("fatal_col", ColumnType.BINARY, AllowAllSecurityContext.INSTANCE);
+                        Assert.fail("actual directory fsync failure must be fatal");
+                    } catch (CairoError expected) {
+                        Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                    }
+                    Assert.assertEquals(1, ff.syncFailureCount);
+                    Assert.assertTrue(engine.isDurabilityFailed());
+                }
+            });
+        } finally {
+            engine.resetDurabilityFailure();
+        }
+    }
+
+    @Test
+    public void testAddColumnPostSwapTableDirFsyncFailureCanBeRetried() throws Exception {
+        testAddColumnTableDirFsyncFailureCanBeRetried(2);
+    }
+
+    @Test
+    public void testAddColumnPreSwapTableDirFsyncFailureCanBeRetried() throws Exception {
+        testAddColumnTableDirFsyncFailureCanBeRetried(1);
+    }
+
+    private void testAddColumnTableDirFsyncFailureCanBeRetried(int failAtDirOpen) throws Exception {
+        // Same seam as testAddColumnActualDirectoryFsyncFailurePoisonsEngine: no directory fsync on Windows.
+        org.junit.Assume.assumeFalse("table directory fsync seam is POSIX-only", Os.isWindows());
+        assertMemoryLeak(() -> {
+            populateTable();
+            final class TableDirOpenFailureFacade extends TestFilesFacadeImpl {
+                private int tableDirOpensUntilFailure;
+
+                void arm(int failAt) {
+                    tableDirOpensUntilFailure = failAt;
+                }
+
+                @Override
+                public long openRONoCache(LPSZ name) {
+                    if (tableDirOpensUntilFailure > 0
+                            && Utf8s.endsWithAscii(name, PRODUCT_FS)
+                            && --tableDirOpensUntilFailure == 0) {
+                        return -1;
+                    }
+                    return super.openRONoCache(name);
+                }
+            }
+            final TableDirOpenFailureFacade ff = new TableDirOpenFailureFacade();
+            final CairoConfiguration testConfiguration = new DefaultTestCairoConfiguration(root) {
+                @Override
+                public int getCommitMode() {
+                    // The swap-time table-dir fsyncs this facade targets are skipped under NOSYNC. Pin a mode
+                    // that takes them, so the test still runs under a nosync sweep.
+                    return CommitMode.ADAPTIVE;
+                }
+
+                @Override
+                public @NotNull FilesFacade getFilesFacade() {
+                    return ff;
+                }
+            };
+
+            try (TableWriter writer = newOffPoolWriter(testConfiguration, PRODUCT)) {
+                Assert.assertEquals(20, writer.getColumnCount());
+                ff.arm(failAtDirOpen);
+                try {
+                    writer.addColumn("retry_col", ColumnType.BINARY, AllowAllSecurityContext.INSTANCE);
+                    Assert.fail("directory fsync failure expected");
+                } catch (CairoException expected) {
+                    // The failed DDL must restore the live writer before reporting the failure.
+                }
+                Assert.assertEquals(20, writer.getColumnCount());
+            }
+
+            try (TableWriter writer = newOffPoolWriter(testConfiguration, PRODUCT)) {
+                Assert.assertEquals("failed DDL must stay rolled back after reopen", 20, writer.getColumnCount());
+                writer.addColumn("retry_col", ColumnType.BINARY, AllowAllSecurityContext.INSTANCE);
+                Assert.assertEquals(22, writer.getColumnCount());
+            }
+
+            try (TableWriter writer = newOffPoolWriter(testConfiguration, PRODUCT)) {
+                Assert.assertEquals("retried DDL must survive reopen", 22, writer.getColumnCount());
+            }
+        });
+    }
+
+    @Test
     public void testAddColumnNonPartitioned() {
         int N = 100000;
         create(FF, PartitionBy.NONE, N);
@@ -859,8 +1009,8 @@ public class TableWriterTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             final LazyTestFilesFacade ff = new LazyTestFilesFacade() {
                 @Override
-                public boolean allocate(long fd, long size) {
-                    return !active && super.allocate(fd, size);
+                public long openRW(LPSZ name, int opts) {
+                    return active ? -1 : super.openRW(name, opts);
                 }
             };
             Rnd rnd = new Rnd();
@@ -1830,13 +1980,16 @@ public class TableWriterTest extends AbstractCairoTest {
     public void testFrequentCommit() throws Exception {
         assertMemoryLeak(() -> {
             int N = 100000;
+            // SYNC flushes about 20 files on each commit, some 30 ms on a local disk: 100,000 commits would run
+            // for most of an hour, past the test timeout
+            final int commits = configuration.getCommitMode() == CommitMode.SYNC ? 1_000 : N;
             create(FF, PartitionBy.NONE, N);
             try (TableWriter writer = newOffPoolWriter(configuration, PRODUCT)) {
 
                 long ts = timestampDriver.parseFloorLiteral("2013-03-04T00:00:00.000Z");
 
                 Rnd rnd = new Rnd();
-                for (int i = 0; i < N; i++) {
+                for (int i = 0; i < commits; i++) {
                     ts = populateRow(writer, rnd, ts, 60L * 60000L * 1000L);
                     writer.commit();
                 }
@@ -1950,6 +2103,235 @@ public class TableWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNonWalCommitDoesNotDrainAsyncCommandQueue() throws Exception {
+        // commit() must NOT drain the async command queue. A non-WAL writer is drained by its
+        // ingestion tick() and on pool return (with structure changes allowed); draining at commit
+        // time would prematurely reject an async structural ALTER published to a busy writer instead
+        // of applying it when the writer becomes idle. This test asserts the command stays queued
+        // across a commit and is only applied by an explicit tick().
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tbl (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY");
+            TableToken token = engine.verifyTableName("tbl");
+            // A non-WAL table may legitimately carry a structural ALTER on its async queue.
+            Assert.assertFalse(token.isWal());
+
+            try (TableWriter writer = getWriter(token)) {
+                // Publish an ADD COLUMN command to the writer's own queue without ticking it.
+                AlterOperationBuilder builder = new AlterOperationBuilder();
+                builder.ofAddColumn(0, token, token.getTableId())
+                        .ofAddColumn("y", 0, ColumnType.INT, 0, false, IndexType.NONE, 0);
+                AlterOperation alterOp = builder.build();
+                alterOp.withSecurityContext(AllowAllSecurityContext.INSTANCE);
+                writer.publishAsyncWriterCommand(alterOp);
+
+                // The command is queued, not yet applied.
+                Assert.assertEquals(2, writer.getMetadata().getColumnCount());
+
+                // Commit some data. commit() must NOT drain the queue: the queued ADD COLUMN
+                // stays unapplied.
+                TableWriter.Row row = writer.newRow(0L);
+                row.putInt(1, 42);
+                row.append();
+                writer.commit();
+                Assert.assertEquals(2, writer.getMetadata().getColumnCount());
+
+                // An explicit tick() (as performed by ingestion and on pool return) drains the
+                // queue and applies the ADD COLUMN.
+                writer.tick();
+                Assert.assertEquals(3, writer.getMetadata().getColumnCount());
+                Assert.assertTrue(writer.getColumnIndex("y") >= 0);
+            }
+        });
+    }
+
+    @Test
+    public void testTickStopsAtDeadlineAndLeavesRemainingCommandsQueued() throws Exception {
+        // tick(deadline) must bound the drain so a backlog of commands cannot monopolize the apply
+        // worker: it processes at least one command (forward progress), then stops once the deadline
+        // has passed, leaving the rest queued for the next tick. Two ADD COLUMN commands are queued
+        // and a deadline already in the past is supplied, so the first tick applies exactly one and
+        // the second tick drains the other.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tbl (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY");
+            TableToken token = engine.verifyTableName("tbl");
+            Assert.assertFalse(token.isWal());
+
+            try (TableWriter writer = getWriter(token)) {
+                for (String col : new String[]{"y", "z"}) {
+                    AlterOperationBuilder builder = new AlterOperationBuilder();
+                    builder.ofAddColumn(0, token, token.getTableId())
+                            .ofAddColumn(col, 0, ColumnType.INT, 0, false, IndexType.NONE, 0);
+                    AlterOperation alterOp = builder.build();
+                    alterOp.withSecurityContext(AllowAllSecurityContext.INSTANCE);
+                    writer.publishAsyncWriterCommand(alterOp);
+                }
+                Assert.assertEquals(2, writer.getMetadata().getColumnCount());
+
+                // Deadline already in the past: the drain stops after the first command.
+                final long pastDeadline = configuration.getMicrosecondClock().getTicks() - 1;
+                writer.tick(false, pastDeadline);
+                Assert.assertEquals(3, writer.getMetadata().getColumnCount());
+
+                // The next unbounded tick drains the command left queued.
+                writer.tick();
+                Assert.assertEquals(4, writer.getMetadata().getColumnCount());
+                Assert.assertTrue(writer.getColumnIndex("y") >= 0);
+                Assert.assertTrue(writer.getColumnIndex("z") >= 0);
+            }
+        });
+    }
+
+    @Test
+    public void testWalApplyTickDrainsAsyncCommandQueue() throws Exception {
+        // Regression test for the async command-queue drain on the WAL apply path. The WAL apply
+        // loop holds the writer across a batch of transactions and never ticks the command queue
+        // itself; ApplyWal2TableJob ticks it once after the batch. A command published while the
+        // writer is busy (e.g. a storage policy command published to a writer held by a hot apply
+        // loop) must be applied by that tick, rather than sitting unprocessed until the writer is
+        // returned to the pool. This test holds the writer and replicates the apply job's
+        // commit-then-tick sequence, so the pool-return tick cannot mask the bug. A WAL table's
+        // structural ALTERs route through the sequencer and never reach its async queue
+        // (publishAsyncWriterCommand rejects them), so a non-structural SET PARAM command stands
+        // in for the storage policy commands that genuinely land there.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tbl (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO tbl VALUES ('2022-02-24T00:00:00.000000Z', 1)");
+            drainWalQueue();
+
+            // Queue a second WAL transaction but do not apply it through the pool yet.
+            execute("INSERT INTO tbl VALUES ('2022-02-25T00:00:00.000000Z', 2)");
+
+            TableToken token = engine.verifyTableName("tbl");
+            Assert.assertTrue(token.isWal());
+            try (TableWriter writer = getWriter(token)) {
+                final int newMaxUncommittedRows = writer.getMetadata().getMaxUncommittedRows() + 12_345;
+                // Publish a non-structural SET PARAM command to the held writer's queue without
+                // ticking it, mimicking a command published while the apply loop owns the writer.
+                AlterOperationBuilder builder = new AlterOperationBuilder();
+                builder.ofSetParamUncommittedRows(0, token, token.getTableId(), newMaxUncommittedRows);
+                AlterOperation alterOp = builder.build();
+                alterOp.withSecurityContext(AllowAllSecurityContext.INSTANCE);
+                writer.publishAsyncWriterCommand(alterOp);
+                Assert.assertNotEquals(newMaxUncommittedRows, writer.getMetadata().getMaxUncommittedRows());
+
+                // Apply the pending WAL transaction on the held writer, then tick -- the same
+                // sequence ApplyWal2TableJob performs after its transaction-cursor loop.
+                final long seqTxn = writer.getAppliedSeqTxn() + 1;
+                try (TransactionLogCursor cursor = engine.getTableSequencerAPI().getCursor(token, writer.getAppliedSeqTxn())) {
+                    writer.readWalTxnDetails(cursor);
+                }
+                final WalTxnDetails details = writer.getWalTnxDetails();
+                final int walId = details.getWalId(seqTxn);
+                final int segmentId = details.getSegmentId(seqTxn);
+                try (Path walPath = new Path()) {
+                    walPath.of(configuration.getDbRoot()).concat(token).slash()
+                            .putAscii(WalUtils.WAL_NAME_BASE).put(walId).slash().put(segmentId);
+                    writer.commitWalInsertTransactions(walPath, seqTxn, TableWriterPressureControl.EMPTY, 0);
+                }
+                writer.tick();
+
+                // The tick drained the queued SET PARAM command.
+                Assert.assertEquals(newMaxUncommittedRows, writer.getMetadata().getMaxUncommittedRows());
+                // The WAL transaction itself was applied.
+                Assert.assertEquals(seqTxn, writer.getAppliedSeqTxn());
+            }
+        });
+    }
+
+    @Test
+    public void testWalApplyTickIsolatesFailingAsyncCommand() throws Exception {
+        // A drained async command that fails during apply must not abort the WAL commit or distress
+        // the writer: processAsyncWriterCommand catches the failure per-command and reports it on the
+        // command's correlation channel, then calls sequence.done() in finally. This guards against a
+        // regression that lets such a failure escape tick() into ApplyWal2TableJob, which would
+        // suspend the table. The command is a non-structural DROP PARTITION for a partition that does
+        // not exist, so applyDropPartition throws a CairoException.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tbl (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO tbl VALUES ('2022-02-24T00:00:00.000000Z', 1)");
+            drainWalQueue();
+
+            // Queue a second WAL transaction but do not apply it through the pool yet.
+            execute("INSERT INTO tbl VALUES ('2022-02-25T00:00:00.000000Z', 2)");
+
+            TableToken token = engine.verifyTableName("tbl");
+            Assert.assertTrue(token.isWal());
+            try (TableWriter writer = getWriter(token)) {
+                final int partitionCountBefore = writer.getPartitionCount();
+                // A partition timestamp far past every existing partition: removePartition cannot
+                // find it, so the DROP PARTITION command fails when drained.
+                final long missingPartitionTs = writer.getTxWriter().getPartitionTimestampByIndex(0) + 100_000L * Micros.DAY_MICROS;
+                AlterOperationBuilder builder = new AlterOperationBuilder();
+                builder.ofDropPartition(0, token, token.getTableId());
+                builder.addPartitionToList(missingPartitionTs, 0);
+                AlterOperation alterOp = builder.build();
+                alterOp.withSecurityContext(AllowAllSecurityContext.INSTANCE);
+                writer.publishAsyncWriterCommand(alterOp);
+
+                // Apply the pending WAL transaction on the held writer, then tick -- the same
+                // sequence ApplyWal2TableJob performs after its transaction-cursor loop. The tick
+                // drains the failing command, whose error must stay contained.
+                final long seqTxn = writer.getAppliedSeqTxn() + 1;
+                try (TransactionLogCursor cursor = engine.getTableSequencerAPI().getCursor(token, writer.getAppliedSeqTxn())) {
+                    writer.readWalTxnDetails(cursor);
+                }
+                final WalTxnDetails details = writer.getWalTnxDetails();
+                final int walId = details.getWalId(seqTxn);
+                final int segmentId = details.getSegmentId(seqTxn);
+                try (Path walPath = new Path()) {
+                    walPath.of(configuration.getDbRoot()).concat(token).slash()
+                            .putAscii(WalUtils.WAL_NAME_BASE).put(walId).slash().put(segmentId);
+                    writer.commitWalInsertTransactions(walPath, seqTxn, TableWriterPressureControl.EMPTY, 0);
+                }
+                writer.tick();
+
+                // The WAL transaction was applied despite the failing command...
+                Assert.assertEquals(seqTxn, writer.getAppliedSeqTxn());
+                // ...the writer is not distressed...
+                Assert.assertFalse(writer.isDistressed());
+                // ...and no partition was removed (the failed DROP left the table unchanged).
+                Assert.assertEquals(partitionCountBefore + 1, writer.getPartitionCount());
+            }
+        });
+    }
+
+    @Test
+    public void testWalStructuralAsyncCommandRejectedAtPublish() throws Exception {
+        // A WAL table's structural ALTERs route through the sequencer and must never reach its
+        // async command queue: the WAL apply job drains that queue via tick() after each batch,
+        // so a structural command slipping in would mutate the writer's metadata out of band with
+        // the sequencer and corrupt subsequent WAL transactions. publishAsyncWriterCommand()
+        // rejects such a command up front, before it lands on the queue, so the guard holds in
+        // production builds where the consumer-side assertion is disabled.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tbl (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            TableToken token = engine.verifyTableName("tbl");
+            Assert.assertTrue(token.isWal());
+
+            try (TableWriter writer = getWriter(token)) {
+                AlterOperationBuilder builder = new AlterOperationBuilder();
+                builder.ofAddColumn(0, token, token.getTableId())
+                        .ofAddColumn("y", 0, ColumnType.INT, 0, false, IndexType.NONE, 0);
+                AlterOperation alterOp = builder.build();
+                alterOp.withSecurityContext(AllowAllSecurityContext.INSTANCE);
+                Assert.assertTrue(alterOp.isStructural());
+
+                try {
+                    writer.publishAsyncWriterCommand(alterOp);
+                    Assert.fail("expected structural command to be rejected");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(),
+                            "structural command must not reach a WAL table's async command queue [table=tbl");
+                }
+
+                // The command never landed on the queue, so a tick() applies nothing.
+                writer.tick();
+                Assert.assertEquals(2, writer.getMetadata().getColumnCount());
+            }
+        });
+    }
+
+    @Test
     public void testIncorrectTodoCode() throws Exception {
         assertMemoryLeak(() -> {
             CreateTableTestUtils.createAllTable(engine, PartitionBy.NONE, ColumnType.TIMESTAMP_MICRO);
@@ -2031,6 +2413,77 @@ public class TableWriterTest extends AbstractCairoTest {
                 Assert.assertEquals(0, reader.size());
             }
         }
+    }
+
+    @Test
+    public void testMalformedDirectUtf8IsRejected() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (s STRING)");
+
+            final long ptr = Unsafe.malloc(2, MemoryTag.NATIVE_DEFAULT);
+            try {
+                Unsafe.putByte(ptr, (byte) '1');
+                Unsafe.putByte(ptr + 1, (byte) 0xC3);
+
+                try (TableWriter writer = getWriter("x")) {
+                    TableWriter.Row row = writer.newRow();
+                    try {
+                        row.putStrUtf8(0, new DirectUtf8String().of(ptr, ptr + 2));
+                        Assert.fail("expected the malformed value to be rejected");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "invalid UTF8 in value for");
+                    }
+                    row.cancel();
+
+                    // the writer stays usable, and the rejected value left no trace
+                    row = writer.newRow();
+                    row.putStr(0, "ok");
+                    row.append();
+                    writer.commit();
+                }
+            } finally {
+                Unsafe.free(ptr, 2, MemoryTag.NATIVE_DEFAULT);
+            }
+
+            assertQuery("SELECT s FROM x")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s
+                            ok
+                            """);
+        });
+    }
+
+    @Test
+    public void testMalformedUtf8IsRejected() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (s STRING)");
+
+            try (TableWriter writer = getWriter("x")) {
+                TableWriter.Row row = writer.newRow();
+                try {
+                    row.putStrUtf8(0, new Utf8String(new byte[]{'1', (byte) 0xC3}, false));
+                    Assert.fail("expected the malformed value to be rejected");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "invalid UTF8 in value for");
+                }
+                row.cancel();
+
+                row = writer.newRow();
+                row.putStr(0, "ok");
+                row.append();
+                writer.commit();
+            }
+
+            assertQuery("SELECT s FROM x")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s
+                            ok
+                            """);
+        });
     }
 
     @Test
@@ -2621,6 +3074,30 @@ public class TableWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRollbackKeepsNoPartitionMoves() throws Exception {
+        // Every rollback rescans the table directory, which finds the .attachable below each time; only the scan
+        // at writer open acts on what it finds, so the rescan must not keep it.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t VALUES ('2024-01-02T00:00:00.000000Z', 1)");
+            final TableToken token = engine.verifyTableName("t");
+            java.nio.file.Files.createDirectories(
+                    java.nio.file.Path.of(configuration.getDbRoot(), token.getDirName(), "2024-01-01" + configuration.getAttachPartitionSuffix())
+            );
+            final long ts = MicrosTimestampDriver.floor("2024-01-02T01:00:00.000000Z");
+            try (TableWriter writer = getWriter(token)) {
+                for (int i = 0; i < 10; i++) {
+                    TableWriter.Row row = writer.newRow(ts);
+                    row.putLong(1, i);
+                    row.append();
+                    writer.rollback();
+                }
+                Assert.assertEquals(0, writer.getPartitionMovesFoundCount());
+            }
+        });
+    }
+
+    @Test
     public void testRollbackNonPartitioned() {
         final int N = 20000;
         create(FF, PartitionBy.NONE, N);
@@ -2686,6 +3163,85 @@ public class TableWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRollbackRestoresColumnVersionWhenTxnCommitFails() throws Exception {
+        // An O3 commit into a partition that predates column c changes _cv. When the _cv commit lands
+        // and the _txn commit fails, rollback() must restore the _cv the committed _txn references:
+        // otherwise a new reader waits for a _cv version that never comes.
+        final TxnExtendFailingFacade ff = new TxnExtendFailingFacade("nt");
+        // one O3 row into 2024-01-01 and one row into each of 300 new partitions: the partition table
+        // outgrows the first 4 KB of the _txn file, so the _txn commit extends the file, see
+        // TxnExtendFailingFacade
+        final String o3Insert = """
+                INSERT INTO nt
+                SELECT * FROM (SELECT 5 v, '2024-01-01T00:30:00.000000Z'::TIMESTAMP ts, 50 c)
+                UNION ALL
+                SELECT (1000 + x)::INT, '2024-01-02T00:00:00.000000Z'::TIMESTAMP + x * 86_400_000_000L, 1 FROM long_sequence(300)""";
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE nt (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO nt VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-01T01:00:00.000000Z'), (3, '2024-01-02T00:00:00.000000Z')");
+            execute("ALTER TABLE nt ADD COLUMN c INT");
+            execute("INSERT INTO nt VALUES (4, '2024-01-02T01:00:00.000000Z', 40)");
+            final long columnVersionBefore;
+            final long txnBefore;
+            try (TableReader reader = getReader("nt")) {
+                columnVersionBefore = reader.getTxFile().getColumnVersion();
+                txnBefore = reader.getTxn();
+            }
+            final String rowsBefore = """
+                    v\tts\tc
+                    1\t2024-01-01T00:00:00.000000Z\tnull
+                    2\t2024-01-01T01:00:00.000000Z\tnull
+                    3\t2024-01-02T00:00:00.000000Z\tnull
+                    4\t2024-01-02T01:00:00.000000Z\t40
+                    """;
+
+            ff.isArmed.set(true);
+            assertExceptionNoLeakCheck(o3Insert, -1, "No space left");
+            Assert.assertFalse(ff.isArmed.get());
+            // checked before a reader opens: a reader waits for _cv to match _txn
+            Assert.assertEquals(columnVersionBefore, readColumnVersionFileVersion("nt"));
+
+            engine.releaseInactive();
+            try (TableReader reader = getReader("nt")) {
+                Assert.assertEquals(txnBefore, reader.getTxn());
+                Assert.assertEquals(columnVersionBefore, reader.getTxFile().getColumnVersion());
+                Assert.assertEquals(columnVersionBefore, reader.getColumnVersionReader().getVersion());
+            }
+            assertQuery("SELECT v, ts, c FROM nt")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns(rowsBefore);
+
+            execute(o3Insert);
+            try (TableReader reader = getReader("nt")) {
+                Assert.assertEquals(txnBefore + 1, reader.getTxn());
+                // the commit that failed before changes _cv
+                Assert.assertTrue(reader.getTxFile().getColumnVersion() > columnVersionBefore);
+            }
+            assertQuery("SELECT v, ts, c FROM nt WHERE ts < '2024-01-03'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            v\tts\tc
+                            1\t2024-01-01T00:00:00.000000Z\tnull
+                            5\t2024-01-01T00:30:00.000000Z\t50
+                            2\t2024-01-01T01:00:00.000000Z\tnull
+                            3\t2024-01-02T00:00:00.000000Z\tnull
+                            4\t2024-01-02T01:00:00.000000Z\t40
+                            """);
+            assertQuery("SELECT count(), min(v), max(v), sum(c) FROM nt WHERE ts >= '2024-01-03'")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("""
+                            count\tmin\tmax\tsum
+                            300\t1001\t1300\t300
+                            """);
+        });
+    }
+
+    @Test
     public void testSetAppendPositionFailureBin2() throws Exception {
         testSetAppendPositionFailure();
     }
@@ -2698,16 +3254,22 @@ public class TableWriterTest extends AbstractCairoTest {
             TableToken token = engine.getTableTokenIfExists("product");
             engine.releaseAllWriters();
             engine.getTableSequencerAPI().releaseAll();
+            // Two whole structural records, which the open keeps, for changes the sequencer never saved.
             try (Path path = new Path(); MemoryCMARW mem = Vm.getCMARWInstance()) {
                 path.of(configuration.getDbRoot()).concat(token.getDirName()).concat(SEQ_DIR);
                 openSmallFile(FF, path, path.size(), mem, TXNLOG_FILE_NAME, MemoryTag.MMAP_TX_LOG);
                 mem.putLong(TableTransactionLogFile.MAX_TXN_OFFSET_64, 2);
                 mem.jumpTo(TableTransactionLogFile.HEADER_SIZE);
-                mem.putLong(TableTransactionLogFile.HEADER_SIZE + TableTransactionLogV1.RECORD_SIZE + TableTransactionLogFile.TX_LOG_STRUCTURE_VERSION_OFFSET, 2);
+                for (int structureVersion = 1; structureVersion <= 2; structureVersion++) {
+                    mem.putLong(structureVersion);
+                    mem.putInt(TableTransactionLogFile.STRUCTURAL_CHANGE_WAL_ID);
+                    mem.putInt(-1);
+                    mem.putInt(-1);
+                    mem.putLong(1_759_000_000_000_000L + structureVersion);
+                }
                 mem.sync(false);
-                mem.setTruncateSize(TableTransactionLogFile.HEADER_SIZE + TableTransactionLogV1.RECORD_SIZE + TableTransactionLogFile.TX_LOG_STRUCTURE_VERSION_OFFSET + Long.BYTES);
             }
-            assertException("alter table " + PRODUCT + " add column abc INT;", 0, "possible corruption in transaction metadata [table=product~1, offset=24, newVersion=1]");
+            assertException("alter table " + PRODUCT + " add column abc INT;", 12, "expected to read table structure changes but there is none saved in the sequencer");
         });
     }
 
@@ -2723,6 +3285,51 @@ public class TableWriterTest extends AbstractCairoTest {
 
             try (TableWriter writer = newOffPoolWriter(configuration, PRODUCT)) {
                 Assert.assertEquals(0, writer.size());
+            }
+        });
+    }
+
+    @Test
+    public void testSkipDeltaDir() throws Exception {
+        assertMemoryLeak(() -> {
+            final String partitionName = "2013-03-04";
+            create(FF, PartitionBy.DAY, 10);
+            try (TableWriter writer = newOffPoolWriter(configuration, PRODUCT)) {
+                writer.newRow(timestampDriver.parseFloorLiteral(partitionName)).append();
+                writer.commit();
+            }
+
+            try (Path path = new Path()) {
+                path.of(configuration.getDbRoot()).concat(PRODUCT_FS).concat(partitionName).concat(TableUtils.DELTA_DIR_NAME).slash$();
+                Assert.assertEquals(0, FF.mkdirs(path, configuration.getMkDirMode()));
+                Assert.assertTrue(FF.touch(path.concat(TableUtils.DELTA_CATALOG_FILE_NAME).$()));
+
+                // Diagnose invalid table-root directories and purge unattached partitions while preserving partition Delta state.
+                path.of(configuration.getDbRoot()).concat(PRODUCT_FS).concat("_delta.tmp").slash$();
+                Assert.assertEquals(0, FF.mkdirs(path, configuration.getMkDirMode()));
+                path.of(configuration.getDbRoot()).concat(PRODUCT_FS).concat("1991-01-01.123").slash$();
+                Assert.assertEquals(0, FF.mkdirs(path, configuration.getMkDirMode()));
+
+                final LogCapture capture = new LogCapture();
+                capture.start();
+                try {
+                    try (TableWriter writer = newOffPoolWriter(configuration, PRODUCT)) {
+                        Assert.assertEquals(1, writer.size());
+                    }
+
+                    path.of(configuration.getDbRoot()).concat(PRODUCT_FS).concat(partitionName).concat(TableUtils.DELTA_DIR_NAME).concat(TableUtils.DELTA_CATALOG_FILE_NAME).$();
+                    Assert.assertTrue(FF.exists(path.$()));
+                    path.of(configuration.getDbRoot()).concat(PRODUCT_FS).concat("1991-01-01.123").$();
+                    Assert.assertFalse(FF.exists(path.$()));
+
+                    LOG.advisory().$("delta directory purge complete").$();
+                    capture.waitFor("delta directory purge complete");
+                    path.of(configuration.getDbRoot()).concat(PRODUCT_FS).concat("_delta.tmp").$();
+                    capture.assertLogged("invalid partition directory inside table folder: " + path);
+                    capture.assertOnlyOnce("invalid partition directory inside table folder:");
+                } finally {
+                    capture.stop();
+                }
             }
         });
     }
@@ -2811,169 +3418,6 @@ public class TableWriterTest extends AbstractCairoTest {
 
                 path.of(configuration.getDbRoot()).concat(PRODUCT).concat(WalUtils.SEQ_DIR_DEPRECATED).slash$();
                 Assert.assertTrue(ff.exists(path.$()));
-            }
-        });
-    }
-
-    @Test
-    public void testSwitchNativePartitionWithParquetActivePartition() throws Exception {
-        assertMemoryLeak(() -> {
-            int N = 10000;
-            create(FF, PartitionBy.DAY, N);
-
-            Rnd rnd = new Rnd();
-            long ts = timestampDriver.parseFloorLiteral("2013-03-04T00:00:00.000Z");
-            long interval = 60000L * 1000L;
-
-            try (TableWriter writer = newOffPoolWriter(configuration, PRODUCT)) {
-                populateProducts(writer, rnd, ts, N, interval);
-                writer.commit();
-            }
-
-            // Find the last (active) partition timestamp
-            long activePartitionTimestamp;
-            try (TableWriter writer = newOffPoolWriter(configuration, PRODUCT)) {
-                activePartitionTimestamp = writer.getTxWriter().getMaxTimestamp();
-
-                // switchNativePartitionWithParquet on the active partition should return SWITCH_SKIPPED
-                // without throwing an exception
-                Assert.assertEquals(TableWriter.SWITCH_SKIPPED, writer.switchNativePartitionWithParquet(activePartitionTimestamp, -1));
-
-                // Partition should remain native (not converted)
-                TxWriter txWriter = writer.getTxWriter();
-                int partitionIndex = txWriter.getPartitionIndex(
-                        txWriter.getLogicalPartitionTimestamp(activePartitionTimestamp)
-                );
-                Assert.assertFalse("Active partition should not be converted to parquet",
-                        txWriter.isPartitionParquet(partitionIndex));
-            }
-        });
-    }
-
-    @Test
-    public void testSwitchNativePartitionWithParquetLinksPmSidecar() throws Exception {
-        assertMemoryLeak(() -> {
-            int N = 10000;
-            create(FF, PartitionBy.DAY, N);
-
-            Rnd rnd = new Rnd();
-            long ts = timestampDriver.parseFloorLiteral("2013-03-04T00:00:00.000Z");
-            long interval = 60000L * 1000L;
-
-            try (TableWriter writer = newOffPoolWriter(configuration, PRODUCT)) {
-                populateProducts(writer, rnd, ts, N, interval);
-                writer.commit();
-            }
-
-            final TableToken token;
-            try (TableWriter writer = newOffPoolWriter(configuration, PRODUCT)) {
-                token = writer.getTableToken();
-                TxWriter tx = writer.getTxWriter();
-
-                long partitionTs = tx.getPartitionTimestampByIndex(0);
-                int partitionIndex = tx.getPartitionIndex(partitionTs);
-                long partitionNameTxn = tx.getPartitionNameTxn(partitionIndex);
-
-                // Stamp data.parquet and _pm stubs into the non-active partition dir.
-                // switchNativePartitionWithParquet only checks existence and hard-links,
-                // so empty stubs exercise the code path without needing a real encode.
-                try (Path p = new Path()) {
-                    p.of(configuration.getDbRoot()).concat(token);
-                    TableUtils.setPathForParquetPartition(p, timestampType, PartitionBy.DAY, partitionTs, partitionNameTxn);
-                    Assert.assertTrue("failed to touch data.parquet", FF.touch(p.$()));
-
-                    p.of(configuration.getDbRoot()).concat(token);
-                    TableUtils.setPathForParquetPartitionMetadata(p, timestampType, PartitionBy.DAY, partitionTs, partitionNameTxn);
-                    Assert.assertTrue("failed to touch _pm", FF.touch(p.$()));
-                }
-
-                // Bump writer.txn past partition.nameTxn so the switch creates a
-                // distinct destination dir.
-                populateRow(writer, rnd, tx.getMaxTimestamp(), timestampDriver.fromMicros(interval));
-                writer.commit();
-
-                // Mark the partition as parquet-generated so the switch passes the
-                // isPartitionParquetGenerated guard.
-                tx.setPartitionParquetGenerated(partitionIndex, true);
-
-                int rc = writer.switchNativePartitionWithParquet(partitionTs, 0L);
-                Assert.assertEquals(TableWriter.SWITCH_OK, rc);
-            }
-
-            try (TableReader reader = engine.getReader(token)) {
-                long partitionTs = reader.getTxFile().getPartitionTimestampByIndex(0);
-                long newNameTxn = reader.getTxFile().getPartitionNameTxn(0);
-                try (Path p = new Path()) {
-                    p.of(configuration.getDbRoot()).concat(token);
-                    TableUtils.setPathForParquetPartitionMetadata(p, timestampType, PartitionBy.DAY, partitionTs, newNameTxn);
-                    Assert.assertTrue("_pm must survive switchNativePartitionWithParquet", FF.exists(p.$()));
-                }
-            }
-        });
-    }
-
-    @Test
-    public void testSwitchNativePartitionWithParquetMissingPmDoesNotOrphanNewDir() throws Exception {
-        assertMemoryLeak(() -> {
-            int N = 10000;
-            create(FF, PartitionBy.DAY, N);
-
-            Rnd rnd = new Rnd();
-            long ts = timestampDriver.parseFloorLiteral("2013-03-04T00:00:00.000Z");
-            long interval = 60000L * 1000L;
-
-            try (TableWriter writer = newOffPoolWriter(configuration, PRODUCT)) {
-                populateProducts(writer, rnd, ts, N, interval);
-                writer.commit();
-            }
-
-            final TableToken token;
-            long partitionTs;
-            long destTxn;
-            try (TableWriter writer = newOffPoolWriter(configuration, PRODUCT)) {
-                token = writer.getTableToken();
-                TxWriter tx = writer.getTxWriter();
-
-                partitionTs = tx.getPartitionTimestampByIndex(0);
-                int partitionIndex = tx.getPartitionIndex(partitionTs);
-                long partitionNameTxn = tx.getPartitionNameTxn(partitionIndex);
-
-                // Stamp data.parquet but NOT _pm in the source partition dir to
-                // simulate a partition predating Mig940 or one whose _pm was
-                // manually removed. The switch must abort and leave nothing on
-                // disk for the destination version.
-                try (Path p = new Path()) {
-                    p.of(configuration.getDbRoot()).concat(token);
-                    TableUtils.setPathForParquetPartition(p, timestampType, PartitionBy.DAY, partitionTs, partitionNameTxn);
-                    Assert.assertTrue("failed to touch data.parquet", FF.touch(p.$()));
-                }
-
-                // Bump writer.txn past partition.nameTxn so the switch creates
-                // a distinct destination dir.
-                populateRow(writer, rnd, tx.getMaxTimestamp(), timestampDriver.fromMicros(interval));
-                writer.commit();
-
-                // Mark the partition as parquet-generated so the switch passes
-                // the isPartitionParquetGenerated guard and reaches the _pm
-                // existence check.
-                tx.setPartitionParquetGenerated(partitionIndex, true);
-
-                destTxn = writer.getTxn();
-                int rc = writer.switchNativePartitionWithParquet(partitionTs, 0L);
-                Assert.assertEquals(TableWriter.SWITCH_NO_PARQUET, rc);
-            }
-
-            // The switch must clean up the destination dir it created before
-            // it discovered _pm was missing. Otherwise the hard-linked
-            // data.parquet remains on disk in a directory _txn never
-            // references.
-            try (Path p = new Path()) {
-                p.of(configuration.getDbRoot()).concat(token);
-                TableUtils.setPathForNativePartition(p, timestampType, PartitionBy.DAY, partitionTs, destTxn);
-                Assert.assertFalse(
-                        "orphan partition dir [path=" + p + "]",
-                        FF.exists(p.$())
-                );
             }
         });
     }
@@ -3100,6 +3544,42 @@ public class TableWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTornTxnLogTailIsDroppedOnOpen() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table product (ts TIMESTAMP, i INT) timestamp(ts) partition by day wal;");
+            drainWalQueue();
+            TableToken token = engine.getTableTokenIfExists("product");
+            engine.releaseAllWriters();
+            engine.getTableSequencerAPI().releaseAll();
+            // The header publishes two txns whose records never reached the disk: record 1 is zeros, record 2
+            // holds only its structure version and the file ends inside it.
+            try (Path path = new Path(); MemoryCMARW mem = Vm.getCMARWInstance()) {
+                path.of(configuration.getDbRoot()).concat(token.getDirName()).concat(SEQ_DIR);
+                openSmallFile(FF, path, path.size(), mem, TXNLOG_FILE_NAME, MemoryTag.MMAP_TX_LOG);
+                mem.putLong(TableTransactionLogFile.MAX_TXN_OFFSET_64, 2);
+                mem.jumpTo(TableTransactionLogFile.HEADER_SIZE);
+                mem.putLong(TableTransactionLogFile.HEADER_SIZE + TableTransactionLogV1.RECORD_SIZE + TableTransactionLogFile.TX_LOG_STRUCTURE_VERSION_OFFSET, 2);
+                mem.sync(false);
+                mem.setTruncateSize(TableTransactionLogFile.HEADER_SIZE + TableTransactionLogV1.RECORD_SIZE + TableTransactionLogFile.TX_LOG_STRUCTURE_VERSION_OFFSET + Long.BYTES);
+            }
+            // The open drops the torn tail, so the ALTER and the insert take txns 1 and 2.
+            execute("alter table product add column abc INT");
+            execute("insert into product values ('2024-01-01T00:00:00.000000Z', 1, 2)");
+            drainWalQueue();
+            Assert.assertEquals(2, engine.getTableSequencerAPI().lastTxn(token));
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+            assertQuery("SELECT * FROM product")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\ti\tabc
+                            2024-01-01T00:00:00.000000Z\t1\t2
+                            """);
+        });
+    }
+
+    @Test
     public void testTruncateMidO3Transaction() {
         testTruncate(TableWriterTest::danglingO3TransactionModifier);
     }
@@ -3202,21 +3682,29 @@ public class TableWriterTest extends AbstractCairoTest {
             writer.newRow(timestampDriver.fromHours(1) + 1).append();
             writer.commit();
         }
-        assertSql(replaceTimestampSuffix("""
-                ts
-                1970-01-01T00:00:00.000001Z
-                1970-01-01T01:00:00.000001Z
-                """, ColumnType.nameOf(timestampType)), "tango");
+        assertQuery("tango")
+                .noLeakCheck()
+                .expectSize()
+                .timestamp("ts")
+                .returns(replaceTimestampSuffix("""
+                        ts
+                        1970-01-01T00:00:00.000001Z
+                        1970-01-01T01:00:00.000001Z
+                        """, ColumnType.nameOf(timestampType)));
         try (TableWriter writer = newOffPoolWriter(configuration, tango)) {
             writer.newRow(timestampDriver.fromHours(2) + 1).append();
             writer.enforceTtl();
             writer.commit();
         }
-        assertSql(replaceTimestampSuffix("""
-                ts
-                1970-01-01T01:00:00.000001Z
-                1970-01-01T02:00:00.000001Z
-                """, ColumnType.nameOf(timestampType)), "tango");
+        assertQuery("tango")
+                .noLeakCheck()
+                .expectSize()
+                .timestamp("ts")
+                .returns(replaceTimestampSuffix("""
+                        ts
+                        1970-01-01T01:00:00.000001Z
+                        1970-01-01T02:00:00.000001Z
+                        """, ColumnType.nameOf(timestampType)));
     }
 
     @Test
@@ -3252,6 +3740,55 @@ public class TableWriterTest extends AbstractCairoTest {
                 TestUtils.assertEquals(something, r.getStrA(0));
                 TestUtils.assertEquals(boring, r.getSymA(1));
             }
+        }
+    }
+
+    @Test
+    public void testWriterOpenRejectsColumnVersionTwoAheadOfTxn() throws Exception {
+        // _cv one version ahead of _txn is an aborted column version change the writer rolls back;
+        // two versions ahead cannot come from one failed transaction: neither area of _cv holds the
+        // version _txn names, and the previous _txn record of a new table is not verified
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE nt (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO nt VALUES (1, '2024-01-01T00:00:00.000000Z')");
+            final long txnColumnVersion;
+            final long partitionTimestamp;
+            try (TableReader reader = getReader("nt")) {
+                txnColumnVersion = reader.getTxFile().getColumnVersion();
+                partitionTimestamp = reader.getPartitionTimestampByIndex(0);
+            }
+            engine.releaseAllReaders();
+            engine.releaseAllWriters();
+            try (Path path = new Path()) {
+                path.of(configuration.getDbRoot()).concat(engine.verifyTableName("nt")).concat(TableUtils.COLUMN_VERSION_FILE_NAME);
+                try (ColumnVersionWriter columnVersionWriter = new ColumnVersionWriter(configuration, path.$(), true)) {
+                    columnVersionWriter.upsertColumnTop(partitionTimestamp, 0, 1);
+                    columnVersionWriter.commit();
+                    columnVersionWriter.upsertColumnTop(partitionTimestamp, 0, 2);
+                    columnVersionWriter.commit();
+                }
+            }
+            try (TableWriter ignore = getWriter("nt")) {
+                Assert.fail("the writer must not open");
+            } catch (CairoException e) {
+                TestUtils.assertContains(
+                        e.getFlyweightMessage(),
+                        "_cv cannot serve the column version _txn names; refusing to write from the previous transaction: "
+                                + "the previous _txn record is not verified"
+                );
+                TestUtils.assertContains(
+                        e.getFlyweightMessage(),
+                        ", columnVersion=" + txnColumnVersion + ", cvVersion=" + (txnColumnVersion + 2) + ']'
+                );
+            }
+        });
+    }
+
+    private static long readColumnVersionFileVersion(String tableName) {
+        try (ColumnVersionReader columnVersionReader = new ColumnVersionReader(); Path path = new Path()) {
+            path.of(configuration.getDbRoot()).concat(engine.verifyTableName(tableName)).concat(TableUtils.COLUMN_VERSION_FILE_NAME);
+            columnVersionReader.ofRO(configuration.getFilesFacade(), path.$());
+            return columnVersionReader.readUnsafe();
         }
     }
 
@@ -3513,7 +4050,7 @@ public class TableWriterTest extends AbstractCairoTest {
     private int getDirCount() {
         AtomicInteger count = new AtomicInteger();
         try (Path path = new Path()) {
-            FF.iterateDir(path.of(root).concat(PRODUCT_FS).$(), (pUtf8NameZ, type) -> {
+            FF.iterateDir(path.of(root).concat(PRODUCT_FS).$(), (_, type) -> {
                 if (type == Files.DT_DIR) {
                     count.incrementAndGet();
                 }
@@ -4116,7 +4653,7 @@ public class TableWriterTest extends AbstractCairoTest {
 
             engine.releaseInactive();
             try (ColumnPurgeJob purgeJob = new ColumnPurgeJob(engine)) {
-                purgeJob.run(0);
+                purgeJob.run();
             }
 
             try (Path path = new Path()) {
@@ -4178,6 +4715,12 @@ public class TableWriterTest extends AbstractCairoTest {
 
             final FilesFacadeImpl ff = new FilesFacadeImpl() {
                 long fd = -1;
+
+                @Override
+                public boolean allocate(long fd, long allocatedSize, long size) {
+                    // route ranged growth through the allocate(fd, size) hook below
+                    return allocate(fd, size);
+                }
 
                 @Override
                 public boolean allocate(long fd, long size) {

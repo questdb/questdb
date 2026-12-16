@@ -39,12 +39,15 @@ import io.questdb.griffin.engine.functions.decimal.Decimal256Function;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 import io.questdb.std.str.StringSink;
 
 public class CastFloatToDecimalFunctionFactory implements FunctionFactory {
+
     @Override
     public String getSignature() {
         return "cast(Fξ)";
@@ -53,12 +56,13 @@ public class CastFloatToDecimalFunctionFactory implements FunctionFactory {
     @Override
     public Function newInstance(
             int position,
-            ObjList<Function> args,
-            IntList argPositions,
+            @Transient ObjList<Function> args,
+            @Transient IntList argPositions,
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
         final int targetType = args.getQuick(1).getType();
+        Misc.free(args.getQuick(1));
         return switch (ColumnType.tagOf(targetType)) {
             case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64 ->
                     new Func64(args.getQuick(0), targetType, argPositions.getQuick(0));
@@ -89,7 +93,7 @@ public class CastFloatToDecimalFunctionFactory implements FunctionFactory {
 
         @Override
         public void getDecimal128(Record rec, Decimal128 decimal) {
-            float f = this.arg.getFloat(rec);
+            float f = arg.getFloat(rec);
             if (Numbers.isNull(f)) {
                 decimal.ofRawNull();
                 return;
@@ -136,7 +140,7 @@ public class CastFloatToDecimalFunctionFactory implements FunctionFactory {
 
         @Override
         public void getDecimal256(Record rec, Decimal256 decimal) {
-            float f = this.arg.getFloat(rec);
+            float f = arg.getFloat(rec);
             if (Numbers.isNull(f)) {
                 decimal.ofRawNull();
                 return;
@@ -169,7 +173,7 @@ public class CastFloatToDecimalFunctionFactory implements FunctionFactory {
         }
 
         protected boolean cast(Record rec) {
-            float f = this.arg.getFloat(rec);
+            float f = arg.getFloat(rec);
             if (Numbers.isNull(f)) {
                 return false;
             }

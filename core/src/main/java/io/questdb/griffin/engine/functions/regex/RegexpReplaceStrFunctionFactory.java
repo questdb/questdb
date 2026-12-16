@@ -37,6 +37,7 @@ import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.NotNull;
 
@@ -104,6 +105,20 @@ public class RegexpReplaceStrFunctionFactory implements FunctionFactory {
             this.replacement = replacement;
             this.maxLength = maxLength;
             this.functionPos = functionPos;
+        }
+
+        @Override
+        public void close() {
+            UnaryFunction.super.close();
+            Misc.free(pattern);
+            Misc.free(replacement);
+        }
+
+        @Override
+        public void cursorClosed() {
+            UnaryFunction.super.cursorClosed();
+            pattern.cursorClosed();
+            replacement.cursorClosed();
         }
 
         @Override

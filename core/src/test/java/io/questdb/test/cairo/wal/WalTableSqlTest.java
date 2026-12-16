@@ -28,6 +28,9 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.NanosTimestampDriver;
+import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.SymbolCountProvider;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
@@ -54,22 +57,29 @@ import io.questdb.mp.Job;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.std.datetime.nanotime.Nanos;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.Overrides;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Comparator;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -80,6 +90,9 @@ import static io.questdb.cairo.wal.WalUtils.SEQ_DIR;
 
 @SuppressWarnings({"SameParameterValue", "resource"})
 public class WalTableSqlTest extends AbstractCairoTest {
+    private static final boolean[] LARGE_VARCHAR_MERGE_APPEND = {false, false, true};
+    private static final String[] LARGE_VARCHAR_MODES = {"BYPASS WAL", "WAL", "WAL"};
+    private static final int LARGE_VARCHAR_16M = 1 << 24;
 
     @BeforeClass
     public static void setUpStatic() throws Exception {
@@ -123,18 +136,16 @@ public class WalTableSqlTest extends AbstractCairoTest {
             execute("insert into " + tableName + " values (103, 'dfd', '2022-02-24T01', 'asdd')");
 
             drainWalQueue();
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(tableName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             x\tsym\tts\tsym2
                             101\ta1a1\t2022-02-24T01:00:00.000000Z\ta2a2
                             103\tdfd\t2022-02-24T01:00:00.000000Z\tasdd
                             102\tbbb\t2022-02-24T02:00:00.000000Z\tccc
-                            """,
-                    tableName,
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
         });
     }
 
@@ -172,19 +183,17 @@ public class WalTableSqlTest extends AbstractCairoTest {
             execute("insert into " + tableName + " values (103, 'dfd', 'str-2', '2022-02-24T02', 'asdd', 1234)");
 
             drainWalQueue();
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(tableName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             x\tsym\tstr\tts\tsym2\tnew_column
                             101\ta1a1\tstr-1\t2022-02-24T01:00:00.000000Z\ta2a2\tnull
                             101\ta1a1\tstr-1\t2022-02-24T01:00:00.000000Z\ta2a2\tnull
                             101\ta1a1\tstr-1\t2022-02-24T01:00:00.000000Z\ta2a2\tnull
                             103\tdfd\tstr-2\t2022-02-24T02:00:00.000000Z\tasdd\t1234
-                            """,
-                    tableName,
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
         });
     }
 
@@ -216,17 +225,15 @@ public class WalTableSqlTest extends AbstractCairoTest {
             execute("insert into " + tableName + " values (103, 'dfd', '2022-02-24T01', 'asdd', 1234)");
 
             drainWalQueue();
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(tableName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             x\tsym\tts\tsym2\tjjj
                             101\ta1a1\t2022-02-24T01:00:00.000000Z\ta2a2\tnull
                             103\tdfd\t2022-02-24T01:00:00.000000Z\tasdd\t1234
-                            """,
-                    tableName,
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
         });
     }
 
@@ -260,17 +267,15 @@ public class WalTableSqlTest extends AbstractCairoTest {
             execute("insert into " + tableName + " values (103, 'dfd', '2022-02-24T01', 'asdd', 1234, 'sss-value', 'var-val')");
 
             drainWalQueue();
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(tableName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             x\tsym\tts\tsym2\tjjj\tcol_str\tcol_var
                             101\ta1a1\t2022-02-24T01:00:00.000000Z\ta2a2\tnull\t\t
                             103\tdfd\t2022-02-24T01:00:00.000000Z\tasdd\t1234\tsss-value\tvar-val
-                            """,
-                    tableName,
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
         });
     }
 
@@ -301,17 +306,15 @@ public class WalTableSqlTest extends AbstractCairoTest {
             execute("insert into " + tableName + " values (103, 'dfd', '2022-02-24T01', 'asdd', 1234)");
 
             drainWalQueue();
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(tableName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             x\tsym\tts\tsym2\tjjj
                             101\ta1a1\t2022-02-24T01:00:00.000000Z\ta2a2\tnull
                             103\tdfd\t2022-02-24T01:00:00.000000Z\tasdd\t1234
-                            """,
-                    tableName,
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
         });
     }
 
@@ -334,11 +337,11 @@ public class WalTableSqlTest extends AbstractCairoTest {
             }
             drainWalQueue();
 
-            assertSql(
-                    "count\n" +
-                            (n + 1) + "\n",
-                    "select count(*) from " + tableName
-            );
+            assertQuery("select count(*) from " + tableName)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n" + (n + 1) + "\n");
         });
     }
 
@@ -368,7 +371,7 @@ public class WalTableSqlTest extends AbstractCairoTest {
 
             try (ApplyWal2TableJob walApplyJob = createWalApplyJob()) {
                 for (int i = 0; i < count; i++) {
-                    walApplyJob.run(0);
+                    walApplyJob.run();
                     engine.releaseInactive();
                     int rows = rnd.nextInt(200);
                     execute("insert into " + tableName +
@@ -380,7 +383,11 @@ public class WalTableSqlTest extends AbstractCairoTest {
             overrides.setProperty(PropertyKey.CAIRO_WAL_APPLY_TABLE_TIME_QUOTA, Micros.MINUTE_MICROS);
             drainWalQueue();
 
-            assertSql("count\n" + rowCount + "\n", "select count(*) from " + tableName);
+            assertQuery("select count(*) from " + tableName)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n" + rowCount + "\n");
         });
     }
 
@@ -429,75 +436,27 @@ public class WalTableSqlTest extends AbstractCairoTest {
             }
             drainWalQueue();
 
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(tableName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             x\tsym\tts\tsym2
                             101\ta1a1\t2022-02-24T01:00:00.000000Z\ta2a2
                             101\ta1a1\t2022-02-24T01:00:00.000000Z\ta2a2
                             101\ta1a1\t2022-02-24T01:00:00.000000Z\ta2a2
-                            """,
-                    tableName,
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
         });
     }
 
     @Test
     public void testConvertToFromWalWithLagSet() throws Exception {
-        String tableName = testName.getMethodName();
-        execute("create table " + tableName + " as (" +
-                "select x, " +
-                " timestamp_sequence('2022-02-24', 1000000L) ts " +
-                " from long_sequence(1)" +
-                ") timestamp(ts) partition by DAY WAL"
-        );
-        drainWalQueue();
+        testConvertToFromWalWithLagSet0(false);
+    }
 
-        TableToken tt = engine.verifyTableName(tableName);
-        try (TxWriter tw = new TxWriter(engine.getConfiguration().getFilesFacade(), engine.getConfiguration())) {
-            Path p = Path.getThreadLocal(engine.getConfiguration().getDbRoot()).concat(tt).concat(TXN_FILE_NAME);
-            tw.ofRW(p.$());
-            tw.setLagTxnCount(1);
-            tw.setLagRowCount(1000);
-            tw.setLagMinTimestamp(1_000_000L);
-            tw.setLagMaxTimestamp(100_000_000L);
-            tw.commit(new ObjList<>());
-        }
-
-        execute("alter table " + tableName + " set type bypass wal");
-        engine.releaseInactive();
-        engine.load();
-
-        try (TxWriter tw = new TxWriter(engine.getConfiguration().getFilesFacade(), engine.getConfiguration())) {
-            Path p = Path.getThreadLocal(engine.getConfiguration().getDbRoot()).concat(tt).concat(TXN_FILE_NAME);
-            tw.ofRW(p.$());
-            Assert.assertEquals(0, tw.getLagRowCount());
-            Assert.assertEquals(0, tw.getLagTxnCount());
-            Assert.assertEquals(Long.MAX_VALUE, tw.getLagMinTimestamp());
-            Assert.assertEquals(Long.MIN_VALUE, tw.getLagMaxTimestamp());
-            // Mess again
-
-            tw.setLagTxnCount(1);
-            tw.setLagRowCount(1000);
-            tw.setLagMinTimestamp(1_000_000L);
-            tw.setLagMaxTimestamp(100_000_000L);
-            tw.commit(new ObjList<>());
-        }
-
-        execute("alter table " + tableName + " set type wal", sqlExecutionContext);
-        engine.releaseInactive();
-        engine.load();
-
-        try (TxWriter tw = new TxWriter(engine.getConfiguration().getFilesFacade(), engine.getConfiguration())) {
-            Path p = Path.getThreadLocal(engine.getConfiguration().getDbRoot()).concat(tt).concat(TXN_FILE_NAME);
-            tw.ofRW(p.$());
-            Assert.assertEquals(0, tw.getLagRowCount());
-            Assert.assertEquals(0, tw.getLagTxnCount());
-            Assert.assertEquals(Long.MAX_VALUE, tw.getLagMinTimestamp());
-            Assert.assertEquals(Long.MIN_VALUE, tw.getLagMaxTimestamp());
-        }
+    @Test
+    public void testConvertToFromWalWithLagSetNegativeLagChecksum() throws Exception {
+        testConvertToFromWalWithLagSet0(true);
     }
 
     @Test
@@ -521,17 +480,15 @@ public class WalTableSqlTest extends AbstractCairoTest {
             execute("insert into " + tableName + "(ts, col1, col2) values('2022-02-24T01', 1, 2)");
             drainWalQueue();
 
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery("select ts, col1, col2 from " + tableName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             ts\tcol1\tcol2
                             2022-02-24T00:00:00.000000Z\tnull\tnull
                             2022-02-24T01:00:00.000000Z\t1\t2
-                            """,
-                    "select ts, col1, col2 from " + tableName,
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
 
             execute("alter table " + tableName + " set type bypass wal");
             engine.releaseInactive();
@@ -541,18 +498,16 @@ public class WalTableSqlTest extends AbstractCairoTest {
             execute("alter table " + tableName + " add col3 int");
             execute("insert into " + tableName + "(ts, col1, col3) values('2022-02-24T01', 3, 4)");
 
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery("select ts, col1, col3 from " + tableName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             ts\tcol1\tcol3
                             2022-02-24T00:00:00.000000Z\tnull\tnull
                             2022-02-24T01:00:00.000000Z\t1\tnull
                             2022-02-24T01:00:00.000000Z\t3\t4
-                            """,
-                    "select ts, col1, col3 from " + tableName,
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
         });
     }
 
@@ -588,16 +543,14 @@ public class WalTableSqlTest extends AbstractCairoTest {
             checkTableFilesExist(sysTableName1, "2022-02-24", "x.d", false);
             checkWalFilesRemoved(sysTableName1);
 
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(tableName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             x\tts
                             1\t2022-02-24T00:00:00.000000Z
-                            """,
-                    tableName,
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
         });
     }
 
@@ -618,60 +571,52 @@ public class WalTableSqlTest extends AbstractCairoTest {
 
             SharedRandom.RANDOM.get().reset();
             execute(createSql);
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(tableName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             x\tsym\tsym2\tts
                             1\tAB\tEF\t2022-02-24T00:00:00.000000Z
-                            """,
-                    tableName,
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
 
             execute("drop table " + tableName);
             SharedRandom.RANDOM.get().reset();
             execute(createSql + " WAL");
             drainWalQueue();
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(tableName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             x\tsym\tsym2\tts
                             1\tAB\tEF\t2022-02-24T00:00:00.000000Z
-                            """,
-                    tableName,
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
 
             execute("drop table " + tableName);
             SharedRandom.RANDOM.get().reset();
             execute(createSql);
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(tableName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             x\tsym\tsym2\tts
                             1\tAB\tEF\t2022-02-24T00:00:00.000000Z
-                            """,
-                    tableName,
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
 
             execute("drop table " + tableName);
             SharedRandom.RANDOM.get().reset();
             execute(createSql + " WAL");
             drainWalQueue();
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(tableName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             x\tsym\tsym2\tts
                             1\tAB\tEF\t2022-02-24T00:00:00.000000Z
-                            """,
-                    tableName,
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
         });
     }
 
@@ -765,16 +710,14 @@ public class WalTableSqlTest extends AbstractCairoTest {
             }
             checkWalFilesRemoved(tableToken);
 
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(tableName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             x\tts
                             1\t2022-02-24T00:00:00.000000Z
-                            """,
-                    tableName,
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
         });
     }
 
@@ -799,8 +742,11 @@ public class WalTableSqlTest extends AbstractCairoTest {
 
             drainWalQueue();
 
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(tableName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             x\tsym\tts\tsym2
                             1\tAB\t2022-02-24T00:00:00.000000Z\tEF
                             2\tBC\t2022-02-24T00:00:01.000000Z\tFG
@@ -808,12 +754,7 @@ public class WalTableSqlTest extends AbstractCairoTest {
                             4\tCD\t2022-02-24T00:00:03.000000Z\tFG
                             5\tAB\t2022-02-24T00:00:04.000000Z\tDE
                             101\tdfd\t2022-02-24T01:00:00.000000Z\tasd
-                            """,
-                    tableName,
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
         });
     }
 
@@ -834,17 +775,15 @@ public class WalTableSqlTest extends AbstractCairoTest {
             execute("insert into " + tableName + "(x, ts) values (2, '2022-02-24T23:00:01')");
             drainWalQueue();
 
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(tableName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             x\tsym2\tts
                             1\tEF\t2022-02-24T00:00:00.000000Z
                             2\t\t2022-02-24T23:00:01.000000Z
-                            """,
-                    tableName,
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
         });
     }
 
@@ -862,20 +801,18 @@ public class WalTableSqlTest extends AbstractCairoTest {
 
             drainWalQueue();
 
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(tableName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             x\tsym\tts\tsym2
                             1\tAB\t2022-02-24T00:00:00.000000Z\tEF
                             2\tBC\t2022-02-24T00:00:01.000000Z\tFG
                             3\tCD\t2022-02-24T00:00:02.000000Z\tFG
                             4\tCD\t2022-02-24T00:00:03.000000Z\tFG
                             5\tAB\t2022-02-24T00:00:04.000000Z\tDE
-                            """,
-                    tableName,
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
         });
     }
 
@@ -899,8 +836,11 @@ public class WalTableSqlTest extends AbstractCairoTest {
 
             drainWalQueue();
 
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(tableName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             x\tsym\tts\tsym2
                             1\tAB\t2022-02-24T00:00:00.000000Z\tEF
                             101\tBC2\t2022-02-24T00:00:00.000000Z\tDE2
@@ -910,23 +850,13 @@ public class WalTableSqlTest extends AbstractCairoTest {
                             103\tBC2\t2022-02-24T00:00:02.000000Z\tDE2
                             4\tCD\t2022-02-24T00:00:03.000000Z\tFG
                             5\tAB\t2022-02-24T00:00:04.000000Z\tDE
-                            """,
-                    tableName,
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
         });
     }
 
     @Test
-    public void testDropFailedWhileDataFileLocked() throws Exception {
-        testDropFailedWhileDataFileLocked("x.d");
-    }
-
-    @Test
     public void testDropFailedWhileSymbolFileLocked() throws Exception {
-        testDropFailedWhileDataFileLocked("sym.c");
+        testDropRetriedWhenFileLocked("sym.c", true);
     }
 
     @Test
@@ -951,16 +881,14 @@ public class WalTableSqlTest extends AbstractCairoTest {
 
             drainWalQueue();
 
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(newTableName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             x\tsym2\tts
                             2\tEF\t2022-02-25T00:00:00.000000Z
-                            """,
-                    newTableName,
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
             Assert.assertEquals(3, engine.getTableSequencerAPI().getTxnTracker(newTableDirectoryName).getWriterTxn());
             Assert.assertEquals(3, engine.getTableSequencerAPI().getTxnTracker(newTableDirectoryName).getSeqTxn());
         });
@@ -990,113 +918,89 @@ public class WalTableSqlTest extends AbstractCairoTest {
                     ") timestamp(ts) partition by DAY BYPASS WAL"
             );
 
-            assertQueryNoLeakCheck(
-                    "table_name\n" +
+            assertQuery("all_tables() order by table_name")
+                    .noLeakCheck()
+                    .returns("table_name\n" +
                             tableName + "\n" +
-                            tableNameNonWal + "\n",
-                    "all_tables() order by table_name",
-                    null,
-                    true
-            );
-            assertQueryNoLeakCheck(
-                    "table_name\n" +
+                            tableNameNonWal + "\n");
+            assertQuery("select table_name from tables() order by table_name")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("table_name\n" +
                             tableName + "\n" +
-                            tableNameNonWal + "\n",
-                    "select table_name from tables() order by table_name",
-                    null,
-                    true,
-                    true
-            );
-            assertQueryNoLeakCheck(
-                    "relname\npg_class\n" +
+                            tableNameNonWal + "\n");
+            assertQuery("select relname from pg_class() order by relname")
+                    .noLeakCheck()
+                    .returns("relname\npg_class\n" +
                             tableName + "\n" +
-                            tableNameNonWal + "\n",
-                    "select relname from pg_class() order by relname",
-                    null,
-                    true
-            );
+                            tableNameNonWal + "\n");
 
             execute("drop table " + tableName);
 
-            assertQueryNoLeakCheck(
-                    "table_name\n" +
-                            tableNameNonWal + "\n",
-                    "all_tables() order by table_name",
-                    null,
-                    true
-            );
-            assertQueryNoLeakCheck(
-                    "table_name\n" +
-                            tableNameNonWal + "\n",
-                    "select table_name from tables() order by table_name",
-                    null,
-                    true,
-                    true
-            );
-            assertQueryNoLeakCheck(
-                    "relname\npg_class\n" +
-                            tableNameNonWal + "\n",
-                    "select relname from pg_class() order by relname",
-                    null,
-                    true
-            );
+            assertQuery("all_tables() order by table_name")
+                    .noLeakCheck()
+                    .returns("table_name\n" +
+                            tableNameNonWal + "\n");
+            assertQuery("select table_name from tables() order by table_name")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("table_name\n" +
+                            tableNameNonWal + "\n");
+            assertQuery("select relname from pg_class() order by relname")
+                    .noLeakCheck()
+                    .returns("relname\npg_class\n" +
+                            tableNameNonWal + "\n");
 
             drainWalQueue();
 
-            assertQueryNoLeakCheck(
-                    "table_name\n" +
-                            tableNameNonWal + "\n",
-                    "all_tables() order by table_name",
-                    null,
-                    true
-            );
-            assertQueryNoLeakCheck(
-                    "table_name\n" +
-                            tableNameNonWal + "\n",
-                    "select table_name from tables() order by table_name",
-                    null,
-                    true,
-                    true
-            );
-            assertQueryNoLeakCheck(
-                    "relname\npg_class\n" +
-                            tableNameNonWal + "\n",
-                    "select relname from pg_class() order by relname",
-                    null,
-                    true
-            );
+            assertQuery("all_tables() order by table_name")
+                    .noLeakCheck()
+                    .returns("table_name\n" +
+                            tableNameNonWal + "\n");
+            assertQuery("select table_name from tables() order by table_name")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("table_name\n" +
+                            tableNameNonWal + "\n");
+            assertQuery("select relname from pg_class() order by relname")
+                    .noLeakCheck()
+                    .returns("relname\npg_class\n" +
+                            tableNameNonWal + "\n");
 
             refreshTablesInBaseEngine();
 
-            assertQueryNoLeakCheck(
-                    "table_name\n" +
-                            tableNameNonWal + "\n",
-                    "all_tables() order by table_name",
-                    null,
-                    true
-            );
-            assertQueryNoLeakCheck(
-                    "table_name\n" +
-                            tableNameNonWal + "\n",
-                    "select table_name from tables() order by table_name",
-                    null,
-                    true,
-                    true
-            );
-            assertQueryNoLeakCheck(
-                    "relname\npg_class\n" +
-                            tableNameNonWal + "\n",
-                    "select relname from pg_class() order by relname",
-                    null,
-                    true
-            );
+            assertQuery("all_tables() order by table_name")
+                    .noLeakCheck()
+                    .returns("table_name\n" +
+                            tableNameNonWal + "\n");
+            assertQuery("select table_name from tables() order by table_name")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("table_name\n" +
+                            tableNameNonWal + "\n");
+            assertQuery("select relname from pg_class() order by relname")
+                    .noLeakCheck()
+                    .returns("relname\npg_class\n" +
+                            tableNameNonWal + "\n");
 
             execute("drop table " + tableNameNonWal);
 
-            assertQueryNoLeakCheck("table_name\n", "all_tables() order by table_name", null, true);
-            assertQueryNoLeakCheck("table_name\n", "select table_name from tables() order by table_name", null, true, true);
-            assertQueryNoLeakCheck("relname\npg_class\n", "select relname from pg_class() order by relname", null, true);
+            assertQuery("all_tables() order by table_name")
+                    .noLeakCheck()
+                    .returns("table_name\n");
+            assertQuery("select table_name from tables() order by table_name")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("table_name\n");
+            assertQuery("select relname from pg_class() order by relname")
+                    .noLeakCheck()
+                    .returns("relname\npg_class\n");
         });
+    }
+
+    @Test
+    public void testDropRetriedWhenColumnVersionFileLocked() throws Exception {
+        testDropRetriedWhenFileLocked(TableUtils.COLUMN_VERSION_FILE_NAME, false);
     }
 
     @Test
@@ -1128,6 +1032,66 @@ public class WalTableSqlTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDropRetriedWhenTxnFileLocked() throws Exception {
+        testDropRetriedWhenFileLocked(TableUtils.TXN_FILE_NAME, false);
+    }
+
+    @Test
+    public void testDropRetriedWhenWriterEntryBusy() throws Exception {
+        assertMemoryLeak(() -> {
+            String tableName = testName.getMethodName();
+            execute("create table " + tableName + " (x long, sym symbol, ts timestamp) timestamp(ts) partition by DAY WAL");
+            execute("insert into " + tableName + " values (1, 'a', '2022-02-24T00:00:00.000000Z')");
+            drainWalQueue();
+            TableToken tableToken = engine.verifyTableName(tableName);
+            execute("drop table " + tableName);
+
+            // Another thread owns the writer pool entry with no writer in it, as an apply job does while it
+            // opens the writer. The purge must back off quietly: a busy WAL table writer is business as usual.
+            final CountDownLatch locked = new CountDownLatch(1);
+            final CountDownLatch purged = new CountDownLatch(1);
+            final AtomicReference<Throwable> holderError = new AtomicReference<>();
+            final Thread holder = new Thread(() -> {
+                try {
+                    Assert.assertNull(engine.lockTableWriter(tableToken, "test"));
+                    locked.countDown();
+                    purged.await();
+                    engine.unlockTableWriter(tableToken);
+                } catch (Throwable th) {
+                    holderError.set(th);
+                } finally {
+                    locked.countDown();
+                    Path.clearThreadLocals();
+                }
+            });
+            holder.start();
+            try {
+                locked.await();
+                Assert.assertNull(holderError.get());
+                final LogCapture capture = new LogCapture();
+                capture.start();
+                try {
+                    drainWalQueue();
+                } finally {
+                    capture.stop();
+                }
+                capture.assertLogged("I i.q.c.p.WriterPool could not lock, busy [table=");
+                capture.assertNotLogged("E i.q.c.p.WriterPool could not lock, busy");
+                checkTableFilesExist(tableToken, "2022-02-24", "x.d", true);
+            } finally {
+                purged.countDown();
+                holder.join();
+            }
+            Assert.assertNull(holderError.get());
+
+            drainWalQueue();
+            checkTableFilesExist(tableToken, "2022-02-24", "x.d", false);
+            checkWalFilesRemoved(tableToken);
+            assertQuery(tableName).fails(0, "does not exist");
+        });
+    }
+
+    @Test
     public void testDropSymbolColumn() throws Exception {
         assertMemoryLeak(() -> {
             execute(
@@ -1144,16 +1108,14 @@ public class WalTableSqlTest extends AbstractCairoTest {
             execute("insert into weather values('city', 1, 1, '1982-01-01', 'abc')");
 
             drainWalQueue();
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery("select * from weather")
+                    .noLeakCheck()
+                    .timestamp("timestamp")
+                    .expectSize()
+                    .returns("""
                             city\ttemperature\thumidity\ttimestamp\tcountry
                             city\t1.0\t1.0\t1982-01-01T00:00:00.000000Z\tabc
-                            """,
-                    "select * from weather",
-                    "timestamp",
-                    true,
-                    true
-            );
+                            """);
 
             engine.releaseInactive();
 
@@ -1411,7 +1373,7 @@ public class WalTableSqlTest extends AbstractCairoTest {
 
             long walNotification = engine.getMessageBus().getWalTxnNotificationPubSequence().current();
             CheckWalTransactionsJob checkWalTransactionsJob = new CheckWalTransactionsJob(engine);
-            checkWalTransactionsJob.run(0);
+            checkWalTransactionsJob.run();
 
             drainWalQueue();
             Assert.assertTrue(walNotification < engine.getMessageBus().getWalTxnNotificationPubSequence().current());
@@ -1420,6 +1382,7 @@ public class WalTableSqlTest extends AbstractCairoTest {
 
     @Test
     public void testEmptyTruncate() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync"); // deterministic: adaptive adds a non-deterministic epoch (wall-clock lastEpochTs) / epoch-gated purge; this test asserts mode-independent behavior
         assertMemoryLeak(() -> {
             String tableName = testName.getMethodName();
             execute("create table " + tableName + " (" +
@@ -1431,25 +1394,24 @@ public class WalTableSqlTest extends AbstractCairoTest {
 
             drainWalQueue();
 
-            assertQueryNoLeakCheck(
-                    """
-                            name\tsuspended\twriterTxn\tbufferedTxnSize\tsequencerTxn\terrorTag\terrorMessage\tmemoryPressure
-                            testEmptyTruncate\tfalse\t1\t0\t1\t\t\t0
-                            """,
-                    "wal_tables()",
-                    null
-            );
+            assertQuery("wal_tables()")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            name\tsuspended\twriterTxn\tbufferedTxnSize\tsequencerTxn\terrorTag\terrorMessage\tmemoryPressure\tdurableEpochSeqTxn\trecoveryIncarnation\tlocalDurableSeqTxn\tlastEpochTs
+                            testEmptyTruncate\tfalse\t1\t0\t1\t\t\t0\t0\t0\t-1\t
+                            """);
         });
     }
 
     @Test
     public void testInsertIntNoTimestampTableAsSelect() throws Exception {
-        testInsertAsSelectBatched("");
+        testInsertAsSelectBatched(false);
     }
 
     @Test
     public void testInsertIntoWalTableAsSelect() throws Exception {
-        testInsertAsSelectBatched("timestamp (timestamp) PARTITION BY DAY WAL DEDUP UPSERT KEYS(timestamp, nuuid)");
+        testInsertAsSelectBatched(true);
     }
 
     @Test
@@ -1479,7 +1441,107 @@ public class WalTableSqlTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLargeVarcharDedupInOrderSingleRow() throws Exception {
+        assertLargeVarcharRows(true, new LargeVarcharRow[][]{{largeVarchar("12:00", 'B', LARGE_VARCHAR_16M + 1, "0123456789")}});
+    }
+
+    @Test
+    public void testLargeVarcharDedupReplacesLargeValue() throws Exception {
+        assertLargeVarcharRows(
+                true,
+                new LargeVarcharRow[][]{
+                        largeVarcharCommitted(),
+                        {largeVarchar("12:00", 'C', LARGE_VARCHAR_16M + 1, "abcdefghij"), largeVarchar("13:00", 'n', 20, "nn")}
+                }
+        );
+    }
+
+    @Test
+    public void testLargeVarcharInMergeRange() throws Exception {
+        assertLargeVarcharRows(false, new LargeVarcharRow[][]{largeVarcharCommitted(), {largeVarchar("11:00", 'm', 20, "mm"), largeVarchar("13:00", 'n', 20, "nn")}});
+    }
+
+    @Test
+    public void testLargeVarcharInPrefix() throws Exception {
+        assertLargeVarcharRows(false, new LargeVarcharRow[][]{largeVarcharCommitted(), {largeVarchar("13:00", 'm', 20, "mm"), largeVarchar("15:00", 'n', 20, "nn")}});
+    }
+
+    @Test
+    public void testLargeVarcharInSuffix() throws Exception {
+        assertLargeVarcharRows(false, new LargeVarcharRow[][]{largeVarcharCommitted(), {largeVarchar("09:00", 'm', 20, "mm"), largeVarchar("11:00", 'n', 20, "nn")}});
+    }
+
+    @Test
+    public void testLargeVarcharMergeBelowColumnTop() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_STR_FUNCTION_BUFFER_MAX_SIZE, 64 * Numbers.SIZE_1MB);
+        assertMemoryLeak(() -> {
+            for (int m = 0; m < LARGE_VARCHAR_MODES.length; m++) {
+                setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, String.valueOf(LARGE_VARCHAR_MERGE_APPEND[m]));
+                execute("CREATE TABLE t (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY " + LARGE_VARCHAR_MODES[m]);
+                execute("INSERT INTO t VALUES ('2024-01-01T09:00:00.000000Z', 1)");
+                execute("ALTER TABLE t ADD COLUMN v VARCHAR");
+                final LargeVarcharRow[] committed = {largeVarchar("12:00", 'B', LARGE_VARCHAR_16M + 1, "0123456789"), largeVarchar("14:00", 'q', 20, "p2")};
+                final LargeVarcharRow[] outOfOrder = {largeVarchar("08:30", 'm', 20, "mm"), largeVarchar("13:00", 'n', 20, "nn")};
+                execute("INSERT INTO t (ts, v) VALUES " + largeVarcharValues(committed));
+                drainWalQueue();
+                execute("INSERT INTO t (ts, v) VALUES " + largeVarcharValues(outOfOrder));
+                drainWalQueue();
+                assertQuery("SELECT ts, length(v) len, md5(v) h FROM t WHERE v IS NOT NULL")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns(largeVarcharExpected(false, committed, outOfOrder));
+                execute("DROP TABLE t");
+            }
+        });
+    }
+
+    @Test
+    public void testLargeVarcharOutOfOrder() throws Exception {
+        assertLargeVarcharRows(
+                false,
+                new LargeVarcharRow[][]{
+                        {largeVarchar("10:00", 'p', 20, "p1"), largeVarchar("14:00", 'q', 20, "p2")},
+                        {largeVarchar("12:00", 'B', LARGE_VARCHAR_16M + 1, "0123456789")}
+                }
+        );
+    }
+
+    @Test
+    public void testLargeVarcharSortInOneTransaction() throws Exception {
+        for (int size : new int[]{LARGE_VARCHAR_16M - 1, LARGE_VARCHAR_16M, LARGE_VARCHAR_16M + 1, 20 * Numbers.SIZE_1MB}) {
+            assertLargeVarcharRows(
+                    false,
+                    new LargeVarcharRow[][]{{largeVarchar("12:00", 'B', size, "0123456789"), largeVarchar("11:00", 'x', 1, "x"), largeVarchar("13:00", 'n', 20, "nn")}}
+            );
+        }
+    }
+
+    @Test
+    public void testLargeVarcharWalBlockApply() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_STR_FUNCTION_BUFFER_MAX_SIZE, 64 * Numbers.SIZE_1MB);
+        assertMemoryLeak(() -> {
+            for (int m = 1; m < LARGE_VARCHAR_MODES.length; m++) {
+                setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, String.valueOf(LARGE_VARCHAR_MERGE_APPEND[m]));
+                final LargeVarcharRow[] first = {largeVarchar("12:00", 'B', LARGE_VARCHAR_16M + 1, "0123456789")};
+                final LargeVarcharRow[] second = {largeVarchar("11:00", 'm', 20, "mm"), largeVarchar("13:00", 'n', 20, "nn")};
+                execute("CREATE TABLE t (ts TIMESTAMP, v VARCHAR) TIMESTAMP(ts) PARTITION BY DAY " + LARGE_VARCHAR_MODES[m]);
+                execute("INSERT INTO t VALUES " + largeVarcharValues(first));
+                execute("INSERT INTO t VALUES " + largeVarcharValues(second));
+                drainWalQueue();
+                assertQuery("SELECT ts, length(v) len, md5(v) h FROM t")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns(largeVarcharExpected(false, first, second));
+                execute("DROP TABLE t");
+            }
+        });
+    }
+
+    @Test
     public void testNoLagUsedWhenDataIsInOrder() throws Exception {
+        // Merge-append refuses WAL lag for the whole table, which this test's lag-scheduling assertions need.
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
         assertMemoryLeak(() -> {
             String tableName = testName.getMethodName();
             execute("create table " + tableName + " (" +
@@ -1577,20 +1639,91 @@ public class WalTableSqlTest extends AbstractCairoTest {
                     abc\t5\t2022-02-24T00:00:04.000000Z
                     """;
 
-            assertQueryNoLeakCheck(allRows, "temp", null, true, true);
-            assertQueryNoLeakCheck(allRows, tableName, "ts", true, true);
+            assertQuery("temp")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(allRows);
+            assertQuery(tableName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns(allRows);
 
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery("select * from " + tableName + " where sym != 'abc'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
                             sym\tx\tts
                             \t2\t2022-02-24T00:00:01.000000Z
                             \t4\t2022-02-24T00:00:03.000000Z
-                            """,
-                    "select * from " + tableName + " where sym != 'abc'",
-                    "ts",
-                    true
-            );
+                            """);
         });
+    }
+
+    @Test
+    public void testRebaseWalNegativeLagChecksum() throws Exception {
+        // REBASE WAL requires suspension to block writes.
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            String tableName = testName.getMethodName();
+            execute("create table " + tableName + " (x long, ts timestamp) timestamp(ts) partition by DAY WAL");
+            execute("insert into " + tableName + " values (1, '2022-02-24T00:00:00.000000Z')");
+            drainWalQueue();
+            engine.releaseInactive();
+            // The clone keeps the source's txn and resets its lag at it.
+            try (TxWriter tw = new TxWriter(engine.getConfiguration().getFilesFacade(), engine.getConfiguration())) {
+                Path p = Path.getThreadLocal(engine.getConfiguration().getDbRoot()).concat(engine.verifyTableName(tableName)).concat(TXN_FILE_NAME);
+                tw.ofRW(p.$());
+                commitUntilNegativeEmptyLagChecksum(tw);
+            }
+
+            execute("alter table " + tableName + " suspend wal");
+            execute("alter table " + tableName + " rebase wal");
+            // Before any apply, the clone's _txn holds seqTxn 0 and an empty lag. A lag transaction count of 1
+            // would make the writer skip the first of the two empty seed transactions the rebase commits.
+            try (TxReader txReader = new TxReader(engine.getConfiguration().getFilesFacade())) {
+                Path p = Path.getThreadLocal(engine.getConfiguration().getDbRoot()).concat(engine.verifyTableName(tableName)).concat(TXN_FILE_NAME);
+                txReader.ofRO(p.$(), ColumnType.TIMESTAMP, PartitionBy.DAY);
+                Assert.assertTrue(txReader.unsafeLoadAll());
+                Assert.assertEquals(0, txReader.getSeqTxn());
+                Assert.assertEquals(0, txReader.getLagTxnCount());
+                Assert.assertTrue(txReader.isLagOrdered());
+                Assert.assertEquals(0, txReader.getLagRowCount());
+            }
+            drainWalQueueBounded();
+            execute("insert into " + tableName + " values (2, '2022-02-24T01:00:00.000000Z')");
+            drainWalQueueBounded();
+
+            assertQuery(tableName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            x\tts
+                            1\t2022-02-24T00:00:00.000000Z
+                            2\t2022-02-24T01:00:00.000000Z
+                            """);
+            assertQuery("select suspended, writerTxn = sequencerTxn caught_up from wal_tables() where name = '" + tableName + "'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\tcaught_up\nfalse\ttrue\n");
+        });
+    }
+
+    @Test
+    public void testRebaseWalVarSizeColumns() throws Exception {
+        assertRebaseWalVarSizeColumns(false);
+    }
+
+    @Test
+    public void testRebaseWalVarSizeColumnsBlockApply() throws Exception {
+        setProperty(PropertyKey.DEBUG_WAL_APPLY_BLOCK_FAILURE_NO_RETRY, "true");
+        assertRebaseWalVarSizeColumns(false);
+    }
+
+    @Test
+    public void testRebaseWalVarSizeColumnsMergeAppend() throws Exception {
+        assertRebaseWalVarSizeColumns(true);
     }
 
     @Test
@@ -1625,19 +1758,17 @@ public class WalTableSqlTest extends AbstractCairoTest {
             execute("insert into " + tableName + " values (103, 'str-2', '2022-02-24T02', 'asdd')");
 
             drainWalQueue();
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(tableName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             x\tstr\tts\tsym2
                             101\tstr-1\t2022-02-24T01:00:00.000000Z\ta2a2
                             101\tstr-1\t2022-02-24T01:00:00.000000Z\ta2a2
                             101\tstr-1\t2022-02-24T01:00:00.000000Z\ta2a2
                             103\tstr-2\t2022-02-24T02:00:00.000000Z\tasdd
-                            """,
-                    tableName,
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
         });
     }
 
@@ -1677,18 +1808,9 @@ public class WalTableSqlTest extends AbstractCairoTest {
 
             drainWalQueue();
 
-            try {
-                assertSql(
-                        """
-                                x\tsym2\tts
-                                2\tEF\t2022-02-25T00:00:00.000000Z
-                                """,
-                        newTableName
-                );
-                Assert.fail();
-            } catch (SqlException e) {
-                TestUtils.assertContains(e.getFlyweightMessage(), "does not exist");
-            }
+            assertQuery(newTableName)
+                    .noLeakCheck()
+                    .failsWith("does not exist");
         });
     }
 
@@ -1720,26 +1842,21 @@ public class WalTableSqlTest extends AbstractCairoTest {
                 Assert.assertEquals(newTableName, writer.getTableToken().getTableName());
             }
 
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(newTableName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             x\tsym2\tts
                             1\tDE\t2022-02-24T00:00:00.000000Z
                             100\t\t2022-02-25T00:00:00.000000Z
-                            """,
-                    newTableName,
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
 
-            assertQueryNoLeakCheck(
-                    "table_name\n" +
-                            newTableName + "\n",
-                    "select table_name from tables() order by table_name",
-                    null,
-                    true,
-                    true
-            );
+            assertQuery("select table_name from tables() order by table_name")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("table_name\n" +
+                            newTableName + "\n");
 
             for (int i = 0; i < 2; i++) {
                 engine.releaseInactive();
@@ -1747,40 +1864,31 @@ public class WalTableSqlTest extends AbstractCairoTest {
 
                 TableToken newTableDirectoryName2 = engine.verifyTableName(newTableName);
                 Assert.assertEquals(newTabledirectoryName, newTableDirectoryName2);
-                assertQueryNoLeakCheck(
-                        """
+                assertQuery(newTableName)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
                                 x\tsym2\tts
                                 1\tDE\t2022-02-24T00:00:00.000000Z
                                 100\t\t2022-02-25T00:00:00.000000Z
-                                """,
-                        newTableName,
-                        "ts",
-                        true,
-                        true
-                );
+                                """);
             }
 
-            assertQueryNoLeakCheck(
-                    "table_name\tdirectoryName\n" +
-                            newTableName + "\t" + newTabledirectoryName.getDirName() + "\n",
-                    "select table_name, directoryName from tables() order by table_name",
-                    null,
-                    true,
-                    true
-            );
-            assertQueryNoLeakCheck(
-                    "table_name\n" +
-                            newTableName + "\n",
-                    "select table_name from all_tables()",
-                    null
-            );
-            assertQueryNoLeakCheck(
-                    "relname\npg_class\n" +
-                            newTableName + "\n",
-                    "select relname from pg_class() order by relname",
-                    null,
-                    true
-            );
+            assertQuery("select table_name, directoryName from tables() order by table_name")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("table_name\tdirectoryName\n" +
+                            newTableName + "\t" + newTabledirectoryName.getDirName() + "\n");
+            assertQuery("select table_name from all_tables()")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("table_name\n" +
+                            newTableName + "\n");
+            assertQuery("select relname from pg_class() order by relname")
+                    .noLeakCheck()
+                    .returns("relname\npg_class\n" +
+                            newTableName + "\n");
         });
     }
 
@@ -1812,26 +1920,21 @@ public class WalTableSqlTest extends AbstractCairoTest {
                 Assert.assertEquals(newTableName, writer.getTableToken().getTableName());
             }
 
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(newTableName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             x\tsym2\tts
                             1\tDE\t2022-02-24T00:00:00.000000Z
                             100\t\t2022-02-25T00:00:00.000000Z
-                            """,
-                    newTableName,
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
 
-            assertQueryNoLeakCheck(
-                    "table_name\n" +
-                            newTableName + "\n",
-                    "select table_name from tables() order by table_name",
-                    null,
-                    true,
-                    true
-            );
+            assertQuery("select table_name from tables() order by table_name")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("table_name\n" +
+                            newTableName + "\n");
 
             for (int i = 0; i < 2; i++) {
                 engine.releaseInactive();
@@ -1839,40 +1942,31 @@ public class WalTableSqlTest extends AbstractCairoTest {
 
                 TableToken newTableDirectoryName2 = engine.verifyTableName(newTableName);
                 Assert.assertEquals(newTableDirectoryName, newTableDirectoryName2);
-                assertQueryNoLeakCheck(
-                        """
+                assertQuery(newTableName)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
                                 x\tsym2\tts
                                 1\tDE\t2022-02-24T00:00:00.000000Z
                                 100\t\t2022-02-25T00:00:00.000000Z
-                                """,
-                        newTableName,
-                        "ts",
-                        true,
-                        true
-                );
+                                """);
             }
 
-            assertQueryNoLeakCheck(
-                    "table_name\tdirectoryName\n" +
-                            newTableName + "\t" + newTableDirectoryName.getDirName() + "\n",
-                    "select table_name, directoryName from tables() order by table_name",
-                    null,
-                    true,
-                    true
-            );
-            assertQueryNoLeakCheck(
-                    "table_name\n" +
-                            newTableName + "\n",
-                    "select table_name from all_tables()",
-                    null
-            );
-            assertQueryNoLeakCheck(
-                    "relname\npg_class\n" +
-                            newTableName + "\n",
-                    "select relname from pg_class() order by relname",
-                    null,
-                    true
-            );
+            assertQuery("select table_name, directoryName from tables() order by table_name")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("table_name\tdirectoryName\n" +
+                            newTableName + "\t" + newTableDirectoryName.getDirName() + "\n");
+            assertQuery("select table_name from all_tables()")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("table_name\n" +
+                            newTableName + "\n");
+            assertQuery("select relname from pg_class() order by relname")
+                    .noLeakCheck()
+                    .returns("relname\npg_class\n" +
+                            newTableName + "\n");
         });
     }
 
@@ -1901,35 +1995,31 @@ public class WalTableSqlTest extends AbstractCairoTest {
 
             drainWalQueue();
 
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery("select * from " + upperCaseName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             x\tsym2\tts
                             1\tDE\t2022-02-24T00:00:00.000000Z
                             2\tEF\t2022-02-25T00:00:00.000000Z
                             1\tabc\t2022-02-25T00:00:00.000000Z
                             1\tabc\t2022-02-25T00:00:00.000000Z
-                            """,
-                    "select * from " + upperCaseName,
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
 
             execute("rename table " + upperCaseName + " to " + newTableName);
 
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery("select * from " + newTableName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             x\tsym2\tts
                             1\tDE\t2022-02-24T00:00:00.000000Z
                             2\tEF\t2022-02-25T00:00:00.000000Z
                             1\tabc\t2022-02-25T00:00:00.000000Z
                             1\tabc\t2022-02-25T00:00:00.000000Z
-                            """,
-                    "select * from " + newTableName,
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
         });
     }
 
@@ -1950,15 +2040,22 @@ public class WalTableSqlTest extends AbstractCairoTest {
 
             try (TableWriter ignore = getWriter(tableName)) {
                 drainWalQueue();
-                assertQueryNoLeakCheck("x\tsym\tts\tsym2\n", tableName, "ts", true, true);
+                assertQuery(tableName)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("x\tsym\tts\tsym2\n");
             }
 
             drainWalQueue();
             execute("insert into " + tableName +
                     " values (102, 'dfd', '2022-02-24T01', 'asd')");
 
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(tableName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             x\tsym\tts\tsym2
                             1\tAB\t2022-02-24T00:00:00.000000Z\tEF
                             2\tBC\t2022-02-24T00:00:01.000000Z\tFG
@@ -1966,17 +2063,14 @@ public class WalTableSqlTest extends AbstractCairoTest {
                             4\tCD\t2022-02-24T00:00:03.000000Z\tFG
                             5\tAB\t2022-02-24T00:00:04.000000Z\tDE
                             101\tdfd\t2022-02-24T01:00:00.000000Z\tasd
-                            """,
-                    tableName,
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
         });
     }
 
     @Test
     public void testSavedDataInTxnFile() throws Exception {
+        // Merge-append refuses WAL lag for the whole table, which this test's lag-count assertion needs.
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
         assertMemoryLeak(() -> {
             String tableName = testName.getMethodName();
             execute("create table " + tableName + " (" +
@@ -2116,24 +2210,250 @@ public class WalTableSqlTest extends AbstractCairoTest {
             execute("insert into " + tableName + " values (103, 'dfd', '2022-02-24T01', 'asdd', '1234')");
             drainWalQueue();
 
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(tableName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             x\tsym\tts\tsym2\tsss
                             101\ta1a1\t2022-02-24T01:00:00.000000Z\ta2a2\t
                             103\tdfd\t2022-02-24T01:00:00.000000Z\tasdd\t1234
-                            """,
-                    tableName,
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
         });
+    }
+
+    @Test
+    public void testWalBlockApplyBackfillWideTimestampRangeDedup() throws Exception {
+        // Dedup sorts every block, even in-order txns from a single segment,
+        // so the sort key capacity must bound the block
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.DEBUG_WAL_APPLY_BLOCK_FAILURE_NO_RETRY, true);
+            final TableToken tableToken = createWideBackfillTableNanos(" DEDUP UPSERT KEYS(ts)");
+            try (WalWriter walWriter = engine.getWalWriter(tableToken)) {
+                commitBackfillRowsNanos(walWriter, 0, 300);
+            }
+            drainAndAssertWideBackfillNanos(tableToken);
+        });
+    }
+
+    @Test
+    public void testWalBlockApplyBackfillWideTimestampRangeEarlyOutOfOrderTxn() throws Exception {
+        // 10 in-order txns, a txn with rows in reverse order, then 288 in-order txns.
+        // TableWriter sorts any block that includes the reversed txn, however many
+        // in-order txns follow, so the sort key capacity must bound the whole block
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.DEBUG_WAL_APPLY_BLOCK_FAILURE_NO_RETRY, true);
+            final TableToken tableToken = createWideBackfillTableNanos("");
+            try (WalWriter walWriter = engine.getWalWriter(tableToken)) {
+                commitBackfillRowsNanos(walWriter, 0, 10);
+                appendBackfillRowNanos(walWriter, 11);
+                appendBackfillRowNanos(walWriter, 10);
+                walWriter.commit();
+                commitBackfillRowsNanos(walWriter, 12, 300);
+            }
+            drainAndAssertWideBackfillNanos(tableToken);
+        });
+    }
+
+    @Test
+    public void testWalBlockApplyBackfillWideTimestampRangeEarlyOverlappingTxn() throws Exception {
+        // 10 in-order txns, a txn that overlaps them, then 289 in-order txns. TableWriter
+        // sorts any block that includes the overlapping txn, however many in-order txns
+        // follow, so the sort key capacity must bound the whole block
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.DEBUG_WAL_APPLY_BLOCK_FAILURE_NO_RETRY, true);
+            final TableToken tableToken = createWideBackfillTableNanos("");
+            try (WalWriter walWriter = engine.getWalWriter(tableToken)) {
+                commitBackfillRowsNanos(walWriter, 0, 5);
+                commitBackfillRowsNanos(walWriter, 6, 11);
+                commitBackfillRowsNanos(walWriter, 5, 6);
+                commitBackfillRowsNanos(walWriter, 11, 300);
+            }
+            drainAndAssertWideBackfillNanos(tableToken);
+        });
+    }
+
+    @Test
+    public void testWalBlockApplyBackfillWideTimestampRangeEarlySegmentChange() throws Exception {
+        // 10 in-order txns from one WAL, then 290 in-order txns from another WAL. TableWriter
+        // sorts any block that spans both WAL segments, however many txns from the second
+        // segment follow, so the sort key capacity must bound the whole block
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.DEBUG_WAL_APPLY_BLOCK_FAILURE_NO_RETRY, true);
+            final TableToken tableToken = createWideBackfillTableNanos("");
+            try (
+                    WalWriter walWriter1 = engine.getWalWriter(tableToken);
+                    WalWriter walWriter2 = engine.getWalWriter(tableToken)
+            ) {
+                commitBackfillRowsNanos(walWriter2, 0, 10);
+                commitBackfillRowsNanos(walWriter1, 10, 300);
+            }
+            drainAndAssertWideBackfillNanos(tableToken);
+        });
+    }
+
+    @Test
+    public void testWalBlockApplyBackfillWideTimestampRangeOutOfOrderFirstTxn() throws Exception {
+        // A txn with rows in reverse order, then 298 in-order txns. TableWriter sorts a
+        // block that starts with the reversed txn, so the sort key capacity must bound
+        // the block
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.DEBUG_WAL_APPLY_BLOCK_FAILURE_NO_RETRY, true);
+            final TableToken tableToken = createWideBackfillTableNanos("");
+            try (WalWriter walWriter = engine.getWalWriter(tableToken)) {
+                appendBackfillRowNanos(walWriter, 1);
+                appendBackfillRowNanos(walWriter, 0);
+                walWriter.commit();
+                commitBackfillRowsNanos(walWriter, 2, 300);
+            }
+            drainAndAssertWideBackfillNanos(tableToken);
+        });
+    }
+
+    @Test
+    public void testWalBlockApplyBackfillWideTimestampRangeOutOfOrderTxn() throws Exception {
+        // 280 in-order txns, then a txn with rows in reverse order. TableWriter sorts a
+        // block that includes that txn, so the sort key capacity must bound the whole
+        // block, including the in-order txns before it
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.DEBUG_WAL_APPLY_BLOCK_FAILURE_NO_RETRY, true);
+            final TableToken tableToken = createWideBackfillTableNanos("");
+            try (WalWriter walWriter = engine.getWalWriter(tableToken)) {
+                commitBackfillRowsNanos(walWriter, 0, 280);
+                appendBackfillRowNanos(walWriter, 281);
+                appendBackfillRowNanos(walWriter, 280);
+                walWriter.commit();
+                commitBackfillRowsNanos(walWriter, 282, 300);
+            }
+            drainAndAssertWideBackfillNanos(tableToken);
+        });
+    }
+
+    @Test
+    public void testWalBlockApplyBackfillWideTimestampRangeOverlappingTxn() throws Exception {
+        // 279 in-order txns, then a txn that overlaps them. TableWriter sorts a block
+        // that includes that txn, so the sort key capacity must bound the whole block,
+        // including the in-order txns before it
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.DEBUG_WAL_APPLY_BLOCK_FAILURE_NO_RETRY, true);
+            final TableToken tableToken = createWideBackfillTableNanos("");
+            try (WalWriter walWriter = engine.getWalWriter(tableToken)) {
+                commitBackfillRowsNanos(walWriter, 0, 140);
+                commitBackfillRowsNanos(walWriter, 141, 280);
+                commitBackfillRowsNanos(walWriter, 140, 141);
+                commitBackfillRowsNanos(walWriter, 280, 300);
+            }
+            drainAndAssertWideBackfillNanos(tableToken);
+        });
+    }
+
+    @Test
+    public void testWalBlockApplyBackfillWideTimestampRangeSegmentChange() throws Exception {
+        // 280 in-order txns from one WAL, then in-order txns from another WAL. TableWriter
+        // sorts a block that spans both WAL segments, so the sort key capacity must bound
+        // the whole block, including the txns from the first segment
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.DEBUG_WAL_APPLY_BLOCK_FAILURE_NO_RETRY, true);
+            final TableToken tableToken = createWideBackfillTableNanos("");
+            try (
+                    WalWriter walWriter1 = engine.getWalWriter(tableToken);
+                    WalWriter walWriter2 = engine.getWalWriter(tableToken)
+            ) {
+                commitBackfillRowsNanos(walWriter1, 0, 280);
+                commitBackfillRowsNanos(walWriter2, 280, 300);
+            }
+            drainAndAssertWideBackfillNanos(tableToken);
+        });
+    }
+
+    @Test
+    public void testWalBlockApplyInOrderBackfillWideTimestampRangeMicros() throws Exception {
+        // 300 hours in micros need 5 bytes, 300 txns need 2 bytes: 5 + 2 fits the sort key
+        testWalBlockApplyInOrderBackfillWideTimestampRange(
+                "TIMESTAMP",
+                MicrosTimestampDriver.floor("2026-01-02"),
+                Micros.HOUR_MICROS,
+                1,
+                0,
+                MicrosTimestampDriver.floor("2026-01-31"),
+                "301\t2026-01-02T00:00:00.000000Z\t2026-01-31T00:00:00.000000Z\t45850\n"
+        );
+    }
+
+    @Test
+    public void testWalBlockApplyInOrderBackfillWideTimestampRangeMultiRowNanos() throws Exception {
+        // Same backlog with two rows per txn, one hour apart. Each txn spans a range,
+        // so its min is below its own max: the sort-free check must compare a txn's min
+        // against the max of the txns before it, not against a max that includes the txn.
+        // Each txn's first row shares the timestamp of the previous txn's last row, as when
+        // a client splits rows with equal timestamps across commits. The txns still do
+        // not overlap, so the block applies without the sort.
+        testWalBlockApplyInOrderBackfillWideTimestampRange(
+                "TIMESTAMP_NS",
+                NanosTimestampDriver.floor("2026-01-02"),
+                Nanos.HOUR_NANOS,
+                2,
+                Nanos.HOUR_NANOS,
+                NanosTimestampDriver.floor("2026-01-31"),
+                "601\t2026-01-02T00:00:00.000000000Z\t2026-01-31T00:00:00.000000000Z\t90700\n"
+        );
+    }
+
+    @Test
+    public void testWalBlockApplyInOrderBackfillWideTimestampRangeNanos() throws Exception {
+        // 300 hours in nanos need 7 bytes, 300 txns need 2 bytes: 7 + 2 does not fit the
+        // sort key. In-order txns from a single segment apply without the sort, so the
+        // sort key capacity must not split them.
+        testWalBlockApplyInOrderBackfillWideTimestampRange(
+                "TIMESTAMP_NS",
+                NanosTimestampDriver.floor("2026-01-02"),
+                Nanos.HOUR_NANOS,
+                1,
+                0,
+                NanosTimestampDriver.floor("2026-01-31"),
+                "301\t2026-01-02T00:00:00.000000000Z\t2026-01-31T00:00:00.000000000Z\t45850\n"
+        );
+    }
+
+    @Test
+    public void testWalBlockApplyManySmallTxnsWideTimestampRangeMicros() throws Exception {
+        // 300 txns need 2 bytes, 10 years in micros (> 2^48) need 7 bytes: 2 + 7 > 8
+        testWalBlockApplyManySmallTxnsWideTimestampRange(
+                "TIMESTAMP",
+                MicrosTimestampDriver.floor("2016-01-01"),
+                MicrosTimestampDriver.floor("2026-01-01"),
+                Micros.MILLI_MICROS,
+                "300\t2016-01-01T00:00:00.001000Z\t2026-01-01T00:00:00.298000Z\t44850\n"
+        );
+    }
+
+    @Test
+    public void testWalBlockApplyManySmallTxnsWideTimestampRangeNanos() throws Exception {
+        // 300 txns need 2 bytes, 4 days in nanos (> 2^48) need 7 bytes: 2 + 7 > 8.
+        // The same spread in micros needs only 5 bytes and sorts fine.
+        testWalBlockApplyManySmallTxnsWideTimestampRange(
+                "TIMESTAMP_NS",
+                NanosTimestampDriver.floor("2026-01-01"),
+                NanosTimestampDriver.floor("2026-01-05"),
+                Nanos.MILLI_NANOS,
+                "300\t2026-01-01T00:00:00.001000000Z\t2026-01-05T00:00:00.298000000Z\t44850\n"
+        );
     }
 
     @Test
     public void testWhenApplyJobTerminatesEarlierLagCommitted() throws Exception {
         AtomicBoolean isTerminating = new AtomicBoolean();
-        Job.RunStatus runStatus = isTerminating::get;
+        Job.WorkerContext runStatus = new Job.WorkerContext() {
+            @Override
+            public int carrierId() {
+                return 0;
+            }
+
+            @Override
+            public boolean isTerminating() {
+                return isTerminating.get();
+            }
+        };
 
         FilesFacade ff = new TestFilesFacadeImpl() {
             // terminate WAL apply Job as soon as first wal segment is opened.
@@ -2166,32 +2486,114 @@ public class WalTableSqlTest extends AbstractCairoTest {
                     " values (103, 'dfd', '2022-02-24T01:03', 'asd')");
 
             try (ApplyWal2TableJob walApplyJob = createWalApplyJob()) {
-                walApplyJob.run(0, runStatus);
+                walApplyJob.run(runStatus);
                 engine.releaseInactive();
                 isTerminating.set(false);
 
                 // Run one more time, we want to be on seqTxn 2 for the next step
-                walApplyJob.run(0, runStatus);
+                walApplyJob.run(runStatus);
                 isTerminating.set(false);
 
                 //noinspection StatementWithEmptyBody
-                while (walApplyJob.run(0, runStatus)) ;
+                while (walApplyJob.run(runStatus)) ;
 
                 engine.releaseInactive();
 
-                assertQueryNoLeakCheck(
-                        """
+                assertQuery(tableName)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
                                 x\tsym\tts\tsym2
                                 101\tdfd\t2022-02-24T01:01:00.000000Z\tasd
                                 102\tdfd\t2022-02-24T01:02:00.000000Z\tasd
                                 103\tdfd\t2022-02-24T01:03:00.000000Z\tasd
                                 1\tAB\t2022-02-24T02:00:00.000000Z\tEF
-                                """,
-                        tableName,
-                        "ts",
-                        true,
-                        true
-                );
+                                """);
+            }
+        });
+    }
+
+    private void appendBackfillRowNanos(WalWriter walWriter, int i) {
+        TableWriter.Row row = walWriter.newRow(NanosTimestampDriver.floor("2026-01-02") + i * Nanos.HOUR_NANOS);
+        row.putLong(0, i);
+        row.append();
+    }
+
+    private void assertLargeVarcharRows(boolean dedup, LargeVarcharRow[][] transactions) throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_STR_FUNCTION_BUFFER_MAX_SIZE, 64 * Numbers.SIZE_1MB);
+        assertMemoryLeak(() -> {
+            for (int m = dedup ? 1 : 0; m < LARGE_VARCHAR_MODES.length; m++) {
+                setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, String.valueOf(LARGE_VARCHAR_MERGE_APPEND[m]));
+                execute("CREATE TABLE t (ts TIMESTAMP, v VARCHAR) TIMESTAMP(ts) PARTITION BY DAY " + LARGE_VARCHAR_MODES[m]
+                        + (dedup ? " DEDUP UPSERT KEYS(ts)" : ""));
+                for (LargeVarcharRow[] transaction : transactions) {
+                    execute("INSERT INTO t VALUES " + largeVarcharValues(transaction));
+                    drainWalQueue();
+                }
+                assertQuery("SELECT ts, length(v) len, md5(v) h FROM t")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns(largeVarcharExpected(dedup, transactions));
+                execute("DROP TABLE t");
+            }
+        });
+    }
+
+    private void assertRebaseCaughtUp() throws Exception {
+        assertQuery("SELECT suspended, writerTxn = sequencerTxn caught_up FROM wal_tables() WHERE name = 't'")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("suspended\tcaught_up\nfalse\ttrue\n");
+    }
+
+    private void assertRebaseWalVarSizeColumns(boolean mergeAppend) throws Exception {
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, String.valueOf(mergeAppend));
+        final String[][] types = {
+                {"VARCHAR", "'v1'", "'v2'", "'v3'", "'v4'", "v1", "v2", "v3", "v4"},
+                {"STRING", "'v1'", "'v2'", "'v3'", "'v4'", "v1", "v2", "v3", "v4"},
+                {"BINARY", "null", "null", "null", "null", "", "", "", ""},
+                {"DOUBLE[]", "ARRAY[1.0]", "ARRAY[2.0]", "ARRAY[3.0, 3.5]", "ARRAY[4.0]", "[1.0]", "[2.0]", "[3.0,3.5]", "[4.0]"},
+        };
+        assertMemoryLeak(() -> {
+            for (String[] type : types) {
+                for (boolean dedup : new boolean[]{true, false}) {
+                    execute("CREATE TABLE t (k SYMBOL, ts TIMESTAMP, v " + type[0] + ") TIMESTAMP(ts) PARTITION BY DAY WAL"
+                            + (dedup ? " DEDUP UPSERT KEYS(k, ts)" : ""));
+                    execute("INSERT INTO t VALUES ('a', '2026-01-01T00:00:00.000000Z', " + type[1] + ")");
+                    drainWalQueue();
+
+                    execute("ALTER TABLE t SUSPEND WAL");
+                    execute("ALTER TABLE t REBASE WAL");
+                    drainWalQueueBounded();
+                    assertRebaseCaughtUp();
+                    assertQuery("t")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .expectSize()
+                            .returns("k\tts\tv\na\t2026-01-01T00:00:00.000000Z\t" + type[5] + "\n");
+
+                    execute("INSERT INTO t VALUES ('b', '2026-01-01T01:00:00.000000Z', " + type[2] + "), ('c', '2025-12-31T23:00:00.000000Z', " + type[3] + ")");
+                    drainWalQueueBounded();
+                    engine.releaseAllWriters();
+                    execute("INSERT INTO t VALUES ('a', '2026-01-01T00:00:00.000000Z', " + type[4] + ")");
+                    drainWalQueueBounded();
+                    assertRebaseCaughtUp();
+                    assertQuery("t")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .expectSize()
+                            .returns(
+                                    "k\tts\tv\n"
+                                            + "c\t2025-12-31T23:00:00.000000Z\t" + type[7] + "\n"
+                                            + (dedup ? "" : "a\t2026-01-01T00:00:00.000000Z\t" + type[5] + "\n")
+                                            + "a\t2026-01-01T00:00:00.000000Z\t" + type[8] + "\n"
+                                            + "b\t2026-01-01T01:00:00.000000Z\t" + type[6] + "\n"
+                            );
+                    execute("DROP TABLE t");
+                }
             }
         });
     }
@@ -2216,7 +2618,7 @@ public class WalTableSqlTest extends AbstractCairoTest {
 
         engine.releaseInactiveTableSequencers();
         try (WalPurgeJob job = new WalPurgeJob(engine, configuration.getFilesFacade(), configuration.getMicrosecondClock())) {
-            job.run(0);
+            job.run();
         }
 
         sysPath.of(configuration.getDbRoot()).concat(sysTableName).concat(WalUtils.WAL_NAME_BASE).put(1);
@@ -2226,13 +2628,203 @@ public class WalTableSqlTest extends AbstractCairoTest {
         Assert.assertFalse(Utf8s.toString(sysPath), Files.exists(sysPath.$()));
     }
 
+    private void commitBackfillRowsNanos(WalWriter walWriter, int lo, int hi) {
+        for (int i = lo; i < hi; i++) {
+            appendBackfillRowNanos(walWriter, i);
+            walWriter.commit();
+        }
+    }
+
+    // MONTH partitioned table with one row later than the backfill rows of
+    // appendBackfillRowNanos(), so every backfill row lands in the existing partition
+    private TableToken createWideBackfillTableNanos(String dedupClause) throws Exception {
+        execute("CREATE TABLE t (v LONG, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY MONTH WAL" + dedupClause);
+        execute("INSERT INTO t VALUES (1000, '2026-01-31T00:00:00.000000000Z')");
+        drainWalQueue();
+        return engine.verifyTableName("t");
+    }
+
+    // Rows 0..299 of appendBackfillRowNanos() plus the row of createWideBackfillTableNanos()
+    private void drainAndAssertWideBackfillNanos(TableToken tableToken) throws Exception {
+        drainWalQueue();
+        Assert.assertFalse(
+                "WAL block apply failed and suspended the table",
+                engine.getTableSequencerAPI().isSuspended(tableToken)
+        );
+        assertQuery("SELECT count(), min(ts), max(ts), sum(v) FROM t")
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .returns("""
+                        count\tmin\tmax\tsum
+                        301\t2026-01-02T00:00:00.000000000Z\t2026-01-31T00:00:00.000000000Z\t45850
+                        """);
+    }
+
+    private long getTableTxn(TableToken tableToken) {
+        try (TableReader reader = engine.getReader(tableToken)) {
+            return reader.getTxn();
+        }
+    }
+
+    // The empty-lag checksum of every txn below 73,046 is positive; 73,046 is the first negative one.
+    private static void commitUntilNegativeEmptyLagChecksum(TxWriter txWriter) {
+        final ObjList<SymbolCountProvider> symbolCounts = new ObjList<>();
+        do {
+            txWriter.commit(symbolCounts);
+        } while (TableUtils.calculateTxnLagChecksum(txWriter.getTxn(), 0, 0, Long.MAX_VALUE, Long.MIN_VALUE, 0) >= 0);
+    }
+
+    // drainWalQueue() with a bound: a writer that never reaches the sequencer txn re-queues its table on every
+    // apply pass, so an unbounded drain would never return.
+    private static void drainWalQueueBounded() {
+        final CheckWalTransactionsJob checkJob = new CheckWalTransactionsJob(engine);
+        try (ApplyWal2TableJob applyJob = createWalApplyJob()) {
+            for (int i = 0; i < 20; i++) {
+                if (!applyJob.run() && !checkJob.run()) {
+                    return;
+                }
+            }
+        }
+        Assert.fail("WAL apply did not go idle in 20 passes");
+    }
+
+    private static LargeVarcharRow largeVarchar(String ts, char fill, int size, String prefix) {
+        return new LargeVarcharRow(ts, fill, size, prefix);
+    }
+
+    private static LargeVarcharRow[] largeVarcharCommitted() {
+        return new LargeVarcharRow[]{largeVarchar("10:00", 'p', 20, "p1"), largeVarchar("12:00", 'B', LARGE_VARCHAR_16M + 1, "0123456789"), largeVarchar("14:00", 'q', 20, "p2")};
+    }
+
+    private static String largeVarcharExpected(boolean dedup, LargeVarcharRow[]... transactions) throws Exception {
+        final ObjList<LargeVarcharRow> rows = new ObjList<>();
+        for (LargeVarcharRow[] transaction : transactions) {
+            for (LargeVarcharRow r : transaction) {
+                if (dedup) {
+                    for (int i = rows.size() - 1; i > -1; i--) {
+                        if (rows.getQuick(i).ts.equals(r.ts)) {
+                            rows.remove(i);
+                        }
+                    }
+                }
+                rows.add(r);
+            }
+        }
+        rows.sort(Comparator.comparing(LargeVarcharRow::ts));
+        final StringBuilder sb = new StringBuilder("ts\tlen\th\n");
+        final MessageDigest md5 = MessageDigest.getInstance("MD5");
+        for (int i = 0, n = rows.size(); i < n; i++) {
+            final LargeVarcharRow r = rows.getQuick(i);
+            sb.append("2024-01-01T").append(r.ts).append(":00.000000Z\t").append(r.size).append('\t');
+            for (byte b : md5.digest(r.value().getBytes(StandardCharsets.US_ASCII))) {
+                sb.append(String.format("%02x", b));
+            }
+            sb.append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static String largeVarcharValues(LargeVarcharRow[] rows) {
+        final StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < rows.length; i++) {
+            final LargeVarcharRow r = rows[i];
+            sb.append(i > 0 ? ", " : "")
+                    .append("('2024-01-01T").append(r.ts).append(":00.000000Z', rpad('")
+                    .append(r.prefix).append("', ").append(r.size).append(", '").append(r.fill).append("')::varchar)");
+        }
+        return sb.toString();
+    }
+
     private void runApplyOnce(TableToken token) {
         var control = engine.getTableSequencerAPI().getTxnTracker(token).getMemPressureControl();
         control.setMaxBlockRowCount(1);
 
         try (ApplyWal2TableJob walApplyJob = createWalApplyJob(engine)) {
-            walApplyJob.run(0);
+            walApplyJob.run();
         }
+    }
+
+    private void testConvertToFromWalWithLagSet0(boolean negativeLagChecksum) throws Exception {
+        assertMemoryLeak(() -> {
+            String tableName = testName.getMethodName();
+            execute("create table " + tableName + " as (" +
+                    "select x, " +
+                    " timestamp_sequence('2022-02-24', 1_000_000L) ts " +
+                    " from long_sequence(1)" +
+                    ") timestamp(ts) partition by DAY WAL"
+            );
+            drainWalQueue();
+
+            TableToken tt = engine.verifyTableName(tableName);
+            try (TxWriter tw = new TxWriter(engine.getConfiguration().getFilesFacade(), engine.getConfiguration())) {
+                Path p = Path.getThreadLocal(engine.getConfiguration().getDbRoot()).concat(tt).concat(TXN_FILE_NAME);
+                tw.ofRW(p.$());
+                tw.setLagTxnCount(1);
+                tw.setLagRowCount(1000);
+                tw.setLagMinTimestamp(1_000_000L);
+                tw.setLagMaxTimestamp(100_000_000L);
+                tw.commit(new ObjList<>());
+            }
+
+            execute("alter table " + tableName + " set type bypass wal");
+            engine.releaseInactive();
+            engine.load();
+
+            try (TxWriter tw = new TxWriter(engine.getConfiguration().getFilesFacade(), engine.getConfiguration())) {
+                Path p = Path.getThreadLocal(engine.getConfiguration().getDbRoot()).concat(tt).concat(TXN_FILE_NAME);
+                tw.ofRW(p.$());
+                Assert.assertEquals(0, tw.getLagRowCount());
+                Assert.assertEquals(0, tw.getLagTxnCount());
+                Assert.assertEquals(Long.MAX_VALUE, tw.getLagMinTimestamp());
+                Assert.assertEquals(Long.MIN_VALUE, tw.getLagMaxTimestamp());
+                // Mess again
+
+                tw.setLagTxnCount(1);
+                tw.setLagRowCount(1000);
+                tw.setLagMinTimestamp(1_000_000L);
+                tw.setLagMaxTimestamp(100_000_000L);
+                if (negativeLagChecksum) {
+                    // A table with many commits: the conversion resets the lag at a negative empty-lag checksum.
+                    commitUntilNegativeEmptyLagChecksum(tw);
+                } else {
+                    tw.commit(new ObjList<>());
+                }
+            }
+
+            execute("alter table " + tableName + " set type wal", sqlExecutionContext);
+            engine.releaseInactive();
+            // The conversion runs at startup, where no transaction tracker is left from the table's first WAL life.
+            engine.getTableSequencerAPI().purgeTxnTracker(tt.getDirName());
+            engine.load();
+
+            try (TxWriter tw = new TxWriter(engine.getConfiguration().getFilesFacade(), engine.getConfiguration())) {
+                Path p = Path.getThreadLocal(engine.getConfiguration().getDbRoot()).concat(tt).concat(TXN_FILE_NAME);
+                tw.ofRW(p.$());
+                Assert.assertEquals(0, tw.getLagRowCount());
+                Assert.assertEquals(0, tw.getLagTxnCount());
+                Assert.assertEquals(Long.MAX_VALUE, tw.getLagMinTimestamp());
+                Assert.assertEquals(Long.MIN_VALUE, tw.getLagMaxTimestamp());
+                Assert.assertEquals(0, tw.getSeqTxn());
+            }
+
+            // The first WAL transaction after the conversion is applied, and the apply job goes idle.
+            execute("insert into " + tableName + " values (2, '2022-02-24T01:00:00.000000Z')");
+            drainWalQueueBounded();
+            assertQuery(tableName)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            x\tts
+                            1\t2022-02-24T00:00:00.000000Z
+                            2\t2022-02-24T01:00:00.000000Z
+                            """);
+            assertQuery("select suspended, writerTxn = sequencerTxn caught_up from wal_tables() where name = '" + tableName + "'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("suspended\tcaught_up\nfalse\ttrue\n");
+        });
     }
 
     private void testCreateDropRestartRestart0() throws Exception {
@@ -2289,7 +2881,13 @@ public class WalTableSqlTest extends AbstractCairoTest {
         });
     }
 
-    private void testDropFailedWhileDataFileLocked(final String fileName) throws Exception {
+    // The first purge of the dropped table fails to remove fileName, a file in the table directory, as Windows does on
+    // a file still open, and goes on to delete the partitions. The retries must not open a writer over the half-deleted
+    // table: _txn still counts the rows of the deleted VARCHAR column files. Such a writer fails sooner, on the deleted
+    // symbol files, when the table has SYMBOL columns, so only the symbol file case, hasSymbols, creates them.
+    private void testDropRetriedWhenFileLocked(final String fileName, boolean hasSymbols) throws Exception {
+        // a merge-append table keeps the last partition's columns closed, so a writer open would not map them
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
         AtomicBoolean latch = new AtomicBoolean();
         FilesFacade ff = new TestFilesFacadeImpl() {
             @Override
@@ -2304,37 +2902,40 @@ public class WalTableSqlTest extends AbstractCairoTest {
             String tableName = testName.getMethodName();
             execute("create table " + tableName + " as (" +
                     "select x, " +
-                    " rnd_symbol('AB', 'BC', 'CD') sym, " +
-                    " rnd_symbol('DE', null, 'EF', 'FG') sym2, " +
+                    (hasSymbols ? " rnd_symbol('AB', 'BC', 'CD') sym, rnd_symbol('DE', null, 'EF', 'FG') sym2, " : "") +
+                    " rnd_varchar(1, 40, 1) v, " +
                     " timestamp_sequence('2022-02-24', 1000000L) ts " +
-                    " from long_sequence(1)" +
+                    " from long_sequence(6)" +
                     ") timestamp(ts) partition by DAY WAL"
             );
-
             drainWalQueue();
 
-            TableToken sysTableName1 = engine.verifyTableName(tableName);
+            TableToken tableToken = engine.verifyTableName(tableName);
             execute("drop table " + tableName);
 
             latch.set(true);
             drainWalQueue();
+            Path path = Path.PATH.get().of(configuration.getDbRoot()).concat(tableToken).concat(fileName);
+            Assert.assertTrue(Utf8s.toString(path), Files.exists(path.$()));
+            path.of(configuration.getDbRoot()).concat(tableToken).concat("2022-02-24").concat("v.d");
+            Assert.assertFalse(Utf8s.toString(path), Files.exists(path.$()));
 
             latch.set(false);
             if (Os.type == Os.WINDOWS) {
                 // Release WAL writers
                 engine.releaseInactive();
             }
-
             drainWalQueue();
 
-            checkTableFilesExist(sysTableName1, "2022-02-24", "x.d", false);
-            checkWalFilesRemoved(sysTableName1);
-
-            assertException(tableName, 0, "does not exist");
+            checkTableFilesExist(tableToken, "2022-02-24", "x.d", false);
+            checkTableFilesExist(tableToken, "2022-02-24", "v.d", false);
+            checkWalFilesRemoved(tableToken);
+            assertQuery(tableName).fails(0, "does not exist");
         });
     }
 
-    private void testInsertAsSelectBatched(String destTableCreateAttr) throws Exception {
+    private void testInsertAsSelectBatched(boolean hasTimestampClause) throws Exception {
+        var destTableCreateAttr = hasTimestampClause ? "timestamp (timestamp) PARTITION BY DAY WAL DEDUP UPSERT KEYS(timestamp, nuuid)" : "";
         assertMemoryLeak(() -> {
             execute("CREATE TABLE \"nhs\" (\n" +
                     "  nuuid SYMBOL capacity 256 CACHE index capacity 256,\n" +
@@ -2384,13 +2985,125 @@ public class WalTableSqlTest extends AbstractCairoTest {
 
             drainWalQueue();
 
-            assertSql(
+            var a = assertQuery("nhs")
+                    .noLeakCheck()
+                    .expectSize();
+
+            if (hasTimestampClause) {
+                a.timestamp("timestamp");
+            }
+            a.returns("""
+                    nuuid\tlns\thst\tslt\tise\tvvv\tcut\tmup\tmub\tnrb\tntb\tdup\ttimestamp
+                    asdf\t123\tasdff\t222\ttrue\t1.2.3\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-01T03:25:21.312321Z
                     """
-                            nuuid\tlns\thst\tslt\tise\tvvv\tcut\tmup\tmub\tnrb\tntb\tdup\ttimestamp
-                            asdf\t123\tasdff\t222\ttrue\t1.2.3\tnull\tnull\tnull\tnull\tnull\tnull\t1970-01-01T03:25:21.312321Z
-                            """,
-                    "nhs"
             );
         });
+    }
+
+    private void testWalBlockApplyInOrderBackfillWideTimestampRange(
+            String timestampType,
+            long backfillLo,
+            long tsStep,
+            int rowsPerTxn,
+            long rowStep,
+            long existingTs,
+            String expectedSummary
+    ) throws Exception {
+        // A backlog of txns from one WAL segment, each later than the previous, all
+        // earlier than the table max timestamp. TableWriter applies such a block
+        // without the O3 sort, so the whole backlog applies as one block: one table commit.
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.DEBUG_WAL_APPLY_BLOCK_FAILURE_NO_RETRY, true);
+            // A negative quota gives ApplyWal2TableJob a one-day time limit, so a slow
+            // run cannot cut the lookahead pre-read or the apply loop short and split
+            // the backlog across commits
+            node1.setProperty(PropertyKey.CAIRO_WAL_APPLY_TABLE_TIME_QUOTA, -1);
+            final int txnCount = 300;
+            execute("CREATE TABLE t (v LONG, ts " + timestampType + ") TIMESTAMP(ts) PARTITION BY MONTH WAL");
+            final TableToken tableToken = engine.verifyTableName("t");
+
+            try (WalWriter walWriter = engine.getWalWriter(tableToken)) {
+                TableWriter.Row row = walWriter.newRow(existingTs);
+                row.putLong(0, 1000);
+                row.append();
+                walWriter.commit();
+            }
+            drainWalQueue();
+            final long txnBefore = getTableTxn(tableToken);
+
+            try (WalWriter walWriter = engine.getWalWriter(tableToken)) {
+                for (int i = 0; i < txnCount; i++) {
+                    for (int j = 0; j < rowsPerTxn; j++) {
+                        TableWriter.Row row = walWriter.newRow(backfillLo + i * tsStep + j * rowStep);
+                        row.putLong(0, i);
+                        row.append();
+                    }
+                    walWriter.commit();
+                }
+            }
+            drainWalQueue();
+
+            Assert.assertFalse(
+                    "WAL block apply failed and suspended the table",
+                    engine.getTableSequencerAPI().isSuspended(tableToken)
+            );
+            Assert.assertEquals("table commits to apply the backlog", 1, getTableTxn(tableToken) - txnBefore);
+            assertQuery("SELECT count(), min(ts), max(ts), sum(v) FROM t")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\tmin\tmax\tsum\n" + expectedSummary);
+        });
+    }
+
+    private void testWalBlockApplyManySmallTxnsWideTimestampRange(
+            String timestampType,
+            long lateTs,
+            long newTs,
+            long tsStep,
+            String expectedSummary
+    ) throws Exception {
+        // Reproduces https://github.com/questdb/questdb/issues/7989
+        // A backlog of tiny O3 transactions with a wide timestamp spread used to
+        // build a WAL block whose radix sort key (timestamp offset + txn index)
+        // did not fit 64 bits. The sort failed with
+        // error_sort_timestamp_txn_range_overflow and TableWriter fell back to
+        // 1-by-1 apply. The test disables that fallback, so a block apply
+        // failure suspends the table instead of being silently retried.
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.DEBUG_WAL_APPLY_BLOCK_FAILURE_NO_RETRY, true);
+            final int txnCount = 300;
+            execute("CREATE TABLE t (v LONG, ts " + timestampType + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken tableToken = engine.verifyTableName("t");
+
+            try (WalWriter walWriter = engine.getWalWriter(tableToken)) {
+                for (int i = 0; i < txnCount; i++) {
+                    // alternate between fresh rows and late rows
+                    long ts = ((i & 1) == 0 ? newTs : lateTs) + i * tsStep;
+                    TableWriter.Row row = walWriter.newRow(ts);
+                    row.putLong(0, i);
+                    row.append();
+                    walWriter.commit();
+                }
+            }
+
+            drainWalQueue();
+
+            Assert.assertFalse(
+                    "WAL block apply failed and suspended the table",
+                    engine.getTableSequencerAPI().isSuspended(tableToken)
+            );
+            assertQuery("SELECT count(), min(ts), max(ts), sum(v) FROM t")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\tmin\tmax\tsum\n" + expectedSummary);
+        });
+    }
+
+    private record LargeVarcharRow(String ts, char fill, int size, String prefix) {
+        String value() {
+            return prefix + String.valueOf(fill).repeat(size - prefix.length());
+        }
     }
 }

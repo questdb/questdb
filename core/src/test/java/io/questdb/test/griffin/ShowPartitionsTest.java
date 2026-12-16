@@ -26,9 +26,14 @@ package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.PartitionCompactionScanJob;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.TxWriter;
 import io.questdb.cairo.pool.PoolListener;
 import io.questdb.griffin.SqlException;
 import io.questdb.mp.SOCountDownLatch;
@@ -137,10 +142,10 @@ public class ShowPartitionsTest extends AbstractCairoTest {
                 Assert.assertEquals(0, Files.softLink(srcPath.$(), dstPath.$()));
                 assertShowPartitions(
                         """
-                                index\tpartitionBy\tname\tminTimestamp\tmaxTimestamp\tnumRows\tdiskSize\tdiskSizeHuman\treadOnly\tactive\tattached\tdetached\tattachable\thasParquetGenerated\tisParquet\tparquetFileSize
-                                0\tDAY\t2023-03-13\t2023-03-13T04:47:59.900000Z\t2023-03-13T23:59:59.500000Z\t5\tSIZE\tHUMAN\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\tfalse\t-1
-                                1\tDAY\t2023-03-14\t2023-03-14T04:47:59.400000Z\t2023-03-14T23:59:59.000000Z\t5\tSIZE\tHUMAN\tfalse\ttrue\ttrue\tfalse\tfalse\tfalse\tfalse\t-1
-                                null\tDAY\t2023-03.attachable\t\t\t-1\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\ttrue\tfalse\tfalse\t-1
+                                index\tpartitionBy\tname\tminTimestamp\tmaxTimestamp\tnumRows\tdiskSize\tdiskSizeHuman\treadOnly\tactive\tattached\tdetached\tattachable\thasParquetGenerated\tisParquet\tparquetFileSize\tseqTxn\tisRemotelyServed\tdeadRows\tlastWriteTimestamp\tpieceCount
+                                0\tDAY\t2023-03-13\t2023-03-13T04:47:59.900000Z\t2023-03-13T23:59:59.500000Z\t5\tSIZE\tHUMAN\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\t0\t\t1
+                                1\tDAY\t2023-03-14\t2023-03-14T04:47:59.400000Z\t2023-03-14T23:59:59.000000Z\t5\tSIZE\tHUMAN\tfalse\ttrue\ttrue\tfalse\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\t0\t\t1
+                                null\tDAY\t2023-03.attachable\t\t\t-1\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\ttrue\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
                                 """,
                         tabName);
             }
@@ -195,10 +200,10 @@ public class ShowPartitionsTest extends AbstractCairoTest {
                 Assert.assertEquals(0, Files.softLink(srcPath.$(), dstPath.$()));
                 assertShowPartitions(
                         """
-                                index\tpartitionBy\tname\tminTimestamp\tmaxTimestamp\tnumRows\tdiskSize\tdiskSizeHuman\treadOnly\tactive\tattached\tdetached\tattachable\thasParquetGenerated\tisParquet\tparquetFileSize
-                                0\tDAY\t2023-03-13\t2023-03-13T04:47:59.900000Z\t2023-03-13T23:59:59.500000Z\t5\tSIZE\tHUMAN\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\tfalse\t-1
-                                1\tDAY\t2023-03-14\t2023-03-14T04:47:59.400000Z\t2023-03-14T23:59:59.000000Z\t5\tSIZE\tHUMAN\tfalse\ttrue\ttrue\tfalse\tfalse\tfalse\tfalse\t-1
-                                null\tDAY\t2023-03-15.attachable\t\t\t-1\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\ttrue\tfalse\tfalse\t-1
+                                index\tpartitionBy\tname\tminTimestamp\tmaxTimestamp\tnumRows\tdiskSize\tdiskSizeHuman\treadOnly\tactive\tattached\tdetached\tattachable\thasParquetGenerated\tisParquet\tparquetFileSize\tseqTxn\tisRemotelyServed\tdeadRows\tlastWriteTimestamp\tpieceCount
+                                0\tDAY\t2023-03-13\t2023-03-13T04:47:59.900000Z\t2023-03-13T23:59:59.500000Z\t5\tSIZE\tHUMAN\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\t0\t\t1
+                                1\tDAY\t2023-03-14\t2023-03-14T04:47:59.400000Z\t2023-03-14T23:59:59.000000Z\t5\tSIZE\tHUMAN\tfalse\ttrue\ttrue\tfalse\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\t0\t\t1
+                                null\tDAY\t2023-03-15.attachable\t\t\t-1\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\ttrue\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
                                 """,
                         tabName);
             }
@@ -221,8 +226,113 @@ public class ShowPartitionsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testShowPartitionsRemotelyServedPartition() throws Exception {
+        String tableName = testTableName(testName.getMethodName());
+        assertMemoryLeak(() -> {
+            execute(
+                    "CREATE TABLE " + tableName + " AS (" +
+                            "    SELECT x::INT id," +
+                            "        timestamp_sequence('2023-01-01', 24 * 3600 * 1_000_000L) ts" +
+                            "    FROM long_sequence(3)" +
+                            ") TIMESTAMP(ts) PARTITION BY DAY" + (isWal ? " WAL" : "")
+            );
+            if (isWal) {
+                drainWalQueue();
+            }
+            execute("ALTER TABLE " + tableName + " CONVERT PARTITION TO PARQUET LIST '2023-01-01'");
+            if (isWal) {
+                drainWalQueue();
+            }
+
+            // Stage the remotely-served shape: clear the generated bit and set REMOTE on the converted partition.
+            TableToken token = engine.verifyTableName(tableName);
+            try (TableWriter writer = engine.getWriter(token, "test")) {
+                TxWriter tx = writer.getTxWriter();
+                Assert.assertTrue("partition must be parquet format", tx.isPartitionParquet(0));
+                tx.setPartitionParquetGenerated(0, false);
+                tx.setPartitionRemote(0, true);
+                tx.bumpPartitionTableVersion();
+                tx.commit(writer.getDenseSymbolMapWriters());
+                Assert.assertTrue("partition must remain parquet format", tx.isPartitionParquet(0));
+                Assert.assertTrue("partition must be remote", tx.isPartitionRemote(0));
+            }
+
+            assertQuery("SELECT name, isParquet, hasParquetGenerated, isRemotelyServed" +
+                    " FROM table_partitions('" + tableName + "')" +
+                    " WHERE attached" +
+                    " ORDER BY name")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            name\tisParquet\thasParquetGenerated\tisRemotelyServed
+                            2023-01-01\ttrue\tfalse\ttrue
+                            2023-01-02\tfalse\tfalse\tfalse
+                            2023-01-03\tfalse\tfalse\tfalse
+                            """);
+        });
+    }
+
+    @Test
+    public void testShowPartitionsParquetGeneratedNotSwitchedPartition() throws Exception {
+        String tableName = testTableName(testName.getMethodName());
+        assertMemoryLeak(() -> {
+            execute(
+                    "CREATE TABLE " + tableName + " AS (" +
+                            "    SELECT x::INT id," +
+                            "        timestamp_sequence('2023-01-01', 24 * 3600 * 1_000_000L) ts" +
+                            "    FROM long_sequence(3)" +
+                            ") TIMESTAMP(ts) PARTITION BY DAY" + (isWal ? " WAL" : "")
+            );
+            if (isWal) {
+                drainWalQueue();
+            }
+
+            // Generated-not-switched: a parquet copy installed beside the native files of the first partition.
+            TableToken token = engine.verifyTableName(tableName);
+            final long partitionTs;
+            final long nameTxn;
+            try (TableReader reader = engine.getReader(token)) {
+                partitionTs = reader.getTxFile().getPartitionTimestampByIndex(0);
+                nameTxn = reader.getTxFile().getPartitionNameTxn(0);
+            }
+            engine.releaseAllWriters();
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_CHECK_INTERVAL, -1);
+            try (PartitionCompactionScanJob job = new PartitionCompactionScanJob(engine)) {
+                Assert.assertTrue(engine.getPartitionCompactionRequestQueue().tryRequestParquetGeneration(token, partitionTs));
+                Assert.assertTrue("the request must dispatch the parquet copy", job.run());
+            }
+            final long dataParquetSize;
+            try (TableReader reader = engine.getReader(token); Path path = new Path()) {
+                Assert.assertFalse("partition must stay native-format", reader.getTxFile().isPartitionParquet(0));
+                Assert.assertTrue("partition must be parquet_generated", reader.getTxFile().isPartitionParquetGenerated(0));
+                path.of(configuration.getDbRoot()).concat(token);
+                TableUtils.setPathForNativePartition(path, ColumnType.TIMESTAMP, PartitionBy.DAY, partitionTs, nameTxn);
+                path.concat(TableUtils.PARQUET_PARTITION_NAME);
+                dataParquetSize = configuration.getFilesFacade().length(path.$());
+                Assert.assertTrue("the installed data.parquet must have positive size", dataParquetSize > 0);
+            }
+
+            // The generated-not-switched branch stats the local data.parquet for parquetFileSize:
+            // offset 3 of _txn holds the seqTxn for a native partition, not a size.
+            assertQuery("SELECT name, isParquet, hasParquetGenerated, isRemotelyServed, parquetFileSize" +
+                    " FROM table_partitions('" + tableName + "')" +
+                    " WHERE attached" +
+                    " ORDER BY name")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("name\tisParquet\thasParquetGenerated\tisRemotelyServed\tparquetFileSize\n" +
+                            "2023-01-01\tfalse\ttrue\tfalse\t" + dataParquetSize + "\n" +
+                            "2023-01-02\tfalse\tfalse\tfalse\t-1\n" +
+                            "2023-01-03\tfalse\tfalse\tfalse\t-1\n");
+        });
+    }
+
+    @Test
     public void testShowPartitionsDetachedPartitionPlusAttachable() throws Exception {
         Assume.assumeFalse(Os.isWindows()); // no links in windows
+        // Freeze automatic save points: the ATTACH itself must remove the sources it attached.
+        node1.setProperty(PropertyKey.CAIRO_ADAPTIVE_EPOCH_INTERVAL, Long.MAX_VALUE);
+        node1.setProperty(PropertyKey.CAIRO_ADAPTIVE_EPOCH_MAX_ROWS, 0);
         String tableName = testTableName(testName.getMethodName());
         assertMemoryLeak(() -> {
             TableToken tableToken = createTable(tableName);
@@ -244,34 +354,43 @@ public class ShowPartitionsTest extends AbstractCairoTest {
             }
             assertShowPartitions(
                     """
-                            index\tpartitionBy\tname\tminTimestamp\tmaxTimestamp\tnumRows\tdiskSize\tdiskSizeHuman\treadOnly\tactive\tattached\tdetached\tattachable\thasParquetGenerated\tisParquet\tparquetFileSize
-                            0\tMONTH\t2023-06\t2023-06-01T00:00:00.000000Z\t2023-06-25T00:00:00.000000Z\t97\tSIZE\tHUMAN\tfalse\ttrue\ttrue\tfalse\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-01.detached\t2023-01-01T06:00:00.000000Z\t2023-01-31T18:00:00.000000Z\t123\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-02.detached\t2023-02-01T00:00:00.000000Z\t2023-02-28T18:00:00.000000Z\t112\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-03.detached\t2023-03-01T00:00:00.000000Z\t2023-03-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-04.detached\t2023-04-01T00:00:00.000000Z\t2023-04-30T18:00:00.000000Z\t120\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-05.detached\t2023-05-01T00:00:00.000000Z\t2023-05-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-02.attachable\t2023-02-01T00:00:00.000000Z\t2023-02-28T18:00:00.000000Z\t112\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\ttrue\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-03.attachable\t2023-03-01T00:00:00.000000Z\t2023-03-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\ttrue\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-04.attachable\t2023-04-01T00:00:00.000000Z\t2023-04-30T18:00:00.000000Z\t120\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\ttrue\tfalse\tfalse\t-1
+                            index\tpartitionBy\tname\tminTimestamp\tmaxTimestamp\tnumRows\tdiskSize\tdiskSizeHuman\treadOnly\tactive\tattached\tdetached\tattachable\thasParquetGenerated\tisParquet\tparquetFileSize\tseqTxn\tisRemotelyServed\tdeadRows\tlastWriteTimestamp\tpieceCount
+                            0\tMONTH\t2023-06\t2023-06-01T00:00:00.000000Z\t2023-06-25T00:00:00.000000Z\t97\tSIZE\tHUMAN\tfalse\ttrue\ttrue\tfalse\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\t0\t\t1
+                            null\tMONTH\t2023-01.detached\t2023-01-01T06:00:00.000000Z\t2023-01-31T18:00:00.000000Z\t123\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
+                            null\tMONTH\t2023-02.detached\t2023-02-01T00:00:00.000000Z\t2023-02-28T18:00:00.000000Z\t112\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
+                            null\tMONTH\t2023-03.detached\t2023-03-01T00:00:00.000000Z\t2023-03-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
+                            null\tMONTH\t2023-04.detached\t2023-04-01T00:00:00.000000Z\t2023-04-30T18:00:00.000000Z\t120\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
+                            null\tMONTH\t2023-05.detached\t2023-05-01T00:00:00.000000Z\t2023-05-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
+                            null\tMONTH\t2023-02.attachable\t2023-02-01T00:00:00.000000Z\t2023-02-28T18:00:00.000000Z\t112\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\ttrue\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
+                            null\tMONTH\t2023-03.attachable\t2023-03-01T00:00:00.000000Z\t2023-03-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\ttrue\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
+                            null\tMONTH\t2023-04.attachable\t2023-04-01T00:00:00.000000Z\t2023-04-30T18:00:00.000000Z\t120\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\ttrue\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
                             """,
                     tableName);
             execute("ALTER TABLE " + tableName + " ATTACH PARTITION LIST '2023-02', '2023-03'", sqlExecutionContext);
             if (isWal) {
                 drainWalQueue();
+                if (configuration.getCommitMode() == CommitMode.ADAPTIVE) {
+                    // The writer writes into an attached partition's files in place, and they are its source's
+                    // files, so the ATTACH takes the save points that cover it in both generations before it
+                    // returns, and the second deletes the sources it attached.
+                    assertQuery("SELECT name FROM table_partitions('" + tableName + "') WHERE attachable ORDER BY name")
+                            .noLeakCheck()
+                            .sizeMayVary()
+                            .returns("name\n2023-04.attachable\n");
+                }
             }
             assertShowPartitions(
                     """
-                            index\tpartitionBy\tname\tminTimestamp\tmaxTimestamp\tnumRows\tdiskSize\tdiskSizeHuman\treadOnly\tactive\tattached\tdetached\tattachable\thasParquetGenerated\tisParquet\tparquetFileSize
-                            0\tMONTH\t2023-02\t2023-02-01T00:00:00.000000Z\t2023-02-28T18:00:00.000000Z\t112\tSIZE\tHUMAN\ttrue\tfalse\ttrue\tfalse\tfalse\tfalse\tfalse\t-1
-                            1\tMONTH\t2023-03\t2023-03-01T00:00:00.000000Z\t2023-03-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\ttrue\tfalse\ttrue\tfalse\tfalse\tfalse\tfalse\t-1
-                            2\tMONTH\t2023-06\t2023-06-01T00:00:00.000000Z\t2023-06-25T00:00:00.000000Z\t97\tSIZE\tHUMAN\tfalse\ttrue\ttrue\tfalse\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-01.detached\t2023-01-01T06:00:00.000000Z\t2023-01-31T18:00:00.000000Z\t123\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-02.detached\t2023-02-01T00:00:00.000000Z\t2023-02-28T18:00:00.000000Z\t112\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-03.detached\t2023-03-01T00:00:00.000000Z\t2023-03-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-04.detached\t2023-04-01T00:00:00.000000Z\t2023-04-30T18:00:00.000000Z\t120\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-05.detached\t2023-05-01T00:00:00.000000Z\t2023-05-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-04.attachable\t2023-04-01T00:00:00.000000Z\t2023-04-30T18:00:00.000000Z\t120\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\ttrue\tfalse\tfalse\t-1
+                            index\tpartitionBy\tname\tminTimestamp\tmaxTimestamp\tnumRows\tdiskSize\tdiskSizeHuman\treadOnly\tactive\tattached\tdetached\tattachable\thasParquetGenerated\tisParquet\tparquetFileSize\tseqTxn\tisRemotelyServed\tdeadRows\tlastWriteTimestamp\tpieceCount
+                            0\tMONTH\t2023-02\t2023-02-01T00:00:00.000000Z\t2023-02-28T18:00:00.000000Z\t112\tSIZE\tHUMAN\ttrue\tfalse\ttrue\tfalse\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\t0\t\t1
+                            1\tMONTH\t2023-03\t2023-03-01T00:00:00.000000Z\t2023-03-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\ttrue\tfalse\ttrue\tfalse\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\t0\t\t1
+                            2\tMONTH\t2023-06\t2023-06-01T00:00:00.000000Z\t2023-06-25T00:00:00.000000Z\t97\tSIZE\tHUMAN\tfalse\ttrue\ttrue\tfalse\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\t0\t\t1
+                            null\tMONTH\t2023-01.detached\t2023-01-01T06:00:00.000000Z\t2023-01-31T18:00:00.000000Z\t123\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
+                            null\tMONTH\t2023-02.detached\t2023-02-01T00:00:00.000000Z\t2023-02-28T18:00:00.000000Z\t112\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
+                            null\tMONTH\t2023-03.detached\t2023-03-01T00:00:00.000000Z\t2023-03-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
+                            null\tMONTH\t2023-04.detached\t2023-04-01T00:00:00.000000Z\t2023-04-30T18:00:00.000000Z\t120\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
+                            null\tMONTH\t2023-05.detached\t2023-05-01T00:00:00.000000Z\t2023-05-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
+                            null\tMONTH\t2023-04.attachable\t2023-04-01T00:00:00.000000Z\t2023-04-30T18:00:00.000000Z\t120\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\ttrue\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
                             """,
                     tableName);
         });
@@ -289,13 +408,13 @@ public class ShowPartitionsTest extends AbstractCairoTest {
             deleteFile(tableName, "2023-04" + TableUtils.DETACHED_DIR_MARKER, TableUtils.META_FILE_NAME);
             assertShowPartitions(
                     """
-                            index\tpartitionBy\tname\tminTimestamp\tmaxTimestamp\tnumRows\tdiskSize\tdiskSizeHuman\treadOnly\tactive\tattached\tdetached\tattachable\thasParquetGenerated\tisParquet\tparquetFileSize
-                            0\tMONTH\t2023-06\t2023-06-01T00:00:00.000000Z\t2023-06-25T00:00:00.000000Z\t97\tSIZE\tHUMAN\tfalse\ttrue\ttrue\tfalse\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-01.detached\t2023-01-01T06:00:00.000000Z\t2023-01-31T18:00:00.000000Z\t123\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-02.detached\t2023-02-01T00:00:00.000000Z\t2023-02-28T18:00:00.000000Z\t112\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-03.detached\t2023-03-01T00:00:00.000000Z\t2023-03-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-04.detached\t\t\t-1\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-05.detached\t2023-05-01T00:00:00.000000Z\t2023-05-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
+                            index\tpartitionBy\tname\tminTimestamp\tmaxTimestamp\tnumRows\tdiskSize\tdiskSizeHuman\treadOnly\tactive\tattached\tdetached\tattachable\thasParquetGenerated\tisParquet\tparquetFileSize\tseqTxn\tisRemotelyServed\tdeadRows\tlastWriteTimestamp\tpieceCount
+                            0\tMONTH\t2023-06\t2023-06-01T00:00:00.000000Z\t2023-06-25T00:00:00.000000Z\t97\tSIZE\tHUMAN\tfalse\ttrue\ttrue\tfalse\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\t0\t\t1
+                            null\tMONTH\t2023-01.detached\t2023-01-01T06:00:00.000000Z\t2023-01-31T18:00:00.000000Z\t123\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
+                            null\tMONTH\t2023-02.detached\t2023-02-01T00:00:00.000000Z\t2023-02-28T18:00:00.000000Z\t112\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
+                            null\tMONTH\t2023-03.detached\t2023-03-01T00:00:00.000000Z\t2023-03-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
+                            null\tMONTH\t2023-04.detached\t\t\t-1\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
+                            null\tMONTH\t2023-05.detached\t2023-05-01T00:00:00.000000Z\t2023-05-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
                             """,
                     tableName);
         });
@@ -313,13 +432,13 @@ public class ShowPartitionsTest extends AbstractCairoTest {
             deleteFile(tableName, "2023-04" + TableUtils.DETACHED_DIR_MARKER, "timestamp.d");
             assertShowPartitions(
                     """
-                            index\tpartitionBy\tname\tminTimestamp\tmaxTimestamp\tnumRows\tdiskSize\tdiskSizeHuman\treadOnly\tactive\tattached\tdetached\tattachable\thasParquetGenerated\tisParquet\tparquetFileSize
-                            0\tMONTH\t2023-06\t2023-06-01T00:00:00.000000Z\t2023-06-25T00:00:00.000000Z\t97\tSIZE\tHUMAN\tfalse\ttrue\ttrue\tfalse\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-01.detached\t2023-01-01T06:00:00.000000Z\t2023-01-31T18:00:00.000000Z\t123\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-02.detached\t2023-02-01T00:00:00.000000Z\t2023-02-28T18:00:00.000000Z\t112\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-03.detached\t2023-03-01T00:00:00.000000Z\t2023-03-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-04.detached\t\t\t120\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-05.detached\t2023-05-01T00:00:00.000000Z\t2023-05-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
+                            index\tpartitionBy\tname\tminTimestamp\tmaxTimestamp\tnumRows\tdiskSize\tdiskSizeHuman\treadOnly\tactive\tattached\tdetached\tattachable\thasParquetGenerated\tisParquet\tparquetFileSize\tseqTxn\tisRemotelyServed\tdeadRows\tlastWriteTimestamp\tpieceCount
+                            0\tMONTH\t2023-06\t2023-06-01T00:00:00.000000Z\t2023-06-25T00:00:00.000000Z\t97\tSIZE\tHUMAN\tfalse\ttrue\ttrue\tfalse\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\t0\t\t1
+                            null\tMONTH\t2023-01.detached\t2023-01-01T06:00:00.000000Z\t2023-01-31T18:00:00.000000Z\t123\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
+                            null\tMONTH\t2023-02.detached\t2023-02-01T00:00:00.000000Z\t2023-02-28T18:00:00.000000Z\t112\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
+                            null\tMONTH\t2023-03.detached\t2023-03-01T00:00:00.000000Z\t2023-03-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
+                            null\tMONTH\t2023-04.detached\t\t\t120\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
+                            null\tMONTH\t2023-05.detached\t2023-05-01T00:00:00.000000Z\t2023-05-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
                             """,
                     tableName);
         });
@@ -337,13 +456,13 @@ public class ShowPartitionsTest extends AbstractCairoTest {
             deleteFile(tableName, "2023-04" + TableUtils.DETACHED_DIR_MARKER, TableUtils.TXN_FILE_NAME);
             assertShowPartitions(
                     """
-                            index\tpartitionBy\tname\tminTimestamp\tmaxTimestamp\tnumRows\tdiskSize\tdiskSizeHuman\treadOnly\tactive\tattached\tdetached\tattachable\thasParquetGenerated\tisParquet\tparquetFileSize
-                            0\tMONTH\t2023-06\t2023-06-01T00:00:00.000000Z\t2023-06-25T00:00:00.000000Z\t97\tSIZE\tHUMAN\tfalse\ttrue\ttrue\tfalse\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-01.detached\t2023-01-01T06:00:00.000000Z\t2023-01-31T18:00:00.000000Z\t123\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-02.detached\t2023-02-01T00:00:00.000000Z\t2023-02-28T18:00:00.000000Z\t112\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-03.detached\t2023-03-01T00:00:00.000000Z\t2023-03-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-04.detached\t\t\t-1\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-05.detached\t2023-05-01T00:00:00.000000Z\t2023-05-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
+                            index\tpartitionBy\tname\tminTimestamp\tmaxTimestamp\tnumRows\tdiskSize\tdiskSizeHuman\treadOnly\tactive\tattached\tdetached\tattachable\thasParquetGenerated\tisParquet\tparquetFileSize\tseqTxn\tisRemotelyServed\tdeadRows\tlastWriteTimestamp\tpieceCount
+                            0\tMONTH\t2023-06\t2023-06-01T00:00:00.000000Z\t2023-06-25T00:00:00.000000Z\t97\tSIZE\tHUMAN\tfalse\ttrue\ttrue\tfalse\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\t0\t\t1
+                            null\tMONTH\t2023-01.detached\t2023-01-01T06:00:00.000000Z\t2023-01-31T18:00:00.000000Z\t123\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
+                            null\tMONTH\t2023-02.detached\t2023-02-01T00:00:00.000000Z\t2023-02-28T18:00:00.000000Z\t112\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
+                            null\tMONTH\t2023-03.detached\t2023-03-01T00:00:00.000000Z\t2023-03-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
+                            null\tMONTH\t2023-04.detached\t\t\t-1\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
+                            null\tMONTH\t2023-05.detached\t2023-05-01T00:00:00.000000Z\t2023-05-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
                             """,
                     tableName);
         });
@@ -361,12 +480,12 @@ public class ShowPartitionsTest extends AbstractCairoTest {
             }
             assertShowPartitions(
                     """
-                            index\tpartitionBy\tname\tminTimestamp\tmaxTimestamp\tnumRows\tdiskSize\tdiskSizeHuman\treadOnly\tactive\tattached\tdetached\tattachable\thasParquetGenerated\tisParquet\tparquetFileSize
-                            null\tMONTH\t2023-01.detached\t2023-01-01T06:00:00.000000Z\t2023-01-31T18:00:00.000000Z\t123\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-02.detached\t2023-02-01T00:00:00.000000Z\t2023-02-28T18:00:00.000000Z\t112\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-03.detached\t2023-03-01T00:00:00.000000Z\t2023-03-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-04.detached\t2023-04-01T00:00:00.000000Z\t2023-04-30T18:00:00.000000Z\t120\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
-                            null\tMONTH\t2023-05.detached\t2023-05-01T00:00:00.000000Z\t2023-05-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1
+                            index\tpartitionBy\tname\tminTimestamp\tmaxTimestamp\tnumRows\tdiskSize\tdiskSizeHuman\treadOnly\tactive\tattached\tdetached\tattachable\thasParquetGenerated\tisParquet\tparquetFileSize\tseqTxn\tisRemotelyServed\tdeadRows\tlastWriteTimestamp\tpieceCount
+                            null\tMONTH\t2023-01.detached\t2023-01-01T06:00:00.000000Z\t2023-01-31T18:00:00.000000Z\t123\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
+                            null\tMONTH\t2023-02.detached\t2023-02-01T00:00:00.000000Z\t2023-02-28T18:00:00.000000Z\t112\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
+                            null\tMONTH\t2023-03.detached\t2023-03-01T00:00:00.000000Z\t2023-03-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
+                            null\tMONTH\t2023-04.detached\t2023-04-01T00:00:00.000000Z\t2023-04-30T18:00:00.000000Z\t120\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
+                            null\tMONTH\t2023-05.detached\t2023-05-01T00:00:00.000000Z\t2023-05-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\tnull\t\tnull
                             """,
                     tableName);
         });
@@ -413,21 +532,84 @@ public class ShowPartitionsTest extends AbstractCairoTest {
                 drainWalQueue();
             }
 
-            assertQueryNoLeakCheck(
-                    "name\tminTimestamp\tmaxTimestamp\tnumRows\tisParquet\n" +
-                            "2023-01-01\t2023-01-01T00:00:00.000000Z\t2023-01-01T07:00:00.000000Z\t8\ttrue\n" +
-                            "2023-01-02\t2023-01-02T00:00:00.000000Z\t2023-01-02T00:00:00.000000Z\t1\tfalse\n",
-                    "SELECT name, minTimestamp, maxTimestamp, numRows, isParquet" +
-                            " FROM table_partitions('" + tableName + "')" +
-                            " WHERE attached" +
-                            " ORDER BY name",
-                    null, true, true, true
-            );
+            assertQuery("SELECT name, minTimestamp, maxTimestamp, numRows, isParquet" +
+                    " FROM table_partitions('" + tableName + "')" +
+                    " WHERE attached" +
+                    " ORDER BY name")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            name\tminTimestamp\tmaxTimestamp\tnumRows\tisParquet
+                            2023-01-01\t2023-01-01T00:00:00.000000Z\t2023-01-01T07:00:00.000000Z\t8\ttrue
+                            2023-01-02\t2023-01-02T00:00:00.000000Z\t2023-01-02T00:00:00.000000Z\t1\tfalse
+                            """);
 
             // Underlying data is still queryable — sum() over the partial-NULL
             // column returns the populated values without exploding on the
             // all-NULL chunk.
-            assertSql("sum\n35\n", "SELECT sum(v) FROM " + tableName);
+            assertQuery("SELECT sum(v) FROM " + tableName)
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("sum\n35\n");
+        });
+    }
+
+    @Test
+    public void testShowPartitionsParquetFormatWithoutGeneratedFlag() throws Exception {
+        // A partition can be in parquet FORMAT while its parquet-generated bit is
+        // cleared. Recovery paths and older binaries can reset the
+        // generated bit independently, so isParquet ends up true while the raw
+        // parquetGenerated bit is false. SHOW PARTITIONS must report
+        // hasParquetGenerated as true whenever the partition is parquet: a parquet
+        // partition implies a parquet file was generated for it.
+        String tableName = testTableName(testName.getMethodName());
+        assertMemoryLeak(() -> {
+            execute(
+                    "CREATE TABLE " + tableName + " AS (" +
+                            "    SELECT x::INT id," +
+                            "        timestamp_sequence('2023-01-01', 24 * 3600 * 1_000_000L) ts" +
+                            "    FROM long_sequence(3)" +
+                            ") TIMESTAMP(ts) PARTITION BY DAY" + (isWal ? " WAL" : "")
+            );
+            if (isWal) {
+                drainWalQueue();
+            }
+            execute("ALTER TABLE " + tableName + " CONVERT PARTITION TO PARQUET LIST '2023-01-01'");
+            if (isWal) {
+                drainWalQueue();
+            }
+
+            // Clear the parquet-generated bit while leaving the partition in
+            // parquet format, mimicking the divergent state described above.
+            TableToken token = engine.verifyTableName(tableName);
+            try (TableWriter writer = engine.getWriter(token, "test")) {
+                TxWriter tx = writer.getTxWriter();
+                Assert.assertTrue("partition must be parquet format", tx.isPartitionParquet(0));
+                Assert.assertTrue("partition must be parquet generated", tx.isPartitionParquetGenerated(0));
+                // Clear only the generated bit, preserving the parquet file size so the
+                // partition stays a valid parquet-format partition.
+                tx.setPartitionParquetGeneratedByRawIndex(0, false);
+                tx.bumpPartitionTableVersion();
+                tx.commit(writer.getDenseSymbolMapWriters());
+                Assert.assertFalse("raw parquet-generated bit must be cleared", tx.isPartitionParquetGenerated(0));
+                Assert.assertTrue("partition must remain parquet format", tx.isPartitionParquet(0));
+            }
+
+            // Despite the cleared raw bit, the parquet partition reports
+            // hasParquetGenerated as true.
+            assertQuery("SELECT name, hasParquetGenerated, isParquet" +
+                    " FROM table_partitions('" + tableName + "')" +
+                    " WHERE attached" +
+                    " ORDER BY name")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            name\thasParquetGenerated\tisParquet
+                            2023-01-01\ttrue\ttrue
+                            2023-01-02\tfalse\tfalse
+                            2023-01-03\tfalse\tfalse
+                            """);
         });
     }
 
@@ -459,20 +641,25 @@ public class ShowPartitionsTest extends AbstractCairoTest {
                 drainWalQueue();
             }
 
-            assertQueryNoLeakCheck(
-                    "name\tminTimestamp\tmaxTimestamp\tnumRows\tisParquet\n" +
-                            "2023-01-01\t2023-01-01T00:00:00.000000Z\t2023-01-01T18:00:00.000000Z\t4\ttrue\n" +
-                            "2023-01-02\t2023-01-02T00:00:00.000000Z\t2023-01-02T00:00:00.000000Z\t1\tfalse\n",
-                    "SELECT name, minTimestamp, maxTimestamp, numRows, isParquet" +
-                            " FROM table_partitions('" + tableName + "')" +
-                            " WHERE attached" +
-                            " ORDER BY name",
-                    null, true, true, true
-            );
+            assertQuery("SELECT name, minTimestamp, maxTimestamp, numRows, isParquet" +
+                    " FROM table_partitions('" + tableName + "')" +
+                    " WHERE attached" +
+                    " ORDER BY name")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            name\tminTimestamp\tmaxTimestamp\tnumRows\tisParquet
+                            2023-01-01\t2023-01-01T00:00:00.000000Z\t2023-01-01T18:00:00.000000Z\t4\ttrue
+                            2023-01-02\t2023-01-02T00:00:00.000000Z\t2023-01-02T00:00:00.000000Z\t1\tfalse
+                            """);
 
             // NULLs survived the round trip and the underlying data is
             // queryable.
-            assertSql("count\n2\n", "SELECT count() FROM " + tableName + " WHERE v IS NULL");
+            assertQuery("SELECT count() FROM " + tableName + " WHERE v IS NULL")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("count\n2\n");
         });
     }
 
@@ -481,18 +668,16 @@ public class ShowPartitionsTest extends AbstractCairoTest {
         String tableName = testTableName(testName.getMethodName());
         assertMemoryLeak(() -> {
             createTable(tableName);
-            assertQueryNoLeakCheck(
-                    replaceSizeToMatchOS(
+            assertQuery("SELECT * FROM table_partitions('" + tableName + "') WHERE active = true;")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .sizeMayVary()
+                    .returns(replaceSizeToMatchOS(
                             """
-                                    index\tpartitionBy\tname\tminTimestamp\tmaxTimestamp\tnumRows\tdiskSize\tdiskSizeHuman\treadOnly\tactive\tattached\tdetached\tattachable\thasParquetGenerated\tisParquet\tparquetFileSize
-                                    5\tMONTH\t2023-06\t2023-06-01T00:00:00.000000Z\t2023-06-25T00:00:00.000000Z\t97\tSIZE\tHUMAN\tfalse\ttrue\ttrue\tfalse\tfalse\tfalse\tfalse\t-1
+                                    index\tpartitionBy\tname\tminTimestamp\tmaxTimestamp\tnumRows\tdiskSize\tdiskSizeHuman\treadOnly\tactive\tattached\tdetached\tattachable\thasParquetGenerated\tisParquet\tparquetFileSize\tseqTxn\tisRemotelyServed\tdeadRows\tlastWriteTimestamp\tpieceCount
+                                    5\tMONTH\t2023-06\t2023-06-01T00:00:00.000000Z\t2023-06-25T00:00:00.000000Z\t97\tSIZE\tHUMAN\tfalse\ttrue\ttrue\tfalse\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\t0\t\t1
                                     """,
-                            tableName, configuration, engine, sink),
-                    "SELECT * FROM table_partitions('" + tableName + "') WHERE active = true;",
-                    null,
-                    false,
-                    false,
-                    true);
+                            tableName, configuration, engine, sink));
         });
     }
 
@@ -501,18 +686,16 @@ public class ShowPartitionsTest extends AbstractCairoTest {
         String tableName = testTableName(testName.getMethodName());
         assertMemoryLeak(() -> {
             createTable(tableName, PartitionBy.WEEK);
-            assertQueryNoLeakCheck(
-                    replaceSizeToMatchOS(
+            assertQuery("SELECT * FROM table_partitions('" + tableName + "') WHERE active = true;")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .sizeMayVary()
+                    .returns(replaceSizeToMatchOS(
                             """
-                                    index\tpartitionBy\tname\tminTimestamp\tmaxTimestamp\tnumRows\tdiskSize\tdiskSizeHuman\treadOnly\tactive\tattached\tdetached\tattachable\thasParquetGenerated\tisParquet\tparquetFileSize
-                                    25\tWEEK\t2023-W25\t2023-06-19T00:00:00.000000Z\t2023-06-25T00:00:00.000000Z\t25\tSIZE\tHUMAN\tfalse\ttrue\ttrue\tfalse\tfalse\tfalse\tfalse\t-1
+                                    index\tpartitionBy\tname\tminTimestamp\tmaxTimestamp\tnumRows\tdiskSize\tdiskSizeHuman\treadOnly\tactive\tattached\tdetached\tattachable\thasParquetGenerated\tisParquet\tparquetFileSize\tseqTxn\tisRemotelyServed\tdeadRows\tlastWriteTimestamp\tpieceCount
+                                    25\tWEEK\t2023-W25\t2023-06-19T00:00:00.000000Z\t2023-06-25T00:00:00.000000Z\t25\tSIZE\tHUMAN\tfalse\ttrue\ttrue\tfalse\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\t0\t\t1
                                     """,
-                            tableName, configuration, engine, sink),
-                    "SELECT * FROM table_partitions('" + tableName + "') WHERE active = true;",
-                    null,
-                    false,
-                    false,
-                    true);
+                            tableName, configuration, engine, sink));
         });
     }
 
@@ -525,26 +708,198 @@ public class ShowPartitionsTest extends AbstractCairoTest {
             if (isWal) {
                 drainWalQueue();
             }
-            assertQueryNoLeakCheck(
-                    replaceSizeToMatchOS(
+            assertQuery("SELECT * FROM partitions WHERE active = true;")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns(replaceSizeToMatchOS(
                             """
-                                    index\tpartitionBy\tname\tminTimestamp\tmaxTimestamp\tnumRows\tdiskSize\tdiskSizeHuman\treadOnly\tactive\tattached\tdetached\tattachable\thasParquetGenerated\tisParquet\tparquetFileSize
-                                    5\tMONTH\t2023-06\t2023-06-01T00:00:00.000000Z\t2023-06-25T00:00:00.000000Z\t97\tSIZE\tHUMAN\tfalse\ttrue\ttrue\tfalse\tfalse\tfalse\tfalse\t-1
+                                    index\tpartitionBy\tname\tminTimestamp\tmaxTimestamp\tnumRows\tdiskSize\tdiskSizeHuman\treadOnly\tactive\tattached\tdetached\tattachable\thasParquetGenerated\tisParquet\tparquetFileSize\tseqTxn\tisRemotelyServed\tdeadRows\tlastWriteTimestamp\tpieceCount
+                                    5\tMONTH\t2023-06\t2023-06-01T00:00:00.000000Z\t2023-06-25T00:00:00.000000Z\t97\tSIZE\tHUMAN\tfalse\ttrue\ttrue\tfalse\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\t0\t\t1
                                     """,
-                            tableName, configuration, engine, sink),
-                    "SELECT * FROM partitions WHERE active = true;",
-                    null,
-                    true,
-                    false,
-                    true);
+                            tableName, configuration, engine, sink));
+        });
+    }
+
+    @Test
+    public void testShowPartitionsSeqTxn() throws Exception {
+        // Focused value check for the seqTxn column (the rendering tests mask it behind a
+        // per-row token). Native seqTxn comes from _txn field 3; parquet seqTxn from the _pm footer.
+        String tableName = testTableName(testName.getMethodName());
+        assertMemoryLeak(() -> {
+            execute(
+                    "CREATE TABLE " + tableName + " AS (" +
+                            "    SELECT x::INT id," +
+                            "        timestamp_sequence('2023-01-01', 24 * 3600 * 1_000_000L) ts" +
+                            "    FROM long_sequence(3)" +
+                            ") TIMESTAMP(ts) PARTITION BY DAY" + (isWal ? " WAL" : "")
+            );
+            if (isWal) {
+                drainWalQueue();
+            }
+
+            String query = "SELECT name, isParquet, seqTxn" +
+                    " FROM table_partitions('" + tableName + "')" +
+                    " WHERE attached" +
+                    " ORDER BY name";
+
+            if (isWal) {
+                // Every native partition written by the single CTAS commit carries that commit's seqTxn.
+                assertQuery(query)
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .returns("""
+                                name\tisParquet\tseqTxn
+                                2023-01-01\tfalse\t1
+                                2023-01-02\tfalse\t1
+                                2023-01-03\tfalse\t1
+                                """);
+                // An O3 insert into the oldest partition is a new commit; only that partition's seqTxn moves.
+                execute("INSERT INTO " + tableName + " VALUES (99, '2023-01-01T12:00:00.000000Z')");
+                drainWalQueue();
+                assertQuery(query)
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .returns("""
+                                name\tisParquet\tseqTxn
+                                2023-01-01\tfalse\t2
+                                2023-01-02\tfalse\t1
+                                2023-01-03\tfalse\t1
+                                """);
+            } else {
+                // Non-WAL native partitions are never stamped; seqTxn has no value, rendered null.
+                assertQuery(query)
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .returns("""
+                                name\tisParquet\tseqTxn
+                                2023-01-01\tfalse\tnull
+                                2023-01-02\tfalse\tnull
+                                2023-01-03\tfalse\tnull
+                                """);
+            }
+
+            // Converting the oldest partition to parquet moves its seqTxn into the _pm footer.
+            // The footer carries the partition's own data seqTxn (the O3 insert's commit, 2),
+            // not the conversion commit's: conversion rewrites the storage format, not the data,
+            // so the stamp stays at the last write the parquet contains. A non-WAL table has no
+            // WAL seqTxn, so the footer records 0, which renders null (no value).
+            execute("ALTER TABLE " + tableName + " CONVERT PARTITION TO PARQUET LIST '2023-01-01'");
+            if (isWal) {
+                drainWalQueue();
+            }
+            assertQuery("SELECT name, isParquet, seqTxn" +
+                    " FROM table_partitions('" + tableName + "')" +
+                    " WHERE name = '2023-01-01'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .sizeMayVary()
+                    .returns("name\tisParquet\tseqTxn\n2023-01-01\ttrue\t" + (isWal ? "2" : "null") + "\n");
+        });
+    }
+
+    @Test
+    public void testShowPartitionsSubQueryAsLateralOuterSource() throws Exception {
+        // A LATERAL join that correlates its outer source by plain column equality reads that source
+        // once, so the cursor of the SHOW statement serves the join like any other outer source.
+        String tableName = testTableName(testName.getMethodName());
+        assertMemoryLeak(() -> {
+            createTable(tableName);
+            execute("CREATE TABLE picks (name SYMBOL)");
+            execute("INSERT INTO picks VALUES ('2023-01'), ('2023-03'), ('2023-01')");
+            assertQuery("SELECT o.name, l.c FROM (SHOW PARTITIONS FROM '" + tableName + "') o" +
+                    " JOIN LATERAL (SELECT count() c FROM picks p WHERE p.name = o.name) l ON true")
+                    .noRandomAccess()
+                    .returns("""
+                            name\tc
+                            2023-01\t2
+                            2023-02\t0
+                            2023-03\t1
+                            2023-04\t0
+                            2023-05\t0
+                            2023-06\t0
+                            """);
+        });
+    }
+
+    @Test
+    public void testShowPartitionsSubQueryFreedWhenNeverRead() throws Exception {
+        // The optimiser builds the cursor of a SHOW statement in a declared variable that nothing
+        // reads, and code generation never takes it over, so the compile must free it.
+        String tableName = testTableName(testName.getMethodName());
+        assertMemoryLeak(() -> {
+            createTable(tableName);
+            assertQuery("DECLARE @n := (SELECT count() FROM (SHOW PARTITIONS FROM '" + tableName + "')) SELECT x FROM long_sequence(2)")
+                    .expectSize()
+                    .returns("""
+                            x
+                            1
+                            2
+                            """);
+        });
+    }
+
+    @Test
+    public void testShowPartitionsSubQueryFreedWhenOptimiseFails() throws Exception {
+        // The optimiser builds the cursor of a SHOW statement before it resolves the rest of the
+        // query, so a failure after that must free it, like the cursor of a table function.
+        String tableName = testTableName(testName.getMethodName());
+        assertMemoryLeak(() -> {
+            createTable(tableName);
+            final String sql = "SELECT * FROM (SHOW PARTITIONS FROM '" + tableName + "') WHERE no_such_col = 1";
+            assertQuery(sql).fails(sql.indexOf("no_such_col"), "Invalid column: no_such_col");
+        });
+    }
+
+    @Test
+    public void testShowPartitionsSubQueryInParallelFilter() throws Exception {
+        // A filter that is not thread-safe compiles again for each worker of the shared query pool, and
+        // so does the SHOW statement in its sub-query. Every compile needs a cursor of its own, and the
+        // plan frees each of them, along with the native path it holds.
+        String tableName = testTableName(testName.getMethodName());
+        assertMemoryLeak(() -> {
+            createTable(tableName);
+            execute("CREATE TABLE picks (name SYMBOL)");
+            execute("INSERT INTO picks VALUES ('2023-01'), ('2022-12'), ('2023-03')");
+            assertQuery("SELECT name FROM picks WHERE name IN (SELECT name FROM (SHOW PARTITIONS FROM '" + tableName + "'))")
+                    .returns("""
+                            name
+                            2023-01
+                            2023-03
+                            """);
+        });
+    }
+
+    @Test
+    public void testShowPartitionsSubQueryReadTwiceByLateralJoin() throws Exception {
+        // A non-equality correlation makes the LATERAL join read its outer source twice: as its left
+        // side and as the outer references of its right side. Each read gets a cursor of its own.
+        String tableName = testTableName(testName.getMethodName());
+        assertMemoryLeak(() -> {
+            createTable(tableName);
+            execute("CREATE TABLE picks (name SYMBOL)");
+            execute("INSERT INTO picks VALUES ('2023-01'), ('2023-03'), ('2023-01')");
+            assertQuery("SELECT o.name, l.c FROM (SHOW PARTITIONS FROM '" + tableName + "') o" +
+                    " JOIN LATERAL (SELECT count() c FROM picks p WHERE p.name <= o.name) l ON true")
+                    .noRandomAccess()
+                    .returns("""
+                            name\tc
+                            2023-01\t2
+                            2023-02\t2
+                            2023-03\t3
+                            2023-04\t3
+                            2023-05\t3
+                            2023-06\t3
+                            """);
         });
     }
 
     @Test
     public void testShowPartitionsTableDoesNotExist() throws Exception {
         assertMemoryLeak(() -> {
-            assertException("show partitions from banana", 21, "table does not exist [table=banana]");
-            assertException("SELECT * FROM table_partitions('banana')", 31, "table does not exist [table=banana]");
+            assertQuery("show partitions from banana")
+                    .fails(21, "table does not exist [table=banana]");
+            assertQuery("SELECT * FROM table_partitions('banana')")
+                    .fails(31, "table does not exist [table=banana]");
         });
     }
 
@@ -560,8 +915,12 @@ public class ShowPartitionsTest extends AbstractCairoTest {
             // Three partitions are converted: 2023-01, 2023-02, 2023-03.
             // The remaining three stay native. Both hasParquetGenerated and isParquet
             // must be true for converted partitions; parquetFileSize must be > 0.
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery("SELECT name, hasParquetGenerated, isParquet, parquetFileSize > 0 hasParquetFile" +
+                    " FROM table_partitions('" + tableName + "')")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
                             name\thasParquetGenerated\tisParquet\thasParquetFile
                             2023-01\ttrue\ttrue\ttrue
                             2023-02\ttrue\ttrue\ttrue
@@ -569,13 +928,7 @@ public class ShowPartitionsTest extends AbstractCairoTest {
                             2023-04\tfalse\tfalse\tfalse
                             2023-05\tfalse\tfalse\tfalse
                             2023-06\tfalse\tfalse\tfalse
-                            """,
-                    "SELECT name, hasParquetGenerated, isParquet, parquetFileSize > 0 hasParquetFile" +
-                            " FROM table_partitions('" + tableName + "')",
-                    null,
-                    false,
-                    true
-            );
+                            """);
         });
     }
 
@@ -586,16 +939,50 @@ public class ShowPartitionsTest extends AbstractCairoTest {
             createTable(tableName);
             assertShowPartitions(
                     """
-                            index\tpartitionBy\tname\tminTimestamp\tmaxTimestamp\tnumRows\tdiskSize\tdiskSizeHuman\treadOnly\tactive\tattached\tdetached\tattachable\thasParquetGenerated\tisParquet\tparquetFileSize
-                            0\tMONTH\t2023-01\t2023-01-01T06:00:00.000000Z\t2023-01-31T18:00:00.000000Z\t123\tSIZE\tHUMAN\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\tfalse\t-1
-                            1\tMONTH\t2023-02\t2023-02-01T00:00:00.000000Z\t2023-02-28T18:00:00.000000Z\t112\tSIZE\tHUMAN\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\tfalse\t-1
-                            2\tMONTH\t2023-03\t2023-03-01T00:00:00.000000Z\t2023-03-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\tfalse\t-1
-                            3\tMONTH\t2023-04\t2023-04-01T00:00:00.000000Z\t2023-04-30T18:00:00.000000Z\t120\tSIZE\tHUMAN\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\tfalse\t-1
-                            4\tMONTH\t2023-05\t2023-05-01T00:00:00.000000Z\t2023-05-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\tfalse\t-1
-                            5\tMONTH\t2023-06\t2023-06-01T00:00:00.000000Z\t2023-06-25T00:00:00.000000Z\t97\tSIZE\tHUMAN\tfalse\ttrue\ttrue\tfalse\tfalse\tfalse\tfalse\t-1
+                            index\tpartitionBy\tname\tminTimestamp\tmaxTimestamp\tnumRows\tdiskSize\tdiskSizeHuman\treadOnly\tactive\tattached\tdetached\tattachable\thasParquetGenerated\tisParquet\tparquetFileSize\tseqTxn\tisRemotelyServed\tdeadRows\tlastWriteTimestamp\tpieceCount
+                            0\tMONTH\t2023-01\t2023-01-01T06:00:00.000000Z\t2023-01-31T18:00:00.000000Z\t123\tSIZE\tHUMAN\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\t0\t\t1
+                            1\tMONTH\t2023-02\t2023-02-01T00:00:00.000000Z\t2023-02-28T18:00:00.000000Z\t112\tSIZE\tHUMAN\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\t0\t\t1
+                            2\tMONTH\t2023-03\t2023-03-01T00:00:00.000000Z\t2023-03-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\t0\t\t1
+                            3\tMONTH\t2023-04\t2023-04-01T00:00:00.000000Z\t2023-04-30T18:00:00.000000Z\t120\tSIZE\tHUMAN\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\t0\t\t1
+                            4\tMONTH\t2023-05\t2023-05-01T00:00:00.000000Z\t2023-05-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\t0\t\t1
+                            5\tMONTH\t2023-06\t2023-06-01T00:00:00.000000Z\t2023-06-25T00:00:00.000000Z\t97\tSIZE\tHUMAN\tfalse\ttrue\ttrue\tfalse\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\t0\t\t1
                             """,
                     tableName);
         });
+    }
+
+    @Test
+    public void testShowPartitionsWhenThereAreNoDetachedNorAttachableMissingTimestampColumn() throws Exception {
+        String tableName = testTableName(testName.getMethodName());
+        createTable(tableName);
+        deleteFile(tableName, "2023-04", "timestamp.d");
+
+        final String finallyExpected = replaceSizeToMatchOS(
+                """
+                        index\tpartitionBy\tname\tminTimestamp\tmaxTimestamp\tnumRows\tdiskSize\tdiskSizeHuman\treadOnly\tactive\tattached\tdetached\tattachable\thasParquetGenerated\tisParquet\tparquetFileSize\tseqTxn\tisRemotelyServed\tdeadRows\tlastWriteTimestamp\tpieceCount
+                        0\tMONTH\t2023-01\t2023-01-01T06:00:00.000000Z\t2023-01-31T18:00:00.000000Z\t123\tSIZE\tHUMAN\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\t0\t\t1
+                        1\tMONTH\t2023-02\t2023-02-01T00:00:00.000000Z\t2023-02-28T18:00:00.000000Z\t112\tSIZE\tHUMAN\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\t0\t\t1
+                        2\tMONTH\t2023-03\t2023-03-01T00:00:00.000000Z\t2023-03-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\t0\t\t1
+                        null\tMONTH\t2023-04\t\t\t120\tSIZE\tHUMAN\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\t0\t\t1
+                        4\tMONTH\t2023-05\t2023-05-01T00:00:00.000000Z\t2023-05-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\t0\t\t1
+                        5\tMONTH\t2023-06\t2023-06-01T00:00:00.000000Z\t2023-06-25T00:00:00.000000Z\t97\tSIZE\tHUMAN\tfalse\ttrue\ttrue\tfalse\tfalse\tfalse\tfalse\t-1\tSEQTXN\tfalse\t0\t\t1
+                        """,
+                tableName, configuration, engine, sink
+        );
+
+        engine.releaseInactive();
+
+        assertQuery("SELECT * FROM table_partitions('" + tableName + "')")
+                .ddl(null)
+                .noRandomAccess()
+                .expectSize()
+                .returns(finallyExpected);
+
+        assertQuery("show partitions from " + tableName)
+                .ddl(null)
+                .noRandomAccess()
+                .expectSize()
+                .returns(finallyExpected);
     }
 
     @Test
@@ -619,58 +1006,19 @@ public class ShowPartitionsTest extends AbstractCairoTest {
             // Verify parquet partition has correct timestamps and isParquet flag.
             // This exercises the ShowPartitionsRecordCursorFactory code path that
             // reads min/max timestamps from the _pm sidecar file.
-            assertQueryNoLeakCheck(
-                    "name\tminTimestamp\tmaxTimestamp\tnumRows\tisParquet\n" +
-                            "2023-01-01\t2023-01-01T00:00:00.000000Z\t2023-01-01T00:00:00.000000Z\t1\ttrue\n" +
-                            "2023-01-02\t2023-01-02T00:00:00.000000Z\t2023-01-02T00:00:00.000000Z\t1\tfalse\n" +
-                            "2023-01-03\t2023-01-03T00:00:00.000000Z\t2023-01-03T00:00:00.000000Z\t1\tfalse\n",
-                    "SELECT name, minTimestamp, maxTimestamp, numRows, isParquet" +
-                            " FROM table_partitions('" + tableName + "')" +
-                            " WHERE attached" +
-                            " ORDER BY name",
-                    null, true, true, true
-            );
+            assertQuery("SELECT name, minTimestamp, maxTimestamp, numRows, isParquet" +
+                    " FROM table_partitions('" + tableName + "')" +
+                    " WHERE attached" +
+                    " ORDER BY name")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            name\tminTimestamp\tmaxTimestamp\tnumRows\tisParquet
+                            2023-01-01\t2023-01-01T00:00:00.000000Z\t2023-01-01T00:00:00.000000Z\t1\ttrue
+                            2023-01-02\t2023-01-02T00:00:00.000000Z\t2023-01-02T00:00:00.000000Z\t1\tfalse
+                            2023-01-03\t2023-01-03T00:00:00.000000Z\t2023-01-03T00:00:00.000000Z\t1\tfalse
+                            """);
         });
-    }
-
-    @Test
-    public void testShowPartitionsWhenThereAreNoDetachedNorAttachableMissingTimestampColumn() throws Exception {
-        String tableName = testTableName(testName.getMethodName());
-        createTable(tableName);
-        deleteFile(tableName, "2023-04", "timestamp.d");
-
-        final String finallyExpected = replaceSizeToMatchOS(
-                """
-                        index\tpartitionBy\tname\tminTimestamp\tmaxTimestamp\tnumRows\tdiskSize\tdiskSizeHuman\treadOnly\tactive\tattached\tdetached\tattachable\thasParquetGenerated\tisParquet\tparquetFileSize
-                        0\tMONTH\t2023-01\t2023-01-01T06:00:00.000000Z\t2023-01-31T18:00:00.000000Z\t123\tSIZE\tHUMAN\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\tfalse\t-1
-                        1\tMONTH\t2023-02\t2023-02-01T00:00:00.000000Z\t2023-02-28T18:00:00.000000Z\t112\tSIZE\tHUMAN\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\tfalse\t-1
-                        2\tMONTH\t2023-03\t2023-03-01T00:00:00.000000Z\t2023-03-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\tfalse\t-1
-                        null\tMONTH\t2023-04\t\t\t120\tSIZE\tHUMAN\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\tfalse\t-1
-                        4\tMONTH\t2023-05\t2023-05-01T00:00:00.000000Z\t2023-05-31T18:00:00.000000Z\t124\tSIZE\tHUMAN\tfalse\tfalse\ttrue\tfalse\tfalse\tfalse\tfalse\t-1
-                        5\tMONTH\t2023-06\t2023-06-01T00:00:00.000000Z\t2023-06-25T00:00:00.000000Z\t97\tSIZE\tHUMAN\tfalse\ttrue\ttrue\tfalse\tfalse\tfalse\tfalse\t-1
-                        """,
-                tableName, configuration, engine, sink
-        );
-
-        engine.releaseInactive();
-
-        assertQuery(
-                finallyExpected,
-                "SELECT * FROM table_partitions('" + tableName + "')",
-                null,
-                null,
-                false,
-                true
-        );
-
-        assertQuery(
-                finallyExpected,
-                "show partitions from " + tableName,
-                null,
-                null,
-                false,
-                true
-        );
     }
 
     private static void deleteFile(String tableName, String... pathParts) {
@@ -687,21 +1035,18 @@ public class ShowPartitionsTest extends AbstractCairoTest {
         }
     }
 
-    private void assertShowPartitions(String expected, String tableName) throws SqlException {
+    private void assertShowPartitions(String expected, String tableName) throws Exception {
         SOCountDownLatch done = new SOCountDownLatch(1);
         String finallyExpected = replaceSizeToMatchOS(expected, tableName, configuration, engine, sink);
         AtomicInteger failureCounter = new AtomicInteger();
         new Thread(() -> {
             try {
                 try {
-                    assertQueryNoLeakCheck(
-                            finallyExpected,
-                            "show partitions from " + tableName,
-                            null,
-                            false,
-                            true,
-                            true
-                    );
+                    assertQuery("show partitions from " + tableName)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .sizeMayVary()
+                            .returns(finallyExpected);
                 } catch (Throwable e) {
                     e.printStackTrace(System.out);
                     failureCounter.incrementAndGet();
@@ -713,14 +1058,11 @@ public class ShowPartitionsTest extends AbstractCairoTest {
         }).start();
         done.await();
         Assert.assertEquals(0, failureCounter.get());
-        assertQueryNoLeakCheck(
-                finallyExpected,
-                "SELECT * FROM table_partitions('" + tableName + "')",
-                null,
-                false,
-                true,
-                true
-        );
+        assertQuery("SELECT * FROM table_partitions('" + tableName + "')")
+                .noLeakCheck()
+                .noRandomAccess()
+                .sizeMayVary()
+                .returns(finallyExpected);
     }
 
     private TableToken createTable(String tableName) throws SqlException {
@@ -740,7 +1082,7 @@ public class ShowPartitionsTest extends AbstractCairoTest {
         SOCountDownLatch returned = new SOCountDownLatch(1);
         if (isWal) {
             createTable += " WAL";
-            engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
+            engine.setPoolListener((factoryType, _, tableToken, event, _, _) -> {
                 if (tableToken != null && tableToken.getTableName().equals(tableName) && factoryType == PoolListener.SRC_WRITER && event == PoolListener.EV_RETURN) {
                     returned.countDown();
                 }

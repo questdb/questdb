@@ -113,7 +113,9 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
                 }
             }
         }
-        return (int) modeKey;
+        // An empty map has no mode. A map exists only once a value is counted; this check
+        // keeps any path that builds an empty one from returning key 0, a real symbol, for it.
+        return modeCount < 0 ? SymbolTable.VALUE_IS_NULL : (int) modeKey;
     }
 
     @Override
@@ -179,20 +181,29 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
 
     @Override
     public void merge(MapValue destValue, MapValue srcValue) {
-        final long destPtr = destValue.getLong(valueIndex);
-        mapA.of(destPtr);
-
         final long srcPtr = srcValue.getLong(valueIndex);
+        if (srcPtr <= 0) {
+            // src saw only NULLs and adds nothing
+            return;
+        }
+        final long destPtr = destValue.getLong(valueIndex);
+        if (destPtr <= 0) {
+            // dest saw only NULLs and takes over src's map; the caller discards src after the merge
+            destValue.putLong(valueIndex, srcPtr);
+            return;
+        }
+        mapA.of(destPtr);
         mapB.of(srcPtr);
-
         final long outPtr = mapA.size() > mapB.size() ? mapA.mergeAdd(mapB) : mapB.mergeAdd(mapA);
-
         destValue.putLong(valueIndex, outPtr);
     }
 
     @Override
     public @Nullable SymbolTable newSymbolTable() {
-        return this;
+        // Delegate, the way valueOf() below does - the values are the argument's, not this
+        // function's. Returning "this" handed the caller something it can free, and freeing it
+        // closed the argument this function is still reading through.
+        return arg.newSymbolTable();
     }
 
     @Override
@@ -202,8 +213,21 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
     }
 
     @Override
+    public void setEmpty(MapValue mapValue) {
+        mapValue.putLong(valueIndex, 0L);
+    }
+
+    @Override
     public void setNull(MapValue mapValue) {
         mapValue.putLong(valueIndex, LONG_NULL);
+    }
+
+    @Override
+    public boolean supportsKeyValueAccess() {
+        // The key is already materialised in the aggregation map, so getInt() is a plain map read
+        // and valueOf() resolves it through the aggregated argument - neither touches the row's
+        // text. A key consumer such as QWP egress should encode each distinct value once.
+        return true;
     }
 
     @Override

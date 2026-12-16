@@ -26,6 +26,12 @@ package io.questdb;
 
 // Constants that enable various diagnostics to catch leaks, double closes, etc.
 public class ParanoiaState {
+    // Overwrites the buffers a covering index scan frees when a streaming caller releases its
+    // frames (see CoveringIndexRecordCursorFactory), so a frame read after its release sees
+    // garbage and fails the test instead of passing on the stale bytes freed memory keeps. It
+    // writes every released byte, so it runs only inside JUnit/Surefire. An assert cannot gate
+    // it: the server runs with -ea.
+    public static final boolean FRAME_RELEASE_PARANOIA_MODE;
     /**
      * <pre>
      * BASIC -> validates UTF-8 in log records (throws a LogError if invalid),
@@ -60,8 +66,10 @@ public class ParanoiaState {
     public static final int LOG_PARANOIA_MODE_AGGRESSIVE = 2;
     public static final int LOG_PARANOIA_MODE_BASIC = 1;
     public static final int LOG_PARANOIA_MODE_NONE = 0;
-    // Set to true to enable Thread Local path instances created/closed stack trace logs.
-    public static final boolean THREAD_LOCAL_PATH_PARANOIA_MODE = false;
+    // Enables Thread Local path instances created/closed stack trace logs. Property-gated so a
+    // CI run can switch it on (surefire argLine) to attribute a NATIVE_PATH_THREAD_LOCAL leak
+    // to the allocating thread and call site without a code change.
+    public static final boolean THREAD_LOCAL_PATH_PARANOIA_MODE = Boolean.getBoolean("questdb.path.paranoia");
     // Set to true to enable stricter boundary checks on Vm memories implementations.
     public static final boolean VM_PARANOIA_MODE = false;
     // Set to true to enable stricter File Descriptor double close checks, trace closed usages.
@@ -79,6 +87,8 @@ public class ParanoiaState {
     }
 
     static {
-        LOG_PARANOIA_MODE = isInsideJUnitTest() ? LOG_PARANOIA_MODE_BASIC : LOG_PARANOIA_MODE_NONE;
+        final boolean isInsideJUnitTest = isInsideJUnitTest();
+        FRAME_RELEASE_PARANOIA_MODE = isInsideJUnitTest;
+        LOG_PARANOIA_MODE = isInsideJUnitTest ? LOG_PARANOIA_MODE_BASIC : LOG_PARANOIA_MODE_NONE;
     }
 }

@@ -35,6 +35,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 
@@ -70,6 +71,7 @@ public class RndSymbolFunctionFactory implements FunctionFactory {
         }
 
         final RndStringMemory strMem = new RndStringMemory(getSignature(), count, lo, hi, argPositions.getQuick(0), configuration);
+        Misc.freeObjList(args);
         return new Func(strMem, count, nullRate);
     }
 
@@ -132,13 +134,21 @@ public class RndSymbolFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean supportsKeyValueAccess() {
+            // The dictionary is a fixed list built once per cursor, so getInt() returns an index
+            // and valueOf() resolves it without touching text. A key consumer (QWP egress) should
+            // therefore take the key path and encode each distinct value once, not once per row.
+            return true;
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val("rnd_symbol(").val(count).val(',').val(strMem.getLo()).val(',').val(strMem.getHi()).val(',').val(nullRate - 1).val(')');
         }
 
         @Override
         public CharSequence valueBOf(int symbolKey) {
-            return valueOf(symbolKey);
+            return strMem.getStr2(symbolKey);
         }
 
         @Override

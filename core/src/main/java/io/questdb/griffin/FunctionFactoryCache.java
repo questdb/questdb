@@ -47,6 +47,7 @@ public class FunctionFactoryCache {
     private final LowerCaseCharSequenceObjHashMap<ObjList<FunctionFactoryDescriptor>> factories = new LowerCaseCharSequenceObjHashMap<>();
     private final LowerCaseCharSequenceHashSet groupByFunctionNames = new LowerCaseCharSequenceHashSet();
     private final LowerCaseCharSequenceHashSet runtimeConstantFunctionNames = new LowerCaseCharSequenceHashSet();
+    private final LowerCaseCharSequenceHashSet tableNameFunctionNames = new LowerCaseCharSequenceHashSet();
     private final LowerCaseCharSequenceHashSet windowFunctionNames = new LowerCaseCharSequenceHashSet();
 
     public FunctionFactoryCache(CairoConfiguration configuration, Iterable<FunctionFactory> functionFactories) {
@@ -58,6 +59,9 @@ public class FunctionFactoryCache {
                     final FunctionFactoryDescriptor descriptor = new FunctionFactoryDescriptor(factory);
                     final String name = descriptor.getName();
                     addFactoryToList(factories, descriptor);
+                    if (factory.isTableNameFunction()) {
+                        tableNameFunctionNames.add(name);
+                    }
 
                     // Add != counterparts to equality function factories
                     if (factory.isBoolean()) {
@@ -149,8 +153,24 @@ public class FunctionFactoryCache {
         return name != null && runtimeConstantFunctionNames.contains(name);
     }
 
+    /**
+     * Returns true if the first argument of the function names a table, see
+     * {@link FunctionFactory#isTableNameFunction()}.
+     */
+    public boolean isTableNameFunction(CharSequence name) {
+        return name != null && tableNameFunctionNames.contains(name);
+    }
+
     public boolean isValidNoArgFunction(ExpressionNode node) {
-        final ObjList<FunctionFactoryDescriptor> overload = getOverloadList(node.token);
+        return isValidNoArgFunction(node.token);
+    }
+
+    /**
+     * Returns true when a function of the given name, compared case-insensitively, takes no arguments, so that a
+     * bare select-list name that matches no column reads as a call to it.
+     */
+    public boolean isValidNoArgFunction(CharSequence name) {
+        final ObjList<FunctionFactoryDescriptor> overload = getOverloadList(name);
         if (overload == null) {
             return false;
         }

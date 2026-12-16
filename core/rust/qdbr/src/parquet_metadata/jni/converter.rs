@@ -28,17 +28,21 @@ use crate::allocator::QdbAllocator;
 use crate::parquet::error::parquet_meta_err;
 use crate::parquet::error::{fmt_err, ParquetError, ParquetErrorExt, ParquetResult};
 use crate::parquet::io::FromRawFdI32Ext;
-use crate::parquet::qdb_metadata::{QdbMeta, QDB_META_KEY};
-use crate::parquet_metadata::convert::{
-    convert_from_parquet, detect_designated_timestamp, extract_sorting_columns,
-};
-use crate::parquet_metadata::error::ParquetMetaErrorKind;
+use crate::parquet::qdb_metadata::extract_qdb_meta;
 use crate::parquet_read::decode_column::{decode_single_timestamp_value, reconstruct_descriptor};
 use jni::objects::JClass;
 use jni::JNIEnv;
 use memmap2::Mmap;
 use parquet2::metadata::FileMetaData;
 use parquet2::read::read_metadata_with_size;
+use qdb_parquet_meta::convert::{
+    convert_from_parquet, physical_type_to_u8, SliceBloomFilterSource, TsStatsBackfill,
+};
+use qdb_parquet_meta::error::{ParquetMetaError, ParquetMetaErrorKind};
+use qdb_parquet_meta::types::{
+    SeqTxn, FOOTER_CHECKSUM_SIZE, FOOTER_TRAILER_SIZE, HEADER_PARQUET_META_FILE_SIZE_OFF,
+};
+use qdb_parquet_meta::{ParquetMetaReader, ParquetMetaUpdateWriter};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::mem::ManuallyDrop;
@@ -80,6 +84,104 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetMetad
     }
 }
 
+/// Stamps `seq_txn` as the base seqTxn of the `_pm` footer that describes `parquet_file_size`,
+/// appending a footer and committing it through the header. Throws a `CairoException` on error.
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetMetadataWriter_setBaseSeqTxn(
+    mut env: JNIEnv,
+    _class: JClass,
+    parquet_meta_fd: i32,
+    parquet_file_size: i64,
+    seq_txn: i64,
+) {
+    let env = &mut env;
+    if parquet_file_size < 0 || seq_txn < 0 {
+        let err = parquet_meta_err!(
+            ParquetMetaErrorKind::InvalidValue,
+            "invalid base seqTxn stamp [parquetFileSize={}, seqTxn={}]",
+            parquet_file_size,
+            seq_txn
+        );
+        return err.into_cairo_exception().throw::<()>(env);
+    }
+    // Java owns the fd: ManuallyDrop keeps Rust from closing it.
+    let mut file = ManuallyDrop::new(unsafe { File::from_raw_fd_i32(parquet_meta_fd) });
+    if let Err(mut err) = set_base_seq_txn(&mut file, parquet_file_size as u64, seq_txn) {
+        err.add_context("error in ParquetMetadataWriter.setBaseSeqTxn");
+        err.into_cairo_exception().throw::<()>(env)
+    }
+}
+
+fn set_base_seq_txn(file: &mut File, parquet_file_size: u64, seq_txn: i64) -> ParquetResult<()> {
+    let seq_txn = SeqTxn::new(seq_txn);
+    append_footer(
+        file,
+        parquet_file_size,
+        |reader| reader.seq_txn() == Some(seq_txn),
+        |update| {
+            update.seq_txn(seq_txn);
+        },
+    )
+}
+
+/// Appends a copy of the footer that describes `parquet_file_size`, changed by `update`, and commits
+/// it through the header. Appends nothing when `is_done` holds for that footer.
+fn append_footer(
+    file: &mut File,
+    parquet_file_size: u64,
+    is_done: impl FnOnce(&ParquetMetaReader) -> bool,
+    update: impl FnOnce(&mut ParquetMetaUpdateWriter),
+) -> ParquetResult<()> {
+    // 1. Resolve the footer of `parquet_file_size` below the committed size the header holds.
+    // SAFETY: Java holds the writer lock over the partition, and the map is dropped before any write.
+    let mmap = unsafe { Mmap::map(&*file) }.map_err(ParquetError::from)?;
+    let off = HEADER_PARQUET_META_FILE_SIZE_OFF;
+    if mmap.len() < off + 8 {
+        return Err(parquet_meta_err!(
+            ParquetMetaErrorKind::Truncated,
+            "_pm too small to hold its committed size: {} bytes",
+            mmap.len()
+        ));
+    }
+    let committed_size = u64::from_le_bytes(mmap[off..off + 8].try_into().expect("8 bytes"));
+    let (offset, footer) =
+        ParquetMetaReader::find_footer_for_parquet_size(&mmap, committed_size, parquet_file_size)?;
+    let resolved_size =
+        offset + footer.crc_offset() as u64 + (FOOTER_CHECKSUM_SIZE + FOOTER_TRAILER_SIZE) as u64;
+    let reader = ParquetMetaReader::from_file_size(&mmap[..], resolved_size)?;
+    reader.verify_checksum()?;
+
+    // 2. A replay after the header write keeps the footer it finds. That write's final fsync may
+    // have failed and left the page clean: dirty it with the same bytes so this fsync reaches disk.
+    if is_done(&reader) {
+        drop(mmap);
+        file.seek(SeekFrom::Start(off as u64))
+            .map_err(ParquetError::from)?;
+        file.write_all(&committed_size.to_le_bytes())
+            .map_err(ParquetError::from)?;
+        file.sync_all().map_err(ParquetError::from)?;
+        return Ok(());
+    }
+
+    // 3. Append the changed footer, preserving any newer footer past the resolved one.
+    let mut writer = ParquetMetaUpdateWriter::new(&mmap[..], resolved_size)?;
+    update(&mut writer);
+    let (append_bytes, new_parquet_meta_file_size) = writer.finish_appending_at(committed_size)?;
+    drop(mmap);
+    file.seek(SeekFrom::Start(committed_size))
+        .map_err(ParquetError::from)?;
+    file.write_all(&append_bytes).map_err(ParquetError::from)?;
+    file.sync_data().map_err(ParquetError::from)?;
+
+    // 4. Commit it: the header's size field points at the new footer last.
+    file.seek(SeekFrom::Start(off as u64))
+        .map_err(ParquetError::from)?;
+    file.write_all(&new_parquet_meta_file_size.to_le_bytes())
+        .map_err(ParquetError::from)?;
+    file.sync_data().map_err(ParquetError::from)?;
+    Ok(())
+}
+
 #[allow(clippy::explicit_auto_deref)]
 fn generate_parquet_meta(
     allocator: *const QdbAllocator,
@@ -114,53 +216,63 @@ fn generate_parquet_meta(
             )
         })?;
 
-    // If a designated timestamp is present, mmap the parquet so we can
-    // backfill missing inline min/max stats for that column. mmap overhead is
-    // negligible on the migration path. `convert_from_parquet` only invokes
-    // the closure when a row group's ts chunk is missing inline stats, so for
-    // well-formed QDB parquets the mmap is paid but never read.
-    let sorting_cols = extract_sorting_columns(&metadata)?;
-    let designated_ts = detect_designated_timestamp(&metadata, qdb_meta.as_ref(), &sorting_cols);
+    // mmap the parquet file so the converter can: (1) inline parquet bloom
+    // bitsets into `_pm`, and (2) backfill missing inline min/max ts stats
+    // for the designated timestamp column. mmap overhead is negligible on
+    // the migration path; both lookups are invoked only when needed.
+    //
+    // Safety: we hold an exclusive ManuallyDrop borrow on `parquet_file` for
+    // the duration of the mmap, and the file is not truncated or written to
+    // concurrently because Mig940/snapshot-restore open it read-only.
+    let file_data = unsafe { Mmap::map(&*parquet_file) }.map_err(|e| {
+        parquet_meta_err!(
+            ParquetMetaErrorKind::InvalidValue,
+            "could not mmap parquet file: {}",
+            e
+        )
+    })?;
+    let bloom_source = SliceBloomFilterSource::new(&file_data);
 
-    let mmap = if designated_ts >= 0 {
-        // Safety: we hold an exclusive ManuallyDrop borrow on `parquet_file`
-        // for the duration of the mmap, and the file is not truncated or
-        // written to concurrently because Mig940 opens it read-only.
-        let m = unsafe { Mmap::map(&*parquet_file) }.map_err(|e| {
-            parquet_meta_err!(
-                ParquetMetaErrorKind::InvalidValue,
-                "could not mmap parquet file: {}",
-                e
+    let sorting_cols =
+        qdb_parquet_meta::convert::resolve_sorting_columns(&metadata, qdb_meta.as_ref())
+            .map_err(ParquetError::from)?;
+    let designated_ts = qdb_parquet_meta::convert::detect_designated_timestamp(
+        &metadata,
+        qdb_meta.as_ref(),
+        &sorting_cols,
+    );
+
+    let backfill: Option<Box<TsStatsBackfill<'_>>> = if designated_ts >= 0 {
+        let ts_col = designated_ts as usize;
+        let allocator_ptr = allocator;
+        let metadata_ref = &metadata;
+        let file_data_ref: &[u8] = &file_data;
+        Some(Box::new(move |rg_idx, row_lo, row_hi| {
+            decode_single_ts_value_from_parquet(
+                allocator_ptr,
+                file_data_ref,
+                metadata_ref,
+                rg_idx,
+                ts_col,
+                row_lo,
+                row_hi,
             )
-        })?;
-        Some(m)
+            .map_err(|e| {
+                ParquetMetaError::with_descr(ParquetMetaErrorKind::Conversion, e.to_string())
+            })
+        }))
     } else {
         None
     };
 
-    let (parquet_meta_bytes, _parquet_meta_footer_offset) = if let Some(ref file_data) = mmap {
-        let ts_col = designated_ts as usize;
-        let backfill = |rg_idx: usize, row_lo: usize, row_hi: usize| -> ParquetResult<i64> {
-            decode_single_ts_value_from_parquet(
-                allocator, file_data, &metadata, rg_idx, ts_col, row_lo, row_hi,
-            )
-        };
-        convert_from_parquet(
-            &metadata,
-            qdb_meta.as_ref(),
-            parquet_footer_offset,
-            footer_length,
-            Some(&backfill),
-        )
-    } else {
-        convert_from_parquet(
-            &metadata,
-            qdb_meta.as_ref(),
-            parquet_footer_offset,
-            footer_length,
-            None,
-        )
-    }
+    let (parquet_meta_bytes, _parquet_meta_footer_offset) = convert_from_parquet(
+        &metadata,
+        qdb_meta.as_ref(),
+        parquet_footer_offset,
+        footer_length,
+        &bloom_source,
+        backfill.as_deref(),
+    )
     .context("could not convert parquet metadata to parquet meta file")?;
 
     let parquet_meta_file_size = parquet_meta_bytes.len() as u64;
@@ -186,7 +298,7 @@ fn generate_parquet_meta(
 
 /// Decode a single i64 timestamp value from a parquet column chunk using
 /// `FileMetaData`. Mirrors `decode_single_ts_from_pm` but reads from parquet
-/// metadata directly, so it is callable from Mig940 before any `_pm` exists.
+/// metadata directly, so it is callable from Mig941 before any `_pm` exists.
 pub(crate) fn decode_single_ts_value_from_parquet(
     allocator: *const QdbAllocator,
     file_data: &[u8],
@@ -218,16 +330,13 @@ pub(crate) fn decode_single_ts_value_from_parquet(
     let field_info = &col_desc.descriptor.primitive_type.field_info;
     let column_name = field_info.name.clone();
     let descriptor = reconstruct_descriptor(
-        super::super::convert::physical_type_to_u8(
-            col_desc.descriptor.primitive_type.physical_type,
-        ),
+        physical_type_to_u8(col_desc.descriptor.primitive_type.physical_type),
         match col_desc.descriptor.primitive_type.physical_type {
             parquet2::schema::types::PhysicalType::FixedLenByteArray(len) => len as i32,
             _ => 0,
         },
         col_desc.descriptor.max_rep_level.try_into().unwrap_or(0),
         col_desc.descriptor.max_def_level.try_into().unwrap_or(0),
-        &column_name,
         field_info.repetition,
     );
     decode_single_timestamp_value(
@@ -245,20 +354,6 @@ pub(crate) fn decode_single_ts_value_from_parquet(
     )
 }
 
-fn extract_qdb_meta(metadata: &parquet2::metadata::FileMetaData) -> ParquetResult<Option<QdbMeta>> {
-    let Some(kvs) = metadata.key_value_metadata.as_ref() else {
-        return Ok(None);
-    };
-    let Some(kv) = kvs.iter().find(|kv| kv.key == QDB_META_KEY) else {
-        return Ok(None);
-    };
-    let Some(json) = kv.value.as_deref() else {
-        return Ok(None);
-    };
-    let meta = QdbMeta::deserialize(json)?;
-    Ok(Some(meta))
-}
-
 fn read_parquet_footer_length(file: &mut File, file_size: u64) -> ParquetResult<u32> {
     // The last 8 bytes of a parquet file are: [footer_length: i32 LE] [PAR1: 4B]
     let seek_pos = file_size.checked_sub(8).ok_or_else(|| {
@@ -273,4 +368,109 @@ fn read_parquet_footer_length(file: &mut File, file_size: u64) -> ParquetResult<
     let mut buf = [0u8; 4];
     file.read_exact(&mut buf).map_err(ParquetError::from)?;
     Ok(u32::from_le_bytes(buf))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qdb_parquet_meta::types::ColumnFlags;
+    use qdb_parquet_meta::{ParquetMetaWriter, RowGroupBlockBuilder};
+
+    // A `_pm` whose only footer describes a 4360-byte parquet file.
+    fn write_pm(seq_txn: i64) -> (tempfile::NamedTempFile, u64) {
+        let mut writer = ParquetMetaWriter::new();
+        writer.designated_timestamp(0);
+        writer.add_column("ts", 0, 8, ColumnFlags::new(), 0, 0, 0, 0);
+        let mut row_group = RowGroupBlockBuilder::new(1);
+        row_group.set_num_rows(10);
+        writer.add_row_group(row_group);
+        writer.parquet_footer(4096, 256);
+        writer.seq_txn(SeqTxn::new(seq_txn));
+        let (bytes, _) = writer.finish().unwrap();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&bytes).unwrap();
+        (file, 4096 + 256 + 8)
+    }
+
+    fn stamp(file: &tempfile::NamedTempFile, parquet_size: u64) -> Option<SeqTxn> {
+        let bytes = std::fs::read(file.path()).unwrap();
+        let committed = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+        let (offset, footer) =
+            ParquetMetaReader::find_footer_for_parquet_size(&bytes, committed, parquet_size)
+                .unwrap();
+        let size = offset + footer.crc_offset() as u64 + 8;
+        ParquetMetaReader::from_file_size(&bytes, size)
+            .unwrap()
+            .seq_txn()
+    }
+
+    #[test]
+    fn set_base_seq_txn_replaces_a_lower_or_higher_stamp() {
+        for (old, new) in [(7, 42), (42, 7)] {
+            let (pm, parquet_size) = write_pm(old);
+            let mut file = File::options()
+                .read(true)
+                .write(true)
+                .open(pm.path())
+                .unwrap();
+            set_base_seq_txn(&mut file, parquet_size, new).unwrap();
+            assert_eq!(stamp(&pm, parquet_size), Some(SeqTxn::new(new)));
+            // A replay finds its own stamp and appends nothing.
+            let len = std::fs::metadata(pm.path()).unwrap().len();
+            set_base_seq_txn(&mut file, parquet_size, new).unwrap();
+            assert_eq!(std::fs::metadata(pm.path()).unwrap().len(), len);
+        }
+    }
+
+    #[test]
+    fn set_base_seq_txn_replay_keeps_a_newer_footer_committed() {
+        let (pm, parquet_size) = write_pm(7);
+        let mut bytes = std::fs::read(pm.path()).unwrap();
+        let base_size = bytes.len() as u64;
+        let mut update = ParquetMetaUpdateWriter::new(&bytes, base_size).unwrap();
+        update.parquet_footer(8192, 256).seq_txn(SeqTxn::new(9));
+        let (append, new_size) = update.finish().unwrap();
+        bytes.extend_from_slice(&append);
+        bytes[..8].copy_from_slice(&new_size.to_le_bytes());
+        std::fs::write(pm.path(), &bytes).unwrap();
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .open(pm.path())
+            .unwrap();
+
+        set_base_seq_txn(&mut file, parquet_size, 7).unwrap();
+
+        assert_eq!(std::fs::read(pm.path()).unwrap(), bytes);
+    }
+
+    #[test]
+    fn set_base_seq_txn_replay_rewrites_the_committed_size() {
+        let (pm, parquet_size) = write_pm(7);
+        let bytes = std::fs::read(pm.path()).unwrap();
+
+        // A read-only handle fsyncs fine on Linux but cannot dirty the header page.
+        let mut read_only = File::open(pm.path()).unwrap();
+        assert!(set_base_seq_txn(&mut read_only, parquet_size, 7).is_err());
+
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .open(pm.path())
+            .unwrap();
+        set_base_seq_txn(&mut file, parquet_size, 7).unwrap();
+        assert_eq!(std::fs::read(pm.path()).unwrap(), bytes);
+    }
+
+    #[test]
+    fn set_base_seq_txn_refuses_an_unknown_parquet_size() {
+        let (pm, parquet_size) = write_pm(7);
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .open(pm.path())
+            .unwrap();
+        assert!(set_base_seq_txn(&mut file, parquet_size + 1, 9).is_err());
+        assert_eq!(stamp(&pm, parquet_size), Some(SeqTxn::new(7)));
+    }
 }

@@ -30,16 +30,14 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.security.ReadOnlySecurityContext;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
+import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
-import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.mp.SOCountDownLatch;
-import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.Os;
-import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -85,6 +83,11 @@ public class CancelQueryFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBindVariableCancelsRunningQuery() throws Exception {
+        assertCancelsRunningQuery("select cancel_query($1) res", (binds, queryId) -> binds.setLong(0, queryId));
+    }
+
+    @Test
     public void testCancelMultipleQueries() throws Exception {
         assertMemoryLeak(() -> {
             final String query = "select 1 t from long_sequence(1) where sleep(120000)";
@@ -100,13 +103,14 @@ public class CancelQueryFunctionFactoryTest extends AbstractCairoTest {
                         SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(new ReadOnlyUserContext());
                         context.with(new AtomicBooleanCircuitBreaker(engine));
 
-                        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                            TestUtils.assertSql(compiler, context, query, new StringSink(), "t\n1\n");
-                            Assert.fail("Query should have been cancelled");
-                        } catch (Exception e) {
-                            if (!e.getMessage().contains("cancelled by user")) {
-                                error.set(e);
-                            }
+                        assertQuery(query)
+                                .withContext(context)
+                                .noLeakCheck()
+                                .returnsOnce("t\n1\n");
+                        Assert.fail("Query should have been cancelled");
+                    } catch (Exception e) {
+                        if (!e.getMessage().contains("cancelled by user")) {
+                            error.set(e);
                         }
                     } finally {
                         stopped.countDown();
@@ -130,14 +134,13 @@ public class CancelQueryFunctionFactoryTest extends AbstractCairoTest {
             }
 
             try {
-                assertSql(
-                        """
+                assertQuery("select query, cancel_query(query_id) was_cancelled from query_activity() where query = '" + query + "'")
+                        .noLeakCheck()
+                        .returnsOnce("""
                                 query\twas_cancelled
                                 select 1 t from long_sequence(1) where sleep(120000)\ttrue
                                 select 1 t from long_sequence(1) where sleep(120000)\ttrue
-                                """,
-                        "select query, cancel_query(query_id) was_cancelled from query_activity() where query = '" + query + "'"
-                );
+                                """);
             } finally {
                 stopped.await();
             }
@@ -148,12 +151,28 @@ public class CancelQueryFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJsonExtractCancelsRunningQuery() throws Exception {
+        assertCancelsRunningQuery(
+                "select cancel_query(json_extract($1, '$.id')::long) res",
+                (binds, queryId) -> binds.setStr(0, "{\"id\":" + queryId + "}")
+        );
+    }
+
+    @Test
     public void testQueryIdToCancelMustBeNonNegativeInteger() throws Exception {
         assertMemoryLeak(() -> {
-            assertExceptionNoLeakCheck("select cancel_query()", 7, "function `cancel_query` requires arguments: cancel_query(LONG)");
-            assertExceptionNoLeakCheck("select cancel_query(null)", 20, "non-negative integer literal expected as query id");
-            assertExceptionNoLeakCheck("select cancel_query(-1)", 20, "non-negative integer literal expected as query id");
-            assertExceptionNoLeakCheck("select cancel_query(12.01f)", 20, "argument type mismatch for function `cancel_query` at #1 expected: LONG, actual: FLOAT");
+            assertQuery("select cancel_query()")
+                    .noLeakCheck()
+                    .fails(7, "function `cancel_query` requires arguments: cancel_query(LONG)");
+            assertQuery("select cancel_query(null)")
+                    .noLeakCheck()
+                    .fails(20, "non-negative integer literal expected as query id");
+            assertQuery("select cancel_query(-1)")
+                    .noLeakCheck()
+                    .fails(20, "non-negative integer literal expected as query id");
+            assertQuery("select cancel_query(12.01f)")
+                    .noLeakCheck()
+                    .fails(20, "argument type mismatch for function `cancel_query` at #1 expected: LONG, actual: FLOAT");
         });
     }
 
@@ -169,13 +188,14 @@ public class CancelQueryFunctionFactoryTest extends AbstractCairoTest {
             new Thread(() -> {
                 started.countDown();
                 try {
-                    try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                        TestUtils.assertSql(compiler, adminUserContext1, query, sink, "t\n1\n");
-                        Assert.fail("Query should have been cancelled");
-                    } catch (Exception e) {
-                        if (!e.getMessage().contains("cancelled by user")) {
-                            error.set(e);
-                        }
+                    assertQuery(query)
+                            .withContext(adminUserContext1)
+                            .noLeakCheck()
+                            .returnsOnce("t\n1\n");
+                    Assert.fail("Query should have been cancelled");
+                } catch (Exception e) {
+                    if (!e.getMessage().contains("cancelled by user")) {
+                        error.set(e);
                     }
                 } finally {
                     stopped.countDown();
@@ -203,10 +223,16 @@ public class CancelQueryFunctionFactoryTest extends AbstractCairoTest {
                     }
 
                     // readonly user can't cancel any commands
-                    assertExceptionNoLeakCheck0("select cancel_query(" + queryId + ")", "Query cancellation is disabled", readOnlyUserContext);
+                    assertQuery("select cancel_query(" + queryId + ")")
+                            .withContext(readOnlyUserContext)
+                            .noLeakCheck()
+                            .fails(7, "Query cancellation is disabled");
 
                     // regular user can't cancel other user's commands
-                    assertExceptionNoLeakCheck0("select cancel_query(" + queryId + ")", "Access denied for bob [SQL ENGINE ADMIN]", regularUserContext);
+                    assertQuery("select cancel_query(" + queryId + ")")
+                            .withContext(regularUserContext)
+                            .noLeakCheck()
+                            .fails(7, "Access denied for bob [SQL ENGINE ADMIN]");
 
                     execute("cancel query " + queryId, adminUserContext2);
                 }
@@ -221,32 +247,117 @@ public class CancelQueryFunctionFactoryTest extends AbstractCairoTest {
         });
     }
 
-    private static void assertExceptionNoLeakCheck0(
-            CharSequence sql,
-            CharSequence contains,
-            SqlExecutionContext sqlExecutionContext
-    ) throws Exception {
-        try {
+    @Test
+    public void testValidateCancelQueryDoesNotCancel() throws Exception {
+        assertMemoryLeak(() -> {
+            final SqlExecutionContextImpl ctx = (SqlExecutionContextImpl) sqlExecutionContext;
+
+            // Validation compiles CANCEL QUERY but skips the registry lookup, so it succeeds
+            // even for an id that is not registered - no "query to cancel not found" error.
+            ctx.setValidationOnly(true);
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                compiler.setFullFatJoins(false);
-                CompiledQuery cq = compiler.compile(sql, sqlExecutionContext);
-                try (
-                        RecordCursorFactory factory = cq.getRecordCursorFactory();
-                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
-                ) {
-                    cursor.hasNext();
-                    cursor.getRecord().getBool(0);
-                }
+                compiler.compile("cancel query 123456789", ctx);
+            } finally {
+                ctx.setValidationOnly(false);
             }
-            Assert.fail();
-        } catch (Throwable e) {
-            if (e instanceof FlyweightMessageContainer) {
-                TestUtils.assertContains(((FlyweightMessageContainer) e).getFlyweightMessage(), contains);
-                Assert.assertEquals(7, ((FlyweightMessageContainer) e).getPosition());
-            } else {
-                throw e;
+
+            // Real execution performs the lookup and fails because the id is not registered.
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                compiler.compile("cancel query 123456789", ctx);
+                Assert.fail("expected query-not-found error");
+            } catch (SqlException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "query to cancel not found in registry");
             }
+        });
+    }
+
+    private void assertCancelResult(RecordCursorFactory factory, String expected) throws Exception {
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            assertCursor(expected, cursor, factory.getMetadata(), false);
         }
+    }
+
+    // Starts a query that sleeps until it is cancelled, then runs cancelSql through one factory,
+    // which reads the query ID that the binder binds on every execution: an ID that no query has
+    // and a negative ID cancel nothing, and the ID of the sleeping query cancels it. The cancel
+    // changes the registry, so a second read of that execution cannot repeat its result, and the
+    // factory runs each execution once.
+    private void assertCancelsRunningQuery(String cancelSql, QueryIdBinder binder) throws Exception {
+        assertMemoryLeak(() -> {
+            final String query = "select 1 t from long_sequence(1) where sleep(120000)";
+
+            final SOCountDownLatch started = new SOCountDownLatch(1);
+            final SOCountDownLatch stopped = new SOCountDownLatch(1);
+            final AtomicReference<Throwable> error = new AtomicReference<>();
+
+            new Thread(() -> {
+                started.countDown();
+                try {
+                    assertQuery(query)
+                            .withContext(adminUserContext1)
+                            .noLeakCheck()
+                            .returns("t\n1\n");
+                    Assert.fail("Query should have been cancelled");
+                } catch (Throwable th) {
+                    final String message = th.getMessage();
+                    if (message == null || !message.contains("cancelled by user")) {
+                        error.set(th);
+                    }
+                } finally {
+                    stopped.countDown();
+                }
+            }, "query_thread").start();
+
+            started.await();
+
+            long queryId = -1;
+            try {
+                try (RecordCursorFactory factory = select("select query_id from query_activity() where query = '" + query + "'")) {
+                    while (error.get() == null) {
+                        try (RecordCursor cursor = factory.getCursor(adminUserContext2)) {
+                            if (cursor.hasNext()) {
+                                queryId = cursor.getRecord().getLong(0);
+                                break;
+                            }
+                        }
+                        Os.sleep(1);
+                    }
+                }
+                // the wait ends without a query ID only when the query failed before it registered
+                if (error.get() != null) {
+                    throw new AssertionError("the sleeping query failed", error.get());
+                }
+
+                binder.bind(bindVariableService, 123_456_789);
+                try (RecordCursorFactory factory = select(cancelSql)) {
+                    assertCancelResult(factory, "false\n");
+                    binder.bind(bindVariableService, -1);
+                    assertCancelResult(factory, "false\n");
+                    binder.bind(bindVariableService, queryId);
+                    assertCancelResult(factory, "true\n");
+                }
+            } finally {
+                // when an assertion above fails, the query still sleeps, so cancel it to end the
+                // test without waiting out the sleep
+                if (queryId > -1) {
+                    try {
+                        execute("cancel query " + queryId, adminUserContext2);
+                    } catch (SqlException | CairoException ignore) {
+                        // cancel_query() cancelled it already
+                    }
+                }
+                stopped.await();
+            }
+
+            if (error.get() != null) {
+                throw new AssertionError("the sleeping query failed", error.get());
+            }
+        });
+    }
+
+    @FunctionalInterface
+    private interface QueryIdBinder {
+        void bind(BindVariableService bindVariableService, long queryId) throws SqlException;
     }
 
     private static class AdminContext extends AllowAllSecurityContext {

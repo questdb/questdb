@@ -31,11 +31,13 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.MetadataCacheWriter;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NanosTimestampDriver;
+import io.questdb.cairo.O3PartitionPurgeJob;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableReader;
@@ -53,14 +55,12 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
-import io.questdb.cairo.sql.StaticSymbolTable;
-import io.questdb.cairo.sql.SymbolTable;
-import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
+import io.questdb.cairo.wal.ViewWalWriter;
 import io.questdb.cairo.wal.WalLocker;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
@@ -69,18 +69,21 @@ import io.questdb.griffin.SqlCodeGenerator;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.SqlParser;
 import io.questdb.griffin.TextPlanSink;
-import io.questdb.griffin.engine.ExplainPlanFactory;
 import io.questdb.griffin.engine.functions.catalogue.DumpThreadStacksFunctionFactory;
 import io.questdb.griffin.engine.functions.rnd.SharedRandom;
 import io.questdb.griffin.engine.ops.AlterOperation;
 import io.questdb.griffin.engine.ops.AlterOperationBuilder;
-import io.questdb.griffin.model.ExplainModel;
-import io.questdb.jit.JitUtil;
+import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
+import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.SCSequence;
 import io.questdb.mp.SOCountDownLatch;
+import io.questdb.mp.WorkerPool;
+import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
@@ -88,14 +91,13 @@ import io.questdb.std.FilesFacade;
 import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.IOURingFacade;
 import io.questdb.std.IOURingFacadeImpl;
-import io.questdb.std.IntList;
-import io.questdb.std.Long256;
-import io.questdb.std.Long256Impl;
-import io.questdb.std.LongList;
+import io.questdb.std.LowerCaseCharSequenceHashSet;
+import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import io.questdb.std.Os;
 import io.questdb.std.Rnd;
 import io.questdb.std.RostiAllocFacade;
 import io.questdb.std.Unsafe;
@@ -116,8 +118,8 @@ import io.questdb.test.cairo.Overrides;
 import io.questdb.test.cairo.TableModel;
 import io.questdb.test.griffin.engine.join.AsOfJoinTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
-import io.questdb.test.tools.BindVariableTestSetter;
-import io.questdb.test.tools.BindVariableTestTuple;
+import io.questdb.test.griffin.CustomisableRunnable;
+import io.questdb.test.tools.CompositePartitionRandomiser;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -132,10 +134,7 @@ import org.junit.rules.Timeout;
 import org.junit.runner.Description;
 
 import java.io.File;
-import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Supplier;
 
 @SuppressWarnings("ClassEscapesDefinedScope")
 public abstract class AbstractCairoTest extends AbstractTest {
@@ -145,9 +144,7 @@ public abstract class AbstractCairoTest extends AbstractTest {
     protected static final String TIMESTAMP_NS_TYPE_NAME = "TIMESTAMP_NS";
     protected static final PlanSink planSink = new TextPlanSink();
     protected static final StringSink sink = new StringSink();
-    private static final double EPSILON = 0.000001;
     private static final long[] SNAPSHOT = new long[MemoryTag.SIZE];
-    private static final LongList rows = new LongList();
     public static String exportRoot = null;
     public static StaticOverrides staticOverrides = new StaticOverrides();
     protected static BindVariableService bindVariableService;
@@ -167,6 +164,7 @@ public abstract class AbstractCairoTest extends AbstractTest {
     protected static String inputRoot = null;
     protected static String inputWorkRoot = null;
     protected static IOURingFacade ioURingFacade = IOURingFacadeImpl.INSTANCE;
+    protected static boolean isCompositePartitionRandomisationEnabled;
     protected static MessageBus messageBus;
     protected static QuestDBTestNode node1;
     protected static ObjList<QuestDBTestNode> nodes = new ObjList<>();
@@ -174,9 +172,11 @@ public abstract class AbstractCairoTest extends AbstractTest {
     protected static long spinLockTimeout = DEFAULT_SPIN_LOCK_TIMEOUT;
     protected static SqlExecutionContext sqlExecutionContext;
     static boolean[] FACTORY_TAGS = new boolean[MemoryTag.SIZE];
+    private static int classJitMode;
     private static long fdReuseCount;
     private static long memoryUsage = -1;
     private static long mmapReuseCount;
+    private SuspensionScope.Mode previousSuspensionMode;
     @Rule
     public final TestWatcher flushLogsOnFailure = new TestWatcher() {
         @Override
@@ -189,241 +189,6 @@ public abstract class AbstractCairoTest extends AbstractTest {
             .withTimeout(20 * 60 * 1000, TimeUnit.MILLISECONDS)
             .withLookingForStuckThread(true)
             .build();
-
-    public static boolean assertCursor(
-            CharSequence expected,
-            boolean supportsRandomAccess,
-            boolean sizeExpected,
-            boolean sizeCanBeVariable,
-            RecordCursor cursor,
-            RecordMetadata metadata,
-            boolean fragmentedSymbolTables
-    ) {
-        return assertCursor(
-                expected,
-                supportsRandomAccess,
-                sizeExpected,
-                sizeCanBeVariable,
-                cursor,
-                metadata,
-                sink,
-                rows,
-                fragmentedSymbolTables
-        );
-    }
-
-    // Thread-safe cursor assertion method.
-    public static boolean assertCursor(
-            CharSequence expected,
-            boolean supportsRandomAccess,
-            boolean sizeExpected,
-            boolean sizeCanBeVariable,
-            RecordCursor cursor,
-            RecordMetadata metadata,
-            StringSink sink,
-            LongList rows,
-            boolean fragmentedSymbolTables
-    ) {
-        long cursorSizeBeforeFetch = cursor.size();
-        if (expected == null) {
-            Assert.assertFalse(cursor.hasNext());
-            cursor.toTop();
-            Assert.assertFalse(cursor.hasNext());
-            return true;
-        }
-
-        TestUtils.assertCursor(expected, cursor, metadata, true, sink);
-        long preComputerStateSize = cursor.preComputedStateSize();
-
-        testSymbolAPI(metadata, cursor, fragmentedSymbolTables);
-        cursor.toTop();
-        Assert.assertEquals(preComputerStateSize, cursor.preComputedStateSize());
-        testStringsLong256AndBinary(metadata, cursor);
-
-        // test API where the same record is being updated by cursor
-        cursor.toTop();
-        Assert.assertEquals(preComputerStateSize, cursor.preComputedStateSize());
-        Record record = cursor.getRecord();
-        Assert.assertNotNull(record);
-        sink.clear();
-        CursorPrinter.println(metadata, sink);
-        long count = 0;
-        long cursorSize = cursor.size();
-        while (cursor.hasNext()) {
-            TestUtils.println(record, metadata, sink);
-            count++;
-        }
-
-        final Rnd rnd = TestUtils.generateRandom(LOG);
-        int skip = count > 0 && rnd.nextBoolean() ? rnd.nextInt((int) count) : 0;
-        int k = 0;
-        while (k < skip && cursor.hasNext()) {
-            k++;
-        }
-        sink.clear();
-        cursor.toTop();
-        TestUtils.assertCursor(expected, cursor, metadata, true, sink);
-
-        if (!sizeCanBeVariable) {
-            if (sizeExpected) {
-                Assert.assertTrue("Concrete cursor size expected but was -1", cursorSize != -1);
-            } else {
-                Assert.assertTrue("Invalid/undetermined cursor size expected but was " + cursorSize, cursorSize <= 0);
-            }
-        }
-        if (cursorSize != -1) {
-            Assert.assertEquals("Expected: counted with hasNext(), actual: cursor.size()", count, cursorSize);
-            if (cursorSizeBeforeFetch != -1) {
-                Assert.assertEquals("Expected: cursor size before fetch, actual: cursor size after fetch",
-                        cursorSizeBeforeFetch, cursorSize);
-            }
-        }
-        if (count > 0) {
-            int countReducedToInt = (int) Math.min(Integer.MAX_VALUE, count);
-            RecordCursor.Counter counter = new RecordCursor.Counter();
-            cursor.toTop();
-            skip = rnd.nextBoolean() ? rnd.nextInt(countReducedToInt) : 0;
-            while (counter.get() < skip && cursor.hasNext()) {
-                counter.inc();
-            }
-            SqlExecutionCircuitBreaker breaker =
-                    sqlExecutionContext != null ? sqlExecutionContext.getCircuitBreaker() : null;
-            cursor.calculateSize(breaker, counter);
-            Assert.assertEquals(
-                    String.format("Skip %,d then calculateSize(). Expect: as counted with hasNext(), actual: cursor.calculateSize()", skip),
-                    count, counter.get());
-
-            cursor.toTop();
-            counter.set(count + 1);
-            cursor.skipRows(counter);
-            Assert.assertEquals("skipRows(rowCountPlusOne) didn't leave the counter at 1", 1, counter.get());
-            Assert.assertFalse("hasNext() returned true after skipRows exhausted the cursor", cursor.hasNext());
-
-            if (count > 1) {
-                skip = rnd.nextInt(countReducedToInt / 2);
-                counter.set(skip);
-                cursor.toTop();
-                cursor.skipRows(counter);
-                Assert.assertEquals("skipRows(lessThanRowCount) didn't bring the counter to 0", 0, counter.get());
-                long remaining = 0;
-                String countMethod;
-                if (rnd.nextBoolean()) {
-                    countMethod = "calculateSize()";
-                    counter.clear();
-                    cursor.calculateSize(breaker, counter);
-                    remaining = counter.get();
-                } else {
-                    countMethod = "hasNext()";
-                    while (cursor.hasNext()) {
-                        remaining++;
-                    }
-                }
-                Assert.assertEquals(
-                        "skipRows(lessThanRowCount) didn't leave the correct number of remaining rows." +
-                                " Remaining rows counted using " + countMethod,
-                        count, skip + remaining);
-            }
-        } else {
-            cursor.toTop();
-            Assert.assertFalse(cursor.hasNext());
-        }
-
-        TestUtils.assertEquals(expected, sink);
-
-        if (supportsRandomAccess) {
-            cursor.toTop();
-            Assert.assertEquals(preComputerStateSize, cursor.preComputedStateSize());
-            sink.clear();
-            rows.clear();
-            while (cursor.hasNext()) {
-                rows.add(record.getRowId());
-            }
-
-            final Record rec = cursor.getRecord();
-            CursorPrinter.println(metadata, sink);
-            for (int i = 0, n = rows.size(); i < n; i++) {
-                cursor.recordAt(rec, rows.getQuick(i));
-                TestUtils.println(rec, metadata, sink);
-            }
-
-            TestUtils.assertEquals(expected, sink);
-
-            sink.clear();
-
-            final Record factRec = cursor.getRecordB();
-            CursorPrinter.println(metadata, sink);
-            for (int i = 0, n = rows.size(); i < n; i++) {
-                cursor.recordAt(factRec, rows.getQuick(i));
-                TestUtils.println(factRec, metadata, sink);
-            }
-
-            TestUtils.assertEquals(expected, sink);
-
-            // test that absolute positioning of record does not affect the state of record cursor
-            if (rows.size() > 0) {
-                sink.clear();
-
-                cursor.toTop();
-                Assert.assertEquals(preComputerStateSize, cursor.preComputedStateSize());
-                int target = rows.size() / 2;
-                CursorPrinter.println(metadata, sink);
-                while (target-- > 0 && cursor.hasNext()) {
-                    TestUtils.println(record, metadata, sink);
-                }
-
-                // no obliterated record with absolute positioning
-                for (int i = 0, n = rows.size(); i < n; i++) {
-                    cursor.recordAt(factRec, rows.getQuick(i));
-                }
-
-                // now continue normal fetch
-                while (cursor.hasNext()) {
-                    TestUtils.println(record, metadata, sink);
-                }
-
-                TestUtils.assertEquals(expected, sink);
-
-                // now test that cursor.hasNext() won't affect the state of recordB
-                sink.clear();
-                CursorPrinter.println(metadata, sink);
-                cursor.toTop();
-                target = rows.size() / 2;
-                boolean cursorExhausted = false;
-                for (int i = 0, n = target; i < n; i++) {
-                    cursor.recordAt(factRec, rows.getQuick(i));
-                    // intentionally calling hasNext() twice: we want to advance the cursor position,
-                    // but we do *NOT* want to call it in step-lock with recordAt()
-                    if (!cursorExhausted) {
-                        cursorExhausted = !cursor.hasNext();
-                    }
-                    if (!cursorExhausted) {
-                        cursorExhausted = !cursor.hasNext();
-                    }
-                    TestUtils.println(factRec, metadata, sink);
-                }
-                cursor.toTop();
-                for (int i = target, n = rows.size(); i < n; i++) {
-                    // in the 2nd part, we are intentionally not calling hasNext() at all
-                    cursor.recordAt(factRec, rows.getQuick(i));
-                    TestUtils.println(factRec, metadata, sink);
-                }
-                TestUtils.assertEquals(expected, sink);
-            }
-        } else {
-            try {
-                cursor.getRecordB();
-                Assert.fail();
-            } catch (UnsupportedOperationException ignore) {
-            }
-
-            try {
-                cursor.recordAt(record, 0);
-                Assert.fail();
-            } catch (UnsupportedOperationException ignore) {
-            }
-        }
-        return false;
-    }
 
     public static void assertReader(String expected, CharSequence tableName) {
         try (TableReader reader = engine.getReader(engine.verifyTableName(tableName))) {
@@ -493,17 +258,9 @@ public abstract class AbstractCairoTest extends AbstractTest {
         return TestUtils.createTable(engine, model);
     }
 
-    public static boolean doubleEquals(double a, double b, double epsilon) {
-        return a == b || Math.abs(a - b) < epsilon;
-    }
-
-    public static boolean doubleEquals(double a, double b) {
-        return doubleEquals(a, b, EPSILON);
-    }
-
     public static void executeWithRewriteTimestamp(CharSequence sqlText, String timestampType) throws SqlException {
         sqlText = sqlText.toString().replaceAll("#TIMESTAMP", timestampType);
-        engine.execute(sqlText, sqlExecutionContext);
+        execute(sqlText, sqlExecutionContext);
     }
 
     //ignores:
@@ -621,7 +378,7 @@ public abstract class AbstractCairoTest extends AbstractTest {
     }
 
     public static String replaceTimestampSuffix1(String expected, String timestampType) {
-        return TIMESTAMP_NS_TYPE_NAME.equals(timestampType) ? expected.replaceAll("00Z", "00000Z").replaceAll("-00000", "-00000000") : expected;
+        return TIMESTAMP_NS_TYPE_NAME.equals(timestampType) ? expected.replace("00Z", "00000Z").replace("-00000", "-00000000") : expected;
     }
 
     @BeforeClass
@@ -648,6 +405,12 @@ public abstract class AbstractCairoTest extends AbstractTest {
         node1.initGriffin(circuitBreaker);
         bindVariableService = node1.getBindVariableService();
         sqlExecutionContext = node1.getSqlExecutionContext();
+        // The context constructor reads the JIT mode off the configuration, and this is the only
+        // moment it reads the mode a @BeforeClass set: Cairo#tearDown() clears the overrides after
+        // every test method, and CairoTestConfiguration resolves them live, so from the second
+        // method onward the configuration reports the built-in default instead. setUp() hands the
+        // context back this value rather than re-reading the configuration.
+        classJitMode = sqlExecutionContext.getJitMode();
         ((MicrosTimestampDriver) MicrosTimestampDriver.INSTANCE).setTicker(testMicrosClock);
         ((NanosTimestampDriver) NanosTimestampDriver.INSTANCE).setTicker(testNanoClock);
         ColumnType.makeUtf8DefaultString();
@@ -685,7 +448,20 @@ public abstract class AbstractCairoTest extends AbstractTest {
     @Before
     public void setUp() {
         super.setUp();
+        // A fuzz test class runs under its own commit mode - see AbstractTest.fuzzCommitModeRule. Set for every
+        // test, since tearDown clears the overrides, and ahead of the test so a mode the test pins still wins.
+        final String fuzzCommitMode = Overrides.getFuzzCommitMode();
+        if (fuzzCommitMode != null) {
+            forEachNode(node -> {
+                if (!node.getConfigurationOverrides().isPropertySet(PropertyKey.CAIRO_COMMIT_MODE)) {
+                    node.getConfigurationOverrides().setProperty(PropertyKey.CAIRO_COMMIT_MODE, fuzzCommitMode);
+                }
+            });
+        }
+        previousSuspensionMode = SuspensionScope.enter(SuspensionScope.Mode.BLOCKING);
         SharedRandom.RANDOM.set(new Rnd());
+        isCompositePartitionRandomisationEnabled = false;
+        CompositePartitionRandomiser.clear();
         engine.getViewStateStore().clear();
         forEachNode(QuestDBTestNode::setUpCairo);
         engine.resetNameRegistryMemory();
@@ -698,8 +474,16 @@ public abstract class AbstractCairoTest extends AbstractTest {
         memoryUsage = -1;
         forEachNode(QuestDBTestNode::setUpGriffin);
         sqlExecutionContext.reset();
+        // The execution context outlives a test method, and setJitMode() is not part of
+        // reset(). A test that switches the mode and then fails leaves it switched for every
+        // test that runs after it, which surfaces as "JIT was not enabled" on an unrelated
+        // test and hides the failure that actually caused it. Restore the mode captured in
+        // setUpStatic(), not configuration.getSqlJitMode() - see the note there.
+        sqlExecutionContext.setJitMode(classJitMode);
         sqlExecutionContext.setParallelFilterEnabled(configuration.isSqlParallelFilterEnabled());
         sqlExecutionContext.setParallelGroupByEnabled(configuration.isSqlParallelGroupByEnabled());
+        sqlExecutionContext.setParallelHashJoinGroupByEnabled(configuration.isSqlParallelHashJoinGroupByEnabled());
+        sqlExecutionContext.setStreamGroupByEnabled(configuration.isSqlStreamGroupByEnabled());
         sqlExecutionContext.setParallelTopKEnabled(configuration.isSqlParallelTopKEnabled());
         sqlExecutionContext.setParallelWindowJoinEnabled(configuration.isSqlParallelWindowJoinEnabled());
         sqlExecutionContext.setParallelHorizonJoinEnabled(configuration.isSqlParallelHorizonJoinEnabled());
@@ -709,6 +493,7 @@ public abstract class AbstractCairoTest extends AbstractTest {
         ParanoiaState.FD_PARANOIA_MODE = new Rnd(System.nanoTime(), System.currentTimeMillis()).nextInt(100) > 70;
         engine.getMetrics().clear();
         engine.getMatViewStateStore().clear();
+        engine.getLiveViewStateStore().clear();
     }
 
     public void tearDown(boolean removeDir) {
@@ -731,55 +516,15 @@ public abstract class AbstractCairoTest extends AbstractTest {
 
     @After
     public void tearDown() throws Exception {
-        tearDown(true);
-        super.tearDown();
-        spinLockTimeout = DEFAULT_SPIN_LOCK_TIMEOUT;
-    }
-
-    private static void assertCalculateSize(RecordCursorFactory factory) throws SqlException {
-        long size;
-        SqlExecutionCircuitBreaker circuitBreaker = sqlExecutionContext.getCircuitBreaker();
-        RecordCursor.Counter counter = new RecordCursor.Counter();
-
-        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-            cursor.calculateSize(circuitBreaker, counter);
-            Assert.assertFalse("hasNext() returned true after calculateSize exhausted the cursor", cursor.hasNext());
-            size = counter.get();
-            long preComputeStateSize = cursor.preComputedStateSize();
-            cursor.toTop();
-            Assert.assertEquals(preComputeStateSize, cursor.preComputedStateSize());
-            counter.clear();
-            cursor.calculateSize(circuitBreaker, counter);
-            Assert.assertFalse("hasNext() returned true after calculateSize exhausted the cursor", cursor.hasNext());
-            long sizeAfterToTop = counter.get();
-
-            Assert.assertEquals(size, sizeAfterToTop);
-        }
-
-        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-            counter.clear();
-            cursor.calculateSize(circuitBreaker, counter);
-            long sizeAfterReopen = counter.get();
-
-            Assert.assertEquals(size, sizeAfterReopen);
-        }
-    }
-
-    private static void assertSymbolColumnThreadSafety(int numberOfIterations, int symbolColumnCount, ObjList<SymbolTable> symbolTables, int[] symbolTableKeySnapshot, String[][] symbolTableValueSnapshot) {
-        final Rnd rnd = TestUtils.generateRandom(null);
-        for (int i = 0; i < numberOfIterations; i++) {
-            int symbolColIndex = rnd.nextInt(symbolColumnCount);
-            SymbolTable symbolTable = symbolTables.getQuick(symbolColIndex);
-            int max = symbolTableKeySnapshot[symbolColIndex] + 1;
-            // max could be -1 meaning we have nulls; max can also be 0, meaning only one symbol value
-            // basing boundary on 2 we convert -1 tp 1 and 0 to 2
-            int key = rnd.nextInt(max + 1) - 1;
-            String expected = symbolTableValueSnapshot[symbolColIndex][key + 1];
-            TestUtils.assertEquals(expected, symbolTable.valueOf(key));
-            // now test static symbol table
-            if (expected != null && symbolTable instanceof StaticSymbolTable staticSymbolTable) {
-                Assert.assertEquals(key, staticSymbolTable.keyOf(expected));
-            }
+        // a test that failed half-way must not leave the next test's CREATE MATERIALIZED VIEW without the rules
+        SqlParser.setMatViewExplicitNamesCheckSkipped(false);
+        try {
+            tearDown(true);
+            super.tearDown();
+            spinLockTimeout = DEFAULT_SPIN_LOCK_TIMEOUT;
+        } finally {
+            SuspensionScope.restore(previousSuspensionMode);
+            previousSuspensionMode = null;
         }
     }
 
@@ -791,181 +536,12 @@ public abstract class AbstractCairoTest extends AbstractTest {
         return engineFactory != null ? engineFactory : CairoEngine::new;
     }
 
-    private static void testStringsLong256AndBinary(RecordMetadata metadata, RecordCursor cursor) {
-        Record record = cursor.getRecord();
-        while (cursor.hasNext()) {
-            for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
-                switch (ColumnType.tagOf(metadata.getColumnType(i))) {
-                    case ColumnType.STRING:
-                        CharSequence s = record.getStrA(i);
-                        if (s != null) {
-                            Assert.assertEquals(s.length(), record.getStrLen(i));
-                            CharSequence b = record.getStrB(i);
-                            if (b instanceof AbstractCharSequence) {
-                                // AbstractCharSequence are usually mutable. We cannot have a same mutable instance for A and B
-                                Assert.assertNotSame("Expected string instances to be different for getStr and getStrB", s, b);
-                            }
-                        } else {
-                            Assert.assertNull(record.getStrB(i));
-                            Assert.assertEquals(TableUtils.NULL_LEN, record.getStrLen(i));
-                        }
-                        break;
-                    case ColumnType.BINARY:
-                        BinarySequence bs = record.getBin(i);
-                        if (bs != null) {
-                            Assert.assertEquals(bs.length(), record.getBinLen(i));
-                        } else {
-                            Assert.assertEquals(TableUtils.NULL_LEN, record.getBinLen(i));
-                        }
-                        break;
-                    case ColumnType.LONG256:
-                        Long256 l1 = record.getLong256A(i);
-                        Long256 l2 = record.getLong256B(i);
-                        if (l1 == Long256Impl.NULL_LONG256) {
-                            Assert.assertSame(l1, l2);
-                        } else {
-                            Assert.assertNotSame(l1, l2);
-                        }
-                        Assert.assertEquals(l1.getLong0(), l2.getLong0());
-                        Assert.assertEquals(l1.getLong1(), l2.getLong1());
-                        Assert.assertEquals(l1.getLong2(), l2.getLong2());
-                        Assert.assertEquals(l1.getLong3(), l2.getLong3());
-                        break;
-                    default:
-                        break;
-                }
-            }
-        }
-    }
-
-    private static void testSymbolAPI(RecordMetadata metadata, RecordCursor cursor, boolean fragmentedSymbolTables) {
-        IntList symbolIndexes = null;
-        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
-            if (ColumnType.isSymbol(metadata.getColumnType(i))) {
-                if (symbolIndexes == null) {
-                    symbolIndexes = new IntList();
-                }
-                symbolIndexes.add(i);
-            }
-        }
-
-        if (symbolIndexes != null) {
-
-            // create new symbol tables and make sure they are not the same
-            // as the default ones
-
-            ObjList<SymbolTable> clonedSymbolTables = new ObjList<>();
-            ObjList<SymbolTable> originalSymbolTables = new ObjList<>();
-            int[] symbolTableKeySnapshot = new int[symbolIndexes.size()];
-            String[][] symbolTableValueSnapshot = new String[symbolIndexes.size()][];
-            try {
-                cursor.toTop();
-                if (!fragmentedSymbolTables && cursor.hasNext()) {
-                    for (int i = 0, n = symbolIndexes.size(); i < n; i++) {
-                        final int columnIndex = symbolIndexes.getQuick(i);
-                        originalSymbolTables.add(cursor.getSymbolTable(columnIndex));
-                    }
-
-                    // take a snapshot of symbol tables
-                    // multiple passes over the same cursor, if not very efficient, we
-                    // can swap loops around
-                    int sumOfMax = 0;
-                    for (int i = 0, n = symbolIndexes.size(); i < n; i++) {
-                        cursor.toTop();
-                        final Record rec = cursor.getRecord();
-                        final int column = symbolIndexes.getQuick(i);
-                        int max = -1;
-                        while (cursor.hasNext()) {
-                            max = Math.max(max, rec.getInt(column));
-                        }
-                        String[] values = new String[max + 2];
-                        final SymbolTable symbolTable = cursor.getSymbolTable(column);
-                        for (int k = -1; k <= max; k++) {
-                            values[k + 1] = Chars.toString(symbolTable.valueOf(k));
-                        }
-                        symbolTableKeySnapshot[i] = max;
-                        symbolTableValueSnapshot[i] = values;
-                        sumOfMax += max;
-                    }
-
-                    // We grab clones after iterating through the symbol values due to
-                    // the cache warm up required by Cast*ToSymbolFunctionFactory functions.
-                    for (int i = 0, n = symbolIndexes.size(); i < n; i++) {
-                        final int columnIndex = symbolIndexes.getQuick(i);
-                        SymbolTable tab = cursor.newSymbolTable(columnIndex);
-                        Assert.assertNotNull(tab);
-                        clonedSymbolTables.add(tab);
-                    }
-
-                    // Now start two threads, one will be using normal symbol table,
-                    // another will be using a clone. Threads will randomly check that
-                    // symbol table is able to convert keys to values without problems
-
-                    int numberOfIterations = sumOfMax * 2;
-                    int symbolColumnCount = symbolIndexes.size();
-                    int workerCount = 2;
-                    CyclicBarrier barrier = new CyclicBarrier(workerCount);
-                    SOCountDownLatch doneLatch = new SOCountDownLatch(workerCount);
-                    AtomicInteger errorCount = new AtomicInteger(0);
-
-                    // thread that is hitting clones
-                    new Thread(() -> {
-                        try {
-                            TestUtils.await(barrier);
-                            assertSymbolColumnThreadSafety(numberOfIterations, symbolColumnCount, clonedSymbolTables, symbolTableKeySnapshot, symbolTableValueSnapshot);
-                        } catch (Throwable e) {
-                            errorCount.incrementAndGet();
-                            //noinspection CallToPrintStackTrace
-                            e.printStackTrace();
-                        } finally {
-                            doneLatch.countDown();
-                        }
-                    }).start();
-
-                    // thread that is hitting the original symbol tables
-                    new Thread(() -> {
-                        try {
-                            TestUtils.await(barrier);
-                            assertSymbolColumnThreadSafety(numberOfIterations, symbolColumnCount, originalSymbolTables, symbolTableKeySnapshot, symbolTableValueSnapshot);
-                        } catch (Throwable e) {
-                            errorCount.incrementAndGet();
-                            //noinspection CallToPrintStackTrace
-                            e.printStackTrace();
-                        } finally {
-                            doneLatch.countDown();
-                        }
-                    }).start();
-
-                    doneLatch.await();
-
-                    Assert.assertEquals(0, errorCount.get());
-                }
-
-                cursor.toTop();
-                final Record record = cursor.getRecord();
-                while (cursor.hasNext()) {
-                    for (int i = 0, n = symbolIndexes.size(); i < n; i++) {
-                        int column = symbolIndexes.getQuick(i);
-                        SymbolTable symbolTable = cursor.getSymbolTable(column);
-                        if (symbolTable instanceof StaticSymbolTable) {
-                            CharSequence sym = Chars.toString(record.getSymA(column));
-                            int value = record.getInt(column);
-                            if (((StaticSymbolTable) symbolTable).containsNullValue() && value == ((StaticSymbolTable) symbolTable).getSymbolCount()) {
-                                Assert.assertEquals(Integer.MIN_VALUE, ((StaticSymbolTable) symbolTable).keyOf(sym));
-                            } else {
-                                Assert.assertEquals(value, ((StaticSymbolTable) symbolTable).keyOf(sym));
-                            }
-                            TestUtils.assertEquals(sym, symbolTable.valueOf(value));
-                        } else {
-                            final int value = record.getInt(column);
-                            TestUtils.assertEquals(record.getSymA(column), symbolTable.valueOf(value));
-                        }
-                    }
-                }
-            } finally {
-                Misc.freeObjListIfCloseable(clonedSymbolTables);
-            }
-        }
+    // the modification time of a file created now
+    private static long stampFileTime(FilesFacade ff, Path path) {
+        Assert.assertTrue(ff.touch(path.$()));
+        final long time = ff.getLastModified(path.$());
+        Assert.assertTrue(ff.removeQuiet(path.$()));
+        return time;
     }
 
     private static String txnToString(
@@ -990,8 +566,6 @@ public abstract class AbstractCairoTest extends AbstractTest {
                 rowCount = txReader.getTransientRowCount();
             }
 
-            long parquetSize = txReader.getPartitionParquetFileSize(i);
-
             if (i > 0) {
                 sink.put(",");
             }
@@ -1004,7 +578,7 @@ public abstract class AbstractCairoTest extends AbstractTest {
             }
 
             if (txReader.isPartitionParquet(i)) {
-                sink.put(", parquetSize: ").put(parquetSize);
+                sink.put(", parquetSize: ").put(txReader.getPartitionParquetFileSize(i));
             }
             if (txReader.isPartitionReadOnly(i)) {
                 sink.put(", readOnly=true");
@@ -1049,141 +623,6 @@ public abstract class AbstractCairoTest extends AbstractTest {
         AlterOperation addColumnOp = addColumnBuilder.build();
         addColumnOp.withSecurityContext(AllowAllSecurityContext.INSTANCE);
         writer.apply(addColumnOp, true);
-    }
-
-    protected static void assertCursor(
-            CharSequence expected,
-            RecordCursorFactory factory,
-            boolean supportsRandomAccess,
-            boolean sizeExpected,
-            boolean sizeCanBeVariable, // this means size() can either be -1 in some cases or known in others
-            SqlExecutionContext sqlExecutionContext
-    ) throws SqlException {
-        boolean cursorAsserted;
-        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-            Assert.assertEquals("supports random access", supportsRandomAccess, factory.recordCursorSupportsRandomAccess());
-            cursorAsserted = assertCursor(expected, supportsRandomAccess, sizeExpected, sizeCanBeVariable, cursor, factory.getMetadata(), factory.fragmentedSymbolTables());
-        }
-
-        assertFactoryMemoryUsage();
-
-        if (cursorAsserted) {
-            return;
-        }
-
-        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-            testSymbolAPI(factory.getMetadata(), cursor, factory.fragmentedSymbolTables());
-        }
-
-        assertFactoryMemoryUsage();
-    }
-
-    protected static void assertCursor(
-            CharSequence expected,
-            RecordCursorFactory factory,
-            boolean supportsRandomAccess,
-            boolean expectSize
-    ) throws SqlException {
-        assertCursor(expected, factory, supportsRandomAccess, expectSize, false);
-    }
-
-    protected static void assertCursor(
-            CharSequence expected,
-            RecordCursorFactory factory,
-            boolean supportsRandomAccess,
-            boolean expectSize,
-            boolean sizeCanBeVariable
-    ) throws SqlException {
-        assertCursor(expected, factory, supportsRandomAccess, expectSize, sizeCanBeVariable, sqlExecutionContext);
-    }
-
-    protected static void assertCursorRawRecords(Record[] expected, RecordCursorFactory factory, boolean expectSize) throws SqlException {
-        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-            if (expected == null) {
-                Assert.assertFalse(cursor.hasNext());
-                cursor.toTop();
-                Assert.assertFalse(cursor.hasNext());
-                return;
-            }
-
-            final long rowsCount = cursor.size();
-            if (expectSize) {
-                Assert.assertEquals(rowsCount, expected.length);
-            }
-
-            RecordMetadata metadata = factory.getMetadata();
-
-            testSymbolAPI(metadata, cursor, factory.fragmentedSymbolTables());
-            cursor.toTop();
-            testStringsLong256AndBinary(metadata, cursor);
-
-            cursor.toTop();
-            final Record record = cursor.getRecord();
-            Assert.assertNotNull(record);
-            int expectedRow = 0;
-            while (cursor.hasNext()) {
-                for (int col = 0, n = metadata.getColumnCount(); col < n; col++) {
-                    switch (ColumnType.tagOf(metadata.getColumnType(col))) {
-                        case ColumnType.BOOLEAN:
-                            Assert.assertEquals(expected[expectedRow].getBool(col), record.getBool(col));
-                            break;
-                        case ColumnType.BYTE:
-                            Assert.assertEquals(expected[expectedRow].getByte(col), record.getByte(col));
-                            break;
-                        case ColumnType.SHORT:
-                            Assert.assertEquals(expected[expectedRow].getShort(col), record.getShort(col));
-                            break;
-                        case ColumnType.CHAR:
-                            Assert.assertEquals(expected[expectedRow].getChar(col), record.getChar(col));
-                            break;
-                        case ColumnType.INT:
-                            Assert.assertEquals(expected[expectedRow].getInt(col), record.getInt(col));
-                            break;
-                        case ColumnType.LONG:
-                            Assert.assertEquals(expected[expectedRow].getLong(col), record.getLong(col));
-                            break;
-                        case ColumnType.DATE:
-                            Assert.assertEquals(expected[expectedRow].getDate(col), record.getDate(col));
-                            break;
-                        case ColumnType.TIMESTAMP:
-                            Assert.assertEquals(expected[expectedRow].getTimestamp(col), record.getTimestamp(col));
-                            break;
-                        case ColumnType.FLOAT:
-                            Assert.assertTrue(doubleEquals(expected[expectedRow].getFloat(col), record.getFloat(col)));
-                            break;
-                        case ColumnType.DOUBLE:
-                            Assert.assertTrue(doubleEquals(expected[expectedRow].getDouble(col), record.getDouble(col)));
-                            break;
-                        case ColumnType.STRING:
-                            TestUtils.assertEquals(expected[expectedRow].getStrA(col), record.getStrA(col));
-                            break;
-                        case ColumnType.SYMBOL:
-                            TestUtils.assertEquals(expected[expectedRow].getSymA(col), record.getSymA(col));
-                            break;
-                        case ColumnType.IPv4:
-                            Assert.assertEquals(expected[expectedRow].getIPv4(col), record.getIPv4(col));
-                            break;
-                        case ColumnType.LONG256:
-                            Long256 l1 = expected[expectedRow].getLong256A(col);
-                            Long256 l2 = record.getLong256A(col);
-                            Assert.assertEquals(l1.getLong0(), l2.getLong0());
-                            Assert.assertEquals(l1.getLong1(), l2.getLong1());
-                            Assert.assertEquals(l1.getLong2(), l2.getLong2());
-                            Assert.assertEquals(l1.getLong3(), l2.getLong3());
-                            break;
-                        case ColumnType.BINARY:
-                            TestUtils.assertEquals(expected[expectedRow].getBin(col), record.getBin(col), record.getBin(col).length());
-                        default:
-                            Assert.fail("Unknown column type");
-                            break;
-                    }
-                }
-                expectedRow++;
-            }
-            Assert.assertTrue((expectSize && rowsCount != -1) || (!expectSize && rowsCount == -1));
-            Assert.assertTrue(rowsCount == -1 || expectedRow == rowsCount);
-        }
-        assertFactoryMemoryUsage();
     }
 
     protected static void assertException(CharSequence sql, int errorPos, CharSequence contains) throws Exception {
@@ -1237,7 +676,9 @@ public abstract class AbstractCairoTest extends AbstractTest {
                     Assert.fail("position: " + ((FlyweightMessageContainer) e).getPosition() + ", message: " + e.getMessage());
                 }
                 TestUtils.assertContains(((FlyweightMessageContainer) e).getFlyweightMessage(), contains);
-                Assert.assertEquals(errorPos, ((FlyweightMessageContainer) e).getPosition());
+                if (errorPos > -1) {
+                    Assert.assertEquals(errorPos, ((FlyweightMessageContainer) e).getPosition());
+                }
             } else {
                 throw e;
             }
@@ -1250,6 +691,21 @@ public abstract class AbstractCairoTest extends AbstractTest {
 
     protected static void assertExceptionNoLeakCheck(CharSequence sql, int errorPos) throws Exception {
         assertExceptionNoLeakCheck(sql, errorPos, "inconvertible types: TIMESTAMP -> INT", false);
+    }
+
+    /**
+     * Begin an assertion against a pre-built, caller-owned {@link RecordCursorFactory} instead of a SQL
+     * string. The builder will NOT compile SQL, run DDL, free the factory, leak-check, or touch the shared
+     * memory-snapshot accounting, and it asserts each cursor through caller-local scratch buffers, so it is
+     * safe to call concurrently from multiple worker threads. Pass the per-thread context through
+     * {@link QueryAssertion#withContext(SqlExecutionContext)} before the terminal. Supports
+     * {@link QueryAssertion#withBaseFactoryClass}, {@link QueryAssertion#columnType},
+     * {@link QueryAssertion#timestamp}, {@link QueryAssertion#noRandomAccess},
+     * {@link QueryAssertion#expectSize()} and {@link QueryAssertion#sizeMayVary}; the
+     * {@link QueryAssertion#returns(CharSequence)} terminal asserts the output.
+     */
+    protected QueryAssertion assertFactory(RecordCursorFactory factory) {
+        return new QueryAssertion(engine, factory);
     }
 
     protected static void assertFactoryMemoryUsage() {
@@ -1283,8 +739,16 @@ public abstract class AbstractCairoTest extends AbstractTest {
     protected static void assertMemoryLeak(@Nullable FilesFacade ff, TestUtils.LeakProneCode code) throws Exception {
         final FilesFacade ff2 = ff;
         final FilesFacade ffBefore = AbstractCairoTest.ff;
+        // The engine's pooled frame columns capture the FilesFacade they were built with and outlive the test, so a
+        // facade installed here must get a pool of its own, or a column built under an earlier test's facade flushes
+        // through that one: a crash model then never sees the flush and rolls the file back. The same the other way
+        // round once the facade is taken away, so no later test writes through this one.
+        final boolean swapsFilesFacade = ff2 != ffBefore;
         TestUtils.assertMemoryLeak(() -> {
             AbstractCairoTest.ff = ff2;
+            if (swapsFilesFacade) {
+                forEachNode(node -> node.getEngine().resetFrameFactory());
+            }
             Throwable th1 = null;
             try {
                 try {
@@ -1299,8 +763,34 @@ public abstract class AbstractCairoTest extends AbstractTest {
             } finally {
                 try {
                     CLOSEABLE.forEach(Misc::free);
+                    // Catch held (unreleased) readers/writers at the SOURCE test. The clear()
+                    // below "goodbye"s a leaked tenant but RETAINS it for reuse, so without this
+                    // check a leak silently pollutes later tests -- surfacing far away as a stale
+                    // schema/version mismatch or a hang. Capture before clear() resets the counts;
+                    // the "table is left behind" log lines name the offending table.
+                    final StringSink leakSink = new StringSink();
+                    forEachNode(node -> {
+                        final int busyReaders = node.getEngine().getBusyReaderCount();
+                        final int busyWriters = node.getEngine().getBusyWriterCount();
+                        if (busyReaders != 0 || busyWriters != 0) {
+                            leakSink.put("[busyReaders=").put(busyReaders).put(", busyWriters=").put(busyWriters).put("] ");
+                        }
+                    });
                     forEachNode(node -> node.getEngine().clear());
                     AbstractCairoTest.ff = ffBefore;
+                    if (swapsFilesFacade) {
+                        forEachNode(node -> node.getEngine().resetFrameFactory());
+                    }
+                    if (!leakSink.isEmpty()) {
+                        final AssertionError leakErr = new AssertionError(
+                                "test leaked unreleased resources " + leakSink
+                                        + "(see 'table is left behind' log lines for table names)");
+                        if (th1 == null) {
+                            th1 = leakErr;
+                        } else {
+                            th1.addSuppressed(leakErr);
+                        }
+                    }
                 } catch (Throwable th) {
                     LOG.error().$("Exception in assertMemoryLeak finally ").$(th).$();
                     if (th1 == null) {
@@ -1315,153 +805,6 @@ public abstract class AbstractCairoTest extends AbstractTest {
         });
     }
 
-    protected static void assertQuery(Record[] expected, CharSequence query, CharSequence ddl, @Nullable CharSequence expectedTimestamp, boolean expectSize) throws Exception {
-        assertQuery(expected, query, ddl, expectedTimestamp, null, null, expectSize);
-    }
-
-    protected static void assertQuery(CharSequence expected, CharSequence query, CharSequence ddl, @Nullable CharSequence expectedTimestamp) throws Exception {
-        assertQuery(expected, query, ddl, expectedTimestamp, null, null, true, false, false);
-    }
-
-    protected static void assertQuery(CharSequence expected, CharSequence query, CharSequence ddl, @Nullable CharSequence expectedTimestamp, boolean supportsRandomAccess) throws Exception {
-        assertQuery(expected, query, ddl, expectedTimestamp, null, null, supportsRandomAccess, false, false);
-    }
-
-    /**
-     * expectedTimestamp can either be an exact column name or in columnName###ord format, where ord is either ASC or DESC and specifies expected order.
-     */
-    protected static void assertQuery(
-            CharSequence expected,
-            CharSequence query,
-            CharSequence ddl,
-            @Nullable CharSequence expectedTimestamp,
-            @Nullable CharSequence ddl2,
-            @Nullable CharSequence expected2,
-            boolean supportsRandomAccess
-    ) throws Exception {
-        assertQuery(expected, query, ddl, expectedTimestamp, ddl2, expected2, supportsRandomAccess, false, false);
-    }
-
-    protected static void assertQuery(
-            Record[] expected,
-            CharSequence query,
-            CharSequence ddl,
-            @Nullable CharSequence expectedTimestamp,
-            @Nullable CharSequence ddl2,
-            @Nullable Record[] expected2,
-            boolean expectSize
-    ) throws Exception {
-        assertMemoryLeak(() -> {
-            if (ddl != null) {
-                execute(ddl);
-            }
-
-            snapshotMemoryUsage();
-
-            RecordCursorFactory factory = select(query);
-            try {
-                assertTimestamp(expectedTimestamp, factory);
-                assertCursorRawRecords(expected, factory, expectSize);
-                // make sure we get the same outcome when we get factory to create new cursor
-                assertCursorRawRecords(expected, factory, expectSize);
-                // make sure strings, binary fields and symbols are compliant with expected record behaviour
-                assertVariableColumns(factory, sqlExecutionContext);
-
-                if (ddl2 != null) {
-                    execute(ddl2, sqlExecutionContext);
-
-                    int count = 3;
-                    while (count > 0) {
-                        try {
-                            assertCursorRawRecords(expected2, factory, expectSize);
-                            // and again
-                            assertCursorRawRecords(expected2, factory, expectSize);
-                            return;
-                        } catch (TableReferenceOutOfDateException e) {
-                            Misc.free(factory);
-                            factory = select(query);
-                            count--;
-                        }
-                    }
-                }
-            } finally {
-                Misc.free(factory);
-            }
-        });
-    }
-
-    protected static void assertQuery(
-            CharSequence expected,
-            CharSequence query,
-            CharSequence ddl,
-            @Nullable CharSequence expectedTimestamp,
-            @Nullable CharSequence ddl2,
-            @Nullable CharSequence expected2,
-            boolean supportsRandomAccess,
-            boolean expectSize,
-            boolean sizeCanBeVariable
-    ) throws Exception {
-        assertMemoryLeak(() -> assertQueryNoLeakCheck(expected, query, ddl, expectedTimestamp, ddl2, expected2, supportsRandomAccess, expectSize, sizeCanBeVariable));
-    }
-
-    /**
-     * expectedTimestamp can either be an exact column name or in columnName###ord format, where ord is either ASC or DESC and specifies expected order.
-     */
-    protected static void assertQuery(CharSequence expected, CharSequence query, CharSequence ddl, @Nullable CharSequence expectedTimestamp, boolean supportsRandomAccess, boolean expectSize) throws Exception {
-        assertQuery(expected, query, ddl, expectedTimestamp, null, null, supportsRandomAccess, expectSize, false);
-    }
-
-    protected static void assertQueryExpectSize(CharSequence expected, CharSequence query, CharSequence ddl) throws Exception {
-        assertQuery(expected, query, ddl, null, null, null, true, true, false);
-    }
-
-    /**
-     * expectedTimestamp can either be an exact column name or in columnName###ord format, where ord is either ASC or DESC and specifies expected order.
-     */
-    protected static void assertQueryNoLeakCheck(
-            CharSequence expected,
-            CharSequence query,
-            CharSequence ddl,
-            @Nullable CharSequence expectedTimestamp,
-            @Nullable CharSequence ddl2,
-            @Nullable CharSequence expected2,
-            boolean supportsRandomAccess
-    ) throws Exception {
-        assertQueryNoLeakCheck(expected, query, ddl, expectedTimestamp, ddl2, expected2, supportsRandomAccess, false, false);
-    }
-
-    protected static void assertQueryNoLeakCheck(CharSequence expected, CharSequence query, CharSequence ddl, @Nullable CharSequence expectedTimestamp) throws Exception {
-        assertQueryNoLeakCheck(expected, query, ddl, expectedTimestamp, null, null, true, false, false);
-    }
-
-    protected static void assertQueryNoLeakCheck(CharSequence expected, CharSequence query, CharSequence ddl, @Nullable CharSequence expectedTimestamp, boolean supportsRandomAccess, boolean expectSize) throws Exception {
-        assertQueryNoLeakCheck(expected, query, ddl, expectedTimestamp, null, null, supportsRandomAccess, expectSize, false);
-    }
-
-    protected static void assertQueryNoLeakCheck(CharSequence expected, CharSequence query, CharSequence ddl, @Nullable CharSequence expectedTimestamp, boolean supportsRandomAccess) throws Exception {
-        assertQueryNoLeakCheck(expected, query, ddl, expectedTimestamp, null, null, supportsRandomAccess, false, false);
-    }
-
-    protected static void assertQueryNoLeakCheck(
-            CharSequence expected,
-            CharSequence query,
-            CharSequence ddl,
-            @Nullable CharSequence expectedTimestamp,
-            @Nullable CharSequence ddl2,
-            @Nullable CharSequence expected2,
-            boolean supportsRandomAccess,
-            boolean expectSize,
-            boolean sizeCanBeVariable
-    ) throws Exception {
-        if (ddl != null) {
-            execute(ddl);
-            if (configuration.getWalEnabledDefault()) {
-                drainWalQueue();
-            }
-        }
-        printSqlResult(() -> expected, query, expectedTimestamp, ddl2, expected2, supportsRandomAccess, expectSize, sizeCanBeVariable, null);
-    }
-
     protected static void assertSqlCursors(CharSequence expectedSql, CharSequence actualSql) throws SqlException {
         try (SqlCompiler sqlCompiler = engine.getSqlCompiler()) {
             TestUtils.assertSqlCursors(
@@ -1474,76 +817,40 @@ public abstract class AbstractCairoTest extends AbstractTest {
         }
     }
 
-    /**
-     * expectedTimestamp can either be an exact column name or in columnName###ord format, where ord is either ASC or DESC and specifies expected order.
-     */
-    protected static void assertTimestamp(CharSequence expectedTimestamp, RecordCursorFactory factory) throws SqlException {
-        assertTimestamp(expectedTimestamp, factory, sqlExecutionContext);
-    }
-
-    /**
-     * expectedTimestamp can either be an exact column name or in columnName###ord format, where ord is either ASC or DESC and specifies expected order.
-     */
-    protected static void assertTimestamp(CharSequence expectedTimestamp, RecordCursorFactory factory, SqlExecutionContext sqlExecutionContext) throws SqlException {
-        if (expectedTimestamp == null || expectedTimestamp.isEmpty()) {
-            int timestampIdx = factory.getMetadata().getTimestampIndex();
-            if (timestampIdx != -1) {
-                Assert.fail("Expected no timestamp but found " + factory.getMetadata().getColumnName(timestampIdx) + ", idx=" + timestampIdx);
-            }
-        } else {
-            boolean expectAscendingOrder = true;
-            String tsDesc = expectedTimestamp.toString();
-            int position = tsDesc.indexOf("###");
-            if (position > 0) {
-                expectedTimestamp = tsDesc.substring(0, position);
-                expectAscendingOrder = tsDesc.substring(position + 3).equalsIgnoreCase("asc");
-            }
-
-            if (expectAscendingOrder) {
-                try {
-                    Assert.assertEquals(RecordCursorFactory.SCAN_DIRECTION_FORWARD, factory.getScanDirection());
-                } catch (AssertionError e) {
-                    throw new AssertionError("expected ASCENDING timestamp", e);
-                }
-            } else {
-                try {
-                    Assert.assertEquals(RecordCursorFactory.SCAN_DIRECTION_BACKWARD, factory.getScanDirection());
-                } catch (AssertionError e) {
-                    throw new AssertionError("expected DESCENDING timestamp", e);
-                }
-            }
-
-            int index = factory.getMetadata().getColumnIndexQuiet(expectedTimestamp);
-            Assert.assertTrue("Column '" + expectedTimestamp + "' can't be found in metadata", index > -1);
-            Assert.assertNotEquals("Expected non-negative value as timestamp index", -1, index);
-            Assert.assertEquals("Timestamp column index", index, factory.getMetadata().getTimestampIndex());
-            assertTimestampColumnValues(factory, sqlExecutionContext, expectAscendingOrder);
+    // Asserts that the parse budget refuses the statement at the position.
+    protected static void assertTooComplexToParse(CharSequence sql, int position, String spentPart, long max) throws Exception {
+        try {
+            assertExceptionNoLeakCheck(sql);
+        } catch (SqlException e) {
+            Assert.assertEquals(position, e.getPosition());
+            assertTooComplexToParseMessage(e.getFlyweightMessage(), spentPart, max);
         }
     }
 
-    protected static void assertTimestampColumnValues(RecordCursorFactory factory, SqlExecutionContext sqlExecutionContext, boolean isAscending) throws SqlException {
-        int index = factory.getMetadata().getTimestampIndex();
-        Assert.assertEquals(ColumnType.TIMESTAMP, ColumnType.tagOf(factory.getMetadata().getColumnType(index)));
-        long timestamp = isAscending ? Long.MIN_VALUE : Long.MAX_VALUE;
-        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-            final Record record = cursor.getRecord();
-            long c = 0;
-            while (cursor.hasNext()) {
-                long ts = record.getTimestamp(index);
-                if ((isAscending && timestamp > ts) || (!isAscending && timestamp < ts)) {
-                    StringSink error = new StringSink();
-                    error.put("record # ").put(c).put(" should have ").put(isAscending ? "bigger" : "smaller").put(" (or equal) timestamp than the row before. Values prior=");
-                    MicrosFormatUtils.appendDateTimeUSec(error, timestamp);
-                    error.put(" current=");
-                    MicrosFormatUtils.appendDateTimeUSec(error, ts);
+    // The error reports how much of the spent part the parse had taken, a count that moves with any
+    // change to how the parser allocates, so the assertion pins the spent part and its maximum,
+    // which follows from the length of the text, but not the count.
+    protected static void assertTooComplexToParseMessage(CharSequence message, String spentPart, long max) {
+        TestUtils.assertContains(message, "statement is too complex to parse [" + spentPart + '=');
+        TestUtils.assertContains(message, ", max=" + max + ']');
+    }
 
-                    Assert.fail(error.toString());
-                }
-                timestamp = ts;
-                c++;
+    /**
+     * Waits until a file written now gets a later modification time than every file written before the call. File
+     * times move in ticks of the kernel clock, 4 ms on many Linux kernels, so two writes a moment apart can get the
+     * same time. A test that moves the clock past a wait that the code under test measures against file times calls
+     * this as well: the real time that the move stands for would have moved the file times on.
+     */
+    protected static void awaitFileTimeTick() {
+        final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+        try (Path path = new Path()) {
+            path.of(temp.getRoot().getAbsolutePath()).concat("file-time-probe").$();
+            final long start = stampFileTime(ff, path);
+            // a files facade that reports no times gives the code under test none to compare
+            while (start > 0 && stampFileTime(ff, path) <= start) {
+                Os.sleep(1);
             }
         }
-        assertFactoryMemoryUsage();
     }
 
     protected static void configOverrideRostiAllocFacade(RostiAllocFacade rostiAllocFacade) {
@@ -1558,6 +865,12 @@ public abstract class AbstractCairoTest extends AbstractTest {
     protected static void configOverrideWalMaxLagTxnCount() {
         Overrides overrides = node1.getConfigurationOverrides();
         overrides.setProperty(PropertyKey.CAIRO_WAL_MAX_LAG_TXN_COUNT, 1);
+    }
+
+    protected static boolean containsSymbolNullValue(CharSequence tableName, CharSequence columnName) {
+        try (TableReader reader = getReader(tableName)) {
+            return reader.getSymbolMapReader(reader.getMetadata().getColumnIndex(columnName)).containsNullValue();
+        }
     }
 
     protected static MatViewRefreshJob createMatViewRefreshJob() {
@@ -1610,16 +923,74 @@ public abstract class AbstractCairoTest extends AbstractTest {
         }
     }
 
+    /**
+     * Opts this test out of composite partition randomisation, for a test whose assertions the
+     * round-trip cannot be made compatible with - one that renames, drops or swaps the table it
+     * asserts on, say, where the transaction the round-trip commits cannot be subtracted back out
+     * by a single per-table offset. Call it from the test body.
+     */
+    protected static void disableCompositePartitionRandomisation() {
+        isCompositePartitionRandomisationEnabled = false;
+        // Put WAL back the way the test-harness default has it. The sweep is what drains the WAL
+        // queue, so leaving WAL tables on with the sweep off would hand the test tables whose rows
+        // are still sitting in the WAL.
+        setProperty(PropertyKey.CAIRO_WAL_ENABLED_DEFAULT, "false");
+    }
+
+    /**
+     * Gives every WAL table this test creates a genuine composite partition, with no change
+     * to the table's logical content - see {@link CompositePartitionRandomiser}. Also turns
+     * on the two settings the round-trip needs: WAL tables, because REPLACE RANGE only
+     * exists on that path, and merge-append, because that is what leaves a cut range as
+     * pieces rather than a whole-partition rewrite. Call it from {@code setUp()}, after
+     * {@code super.setUp()}.
+     */
+    protected static void enableCompositePartitionRandomisation() {
+        isCompositePartitionRandomisationEnabled = true;
+        setProperty(PropertyKey.CAIRO_WAL_ENABLED_DEFAULT, "true");
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
+    }
+
+    /**
+     * Flips a 50% coin over {@link #enableCompositePartitionRandomisation()}.
+     */
+    protected static void enableCompositePartitionRandomisation(Rnd rnd) {
+        if (rnd.nextBoolean()) {
+            enableCompositePartitionRandomisation();
+        }
+    }
+
+    /**
+     * Encodes the first partition of the table into the Parquet file {@code fileName} in the db root, replacing a
+     * file of that name. {@code read_parquet()} finds the file when the test sets {@code inputRoot} to {@code root}.
+     */
+    protected static void encodeTable(CharSequence tableName, CharSequence fileName) {
+        try (
+                Path path = new Path();
+                PartitionDescriptor descriptor = new PartitionDescriptor();
+                TableReader reader = engine.getReader(tableName)
+        ) {
+            path.of(root).concat(fileName);
+            engine.getConfiguration().getFilesFacade().remove(path.$());
+            PartitionEncoder.populateFromTableReader(reader, descriptor, 0);
+            PartitionEncoder.encode(descriptor, path);
+            Assert.assertTrue(Files.exists(path.$()));
+        }
+    }
+
     protected static void execute(CharSequence sqlText) throws SqlException {
         engine.execute(sqlText, sqlExecutionContext);
+        randomiseCompositePartitions(sqlExecutionContext, sqlText);
     }
 
     protected static void execute(CharSequence sqlText, SqlExecutionContext sqlExecutionContext) throws SqlException {
         engine.execute(sqlText, sqlExecutionContext);
+        randomiseCompositePartitions(sqlExecutionContext, sqlText);
     }
 
     protected static void execute(CharSequence sqlText, SqlExecutionContext sqlExecutionContext, @Nullable SCSequence eventSubSeq) throws SqlException {
         engine.execute(sqlText, sqlExecutionContext, eventSubSeq);
+        randomiseCompositePartitions(sqlExecutionContext, sqlText);
     }
 
     protected static void execute(SqlCompiler compiler, CharSequence ddl) throws SqlException {
@@ -1628,12 +999,45 @@ public abstract class AbstractCairoTest extends AbstractTest {
 
     protected static void execute(SqlCompiler compiler, CharSequence sqlText, SqlExecutionContext sqlExecutionContext) throws SqlException {
         CairoEngine.execute(compiler, sqlText, sqlExecutionContext, null);
+        randomiseCompositePartitions(sqlExecutionContext, sqlText);
     }
 
     protected static void execute(CharSequence ddlSql, SqlExecutionContext sqlExecutionContext, boolean fullFatJoins) throws SqlException {
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
             compiler.setFullFatJoins(fullFatJoins);
             execute(compiler, ddlSql, sqlExecutionContext);
+        }
+    }
+
+    /**
+     * Runs a statement, typically CREATE MATERIALIZED VIEW, without the explicit column name rules that CREATE
+     * MATERIALIZED VIEW applies, the way versions before the rules ran it: the view's SQL may rely on generated
+     * column names and call zero-argument functions without parentheses.
+     */
+    protected static void executeWithoutExplicitNamesCheck(CharSequence sqlText) throws SqlException {
+        SqlParser.setMatViewExplicitNamesCheckSkipped(true);
+        try {
+            execute(sqlText);
+        } finally {
+            SqlParser.setMatViewExplicitNamesCheckSkipped(false);
+        }
+    }
+
+    /**
+     * Runs {@code runnable} on its own ad-hoc {@link CairoEngine} bound to {@code pool}, same as a
+     * plain {@link TestUtils#execute} call, except the shared engine's table-registry lock is
+     * released first so the ad-hoc engine can create WAL tables of its own (the registry lock is
+     * otherwise held for the whole class's lifetime, and a second engine without it can open and
+     * query existing tables fine but fails on CREATE TABLE with "table registry is not locked").
+     * Restores the shared engine's own view of the registry afterward, so later code in the same
+     * test - and {@code @After} teardown - see whatever the ad-hoc engine created.
+     */
+    protected static void executeWithPool(WorkerPool pool, CustomisableRunnable runnable) throws Exception {
+        engine.closeNameRegistry();
+        try {
+            TestUtils.execute(pool, runnable, configuration, LOG);
+        } finally {
+            engine.reloadTableNames();
         }
     }
 
@@ -1670,6 +1074,24 @@ public abstract class AbstractCairoTest extends AbstractTest {
 
     protected static TableWriter getWriter(TableToken tt) {
         return engine.getWriter(tt, "testing");
+    }
+
+    /**
+     * A session that checked the name before another session took it: its statements see no table, view or
+     * materialized view of the name, and run into what holds the name when they create it.
+     */
+    protected static SqlExecutionContextImpl newContextMissing(CharSequence tableName) {
+        return new SqlExecutionContextImpl(engine, 1) {
+            @Override
+            public int getTableStatus(Path path, CharSequence name) {
+                return Chars.equalsIgnoreCase(name, tableName) ? TableUtils.TABLE_DOES_NOT_EXIST : super.getTableStatus(path, name);
+            }
+
+            @Override
+            public TableToken getTableTokenIfExists(CharSequence name) {
+                return Chars.equalsIgnoreCase(name, tableName) ? null : super.getTableTokenIfExists(name);
+            }
+        }.with(sqlExecutionContext.getSecurityContext(), bindVariableService);
     }
 
     protected static QuestDBTestNode newNode(int nodeId) {
@@ -1722,63 +1144,45 @@ public abstract class AbstractCairoTest extends AbstractTest {
         }
     }
 
-    protected static void printSqlResult(CharSequence expected, CharSequence query, CharSequence expectedTimestamp, boolean supportsRandomAccess, boolean expectSize) throws SqlException {
-        printSqlResult(() -> expected, query, expectedTimestamp, null, null, supportsRandomAccess, expectSize, false, null);
+    /**
+     * Sweeps {@code engine}, whichever engine that is - {@link QueryAssertion} may carry its own.
+     */
+    protected static void randomiseCompositePartitions(CairoEngine engine, SqlExecutionContext executionContext) {
+        if (isCompositePartitionRandomisationEnabled) {
+            CompositePartitionRandomiser.sweep(engine, executionContext);
+        }
     }
 
-    protected static void printSqlResult(
-            Supplier<? extends CharSequence> expectedSupplier,
-            CharSequence query,
-            CharSequence expectedTimestamp,
-            CharSequence ddl2,
-            CharSequence expected2,
-            boolean supportsRandomAccess,
-            boolean expectSize,
-            boolean sizeCanBeVariable,
-            CharSequence expectedPlan
-    ) throws SqlException {
-        snapshotMemoryUsage();
-        RecordCursorFactory factory = select(query);
-        if (expectedPlan != null) {
-            planSink.clear();
-            factory.toPlan(planSink);
-            assertCursor(expectedPlan, new ExplainPlanFactory(factory, ExplainModel.FORMAT_TEXT), false, expectSize, sizeCanBeVariable);
+    protected static void randomiseCompositePartitions(SqlExecutionContext executionContext, CharSequence sqlText) {
+        if (isCompositePartitionRandomisationEnabled) {
+            CompositePartitionRandomiser.sweepAfter(engine, executionContext, sqlText);
         }
-        try {
-            assertTimestamp(expectedTimestamp, factory);
-            CharSequence expected = expectedSupplier.get();
-            assertCursor(expected, factory, supportsRandomAccess, expectSize, sizeCanBeVariable);
-            // make sure we get the same outcome when we get factory to create new cursor
-            assertCursor(expected, factory, supportsRandomAccess, expectSize, sizeCanBeVariable);
-            // make sure strings, binary fields and symbols are compliant with expected record behaviour
-            assertVariableColumns(factory, sqlExecutionContext);
+    }
 
-            if (ddl2 != null) {
-                execute(ddl2);
-                if (configuration.getWalEnabledDefault()) {
-                    drainWalQueue();
-                }
-
-                int count = 3;
-                while (count > 0) {
-                    try {
-                        assertCursor(expected2, factory, supportsRandomAccess, expectSize, sizeCanBeVariable);
-                        // and again
-                        assertCursor(expected2, factory, supportsRandomAccess, expectSize, sizeCanBeVariable);
-                        return;
-                    } catch (TableReferenceOutOfDateException e) {
-                        Misc.free(factory);
-                        factory = select(query);
-                        count--;
-                    }
+    // Gives the view the definition an earlier release recorded: its SQL with the dependencies, each "table" or
+    // "table:column,...", in the format version of such a definition, which has no version block, see
+    // ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL. An upgrade keeps the definition as it is. The WAL event
+    // of the definition carries the version, and its apply records the definition as a replica does, see
+    // ApplyWal2TableJob.
+    protected static void recordEarlierReleaseViewDefinition(String viewName, String... dependencies) {
+        final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencyMap = new LowerCaseCharSequenceObjHashMap<>();
+        for (String dependency : dependencies) {
+            final int colon = dependency.indexOf(':');
+            final LowerCaseCharSequenceHashSet columns = new LowerCaseCharSequenceHashSet();
+            if (colon > -1) {
+                for (String column : dependency.substring(colon + 1).split(",")) {
+                    columns.add(column);
                 }
             }
-
-            // make sure calculateSize() produces consistent result
-            assertCalculateSize(factory);
-        } finally {
-            Misc.free(factory);
+            dependencyMap.put(colon > -1 ? dependency.substring(0, colon) : dependency, columns);
         }
+        final TableToken viewToken = engine.verifyTableName(viewName);
+        final ViewDefinition current = engine.getViewGraph().getViewDefinition(viewToken);
+        Assert.assertNotNull(viewName, current);
+        try (ViewWalWriter walWriter = engine.getViewWalWriter(viewToken)) {
+            walWriter.replaceViewDefinition(current.getViewSql(), dependencyMap, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL);
+        }
+        drainWalAndViewQueues();
     }
 
     protected static void releaseInactive(CairoEngine engine) {
@@ -1786,8 +1190,36 @@ public abstract class AbstractCairoTest extends AbstractTest {
         engine.releaseInactiveTableSequencers();
         engine.resetNameRegistryMemory();
         engine.getTxnScoreboardPool().clear();
+        // Drain the per-workload memory-tracker pool: a tracker acquired by a
+        // registered query is returned to the pool (not freed) and would
+        // otherwise trip the leak checker as a retained native block.
+        engine.getMemoryTrackerProvider().clear();
         Assert.assertEquals("busy writer count", 0, engine.getBusyWriterCount());
         Assert.assertEquals("busy reader count", 0, engine.getBusyReaderCount());
+    }
+
+    /**
+     * Lets partition housekeeping that deletes or shortens files (MAKE-PLAIN, a retired geometry generation's
+     * purge, a superseded directory's removal) run now, whatever commit mode the suite runs under. Under
+     * ADAPTIVE those steps wait until no save point names the files, a superseded directory until neither
+     * save-point generation lists it, so this takes two save points on the table and then drains the partition
+     * purge job, which is where an enrolled writer sends a directory it could not remove inline; under every
+     * other mode it does nothing, and the test asserts what master wrote it to assert. Call it before draining
+     * a purge job of your own or asserting that a compaction ran. A fold that only appends needs no save point.
+     * A table without WAL never enrols in ADAPTIVE and takes no save point, so for it this does nothing either.
+     */
+    protected static void releaseSavePointHolds(CharSequence tableName) {
+        if (engine.getResolvedCommitMode() != CommitMode.ADAPTIVE || !engine.verifyTableName(tableName).isWal()) {
+            return;
+        }
+        try (TableWriter writer = getWriter(tableName)) {
+            for (int i = 0; i < 2; i++) {
+                writer.advanceDurableEpoch(engine.getConfiguration().getMicrosecondClock().getTicks() / 1000L);
+            }
+        }
+        try (O3PartitionPurgeJob purgeJob = new O3PartitionPurgeJob(engine, 1)) {
+            purgeJob.drain(0);
+        }
     }
 
     protected static void replicate(String tableName, String wal, QuestDBTestNode srcNode, QuestDBTestNode dstNode) {
@@ -1852,8 +1284,32 @@ public abstract class AbstractCairoTest extends AbstractTest {
     protected static void tickWalQueue(int ticks) {
         try (ApplyWal2TableJob walApplyJob = createWalApplyJob()) {
             for (int i = 0; i < ticks; i++) {
-                walApplyJob.run(0);
+                walApplyJob.run();
             }
+        }
+    }
+
+    protected static void unsetSymbolNullFlag(CharSequence tableName, CharSequence columnName) {
+        try (TableWriter writer = getWriter(tableName)) {
+            writer.getSymbolMapWriter(writer.getMetadata().getColumnIndex(columnName)).updateNullFlag(false);
+        }
+        engine.releaseAllReaders();
+        Assert.assertFalse(containsSymbolNullValue(tableName, columnName));
+    }
+
+    /**
+     * Reports whether the WAL-level symbol dictionary of {@code columnName} still sits in
+     * {@code walName}'s directory. Every already-written segment of that WAL resolves its clean
+     * symbol band through {@code <wal>/<column>.o} and its siblings, so this is the artifact a
+     * symbol capacity rebuild or a DROP COLUMN strands. Unlike the {@code assert*Existence}
+     * helpers this returns the answer rather than asserting it, because callers both search for
+     * the WAL that holds the dictionary and assert its disappearance.
+     */
+    protected static boolean walSymbolOffsetFileExists(@NotNull TableToken tableToken, String walName, String columnName) {
+        try (Path path = new Path()) {
+            path.of(engine.getConfiguration().getDbRoot()).concat(tableToken.getDirName()).concat(walName);
+            TableUtils.offsetFileName(path, columnName, TableUtils.COLUMN_NAME_TXN_NONE);
+            return engine.getConfiguration().getFilesFacade().exists(path.$());
         }
     }
 
@@ -1871,227 +1327,63 @@ public abstract class AbstractCairoTest extends AbstractTest {
         assertCursor(expected, cursor, metadata, true);
     }
 
-    protected void assertException(CharSequence sql, @NotNull CharSequence ddl, int errorPos, @NotNull CharSequence contains) throws Exception {
-        assertMemoryLeak(() -> assertExceptionNoLeakCheck(sql, ddl, errorPos, contains));
+    /**
+     * Asserts a query whose ORDER BY references a hidden key, such as an expression over a column
+     * that the select list does not output, together with the wrappers over it: {@code SELECT *}
+     * returns the query's rows, and {@link #assertRowCountInWrappersNoLeakCheck} checks the wrappers
+     * that drop the ORDER BY. The row count comes from the lines of {@code expected}, less the header.
+     * Every assertion skips the leak check, so the caller wraps this in {@code assertMemoryLeak()}.
+     */
+    protected void assertOrderByHiddenKeyNoLeakCheck(String sql, String expected, boolean isSizeKnown) throws Exception {
+        assertQuery(sql)
+                .noLeakCheck()
+                .expectSize(isSizeKnown)
+                .returns(expected);
+        assertQuery("SELECT * FROM (" + sql + ")")
+                .noLeakCheck()
+                .expectSize(isSizeKnown)
+                .returns(expected);
+        assertRowCountInWrappersNoLeakCheck(sql, expected.chars().filter(c -> c == '\n').count() - 1);
     }
 
-    protected void assertExceptionNoLeakCheck(CharSequence sql, @NotNull CharSequence ddl, int errorPos, @NotNull CharSequence contains) throws Exception {
-        try {
-            execute(ddl, sqlExecutionContext);
-            assertException(sql, errorPos, contains);
-            Assert.assertEquals(0, engine.getBusyReaderCount());
-            Assert.assertEquals(0, engine.getBusyWriterCount());
-        } finally {
-            engine.clear();
-        }
+    /**
+     * Entry point for the fluent query-assertion builder. The expected output is supplied to the
+     * terminal step ({@link QueryAssertion#returns}, {@link QueryAssertion#returnsRecords},
+     * {@link QueryAssertion#fails}), so every chain reads as query -&gt; options -&gt; expectation:
+     * <pre>
+     * assertQuery("select * from x")
+     *         .timestamp("ts")
+     *         .expectSize()
+     *         .returns(expected);
+     *
+     * assertQuery("select foo from bar").fails(12, "Invalid column");
+     * </pre>
+     * Defaults mirror the most common historical behavior: leak checking on,
+     * {@code supportsRandomAccess=true}, {@code expectSize=false}, {@code sizeCanBeVariable=false},
+     * and no designated timestamp (the result is asserted to have no timestamp unless
+     * {@link QueryAssertion#timestamp} is called).
+     */
+    protected QueryAssertion assertQuery(CharSequence query) {
+        return new QueryAssertion(engine, sqlExecutionContext, this::prepareForQueryAssertion, query);
     }
 
-    protected void assertFactoryCursor(
-            CharSequence expected,
-            String expectedTimestamp,
-            RecordCursorFactory factory,
-            boolean supportsRandomAccess,
-            SqlExecutionContext executionContext,
-            boolean expectSize,
-            boolean sizeCanBeVariable
-    ) throws SqlException {
-        assertCursor(expected, factory, supportsRandomAccess, expectSize, sizeCanBeVariable, executionContext);
-        // v Please keep this check after ^ that one.
-        // Factories that have a scan order dependent on the bind variable will not test correctly.
-        // See generate_series
-        assertTimestamp(expectedTimestamp, factory, executionContext);
-        // make sure we get the same outcome when we get factory to create new cursor
-        assertCursor(expected, factory, supportsRandomAccess, expectSize, sizeCanBeVariable, executionContext);
-        // make sure strings, binary fields and symbols are compliant with expected record behaviour
-        assertVariableColumns(factory, executionContext);
-    }
-
-    // asserts plan without having to prefix a query with 'explain', specify the fixed output header, etc.
-    protected void assertPlanNoLeakCheck(CharSequence query, CharSequence expectedPlan) throws SqlException {
-        StringSink sink = new StringSink();
-        sink.put("EXPLAIN ").put(query);
-        try (
-                ExplainPlanFactory planFactory = getPlanFactory(sink);
-                RecordCursor cursor = planFactory.getCursor(sqlExecutionContext)
-        ) {
-            if (!JitUtil.isJitSupported()) {
-                expectedPlan = Chars.toString(expectedPlan).replace("Async JIT", "Async");
-            }
-            TestUtils.assertCursor(expectedPlan, cursor, planFactory.getMetadata(), false, sink);
-        }
-    }
-
-    protected void assertPlanNoLeakCheck(SqlCompiler compiler, CharSequence query, CharSequence expectedPlan, SqlExecutionContext sqlExecutionContext) throws SqlException {
-        StringSink sink = new StringSink();
-        sink.put("EXPLAIN ").put(query);
-        try (
-                ExplainPlanFactory planFactory = getPlanFactory(compiler, sink, sqlExecutionContext);
-                RecordCursor cursor = planFactory.getCursor(sqlExecutionContext)
-        ) {
-            if (!JitUtil.isJitSupported()) {
-                expectedPlan = Chars.toString(expectedPlan).replace("Async JIT", "Async");
-            }
-            TestUtils.assertCursor(expectedPlan, cursor, planFactory.getMetadata(), false, sink);
-        }
-    }
-
-    protected void assertQuery(String expected, String query, boolean expectSize) throws Exception {
-        assertQuery(expected, query, null, null, true, expectSize);
-    }
-
-    protected void assertQuery(CharSequence expected, CharSequence query, String expectedTimestamp, boolean supportsRandomAccess, boolean expectSize) throws Exception {
-        assertMemoryLeak(() -> assertQueryFullFatNoLeakCheck(expected, query, expectedTimestamp, supportsRandomAccess, expectSize, false));
-    }
-
-    protected void assertQuery(String expected, String query, String expectedTimestamp, boolean supportsRandomAccess) throws Exception {
-        assertMemoryLeak(() -> assertQueryNoLeakCheck(expected, query, expectedTimestamp, supportsRandomAccess));
-    }
-
-    protected void assertQuery(String expected, String query, String expectedTimestamp) throws Exception {
-        assertMemoryLeak(() -> assertQueryNoLeakCheck(expected, query, expectedTimestamp, false));
-    }
-
-    protected void assertQuery(String expected, String query, boolean supportsRandomAccess, boolean expectSize) throws SqlException {
-        assertQueryFullFatNoLeakCheck(expected, query, null, supportsRandomAccess, expectSize, false);
-    }
-
-    protected void assertQueryAndCache(String expected, String query, String expectedTimestamp, boolean expectSize) throws SqlException {
-        assertQueryAndCache(expected, query, expectedTimestamp, false, expectSize);
-    }
-
-    protected void assertQueryAndCache(String expected, String query, String expectedTimestamp, boolean supportsRandomAccess, boolean expectSize) throws SqlException {
-        assertQueryAndCacheFullFat(expected, query, expectedTimestamp, supportsRandomAccess, expectSize);
-    }
-
-    protected void assertQueryAndCacheFullFat(String expected, String query, String expectedTimestamp, boolean supportsRandomAccess, boolean expectSize) throws SqlException {
-        snapshotMemoryUsage();
-        try (final RecordCursorFactory factory = select(query)) {
-            assertFactoryCursor(
-                    expected,
-                    expectedTimestamp,
-                    factory,
-                    supportsRandomAccess,
-                    sqlExecutionContext,
-                    expectSize,
-                    false
-            );
-        }
-    }
-
-    protected void assertQueryAndPlan(CharSequence expected, CharSequence expectedPlan, CharSequence query, String expectedTimestamp, boolean supportsRandomAccess, boolean expectSize) throws Exception {
-        assertMemoryLeak(() -> {
-            assertPlanNoLeakCheck(query, expectedPlan);
-            assertQueryFullFatNoLeakCheck(expected, query, expectedTimestamp, supportsRandomAccess, expectSize, false);
-        });
-    }
-
-    protected void assertQueryAndPlan(
-            CharSequence expected,
-            CharSequence query,
-            CharSequence ddl,
-            @Nullable CharSequence expectedTimestamp,
-            @Nullable CharSequence ddl2,
-            @Nullable CharSequence expected2,
-            boolean supportsRandomAccess,
-            boolean expectSize,
-            boolean sizeCanBeVariable,
-            @Nullable CharSequence expectedPlan
-    ) throws Exception {
-        assertMemoryLeak(() -> {
-            assertQueryNoLeakCheck(expected, query, ddl, expectedTimestamp, ddl2, expected2, supportsRandomAccess, expectSize, sizeCanBeVariable);
-            assertPlanNoLeakCheck(query, expectedPlan);
-        });
-    }
-
-    protected void assertQueryFullFatNoLeakCheck(CharSequence expected, CharSequence query, String expectedTimestamp, boolean supportsRandomAccess, boolean expectSize, boolean fullFatJoin) throws SqlException {
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            compiler.setFullFatJoins(fullFatJoin);
-            assertQueryNoLeakCheck(compiler, expected, query, expectedTimestamp, sqlExecutionContext, supportsRandomAccess, expectSize);
-        }
-    }
-
-    protected void assertQueryNoLeakCheck(
-            SqlCompiler compiler,
-            CharSequence expected,
-            CharSequence query,
-            String expectedTimestamp,
-            SqlExecutionContext sqlExecutionContext,
-            boolean supportsRandomAccess,
-            boolean expectSize
-    ) throws SqlException {
-        snapshotMemoryUsage();
-        try (final RecordCursorFactory factory = CairoEngine.select(compiler, query, sqlExecutionContext)) {
-            assertFactoryCursor(
-                    expected,
-                    expectedTimestamp,
-                    factory,
-                    supportsRandomAccess,
-                    sqlExecutionContext,
-                    expectSize,
-                    false
-            );
-        }
-    }
-
-    protected void assertQueryNoLeakCheck(String expected, String query, String expectedTimestamp, boolean supportsRandomAccess, SqlExecutionContext sqlExecutionContext) throws SqlException {
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            assertQueryNoLeakCheck(compiler, expected, query, expectedTimestamp, sqlExecutionContext, supportsRandomAccess, false);
-        }
-    }
-
-    protected void assertQueryNoLeakCheck(SqlCompiler compiler, String expected, String query, String expectedTimestamp, boolean supportsRandomAccess, SqlExecutionContext sqlExecutionContext) throws SqlException {
-        assertQueryNoLeakCheck(compiler, expected, query, expectedTimestamp, sqlExecutionContext, supportsRandomAccess, false);
-    }
-
-    protected void assertQueryNoLeakCheck(SqlCompiler compiler, String expected, String query, String expectedTimestamp, boolean supportsRandomAccess, SqlExecutionContext sqlExecutionContext, boolean expectSize) throws SqlException {
-        assertQueryNoLeakCheck(compiler, expected, query, expectedTimestamp, sqlExecutionContext, supportsRandomAccess, expectSize);
-    }
-
-    protected void assertQueryNoLeakCheck(String expected, String query, String expectedTimestamp, boolean supportsRandomAccess, boolean expectSize, boolean sizeCanBeVariable) throws SqlException {
-        snapshotMemoryUsage();
-        try (final RecordCursorFactory factory = select(query)) {
-            assertFactoryCursor(expected, expectedTimestamp, factory, supportsRandomAccess, sqlExecutionContext, expectSize, sizeCanBeVariable);
-        }
-    }
-
-    protected void assertQueryNoLeakCheck(String expected, String query, String expectedTimestamp, boolean supportsRandomAccess, boolean expectSize) throws Exception {
-        assertQueryFullFatNoLeakCheck(expected, query, expectedTimestamp, supportsRandomAccess, expectSize, false);
-    }
-
-    protected void assertQueryNoLeakCheck(String expected, String query, String expectedTimestamp) throws SqlException {
-        assertQueryNoLeakCheck(expected, query, expectedTimestamp, false);
-    }
-
-    protected void assertQueryNoLeakCheck(String expected, String query, String expectedTimestamp, boolean supportsRandomAccess) throws SqlException {
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            assertQueryNoLeakCheck(compiler, expected, query, expectedTimestamp, supportsRandomAccess, sqlExecutionContext);
-        }
-    }
-
-    protected void assertQueryNoLeakCheck(String expected, String query) throws SqlException {
-        assertQueryNoLeakCheck(expected, query, true);
-    }
-
-    protected void assertQueryNoLeakCheck(String expected, String query, boolean expectSize) throws SqlException {
-        snapshotMemoryUsage();
-        try (RecordCursorFactory factory = select(query)) {
-            assertFactoryCursor(
-                    expected,
-                    null,
-                    factory,
-                    true,
-                    sqlExecutionContext,
-                    expectSize,
-                    false
-            );
-        }
-    }
-
-    protected void assertQueryNoLeakCheckWithFatJoin(String sql, String expected, String ts, boolean fullFatJoins, boolean randomAccess, boolean expectedSize) throws Exception {
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            compiler.setFullFatJoins(fullFatJoins);
-            assertQueryNoLeakCheck(expected, sql, ts, randomAccess, expectedSize);
-        }
+    /**
+     * Asserts that {@code count()} over the query returns {@code rowCount}, and {@code count()} over
+     * the UNION ALL of the query with itself returns twice that. Both wrappers drop the query's
+     * ORDER BY, so a hidden ORDER BY key that splits the query's groups must still split them there.
+     * Both assertions skip the leak check, so the caller wraps this in {@code assertMemoryLeak()}.
+     */
+    protected void assertRowCountInWrappersNoLeakCheck(String sql, long rowCount) throws Exception {
+        assertQuery("SELECT count() FROM (" + sql + ")")
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .returns("count\n" + rowCount + "\n");
+        assertQuery("SELECT count() FROM ((" + sql + ") UNION ALL (" + sql + "))")
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .returns("count\n" + 2 * rowCount + "\n");
     }
 
     protected File assertSegmentExistence(boolean expectExists, String tableName, int walId, int segmentId) {
@@ -2116,55 +1408,6 @@ public abstract class AbstractCairoTest extends AbstractTest {
     protected void assertSegmentLocked(String tableName, @SuppressWarnings("SameParameterValue") int walId, int segmentId) {
         TableToken tableToken = engine.verifyTableName(tableName);
         assertSegmentLocked(tableToken, walId, segmentId);
-    }
-
-    protected void assertSql(CharSequence expected, CharSequence sql) throws SqlException {
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            TestUtils.assertSql(compiler, sqlExecutionContext, sql, sink, expected);
-        }
-    }
-
-    protected void assertSql(CharSequence sql, ObjList<BindVariableTestTuple> tuples) throws SqlException {
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            int iterCount = tuples.size();
-            try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
-                for (int i = 0; i < iterCount; i++) {
-
-                    final BindVariableTestTuple tuple = tuples.getQuick(i);
-                    final BindVariableTestSetter setter = tuple.getSetter();
-                    final int errorPosition = tuple.getErrorPosition();
-                    final BindVariableService bindVariableService = sqlExecutionContext.getBindVariableService();
-                    bindVariableService.clear();
-
-                    setter.assignBindVariables(sqlExecutionContext.getBindVariableService());
-
-                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        if (errorPosition != BindVariableTestTuple.MUST_SUCCEED) {
-                            Assert.fail(tuple.getDescription());
-                        }
-                        RecordMetadata metadata = factory.getMetadata();
-                        sink.clear();
-                        CursorPrinter.println(metadata, sink);
-
-                        final Record record = cursor.getRecord();
-                        while (cursor.hasNext()) {
-                            TestUtils.println(record, metadata, sink);
-                        }
-                    } catch (SqlException e) {
-                        if (errorPosition != BindVariableTestTuple.MUST_SUCCEED) {
-                            Assert.assertEquals(tuple.getDescription(), errorPosition, e.getPosition());
-                            TestUtils.assertContains(tuple.getDescription(), tuple.getExpected(), e.getFlyweightMessage());
-                        } else {
-                            System.out.println(tuple.getDescription());
-                            throw e;
-                        }
-                    }
-                    if (errorPosition == BindVariableTestTuple.MUST_SUCCEED) {
-                        TestUtils.assertEquals(tuple.getDescription(), tuple.getExpected(), sink);
-                    }
-                }
-            }
-        }
     }
 
     protected void assertSqlRunWithJit(CharSequence selectSql) throws Exception {
@@ -2244,7 +1487,7 @@ public abstract class AbstractCairoTest extends AbstractTest {
     }
 
     protected PoolListener createWriterReleaseListener(CharSequence tableName, SOCountDownLatch latch) {
-        return (factoryType, thread, tableToken, event, segment, position) -> {
+        return (factoryType, _, tableToken, event, _, _) -> {
             if (
                     factoryType == PoolListener.SRC_WRITER
                             && event == PoolListener.EV_RETURN
@@ -2254,14 +1497,6 @@ public abstract class AbstractCairoTest extends AbstractTest {
                 latch.countDown();
             }
         };
-    }
-
-    protected ExplainPlanFactory getPlanFactory(CharSequence query) throws SqlException {
-        return (ExplainPlanFactory) select(query);
-    }
-
-    protected ExplainPlanFactory getPlanFactory(SqlCompiler compiler, CharSequence query, SqlExecutionContext sqlExecutionContext) throws SqlException {
-        return (ExplainPlanFactory) compiler.compile(query, sqlExecutionContext).getRecordCursorFactory();
     }
 
     protected PlanSink getPlanSink(CharSequence query) throws SqlException {
@@ -2277,6 +1512,14 @@ public abstract class AbstractCairoTest extends AbstractTest {
 
     protected TableWriter newOffPoolWriter(CairoConfiguration configuration, CharSequence tableName, MessageBus messageBus) {
         return TestUtils.newOffPoolWriter(configuration, engine.verifyTableName(tableName), messageBus, engine);
+    }
+
+    /**
+     * Hook invoked by the {@link QueryAssertion} builder immediately before it runs a query assertion.
+     * The default implementation does nothing. Subclasses override it to bring shared state up to date
+     * before the assertion reads it (for example, draining the WAL apply queue).
+     */
+    protected void prepareForQueryAssertion() {
     }
 
     protected long update(CharSequence updateSql) throws SqlException {
@@ -2314,6 +1557,7 @@ public abstract class AbstractCairoTest extends AbstractTest {
         FACTORY_TAGS[MemoryTag.NATIVE_OFFLOAD] = false;
         FACTORY_TAGS[MemoryTag.NATIVE_SAMPLE_BY_LONG_LIST] = false;
         FACTORY_TAGS[MemoryTag.NATIVE_TABLE_READER] = false;
+        FACTORY_TAGS[MemoryTag.NATIVE_SYMBOL_CACHE] = false;
         FACTORY_TAGS[MemoryTag.NATIVE_TABLE_WRITER] = false;
         FACTORY_TAGS[MemoryTag.NATIVE_IMPORT] = false;
         FACTORY_TAGS[MemoryTag.NATIVE_PARALLEL_IMPORT] = false;

@@ -27,12 +27,14 @@ package io.questdb.cairo;
 import io.questdb.log.LogRecord;
 import io.questdb.std.str.Sinkable;
 import io.questdb.std.str.Utf16Sink;
+import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 public class LogRecordSinkAdapter implements Utf16Sink {
 
     private LogRecord line;
+    private int[] ryuE10;
 
     public LogRecordSinkAdapter of(LogRecord line) {
         this.line = line;
@@ -41,7 +43,7 @@ public class LogRecordSinkAdapter implements Utf16Sink {
 
     @Override
     public Utf16Sink put(@Nullable CharSequence cs) {
-        line.$(cs);
+        line.$safe(cs);
         return this;
     }
 
@@ -82,6 +84,12 @@ public class LogRecordSinkAdapter implements Utf16Sink {
     }
 
     @Override
+    public Utf16Sink put(@Nullable Utf8Sequence us) {
+        line.$safe(us);
+        return this;
+    }
+
+    @Override
     public Utf16Sink put(char @NotNull [] chars, int start, int len) {
         throw new UnsupportedOperationException();
     }
@@ -99,8 +107,10 @@ public class LogRecordSinkAdapter implements Utf16Sink {
     }
 
     @Override
-    public Utf16Sink putQuoted(@NotNull CharSequence cs) {
-        line.$('\"').$(cs).I$();
-        return this;
+    public int[] ryuScratch() {
+        if (ryuE10 == null) {
+            ryuE10 = new int[1];
+        }
+        return ryuE10;
     }
 }

@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.MillisTimestampDriver;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.sql.BindVariableService;
@@ -105,9 +106,8 @@ public class BindVariableServiceImpl implements BindVariableService {
      * snapshot() creates an independent deep copy of the given
      * BindVariableService's indexed and named variable values. The returned
      * instance owns its own Function objects, so it is safe to use on a
-     * different thread after the source is cleared. snapshot() does not
-     * deep-copy ARRAY values; these types are not expected in COPY subquery
-     * bind variables.
+     * different thread after the source is cleared. Array snapshots own heap
+     * copies of the shape and values, including sliced and transposed views.
      */
     public static BindVariableServiceImpl snapshot(
             BindVariableService source,
@@ -197,6 +197,13 @@ public class BindVariableServiceImpl implements BindVariableService {
             }
             case ColumnType.UUID -> copy.setUuid(index, f.getLong128Lo(null), f.getLong128Hi(null));
             case ColumnType.BINARY -> copy.setBin(index, copyBinarySequence(f.getBin(null)));
+            case ColumnType.ARRAY -> {
+                copy.define(index, type, 0);
+                ArrayView array = f.getArray(null);
+                if (!array.isNull()) {
+                    copy.setArray(index, new ArraySnapshot(array));
+                }
+            }
             case ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG ->
                     copy.setGeoHash(index, f.getGeoLong(null), type);
             case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64,
@@ -207,7 +214,7 @@ public class BindVariableServiceImpl implements BindVariableService {
                 f.getDecimal256(null, dec);
                 copy.setDecimal(index, dec.getHh(), dec.getHl(), dec.getLh(), dec.getLl(), type);
             }
-            default -> // UNDEFINED, ARRAY, or unknown — define with type only (no value)
+            default -> // UNDEFINED or unknown — define with type only (no value)
                     copy.define(index, type, 0);
         }
         return dec;
@@ -512,7 +519,7 @@ public class BindVariableServiceImpl implements BindVariableService {
         if (index > -1) {
             final CharBindVariable function;
             namedVariables.putAt(index, name, function = charVarPool.next());
-            function.value = value;
+            function.setValue(value);
         } else {
             setChar0(namedVariables.valueAtQuick(index), value, -1, name);
         }
@@ -532,7 +539,7 @@ public class BindVariableServiceImpl implements BindVariableService {
             setChar0(function, value, index, null);
         } else {
             indexedVariables.setQuick(index, function = charVarPool.next());
-            ((CharBindVariable) function).value = value;
+            ((CharBindVariable) function).setValue(value);
         }
     }
 
@@ -1081,7 +1088,7 @@ public class BindVariableServiceImpl implements BindVariableService {
                 ((VarcharBindVariable) function).setValue(value);
                 break;
             case ColumnType.CHAR:
-                ((CharBindVariable) function).value = SqlUtil.implicitCastAsChar(value, ColumnType.BYTE);
+                ((CharBindVariable) function).setValue(SqlUtil.implicitCastAsChar(value, ColumnType.BYTE));
                 break;
             default:
                 reportError(function, ColumnType.BYTE, index, name);
@@ -1118,7 +1125,7 @@ public class BindVariableServiceImpl implements BindVariableService {
                 ((DoubleBindVariable) function).value = SqlUtil.implicitCastCharAsType(value, ColumnType.DOUBLE);
                 break;
             case ColumnType.CHAR:
-                ((CharBindVariable) function).value = value;
+                ((CharBindVariable) function).setValue(value);
                 break;
             case ColumnType.STRING:
                 ((StrBindVariable) function).setValue(value);
@@ -1169,7 +1176,7 @@ public class BindVariableServiceImpl implements BindVariableService {
                 ((VarcharBindVariable) function).setValue(value);
                 break;
             case ColumnType.CHAR:
-                ((CharBindVariable) function).value = value != Numbers.LONG_NULL ? SqlUtil.implicitCastAsChar(value, ColumnType.LONG) : 0;
+                ((CharBindVariable) function).setValue(value != Numbers.LONG_NULL ? SqlUtil.implicitCastAsChar(value, ColumnType.LONG) : 0);
                 break;
             default:
                 reportError(function, ColumnType.DATE, index, name);
@@ -1201,6 +1208,31 @@ public class BindVariableServiceImpl implements BindVariableService {
         }
         if (fromPrecision + (toScale - fromScale) > toPrecision && !binder.value.comparePrecision(toPrecision)) {
             throwDecimalOverflow(index, type, functionType, name);
+        }
+    }
+
+    private static void setDecimalFromStr(DecimalBindVariable function, @Nullable CharSequence value, int type) {
+        if (value == null) {
+            function.value.ofNull();
+            return;
+        }
+        try {
+            function.value.ofString(value, ColumnType.getDecimalPrecision(type), ColumnType.getDecimalScale(type));
+        } catch (NumericException e) {
+            throw ImplicitCastException.inconvertibleValue(value, ColumnType.STRING, type);
+        }
+    }
+
+    private static void setDecimalFromVarchar(DecimalBindVariable function, @Nullable Utf8Sequence value, int type) {
+        if (value == null) {
+            function.value.ofNull();
+            return;
+        }
+        try {
+            // non-ASCII bytes are not valid decimal characters, so they are rejected by the parser
+            function.value.ofString(value.asAsciiCharSequence(), ColumnType.getDecimalPrecision(type), ColumnType.getDecimalScale(type));
+        } catch (NumericException e) {
+            throw ImplicitCastException.inconvertibleValue(value, ColumnType.VARCHAR, type);
         }
     }
 
@@ -1319,7 +1351,7 @@ public class BindVariableServiceImpl implements BindVariableService {
                 ((VarcharBindVariable) function).setValue(value);
                 break;
             case ColumnType.CHAR:
-                ((CharBindVariable) function).value = value != Numbers.INT_NULL ? SqlUtil.implicitCastAsChar(value, ColumnType.INT) : 0;
+                ((CharBindVariable) function).setValue(value != Numbers.INT_NULL ? SqlUtil.implicitCastAsChar(value, ColumnType.INT) : 0);
                 break;
             default:
                 reportError(function, ColumnType.INT, index, name);
@@ -1361,7 +1393,7 @@ public class BindVariableServiceImpl implements BindVariableService {
                 ((VarcharBindVariable) function).setValue(value);
                 break;
             case ColumnType.CHAR:
-                ((CharBindVariable) function).value = value != Numbers.LONG_NULL ? SqlUtil.implicitCastAsChar(value, ColumnType.LONG) : 0;
+                ((CharBindVariable) function).setValue(value != Numbers.LONG_NULL ? SqlUtil.implicitCastAsChar(value, ColumnType.LONG) : 0);
                 break;
             default:
                 reportError(function, ColumnType.LONG, index, name);
@@ -1429,7 +1461,7 @@ public class BindVariableServiceImpl implements BindVariableService {
                 ((VarcharBindVariable) function).setValue(value);
                 break;
             case ColumnType.CHAR:
-                ((CharBindVariable) function).value = SqlUtil.implicitCastAsChar(value, ColumnType.SHORT);
+                ((CharBindVariable) function).setValue(SqlUtil.implicitCastAsChar(value, ColumnType.SHORT));
                 break;
             default:
                 reportError(function, ColumnType.SHORT, index, name);
@@ -1444,7 +1476,7 @@ public class BindVariableServiceImpl implements BindVariableService {
                     ((BooleanBindVariable) function).value = value != null && SqlKeywords.isTrueKeyword(value);
             case ColumnType.BYTE -> ((ByteBindVariable) function).value = SqlUtil.implicitCastStrAsByte(value);
             case ColumnType.SHORT -> ((ShortBindVariable) function).value = SqlUtil.implicitCastStrAsShort(value);
-            case ColumnType.CHAR -> ((CharBindVariable) function).value = SqlUtil.implicitCastStrAsChar(value);
+            case ColumnType.CHAR -> ((CharBindVariable) function).setValue(SqlUtil.implicitCastStrAsChar(value));
             case ColumnType.IPv4 -> ((IPv4BindVariable) function).value = SqlUtil.implicitCastStrAsIPv4(value);
             case ColumnType.INT -> ((IntBindVariable) function).value = SqlUtil.implicitCastStrAsInt(value);
             case ColumnType.LONG -> ((LongBindVariable) function).value = SqlUtil.implicitCastStrAsLong(value);
@@ -1460,11 +1492,8 @@ public class BindVariableServiceImpl implements BindVariableService {
             case ColumnType.UUID -> SqlUtil.implicitCastStrAsUuid(value, ((UuidBindVariable) function).value);
             case ColumnType.ARRAY -> ((ArrayBindVariable) function).parseArray(value);
             case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64,
-                 ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> ((DecimalBindVariable) function).value.ofString(
-                    value,
-                    ColumnType.getDecimalPrecision(type),
-                    ColumnType.getDecimalScale(type)
-            );
+                 ColumnType.DECIMAL128, ColumnType.DECIMAL256 ->
+                    setDecimalFromStr((DecimalBindVariable) function, value, type);
             default -> reportError(function, ColumnType.STRING, index, name);
         }
     }
@@ -1544,7 +1573,7 @@ public class BindVariableServiceImpl implements BindVariableService {
                 ((ShortBindVariable) function).value = SqlUtil.implicitCastVarcharAsShort(value);
                 break;
             case ColumnType.CHAR:
-                ((CharBindVariable) function).value = SqlUtil.implicitCastVarcharAsChar(value);
+                ((CharBindVariable) function).setValue(SqlUtil.implicitCastVarcharAsChar(value));
                 break;
             case ColumnType.IPv4:
                 ((IPv4BindVariable) function).value = SqlUtil.implicitCastStrAsIPv4(value);
@@ -1578,6 +1607,14 @@ public class BindVariableServiceImpl implements BindVariableService {
                 break;
             case ColumnType.UUID:
                 SqlUtil.implicitCastStrAsUuid(value, ((UuidBindVariable) function).value);
+                break;
+            case ColumnType.DECIMAL8:
+            case ColumnType.DECIMAL16:
+            case ColumnType.DECIMAL32:
+            case ColumnType.DECIMAL64:
+            case ColumnType.DECIMAL128:
+            case ColumnType.DECIMAL256:
+                setDecimalFromVarchar((DecimalBindVariable) function, value, functionType);
                 break;
             default:
                 reportError(function, ColumnType.VARCHAR, index, name);

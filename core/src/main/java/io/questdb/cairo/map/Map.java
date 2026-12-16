@@ -28,7 +28,9 @@ import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.Reopenable;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.griffin.engine.groupby.GroupByFunctionsUpdater;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Mutable;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 import java.io.Closeable;
@@ -83,6 +85,41 @@ public interface Map extends Mutable, Closeable, Reopenable {
         return encoded < 0;
     }
 
+    /**
+     * Returns the source block that {@link #merge(Map, MapValueMergeFunction)} visits at the
+     * given position. Front to back, a source table lists its keys in the order of the hash
+     * bits the destination uses to place them, so each new key lands just past the previous
+     * one. Once the destination is more than half full, those keys pile up into one probe
+     * chain that every insert walks, and the merge turns quadratic. The golden-ratio stride
+     * sends consecutive blocks to distant parts of the destination at any destination size,
+     * which bounds that chain by the block size, while each block still reads memory
+     * sequentially. Up to four blocks keep the front-to-back order, where the chain stays
+     * short.
+     *
+     * @param blockCount number of blocks, a power of two
+     */
+    static long mergeBlock(long position, long blockCount) {
+        return (position * 0x9E3779B97F4A7C15L) & (blockCount - 1);
+    }
+
+    /**
+     * Returns the slot count of a {@link #mergeBlock(long, long)} block of a source table. The
+     * load factor keeps a share of every destination region free; while the source adds keys
+     * to a region at under half that share, the front-to-back walk cannot pile them up, and the
+     * whole source makes one block.
+     *
+     * @param srcCapacity  slot count of the source table, a power of two
+     * @param srcSize      key count of the source table
+     * @param destCapacity slot count of the destination table
+     * @param loadFactor   load factor of the destination table
+     */
+    static long mergeBlockSlots(long srcCapacity, long srcSize, long destCapacity, double loadFactor) {
+        if (2 * srcSize < (1 - loadFactor) * Math.max(srcCapacity, destCapacity)) {
+            return srcCapacity;
+        }
+        return Math.min(srcCapacity, 1024);
+    }
+
     @Override
     void close();
 
@@ -96,7 +133,6 @@ public interface Map extends Mutable, Closeable, Reopenable {
     /**
      * Returns full (physical) key capacity of the map ignoring the load factor.
      */
-    @TestOnly
     int getKeyCapacity();
 
     MapRecord getRecord();
@@ -131,7 +167,7 @@ public interface Map extends Mutable, Closeable, Reopenable {
      * {@code batchAddr}. Each packed long has the layout:
      * {@code [isNew:1][rowIndex:24][offset:39]}, where {@code offset} is the
      * byte distance from Map's base address to the <b>start of the value
-     * region</b> of that entry — not to the entry start. This keeps the
+     * region</b> of that entry, not to the entry start. This keeps the
      * encoding uniform across fixed- and variable-size maps and lets
      * consumers address per-column values as
      * {@code entryBase + offset + valueOffsets[valueIndex]}.
@@ -213,6 +249,25 @@ public interface Map extends Mutable, Closeable, Reopenable {
     }
 
     void setKeyCapacity(int keyCapacity);
+
+    /**
+     * Binds a per-query native memory tracker to this map. All subsequent
+     * {@code Unsafe.malloc} / {@code realloc} / {@code free} calls performed by the
+     * map route through tracker-aware overloads so that allocations are charged to
+     * the active workload's per-query counter in addition to the global counter.
+     * <p>
+     * A {@code null} tracker means no per-query charging: allocations go to the
+     * global counter only, as before. The caller owns the tracker's lifetime and
+     * must call this with {@code null} (or replace with a new tracker) before the
+     * bound tracker is closed or returned to its provider's pool; the map must not
+     * outlive the tracker it was bound to.
+     * <p>
+     * Abstract on purpose: a new allocating map that forgets to wire the tracker
+     * would silently charge the global counter only - the exact asymmetric wiring
+     * the per-query memory limit exists to prevent. A non-allocating map should
+     * still implement this as an explicit no-op.
+     */
+    void setMemoryTracker(@Nullable MemoryTracker tracker);
 
     long size();
 

@@ -202,29 +202,13 @@ public abstract class VarcharFunction implements Function {
     @Override
     public CharSequence getStrA(Record rec) {
         Utf8Sequence utf8seq = getVarcharA(rec);
-        if (utf8seq == null) {
-            return null;
-        }
-        if (utf8seq.isAscii()) {
-            return utf8seq.asAsciiCharSequence();
-        }
-        utf16SinkA.clear();
-        Utf8s.utf8ToUtf16(utf8seq, utf16SinkA);
-        return utf16SinkA;
+        return utf8seq != null ? Utf8s.utf8ToUtf16OrView(utf8seq, utf16SinkA) : null;
     }
 
     @Override
     public CharSequence getStrB(Record rec) {
         Utf8Sequence utf8seq = getVarcharB(rec);
-        if (utf8seq == null) {
-            return null;
-        }
-        if (utf8seq.isAscii()) {
-            return utf8seq.asAsciiCharSequence();
-        }
-        utf16SinkB.clear();
-        Utf8s.utf8ToUtf16(utf8seq, utf16SinkB);
-        return utf16SinkB;
+        return utf8seq != null ? Utf8s.utf8ToUtf16OrView(utf8seq, utf16SinkB) : null;
     }
 
     @Override
@@ -259,5 +243,15 @@ public abstract class VarcharFunction implements Function {
             return TableUtils.NULL_LEN;
         }
         return utf8seq.size();
+    }
+
+    // The type conversion getters of this class write to per-instance sinks, so several
+    // threads cannot share one instance. A subclass may report true only when it replaces
+    // those getters with stateless ones and its arguments are thread-safe. For an aggregate
+    // function the flag means that workers can aggregate through one instance; see
+    // Function.isThreadSafe().
+    @Override
+    public boolean isThreadSafe() {
+        return false;
     }
 }

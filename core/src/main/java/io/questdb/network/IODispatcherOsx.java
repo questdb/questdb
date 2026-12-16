@@ -52,9 +52,10 @@ public class IODispatcherOsx<C extends IOContext<C>> extends AbstractIODispatche
 
     public IODispatcherOsx(
             IODispatcherConfiguration configuration,
-            IOContextFactory<C> ioContextFactory
+            IOContextFactory<C> ioContextFactory,
+            boolean isPortShared
     ) {
-        super(configuration, ioContextFactory);
+        super(configuration, ioContextFactory, isPortShared);
         this.capacity = configuration.getEventCapacity();
         // bind socket
         try {
@@ -96,9 +97,11 @@ public class IODispatcherOsx<C extends IOContext<C>> extends AbstractIODispatche
     private boolean handleSocketOperation(long id, int readyMask) {
         // find row in pending for two reasons:
         // 1. find payload
-        // 2. remove row from pending, remaining rows will be timed out
+        // 2. mark the row for removal from pending, which runSerially() completes after
+        //    handling all the polled events; remaining rows will be timed out
         final int row = pending.binarySearch(id, OPM_ID);
-        if (row < 0) {
+        // a marked row belongs to an event that was already handled
+        if (row < 0 || pending.isMarked(row)) {
             LOG.critical().$("internal error: kqueue returned unexpected id [id=").$(id).I$();
             return false;
         }
@@ -142,7 +145,7 @@ public class IODispatcherOsx<C extends IOContext<C>> extends AbstractIODispatche
             }
             int remainingMask = requestedMask & ~satisfiedMask;
             if (remainingMask == 0) {
-                pending.deleteRow(row);
+                pending.markDeleted(row);
             } else {
                 pending.set(row, OPM_OPERATION, remainingMask);
                 rearmKqueue(context, id, remainingMask);
@@ -152,7 +155,7 @@ public class IODispatcherOsx<C extends IOContext<C>> extends AbstractIODispatche
             // that's not the requested operation, but something wanted by the socket
             if (context.getSocket().tlsIO(tlsIOFlags(readyForRead, readyForWrite)) < 0) {
                 doDisconnect(context, DISCONNECT_SRC_TLS_ERROR);
-                pending.deleteRow(row);
+                pending.markDeleted(row);
                 return true;
             }
             rearmKqueue(context, id, requestedMask);
@@ -438,10 +441,13 @@ public class IODispatcherOsx<C extends IOContext<C>> extends AbstractIODispatche
             for (int i = 0, m = kevtFds.size(); i < m; i++) {
                 if (handleSocketOperation(kevtIds.getQuick(i), kevtMasks.getQuick(i))) {
                     useful = true;
-                    watermark--;
                 }
             }
         }
+
+        // remove the rows of all the handled events in one pass; every marked row lies below the
+        // watermark, so the watermark drops by the number of rows removed
+        watermark -= pending.deleteMarked();
 
         // process rows over watermark (new connections)
         if (watermark < pending.size()) {

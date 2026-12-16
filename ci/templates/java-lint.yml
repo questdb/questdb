@@ -1,6 +1,12 @@
 steps:
+  - bash: python3 ci/test_find_unterminated_logs.py
+    displayName: "Test the unterminated log statement check"
   - bash: python3 find_unterminated_logs.py core/src --exclude=LogParanoiaTest.java
     displayName: "Check for unterminated log statements"
+  # ci/skills/render.py generates the PR skills and review agents in .claude/,
+  # .codex/ and .pi/; this fails when one was edited by hand or not re-rendered.
+  - bash: python3 ci/skills/render.py --check
+    displayName: "Check generated agent skills"
   - bash: |
       set -eux
       if [ -x /opt/intellij/idea/bin/idea.sh ]; then
@@ -9,7 +15,11 @@ steps:
         IDEA_ROOT="$(Build.SourcesDirectory)/.ci/intellij"
         rm -rf "$IDEA_ROOT"
         mkdir -p "$IDEA_ROOT"
-        wget "https://download.jetbrains.com/product?code=IIU&latest&distribution=linux" -O intellij.tar.gz
+        # Pinned: an unpinned "latest" download reformats the whole repo whenever
+        # JetBrains ships a formatter change (2026.2 changed nested-ternary
+        # continuation indents and turned every lint run red). Bump this pin and
+        # reformat the repo in the same PR when moving to a newer IDEA
+        wget "https://download.jetbrains.com/idea/idea-2026.1.4.tar.gz" -O intellij.tar.gz
         tar xzf intellij.tar.gz -C "$IDEA_ROOT"
         rm intellij.tar.gz
         cd "$IDEA_ROOT"

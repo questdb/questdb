@@ -25,12 +25,15 @@
 package io.questdb.griffin.engine.table.parquet;
 
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ParquetMetaFileReader;
+import io.questdb.cairo.TableToken;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.Os;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
+import io.questdb.std.Vect;
 
 /**
  * Parquet partition decoder that decode row-groups from `data.parquet`
@@ -42,13 +45,13 @@ import io.questdb.std.Unsafe;
  * separate {@link ParquetFileDecoder} which parses the parquet footer.
  */
 public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
-    private final ParquetMetaFileReader parquetMetaReader = new ParquetMetaFileReader();
-    private long allocator;
-    private long decodeContextPtr;
-    private long parquetAddr;
-    private long parquetMetaAddr;
-    private long parquetMetaSize;
-    private long parquetSize;
+    protected final ParquetMetaFileReader parquetMetaReader = new ParquetMetaFileReader();
+    protected long allocator;
+    protected long decodeContextPtr;
+    protected long parquetAddr;
+    protected long parquetMetaAddr;
+    protected long parquetMetaSize;
+    protected long parquetSize;
 
     public static boolean decodeNoNeedToDecodeFlag(long encodedIndex) {
         return (encodedIndex & 1) == 1;
@@ -64,10 +67,12 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
     }
 
     /**
-     * Decodes a row group. The {@code columns} list uses the same {@code [parquet_column_index, column_type]}
-     * pair format as {@link ParquetFileDecoder#decodeRowGroup(RowGroupBuffers, DirectIntList, int, int, int)}
-     * for compatibility with {@code PageFrameMemoryPool}. The column type from Java is used for
-     * Symbol->Varchar and Varchar->VarcharSlice overrides; the base type comes from the {@code _pm} file.
+     * Decodes a row group. The {@code columns} list uses the same
+     * {@code [parquet_column_index, column_type]} pair format as
+     * {@link ParquetFileDecoder#decodeRowGroup(RowGroupBuffers, DirectIntList, int, int, int)} for compatibility with
+     * {@code PageFrameMemoryPool}. The column type from Java is used for
+     * Symbol->Varchar and Varchar->VarcharSlice overrides; the base type
+     * comes from the {@code _pm} file.
      *
      * @param rowGroupBuffers output buffers
      * @param columns         [parquet_column_index, column_type] pairs
@@ -83,11 +88,38 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
             int rowLo,
             int rowHi
     ) {
+        ensureDecodeContext();
+        final int columnsSize = (int) (columns.size() >>> 1);
+        return decodeRowGroup(
+                decodeContextPtr,
+                parquetAddr,
+                parquetSize,
+                parquetMetaReader.getOrCreateNativeReaderPtr(),
+                rowGroupBuffers.ptr(),
+                columns.getAddress(),
+                columnsSize,
+                rowGroupIndex,
+                rowLo,
+                rowHi
+        );
+    }
+
+    /**
+     * Decode a contiguous run of whole row groups [rowGroupLo, rowGroupHi] (both
+     * inclusive) into a single set of column buffers, as if they were one row group.
+     * Used by the O3 parquet merge to deduplicate row groups joined by a shared
+     * boundary timestamp together. Returns the total number of decoded rows.
+     */
+    public int decodeRowGroupRange(
+            RowGroupBuffers rowGroupBuffers,
+            DirectIntList columns,
+            int rowGroupLo,
+            int rowGroupHi
+    ) {
         if (decodeContextPtr == 0) {
             decodeContextPtr = ParquetFileDecoder.createDecodeContext(parquetAddr, parquetSize);
         }
-        return decodeRowGroup(
-                allocator,
+        return decodeRowGroupRange(
                 decodeContextPtr,
                 parquetAddr,
                 parquetSize,
@@ -95,9 +127,8 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
                 rowGroupBuffers.ptr(),
                 columns.getAddress(),
                 (int) (columns.size() >>> 1),
-                rowGroupIndex,
-                rowLo,
-                rowHi
+                rowGroupLo,
+                rowGroupHi
         );
     }
 
@@ -110,13 +141,13 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
             int rowHi,
             DirectLongList filteredRows
     ) {
-        if (decodeContextPtr == 0) {
-            decodeContextPtr = ParquetFileDecoder.createDecodeContext(parquetAddr, parquetSize);
-        }
+        ensureDecodeContext();
+        final int columnsSize = (int) (columns.size() >>> 1);
         decodeRowGroupWithRowFilter(
-                allocator, decodeContextPtr, parquetAddr, parquetSize,
-                parquetMetaReader.getOrCreateNativeReaderPtr(), rowGroupBuffers.ptr(), columnOffset,
-                columns.getAddress(), (int) (columns.size() >>> 1),
+                decodeContextPtr, parquetAddr, parquetSize,
+                parquetMetaReader.getOrCreateNativeReaderPtr(),
+                rowGroupBuffers.ptr(), columnOffset,
+                columns.getAddress(), columnsSize,
                 rowGroupIndex, rowLo, rowHi,
                 filteredRows.getAddress(), filteredRows.size()
         );
@@ -131,15 +162,31 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
             int rowHi,
             DirectLongList filteredRows
     ) {
-        if (decodeContextPtr == 0) {
-            decodeContextPtr = ParquetFileDecoder.createDecodeContext(parquetAddr, parquetSize);
-        }
         decodeRowGroupWithRowFilterFillNulls(
-                allocator, decodeContextPtr, parquetAddr, parquetSize,
-                parquetMetaReader.getOrCreateNativeReaderPtr(), rowGroupBuffers.ptr(), columnOffset,
-                columns.getAddress(), (int) (columns.size() >>> 1),
-                rowGroupIndex, rowLo, rowHi,
+                rowGroupBuffers, columnOffset, columns, rowGroupIndex, rowLo, rowHi,
                 filteredRows.getAddress(), filteredRows.size()
+        );
+    }
+
+    public void decodeRowGroupWithRowFilterFillNulls(
+            RowGroupBuffers rowGroupBuffers,
+            int columnOffset,
+            DirectIntList columns,
+            int rowGroupIndex,
+            int rowLo,
+            int rowHi,
+            long filteredRowsAddr,
+            long filteredRowsCount
+    ) {
+        ensureDecodeContext();
+        final int columnsSize = (int) (columns.size() >>> 1);
+        decodeRowGroupWithRowFilterFillNulls(
+                decodeContextPtr, parquetAddr, parquetSize,
+                parquetMetaReader.getOrCreateNativeReaderPtr(),
+                rowGroupBuffers.ptr(), columnOffset,
+                columns.getAddress(), columnsSize,
+                rowGroupIndex, rowLo, rowHi,
+                filteredRowsAddr, filteredRowsCount
         );
     }
 
@@ -169,6 +216,11 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
     @Override
     public int getColumnId(int columnIndex) {
         return parquetMetaReader.getColumnId(columnIndex);
+    }
+
+    @Override
+    public int getColumnType(int columnIndex) {
+        return parquetMetaReader.getColumnType(columnIndex);
     }
 
     /**
@@ -203,18 +255,38 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
         return parquetSize;
     }
 
+    public boolean hasSymbolNulls(RowGroupBuffers rowGroupBuffers, DirectIntList columnIdsAndTypes, int parquetColumnIndex) {
+        columnIdsAndTypes.clear();
+        columnIdsAndTypes.add(parquetColumnIndex);
+        columnIdsAndTypes.add(ColumnType.SYMBOL);
+        for (int rowGroupIndex = 0, n = parquetMetaReader.getRowGroupCount(); rowGroupIndex < n; rowGroupIndex++) {
+            if (parquetMetaReader.hasChunkNullCount(rowGroupIndex, parquetColumnIndex)) {
+                if (parquetMetaReader.getChunkNullCount(rowGroupIndex, parquetColumnIndex) > 0) {
+                    return true;
+                }
+                continue;
+            }
+            final long rowGroupSize = parquetMetaReader.getRowGroupSize(rowGroupIndex);
+            decodeRowGroup(rowGroupBuffers, columnIdsAndTypes, rowGroupIndex, 0, (int) rowGroupSize);
+            final long decodedRowCount = rowGroupBuffers.getChunkDataSize(0) / Integer.BYTES;
+            if (decodedRowCount < rowGroupSize || Vect.countInt(rowGroupBuffers.getChunkDataPtr(0), decodedRowCount) < decodedRowCount) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public ParquetMetaFileReader metadata() {
         return parquetMetaReader;
     }
 
+    public boolean isSamePageFrameBinding(ParquetPartitionDecoder other) {
+        return parquetMetaAddr == other.parquetMetaAddr && parquetMetaSize == other.parquetMetaSize;
+    }
+
     /**
-     * Initializes the decoder with mmapped _pm and parquet file regions.
-     *
-     * @param parquetMetaAddr base address of the mmapped _pm file
-     * @param parquetMetaSize size of the mmapped _pm file
-     * @param parquetAddr     base address of the mmapped parquet file
-     * @param parquetSize     size of the mmapped parquet file
-     * @param memoryTag       memory tag for native allocations
+     * Hot-path-only initialization. Use when the parquet file is mmapped
+     * locally (write/restore/index/O3 callers).
      */
     public void of(long parquetMetaAddr, long parquetMetaSize, long parquetAddr, long parquetSize, int memoryTag) {
         destroy();
@@ -232,6 +304,17 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
             destroy();
             throw t;
         }
+    }
+
+    public void of(long parquetMetaAddr, long parquetMetaSize, long parquetAddr, long parquetSize, TableToken table, int partitionBy, int timestampType, long timestamp, int memoryTag) {
+        of(parquetMetaAddr, parquetMetaSize, parquetAddr, parquetSize, table, partitionBy, timestampType, timestamp, memoryTag, 0);
+    }
+
+    /**
+     * Borrows the pinned partition state for the same lifetime as the metadata mapping.
+     */
+    public void of(long parquetMetaAddr, long parquetMetaSize, long parquetAddr, long parquetSize, TableToken table, int partitionBy, int timestampType, long timestamp, int memoryTag, long partitionState) {
+        of(parquetMetaAddr, parquetMetaSize, parquetAddr, parquetSize, memoryTag);
     }
 
     /**
@@ -277,8 +360,64 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
         return parquetMetaReader.getRowGroupMinTimestamp(rowGroupIndex, timestampColumnIndex);
     }
 
+    protected static int decodeRowGroupFromBuffersShim(
+            long decodeContextPtr,
+            long parquetMetaReaderPtr,
+            long rowGroupBufsPtr,
+            long columnsPtr,
+            int columnCount,
+            int rowGroupIndex,
+            long chunksPtr,
+            int rowLo,
+            int rowHi
+    ) {
+        return decodeRowGroupFromBuffers(decodeContextPtr, parquetMetaReaderPtr, rowGroupBufsPtr, columnsPtr,
+                columnCount, rowGroupIndex, chunksPtr, rowLo, rowHi);
+    }
+
+    protected static void decodeRowGroupWithRowFilterFillNullsFromBuffersShim(
+            long decodeContextPtr,
+            long parquetMetaReaderPtr,
+            long rowGroupBufsPtr,
+            int columnOffset,
+            long columnsPtr,
+            int columnCount,
+            int rowGroupIndex,
+            long chunksPtr,
+            int rowLo,
+            int rowHi,
+            long filteredRowsPtr,
+            long filteredRowsSize
+    ) {
+        decodeRowGroupWithRowFilterFillNullsFromBuffers(decodeContextPtr, parquetMetaReaderPtr, rowGroupBufsPtr, columnOffset,
+                columnsPtr, columnCount, rowGroupIndex, chunksPtr, rowLo, rowHi, filteredRowsPtr, filteredRowsSize);
+    }
+
+    protected static void decodeRowGroupWithRowFilterFromBuffersShim(
+            long decodeContextPtr,
+            long parquetMetaReaderPtr,
+            long rowGroupBufsPtr,
+            int columnOffset,
+            long columnsPtr,
+            int columnCount,
+            int rowGroupIndex,
+            long chunksPtr,
+            int rowLo,
+            int rowHi,
+            long filteredRowsPtr,
+            long filteredRowsSize
+    ) {
+        decodeRowGroupWithRowFilterFromBuffers(decodeContextPtr, parquetMetaReaderPtr, rowGroupBufsPtr, columnOffset,
+                columnsPtr, columnCount, rowGroupIndex, chunksPtr, rowLo, rowHi, filteredRowsPtr, filteredRowsSize);
+    }
+
+    protected void ensureDecodeContext() {
+        if (decodeContextPtr == 0) {
+            decodeContextPtr = ParquetFileDecoder.createDecodeContext(parquetAddr, parquetSize);
+        }
+    }
+
     private static native int decodeRowGroup(
-            long allocator,
             long decodeContextPtr,
             long parquetFilePtr,
             long parquetFileSize,
@@ -291,8 +430,31 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
             int rowHi
     ) throws CairoException;
 
+    private static native int decodeRowGroupRange(
+            long decodeContextPtr,
+            long parquetFilePtr,
+            long parquetFileSize,
+            long parquetMetaReaderPtr,
+            long rowGroupBufsPtr,
+            long columnsPtr,
+            int columnCount,
+            int rowGroupLo,
+            int rowGroupHi
+    ) throws CairoException;
+
+    private static native int decodeRowGroupFromBuffers(
+            long decodeContextPtr,
+            long parquetMetaReaderPtr,
+            long rowGroupBufsPtr,
+            long columnsPtr,
+            int columnCount,
+            int rowGroupIndex,
+            long chunksPtr,
+            int rowLo,
+            int rowHi
+    ) throws CairoException;
+
     private static native void decodeRowGroupWithRowFilter(
-            long allocator,
             long decodeContextPtr,
             long parquetFilePtr,
             long parquetFileSize,
@@ -309,7 +471,6 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
     ) throws CairoException;
 
     private static native void decodeRowGroupWithRowFilterFillNulls(
-            long allocator,
             long decodeContextPtr,
             long parquetFilePtr,
             long parquetFileSize,
@@ -319,6 +480,36 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
             long columnsPtr,
             int columnCount,
             int rowGroupIndex,
+            int rowLo,
+            int rowHi,
+            long filteredRowsPtr,
+            long filteredRowsSize
+    ) throws CairoException;
+
+    private static native void decodeRowGroupWithRowFilterFillNullsFromBuffers(
+            long decodeContextPtr,
+            long parquetMetaReaderPtr,
+            long rowGroupBufsPtr,
+            int columnOffset,
+            long columnsPtr,
+            int columnCount,
+            int rowGroupIndex,
+            long chunksPtr,
+            int rowLo,
+            int rowHi,
+            long filteredRowsPtr,
+            long filteredRowsSize
+    ) throws CairoException;
+
+    private static native void decodeRowGroupWithRowFilterFromBuffers(
+            long decodeContextPtr,
+            long parquetMetaReaderPtr,
+            long rowGroupBufsPtr,
+            int columnOffset,
+            long columnsPtr,
+            int columnCount,
+            int rowGroupIndex,
+            long chunksPtr,
             int rowLo,
             int rowHi,
             long filteredRowsPtr,

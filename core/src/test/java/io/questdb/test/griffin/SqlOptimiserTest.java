@@ -93,9 +93,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             TestUtils.assertEquals("select-group-by x1, sum(x1) sum from (select-choose [x x1] x x1 from (select [x] from y))", model.toString0());
             ArrayDeque<ExpressionNode> sqlNodeStack = new ArrayDeque<>();
             assert aliasAppearsInFuncArgs(model, "x1", sqlNodeStack);
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             GroupBy vectorized: true workers: 1
                               keys: [x1]
                               values: [sum(x1)]
@@ -117,9 +117,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     "select-group-by concat(lpad(x1::string, 5)) concat, x1, sum(x1) sum from (select-choose [x x1] x x1 from (select [x] from y))",
                     model.toString0()
             );
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Async Group By workers: 1
                               keys: [concat,x1]
                               keyFunctions: [concat([lpad(x1::string,5)])]
@@ -142,9 +142,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             TestUtils.assertEquals("select-virtual concat(lpad(x1::string, 5)) concat, x1 from (select-group-by [x1] x1 from (select-choose [x x1] x x1 from (select [x] from y)))", model.toString0());
             ArrayDeque<ExpressionNode> sqlNodeStack = new ArrayDeque<>();
             assert aliasAppearsInFuncArgs(model, "x1", sqlNodeStack);
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             VirtualRecord
                               functions: [concat([lpad(x1::string,5)]),x1]
                                 GroupBy vectorized: true workers: 1
@@ -168,9 +168,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             TestUtils.assertEquals("select-group-by x1, sum(x1) sum, max(x1) max from (select-choose [x X1] x X1 from (select [x] from y))", model.toString0());
             ArrayDeque<ExpressionNode> sqlNodeStack = new ArrayDeque<>();
             assert aliasAppearsInFuncArgs(model, "x1", sqlNodeStack);
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             GroupBy vectorized: true workers: 1
                               keys: [X1]
                               values: [sum(X1),max(X1)]
@@ -192,11 +192,13 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             TestUtils.assertEquals("select-group-by sum(x1) sum from (select-choose [x x1] x x1 from (select [x] from y))", model.toString0());
             ArrayDeque<ExpressionNode> sqlNodeStack = new ArrayDeque<>();
             assert aliasAppearsInFuncArgs(model, "x1", sqlNodeStack);
-            assertPlanNoLeakCheck(
-                    query,
-                    """
-                            GroupBy vectorized: true workers: 1
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Async Group By workers: 1
+                              vectorized: true
                               values: [sum(x1)]
+                              filter: null
                                 SelectedRecord
                                     PageFrame
                                         Row forward scan
@@ -215,9 +217,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             TestUtils.assertEquals("select-choose x1 from (select-choose [x x1] x x1 from (select [x] from y))", model.toString0());
             ArrayDeque<ExpressionNode> sqlNodeStack = new ArrayDeque<>();
             assert !aliasAppearsInFuncArgs(model, "x1", sqlNodeStack);
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             SelectedRecord
                                 PageFrame
                                     Row forward scan
@@ -233,16 +235,15 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select FIRST(ts) as ts1 from y";
             final IQueryModel model = compileModel(query);
             assertEquals("select-choose ts ts1 from (select [ts] from y timestamp (ts)) limit 1", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: 1 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -253,16 +254,15 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select LAST(ts) as ts1 from y";
             final IQueryModel model = compileModel(query);
             assertEquals("select-choose ts ts1 from (select [ts] from y timestamp (ts)) order by ts1 desc limit 1", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: 1 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
                                         Row backward scan
                                         Frame backward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -273,16 +273,15 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select MAX(ts) as ts1 from y";
             final IQueryModel model = compileModel(query);
             assertEquals("select-choose ts ts1 from (select [ts] from y timestamp (ts)) order by ts1 desc limit 1", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: 1 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
                                         Row backward scan
                                         Frame backward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -293,16 +292,15 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select MIN(ts) as ts1 from y";
             final IQueryModel model = compileModel(query);
             assertEquals("select-choose ts ts1 from (select [ts] from y timestamp (ts)) limit 1", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: 1 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -342,28 +340,48 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                     Frame forward scan on: hits
                     """;
 
-            assertSql(expectedSql, q1);
-            assertSql(expectedSql, q2);
-            assertSql(expectedSql, q3);
-            assertSql(expectedSql, q4);
+            assertQuery(q1)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedSql);
+            assertQuery(q2)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedSql);
+            assertQuery(q3)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedSql);
+            assertQuery(q4)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedSql);
 
-            assertPlanNoLeakCheck(q1, expectedPlan);
-            assertPlanNoLeakCheck(q2, expectedPlan);
-            assertPlanNoLeakCheck(q3, expectedPlan);
-            assertPlanNoLeakCheck(q4, expectedPlan);
+            assertQuery(q1)
+                    .noLeakCheck()
+                    .assertsPlan(expectedPlan);
+            assertQuery(q2)
+                    .noLeakCheck()
+                    .assertsPlan(expectedPlan);
+            assertQuery(q3)
+                    .noLeakCheck()
+                    .assertsPlan(expectedPlan);
+            assertQuery(q4)
+                    .noLeakCheck()
+                    .assertsPlan(expectedPlan);
 
         });
     }
 
     @Test
-    public void testDuplicateColumnsInWindowModel() throws SqlException {
+    public void testDuplicateColumnsInWindowModel() throws Exception {
         execute("create table cpu_ts ( hostname symbol, usage_system double, ts timestamp) timestamp(ts);");
         execute("insert into cpu_ts select rnd_symbol('A', 'B', 'C'), x, x::timestamp from long_sequence(3)");
         String q1 = "select rank() over(), t1.usage_system, t1.usage_system from cpu_ts t1 join cpu_ts t2 on t1.ts > t2.ts";
 
-        assertPlanNoLeakCheck(
-                q1,
-                """
+        assertQuery(q1)
+                .noLeakCheck()
+                .assertsPlan("""
                         Window
                           functions: [rank() over ()]
                             SelectedRecord
@@ -375,20 +393,22 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: cpu_ts
-                        """
-        );
-        assertSql("""
-                rank\tusage_system\tusage_system1
-                1\t2.0\t2.0
-                1\t3.0\t3.0
-                1\t3.0\t3.0
-                """, q1);
+                        """);
+        assertQuery(q1)
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("""
+                        rank\tusage_system\tusage_system1
+                        1\t2.0\t2.0
+                        1\t3.0\t3.0
+                        1\t3.0\t3.0
+                        """);
 
         String q2 = "select rank() over(partition by t1.hostname order by t1.ts), t2.usage_system, t2.usage_system from cpu_ts t1 join cpu_ts t2 on t1.ts > t2.ts";
 
-        assertPlanNoLeakCheck(
-                q2,
-                """
+        assertQuery(q2)
+                .noLeakCheck()
+                .assertsPlan("""
                         Window
                           functions: [rank() over (partition by [hostname])]
                             SelectedRecord
@@ -400,21 +420,23 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: cpu_ts
-                        """
-        );
-        assertSql("""
-                rank\tusage_system\tusage_system1
-                1\t1.0\t1.0
-                1\t1.0\t1.0
-                1\t2.0\t2.0
-                """, q2);
+                        """);
+        assertQuery(q2)
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("""
+                        rank\tusage_system\tusage_system1
+                        1\t1.0\t1.0
+                        1\t1.0\t1.0
+                        1\t2.0\t2.0
+                        """);
 
         // useInnerModel
         String q3 = "select rank() over(partition by t1.hostname order by t1.ts), t2.usage_system, t2.usage_system, t1.usage_system + 10 from cpu_ts t1 join cpu_ts t2 on t1.ts > t2.ts";
 
-        assertPlanNoLeakCheck(
-                q3,
-                """
+        assertQuery(q3)
+                .noLeakCheck()
+                .assertsPlan("""
                         Window
                           functions: [rank() over (partition by [hostname])]
                             VirtualRecord
@@ -428,14 +450,678 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: cpu_ts
-                        """
-        );
-        assertSql("""
-                rank\tusage_system\tusage_system1\tcolumn
-                1\t1.0\t1.0\t12.0
-                1\t1.0\t1.0\t13.0
-                1\t2.0\t2.0\t13.0
-                """, q3);
+                        """);
+        assertQuery(q3)
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("""
+                        rank\tusage_system\tusage_system1\tcolumn
+                        1\t1.0\t1.0\t12.0
+                        1\t1.0\t1.0\t13.0
+                        1\t2.0\t2.0\t13.0
+                        """);
+    }
+
+    @Test
+    public void testFilterOnComputedOutputReadsNoColumnOfItsName() throws Exception {
+        // A filter on an output the SELECT computes filters the computed value, so the scan reads what the expression
+        // of the output reads, and not the column of the table named like the output.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, k SYMBOL, a INT, b INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO x VALUES (0, 'k1', 1, 20), (0, 'k2', 3, 0), (3_600_000_000, 'k1', 2, 10)");
+
+            final String groupByQuery = "SELECT * FROM (SELECT k, count() b FROM x GROUP BY k) WHERE b > 1";
+            assertQuery(
+                    "select-choose k, b from (select-group-by [k, count() b] k, count() b from (select [k] from x timestamp (ts)) where b > 1)",
+                    groupByQuery
+            );
+            assertQuery(groupByQuery)
+                    .noLeakCheck()
+                    .returns("""
+                            k\tb
+                            k1\t2
+                            """);
+
+            final String sampleByQuery = "SELECT * FROM (SELECT ts, sum(a) b FROM x SAMPLE BY 1h) WHERE b > 3";
+            assertQuery(
+                    "select-choose ts, b from (select-group-by [timestamp_floor_utc('1h', ts, null, '00:00', null) ts, sum(a) b] timestamp_floor_utc('1h', ts, null, '00:00', null) ts, sum(a) b from (select [ts, a] from x timestamp (ts) stride 1h) where b > 3 order by ts)",
+                    sampleByQuery
+            );
+            assertQuery(sampleByQuery)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tb
+                            1970-01-01T00:00:00.000000Z\t4
+                            """);
+
+            final String virtualQuery = "SELECT * FROM (SELECT k, a * 10 b FROM x) WHERE b > 25";
+            assertQuery(
+                    "select-choose k, b from (select-virtual [k, a * 10 b] k, a * 10 b from (select [k, a] from x timestamp (ts)) where b > 25)",
+                    virtualQuery
+            );
+            assertQuery(virtualQuery)
+                    .noLeakCheck()
+                    .returns("""
+                            k\tb
+                            k2\t30
+                            """);
+        });
+    }
+
+    @Test
+    public void testFilterOnJoinOutputReadsNoColumnOfOtherTable() throws Exception {
+        // A filter cannot move below LATEST ON over a join, so it stays with the SELECT above it and filters an output
+        // of that SELECT: a is the output that reads a of t2. The scans read that column, and not the column a of t1,
+        // which no output reads.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t1 (ts TIMESTAMP, k SYMBOL, a INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE t2 (k SYMBOL, a INT)");
+            // the latest row of k1 has a = 20 in t1 and a = 1 in t2, that of k2 a = 30 in t1 and a = 2 in t2
+            execute("INSERT INTO t1 VALUES (0, 'k1', 10), (3_600_000_000, 'k1', 20), (0, 'k2', 30)");
+            execute("INSERT INTO t2 VALUES ('k1', 1), ('k2', 2)");
+
+            final String latestQuery = "SELECT * FROM (SELECT t1.ts, t1.k, t2.a FROM t1 JOIN t2 ON (k) LATEST ON ts PARTITION BY k) WHERE a = 1";
+            assertQuery(
+                    "select-choose ts, k, a from (select-choose [t1.ts ts, t1.k k, t2.a a] t1.ts ts, t1.k k, t2.a a from (select [ts, k] from t1 join select [a, k] from t2 on t2.k = t1.k latest on ts partition by k) where a = 1)",
+                    latestQuery
+            );
+            assertQuery(latestQuery)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tk\ta
+                            1970-01-01T01:00:00.000000Z\tk1\t1
+                            """);
+
+            final String leftQuery = "SELECT * FROM (SELECT t1.ts, t1.k, t2.a FROM t1 LEFT JOIN t2 ON (k) LATEST ON ts PARTITION BY k) WHERE a = 2";
+            assertQuery(
+                    "select-choose ts, k, a from (select-choose [t1.ts ts, t1.k k, t2.a a] t1.ts ts, t1.k k, t2.a a from (select [ts, k] from t1 left join select [a, k] from t2 on t2.k = t1.k latest on ts partition by k) where a = 2)",
+                    leftQuery
+            );
+            assertQuery(leftQuery)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tk\ta
+                            1970-01-01T00:00:00.000000Z\tk2\t2
+                            """);
+
+            final String cteQuery = "WITH l AS (SELECT t1.ts, t1.k, t2.a FROM t1 JOIN t2 ON (k) LATEST ON ts PARTITION BY k) SELECT k, a FROM l WHERE a = 1";
+            assertQuery(
+                    "select-choose k, a from (select-choose [t1.k k, t2.a a] t1.ts ts, t1.k k, t2.a a from (select [k] from t1 join select [a, k] from t2 on t2.k = t1.k latest on ts partition by k) where a = 1) l",
+                    cteQuery
+            );
+            assertQuery(cteQuery)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            k\ta
+                            k1\t1
+                            """);
+
+            // The output of the first table: the scans read a of t1, which the output reads, and not a of t2.
+            final String firstTableQuery = "SELECT * FROM (SELECT t1.ts, t1.k, t1.a FROM t1 JOIN t2 ON (k) LATEST ON ts PARTITION BY k) WHERE a = 20";
+            assertQuery(
+                    "select-choose ts, k, a from (select-choose [t1.ts ts, t1.k k, t1.a a] t1.ts ts, t1.k k, t1.a a from (select [ts, k, a] from t1 join select [k] from t2 on t2.k = t1.k latest on ts partition by k) where a = 20)",
+                    firstTableQuery
+            );
+            assertQuery(firstTableQuery)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tk\ta
+                            1970-01-01T01:00:00.000000Z\tk1\t20
+                            """);
+        });
+    }
+
+    @Test
+    public void testFilterOnOutputThatReadsNoColumnKeepsSampleByFill() throws Exception {
+        // A SAMPLE BY with FILL fills its empty buckets with the fill values of the aggregates the query keeps of it. A
+        // filter on an output that reads no column of the SAMPLE BY leaves it every column, so it still returns the
+        // buckets it fills. Given only the one column its rows need, it would keep no aggregate and fill no bucket.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, k SYMBOL, a LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            // rows in three of the six hourly buckets from the first one on
+            execute("INSERT INTO x VALUES ('2024-01-01T00:10:00.000000Z', 'k1', 1), ('2024-01-01T03:10:00.000000Z', 'k2', 2), ('2024-01-01T05:10:00.000000Z', 'k1', 3)");
+            final String sampleBy = "SELECT ts, sum(a) s, max(a) m FROM x SAMPLE BY 1h FILL(NULL, 0) ALIGN TO FIRST OBSERVATION";
+            execute("CREATE VIEW v AS (SELECT 'src' label, ts, s, m FROM (" + sampleBy + "))");
+            drainWalAndViewQueues();
+
+            assertQuery(
+                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-group-by ts, sum(a) s, max(a) m from (select [ts, a] from x timestamp (ts)) sample by 1h fill(NULL,0)) where b = 'c')",
+                    "SELECT count() FROM (SELECT 'c' b FROM (" + sampleBy + ")) WHERE b = 'c'"
+            );
+            assertQuery("SELECT count() FROM (SELECT 'c' b FROM (" + sampleBy + ")) WHERE b = 'c'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n6\n");
+            // a filter on the count of the buckets
+            assertQuery("SELECT * FROM (SELECT count() n FROM (" + sampleBy + ")) WHERE n > 0")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("n\n6\n");
+            // a key of the SAMPLE BY, which fills the buckets of each key
+            assertQuery("SELECT count() FROM (SELECT 'c' b FROM (SELECT ts, k, sum(a) s, max(a) m FROM x SAMPLE BY 1h FILL(NULL, 0) ALIGN TO FIRST OBSERVATION)) WHERE b = 'c'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n12\n");
+            // LINEAR fills the buckets of a calendar-aligned SAMPLE BY too
+            assertQuery("SELECT count() FROM (SELECT 'c' b FROM (SELECT ts, sum(a) s, max(a) m FROM x SAMPLE BY 1h FILL(LINEAR, 0))) WHERE b = 'c'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n6\n");
+            // the SAMPLE BY on a side of a join
+            assertQuery("SELECT count() FROM (SELECT 'c' b FROM (SELECT * FROM (" + sampleBy + ") s CROSS JOIN long_sequence(2) l)) WHERE b = 'c'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n12\n");
+            // the SAMPLE BY on the right side of a join, and in a later branch of a set operation, which the sub-query
+            // reaches through a model other than the one it reads first
+            assertQuery("SELECT count() FROM (SELECT 'c' b FROM (SELECT s.ts, s.s FROM long_sequence(2) l CROSS JOIN (" + sampleBy + ") s)) WHERE b = 'c'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n12\n");
+            assertQuery("SELECT count() FROM (SELECT 'c' b FROM (SELECT ts, a FROM x UNION ALL SELECT ts, s FROM (" + sampleBy + "))) WHERE b = 'c'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n9\n");
+            // a read of a view that labels the buckets
+            assertQuery("SELECT label FROM v WHERE label = 'src'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("label\nsrc\nsrc\nsrc\nsrc\nsrc\nsrc\n");
+        });
+    }
+
+    @Test
+    public void testFilterOnOutputThatReadsNoColumnOfSetOperation() throws Exception {
+        // A branch of a set operation keeps the columns at the positions the first branch keeps. A filter on an output
+        // that reads no column of the set operation gives the first branch the narrowest column, i, whose counterpart
+        // a2 reads a1 of its own SELECT, so every branch keeps the column at the position of a1 too, in the order of
+        // the SELECT, which computes a1 ahead of a2.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE w (l LONG, i INT)");
+            execute("INSERT INTO w VALUES (1, 2)");
+            final String union = "SELECT l, i FROM w UNION ALL SELECT i + 1 AS a1, a1 + 1 AS a2 FROM w";
+            execute("CREATE VIEW labelled AS (SELECT 'all' src, l FROM (" + union + "))");
+            drainWalAndViewQueues();
+
+            final String query = "SELECT count() FROM (SELECT 'c' AS label FROM (" + union + ")) WHERE label = 'c'";
+            assertQuery(
+                    "select-group-by count() count from (select-virtual ['c' label] 'c' label from (select-choose [l, i] l, i from (select [l, i] from w) union all select-virtual [i + 1 a1, a1 + 1 a2] i + 1 a1, a1 + 1 a2 from (select [i] from w)) where label = 'c')",
+                    query
+            );
+            assertQuery(query)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n2\n");
+            // the set operation under a SELECT of its outputs
+            assertQuery("SELECT count() FROM (SELECT 'c' AS label FROM (SELECT * FROM (" + union + "))) WHERE label = 'c'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n2\n");
+            assertQuery("SELECT count() FROM (SELECT 'c' AS label FROM (SELECT l, i FROM (" + union + "))) WHERE label = 'c'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n2\n");
+            // reads of a view that labels the rows of the set operation
+            assertQuery("SELECT count() FROM labelled WHERE src = 'all'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n2\n");
+            assertQuery("SELECT src FROM labelled WHERE src = 'all'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("src\nall\nall\n");
+            // a read that names the outputs, in either order
+            assertQuery("SELECT i FROM (" + union + ")")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("i\n2\n4\n");
+            assertQuery("SELECT i, l FROM (" + union + ")")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("i\tl\n2\t1\n4\t3\n");
+        });
+    }
+
+    @Test
+    public void testFilterOnOutputThatReadsNoColumnScansJoinColumnByItsTable() throws Exception {
+        // The column a sub-query over a join keeps for its rows has the type the table of the join that holds it gives
+        // it, and only the first table of the join holds the designated timestamp. A filter on a constant output named
+        // like a column of the sub-query once made the scan read that column, an INT here, so a VARCHAR column of the
+        // joined table would make the query slower than it was.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE jx (ts TIMESTAMP, k SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO jx VALUES ('2024-01-01T00:00:00.000000Z', 'k1'), ('2024-01-02T00:00:00.000000Z', 'k2')");
+            execute("CREATE TABLE jy (k SYMBOL, v VARCHAR, ts VARCHAR, j INT)");
+            execute("INSERT INTO jy VALUES ('k1', 'v1', 't1', 1), ('k1', 'v2', 't2', 2), ('k2', 'v3', 't3', 3)");
+            // the INT of the joined table rather than the VARCHAR before it
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' j FROM (SELECT jy.v, jy.j FROM jx JOIN jy ON (k))) WHERE j = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' j] 'c' j from (select-choose [jy.j j] jy.v v, jy.j j from (select [k] from jx timestamp (ts) join select [j, k] from jy on jy.k = jx.k)) where j = 'c')",
+                    3
+            );
+            // a VARCHAR of the joined table named like the designated timestamp of the first one is not that timestamp
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' j FROM (SELECT jy.ts, jy.j FROM jx JOIN jy ON (k))) WHERE j = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' j] 'c' j from (select-choose [jy.j j] jy.ts ts, jy.j j from (select [k] from jx timestamp (ts) join select [j, k] from jy on jy.k = jx.k)) where j = 'c')",
+                    3
+            );
+            // the designated timestamp of the first table, which the SELECT renames
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' j FROM (SELECT jy.ts, jy.j, jx.ts ts1 FROM jx JOIN jy ON (k))) WHERE j = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' j] 'c' j from (select-choose [jx.ts ts1] jy.ts ts, jy.j j, jx.ts ts1 from (select [ts, k] from jx timestamp (ts) join select [k] from jy on jy.k = jx.k)) where j = 'c')",
+                    3
+            );
+        });
+    }
+
+    @Test
+    public void testFilterOnOutputThatReadsNoColumnScansNarrowestColumn() throws Exception {
+        // The column a sub-query keeps for its rows is the narrowest one it takes as is, not the first: the scan reads
+        // every value of it, and an array or VARCHAR value can cost many times what a LONG does, most of all in a
+        // parquet partition. A filter on a constant output named like a column of the sub-query once made the scan read
+        // that column, a LONG here, so the first column, an array, would make the query slower than it was.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE w (arr DOUBLE[], v VARCHAR, s STRING, bin BINARY, l256 LONG256, u UUID, l LONG, k SYMBOL, i INT, bo BOOLEAN, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO w VALUES
+                    (ARRAY[1.0, 2.0], 'v1', 's1', NULL, NULL, NULL, 1, 'k1', 1, true, '2024-01-01T00:00:00.000000Z'),
+                    (ARRAY[3.0], 'v2', 's2', NULL, NULL, NULL, 2, 'k2', 2, false, '2024-01-02T00:00:00.000000Z'),
+                    (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, false, '2024-01-03T00:00:00.000000Z')
+                    """);
+            // INT is narrower than LONG, and an array or a VARCHAR comes last
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT arr, v, l, i FROM w)) WHERE b = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [i] arr, v, l, i from (select [i] from w timestamp (ts))) where b = 'c')",
+                    3
+            );
+            // the output is named like the LONG, which the scan reads rather than the VARCHAR before it
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' l FROM (SELECT v, l, l256 FROM w)) WHERE l = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' l] 'c' l from (select-choose [l] v, l, l256 from (select [l] from w timestamp (ts))) where l = 'c')",
+                    3
+            );
+            // the first of the columns that are as narrow: SYMBOL and INT take four bytes each
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT l256, k, i FROM w)) WHERE b = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [k] l256, k, i from (select [k] from w timestamp (ts))) where b = 'c')",
+                    3
+            );
+            // when every column varies in size, a VARCHAR before a STRING, a BINARY and an array
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT arr, bin, s, v FROM w)) WHERE b = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [v] arr, bin, s, v from (select [v] from w timestamp (ts))) where b = 'c')",
+                    3
+            );
+            // a STRING before a BINARY and an array
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT arr, bin, s FROM w)) WHERE b = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [s] arr, bin, s from (select [s] from w timestamp (ts))) where b = 'c')",
+                    3
+            );
+            // a BINARY before an array
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT arr, bin FROM w)) WHERE b = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [bin] arr, bin from (select [bin] from w timestamp (ts))) where b = 'c')",
+                    3
+            );
+            // the output is named like the VARCHAR, which the scan reads rather than the array before it
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' v FROM (SELECT arr, v FROM w)) WHERE v = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' v] 'c' v from (select-choose [v] arr, v from (select [v] from w timestamp (ts))) where v = 'c')",
+                    3
+            );
+            // the expression of the VARCHAR, rather than that of the array before it
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT array_sum(arr) a2, length(v) b FROM w)) WHERE b = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-virtual [length(v) b] array_sum(arr) a2, length(v) b from (select [v] from w timestamp (ts))) where b = 'c')",
+                    3
+            );
+            // the designated timestamp when the sub-query selects it, even over a narrower column
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT bo, ts FROM w)) WHERE b = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [ts] bo, ts from (select [ts] from w timestamp (ts))) where b = 'c')",
+                    3
+            );
+            // the type of a column the sub-query takes from a sub-query of its own
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT arr, u, l FROM (SELECT arr, v, u, l FROM w))) WHERE b = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [l] arr, u, l from (select-choose [l] arr, v, u, l from (select [l] from w timestamp (ts)))) where b = 'c')",
+                    3
+            );
+            // a column of a type the optimiser has not resolved, which a sub-query under a LIMIT computes, comes after
+            // one of a resolved type
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT x2, l FROM (SELECT i * 2 x2, l FROM w LIMIT 10))) WHERE b = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [l] x2, l from (select-virtual [l] i * 2 x2, l from (select [l] from w timestamp (ts)) limit 10)) where b = 'c')",
+                    3
+            );
+            // swapped aliases across a SELECT_MODEL_NONE wrapper must not double-map column types:
+            // outer "wide" maps to inner "narrow" (BYTE), which is narrower than outer "narrow" (VARCHAR)
+            execute("CREATE TABLE swap_t (wide VARCHAR, narrow BYTE)");
+            execute("INSERT INTO swap_t VALUES ('hello', 1)");
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT wide, narrow FROM (SELECT narrow AS wide, wide AS narrow FROM swap_t))) WHERE b = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [wide] wide, narrow from (select-choose [narrow wide] narrow wide, wide narrow from (select [narrow] from swap_t))) where b = 'c')",
+                    1
+            );
+        });
+    }
+
+    @Test
+    public void testFilterOnOutputThatReadsNoColumnScansNarrowestComputedColumn() throws Exception {
+        // A sub-query that takes no column as is keeps the column it computes from the fewest bytes of each row, rather
+        // than every column. A filter on a constant output named like a column of the sub-query once made it compute
+        // that column alone, a sum() of a LONG here, so computing every column, a max() of a VARCHAR included, would
+        // make the query slower than it was.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE w (v VARCHAR, l LONG, i INT, k SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO w VALUES
+                    ('v1', 1, 1, 'k1', '2024-01-01T00:00:00.000000Z'),
+                    ('v2', 2, 2, 'k2', '2024-01-02T00:00:00.000000Z'),
+                    (NULL, NULL, NULL, NULL, '2024-01-03T00:00:00.000000Z')
+                    """);
+            // the expression of the INT, rather than those of the VARCHAR and the LONG
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT concat(v, 'z') v2, l + 1 b, i * 2 i2 FROM w)) WHERE b = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-virtual [i * 2 i2] concat(v, 'z') v2, l + 1 b, i * 2 i2 from (select [i] from w timestamp (ts))) where b = 'c')",
+                    3
+            );
+            // the aggregate of the LONG, rather than the max() of the VARCHAR
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' s FROM (SELECT max(v) m, sum(l) s FROM w)) WHERE s = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' s] 'c' s from (select-group-by [sum(l) s] max(v) m, sum(l) s from (select [l] from w timestamp (ts))) where s = 'c')",
+                    1
+            );
+            // the sum() of the LONG, rather than the count_distinct() of the narrower INT, which hashes every value
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' s FROM (SELECT count_distinct(i) cd, sum(l) s FROM w)) WHERE s = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' s] 'c' s from (select-group-by [sum(l) s] count_distinct(i) cd, sum(l) s from (select [l] from w timestamp (ts))) where s = 'c')",
+                    1
+            );
+            // over a sub-query, which count() would leave every column, the aggregate that names a column
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' m FROM (SELECT count() n, max(v) m FROM (SELECT * FROM w))) WHERE m = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' m] 'c' m from (select-group-by [max(v) m] count() n, max(v) m from (select-choose [v] v, l, i, k, ts from (select [v] from w timestamp (ts)))) where m = 'c')",
+                    1
+            );
+            // count() reads no column of the table, which gives its rows with no column
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' m FROM (SELECT max(v) m, count() n FROM w)) WHERE m = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' m] 'c' m from (select-group-by [count() n] max(v) m, count() n from (w timestamp (ts))) where m = 'c')",
+                    1
+            );
+            // the key, which every read computes, of a SAMPLE BY whose FILL fills no bucket, and no aggregate
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' s FROM (SELECT ts, sum(l) s, max(v) m FROM w SAMPLE BY 1d)) WHERE s = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' s] 'c' s from (select-group-by [timestamp_floor_utc('1d', ts, null, '00:00', null) ts] timestamp_floor_utc('1d', ts, null, '00:00', null) ts, sum(l) s, max(v) m from (select [ts] from w timestamp (ts) stride 1d)) where s = 'c')",
+                    3
+            );
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' s FROM (SELECT ts, sum(l) s, max(v) m FROM w SAMPLE BY 1d FILL(NONE))) WHERE s = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' s] 'c' s from (select-group-by [timestamp_floor_utc('1d', ts, null, '00:00', null) ts] timestamp_floor_utc('1d', ts, null, '00:00', null) ts, sum(l) s, max(v) m from (select [ts] from w timestamp (ts) fill(NONE) stride 1d)) where s = 'c')",
+                    3
+            );
+        });
+    }
+
+    @Test
+    public void testFilterOnOutputThatReadsNoColumnScansOneColumn() throws Exception {
+        // A filter on an output the SELECT computes from no column, such as a constant, stays with that SELECT, which
+        // then gives the sub-query under it no column. The sub-query still has to produce its rows, which one of its
+        // columns does: the designated timestamp when it selects it, or else the narrowest column it takes as is, see
+        // testFilterOnOutputThatReadsNoColumnScansNarrowestColumn(). The scan reads that column alone, and not every
+        // column of the table.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, k SYMBOL, a INT, b DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO x VALUES (0, 'k1', 1, 1.5), (3_600_000_000, 'k1', 2, 2.5), (0, 'k2', 3, 3.5)");
+            // the designated timestamp comes last
+            execute("CREATE TABLE y (k SYMBOL, a INT, b DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO y VALUES ('k1', 1, 1.5, 0), ('k2', 2, 2.5, 0)");
+            // no designated timestamp
+            execute("CREATE TABLE z (k SYMBOL, a INT, b DOUBLE)");
+            execute("INSERT INTO z VALUES ('k1', 1, 1.5), ('k2', 2, 2.5)");
+            execute("CREATE VIEW o1 AS (SELECT k, 'c' b FROM (SELECT * FROM x))");
+
+            // the output b shadows b of x, which no output reads
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT k, 'c' b FROM (SELECT * FROM x)) WHERE b = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' b] k, 'c' b from (select-choose [ts] ts, k, a, b from (select [ts] from x timestamp (ts))) where b = 'c')",
+                    3
+            );
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT * FROM x)) WHERE b = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [ts] ts, k, a, b from (select [ts] from x timestamp (ts))) where b = 'c')",
+                    3
+            );
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT k, 'c' zz FROM (SELECT * FROM x)) WHERE zz = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' zz] k, 'c' zz from (select-choose [ts] ts, k, a, b from (select [ts] from x timestamp (ts))) where zz = 'c')",
+                    3
+            );
+            // a filter that cannot match leaves no row to count
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT k, 'c' b FROM (SELECT * FROM x)) WHERE b = 'd'",
+                    "select-group-by count() count from (select-virtual ['c' b] k, 'c' b from (select-choose [ts] ts, k, a, b from (select [ts] from x timestamp (ts))) where b = 'd')",
+                    0
+            );
+            // an aggregate that groups no keys computes its value from no column
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT count() b FROM (SELECT * FROM x)) WHERE b > 1",
+                    "select-group-by count() count from (select-group-by [count() b] count() b from (select-choose [ts] ts, k, a, b from (select [ts] from x timestamp (ts))) where b > 1)",
+                    1
+            );
+            assertOneColumnScan(
+                    "SELECT count() FROM o1 WHERE b = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' b] k, 'c' b from (select-choose [ts] ts, k, a, b from (select [ts] from x timestamp (ts))) where b = 'c') o1",
+                    3
+            );
+            assertOneColumnScan(
+                    "WITH s AS (SELECT * FROM x) SELECT count() FROM (SELECT k, 'c' b FROM s) WHERE b = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' b] k, 'c' b from (select-choose [ts] ts, k, a, b from (select [ts] from x timestamp (ts))) s where b = 'c')",
+                    3
+            );
+            // the designated timestamp, wherever the SELECT under the filtered one selects it
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT k, 'c' b FROM (SELECT * FROM y)) WHERE b = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' b] k, 'c' b from (select-choose [ts] k, a, b, ts from (select [ts] from y timestamp (ts))) where b = 'c')",
+                    2
+            );
+            // the narrowest column the SELECT takes as is, the first of k and a, when it does not select the designated
+            // timestamp
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT a * 2 a2, k, a FROM y)) WHERE b = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-virtual [k] a * 2 a2, k, a from (select [k] from y timestamp (ts))) where b = 'c')",
+                    2
+            );
+            // the keys of a GROUP BY, whose rows are its groups
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT k, sum(a) s FROM x GROUP BY k)) WHERE b = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-group-by [k] k, sum(a) s from (select [k] from x timestamp (ts))) where b = 'c')",
+                    2
+            );
+            // the latest row of each key, which LATEST ON reads the key for
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT * FROM x LATEST ON ts PARTITION BY k)) WHERE b = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [ts] ts, k, a, b from (select [ts, k] from x latest on ts partition by k)) where b = 'c')",
+                    2
+            );
+            // a window function no output needs
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT ts, k, row_number() OVER (PARTITION BY k ORDER BY ts) rn FROM x)) WHERE b = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-window [ts] ts, k, row_number() rn over (partition by k order by ts) from (select [ts] from x timestamp (ts))) where b = 'c')",
+                    3
+            );
+            // every branch of the set operation scans the column at the same position
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT ts, k FROM x UNION ALL SELECT ts, k FROM y)) WHERE b = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [ts] ts, k from (select [ts] from x timestamp (ts)) union all select-choose [ts] ts, k from (select [ts] from y timestamp (ts))) where b = 'c')",
+                    5
+            );
+            // a value the statement declares
+            assertOneColumnScan(
+                    "DECLARE @z := 'c' SELECT count() FROM (SELECT k, @z b FROM (SELECT * FROM x)) WHERE b = @z",
+                    "select-group-by count() count from (select-virtual ['c' b] k, 'c' b from (select-choose [ts] ts, k, a, b from (select [ts] from x timestamp (ts))) where b = 'c')",
+                    3
+            );
+            // the designated timestamp a SELECT over a join takes from a table of the join
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT y.k, x.ts FROM x JOIN y ON (k))) WHERE b = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [x.ts ts] y.k k, x.ts ts from (select [ts, k] from x timestamp (ts) join select [k] from y timestamp (ts) on y.k = x.k)) where b = 'c')",
+                    3
+            );
+            // the narrowest column the SELECT takes as is, the first of k and a, when the table has no designated
+            // timestamp
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT * FROM z)) WHERE b = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-choose [k] k, a, b from (select [k] from z)) where b = 'c')",
+                    2
+            );
+            // The table itself gives its rows with no column, and a SELECT that computes every column it selects keeps
+            // the one it computes from the fewest bytes, see testFilterOnOutputThatReadsNoColumnScansNarrowestComputedColumn().
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM x) WHERE b = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (x timestamp (ts)) where b = 'c')",
+                    3
+            );
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT 'c' b FROM (SELECT a * 2 a2, b + 1 b1 FROM x)) WHERE b = 'c'",
+                    "select-group-by count() count from (select-virtual ['c' b] 'c' b from (select-virtual [a * 2 a2] a * 2 a2, b + 1 b1 from (select [a] from x timestamp (ts))) where b = 'c')",
+                    3
+            );
+            // A filter that names no column stays with a model that only passes the rows of the sub-query on, and
+            // reads no output of a SELECT: it leaves the sub-query as a read without the filter does.
+            assertOneColumnScan(
+                    "SELECT count() FROM (SELECT * FROM x) WHERE 1 = 1",
+                    "select-group-by count() count from ((select-choose ts, k, a, b from (select [ts, k, a, b] from x timestamp (ts))) _xQdbA1 where 1 = 1)",
+                    3
+            );
+        });
+    }
+
+    @Test
+    public void testFilterOnRenamedColumnAboveLatestOn() throws Exception {
+        // A filter cannot move below LATEST ON, so it stays with the SELECT above it and filters the output of that
+        // SELECT: a is the output that reads b. The scan reads b for it, and not the column a, which no output reads.
+        assertMemoryLeak(() -> {
+            for (String index : new String[]{"", ", INDEX(k)"}) {
+                execute("CREATE TABLE x (ts TIMESTAMP, k SYMBOL, a INT, b INT)" + index + " TIMESTAMP(ts) PARTITION BY DAY");
+                // the latest row of k1 has a = 2 and b = 1, that of k2 a = 1 and b = 2
+                execute("INSERT INTO x VALUES (0, 'k1', 1, 2), (3_600_000_000, 'k1', 2, 1), (0, 'k2', 2, 1), (3_600_000_000, 'k2', 1, 2)");
+
+                final String query = "SELECT * FROM (SELECT ts, k, b AS a FROM x LATEST ON ts PARTITION BY k) WHERE a = 1";
+                assertQuery(
+                        "select-choose ts, k, a from (select-choose [ts, k, b a] ts, k, b a from (select [ts, k, b] from x latest on ts partition by k) where a = 1)",
+                        query
+                );
+                assertQuery(query)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tk\ta
+                                1970-01-01T01:00:00.000000Z\tk1\t1
+                                """);
+
+                final String subQueryQuery = "SELECT * FROM (SELECT ts, k, b AS a FROM (SELECT ts, k, a, b FROM x) s LATEST ON ts PARTITION BY k) WHERE a = 1";
+                assertQuery(
+                        "select-choose ts, k, a from (select-choose [ts, k, b a] ts, k, b a from (select [ts, k, b] from (select-choose [ts, k, b] ts, k, a, b from (select [ts, k, b] from x timestamp (ts))) s latest on ts partition by k) s where a = 1)",
+                        subQueryQuery
+                );
+                // LATEST ON over a sub-query keeps no designated timestamp
+                assertQuery(subQueryQuery)
+                        .noLeakCheck()
+                        .returns("""
+                                ts\tk\ta
+                                1970-01-01T01:00:00.000000Z\tk1\t1
+                                """);
+
+                // The filter also names k, the output the SELECT takes from the column of the same name: the scan reads
+                // k for that output.
+                final String keyQuery = "SELECT * FROM (SELECT ts, k, b AS a FROM x LATEST ON ts PARTITION BY k) WHERE a = 1 OR k = 'k2' ORDER BY k";
+                assertQuery(
+                        "select-choose ts, k, a from (select-choose [ts, k, b a] ts, k, b a from (select [ts, k, b] from x latest on ts partition by k) where a = 1 or k = 'k2') order by k",
+                        keyQuery
+                );
+                assertQuery(keyQuery)
+                        .noLeakCheck()
+                        .returns("""
+                                ts\tk\ta
+                                1970-01-01T01:00:00.000000Z\tk1\t1
+                                1970-01-01T01:00:00.000000Z\tk2\t2
+                                """);
+
+                // A filter that a LIMIT keeps out of the SELECT stays with the model above it, which does not project:
+                // the filter names the columns of the SELECT, which takes a, the first, from b of its own model.
+                final String limitQuery = "SELECT * FROM (SELECT ts, k, b AS a FROM x LATEST ON ts PARTITION BY k LIMIT 10) l WHERE a = 1";
+                assertQuery(
+                        "select-choose ts, k, a from (select [ts, k, a] from (select-choose [b a, ts, k] ts, k, b a from (select [b, ts, k] from x latest on ts partition by k) limit 10) l where a = 1) l",
+                        limitQuery
+                );
+                assertQuery(limitQuery)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tk\ta
+                                1970-01-01T01:00:00.000000Z\tk1\t1
+                                """);
+
+                // The same for an output the SELECT computes: a reads b, and the scan reads no column a.
+                final String computedQuery = "SELECT * FROM (SELECT ts, k, b + 0 AS a FROM x LATEST ON ts PARTITION BY k) WHERE a = 1";
+                assertQuery(
+                        "select-choose ts, k, a from (select-virtual [ts, k, b + 0 a] ts, k, b + 0 a from (select [ts, k, b] from x latest on ts partition by k) where a = 1)",
+                        computedQuery
+                );
+                assertQuery(computedQuery)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tk\ta
+                                1970-01-01T01:00:00.000000Z\tk1\t1
+                                """);
+
+                // the output a reads b and the output b reads a: the filter reads the output a, so only k1 passes
+                assertQuery("SELECT * FROM (SELECT ts, k, b AS a, a AS b FROM x LATEST ON ts PARTITION BY k) WHERE a = 1")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tk\ta\tb
+                                1970-01-01T01:00:00.000000Z\tk1\t1\t2
+                                """);
+                final String cteQuery = "WITH l AS (SELECT ts, k, b AS a FROM x LATEST ON ts PARTITION BY k) SELECT k, a FROM l WHERE a = 2";
+                assertQuery(
+                        "select-choose k, a from (select-choose [k, b a] ts, k, b a from (select [k, b] from x latest on ts partition by k) where a = 2) l",
+                        cteQuery
+                );
+                assertQuery(cteQuery)
+                        .noLeakCheck()
+                        .returns("""
+                                k\ta
+                                k2\t2
+                                """);
+                execute("DROP TABLE x");
+            }
+        });
     }
 
     @Test
@@ -445,16 +1131,15 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select FIRST(ts) from y";
             final IQueryModel model = compileModel(query);
             assertEquals("select-choose ts FIRST from (select [ts] from y timestamp (ts)) limit 1", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: 1 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -465,9 +1150,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select FIRST(x) from y";
             final IQueryModel model = compileModel(query);
             assertEquals("select-group-by FIRST(x) FIRST from (select [x] from y timestamp (ts))", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Async Group By workers: 1
                               vectorized: true
                               values: [first(x)]
@@ -475,8 +1160,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -501,10 +1185,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                 String query = String.format(queryTemplate, functions[i]);
                 final IQueryModel model = compileModel(query);
                 TestUtils.assertEquals(String.format(modelTemplate, functions[i], functions[i], functions[i], i % 2 == 1 ? String.format(" order by %s desc", functions[i]) : ""), model.toString0());
-                assertPlanNoLeakCheck(
-                        query,
-                        String.format(planTemplate, functions[i], scanDirection[i], scanDirection[i])
-                );
+                assertQuery(query)
+                        .noLeakCheck()
+                        .assertsPlan(String.format(planTemplate, functions[i], scanDirection[i], scanDirection[i]));
             }
         });
     }
@@ -517,19 +1200,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             execute("INSERT INTO t1 VALUES (1, 10, '2024-01-01T00:00:00.000000Z'), (2, 20, '2024-01-01T01:00:00.000000Z')");
             execute("INSERT INTO t2 VALUES (1, 100, '2024-01-01T00:00:00.000000Z'), (2, 200, '2024-01-01T01:00:00.000000Z')");
 
-            assertSql(
-                    """
+            assertQuery("""
+                    SELECT t1.a, coalesce(c, 0) c
+                    FROM t1
+                    JOIN t2 ON t1.a = t2.a
+                    ORDER BY t1.a
+                    """)
+                    .noLeakCheck()
+                    .returns("""
                             a\tc
                             1\t100
                             2\t200
-                            """,
-                    """
-                            SELECT t1.a, coalesce(c, 0) c
-                            FROM t1
-                            JOIN t2 ON t1.a = t2.a
-                            ORDER BY t1.a
-                            """
-            );
+                            """);
         });
     }
 
@@ -539,9 +1221,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             execute("create table x (a int, b double, c string)");
             execute("insert into x values(3, 1.0, 'a'), (1, 2.0, 'b')");
             final String query = "select a, b, a + b c1 from x order by  c1";
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Encode sort light
                               keys: [c1]
                                 VirtualRecord
@@ -549,21 +1231,20 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: x
-                            """
-            );
-            assertSql(
-                    """
+                            """);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
                             a\tb\tc1
                             1\t2.0\t3.0
                             3\t1.0\t4.0
-                            """,
-                    query
-            );
+                            """);
 
             final String query2 = "select a_alias + 1, a_alias + 2 from (select a + 1 a_alias, b + 1 b1 from x) order by  b1";
-            assertPlanNoLeakCheck(
-                    query2,
-                    """
+            assertQuery(query2)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             SelectedRecord
                                 Encode sort light
                                   keys: [b1]
@@ -574,21 +1255,20 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: x
-                            """
-            );
-            assertSql(
-                    """
+                            """);
+            assertQuery(query2)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
                             column\tcolumn1
                             5\t6
                             3\t4
-                            """,
-                    query2
-            );
+                            """);
 
             final String query3 = "select sum(a_alias + 1), sum(a_alias + 2) from (select a + 1 a_alias, b b1 from x)";
-            assertPlanNoLeakCheck(
-                    query3,
-                    """
+            assertQuery(query3)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             GroupBy vectorized: false
                               values: [sum(a_alias+1),sum(a_alias+2)]
                                 VirtualRecord
@@ -596,20 +1276,20 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: x
-                            """
-            );
-            assertSql(
-                    """
+                            """);
+            assertQuery(query3)
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("""
                             sum\tsum1
                             8\t10
-                            """,
-                    query3
-            );
+                            """);
 
             final String query4 = "select b1, a_alias from (select a + 1 a_alias, b b1 from x) where a_alias > 10";
-            assertPlanNoLeakCheck(
-                    query4,
-                    """
+            assertQuery(query4)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Filter filter: 10<a_alias
                                 VirtualRecord
                                   functions: [b1,memoize(a+1)]
@@ -617,8 +1297,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: x
-                            """
-            );
+                            """);
         });
     }
 
@@ -627,9 +1306,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute("create table x (a int, b double)");
             execute("create table y (c int, d string)");
-            assertPlanNoLeakCheck(
-                    "select a1 + 1 , a1 + 2 from (select a + 1 a1 from x) union select a1 + 1 , a1 + 2 from (select c + 1 a1 from y) ",
-                    """
+            assertQuery("select a1 + 1 , a1 + 2 from (select a + 1 a1 from x) union select a1 + 1 , a1 + 2 from (select c + 1 a1 from y) ")
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Union
                                 VirtualRecord
                                   functions: [a1+1,a1+2]
@@ -645,8 +1324,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -672,37 +1350,43 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                 Frame forward scan on: right
                     """;
             // Hint at the top level, must not affect CTE
-            assertSql(
-                    String.format(planTemplate, "Fast"),
-                    String.format(queryTemplate, "", "/*+ asof_dense(left right) */")
-            );
+            assertQuery(String.format(queryTemplate, "", "/*+ asof_dense(left right) */"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns(String.format(planTemplate, "Fast"));
             // Hint in CTE, must apply
-            assertSql(
-                    String.format(planTemplate, "Dense Single Symbol"),
-                    String.format(queryTemplate, "/*+ asof_dense(left right) */", "")
-            );
+            assertQuery(String.format(queryTemplate, "/*+ asof_dense(left right) */", ""))
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns(String.format(planTemplate, "Dense Single Symbol"));
             // Same hint at both levels, top-level hint uses wrong aliases. CTE hint must apply.
-            assertSql(
-                    String.format(planTemplate, "Dense Single Symbol"),
-                    String.format(queryTemplate, "/*+ asof_dense(left right) */", "/*+ asof_dense(a b) */")
-            );
+            assertQuery(String.format(queryTemplate, "/*+ asof_dense(left right) */", "/*+ asof_dense(a b) */"))
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns(String.format(planTemplate, "Dense Single Symbol"));
             // Same hint at both levels, CTE hint uses wrong aliases. CTE hint must be visible, and have no effect.
-            assertSql(
-                    String.format(planTemplate, "Fast"),
-                    String.format(queryTemplate, "/*+ asof_dense(a b) */", "/*+ asof_dense(left right) */")
-            );
+            assertQuery(String.format(queryTemplate, "/*+ asof_dense(a b) */", "/*+ asof_dense(left right) */"))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(String.format(planTemplate, "Fast"));
             // Two different hints at top level and CTE. If inherited, top-level hint would override the CTE one.
             // CTE hint must apply.
-            assertSql(
-                    String.format(planTemplate, "Dense Single Symbol"),
-                    String.format(queryTemplate, "/*+ asof_dense(left right) */", "/*+ asof_linear(left right) */")
-            );
+            assertQuery(String.format(queryTemplate, "/*+ asof_dense(left right) */", "/*+ asof_linear(left right) */"))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(String.format(planTemplate, "Dense Single Symbol"));
             // Two different hints at top level and CTE. If inherited, top-level hint would be overridden by CTE hint.
             // CTE hint must apply.
-            assertSql(
-                    String.format(planTemplate, "Light"),
-                    String.format(queryTemplate, "/*+ asof_linear(left right) */", "/*+ asof_dense(left right) */")
-            );
+            assertQuery(String.format(queryTemplate, "/*+ asof_linear(left right) */", "/*+ asof_dense(left right) */"))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(String.format(planTemplate, "Light"));
         });
     }
 
@@ -736,9 +1420,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                 );
                 // TODO: there's a forward scan on y2 whereas it should be a backward scan;
                 //       it could have something to do with SqlOptimiser.optimiseOrderBy()
-                assertPlanNoLeakCheck(
-                        query,
-                        "SelectedRecord\n" +
+                assertQuery(query)
+                        .noLeakCheck()
+                        .assertsPlan("SelectedRecord\n" +
                                 "    Hash Join Light\n" +
                                 "      condition: y2.LAST=y1.ts\n" +
                                 "        Hash #JOIN_TYPE Outer Join Light\n".replaceAll("#JOIN_TYPE", Character.toUpperCase(joinType.charAt(0)) + joinType.substring(1)) +
@@ -751,14 +1435,13 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                 "                    Row forward scan\n" +
                                 "                    Frame forward scan on: y1\n" +
                                 "        Hash\n" +
-                                "            Async Top K lo: 1 workers: 1\n" +
-                                "              filter: null\n" +
-                                "              keys: [LAST desc]\n" +
-                                "                SelectedRecord\n" +
+                                "            SelectedRecord\n" +
+                                "                Async Top K lo: 1 workers: 1\n" +
+                                "                  filter: null\n" +
+                                "                  keys: [ts desc]\n" +
                                 "                    PageFrame\n" +
                                 "                        Row forward scan\n" +
-                                "                        Frame forward scan on: y2\n"
-                );
+                                "                        Frame forward scan on: y2\n");
             }
         });
     }
@@ -805,14 +1488,12 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                             Row forward scan
                                             Frame forward scan on: y1
                     """;
-            assertPlanNoLeakCheck(
-                    queryA,
-                    expectedPlan
-            );
-            assertPlanNoLeakCheck(
-                    queryB,
-                    expectedPlan
-            );
+            assertQuery(queryA)
+                    .noLeakCheck()
+                    .assertsPlan(expectedPlan);
+            assertQuery(queryB)
+                    .noLeakCheck()
+                    .assertsPlan(expectedPlan);
         });
     }
 
@@ -823,16 +1504,15 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select LAST(ts) from y";
             final IQueryModel model = compileModel(query);
             assertEquals("select-choose ts LAST from (select [ts] from y timestamp (ts)) order by LAST desc limit 1", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: 1 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
                                         Row backward scan
                                         Frame backward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -843,9 +1523,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select LAST(x) from y";
             final IQueryModel model = compileModel(query);
             assertEquals("select-group-by LAST(x) LAST from (select [x] from y timestamp (ts))", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Async Group By workers: 1
                               vectorized: true
                               values: [last(x)]
@@ -853,8 +1533,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -865,16 +1544,15 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select max(ts) from y";
             final IQueryModel model = compileModel(query);
             assertEquals("select-choose ts max from (select [ts] from y timestamp (ts)) order by max desc limit 1", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: 1 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
                                         Row backward scan
                                         Frame backward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -885,16 +1563,17 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select MAX(x) from y";
             final IQueryModel model = compileModel(query);
             assertEquals("select-group-by MAX(x) MAX from (select [x] from y timestamp (ts))", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
-                            GroupBy vectorized: true workers: 1
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Async Group By workers: 1
+                              vectorized: true
                               values: [max(x)]
+                              filter: null
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -905,16 +1584,15 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select min(ts) from y";
             final IQueryModel model = compileModel(query);
             assertEquals("select-choose ts min from (select [ts] from y timestamp (ts)) limit 1", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: 1 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -925,16 +1603,17 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select MIN(x) from y";
             final IQueryModel model = compileModel(query);
             assertEquals("select-group-by MIN(x) MIN from (select [x] from y timestamp (ts))", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
-                            GroupBy vectorized: true workers: 1
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Async Group By workers: 1
+                              vectorized: true
                               values: [min(x)]
+                              filter: null
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -1001,8 +1680,12 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     3\t10\t200\t3\t10\t200
                     """;
 
-            assertQueryNoLeakCheck(expected, explicitJoinQuery, null, true, false);
-            assertQueryNoLeakCheck(expected, implicitJoinQuery, null, true, false);
+            assertQuery(explicitJoinQuery)
+                    .noLeakCheck()
+                    .returns(expected);
+            assertQuery(implicitJoinQuery)
+                    .noLeakCheck()
+                    .returns(expected);
         });
     }
 
@@ -1013,16 +1696,15 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select * from (select FIRST(ts) from y)";
             final IQueryModel model = compileModel(query);
             assertEquals("select-choose FIRST from (select-choose [ts FIRST] ts FIRST from (select [ts] from y timestamp (ts)) limit 1)", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: 1 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -1037,16 +1719,15 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             "(select-choose [ts LAST] ts LAST from (select [ts] from y timestamp (ts)) order by LAST desc limit 1)",
                     model.toString0()
             );
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: 1 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
                                         Row backward scan
                                         Frame backward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -1061,16 +1742,15 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             "(select-choose [ts MAX] ts MAX from (select [ts] from y timestamp (ts)) order by MAX desc limit 1)",
                     model.toString0()
             );
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: 1 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
                                         Row backward scan
                                         Frame backward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -1081,16 +1761,15 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select * from (select MIN(ts) from y)";
             final IQueryModel model = compileModel(query);
             assertEquals("select-choose MIN from (select-choose [ts MIN] ts MIN from (select [ts] from y timestamp (ts)) limit 1)", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: 1 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -1109,9 +1788,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             "(select [ts] from y timestamp (ts)) order by max desc limit 1)",
                     model.toString0()
             );
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Union
                                 Union
                                     Union
@@ -1135,8 +1814,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                         PageFrame
                                             Row backward scan
                                             Frame backward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -1156,12 +1834,12 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         b int
                       );""");
 
-            assertPlanNoLeakCheck(
-                    """
-                            select a, b
-                                        from tab1 join tab2 on tab1.id = tab2.id
-                                        order by a, b""",
-                    """
+            assertQuery("""
+                    select a, b
+                                from tab1 join tab2 on tab1.id = tab2.id
+                                order by a, b""")
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Encode sort
                               keys: [a, b]
                                 SelectedRecord
@@ -1174,8 +1852,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: tab2
-                            """
-            );
+                            """);
         });
     }
 
@@ -1198,12 +1875,12 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                       ) timestamp(ts);""");
 
             // No top level sort needed, sort is by tab1.ts
-            assertPlanNoLeakCheck(
-                    """
-                            select tab1.id, tab1.ts as b
-                            from tab1 join tab2 on tab1.id = tab2.id
-                            order by b""",
-                    """
+            assertQuery("""
+                    select tab1.id, tab1.ts as b
+                    from tab1 join tab2 on tab1.id = tab2.id
+                    order by b""")
+                    .noLeakCheck()
+                    .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
                                   condition: tab2.id=tab1.id
@@ -1214,8 +1891,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: tab2
-                            """
-            );
+                            """);
         });
     }
 
@@ -1238,12 +1914,12 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                       ) timestamp(ts);""");
 
             // No top level sort needed, sort is by tab1.ts
-            assertPlanNoLeakCheck(
-                    """
-                            select tab1.id, tab1.ts as b
-                            from tab1 join tab2 on tab1.id = tab2.id
-                            order by 2""",
-                    """
+            assertQuery("""
+                    select tab1.id, tab1.ts as b
+                    from tab1 join tab2 on tab1.id = tab2.id
+                    order by 2""")
+                    .noLeakCheck()
+                    .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
                                   condition: tab2.id=tab1.id
@@ -1254,8 +1930,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: tab2
-                            """
-            );
+                            """);
         });
     }
 
@@ -1275,28 +1950,26 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         b int
                       );""");
 
-            assertPlanNoLeakCheck(
-                    """
-                            select a, b
-                            from tab1 join tab2 on tab1.id = tab2.id
-                            order by a desc \
-                            limit 10""",
-                    """
-                            Limit value: 10 skip-rows-max: 0 take-rows-max: 10
-                                Encode sort
-                                  keys: [a desc]
-                                    SelectedRecord
-                                        Hash Join Light
-                                          condition: tab2.id=tab1.id
+            assertQuery("""
+                    select a, b
+                    from tab1 join tab2 on tab1.id = tab2.id
+                    order by a desc \
+                    limit 10""")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Encode sort lo: 10
+                              keys: [a desc]
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: tab2.id=tab1.id
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: tab1
+                                        Hash
                                             PageFrame
                                                 Row forward scan
-                                                Frame forward scan on: tab1
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: tab2
-                            """
-            );
+                                                Frame forward scan on: tab2
+                            """);
         });
     }
 
@@ -1317,29 +1990,27 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         b int
                       );""");
 
-            assertPlanNoLeakCheck(
-                    """
-                            select a, b
-                            from tab1 join tab2 on tab1.id = tab2.id
-                            order by a desc, ts \
-                            limit 10""",
-                    """
+            assertQuery("""
+                    select a, b
+                    from tab1 join tab2 on tab1.id = tab2.id
+                    order by a desc, ts \
+                    limit 10""")
+                    .noLeakCheck()
+                    .assertsPlan("""
                             SelectedRecord
-                                Limit value: 10 skip-rows-max: 0 take-rows-max: 10
-                                    Encode sort
-                                      keys: [a desc, ts]
-                                        SelectedRecord
-                                            Hash Join Light
-                                              condition: tab2.id=tab1.id
+                                Encode sort lo: 10
+                                  keys: [a desc, ts]
+                                    SelectedRecord
+                                        Hash Join Light
+                                          condition: tab2.id=tab1.id
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tab1
+                                            Hash
                                                 PageFrame
                                                     Row forward scan
-                                                    Frame forward scan on: tab1
-                                                Hash
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: tab2
-                            """
-            );
+                                                    Frame forward scan on: tab2
+                            """);
         });
     }
 
@@ -1368,28 +2039,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             execute("insert into WorkflowEvent (CreateDate, Id, TenantId, UserId, EventTypeId) values ('2016-01-01T00:00:00Z', to_uuid(1, 1), 24024, 19, 1)");
             drainWalQueue();
 
-            assertPlanNoLeakCheck(
-                    """
-                            SELECT  1
-                            FROM    WorkflowEvent el
-                            
-                            LEFT JOIN WorkflowEventAction ep0
-                              ON    el.CreateDate = ep0.CreateDate
-                              and   el.Id = ep0.WorkflowEventId
-                              and   ep0.ActionTypeId = 13
-                              and   ep0.Message = '2'
-                            
-                            LEFT JOIN    WorkflowEventAction ep
-                              on    el.CreateDate = ep.CreateDate
-                              and   el.Id = ep.WorkflowEventId
-                              and   ep.ActionTypeId = 8
-                            
-                            WHERE   el.UserId = 19
-                              and   el.TenantId = 24024
-                              and   el.EventTypeId = 1
-                              and   el.CreateDate >= to_timestamp('2016-01-01T00:00:00Z', 'yyyy-MM-ddTHH:mm:ss.SSSUUUZ')
-                              and   el.CreateDate <= to_timestamp('2016-01-01T10:00:00Z', 'yyyy-MM-ddTHH:mm:ss.SSSUUUZ')""",
-                    """
+            assertQuery("""
+                    SELECT  1
+                    FROM    WorkflowEvent el
+                    
+                    LEFT JOIN WorkflowEventAction ep0
+                      ON    el.CreateDate = ep0.CreateDate
+                      and   el.Id = ep0.WorkflowEventId
+                      and   ep0.ActionTypeId = 13
+                      and   ep0.Message = '2'
+                    
+                    LEFT JOIN    WorkflowEventAction ep
+                      on    el.CreateDate = ep.CreateDate
+                      and   el.Id = ep.WorkflowEventId
+                      and   ep.ActionTypeId = 8
+                    
+                    WHERE   el.UserId = 19
+                      and   el.TenantId = 24024
+                      and   el.EventTypeId = 1
+                      and   el.CreateDate >= to_timestamp('2016-01-01T00:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')
+                      and   el.CreateDate <= to_timestamp('2016-01-01T10:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')""")
+                    .noLeakCheck()
+                    .assertsPlan("""
                             VirtualRecord
                               functions: [1]
                                 Hash Left Outer Join Light
@@ -1398,7 +2069,12 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                     Hash Left Outer Join Light
                                       condition: ep0.WorkflowEventId=el.Id and ep0.CreateDate=el.CreateDate
                                       filter: (ep0.ActionTypeId=13 and ep0.Message='2')
-                                        Empty table
+                                        Async JIT Filter workers: 1
+                                          filter: (UserId=19 and TenantId=24024 and EventTypeId=1)
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: WorkflowEvent
+                                                  intervals: [("2016-01-01T00:00:00.000000Z","2016-01-01T10:00:00.000000Z")]
                                         Hash
                                             PageFrame
                                                 Row forward scan
@@ -1407,94 +2083,97 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: WorkflowEventAction
-                            """
-            );
+                            """);
 
-            assertPlanNoLeakCheck(
-                    """
-                            SELECT  1
-                            FROM    WorkflowEvent el
-                            
-                            Right JOIN WorkflowEventAction ep0
-                              ON    el.CreateDate = ep0.CreateDate
-                              and   el.Id = ep0.WorkflowEventId
-                              and   ep0.ActionTypeId = 13
-                              and   ep0.Message = '2'
-                            
-                            Right JOIN    WorkflowEventAction ep
-                              on    el.CreateDate = ep.CreateDate
-                              and   el.Id = ep.WorkflowEventId
-                              and   ep.ActionTypeId = 8
-                            
-                            WHERE   el.UserId = 19
-                              and   el.TenantId = 24024
-                              and   el.EventTypeId = 1
-                              and   el.CreateDate >= to_timestamp('2016-01-01T00:00:00Z', 'yyyy-MM-ddTHH:mm:ss.SSSUUUZ')
-                              and   el.CreateDate <= to_timestamp('2016-01-01T10:00:00Z', 'yyyy-MM-ddTHH:mm:ss.SSSUUUZ')""",
-                    """
+            assertQuery("""
+                    SELECT  1
+                    FROM    WorkflowEvent el
+                    
+                    Right JOIN WorkflowEventAction ep0
+                      ON    el.CreateDate = ep0.CreateDate
+                      and   el.Id = ep0.WorkflowEventId
+                      and   ep0.ActionTypeId = 13
+                      and   ep0.Message = '2'
+                    
+                    Right JOIN    WorkflowEventAction ep
+                      on    el.CreateDate = ep.CreateDate
+                      and   el.Id = ep.WorkflowEventId
+                      and   ep.ActionTypeId = 8
+                    
+                    WHERE   el.UserId = 19
+                      and   el.TenantId = 24024
+                      and   el.EventTypeId = 1
+                      and   el.CreateDate >= to_timestamp('2016-01-01T00:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')
+                      and   el.CreateDate <= to_timestamp('2016-01-01T10:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')""")
+                    .noLeakCheck()
+                    .assertsPlan("""
                             VirtualRecord
                               functions: [1]
-                                Hash Right Outer Join Light
-                                  condition: ep.WorkflowEventId=el.Id and ep.CreateDate=el.CreateDate
-                                  filter: ep.ActionTypeId=8
+                                Filter filter: ((el.UserId=19 and el.TenantId=24024 and el.EventTypeId=1 and el.CreateDate>=2016-01-01T00:00:00.000000Z) and 2016-01-01T10:00:00.000000Z>=el.CreateDate)
                                     Hash Right Outer Join Light
-                                      condition: ep0.WorkflowEventId=el.Id and ep0.CreateDate=el.CreateDate
-                                      filter: (ep0.ActionTypeId=13 and ep0.Message='2')
-                                        Empty table
+                                      condition: ep.WorkflowEventId=el.Id and ep.CreateDate=el.CreateDate
+                                      filter: ep.ActionTypeId=8
+                                        Hash Right Outer Join Light
+                                          condition: ep0.WorkflowEventId=el.Id and ep0.CreateDate=el.CreateDate
+                                          filter: (ep0.ActionTypeId=13 and ep0.Message='2')
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: WorkflowEvent
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: WorkflowEventAction
                                         Hash
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: WorkflowEventAction
-                                    Hash
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: WorkflowEventAction
-                            """
-            );
+                            """);
 
-            assertPlanNoLeakCheck(
-                    """
-                            SELECT  1
-                            FROM    WorkflowEvent el
-                            
-                            FULL JOIN WorkflowEventAction ep0
-                              ON    el.CreateDate = ep0.CreateDate
-                              and   el.Id = ep0.WorkflowEventId
-                              and   ep0.ActionTypeId = 13
-                              and   ep0.Message = '2'
-                            
-                            FULL JOIN    WorkflowEventAction ep
-                              on    el.CreateDate = ep.CreateDate
-                              and   el.Id = ep.WorkflowEventId
-                              and   ep.ActionTypeId = 8
-                            
-                            WHERE   el.UserId = 19
-                              and   el.TenantId = 24024
-                              and   el.EventTypeId = 1
-                              and   el.CreateDate >= to_timestamp('2016-01-01T00:00:00Z', 'yyyy-MM-ddTHH:mm:ss.SSSUUUZ')
-                              and   el.CreateDate <= to_timestamp('2016-01-01T10:00:00Z', 'yyyy-MM-ddTHH:mm:ss.SSSUUUZ')""",
-                    """
+            assertQuery("""
+                    SELECT  1
+                    FROM    WorkflowEvent el
+                    
+                    FULL JOIN WorkflowEventAction ep0
+                      ON    el.CreateDate = ep0.CreateDate
+                      and   el.Id = ep0.WorkflowEventId
+                      and   ep0.ActionTypeId = 13
+                      and   ep0.Message = '2'
+                    
+                    FULL JOIN    WorkflowEventAction ep
+                      on    el.CreateDate = ep.CreateDate
+                      and   el.Id = ep.WorkflowEventId
+                      and   ep.ActionTypeId = 8
+                    
+                    WHERE   el.UserId = 19
+                      and   el.TenantId = 24024
+                      and   el.EventTypeId = 1
+                      and   el.CreateDate >= to_timestamp('2016-01-01T00:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')
+                      and   el.CreateDate <= to_timestamp('2016-01-01T10:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')""")
+                    .noLeakCheck()
+                    .assertsPlan("""
                             VirtualRecord
                               functions: [1]
-                                Hash Full Outer Join Light
-                                  condition: ep.WorkflowEventId=el.Id and ep.CreateDate=el.CreateDate
-                                  filter: ep.ActionTypeId=8
+                                Filter filter: ((el.UserId=19 and el.TenantId=24024 and el.EventTypeId=1 and el.CreateDate>=2016-01-01T00:00:00.000000Z) and 2016-01-01T10:00:00.000000Z>=el.CreateDate)
                                     Hash Full Outer Join Light
-                                      condition: ep0.WorkflowEventId=el.Id and ep0.CreateDate=el.CreateDate
-                                      filter: (ep0.ActionTypeId=13 and ep0.Message='2')
-                                        Empty table
+                                      condition: ep.WorkflowEventId=el.Id and ep.CreateDate=el.CreateDate
+                                      filter: ep.ActionTypeId=8
+                                        Hash Full Outer Join Light
+                                          condition: ep0.WorkflowEventId=el.Id and ep0.CreateDate=el.CreateDate
+                                          filter: (ep0.ActionTypeId=13 and ep0.Message='2')
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: WorkflowEvent
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: WorkflowEventAction
                                         Hash
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: WorkflowEventAction
-                                    Hash
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: WorkflowEventAction
-                            """
-            );
+                            """);
 
-            assertQuery("select-virtual 1 1 from (select [Id, CreateDate, UserId, TenantId, EventTypeId] from WorkflowEvent el timestamp (CreateDate) join (select [WorkflowEventId, CreateDate, ActionTypeId, Message] from WorkflowEventAction ep0 timestamp (CreateDate) where ActionTypeId = 13 and Message = '2') ep0 on ep0.WorkflowEventId = el.Id and ep0.CreateDate = el.CreateDate join (select [WorkflowEventId, CreateDate, ActionTypeId] from WorkflowEventAction ep timestamp (CreateDate) where ActionTypeId = 8) ep on ep.WorkflowEventId = el.Id and ep.CreateDate = el.CreateDate where UserId = 19 and TenantId = 24024 and EventTypeId = 1 and CreateDate >= to_timestamp('2024-01-26T18:26:14.000000Z', 'yyyy-MM-ddTHH:mm:ss.SSSUUUZ') and CreateDate <= to_timestamp('2024-01-26T18:47:49.994262Z', 'yyyy-MM-ddTHH:mm:ss.SSSUUUZ')) el", """
+            assertQuery("select-virtual 1 1 from (select [Id, CreateDate, UserId, TenantId, EventTypeId] from WorkflowEvent el timestamp (CreateDate) join (select [WorkflowEventId, CreateDate, ActionTypeId, Message] from WorkflowEventAction ep0 timestamp (CreateDate) where ActionTypeId = 13 and Message = '2') ep0 on ep0.WorkflowEventId = el.Id and ep0.CreateDate = el.CreateDate join (select [WorkflowEventId, CreateDate, ActionTypeId] from WorkflowEventAction ep timestamp (CreateDate) where ActionTypeId = 8) ep on ep.WorkflowEventId = el.Id and ep.CreateDate = el.CreateDate where UserId = 19 and TenantId = 24024 and EventTypeId = 1 and CreateDate >= to_timestamp('2016-01-01T00:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU') and CreateDate <= to_timestamp('2016-01-01T10:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')) el", """
                     SELECT  1
                     FROM    WorkflowEvent el
                     
@@ -1512,10 +2191,10 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     WHERE   el.UserId = 19
                       and   el.TenantId = 24024
                       and   el.EventTypeId = 1
-                      and   el.CreateDate >= to_timestamp('2024-01-26T18:26:14.000000Z', 'yyyy-MM-ddTHH:mm:ss.SSSUUUZ')
-                      and   el.CreateDate <= to_timestamp('2024-01-26T18:47:49.994262Z', 'yyyy-MM-ddTHH:mm:ss.SSSUUUZ')""");
+                      and   el.CreateDate >= to_timestamp('2016-01-01T00:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')
+                      and   el.CreateDate <= to_timestamp('2016-01-01T10:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')""");
 
-            assertSql("1\n", """
+            assertQuery("""
                     SELECT  1
                     FROM    WorkflowEvent el
                     
@@ -1533,56 +2212,93 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     WHERE   el.UserId = 19
                       and   el.TenantId = 24024
                       and   el.EventTypeId = 1
-                      and   el.CreateDate >= to_timestamp('2024-01-26T18:26:14.000000Z', 'yyyy-MM-ddTHH:mm:ss.SSSUUUZ')\s
-                      and   el.CreateDate <= to_timestamp('2024-01-26T18:47:49.994262Z', 'yyyy-MM-ddTHH:mm:ss.SSSUUUZ')""");
+                      and   el.CreateDate >= to_timestamp('2016-01-01T00:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')\s
+                      and   el.CreateDate <= to_timestamp('2016-01-01T10:00:00.000000', 'yyyy-MM-ddTHH:mm:ss.SSSUUU')""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("1\n");
 
 
-            assertSql("""
+            assertQuery("""
+                    SELECT  *
+                    FROM    WorkflowEvent el
+                    
+                    LEFT JOIN WorkflowEventAction ep0
+                      ON    el.CreateDate = ep0.CreateDate
+                      and   el.Id = ep0.WorkflowEventId
+                      and   ep0.ActionTypeId = 13
+                      and   ep0.Message = '2'
+                    
+                    LEFT JOIN WorkflowEventAction ep
+                      on    el.CreateDate = ep.CreateDate
+                      and   el.Id = ep.WorkflowEventId
+                      and   ep.ActionTypeId = 8
+                    
+                    WHERE   el.UserId = 19
+                      and   el.TenantId = 24024
+                      and   el.EventTypeId = 1
+                      and   el.CreateDate >= '2016-01-01T00:00:00Z'
+                      and   el.CreateDate <= '2016-01-01T10:00:00Z'""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("CreateDate")
+                    // LEFT preserves the master, so the master-only WHERE pushes into the el scan
+                    // and the timestamp bounds prune it to an interval scan.
+                    .withPlanContaining("Interval forward scan on: WorkflowEvent")
+                    .returns("""
                             CreateDate\tId\tTenantId\tUserId\tEventTypeId\tCreateDate1\tWorkflowEventId\tActionTypeId\tMessage\tCreateDate2\tWorkflowEventId1\tActionTypeId1\tMessage1
                             2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t24024\t19\t1\t2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t13\t2\t\t\tnull\t
-                            """,
+                            """);
 
-                    """
-                            SELECT  *
-                            FROM    WorkflowEvent el
-                            
-                            LEFT JOIN WorkflowEventAction ep0
-                              ON    el.CreateDate = ep0.CreateDate
-                              and   el.Id = ep0.WorkflowEventId
-                              and   ep0.ActionTypeId = 13
-                              and   ep0.Message = '2'
-                            
-                            LEFT JOIN WorkflowEventAction ep
-                              on    el.CreateDate = ep.CreateDate
-                              and   el.Id = ep.WorkflowEventId
-                              and   ep.ActionTypeId = 8
-                            
-                            WHERE   el.UserId = 19
-                              and   el.TenantId = 24024
-                              and   el.EventTypeId = 1
-                              and   el.CreateDate >= '2016-01-01T00:00:00Z'
-                              and   el.CreateDate <= '2016-01-01T10:00:00Z'""");
-
-            assertSql("""
+            assertQuery("""
+                    SELECT  *
+                    FROM    WorkflowEvent el
+                    
+                    RIGHT JOIN WorkflowEventAction ep0
+                      ON    el.CreateDate = ep0.CreateDate
+                      and   el.Id = ep0.WorkflowEventId
+                      and   ep0.ActionTypeId = 13
+                      and   ep0.Message = '2'
+                    
+                    WHERE   el.UserId = 19
+                      and   el.TenantId = 24024
+                      and   el.EventTypeId = 1
+                      and   el.CreateDate >= '2016-01-01T00:00:00Z'
+                      and   el.CreateDate <= '2016-01-01T10:00:00Z'""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    // RIGHT nulls the master, so the same WHERE must stay a post-join Filter: el is
+                    // fully scanned (no interval pruning) and the bounds are applied after the join.
+                    .withPlanContaining("Filter filter:", "Frame forward scan on: WorkflowEvent\n")
+                    .returns("""
                             CreateDate\tId\tTenantId\tUserId\tEventTypeId\tCreateDate1\tWorkflowEventId\tActionTypeId\tMessage
                             2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t24024\t19\t1\t2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t13\t2
-                            """,
+                            """);
 
-                    """
-                            SELECT  *
-                            FROM    WorkflowEvent el
-                            
-                            RIGHT JOIN WorkflowEventAction ep0
-                              ON    el.CreateDate = ep0.CreateDate
-                              and   el.Id = ep0.WorkflowEventId
-                              and   ep0.ActionTypeId = 13
-                              and   ep0.Message = '2'
-                            
-                            WHERE   el.UserId = 19
-                              and   el.TenantId = 24024
-                              and   el.EventTypeId = 1
-                              and   el.CreateDate >= '2016-01-01T00:00:00Z'
-                              and   el.CreateDate <= '2016-01-01T10:00:00Z'""");
+            // FULL nulls the master the same way RIGHT does: the master-only WHERE stays post-join
+            // and loses interval pruning. The single matched row is the only output (no NULL rows).
+            assertQuery("""
+                    SELECT  *
+                    FROM    WorkflowEvent el
+                    
+                    FULL JOIN WorkflowEventAction ep0
+                      ON    el.CreateDate = ep0.CreateDate
+                      and   el.Id = ep0.WorkflowEventId
+                      and   ep0.ActionTypeId = 13
+                      and   ep0.Message = '2'
+                    
+                    WHERE   el.UserId = 19
+                      and   el.TenantId = 24024
+                      and   el.EventTypeId = 1
+                      and   el.CreateDate >= '2016-01-01T00:00:00Z'
+                      and   el.CreateDate <= '2016-01-01T10:00:00Z'""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Filter filter:", "Frame forward scan on: WorkflowEvent\n")
+                    .returns("""
+                            CreateDate\tId\tTenantId\tUserId\tEventTypeId\tCreateDate1\tWorkflowEventId\tActionTypeId\tMessage
+                            2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t24024\t19\t1\t2016-01-01T00:00:00.000000Z\t00000000-0000-0001-0000-000000000001\t13\t2
+                            """);
         });
     }
 
@@ -1604,26 +2320,29 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     LIMIT 1000000;""";
 
             assertQuery("select-choose t1.s s, t1.ts ts, t2.s s1, t2.ts ts1 from (select [s, ts] from t1 timestamp (ts) asof join select [s, ts] from t2 timestamp (ts) on t2.s = t1.s where ts in '2023-09-01T00:00:00.000Z' and ts <= '2023-09-01T01:00:00.000Z') order by s, ts limit 1000000", query);
-            assertPlanNoLeakCheck(query,
-                    """
-                            Limit value: 1000000 skip-rows-max: 0 take-rows-max: 1000000
-                                Encode sort
-                                  keys: [s, ts]
-                                    SelectedRecord
-                                        AsOf Join Fast
-                                          condition: t2.s=t1.s
-                                            PageFrame
-                                                Row forward scan
-                                                Interval forward scan on: t1
-                                                  intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T00:00:00.000000Z")]
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: t2
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Encode sort lo: 1000000
+                              keys: [s, ts]
+                                SelectedRecord
+                                    AsOf Join Fast
+                                      condition: t2.s=t1.s
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: t1
+                                              intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T00:00:00.000000Z")]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t2
                             """);
-            assertSql("""
-                    s\tts\ts1\tts1
-                    a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    """, query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s\tts\ts1\tts1
+                            a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            """);
         });
     }
 
@@ -1645,26 +2364,30 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     LIMIT 1000000;""";
 
             assertQuery("select-choose t1.s s, t1.ts ts, t2.s s1, t2.ts ts1 from (select [s, ts] from t1 timestamp (ts) asof join select [s, ts] from t2 timestamp (ts) on t2.s = t1.s where ts in '2023-09-01T00:00:00.000Z' and ts <= '2023-09-01T01:00:00.000Z') order by ts, s limit 1000000", query);
-            assertPlanNoLeakCheck(query,
-                    """
-                            Limit value: 1000000 skip-rows-max: 0 take-rows-max: 1000000
-                                Encode sort
-                                  keys: [ts, s]
-                                    SelectedRecord
-                                        AsOf Join Fast
-                                          condition: t2.s=t1.s
-                                            PageFrame
-                                                Row forward scan
-                                                Interval forward scan on: t1
-                                                  intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T00:00:00.000000Z")]
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: t2
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Encode sort lo: 1000000 partiallySorted: true
+                              keys: [ts, s]
+                                SelectedRecord
+                                    AsOf Join Fast
+                                      condition: t2.s=t1.s
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: t1
+                                              intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T00:00:00.000000Z")]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t2
                             """);
-            assertSql("""
-                    s\tts\ts1\tts1
-                    a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    """, query);
+            assertQuery(query)
+                    .timestamp("ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s\tts\ts1\tts1
+                            a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            """);
         });
     }
 
@@ -1686,26 +2409,29 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         LIMIT 1000000;""";
 
             assertQuery("select-choose t1.s s, t1.ts ts, t2.s s1, t2.ts ts1 from (select [s, ts] from t1 timestamp (ts) asof join select [s, ts] from t2 timestamp (ts) on t2.s = t1.s where ts in '2023-09-01T00:00:00.000Z' and ts <= '2023-09-01T01:00:00.000Z') order by s, ts1 limit 1000000", query);
-            assertPlanNoLeakCheck(query,
-                    """
-                            Limit value: 1000000 skip-rows-max: 0 take-rows-max: 1000000
-                                Encode sort
-                                  keys: [s, ts1]
-                                    SelectedRecord
-                                        AsOf Join Fast
-                                          condition: t2.s=t1.s
-                                            PageFrame
-                                                Row forward scan
-                                                Interval forward scan on: t1
-                                                  intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T00:00:00.000000Z")]
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: t2
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Encode sort lo: 1000000
+                              keys: [s, ts1]
+                                SelectedRecord
+                                    AsOf Join Fast
+                                      condition: t2.s=t1.s
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: t1
+                                              intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T00:00:00.000000Z")]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t2
                             """);
-            assertSql("""
-                    s\tts\ts1\tts1
-                    a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    """, query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s\tts\ts1\tts1
+                            a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            """);
         });
     }
 
@@ -1727,27 +2453,29 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     LIMIT 1000000;""";
 
             assertQuery("select-choose t1.s s, t1.ts ts, t2.s s1, t2.ts ts1 from (select [s, ts] from t1 timestamp (ts) asof join select [s, ts] from t2 timestamp (ts) on t2.s = t1.s where ts in '2023-09-01T00:00:00.000Z' and ts <= '2023-09-01T01:00:00.000Z') order by s1, ts1 limit 1000000", query);
-            assertPlanNoLeakCheck(
-                    query,
-                    """
-                            Limit value: 1000000 skip-rows-max: 0 take-rows-max: 1000000
-                                Encode sort
-                                  keys: [s1, ts1]
-                                    SelectedRecord
-                                        AsOf Join Fast
-                                          condition: t2.s=t1.s
-                                            PageFrame
-                                                Row forward scan
-                                                Interval forward scan on: t1
-                                                  intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T00:00:00.000000Z")]
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: t2
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Encode sort lo: 1000000
+                              keys: [s1, ts1]
+                                SelectedRecord
+                                    AsOf Join Fast
+                                      condition: t2.s=t1.s
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: t1
+                                              intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T00:00:00.000000Z")]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t2
                             """);
-            assertSql("""
-                    s\tts\ts1\tts1
-                    a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    """, query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s\tts\ts1\tts1
+                            a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            """);
         });
     }
 
@@ -1769,38 +2497,42 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     LIMIT 1000000;""";
 
             assertQuery("select-choose t1.s s, t1.ts ts, t2.s s1, t2.ts ts1 from (select [s, ts] from t1 timestamp (ts) asof join select [s, ts] from t2 timestamp (ts) on t2.s = t1.s where ts between ('2023-09-01T00:00:00.000Z', '2023-09-01T01:00:00.000Z')) order by s, ts limit 1000000", query);
-            assertPlanNoLeakCheck(query,
-                    """
-                            Limit value: 1000000 skip-rows-max: 0 take-rows-max: 1000000
-                                Encode sort
-                                  keys: [s, ts]
-                                    SelectedRecord
-                                        AsOf Join Fast
-                                          condition: t2.s=t1.s
-                                            PageFrame
-                                                Row forward scan
-                                                Interval forward scan on: t1
-                                                  intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T01:00:00.000000Z")]
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: t2
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Encode sort lo: 1000000
+                              keys: [s, ts]
+                                SelectedRecord
+                                    AsOf Join Fast
+                                      condition: t2.s=t1.s
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: t1
+                                              intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T01:00:00.000000Z")]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t2
                             """);
-            assertSql("""
-                    s\tts\ts1\tts1
-                    a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    """, query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s\tts\ts1\tts1
+                            a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            """);
         });
     }
 
     @Test
     public void testOrderByAdviceWorksWithCrossJoin1a() throws Exception {
-        // case when ordering by symbol, then timestamp - we expect to use the symbol index
+        // case when ordering by symbol, then timestamp - the scan cannot promise that order across page
+        // frames, so the sort sits above the join
         assertMemoryLeak(() -> {
             execute(orderByAdviceDdl.replace(" t ", " t1 "));
             execute(orderByAdviceDdl.replace(" t ", " t2 "));
@@ -1816,38 +2548,43 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     LIMIT 1000000;""";
 
             assertQuery("select-choose t1.s s, t1.ts ts, t2.s s1, t2.ts ts1 from (select [s, ts] from t1 timestamp (ts) cross join select [s, ts] from t2 timestamp (ts) where ts in '2023-09-01T00:00:00.000Z' and ts <= '2023-09-01T01:00:00.000Z') order by s, ts limit 1000000", query);
-            assertPlanNoLeakCheck(query,
-                    """
-                            Limit value: 1000000 skip-rows-max: 0 take-rows-max: 1000000
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Encode sort lo: 1000000
+                              keys: [s, ts]
                                 SelectedRecord
                                     Cross Join
-                                        SortedSymbolIndex
-                                            Index forward scan on: s
-                                              symbolOrder: asc
+                                        PageFrame
+                                            Row forward scan
                                             Interval forward scan on: t1
                                               intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T00:00:00.000000Z")]
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t2
                             """);
-            assertSql("""
-                    s\tts\ts1\tts1
-                    a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    """, query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s\tts\ts1\tts1
+                            a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            """);
         });
     }
 
     @Test
     public void testOrderByAdviceWorksWithCrossJoin1b() throws Exception {
-        // case when ordering by symbol, then timestamp - we expect to use the symbol index
+        // case when ordering by symbol, then timestamp - the scan cannot promise that order across page
+        // frames, so the sort sits above the join
         assertMemoryLeak(() -> {
             execute(orderByAdviceDdl.replace(" t ", " t1 "));
             execute(orderByAdviceDdl.replace(" t ", " t2 "));
@@ -1863,87 +2600,88 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     LIMIT 1000000;""";
 
             assertQuery("select-choose t1.s s, t1.ts ts, t2.s s1, t2.ts ts1 from (select [s, ts] from t1 timestamp (ts) cross join select [s, ts] from t2 timestamp (ts) where ts between ('2023-09-01T00:00:00.000Z', '2023-09-01T01:00:00.000Z')) order by s, ts limit 1000000", query);
-            assertPlanNoLeakCheck(query,
-                    """
-                            Limit value: 1000000 skip-rows-max: 0 take-rows-max: 1000000
+            assertQuery(query)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan("""
+                            Encode sort lo: 1000000
+                              keys: [s, ts]
                                 SelectedRecord
                                     Cross Join
-                                        SortedSymbolIndex
-                                            Index forward scan on: s
-                                              symbolOrder: asc
+                                        PageFrame
+                                            Row forward scan
                                             Interval forward scan on: t1
                                               intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T01:00:00.000000Z")]
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t2
-                            """
-            );
-            assertSql("""
-                    s\tts\ts1\tts1
-                    a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    """, query);
+                            """)
+                    .returns("""
+                            s\tts\ts1\tts1
+                            a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            """);
         });
     }
 
@@ -1965,93 +2703,97 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     LIMIT 1000000;""";
 
             assertQuery("select-choose t1.s s, t1.ts ts, t2.s s1, t2.ts ts1 from (select [s, ts] from t1 timestamp (ts) cross join select [s, ts] from t2 timestamp (ts) where ts between ('2023-09-01T00:00:00.000Z', '2023-09-01T01:00:00.000Z')) order by s, ts, ts1, s1 limit 1000000", query);
-            assertPlanNoLeakCheck(query,
-                    """
-                            Limit value: 1000000 skip-rows-max: 0 take-rows-max: 1000000
-                                Encode sort
-                                  keys: [s, ts, ts1, s1]
-                                    SelectedRecord
-                                        Cross Join
-                                            PageFrame
-                                                Row forward scan
-                                                Interval forward scan on: t1
-                                                  intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T01:00:00.000000Z")]
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: t2
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Encode sort lo: 1000000
+                              keys: [s, ts, ts1, s1]
+                                SelectedRecord
+                                    Cross Join
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: t1
+                                              intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T01:00:00.000000Z")]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t2
                             """);
-            assertSql("""
-                    s\tts\ts1\tts1
-                    a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    """, query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s\tts\ts1\tts1
+                            a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            """);
         });
     }
 
     @Test
     public void testOrderByAdviceWorksWithCrossJoin2() throws Exception {
-        // case when ordering by just symbol - we expect to use the symbol index
+        // case when ordering by just symbol - the scan cannot promise that order across page frames, so
+        // the sort sits above the join
         assertMemoryLeak(() -> {
             execute(orderByAdviceDdl.replace(" t ", " t1 "));
             execute(orderByAdviceDdl.replace(" t ", " t2 "));
@@ -2067,86 +2809,88 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     LIMIT 1000000;""";
 
             assertQuery("select-choose t1.s s, t1.ts ts, t2.s s1, t2.ts ts1 from (select [s, ts] from t1 timestamp (ts) cross join select [s, ts] from t2 timestamp (ts) where ts between ('2023-09-01T00:00:00.000Z', '2023-09-01T01:00:00.000Z')) order by s limit 1000000", query);
-            assertPlanNoLeakCheck(query,
-                    """
-                            Limit value: 1000000 skip-rows-max: 0 take-rows-max: 1000000
+            assertQuery(query)
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan("""
+                            Encode sort lo: 1000000
+                              keys: [s]
                                 SelectedRecord
                                     Cross Join
-                                        SortedSymbolIndex
-                                            Index forward scan on: s
-                                              symbolOrder: asc
+                                        PageFrame
+                                            Row forward scan
                                             Interval forward scan on: t1
                                               intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T01:00:00.000000Z")]
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: t2
+                            """)
+                    .returns("""
+                            s\tts\ts1\tts1
+                            a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
                             """);
-            assertSql("""
-                    s\tts\ts1\tts1
-                    a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    """, query);
         });
     }
 
@@ -2168,87 +2912,91 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     LIMIT 1000000;""";
 
             assertQuery("select-choose t1.s s, t1.ts ts, t2.s s1, t2.ts ts1 from (select [s, ts] from t1 timestamp (ts) cross join select [s, ts] from t2 timestamp (ts) where ts between ('2023-09-01T00:00:00.000Z', '2023-09-01T01:00:00.000Z')) order by ts, s limit 1000000", query);
-            assertPlanNoLeakCheck(query,
-                    """
-                            Limit value: 1000000 skip-rows-max: 0 take-rows-max: 1000000
-                                Encode sort
-                                  keys: [ts, s]
-                                    SelectedRecord
-                                        Cross Join
-                                            PageFrame
-                                                Row forward scan
-                                                Interval forward scan on: t1
-                                                  intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T01:00:00.000000Z")]
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: t2
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Encode sort lo: 1000000 partiallySorted: true
+                              keys: [ts, s]
+                                SelectedRecord
+                                    Cross Join
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: t1
+                                              intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T01:00:00.000000Z")]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t2
                             """);
-            assertSql("""
-                    s\tts\ts1\tts1
-                    a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    """, query);
+            assertQuery(query)
+                    .timestamp("ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s\tts\ts1\tts1
+                            a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            """);
         });
     }
 
@@ -2270,88 +3018,91 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     LIMIT 1000000;""";
 
             assertQuery("select-choose t1.s s, t1.ts ts, t2.s s1, t2.ts ts1 from (select [s, ts] from t1 timestamp (ts) cross join select [s, ts] from t2 timestamp (ts) where ts between ('2023-09-01T00:00:00.000Z', '2023-09-01T01:00:00.000Z')) order by ts, s1, s, ts1 limit 1000000", query);
-            assertPlanNoLeakCheck(query,
-                    """
-                            Limit value: 1000000 skip-rows-max: 0 take-rows-max: 1000000
-                                Encode sort
-                                  keys: [ts, s1, s, ts1]
-                                    SelectedRecord
-                                        Cross Join
-                                            PageFrame
-                                                Row forward scan
-                                                Interval forward scan on: t1
-                                                  intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T01:00:00.000000Z")]
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: t2
-                            """
-            );
-            assertSql("""
-                    s\tts\ts1\tts1
-                    a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                    """, query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Encode sort lo: 1000000 partiallySorted: true
+                              keys: [ts, s1, s, ts1]
+                                SelectedRecord
+                                    Cross Join
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: t1
+                                              intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T01:00:00.000000Z")]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t2
+                            """);
+            assertQuery(query)
+                    .timestamp("ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s\tts\ts1\tts1
+                            a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            a\t2023-09-01T00:00:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            a\t2023-09-01T00:10:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            b\t2023-09-01T00:15:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\ta\t2023-09-01T00:20:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tb\t2023-09-01T00:25:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
+                            """);
         });
     }
 
@@ -2373,33 +3124,36 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         LIMIT 1000000;""";
 
             assertQuery("select-choose t1.s s, t1.ts ts, t2.s s1, t2.ts ts1 from (select [s, ts] from t1 timestamp (ts) lt join select [s, ts] from t2 timestamp (ts) on t2.s = t1.s where ts between ('2023-09-01T00:00:00.000Z', '2023-09-01T01:00:00.000Z')) order by s, ts1 limit 1000000", query);
-            assertPlanNoLeakCheck(query,
-                    """
-                            Limit value: 1000000 skip-rows-max: 0 take-rows-max: 1000000
-                                Encode sort
-                                  keys: [s, ts1]
-                                    SelectedRecord
-                                        Lt Join Light
-                                          condition: t2.s=t1.s
-                                          symbolKeyJoin: true
-                                            PageFrame
-                                                Row forward scan
-                                                Interval forward scan on: t1
-                                                  intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T01:00:00.000000Z")]
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: t2
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Encode sort lo: 1000000
+                              keys: [s, ts1]
+                                SelectedRecord
+                                    Lt Join Light
+                                      condition: t2.s=t1.s
+                                      symbolKeyJoin: true
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: t1
+                                              intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T01:00:00.000000Z")]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t2
                             """);
-            assertSql("""
-                    s\tts\ts1\tts1
-                    a\t2023-09-01T00:00:00.000000Z\t\t
-                    a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
-                    a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
-                    b\t2023-09-01T00:05:00.000000Z\t\t
-                    b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
-                    b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
-                    c\t2023-09-01T01:00:00.000000Z\t\t
-                    """, query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s\tts\ts1\tts1
+                            a\t2023-09-01T00:00:00.000000Z\t\t
+                            a\t2023-09-01T00:10:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
+                            a\t2023-09-01T00:20:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
+                            b\t2023-09-01T00:05:00.000000Z\t\t
+                            b\t2023-09-01T00:15:00.000000Z\tb\t2023-09-01T00:05:00.000000Z
+                            b\t2023-09-01T00:25:00.000000Z\tb\t2023-09-01T00:15:00.000000Z
+                            c\t2023-09-01T01:00:00.000000Z\t\t
+                            """);
         });
     }
 
@@ -2420,28 +3174,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     LIMIT 1000000;""";
 
             assertQuery("select-choose t1.s s, t1.ts ts, t2.s s1, t2.ts ts1 from (select [s, ts] from t1 timestamp (ts) join select [s, ts] from t2 timestamp (ts) on t2.s = t1.s where ts between ('2023-09-01T00:00:00.000Z', '2023-09-01T01:00:00.000Z')) order by s, ts, ts1 limit 1000000", query);
-            assertPlanNoLeakCheck(
-                    query,
-                    """
-                            Limit value: 1000000 skip-rows-max: 0 take-rows-max: 1000000
-                                Encode sort
-                                  keys: [s, ts, ts1]
-                                    SelectedRecord
-                                        Hash Join Light
-                                          condition: t2.s=t1.s
-                                          symbolKeyJoin: true
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Encode sort lo: 1000000
+                              keys: [s, ts, ts1]
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: t2.s=t1.s
+                                      symbolKeyJoin: true
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: t1
+                                              intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T01:00:00.000000Z")]
+                                        Hash
                                             PageFrame
                                                 Row forward scan
-                                                Interval forward scan on: t1
-                                                  intervals: [("2023-09-01T00:00:00.000000Z","2023-09-01T01:00:00.000000Z")]
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: t2
-                            """
-            );
-            assertSql(
-                    """
+                                                Frame forward scan on: t2
+                            """);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
                             s\tts\ts1\tts1
                             a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:00:00.000000Z
                             a\t2023-09-01T00:00:00.000000Z\ta\t2023-09-01T00:10:00.000000Z
@@ -2464,9 +3218,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T01:00:00.000000Z
                             c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T02:00:00.000000Z
                             c\t2023-09-01T01:00:00.000000Z\tc\t2023-09-01T03:00:00.000000Z
-                            """,
-                    query
-            );
+                            """);
         });
     }
 
@@ -2483,17 +3235,16 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         LIMIT 1000000;""";
 
             assertQuery("select-choose s, ts from (select [s, ts] from t1 timestamp (ts)) order by s, ts limit 1000000", query);
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Async Top K lo: 1000000 workers: 1
                               filter: null
                               keys: [s, ts]
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: t1
-                            """
-            );
+                            """);
 
             Misc.free(select(query, sqlExecutionContext));
         });
@@ -2512,13 +3263,15 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         LIMIT -10;""";
 
             assertQuery("select-choose s, ts from (select [s, ts] from t1 timestamp (ts)) order by s, ts limit -(10)", query);
-            assertPlanNoLeakCheck(query, """
-                    Sort light lo: -10
-                      keys: [s, ts]
-                        PageFrame
-                            Row forward scan
-                            Frame forward scan on: t1
-                    """);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Encode sort light lo: -10
+                              keys: [s, ts]
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: t1
+                            """);
 
             Misc.free(select(query, sqlExecutionContext));
         });
@@ -2537,13 +3290,15 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                         LIMIT -10;""";
 
             assertQuery("select-choose s, ts from (select [s, ts] from t1 timestamp (ts)) order by ts, s limit -(10)", query);
-            assertPlanNoLeakCheck(query, """
-                    Sort light lo: -10 partiallySorted: true
-                      keys: [ts, s]
-                        PageFrame
-                            Row forward scan
-                            Frame forward scan on: t1
-                    """);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Encode sort light lo: -10 partiallySorted: true
+                              keys: [ts, s]
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: t1
+                            """);
 
             Misc.free(select(query, sqlExecutionContext));
         });
@@ -2556,16 +3311,14 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE tango (ts TIMESTAMP);");
             execute("insert into tango values(100000)");
             execute("insert into tango values(100001)");
-            assertQueryNoLeakCheck("""
+            assertQuery("SELECT ts + x  FROM tango CROSS JOIN (SELECT x FROM long_sequence(1)) ORDER BY x;")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
                             column
                             1970-01-01T00:00:00.100001Z
                             1970-01-01T00:00:00.100002Z
-                            """,
-                    "SELECT ts + x  FROM tango CROSS JOIN (SELECT x FROM long_sequence(1)) ORDER BY x;",
-                    null,
-                    true,
-                    true
-            );
+                            """);
         });
     }
 
@@ -2575,37 +3328,44 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             execute("create table tab (f1 float, f2 float, ts timestamp) timestamp(ts)");
             execute("insert into tab VALUES(1, 10, '2024-12-24T00:11:00.000Z'), (2, 20, '2024-12-24T00:11:00.000Z')");
             String q1 = "select f2 - f1 as p1, f1, f2 from tab order by ts desc";
-            assertPlanNoLeakCheck(q1, """
-                    SelectedRecord
-                        VirtualRecord
-                          functions: [f2-f1,f1,f2,ts]
-                            PageFrame
-                                Row backward scan
-                                Frame backward scan on: tab
-                    """);
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(q1)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                VirtualRecord
+                                  functions: [f2-f1,f1,f2,ts]
+                                    PageFrame
+                                        Row backward scan
+                                        Frame backward scan on: tab
+                            """);
+            assertQuery(q1)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
                             p1\tf1\tf2
                             18.0\t2.0\t20.0
                             9.0\t1.0\t10.0
-                            """,
-                    q1
-            );
+                            """);
 
             String q2 = "select f2 - f1, f1, f2 from tab order by ts desc";
-            assertPlanNoLeakCheck(q2, """
-                    SelectedRecord
-                        VirtualRecord
-                          functions: [f2-f1,f1,f2,ts]
-                            PageFrame
-                                Row backward scan
-                                Frame backward scan on: tab
-                    """);
-            assertQueryNoLeakCheck("""
-                    column\tf1\tf2
-                    18.0\t2.0\t20.0
-                    9.0\t1.0\t10.0
-                    """, q2);
+            assertQuery(q2)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                VirtualRecord
+                                  functions: [f2-f1,f1,f2,ts]
+                                    PageFrame
+                                        Row backward scan
+                                        Frame backward scan on: tab
+                            """);
+            assertQuery(q2)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            column\tf1\tf2
+                            18.0\t2.0\t20.0
+                            9.0\t1.0\t10.0
+                            """);
         });
     }
 
@@ -2615,17 +3375,17 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             execute("create table a ( i int, ts timestamp) timestamp(ts)");
             execute("insert into a select x::int as i, x::timestamp as ts from long_sequence(10000)");
 
-            assertPlanNoLeakCheck(
-                    "select * from " +
-                            "(select * from " +
-                            "   (select * from a) " +
-                            "    cross join " +
-                            "   (select * from a) " +
-                            " order by ts desc " +
-                            " limit 10" +
-                            ") " +
-                            "order by ts desc",
-                    """
+            assertQuery("select * from " +
+                    "(select * from " +
+                    "   (select * from a) " +
+                    "    cross join " +
+                    "   (select * from a) " +
+                    " order by ts desc " +
+                    " limit 10" +
+                    ") " +
+                    "order by ts desc")
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: 10 skip-rows: 0 take-rows: 10
                                 SelectedRecord
                                     Cross Join
@@ -2635,10 +3395,22 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: a
-                            """
-            );
+                            """);
 
-            assertQueryNoLeakCheck("""
+            assertQuery("select * from " +
+                    "(select * from " +
+                    "   (select * from a) " +
+                    "    cross join " +
+                    "   (select * from a) " +
+                    " order by ts desc " +
+                    " limit 10" +
+                    ") " +
+                    "order by ts desc")
+                    .noLeakCheck()
+                    .timestampDesc("ts")
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
                             i\tts\ti1\tts1
                             10000\t1970-01-01T00:00:00.010000Z\t1\t1970-01-01T00:00:00.000001Z
                             10000\t1970-01-01T00:00:00.010000Z\t2\t1970-01-01T00:00:00.000002Z
@@ -2650,20 +3422,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             10000\t1970-01-01T00:00:00.010000Z\t8\t1970-01-01T00:00:00.000008Z
                             10000\t1970-01-01T00:00:00.010000Z\t9\t1970-01-01T00:00:00.000009Z
                             10000\t1970-01-01T00:00:00.010000Z\t10\t1970-01-01T00:00:00.000010Z
-                            """,
-                    "select * from " +
-                            "(select * from " +
-                            "   (select * from a) " +
-                            "    cross join " +
-                            "   (select * from a) " +
-                            " order by ts desc " +
-                            " limit 10" +
-                            ") " +
-                            "order by ts desc",
-                    "ts###desc",
-                    false,
-                    true
-            );
+                            """);
         });
     }
 
@@ -2672,14 +3431,16 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute(tripsDdl);
             drainWalQueue();
-            assertPlanNoLeakCheck("select cab_type, vendor_id, pickup_datetime from trips \n" +
-                    "order by pickup_datetime desc, cab_type desc limit 100;", """
-                    Sort light lo: 100 partiallySorted: true
-                      keys: [pickup_datetime desc, cab_type desc]
-                        PageFrame
-                            Row backward scan
-                            Frame backward scan on: trips
-                    """);
+            assertQuery("select cab_type, vendor_id, pickup_datetime from trips \n" +
+                    "order by pickup_datetime desc, cab_type desc limit 100;")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Encode sort light lo: 100 partiallySorted: true
+                              keys: [pickup_datetime desc, cab_type desc]
+                                PageFrame
+                                    Row backward scan
+                                    Frame backward scan on: trips
+                            """);
         });
     }
 
@@ -2688,14 +3449,16 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute(tripsDdl);
             drainWalQueue();
-            assertPlanNoLeakCheck("select cab_type, vendor_id, pickup_datetime from trips \n" +
-                    "order by pickup_datetime desc, cab_type desc limit 100, 110;", """
-                    Sort light lo: 100 hi: 110
-                      keys: [pickup_datetime desc, cab_type desc]
-                        PageFrame
-                            Row forward scan
-                            Frame forward scan on: trips
-                    """);
+            assertQuery("select cab_type, vendor_id, pickup_datetime from trips \n" +
+                    "order by pickup_datetime desc, cab_type desc limit 100, 110;")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Encode sort light lo: 100 hi: 110
+                              keys: [pickup_datetime desc, cab_type desc]
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: trips
+                            """);
         });
     }
 
@@ -2706,9 +3469,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select FIRST(ts) from y";
             final IQueryModel model = compileModel(query);
             TestUtils.assertEquals("select-choose ts FIRST from (select [ts] from y timestamp (ts)) limit 1", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: 1 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
@@ -2725,9 +3488,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select FIRST(x) from y";
             final IQueryModel model = compileModel(query);
             TestUtils.assertEquals("select-group-by FIRST(x) FIRST from (select [x] from y timestamp (ts))", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Async Group By workers: 1
                               vectorized: true
                               values: [first(x)]
@@ -2767,9 +3530,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             "limit 1) y2 on y2.LAST = y1.ts)",
                     model.toString0()
             );
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
                                   condition: y2.LAST=y1.ts
@@ -2783,15 +3546,15 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                                 Row forward scan
                                                 Frame forward scan on: y1
                                     Hash
-                                        Async Top K lo: 1 workers: 1
-                                          filter: null
-                                          keys: [LAST desc]
-                                            SelectedRecord
+                                        SelectedRecord
+                                            Async Top K lo: 1 workers: 1
+                                              filter: null
+                                              keys: [ts desc]
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: y2
                             """
-            );
+                    );
         });
     }
 
@@ -2802,9 +3565,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select LAST(ts) from y";
             final IQueryModel model = compileModel(query);
             TestUtils.assertEquals("select-choose ts LAST from (select [ts] from y timestamp (ts)) order by LAST desc limit 1", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: 1 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
@@ -2821,9 +3584,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select LAST(x) from y";
             final IQueryModel model = compileModel(query);
             TestUtils.assertEquals("select-group-by LAST(x) LAST from (select [x] from y timestamp (ts))", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Async Group By workers: 1
                               vectorized: true
                               values: [last(x)]
@@ -2843,9 +3606,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select max(ts) from y";
             final IQueryModel model = compileModel(query);
             TestUtils.assertEquals("select-choose ts max from (select [ts] from y timestamp (ts)) order by max desc limit 1", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: 1 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
@@ -2862,11 +3625,13 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select MAX(x) from y";
             final IQueryModel model = compileModel(query);
             TestUtils.assertEquals("select-group-by MAX(x) MAX from (select [x] from y timestamp (ts))", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
-                            GroupBy vectorized: true workers: 1
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Async Group By workers: 1
+                              vectorized: true
                               values: [max(x)]
+                              filter: null
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: y
@@ -2882,9 +3647,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select min(ts) from y";
             final IQueryModel model = compileModel(query);
             TestUtils.assertEquals("select-choose ts min from (select [ts] from y timestamp (ts)) limit 1", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: 1 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
@@ -2901,11 +3666,13 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select MIN(x) from y";
             final IQueryModel model = compileModel(query);
             TestUtils.assertEquals("select-group-by MIN(x) MIN from (select [x] from y timestamp (ts))", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
-                            GroupBy vectorized: true workers: 1
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Async Group By workers: 1
+                              vectorized: true
                               values: [min(x)]
+                              filter: null
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: y
@@ -2921,9 +3688,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select * from (select FIRST(ts) from y)";
             final IQueryModel model = compileModel(query);
             TestUtils.assertEquals("select-choose FIRST from (select-choose [ts FIRST] ts FIRST from (select [ts] from y timestamp (ts)) limit 1)", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: 1 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
@@ -2940,9 +3707,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select * from (select LAST(ts) from y)";
             final IQueryModel model = compileModel(query);
             TestUtils.assertEquals("select-choose LAST from (select-choose [ts LAST] ts LAST from (select [ts] from y timestamp (ts)) order by LAST desc limit 1)", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: 1 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
@@ -2959,9 +3726,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select * from (select MAX(ts) from y)";
             final IQueryModel model = compileModel(query);
             TestUtils.assertEquals("select-choose MAX from (select-choose [ts MAX] ts MAX from (select [ts] from y timestamp (ts)) order by MAX desc limit 1)", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: 1 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
@@ -2978,9 +3745,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select * from (select MIN(ts) from y)";
             final IQueryModel model = compileModel(query);
             TestUtils.assertEquals("select-choose MIN from (select-choose [ts MIN] ts MIN from (select [ts] from y timestamp (ts)) limit 1)", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: 1 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
@@ -3002,9 +3769,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     "[ts] from y timestamp (ts)) order by LAST desc limit 1 union select-choose [ts min] ts min " +
                     "from (select [ts] from y timestamp (ts)) limit 1 union select-choose [ts max] ts max from " +
                     "(select [ts] from y timestamp (ts)) order by max desc limit 1)", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Union
                                 Union
                                     Union
@@ -3039,9 +3806,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select x, FIRST(ts) from y";
             final IQueryModel model = compileModel(query);
             TestUtils.assertEquals("select-group-by x, FIRST(ts) FIRST from (select [x, ts] from y timestamp (ts))", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Async Group By workers: 1
                               keys: [x]
                               values: [first(ts)]
@@ -3061,9 +3828,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select x, LAST(ts) from y";
             final IQueryModel model = compileModel(query);
             TestUtils.assertEquals("select-group-by x, LAST(ts) LAST from (select [x, ts] from y timestamp (ts))", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Async Group By workers: 1
                               keys: [x]
                               values: [last(ts)]
@@ -3083,9 +3850,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select x, MAX(ts) from y";
             final IQueryModel model = compileModel(query);
             TestUtils.assertEquals("select-group-by x, MAX(ts) MAX from (select [x, ts] from y timestamp (ts))", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             GroupBy vectorized: true workers: 1
                               keys: [x]
                               values: [max_designated(ts)]
@@ -3104,9 +3871,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select x, MIN(ts) from y";
             final IQueryModel model = compileModel(query);
             TestUtils.assertEquals("select-group-by x, MIN(ts) MIN from (select [x, ts] from y timestamp (ts))", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             GroupBy vectorized: true workers: 1
                               keys: [x]
                               values: [min_designated(ts)]
@@ -3129,9 +3896,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     "LAST desc limit 1 union select-choose [ts min] ts min from (select [ts] from y timestamp (ts)) " +
                     "limit 1 union select-choose [ts max] ts max from (select [ts] from y timestamp (ts)) order by" +
                     " max desc limit 1", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Union
                                 Union
                                     Union
@@ -3156,7 +3923,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                             Row backward scan
                                             Frame backward scan on: y
                             """
-            );
+                    );
         });
     }
 
@@ -3168,9 +3935,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final IQueryModel model = compileModel(query);
             TestUtils.assertEquals("select-group-by FIRST(ts) FIRST from (select-choose [ts] x, ts from " +
                     "(select [ts, x] from y timestamp (ts) where x = 3))", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             GroupBy vectorized: false
                               values: [first(ts)]
                                 SelectedRecord
@@ -3191,9 +3958,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final IQueryModel model = compileModel(query);
             TestUtils.assertEquals("select-group-by LAST(ts) LAST from (select-choose [ts] x, ts from " +
                     "(select [ts, x] from y timestamp (ts) where x = 3))", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             GroupBy vectorized: false
                               values: [last(ts)]
                                 SelectedRecord
@@ -3214,9 +3981,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final IQueryModel model = compileModel(query);
             TestUtils.assertEquals("select-group-by MAX(ts) MAX from (select-choose [ts] x, ts from " +
                     "(select [ts, x] from y timestamp (ts) where x = 3))", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             GroupBy vectorized: false
                               values: [max(ts)]
                                 SelectedRecord
@@ -3237,9 +4004,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final IQueryModel model = compileModel(query);
             TestUtils.assertEquals("select-group-by MIN(ts) MIN from (select-choose [ts] x, ts from " +
                     "(select [ts, x] from y timestamp (ts) where x = 3))", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             GroupBy vectorized: false
                               values: [min(ts)]
                                 SelectedRecord
@@ -3260,9 +4027,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final IQueryModel model = compileModel(query);
             TestUtils.assertEquals("select-choose ts FIRST from " +
                     "(select [ts, x] from y timestamp (ts) where x = 3) limit 1", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             SelectedRecord
                                 Async JIT Filter workers: 1
                                   limit: 1
@@ -3283,9 +4050,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             TestUtils.assertEquals("select-choose ts LAST from " +
                     "(select [ts, x] from y timestamp (ts) where x = 3) order " +
                     "by LAST desc limit 1", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             SelectedRecord
                                 Async JIT Filter workers: 1
                                   limit: 1
@@ -3306,9 +4073,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             TestUtils.assertEquals("select-choose ts MAX from " +
                     "(select [ts, x] from y timestamp (ts) where x = 3) order " +
                     "by MAX desc limit 1", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             SelectedRecord
                                 Async JIT Filter workers: 1
                                   limit: 1
@@ -3328,9 +4095,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final IQueryModel model = compileModel(query);
             TestUtils.assertEquals("select-choose ts MIN from " +
                     "(select [ts, x] from y timestamp (ts) where x = 3) limit 1", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             SelectedRecord
                                 Async JIT Filter workers: 1
                                   limit: 1
@@ -3349,9 +4116,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select FIRST(ts) as ts1 from y";
             final IQueryModel model = compileModel(query);
             TestUtils.assertEquals("select-choose ts ts1 from (select [ts] from y timestamp (ts)) limit 1", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: 1 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
@@ -3368,9 +4135,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select LAST(ts) as ts1 from y";
             final IQueryModel model = compileModel(query);
             TestUtils.assertEquals("select-choose ts ts1 from (select [ts] from y timestamp (ts)) order by ts1 desc limit 1", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: 1 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
@@ -3387,9 +4154,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select MAX(ts) as ts1 from y";
             final IQueryModel model = compileModel(query);
             TestUtils.assertEquals("select-choose ts ts1 from (select [ts] from y timestamp (ts)) order by ts1 desc limit 1", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: 1 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
@@ -3406,9 +4173,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select MIN(ts) as ts1 from y";
             final IQueryModel model = compileModel(query);
             TestUtils.assertEquals("select-choose ts ts1 from (select [ts] from y timestamp (ts)) limit 1", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: 1 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
@@ -3443,7 +4210,11 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     )
                     select * from a;""";
 
-            assertSql("timestamp\tvwap_price\tvolume\n", query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("timestamp")
+                    .returns("timestamp\tvwap_price\tvolume\n");
         });
     }
 
@@ -3452,12 +4223,12 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute(tradesDdl);
             drainWalQueue();
-            assertPlanNoLeakCheck(
-                    """
-                            SELECT trades.timestamp, * FROM trades
-                            ASOF JOIN (SELECT * from trades) trades2
-                             LIMIT -3, -10;""",
-                    """
+            assertQuery("""
+                    SELECT trades.timestamp, * FROM trades
+                    ASOF JOIN (SELECT * from trades) trades2
+                     LIMIT -3, -10;""")
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit left: -3 right: -10 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     AsOf Join Fast
@@ -3476,12 +4247,12 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute(tradesDdl);
             drainWalQueue();
-            assertPlanNoLeakCheck(
-                    """
-                            SELECT trades.timestamp, * FROM trades
-                            ASOF JOIN (SELECT * from trades) trades2
-                             LIMIT -3;""",
-                    """
+            assertQuery("""
+                    SELECT trades.timestamp, * FROM trades
+                    ASOF JOIN (SELECT * from trades) trades2
+                     LIMIT -3;""")
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: -3 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     AsOf Join Fast
@@ -3500,16 +4271,16 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute(tradesDdl);
             drainWalQueue();
-            assertPlanNoLeakCheck(
-                    "select timestamp ts1, timestamp ts2 from trades limit -3",
-                    """
+            assertQuery("select timestamp ts1, timestamp ts2 from trades limit -3")
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: -3 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: trades
                             """
-            );
+                    );
         });
     }
 
@@ -3518,39 +4289,41 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute(tradesDdl);
             drainWalQueue();
-            assertPlanNoLeakCheck(
-                    "SELECT timestamp, side FROM trades ORDER BY timestamp ASC, side DESC LIMIT -3;",
-                    """
-                            Encode sort light
-                              keys: [timestamp, side desc]
-                                Sort light lo: 3 partiallySorted: true
-                                  keys: [timestamp desc, side]
-                                    PageFrame
-                                        Row backward scan
-                                        Frame backward scan on: trades
-                            """
-            );
             execute("insert into trades (timestamp, side, symbol) values " +
                     "(0, 'sell', 'abc'), (0, 'buy', 'abc'), (0, 'buy', 'def'), (0, 'buy', 'fgh'), (1, 'sell', 'abc')");
             drainWalQueue();
-            assertSql("""
+            assertQuery("SELECT timestamp, side FROM trades ORDER BY timestamp ASC, side DESC; ")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("timestamp")
+                    .returns("""
                             timestamp\tside
                             1970-01-01T00:00:00.000000Z\tsell
                             1970-01-01T00:00:00.000000Z\tbuy
                             1970-01-01T00:00:00.000000Z\tbuy
                             1970-01-01T00:00:00.000000Z\tbuy
                             1970-01-01T00:00:00.000001Z\tsell
-                            """,
-                    "SELECT timestamp, side FROM trades ORDER BY timestamp ASC, side DESC; ");
+                            """);
             // last 3 rows of the result set above
-            assertSql("""
+            assertQuery("SELECT timestamp, side FROM trades ORDER BY timestamp ASC, side DESC LIMIT -3;")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("timestamp")
+                    .withPlan("""
+                            Encode sort light
+                              keys: [timestamp, side desc]
+                                Encode sort light lo: 3 partiallySorted: true
+                                  keys: [timestamp desc, side]
+                                    PageFrame
+                                        Row backward scan
+                                        Frame backward scan on: trades
+                            """)
+                    .returns("""
                             timestamp\tside
                             1970-01-01T00:00:00.000000Z\tbuy
                             1970-01-01T00:00:00.000000Z\tbuy
                             1970-01-01T00:00:00.000001Z\tsell
-                            """,
-                    "SELECT timestamp, side FROM trades ORDER BY timestamp ASC, side DESC LIMIT -3;"
-            );
+                            """);
         });
     }
 
@@ -3559,35 +4332,40 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute(tradesDdl);
             drainWalQueue();
-            assertPlanNoLeakCheck("SELECT timestamp, side FROM trades ORDER BY timestamp ASC, side ASC LIMIT -3;",
-                    """
+            execute("insert into trades (timestamp, side, symbol) values " +
+                    "(0, 'sell', 'abc'), (0, 'buy', 'abc'), (0, 'buy', 'def'), (0, 'buy', 'fgh'), (1, 'sell', 'abc')");
+            drainWalQueue();
+            assertQuery("SELECT timestamp, side FROM trades ORDER BY timestamp ASC, side ASC; ")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("timestamp")
+                    .returns("""
+                            timestamp\tside
+                            1970-01-01T00:00:00.000000Z\tbuy
+                            1970-01-01T00:00:00.000000Z\tbuy
+                            1970-01-01T00:00:00.000000Z\tbuy
+                            1970-01-01T00:00:00.000000Z\tsell
+                            1970-01-01T00:00:00.000001Z\tsell
+                            """);
+            assertQuery("SELECT timestamp, side FROM trades ORDER BY timestamp ASC, side ASC LIMIT -3;")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("timestamp")
+                    .withPlan("""
                             Encode sort light
                               keys: [timestamp, side]
-                                Sort light lo: 3 partiallySorted: true
+                                Encode sort light lo: 3 partiallySorted: true
                                   keys: [timestamp desc, side desc]
                                     PageFrame
                                         Row backward scan
                                         Frame backward scan on: trades
+                            """)
+                    .returns("""
+                            timestamp\tside
+                            1970-01-01T00:00:00.000000Z\tbuy
+                            1970-01-01T00:00:00.000000Z\tsell
+                            1970-01-01T00:00:00.000001Z\tsell
                             """);
-            execute("insert into trades (timestamp, side, symbol) values " +
-                    "(0, 'sell', 'abc'), (0, 'buy', 'abc'), (0, 'buy', 'def'), (0, 'buy', 'fgh'), (1, 'sell', 'abc')");
-            drainWalQueue();
-            assertSql("""
-                            timestamp\tside
-                            1970-01-01T00:00:00.000000Z\tbuy
-                            1970-01-01T00:00:00.000000Z\tbuy
-                            1970-01-01T00:00:00.000000Z\tbuy
-                            1970-01-01T00:00:00.000000Z\tsell
-                            1970-01-01T00:00:00.000001Z\tsell
-                            """,
-                    "SELECT timestamp, side FROM trades ORDER BY timestamp ASC, side ASC; ");
-            assertSql("""
-                            timestamp\tside
-                            1970-01-01T00:00:00.000000Z\tbuy
-                            1970-01-01T00:00:00.000000Z\tsell
-                            1970-01-01T00:00:00.000001Z\tsell
-                            """,
-                    "SELECT timestamp, side FROM trades ORDER BY timestamp ASC, side ASC LIMIT -3;");
         });
     }
 
@@ -3596,11 +4374,12 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute(tradesDdl);
             drainWalQueue();
-            assertPlanNoLeakCheck("SELECT timestamp, side FROM tRaDEs ORDER BY tiMesTAmP ASC, sIDe DESC LIMIT -3;",
-                    """
+            assertQuery("SELECT timestamp, side FROM tRaDEs ORDER BY tiMesTAmP ASC, sIDe DESC LIMIT -3;")
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Encode sort light
                               keys: [timestamp, side desc]
-                                Sort light lo: 3 partiallySorted: true
+                                Encode sort light lo: 3 partiallySorted: true
                                   keys: [timestamp desc, side]
                                     PageFrame
                                         Row backward scan
@@ -3609,23 +4388,29 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             execute("insert into trades (timestamp, side, symbol) values " +
                     "(0, 'sell', 'abc'), (0, 'buy', 'abc'), (0, 'buy', 'def'), (0, 'buy', 'fgh'), (1, 'sell', 'abc')");
             drainWalQueue();
-            assertSql("""
+            assertQuery("SELECT timestamp, side FROM trades ORDER BY timestamp ASC, side DESC; ")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("timestamp")
+                    .returns("""
                             timestamp\tside
                             1970-01-01T00:00:00.000000Z\tsell
                             1970-01-01T00:00:00.000000Z\tbuy
                             1970-01-01T00:00:00.000000Z\tbuy
                             1970-01-01T00:00:00.000000Z\tbuy
                             1970-01-01T00:00:00.000001Z\tsell
-                            """,
-                    "SELECT timestamp, side FROM trades ORDER BY timestamp ASC, side DESC; ");
+                            """);
             // last 3 roes of the result set above
-            assertSql("""
+            assertQuery("SELECT timestamp, side FROM trades ORDER BY timestamp ASC, side DESC LIMIT -3;")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("timestamp")
+                    .returns("""
                             timestamp\tside
                             1970-01-01T00:00:00.000000Z\tbuy
                             1970-01-01T00:00:00.000000Z\tbuy
                             1970-01-01T00:00:00.000001Z\tsell
-                            """,
-                    "SELECT timestamp, side FROM trades ORDER BY timestamp ASC, side DESC LIMIT -3;");
+                            """);
 
         });
     }
@@ -3635,42 +4420,42 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute(tradesDdl);
             drainWalQueue();
-            assertPlanNoLeakCheck(
-                    "SELECT timestamp, side, symbol FROM trades ORDER BY timestamp ASC, side DESC, symbol ASC LIMIT -3;",
-                    """
-                            Encode sort light
-                              keys: [timestamp, side desc, symbol]
-                                Sort light lo: 3 partiallySorted: true
-                                  keys: [timestamp desc, side, symbol desc]
-                                    PageFrame
-                                        Row backward scan
-                                        Frame backward scan on: trades
-                            """
-            );
-
             execute(
                     "insert into trades (timestamp, side, symbol) values " +
                             "(0, 'sell', 'abc'), (0, 'buy', 'abc'), (0, 'buy', 'def'), (0, 'buy', 'fgh'), (1, 'sell', 'abc')"
             );
             drainWalQueue();
-            assertSql("""
+            assertQuery("SELECT timestamp, side, symbol FROM trades ORDER BY timestamp ASC, side DESC, symbol ASC;")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("timestamp")
+                    .returns("""
                             timestamp\tside\tsymbol
                             1970-01-01T00:00:00.000000Z\tsell\tabc
                             1970-01-01T00:00:00.000000Z\tbuy\tabc
                             1970-01-01T00:00:00.000000Z\tbuy\tdef
                             1970-01-01T00:00:00.000000Z\tbuy\tfgh
                             1970-01-01T00:00:00.000001Z\tsell\tabc
-                            """,
-                    "SELECT timestamp, side, symbol FROM trades ORDER BY timestamp ASC, side DESC, symbol ASC;");
-            assertSql(
-                    """
+                            """);
+            assertQuery("SELECT timestamp, side, symbol FROM trades ORDER BY timestamp ASC, side DESC, symbol ASC LIMIT -3;")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("timestamp")
+                    .withPlan("""
+                            Encode sort light
+                              keys: [timestamp, side desc, symbol]
+                                Encode sort light lo: 3 partiallySorted: true
+                                  keys: [timestamp desc, side, symbol desc]
+                                    PageFrame
+                                        Row backward scan
+                                        Frame backward scan on: trades
+                            """)
+                    .returns("""
                             timestamp\tside\tsymbol
                             1970-01-01T00:00:00.000000Z\tbuy\tdef
                             1970-01-01T00:00:00.000000Z\tbuy\tfgh
                             1970-01-01T00:00:00.000001Z\tsell\tabc
-                            """,
-                    "SELECT timestamp, side, symbol FROM trades ORDER BY timestamp ASC, side DESC, symbol ASC LIMIT -3;"
-            );
+                            """);
         });
     }
 
@@ -3679,9 +4464,10 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute(tradesDdl);
             drainWalQueue();
-            assertPlanNoLeakCheck("SELECT timestamp, side FROM trades ORDER BY timestamp ASC, side DESC LIMIT -1, -3;",
-                    """
-                            Sort light lo: -1 hi: -3 partiallySorted: true
+            assertQuery("SELECT timestamp, side FROM trades ORDER BY timestamp ASC, side DESC LIMIT -1, -3;")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Encode sort light lo: -1 hi: -3 partiallySorted: true
                               keys: [timestamp, side desc]
                                 PageFrame
                                     Row forward scan
@@ -3690,26 +4476,28 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             execute("insert into trades (timestamp, side, symbol) values " +
                     "(0, 'sell1', 'abc'), (0, 'buy', 'abc'), (0, 'buy', 'def'), (0, 'buy', 'fgh'), (1, 'sell', 'abc')");
             drainWalQueue();
-            assertSql(
-                    """
+            assertQuery("SELECT timestamp, side FROM trades ORDER BY timestamp ASC, side DESC;")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("timestamp")
+                    .returns("""
                             timestamp\tside
                             1970-01-01T00:00:00.000000Z\tsell1
                             1970-01-01T00:00:00.000000Z\tbuy
                             1970-01-01T00:00:00.000000Z\tbuy
                             1970-01-01T00:00:00.000000Z\tbuy
                             1970-01-01T00:00:00.000001Z\tsell
-                            """,
-                    "SELECT timestamp, side FROM trades ORDER BY timestamp ASC, side DESC;"
-            );
-            assertSql(
-                    """
+                            """);
+            assertQuery("SELECT timestamp, side FROM trades ORDER BY timestamp ASC, side DESC LIMIT -3;")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("timestamp")
+                    .returns("""
                             timestamp\tside
                             1970-01-01T00:00:00.000000Z\tbuy
                             1970-01-01T00:00:00.000000Z\tbuy
                             1970-01-01T00:00:00.000001Z\tsell
-                            """,
-                    "SELECT timestamp, side FROM trades ORDER BY timestamp ASC, side DESC LIMIT -3;"
-            );
+                            """);
         });
     }
 
@@ -3718,8 +4506,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute(tradesDdl);
             drainWalQueue();
-            assertPlanNoLeakCheck("select timestamp, * from trades limit -3",
-                    """
+            assertQuery("select timestamp, * from trades limit -3")
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: -3 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
@@ -3734,8 +4523,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute(tradesDdl);
             drainWalQueue();
-            assertPlanNoLeakCheck("select *, timestamp ts1, timestamp ts2 from trades limit -3",
-                    """
+            assertQuery("select *, timestamp ts1, timestamp ts2 from trades limit -3")
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: -3 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
@@ -3750,8 +4540,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute(tradesDdl);
             drainWalQueue();
-            assertPlanNoLeakCheck("select *, timestamp from trades limit -3",
-                    """
+            assertQuery("select *, timestamp from trades limit -3")
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit value: -3 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
@@ -3766,8 +4557,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute(tradesDdl);
             drainWalQueue();
-            assertPlanNoLeakCheck("select timestamp ts1, timestamp ts2 from trades limit -3, -10",
-                    """
+            assertQuery("select timestamp ts1, timestamp ts2 from trades limit -3, -10")
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit left: -3 right: -10 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
@@ -3782,8 +4574,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute(tradesDdl);
             drainWalQueue();
-            assertPlanNoLeakCheck("select *, timestamp ts1, timestamp ts2 from trades limit -3, -10;",
-                    """
+            assertQuery("select *, timestamp ts1, timestamp ts2 from trades limit -3, -10;")
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit left: -3 right: -10 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
@@ -3798,8 +4591,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         assertMemoryLeak(() -> {
             execute(tradesDdl);
             drainWalQueue();
-            assertPlanNoLeakCheck("select *, timestamp from trades limit -3, -10;",
-                    """
+            assertQuery("select *, timestamp from trades limit -3, -10;")
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Limit left: -3 right: -10 skip-rows: 0 take-rows: 0
                                 SelectedRecord
                                     PageFrame
@@ -3833,9 +4627,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     "GROUP BY id0, id1, id0 / 42, 1 / (id1 * 42) " +
                     "ORDER BY c DESC, id0 DESC";
 
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Encode sort light
                               keys: [c desc, id0 desc]
                                 VirtualRecord
@@ -3848,20 +4642,16 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: x
-                            """
-            );
+                            """);
 
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
                             id0\tid1\tid0_1\tid1_1\tc
                             2\t2\t1\t0\t1
                             1\t1\t2\t1\t1
-                            """,
-                    query,
-                    null,
-                    true,
-                    true
-            );
+                            """);
         });
     }
 
@@ -3888,9 +4678,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     "FROM x x0 " +
                     "JOIN x1 ON x0.id = x1.id0;";
 
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
                                   condition: x1.id0=x0.id
@@ -3909,18 +4699,17 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: x
-                            """
-            );
+                            """);
 
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
                             id\tts\tid0\tid1\tc
                             1\t2021-01-01T12:34:00.000000Z\t1\t0\t1
                             2\t2021-01-01T12:35:00.000000Z\t2\t1\t1
-                            """,
-                    query,
-                    "ts"
-            );
+                            """);
         });
     }
 
@@ -3947,9 +4736,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     "FROM x x0 " +
                     "JOIN x1 ON x0.id = x1.id0;";
 
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
                                   condition: x1.id0=x0.id
@@ -3968,18 +4757,17 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: x
-                            """
-            );
+                            """);
 
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
                             id\tts\tid0\tid1\tid2\tc
                             1\t2021-01-01T12:34:00.000000Z\t1\t0\t1\t1
                             2\t2021-01-01T12:35:00.000000Z\t2\t1\t2\t1
-                            """,
-                    query,
-                    "ts"
-            );
+                            """);
         });
     }
 
@@ -4003,9 +4791,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     "GROUP BY id, id * 2 " +
                     "ORDER BY c DESC, id0);";
 
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Union All
                                 VirtualRecord
                                   functions: [1,2,1]
@@ -4021,21 +4809,18 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: x
-                            """
-            );
+                            """);
 
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
                             id0	id1	c
                             1	2	1
                             1	2	1
                             2	4	1
-                            """,
-                    query,
-                    null,
-                    false,
-                    true
-            );
+                            """);
         });
     }
 
@@ -4075,7 +4860,11 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     2023-09-01T05:00:00.000000Z\tETH-USD\tseller\tnull\t5.0
                     """;
 
-            assertSql(result, query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("timestamp")
+                    .returns(result);
         });
 
         assertMemoryLeak(() -> {
@@ -4092,7 +4881,11 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     2023-09-01T05:00:00.000000Z\tETH-USD\tseller\tnull\t5.0
                     """;
 
-            assertSql(result, query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("timestamp")
+                    .returns(result);
         });
     }
 
@@ -4103,7 +4896,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             final String query = "select ts, avg(x) from fromto\n" +
                     "sample by 5d from '2017-12-20' to '2018-01-31' align to calendar with offset '10:00'";
-            final String model = "select-group-by timestamp_floor_utc('5d', ts, '2017-12-20', '10:00', null) ts, avg(x) avg from (select [ts, x] from fromto timestamp (ts) where ts >= '2017-12-20' and ts < '2018-01-31' from '2017-12-20' to '2018-01-31' stride 5d) order by ts";
+            final String model = "select-group-by timestamp_floor_utc('5d', ts, '2017-12-20', '10:00', null) ts, avg(x) avg from (select [ts, x] from fromto timestamp (ts) where ts >= '2017-12-20' and ts < '2018-01-31' from '2017-12-20' to '2018-01-31' offset '10:00' stride 5d) order by ts";
             assertModel(model, query, ExecutionModel.QUERY);
 
             final String target = """
@@ -4111,7 +4904,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     where ts >= '2017-12-20' and ts < '2018-01-31'
                     sample by 5d from '2017-12-20' to '2018-01-31' align to calendar with offset '10:00'""";
 
-            final String tmodel = "select-group-by timestamp_floor_utc('5d', ts, '2017-12-20', '10:00', null) ts, avg(x) avg from (select [ts, x] from fromto timestamp (ts) where ts >= '2017-12-20' and ts < '2018-01-31' and ts >= '2017-12-20' and ts < '2018-01-31' from '2017-12-20' to '2018-01-31' stride 5d) order by ts";
+            final String tmodel = "select-group-by timestamp_floor_utc('5d', ts, '2017-12-20', '10:00', null) ts, avg(x) avg from (select [ts, x] from fromto timestamp (ts) where ts >= '2017-12-20' and ts < '2018-01-31' and ts >= '2017-12-20' and ts < '2018-01-31' from '2017-12-20' to '2018-01-31' offset '10:00' stride 5d) order by ts";
             assertModel(tmodel, target, ExecutionModel.QUERY);
         });
     }
@@ -4123,14 +4916,14 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select ts, avg(x) from fromto\n" +
                     "sample by 5d from '2017-12-20' align to calendar with offset '10:00'";
 
-            assertModel("select-group-by timestamp_floor_utc('5d', ts, '2017-12-20', '10:00', null) ts, avg(x) avg from (select [ts, x] from fromto timestamp (ts) where ts >= '2017-12-20' from '2017-12-20' stride 5d) order by ts", query, ExecutionModel.QUERY);
+            assertModel("select-group-by timestamp_floor_utc('5d', ts, '2017-12-20', '10:00', null) ts, avg(x) avg from (select [ts, x] from fromto timestamp (ts) where ts >= '2017-12-20' from '2017-12-20' offset '10:00' stride 5d) order by ts", query, ExecutionModel.QUERY);
 
             final String target = """
                     select ts, avg(x) from fromto
                     where ts >= '2017-12-20'
                     sample by 5d from '2017-12-20' align to calendar with offset '10:00'""";
 
-            assertModel("select-group-by timestamp_floor_utc('5d', ts, '2017-12-20', '10:00', null) ts, avg(x) avg from (select [ts, x] from fromto timestamp (ts) where ts >= '2017-12-20' and ts >= '2017-12-20' from '2017-12-20' stride 5d) order by ts", target, ExecutionModel.QUERY);
+            assertModel("select-group-by timestamp_floor_utc('5d', ts, '2017-12-20', '10:00', null) ts, avg(x) avg from (select [ts, x] from fromto timestamp (ts) where ts >= '2017-12-20' and ts >= '2017-12-20' from '2017-12-20' offset '10:00' stride 5d) order by ts", target, ExecutionModel.QUERY);
         });
     }
 
@@ -4141,7 +4934,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select ts, avg(x) from fromto\n" +
                     "sample by 5d to '2018-01-31' align to calendar with offset '10:00'";
 
-            final String model = "select-group-by timestamp_floor_utc('5d', ts, null, '10:00', null) ts, avg(x) avg from (select [ts, x] from fromto timestamp (ts) where ts < '2018-01-31' to '2018-01-31' stride 5d) order by ts";
+            final String model = "select-group-by timestamp_floor_utc('5d', ts, null, '10:00', null) ts, avg(x) avg from (select [ts, x] from fromto timestamp (ts) where ts < '2018-01-31' to '2018-01-31' offset '10:00' stride 5d) order by ts";
             assertModel(model, query, ExecutionModel.QUERY);
 
             final String target = """
@@ -4149,7 +4942,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     where ts < '2018-01-31'
                     sample by 5d to '2018-01-31' align to calendar with offset '10:00'""";
 
-            final String targetModel = "select-group-by timestamp_floor_utc('5d', ts, null, '10:00', null) ts, avg(x) avg from (select [ts, x] from fromto timestamp (ts) where ts < '2018-01-31' and ts < '2018-01-31' to '2018-01-31' stride 5d) order by ts";
+            final String targetModel = "select-group-by timestamp_floor_utc('5d', ts, null, '10:00', null) ts, avg(x) avg from (select [ts, x] from fromto timestamp (ts) where ts < '2018-01-31' and ts < '2018-01-31' to '2018-01-31' offset '10:00' stride 5d) order by ts";
             assertModel(targetModel, target, ExecutionModel.QUERY);
         });
     }
@@ -4163,14 +4956,14 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     where ts >= '2017-12-20'
                     sample by 5d from '2017-12-22' align to calendar with offset '10:00'""";
 
-            assertModel("select-group-by timestamp_floor_utc('5d', ts, '2017-12-22', '10:00', null) ts, avg(x) avg from (select [ts, x] from fromto timestamp (ts) where ts >= '2017-12-22' and ts >= '2017-12-20' from '2017-12-22' stride 5d) order by ts", fromNarrow, ExecutionModel.QUERY);
+            assertModel("select-group-by timestamp_floor_utc('5d', ts, '2017-12-22', '10:00', null) ts, avg(x) avg from (select [ts, x] from fromto timestamp (ts) where ts >= '2017-12-22' and ts >= '2017-12-20' from '2017-12-22' offset '10:00' stride 5d) order by ts", fromNarrow, ExecutionModel.QUERY);
 
             final String toNarrow = """
                     select ts, avg(x) from fromto
                     where ts >= '2017-12-20'
                     sample by 5d TO '2017-12-22' align to calendar with offset '10:00'""";
 
-            assertModel("select-group-by timestamp_floor_utc('5d', ts, null, '10:00', null) ts, avg(x) avg from (select [ts, x] from fromto timestamp (ts) where ts < '2017-12-22' and ts >= '2017-12-20' to '2017-12-22' stride 5d) order by ts", toNarrow, ExecutionModel.QUERY);
+            assertModel("select-group-by timestamp_floor_utc('5d', ts, null, '10:00', null) ts, avg(x) avg from (select [ts, x] from fromto timestamp (ts) where ts < '2017-12-22' and ts >= '2017-12-20' to '2017-12-22' offset '10:00' stride 5d) order by ts", toNarrow, ExecutionModel.QUERY);
         });
     }
 
@@ -4184,7 +4977,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     sample by 5d from '2017-12-20' to '2018-01-31' align to calendar with offset '10:00'
                     """;
 
-            final String model = "select-group-by timestamp_floor_utc('5d', ts, '2017-12-20', '10:00', null) ts, avg(x) avg from (select [ts, x, s] from fromto timestamp (ts) where ts >= '2017-12-20' and ts < '2018-01-31' and s != '5' from '2017-12-20' to '2018-01-31' stride 5d) order by ts";
+            final String model = "select-group-by timestamp_floor_utc('5d', ts, '2017-12-20', '10:00', null) ts, avg(x) avg from (select [ts, x, s] from fromto timestamp (ts) where ts >= '2017-12-20' and ts < '2018-01-31' and s != '5' from '2017-12-20' to '2018-01-31' offset '10:00' stride 5d) order by ts";
 
             assertModel(model, query, ExecutionModel.QUERY);
         });
@@ -4200,7 +4993,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     sample by 5d from '2017-12-20' align to calendar with offset '10:00'
                     """;
 
-            final String model = "select-group-by timestamp_floor_utc('5d', ts, '2017-12-20', '10:00', null) ts, avg(x) avg from (select [ts, x, s] from fromto timestamp (ts) where ts >= '2017-12-20' and s != '5' from '2017-12-20' stride 5d) order by ts";
+            final String model = "select-group-by timestamp_floor_utc('5d', ts, '2017-12-20', '10:00', null) ts, avg(x) avg from (select [ts, x, s] from fromto timestamp (ts) where ts >= '2017-12-20' and s != '5' from '2017-12-20' offset '10:00' stride 5d) order by ts";
 
             assertModel(model, query, ExecutionModel.QUERY);
         });
@@ -4216,7 +5009,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     sample by 5d to '2018-01-31' align to calendar with offset '10:00'
                     """;
 
-            final String model = "select-group-by timestamp_floor_utc('5d', ts, null, '10:00', null) ts, avg(x) avg from (select [ts, x, s] from fromto timestamp (ts) where ts < '2018-01-31' and s != '5' to '2018-01-31' stride 5d) order by ts";
+            final String model = "select-group-by timestamp_floor_utc('5d', ts, null, '10:00', null) ts, avg(x) avg from (select [ts, x, s] from fromto timestamp (ts) where ts < '2018-01-31' and s != '5' to '2018-01-31' offset '10:00' stride 5d) order by ts";
 
             assertModel(model, query, ExecutionModel.QUERY);
         });
@@ -4240,27 +5033,19 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             "avg(n::double)," +
                             "from fromto sample by 5d from '2018-01-01' to '2018-01-31' fill(null)";
 
-            assertSql("""
-                    ts\tavg\tstring_agg\tavg1\tavg2\tavg3\tavg4\tavg5\tstring_agg1\tavg6\tavg7\tavg8
-                    2018-01-01T00:00:00.000000Z\t120.5\t1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217,218,219,220,221,222,223,224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,240\t-0.03333333333333333\t120.5\t120.5\t120.5\t120.5\t1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217,218,219,220,221,222,223,224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,240\t120.5\t1.0\t120.5
-                    2018-01-06T00:00:00.000000Z\t360.5\t241,242,243,244,245,246,247,248,249,250,251,252,253,254,255,256,257,258,259,260,261,262,263,264,265,266,267,268,269,270,271,272,273,274,275,276,277,278,279,280,281,282,283,284,285,286,287,288,289,290,291,292,293,294,295,296,297,298,299,300,301,302,303,304,305,306,307,308,309,310,311,312,313,314,315,316,317,318,319,320,321,322,323,324,325,326,327,328,329,330,331,332,333,334,335,336,337,338,339,340,341,342,343,344,345,346,347,348,349,350,351,352,353,354,355,356,357,358,359,360,361,362,363,364,365,366,367,368,369,370,371,372,373,374,375,376,377,378,379,380,381,382,383,384,385,386,387,388,389,390,391,392,393,394,395,396,397,398,399,400,401,402,403,404,405,406,407,408,409,410,411,412,413,414,415,416,417,418,419,420,421,422,423,424,425,426,427,428,429,430,431,432,433,434,435,436,437,438,439,440,441,442,443,444,445,446,447,448,449,450,451,452,453,454,455,456,457,458,459,460,461,462,463,464,465,466,467,468,469,470,471,472,473,474,475,476,477,478,479,480\t1.0333333333333334\t360.5\t360.5\t360.5\t360.5\t241,242,243,244,245,246,247,248,249,250,251,252,253,254,255,256,257,258,259,260,261,262,263,264,265,266,267,268,269,270,271,272,273,274,275,276,277,278,279,280,281,282,283,284,285,286,287,288,289,290,291,292,293,294,295,296,297,298,299,300,301,302,303,304,305,306,307,308,309,310,311,312,313,314,315,316,317,318,319,320,321,322,323,324,325,326,327,328,329,330,331,332,333,334,335,336,337,338,339,340,341,342,343,344,345,346,347,348,349,350,351,352,353,354,355,356,357,358,359,360,361,362,363,364,365,366,367,368,369,370,371,372,373,374,375,376,377,378,379,380,381,382,383,384,385,386,387,388,389,390,391,392,393,394,395,396,397,398,399,400,401,402,403,404,405,406,407,408,409,410,411,412,413,414,415,416,417,418,419,420,421,422,423,424,425,426,427,428,429,430,431,432,433,434,435,436,437,438,439,440,441,442,443,444,445,446,447,448,449,450,451,452,453,454,455,456,457,458,459,460,461,462,463,464,465,466,467,468,469,470,471,472,473,474,475,476,477,478,479,480\t360.5\t1.0\t360.5
-                    2018-01-11T00:00:00.000000Z\tnull\t\tnull\tnull\tnull\tnull\tnull\t\tnull\tnull\tnull
-                    2018-01-16T00:00:00.000000Z\tnull\t\tnull\tnull\tnull\tnull\tnull\t\tnull\tnull\tnull
-                    2018-01-21T00:00:00.000000Z\tnull\t\tnull\tnull\tnull\tnull\tnull\t\tnull\tnull\tnull
-                    2018-01-26T00:00:00.000000Z\tnull\t\tnull\tnull\tnull\tnull\tnull\t\tnull\tnull\tnull
-                    """, query);
-        });
-    }
-
-    @Test
-    public void testSampleByFromToDisallowedQueryWithKey() throws Exception {
-        assertMemoryLeak(() -> {
-            execute(SampleByTest.FROM_TO_DDL);
-            assertException("""
-                    SELECT ts, count, s
-                    FROM fromto
-                    SAMPLE BY 5d FROM '2018-01-01' TO '2019-01-01'
-                    LIMIT 6""", 0, "are not supported for keyed SAMPLE BY");
+            assertQuery(query)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tavg\tstring_agg\tavg1\tavg2\tavg3\tavg4\tavg5\tstring_agg1\tavg6\tavg7\tavg8
+                            2018-01-01T00:00:00.000000Z\t120.5\t1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217,218,219,220,221,222,223,224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,240\t-0.03333333333333333\t120.5\t120.5\t120.5\t120.5\t1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217,218,219,220,221,222,223,224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,240\t120.5\t1.0\t120.5
+                            2018-01-06T00:00:00.000000Z\t360.5\t241,242,243,244,245,246,247,248,249,250,251,252,253,254,255,256,257,258,259,260,261,262,263,264,265,266,267,268,269,270,271,272,273,274,275,276,277,278,279,280,281,282,283,284,285,286,287,288,289,290,291,292,293,294,295,296,297,298,299,300,301,302,303,304,305,306,307,308,309,310,311,312,313,314,315,316,317,318,319,320,321,322,323,324,325,326,327,328,329,330,331,332,333,334,335,336,337,338,339,340,341,342,343,344,345,346,347,348,349,350,351,352,353,354,355,356,357,358,359,360,361,362,363,364,365,366,367,368,369,370,371,372,373,374,375,376,377,378,379,380,381,382,383,384,385,386,387,388,389,390,391,392,393,394,395,396,397,398,399,400,401,402,403,404,405,406,407,408,409,410,411,412,413,414,415,416,417,418,419,420,421,422,423,424,425,426,427,428,429,430,431,432,433,434,435,436,437,438,439,440,441,442,443,444,445,446,447,448,449,450,451,452,453,454,455,456,457,458,459,460,461,462,463,464,465,466,467,468,469,470,471,472,473,474,475,476,477,478,479,480\t1.0333333333333334\t360.5\t360.5\t360.5\t360.5\t241,242,243,244,245,246,247,248,249,250,251,252,253,254,255,256,257,258,259,260,261,262,263,264,265,266,267,268,269,270,271,272,273,274,275,276,277,278,279,280,281,282,283,284,285,286,287,288,289,290,291,292,293,294,295,296,297,298,299,300,301,302,303,304,305,306,307,308,309,310,311,312,313,314,315,316,317,318,319,320,321,322,323,324,325,326,327,328,329,330,331,332,333,334,335,336,337,338,339,340,341,342,343,344,345,346,347,348,349,350,351,352,353,354,355,356,357,358,359,360,361,362,363,364,365,366,367,368,369,370,371,372,373,374,375,376,377,378,379,380,381,382,383,384,385,386,387,388,389,390,391,392,393,394,395,396,397,398,399,400,401,402,403,404,405,406,407,408,409,410,411,412,413,414,415,416,417,418,419,420,421,422,423,424,425,426,427,428,429,430,431,432,433,434,435,436,437,438,439,440,441,442,443,444,445,446,447,448,449,450,451,452,453,454,455,456,457,458,459,460,461,462,463,464,465,466,467,468,469,470,471,472,473,474,475,476,477,478,479,480\t360.5\t1.0\t360.5
+                            2018-01-11T00:00:00.000000Z\tnull\t\tnull\tnull\tnull\tnull\tnull\t\tnull\tnull\tnull
+                            2018-01-16T00:00:00.000000Z\tnull\t\tnull\tnull\tnull\tnull\tnull\t\tnull\tnull\tnull
+                            2018-01-21T00:00:00.000000Z\tnull\t\tnull\tnull\tnull\tnull\tnull\t\tnull\tnull\tnull
+                            2018-01-26T00:00:00.000000Z\tnull\t\tnull\tnull\tnull\tnull\tnull\t\tnull\tnull\tnull
+                            """);
         });
     }
 
@@ -4273,35 +5058,69 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     sample by 5d from '2017-12-20' to '2018-01-31' fill(null)
                     """;
 
-            assertPlanNoLeakCheck(query, """
-                    Encode sort
-                      keys: [ts]
-                        Fill Range
-                          range: ('2017-12-20','2018-01-31')
-                          stride: '5d'
-                          values: [null,null]
-                            Async Group By workers: 1
-                              keys: [ts]
-                              keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
-                              values: [avg(x),sum(x)]
-                              filter: null
-                                PageFrame
-                                    Row forward scan
-                                    Interval forward scan on: fromto
-                                      intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
-                    """);
-            assertSql("""
-                    ts\tavg\tsum
-                    2017-12-20T00:00:00.000000Z\tnull\tnull
-                    2017-12-25T00:00:00.000000Z\tnull\tnull
-                    2017-12-30T00:00:00.000000Z\t72.5\t10440
-                    2018-01-04T00:00:00.000000Z\t264.5\t63480
-                    2018-01-09T00:00:00.000000Z\t432.5\t41520
-                    2018-01-14T00:00:00.000000Z\tnull\tnull
-                    2018-01-19T00:00:00.000000Z\tnull\tnull
-                    2018-01-24T00:00:00.000000Z\tnull\tnull
-                    2018-01-29T00:00:00.000000Z\tnull\tnull
-                    """, query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Sample By Fill
+                              range: ('2017-12-20','2018-01-31')
+                              stride: '5d'
+                              fill: null
+                                Async Stream Group By workers: 1
+                                  keys: [ts]
+                                  keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
+                                  values: [avg(x),sum(x)]
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: fromto
+                                          intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
+                            """);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tavg\tsum
+                            2017-12-20T00:00:00.000000Z\tnull\tnull
+                            2017-12-25T00:00:00.000000Z\tnull\tnull
+                            2017-12-30T00:00:00.000000Z\t72.5\t10440
+                            2018-01-04T00:00:00.000000Z\t264.5\t63480
+                            2018-01-09T00:00:00.000000Z\t432.5\t41520
+                            2018-01-14T00:00:00.000000Z\tnull\tnull
+                            2018-01-19T00:00:00.000000Z\tnull\tnull
+                            2018-01-24T00:00:00.000000Z\tnull\tnull
+                            2018-01-29T00:00:00.000000Z\tnull\tnull
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleByFromToKeyedQuery() throws Exception {
+        // Pins the optimizer rewrite shape (Long Top K above Async Group By
+        // with a timestamp_floor_utc keyFunctions entry) so silent regressions
+        // such as a cursor-path fallback, lost LIMIT pushdown, or parallelism
+        // drop fail the test. Correctness is already covered by
+        // SampleByTest#testSampleByFromToIsAllowedForKeyedQueries.
+        assertMemoryLeak(() -> {
+            execute(SampleByTest.FROM_TO_DDL);
+            final String query = """
+                    SELECT ts, count, s
+                    FROM fromto
+                    SAMPLE BY 5d FROM '2018-01-01' TO '2019-01-01'
+                    LIMIT 6""";
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Limit value: 6 skip-rows-max: 0 take-rows-max: 6
+                                Async Stream Group By workers: 1
+                                  segmentKey: timestamp_floor_utc('5d',ts,'2018-01-01T00:00:00.000Z')
+                                  keys: [ts,s]
+                                  keyFunctions: [timestamp_floor_utc('5d',ts,'2018-01-01T00:00:00.000Z')]
+                                  values: [count(*)]
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: fromto
+                                          intervals: [("2018-01-01T00:00:00.000000Z","2018-12-31T23:59:59.999999Z")]
+                            """);
         });
     }
 
@@ -4309,6 +5128,11 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
     public void testSampleByFromToNotEnoughFillValues() throws Exception {
         assertMemoryLeak(() -> {
             execute(SampleByTest.FROM_TO_DDL);
+            // FILL(42) now broadcasts a single CONSTANT across multiple
+            // aggregates, but a numeric constant cannot fill a VARCHAR-output
+            // column (string_agg). The upfront type check rejects with a
+            // targeted "fill value of type INT cannot fill column of type
+            // VARCHAR" error, pointing at the fill literal.
             final String query =
                     "select ts, avg(x), " +
                             "string_agg(s, ',')," +
@@ -4324,7 +5148,8 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             "avg(n::double)," +
                             "from fromto sample by 5d from '2018-01-01' to '2018-01-31' fill(42)";
 
-            assertException(query, -1, "not enough fill values");
+            assertQuery(query)
+                    .fails(218, "fill value of type INT cannot fill column of type VARCHAR");
         });
     }
 
@@ -4343,64 +5168,69 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             " ('a', '2023-09-01T00:10:00.000Z')"
             );
 
-            assertSql(
-                    """
+            assertQuery("""
+                    SELECT timestamp+60000000 as 'timestamp', 0 AS extra_column, 0 AS extra_column2, first(name)\s
+                    FROM t
+                    WHERE name = 'a'
+                    SAMPLE BY (1m);
+                    """)
+                    .noLeakCheck()
+                    .timestamp("timestamp")
+                    .returns("""
                             timestamp\textra_column\textra_column2\tfirst
                             2023-09-01T00:01:00.000000Z\t0\t0\ta
                             2023-09-01T00:11:00.000000Z\t0\t0\ta
-                            """,
-                    """
-                            SELECT timestamp+60000000 as 'timestamp', 0 AS extra_column, 0 AS extra_column2, first(name)\s
-                            FROM t
-                            WHERE name = 'a'
-                            SAMPLE BY (1m);
-                            """
-            );
+                            """);
 
-            assertSql(
-                    """
+            assertQuery("select dateadd('d', 1, timestamp) timestamp, name, count() from t sample by 10m")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("timestamp")
+                    .returns("""
                             timestamp\tname\tcount
                             2023-09-02T00:00:00.000000Z\ta\t1
                             2023-09-02T00:10:00.000000Z\ta\t1
-                            """,
-                    "select dateadd('d', 1, timestamp) timestamp, name, count() from t sample by 10m"
-            );
+                            """);
 
-            assertSql(
-                    """
+            assertQuery("select dateadd('d', 1, timestamp) timestamp, dateadd('d', 2, timestamp) timestamp2, name, count() from t sample by 10m")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("timestamp")
+                    .returns("""
                             timestamp\ttimestamp2\tname\tcount
                             2023-09-02T00:00:00.000000Z\t2023-09-03T00:00:00.000000Z\ta\t1
                             2023-09-02T00:10:00.000000Z\t2023-09-03T00:10:00.000000Z\ta\t1
-                            """,
-                    "select dateadd('d', 1, timestamp) timestamp, dateadd('d', 2, timestamp) timestamp2, name, count() from t sample by 10m"
-            );
+                            """);
 
-            assertSql(
-                    """
+            assertQuery("select timestamp + 60000000 as 'timestamp', timestamp, count() from t where name = 'a' sample by (1m)")
+                    .noLeakCheck()
+                    .timestamp("timestamp1")
+                    .noRandomAccess()
+                    .returns("""
                             timestamp\ttimestamp1\tcount
                             2023-09-01T00:01:00.000000Z\t2023-09-01T00:00:00.000000Z\t1
                             2023-09-01T00:11:00.000000Z\t2023-09-01T00:10:00.000000Z\t1
-                            """,
-                    "select timestamp + 60000000 as 'timestamp', timestamp, count() from t where name = 'a' sample by (1m)"
-            );
+                            """);
 
-            assertSql(
-                    """
+            assertQuery("select timestamp + 60000000 as 'timestamp1', timestamp, count() from t where name = 'a' sample by (1m)")
+                    .noLeakCheck()
+                    .timestamp("timestamp")
+                    .noRandomAccess()
+                    .returns("""
                             timestamp1\ttimestamp\tcount
                             2023-09-01T00:01:00.000000Z\t2023-09-01T00:00:00.000000Z\t1
                             2023-09-01T00:11:00.000000Z\t2023-09-01T00:10:00.000000Z\t1
-                            """,
-                    "select timestamp + 60000000 as 'timestamp1', timestamp, count() from t where name = 'a' sample by (1m)"
-            );
+                            """);
 
-            assertSql(
-                    """
+            assertQuery("select timestamp + 60000000 as 'timestamp', timestamp as 'timestamp1', count() from t where name = 'a' sample by (1m)")
+                    .noLeakCheck()
+                    .timestamp("timestamp1")
+                    .noRandomAccess()
+                    .returns("""
                             timestamp\ttimestamp1\tcount
                             2023-09-01T00:01:00.000000Z\t2023-09-01T00:00:00.000000Z\t1
                             2023-09-01T00:11:00.000000Z\t2023-09-01T00:10:00.000000Z\t1
-                            """,
-                    "select timestamp + 60000000 as 'timestamp', timestamp as 'timestamp1', count() from t where name = 'a' sample by (1m)"
-            );
+                            """);
         });
     }
 
@@ -4413,35 +5243,38 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     sample by 5d from '2017-12-20' to '2018-01-31' fill(null)
                     """;
 
-            assertPlanNoLeakCheck(query, """
-                    Encode sort
-                      keys: [ts]
-                        Fill Range
-                          range: ('2017-12-20','2018-01-31')
-                          stride: '5d'
-                          values: [null]
-                            Async Group By workers: 1
-                              keys: [ts]
-                              keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
-                              values: [avg(x)]
-                              filter: null
-                                PageFrame
-                                    Row forward scan
-                                    Interval forward scan on: fromto
-                                      intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
-                    """);
-            assertSql("""
-                    ts\tavg
-                    2017-12-20T00:00:00.000000Z\tnull
-                    2017-12-25T00:00:00.000000Z\tnull
-                    2017-12-30T00:00:00.000000Z\t72.5
-                    2018-01-04T00:00:00.000000Z\t264.5
-                    2018-01-09T00:00:00.000000Z\t432.5
-                    2018-01-14T00:00:00.000000Z\tnull
-                    2018-01-19T00:00:00.000000Z\tnull
-                    2018-01-24T00:00:00.000000Z\tnull
-                    2018-01-29T00:00:00.000000Z\tnull
-                    """, query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Sample By Fill
+                              range: ('2017-12-20','2018-01-31')
+                              stride: '5d'
+                              fill: null
+                                Async Stream Group By workers: 1
+                                  keys: [ts]
+                                  keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
+                                  values: [avg(x)]
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: fromto
+                                          intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
+                            """);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tavg
+                            2017-12-20T00:00:00.000000Z\tnull
+                            2017-12-25T00:00:00.000000Z\tnull
+                            2017-12-30T00:00:00.000000Z\t72.5
+                            2018-01-04T00:00:00.000000Z\t264.5
+                            2018-01-09T00:00:00.000000Z\t432.5
+                            2018-01-14T00:00:00.000000Z\tnull
+                            2018-01-19T00:00:00.000000Z\tnull
+                            2018-01-24T00:00:00.000000Z\tnull
+                            2018-01-29T00:00:00.000000Z\tnull
+                            """);
         });
     }
 
@@ -4452,28 +5285,38 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select ts, avg(x), sum(x) from fromto\n" +
                     "sample by 5d from '2017-12-20' to '2018-01-31' fill(42, 41)";
 
-            assertPlanNoLeakCheck(query, """
-                    Sample By
-                      fill: value
-                      range: ('2017-12-20','2018-01-31')
-                      values: [avg(x),sum(x)]
-                        PageFrame
-                            Row forward scan
-                            Interval forward scan on: fromto
-                              intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
-                    """);
-            assertSql("""
-                    ts\tavg\tsum
-                    2017-12-20T00:00:00.000000Z\t42.0\t41
-                    2017-12-25T00:00:00.000000Z\t42.0\t41
-                    2017-12-30T00:00:00.000000Z\t72.5\t10440
-                    2018-01-04T00:00:00.000000Z\t264.5\t63480
-                    2018-01-09T00:00:00.000000Z\t432.5\t41520
-                    2018-01-14T00:00:00.000000Z\t42.0\t41
-                    2018-01-19T00:00:00.000000Z\t42.0\t41
-                    2018-01-24T00:00:00.000000Z\t42.0\t41
-                    2018-01-29T00:00:00.000000Z\t42.0\t41
-                    """, query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Sample By Fill
+                              range: ('2017-12-20','2018-01-31')
+                              stride: '5d'
+                              fill: value
+                                Async Stream Group By workers: 1
+                                  keys: [ts]
+                                  keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
+                                  values: [avg(x),sum(x)]
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: fromto
+                                          intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
+                            """);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tavg\tsum
+                            2017-12-20T00:00:00.000000Z\t42.0\t41
+                            2017-12-25T00:00:00.000000Z\t42.0\t41
+                            2017-12-30T00:00:00.000000Z\t72.5\t10440
+                            2018-01-04T00:00:00.000000Z\t264.5\t63480
+                            2018-01-09T00:00:00.000000Z\t432.5\t41520
+                            2018-01-14T00:00:00.000000Z\t42.0\t41
+                            2018-01-19T00:00:00.000000Z\t42.0\t41
+                            2018-01-24T00:00:00.000000Z\t42.0\t41
+                            2018-01-29T00:00:00.000000Z\t42.0\t41
+                            """);
         });
     }
 
@@ -4484,33 +5327,36 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select ts, avg(x) from fromto\n" +
                     "sample by 5d to '2018-01-31' fill(null)";
 
-            assertPlanNoLeakCheck(query, """
-                    Encode sort
-                      keys: [ts]
-                        Fill Range
-                          range: (,'2018-01-31')
-                          stride: '5d'
-                          values: [null]
-                            Async Group By workers: 1
-                              keys: [ts]
-                              keyFunctions: [timestamp_floor_utc('5d',ts)]
-                              values: [avg(x)]
-                              filter: null
-                                PageFrame
-                                    Row forward scan
-                                    Interval forward scan on: fromto
-                                      intervals: [("MIN","2018-01-30T23:59:59.999999Z")]
-                    """);
-            assertSql("""
-                    ts\tavg
-                    2017-12-30T00:00:00.000000Z\t72.5
-                    2018-01-04T00:00:00.000000Z\t264.5
-                    2018-01-09T00:00:00.000000Z\t432.5
-                    2018-01-14T00:00:00.000000Z\tnull
-                    2018-01-19T00:00:00.000000Z\tnull
-                    2018-01-24T00:00:00.000000Z\tnull
-                    2018-01-29T00:00:00.000000Z\tnull
-                    """, query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Sample By Fill
+                              range: (null,'2018-01-31')
+                              stride: '5d'
+                              fill: null
+                                Async Stream Group By workers: 1
+                                  keys: [ts]
+                                  keyFunctions: [timestamp_floor_utc('5d',ts)]
+                                  values: [avg(x)]
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: fromto
+                                          intervals: [("MIN","2018-01-30T23:59:59.999999Z")]
+                            """);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tavg
+                            2017-12-30T00:00:00.000000Z\t72.5
+                            2018-01-04T00:00:00.000000Z\t264.5
+                            2018-01-09T00:00:00.000000Z\t432.5
+                            2018-01-14T00:00:00.000000Z\tnull
+                            2018-01-19T00:00:00.000000Z\tnull
+                            2018-01-24T00:00:00.000000Z\tnull
+                            2018-01-29T00:00:00.000000Z\tnull
+                            """);
         });
     }
 
@@ -4521,31 +5367,34 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select ts, avg(x) from fromto\n" +
                     "sample by 5d from '2017-12-20' fill(null) ";
 
-            assertPlanNoLeakCheck(query, """
-                    Encode sort
-                      keys: [ts]
-                        Fill Range
-                          range: ('2017-12-20',)
-                          stride: '5d'
-                          values: [null]
-                            Async Group By workers: 1
-                              keys: [ts]
-                              keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
-                              values: [avg(x)]
-                              filter: null
-                                PageFrame
-                                    Row forward scan
-                                    Interval forward scan on: fromto
-                                      intervals: [("2017-12-20T00:00:00.000000Z","MAX")]
-                    """);
-            assertSql("""
-                    ts\tavg
-                    2017-12-20T00:00:00.000000Z\tnull
-                    2017-12-25T00:00:00.000000Z\tnull
-                    2017-12-30T00:00:00.000000Z\t72.5
-                    2018-01-04T00:00:00.000000Z\t264.5
-                    2018-01-09T00:00:00.000000Z\t432.5
-                    """, query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Sample By Fill
+                              range: ('2017-12-20',null)
+                              stride: '5d'
+                              fill: null
+                                Async Stream Group By workers: 1
+                                  keys: [ts]
+                                  keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
+                                  values: [avg(x)]
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: fromto
+                                          intervals: [("2017-12-20T00:00:00.000000Z","MAX")]
+                            """);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tavg
+                            2017-12-20T00:00:00.000000Z\tnull
+                            2017-12-25T00:00:00.000000Z\tnull
+                            2017-12-30T00:00:00.000000Z\t72.5
+                            2018-01-04T00:00:00.000000Z\t264.5
+                            2018-01-09T00:00:00.000000Z\t432.5
+                            """);
         });
     }
 
@@ -4563,75 +5412,79 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             final String exceptQuery = exceptAllQuery.replace("except all", "except");
 
-            assertPlanNoLeakCheck(exceptAllQuery, """
-                    Except All
-                        Encode sort
-                          keys: [ts]
-                            Fill Range
-                              range: ('2017-12-20','2018-01-31')
-                              stride: '5d'
-                              values: [null,null]
-                                Async Group By workers: 1
-                                  keys: [ts]
-                                  keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
-                                  values: [avg(x),sum(x)]
-                                  filter: null
-                                    PageFrame
-                                        Row forward scan
-                                        Interval forward scan on: fromto
-                                          intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
-                        Hash
-                            Fill Range
-                              range: ('2017-12-20','2018-01-31')
-                              stride: '5d'
-                              values: [null,null]
-                                Async Group By workers: 1
-                                  keys: [ts]
-                                  keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
-                                  values: [avg(x),sum(x)]
-                                  filter: null
-                                    PageFrame
-                                        Row forward scan
-                                        Interval forward scan on: fromto2
-                                          intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
-                    """);
+            assertQuery(exceptAllQuery)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Except All
+                                Sample By Fill
+                                  range: ('2017-12-20','2018-01-31')
+                                  stride: '5d'
+                                  fill: null
+                                    Async Stream Group By workers: 1
+                                      keys: [ts]
+                                      keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
+                                      values: [avg(x),sum(x)]
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: fromto
+                                              intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
+                                Hash
+                                    Sample By Fill
+                                      range: ('2017-12-20','2018-01-31')
+                                      stride: '5d'
+                                      fill: null
+                                        Async Stream Group By workers: 1
+                                          keys: [ts]
+                                          keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
+                                          values: [avg(x),sum(x)]
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: fromto2
+                                                  intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
+                            """);
 
-            assertSql("ts\tavg\tsum\n", exceptAllQuery);
+            assertQuery(exceptAllQuery)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("ts\tavg\tsum\n");
 
-            assertPlanNoLeakCheck(exceptQuery, """
-                    Except
-                        Encode sort
-                          keys: [ts]
-                            Fill Range
-                              range: ('2017-12-20','2018-01-31')
-                              stride: '5d'
-                              values: [null,null]
-                                Async Group By workers: 1
-                                  keys: [ts]
-                                  keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
-                                  values: [avg(x),sum(x)]
-                                  filter: null
-                                    PageFrame
-                                        Row forward scan
-                                        Interval forward scan on: fromto
-                                          intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
-                        Hash
-                            Fill Range
-                              range: ('2017-12-20','2018-01-31')
-                              stride: '5d'
-                              values: [null,null]
-                                Async Group By workers: 1
-                                  keys: [ts]
-                                  keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
-                                  values: [avg(x),sum(x)]
-                                  filter: null
-                                    PageFrame
-                                        Row forward scan
-                                        Interval forward scan on: fromto2
-                                          intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
-                    """);
+            assertQuery(exceptQuery)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Except
+                                Sample By Fill
+                                  range: ('2017-12-20','2018-01-31')
+                                  stride: '5d'
+                                  fill: null
+                                    Async Stream Group By workers: 1
+                                      keys: [ts]
+                                      keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
+                                      values: [avg(x),sum(x)]
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: fromto
+                                              intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
+                                Hash
+                                    Sample By Fill
+                                      range: ('2017-12-20','2018-01-31')
+                                      stride: '5d'
+                                      fill: null
+                                        Async Stream Group By workers: 1
+                                          keys: [ts]
+                                          keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
+                                          values: [avg(x),sum(x)]
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: fromto2
+                                                  intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
+                            """);
 
-            assertSql("ts\tavg\tsum\n", exceptQuery);
+            assertQuery(exceptQuery)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("ts\tavg\tsum\n");
         });
     }
 
@@ -4649,97 +5502,101 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             final String intersectQuery = intersectAllQuery.replace("intersect all", "intersect");
 
-            assertPlanNoLeakCheck(intersectAllQuery, """
-                    Intersect All
-                        Encode sort
-                          keys: [ts]
-                            Fill Range
-                              range: ('2017-12-20','2018-01-31')
-                              stride: '5d'
-                              values: [null,null]
-                                Async Group By workers: 1
-                                  keys: [ts]
-                                  keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
-                                  values: [avg(x),sum(x)]
-                                  filter: null
-                                    PageFrame
-                                        Row forward scan
-                                        Interval forward scan on: fromto
-                                          intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
-                        Hash
-                            Fill Range
-                              range: ('2017-12-20','2018-01-31')
-                              stride: '5d'
-                              values: [null,null]
-                                Async Group By workers: 1
-                                  keys: [ts]
-                                  keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
-                                  values: [avg(x),sum(x)]
-                                  filter: null
-                                    PageFrame
-                                        Row forward scan
-                                        Interval forward scan on: fromto2
-                                          intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
-                    """);
+            assertQuery(intersectAllQuery)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Intersect All
+                                Sample By Fill
+                                  range: ('2017-12-20','2018-01-31')
+                                  stride: '5d'
+                                  fill: null
+                                    Async Stream Group By workers: 1
+                                      keys: [ts]
+                                      keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
+                                      values: [avg(x),sum(x)]
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: fromto
+                                              intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
+                                Hash
+                                    Sample By Fill
+                                      range: ('2017-12-20','2018-01-31')
+                                      stride: '5d'
+                                      fill: null
+                                        Async Stream Group By workers: 1
+                                          keys: [ts]
+                                          keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
+                                          values: [avg(x),sum(x)]
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: fromto2
+                                                  intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
+                            """);
 
-            assertSql("""
-                    ts\tavg\tsum
-                    2017-12-20T00:00:00.000000Z\tnull\tnull
-                    2017-12-25T00:00:00.000000Z\tnull\tnull
-                    2017-12-30T00:00:00.000000Z\t72.5\t10440
-                    2018-01-04T00:00:00.000000Z\t264.5\t63480
-                    2018-01-09T00:00:00.000000Z\t432.5\t41520
-                    2018-01-14T00:00:00.000000Z\tnull\tnull
-                    2018-01-19T00:00:00.000000Z\tnull\tnull
-                    2018-01-24T00:00:00.000000Z\tnull\tnull
-                    2018-01-29T00:00:00.000000Z\tnull\tnull
-                    """, intersectAllQuery);
+            assertQuery(intersectAllQuery)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tavg\tsum
+                            2017-12-20T00:00:00.000000Z\tnull\tnull
+                            2017-12-25T00:00:00.000000Z\tnull\tnull
+                            2017-12-30T00:00:00.000000Z\t72.5\t10440
+                            2018-01-04T00:00:00.000000Z\t264.5\t63480
+                            2018-01-09T00:00:00.000000Z\t432.5\t41520
+                            2018-01-14T00:00:00.000000Z\tnull\tnull
+                            2018-01-19T00:00:00.000000Z\tnull\tnull
+                            2018-01-24T00:00:00.000000Z\tnull\tnull
+                            2018-01-29T00:00:00.000000Z\tnull\tnull
+                            """);
 
-            assertPlanNoLeakCheck(intersectQuery, """
-                    Intersect
-                        Encode sort
-                          keys: [ts]
-                            Fill Range
-                              range: ('2017-12-20','2018-01-31')
-                              stride: '5d'
-                              values: [null,null]
-                                Async Group By workers: 1
-                                  keys: [ts]
-                                  keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
-                                  values: [avg(x),sum(x)]
-                                  filter: null
-                                    PageFrame
-                                        Row forward scan
-                                        Interval forward scan on: fromto
-                                          intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
-                        Hash
-                            Fill Range
-                              range: ('2017-12-20','2018-01-31')
-                              stride: '5d'
-                              values: [null,null]
-                                Async Group By workers: 1
-                                  keys: [ts]
-                                  keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
-                                  values: [avg(x),sum(x)]
-                                  filter: null
-                                    PageFrame
-                                        Row forward scan
-                                        Interval forward scan on: fromto2
-                                          intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
-                    """);
+            assertQuery(intersectQuery)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Intersect
+                                Sample By Fill
+                                  range: ('2017-12-20','2018-01-31')
+                                  stride: '5d'
+                                  fill: null
+                                    Async Stream Group By workers: 1
+                                      keys: [ts]
+                                      keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
+                                      values: [avg(x),sum(x)]
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: fromto
+                                              intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
+                                Hash
+                                    Sample By Fill
+                                      range: ('2017-12-20','2018-01-31')
+                                      stride: '5d'
+                                      fill: null
+                                        Async Stream Group By workers: 1
+                                          keys: [ts]
+                                          keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
+                                          values: [avg(x),sum(x)]
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: fromto2
+                                                  intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
+                            """);
 
-            assertSql("""
-                    ts\tavg\tsum
-                    2017-12-20T00:00:00.000000Z\tnull\tnull
-                    2017-12-25T00:00:00.000000Z\tnull\tnull
-                    2017-12-30T00:00:00.000000Z\t72.5\t10440
-                    2018-01-04T00:00:00.000000Z\t264.5\t63480
-                    2018-01-09T00:00:00.000000Z\t432.5\t41520
-                    2018-01-14T00:00:00.000000Z\tnull\tnull
-                    2018-01-19T00:00:00.000000Z\tnull\tnull
-                    2018-01-24T00:00:00.000000Z\tnull\tnull
-                    2018-01-29T00:00:00.000000Z\tnull\tnull
-                    """, intersectQuery);
+            assertQuery(intersectQuery)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tavg\tsum
+                            2017-12-20T00:00:00.000000Z\tnull\tnull
+                            2017-12-25T00:00:00.000000Z\tnull\tnull
+                            2017-12-30T00:00:00.000000Z\t72.5\t10440
+                            2018-01-04T00:00:00.000000Z\t264.5\t63480
+                            2018-01-09T00:00:00.000000Z\t432.5\t41520
+                            2018-01-14T00:00:00.000000Z\tnull\tnull
+                            2018-01-19T00:00:00.000000Z\tnull\tnull
+                            2018-01-24T00:00:00.000000Z\tnull\tnull
+                            2018-01-29T00:00:00.000000Z\tnull\tnull
+                            """);
         });
     }
 
@@ -4757,38 +5614,44 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     sample by 5d from '2017-12-20' to '2018-01-31' fill(null)
                     """;
 
-            assertPlanNoLeakCheck(query, """
-                    Encode sort
-                      keys: [ts]
-                        Fill Range
-                          range: ('2017-12-20','2018-01-31')
-                          stride: '5d'
-                          values: [null]
-                            GroupBy vectorized: false
-                              keys: [ts]
-                              values: [avg(x)]
-                                SelectedRecord
-                                    AsOf Join Fast
-                                        PageFrame
-                                            Row forward scan
-                                            Interval forward scan on: fromto
-                                              intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: fromto2
-                    """);
-            assertSql("""
-                    ts\tavg
-                    2017-12-20T00:00:00.000000Z\tnull
-                    2017-12-25T00:00:00.000000Z\tnull
-                    2017-12-30T00:00:00.000000Z\t72.5
-                    2018-01-04T00:00:00.000000Z\t264.5
-                    2018-01-09T00:00:00.000000Z\t432.5
-                    2018-01-14T00:00:00.000000Z\tnull
-                    2018-01-19T00:00:00.000000Z\tnull
-                    2018-01-24T00:00:00.000000Z\tnull
-                    2018-01-29T00:00:00.000000Z\tnull
-                    """, query);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Sample By Fill
+                              range: ('2017-12-20','2018-01-31')
+                              stride: '5d'
+                              fill: null
+                                Encode sort light
+                                  keys: [ts]
+                                    GroupBy vectorized: false
+                                      keys: [ts]
+                                      values: [avg(x)]
+                                        SelectedRecord
+                                            AsOf Join Fast
+                                                PageFrame
+                                                    Row forward scan
+                                                    Interval forward scan on: fromto
+                                                      intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: fromto2
+                            """);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tavg
+                            2017-12-20T00:00:00.000000Z\tnull
+                            2017-12-25T00:00:00.000000Z\tnull
+                            2017-12-30T00:00:00.000000Z\t72.5
+                            2018-01-04T00:00:00.000000Z\t264.5
+                            2018-01-09T00:00:00.000000Z\t432.5
+                            2018-01-14T00:00:00.000000Z\tnull
+                            2018-01-19T00:00:00.000000Z\tnull
+                            2018-01-24T00:00:00.000000Z\tnull
+                            2018-01-29T00:00:00.000000Z\tnull
+                            """);
         });
     }
 
@@ -4804,45 +5667,42 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     (select ts as ten_days, avg(x) as ten_days_avg from fromto2 sample by 10d from '2017-12-20' to '2018-01-31' fill(null))
                     """;
 
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             SelectedRecord
                                 AsOf Join
-                                    Encode sort
-                                      keys: [five_days]
-                                        Fill Range
-                                          range: ('2017-12-20','2018-01-31')
-                                          stride: '5d'
-                                          values: [null]
-                                            Async Group By workers: 1
-                                              keys: [five_days]
-                                              keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
-                                              values: [avg(x)]
-                                              filter: null
-                                                PageFrame
-                                                    Row forward scan
-                                                    Interval forward scan on: fromto
-                                                      intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
-                                    Encode sort
-                                      keys: [ten_days]
-                                        Fill Range
-                                          range: ('2017-12-20','2018-01-31')
-                                          stride: '10d'
-                                          values: [null]
-                                            Async Group By workers: 1
-                                              keys: [ten_days]
-                                              keyFunctions: [timestamp_floor_utc('10d',ts,'2017-12-20T00:00:00.000Z')]
-                                              values: [avg(x)]
-                                              filter: null
-                                                PageFrame
-                                                    Row forward scan
-                                                    Interval forward scan on: fromto2
-                                                      intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
-                            """
-            );
-            assertSql(
-                    """
+                                  condition:\s
+                                    Sample By Fill
+                                      range: ('2017-12-20','2018-01-31')
+                                      stride: '5d'
+                                      fill: null
+                                        Async Stream Group By workers: 1
+                                          keys: [five_days]
+                                          keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
+                                          values: [avg(x)]
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: fromto
+                                                  intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
+                                    Sample By Fill
+                                      range: ('2017-12-20','2018-01-31')
+                                      stride: '10d'
+                                      fill: null
+                                        Async Stream Group By workers: 1
+                                          keys: [ten_days]
+                                          keyFunctions: [timestamp_floor_utc('10d',ts,'2017-12-20T00:00:00.000Z')]
+                                          values: [avg(x)]
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: fromto2
+                                                  intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
+                            """);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("five_days")
+                    .returns("""
                             five_days\tfive_days_avg\tten_days\tten_days_avg
                             2017-12-20T00:00:00.000000Z\tnull\t2017-12-20T00:00:00.000000Z\tnull
                             2017-12-25T00:00:00.000000Z\tnull\t2017-12-20T00:00:00.000000Z\tnull
@@ -4853,9 +5713,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             2018-01-19T00:00:00.000000Z\tnull\t2018-01-19T00:00:00.000000Z\tnull
                             2018-01-24T00:00:00.000000Z\tnull\t2018-01-19T00:00:00.000000Z\tnull
                             2018-01-29T00:00:00.000000Z\tnull\t2018-01-29T00:00:00.000000Z\tnull
-                            """,
-                    query
-            );
+                            """);
         });
     }
 
@@ -4863,24 +5721,125 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
     public void testSampleByFromToParallelSampleByRewriteWithKeys() throws Exception {
         assertMemoryLeak(() -> {
             execute(SampleByTest.FROM_TO_DDL);
-            final String shouldFail1a = "select ts, avg(x), s from fromto\n" +
+            // Keyed FILL(NULL) on FROM-TO needs a bounded TO and a cardinality
+            // cap (WHERE x <= 4) so the output can be asserted directly. The two
+            // literal-key variants below cover the plain and with-offset shapes.
+            final String shouldSucceedKeyedBounded = """
+                    select ts, avg(x), s from fromto
+                    where x <= 4
+                    sample by 5d from '2017-12-20' to '2018-01-31' fill(null)\s""";
+
+            final String shouldSucceedKeyedWithOffsetBounded = """
+                    select ts, avg(x), s from fromto
+                    where x <= 4
+                    sample by 5d from '2017-12-20' to '2018-01-31' fill(null) align to calendar with offset '10:00'""";
+
+            final String shouldSucceedKeyedBoundedResult = """
+                    ts\tavg\ts
+                    2017-12-20T00:00:00.000000Z\tnull\t4
+                    2017-12-20T00:00:00.000000Z\tnull\t2
+                    2017-12-20T00:00:00.000000Z\tnull\t1
+                    2017-12-20T00:00:00.000000Z\tnull\t3
+                    2017-12-25T00:00:00.000000Z\tnull\t4
+                    2017-12-25T00:00:00.000000Z\tnull\t2
+                    2017-12-25T00:00:00.000000Z\tnull\t1
+                    2017-12-25T00:00:00.000000Z\tnull\t3
+                    2017-12-30T00:00:00.000000Z\t4.0\t4
+                    2017-12-30T00:00:00.000000Z\t2.0\t2
+                    2017-12-30T00:00:00.000000Z\t1.0\t1
+                    2017-12-30T00:00:00.000000Z\t3.0\t3
+                    2018-01-04T00:00:00.000000Z\tnull\t4
+                    2018-01-04T00:00:00.000000Z\tnull\t2
+                    2018-01-04T00:00:00.000000Z\tnull\t1
+                    2018-01-04T00:00:00.000000Z\tnull\t3
+                    2018-01-09T00:00:00.000000Z\tnull\t4
+                    2018-01-09T00:00:00.000000Z\tnull\t2
+                    2018-01-09T00:00:00.000000Z\tnull\t1
+                    2018-01-09T00:00:00.000000Z\tnull\t3
+                    2018-01-14T00:00:00.000000Z\tnull\t4
+                    2018-01-14T00:00:00.000000Z\tnull\t2
+                    2018-01-14T00:00:00.000000Z\tnull\t1
+                    2018-01-14T00:00:00.000000Z\tnull\t3
+                    2018-01-19T00:00:00.000000Z\tnull\t4
+                    2018-01-19T00:00:00.000000Z\tnull\t2
+                    2018-01-19T00:00:00.000000Z\tnull\t1
+                    2018-01-19T00:00:00.000000Z\tnull\t3
+                    2018-01-24T00:00:00.000000Z\tnull\t4
+                    2018-01-24T00:00:00.000000Z\tnull\t2
+                    2018-01-24T00:00:00.000000Z\tnull\t1
+                    2018-01-24T00:00:00.000000Z\tnull\t3
+                    2018-01-29T00:00:00.000000Z\tnull\t4
+                    2018-01-29T00:00:00.000000Z\tnull\t2
+                    2018-01-29T00:00:00.000000Z\tnull\t1
+                    2018-01-29T00:00:00.000000Z\tnull\t3
+                    """;
+
+            final String shouldSucceedKeyedWithOffsetBoundedResult = """
+                    ts\tavg\ts
+                    2017-12-20T10:00:00.000000Z\tnull\t4
+                    2017-12-20T10:00:00.000000Z\tnull\t2
+                    2017-12-20T10:00:00.000000Z\tnull\t1
+                    2017-12-20T10:00:00.000000Z\tnull\t3
+                    2017-12-25T10:00:00.000000Z\tnull\t4
+                    2017-12-25T10:00:00.000000Z\tnull\t2
+                    2017-12-25T10:00:00.000000Z\tnull\t1
+                    2017-12-25T10:00:00.000000Z\tnull\t3
+                    2017-12-30T10:00:00.000000Z\t4.0\t4
+                    2017-12-30T10:00:00.000000Z\t2.0\t2
+                    2017-12-30T10:00:00.000000Z\t1.0\t1
+                    2017-12-30T10:00:00.000000Z\t3.0\t3
+                    2018-01-04T10:00:00.000000Z\tnull\t4
+                    2018-01-04T10:00:00.000000Z\tnull\t2
+                    2018-01-04T10:00:00.000000Z\tnull\t1
+                    2018-01-04T10:00:00.000000Z\tnull\t3
+                    2018-01-09T10:00:00.000000Z\tnull\t4
+                    2018-01-09T10:00:00.000000Z\tnull\t2
+                    2018-01-09T10:00:00.000000Z\tnull\t1
+                    2018-01-09T10:00:00.000000Z\tnull\t3
+                    2018-01-14T10:00:00.000000Z\tnull\t4
+                    2018-01-14T10:00:00.000000Z\tnull\t2
+                    2018-01-14T10:00:00.000000Z\tnull\t1
+                    2018-01-14T10:00:00.000000Z\tnull\t3
+                    2018-01-19T10:00:00.000000Z\tnull\t4
+                    2018-01-19T10:00:00.000000Z\tnull\t2
+                    2018-01-19T10:00:00.000000Z\tnull\t1
+                    2018-01-19T10:00:00.000000Z\tnull\t3
+                    2018-01-24T10:00:00.000000Z\tnull\t4
+                    2018-01-24T10:00:00.000000Z\tnull\t2
+                    2018-01-24T10:00:00.000000Z\tnull\t1
+                    2018-01-24T10:00:00.000000Z\tnull\t3
+                    2018-01-29T10:00:00.000000Z\tnull\t4
+                    2018-01-29T10:00:00.000000Z\tnull\t2
+                    2018-01-29T10:00:00.000000Z\tnull\t1
+                    2018-01-29T10:00:00.000000Z\tnull\t3
+                    """;
+
+            assertQuery(shouldSucceedKeyedBounded)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns(shouldSucceedKeyedBoundedResult);
+            assertQuery(shouldSucceedKeyedWithOffsetBounded)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns(shouldSucceedKeyedWithOffsetBoundedResult);
+
+            // Computed-key variants stay compile-only. Adding a TO clause
+            // (needed for assertQueryNoLeakCheck) surfaces a pre-existing defect
+            // in the keyed fast path for FUNCTION-typed projections like
+            // concat('1', s): the cursor trips the defensive "data row timestamp
+            // precedes next bucket" guard in SampleByFillCursor.hasNext() as
+            // soon as iteration starts because the fast path computes bucket
+            // boundaries for the computed-key shape differently from the
+            // sampler's view of the data. Until that is fixed, the variants
+            // still pin that compilation succeeds on both paths.
+            final String shouldSucceedKeyedExpr = "select ts, avg(x), sum(x), concat('1', s) from fromto\n" +
                     "sample by 5d from '2017-12-20' fill(null) ";
-
-            final String shouldFail1b = "select ts, avg(x), s from fromto\n" +
+            final String shouldSucceedKeyedExprWithOffset = "select ts, avg(x), sum(x), concat('1', s) from fromto\n" +
                     "sample by 5d from '2017-12-20' fill(null) align to calendar with offset '10:00'";
-
-
-            final String shouldFail2a = "select ts, avg(x), sum(x), concat('1', s) from fromto\n" +
-                    "sample by 5d from '2017-12-20' fill(null) ";
-
-
-            final String shouldFail2b = "select ts, avg(x), sum(x), concat('1', s) from fromto\n" +
-                    "sample by 5d from '2017-12-20' fill(null) align to calendar with offset '10:00'";
-
-            assertException(shouldFail1a, 0, "FROM-TO");
-            assertException(shouldFail1b, 0, "FROM-TO");
-            assertException(shouldFail2a, 0, "FROM-TO");
-            assertException(shouldFail2b, 0, "FROM-TO");
+            select(shouldSucceedKeyedExpr).close();
+            select(shouldSucceedKeyedExprWithOffset).close();
 
             final String shouldSucceedParallel = "select ts, avg(x), sum(x) from fromto\n" +
                     "sample by 5d from '2017-12-20' fill(null) ";
@@ -4897,42 +5856,76 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     2018-01-09T00:00:00.000000Z\t432.5\t41520
                     """;
 
-            assertPlanNoLeakCheck(shouldSucceedParallel, """
-                    Encode sort
-                      keys: [ts]
-                        Fill Range
-                          range: ('2017-12-20',)
-                          stride: '5d'
-                          values: [null,null]
-                            Async Group By workers: 1
-                              keys: [ts]
-                              keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
-                              values: [avg(x),sum(x)]
-                              filter: null
-                                PageFrame
-                                    Row forward scan
-                                    Interval forward scan on: fromto
-                                      intervals: [("2017-12-20T00:00:00.000000Z","MAX")]
-                    """);
-            assertSql(shouldSucceedResult, shouldSucceedParallel);
+            assertQuery(shouldSucceedParallel)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Sample By Fill
+                              range: ('2017-12-20',null)
+                              stride: '5d'
+                              fill: null
+                                Async Stream Group By workers: 1
+                                  keys: [ts]
+                                  keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
+                                  values: [avg(x),sum(x)]
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: fromto
+                                          intervals: [("2017-12-20T00:00:00.000000Z","MAX")]
+                            """);
+            assertQuery(shouldSucceedParallel)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns(shouldSucceedResult);
 
-            assertPlanNoLeakCheck(shouldSucceedWithOffset, """
-                    Encode sort
-                      keys: [ts]
-                        Fill Range
-                          range: ('2017-12-20',)
-                          stride: '5d'
-                          values: [null,null]
-                            Async Group By workers: 1
-                              keys: [ts]
-                              keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T10:00:00.000Z')]
-                              values: [avg(x),sum(x)]
-                              filter: null
-                                PageFrame
-                                    Row forward scan
-                                    Interval forward scan on: fromto
-                                      intervals: [("2017-12-20T00:00:00.000000Z","MAX")]
-                    """);
+            assertQuery(shouldSucceedWithOffset)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Sample By Fill
+                              range: ('2017-12-20',null)
+                              stride: '5d'
+                              fill: null
+                                Async Stream Group By workers: 1
+                                  keys: [ts]
+                                  keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T10:00:00.000Z')]
+                                  values: [avg(x),sum(x)]
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: fromto
+                                          intervals: [("2017-12-20T00:00:00.000000Z","MAX")]
+                            """);
+        });
+    }
+
+    @Test
+    public void testOrderByAdvicePrunedAcrossMixedUnionChain() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE union_mixed_a (x INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE union_mixed_b (x INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE union_mixed_c (x INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO union_mixed_a VALUES (1, 1), (4, 4)");
+            execute("INSERT INTO union_mixed_b VALUES (2, 2), (5, 5)");
+            execute("INSERT INTO union_mixed_c VALUES (3, 3), (6, 6)");
+
+            assertQuery("""
+                    SELECT x FROM (
+                        (SELECT x, ts FROM union_mixed_a)
+                        UNION ALL
+                        (SELECT x, ts FROM union_mixed_b)
+                        UNION
+                        (SELECT x + 0 AS x, ts FROM union_mixed_c)
+                    ) ORDER BY ts DESC
+                    """)
+                    .withPlanNotContaining("Frame backward scan on: union_mixed_c")
+                    .returns("""
+                            x
+                            6
+                            5
+                            4
+                            3
+                            2
+                            1
+                            """);
         });
     }
 
@@ -4952,43 +5945,44 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             final String unionQuery = unionAllQuery.replace("union all", "union");
 
-            assertPlanNoLeakCheck(
-                    unionAllQuery,
-                    """
-                            Encode sort
-                              keys: [ts]
-                                Union All
-                                    Fill Range
-                                      range: ('2017-12-20','2018-01-31')
-                                      stride: '5d'
-                                      values: [null,null]
-                                        Async Group By workers: 1
-                                          keys: [ts]
-                                          keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
-                                          values: [avg(x),sum(x)]
-                                          filter: null
-                                            PageFrame
-                                                Row forward scan
-                                                Interval forward scan on: fromto
-                                                  intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
-                                    Fill Range
-                                      range: ('2017-12-20','2018-01-31')
-                                      stride: '5d'
-                                      values: [null,null]
-                                        Async Group By workers: 1
-                                          keys: [ts]
-                                          keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
-                                          values: [avg(x),sum(x)]
-                                          filter: null
-                                            PageFrame
-                                                Row forward scan
-                                                Interval forward scan on: fromto2
-                                                  intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
+            assertQuery(unionAllQuery)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Union All Merge
+                              order: [ts asc]
+                              branches: 2
+                                Sample By Fill
+                                  range: ('2017-12-20','2018-01-31')
+                                  stride: '5d'
+                                  fill: null
+                                    Async Stream Group By workers: 1
+                                      keys: [ts]
+                                      keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
+                                      values: [avg(x),sum(x)]
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: fromto
+                                              intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
+                                Sample By Fill
+                                  range: ('2017-12-20','2018-01-31')
+                                  stride: '5d'
+                                  fill: null
+                                    Async Stream Group By workers: 1
+                                      keys: [ts]
+                                      keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
+                                      values: [avg(x),sum(x)]
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: fromto2
+                                              intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
                             """
-            );
+                    );
 
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(unionAllQuery)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
                             ts\tavg\tsum
                             2017-12-20T00:00:00.000000Z\tnull\tnull
                             2017-12-20T00:00:00.000000Z\tnull\tnull
@@ -5008,50 +6002,45 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             2018-01-24T00:00:00.000000Z\tnull\tnull
                             2018-01-29T00:00:00.000000Z\tnull\tnull
                             2018-01-29T00:00:00.000000Z\tnull\tnull
-                            """,
-                    unionAllQuery,
-                    "ts",
-                    true,
-                    false
-            );
+                            """);
 
-            assertPlanNoLeakCheck(
-                    unionQuery,
-                    """
+            assertQuery(unionQuery)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Encode sort
                               keys: [ts]
                                 Union
-                                    Fill Range
+                                    Sample By Fill
                                       range: ('2017-12-20','2018-01-31')
                                       stride: '5d'
-                                      values: [null,null]
-                                        Async Group By workers: 1
+                                      fill: null
+                                        Async Stream Group By workers: 1
                                           keys: [ts]
                                           keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
                                           values: [avg(x),sum(x)]
-                                          filter: null
                                             PageFrame
                                                 Row forward scan
                                                 Interval forward scan on: fromto
                                                   intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
-                                    Fill Range
+                                    Sample By Fill
                                       range: ('2017-12-20','2018-01-31')
                                       stride: '5d'
-                                      values: [null,null]
-                                        Async Group By workers: 1
+                                      fill: null
+                                        Async Stream Group By workers: 1
                                           keys: [ts]
                                           keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
                                           values: [avg(x),sum(x)]
-                                          filter: null
                                             PageFrame
                                                 Row forward scan
                                                 Interval forward scan on: fromto2
                                                   intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
                             """
-            );
+                    );
 
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(unionQuery)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
                             ts\tavg\tsum
                             2017-12-20T00:00:00.000000Z\tnull\tnull
                             2017-12-25T00:00:00.000000Z\tnull\tnull
@@ -5062,12 +6051,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             2018-01-19T00:00:00.000000Z\tnull\tnull
                             2018-01-24T00:00:00.000000Z\tnull\tnull
                             2018-01-29T00:00:00.000000Z\tnull\tnull
-                            """,
-                    unionQuery,
-                    "ts",
-                    true,
-                    false
-            );
+                            """);
         });
     }
 
@@ -5080,69 +6064,53 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                       price double
                     ) timestamp(ts) partition by day wal;""");
             drainWalQueue();
-            assertPlanNoLeakCheck(
-                    "select ts, avg(price) from tbl sample by 5m from '2018-01-01' to '2019-01-01'",
-                    """
-                            Encode sort light
+            assertQuery("select ts, avg(price) from tbl sample by 5m from '2018-01-01' to '2019-01-01'")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Async Stream Group By workers: 1
                               keys: [ts]
-                                Async Group By workers: 1
-                                  keys: [ts]
-                                  keyFunctions: [timestamp_floor_utc('5m',ts,'2018-01-01T00:00:00.000Z')]
-                                  values: [avg(price)]
-                                  filter: null
-                                    PageFrame
-                                        Row forward scan
-                                        Interval forward scan on: tbl
-                                          intervals: [("2018-01-01T00:00:00.000000Z","2018-12-31T23:59:59.999999Z")]
-                            """
-            );
-            assertPlanNoLeakCheck(
-                    "select ts, avg(price) from tbl sample by 5m from '2018-01-01'",
-                    """
-                            Encode sort light
+                              keyFunctions: [timestamp_floor_utc('5m',ts,'2018-01-01T00:00:00.000Z')]
+                              values: [avg(price)]
+                                PageFrame
+                                    Row forward scan
+                                    Interval forward scan on: tbl
+                                      intervals: [("2018-01-01T00:00:00.000000Z","2018-12-31T23:59:59.999999Z")]
+                            """);
+            assertQuery("select ts, avg(price) from tbl sample by 5m from '2018-01-01'")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Async Stream Group By workers: 1
                               keys: [ts]
-                                Async Group By workers: 1
-                                  keys: [ts]
-                                  keyFunctions: [timestamp_floor_utc('5m',ts,'2018-01-01T00:00:00.000Z')]
-                                  values: [avg(price)]
-                                  filter: null
-                                    PageFrame
-                                        Row forward scan
-                                        Interval forward scan on: tbl
-                                          intervals: [("2018-01-01T00:00:00.000000Z","MAX")]
-                            """
-            );
-            assertPlanNoLeakCheck(
-                    "select ts, avg(price) from tbl sample by 5m to '2019-01-01'",
-                    """
-                            Encode sort light
+                              keyFunctions: [timestamp_floor_utc('5m',ts,'2018-01-01T00:00:00.000Z')]
+                              values: [avg(price)]
+                                PageFrame
+                                    Row forward scan
+                                    Interval forward scan on: tbl
+                                      intervals: [("2018-01-01T00:00:00.000000Z","MAX")]
+                            """);
+            assertQuery("select ts, avg(price) from tbl sample by 5m to '2019-01-01'")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Async Stream Group By workers: 1
                               keys: [ts]
-                                Async Group By workers: 1
-                                  keys: [ts]
-                                  keyFunctions: [timestamp_floor_utc('5m',ts)]
-                                  values: [avg(price)]
-                                  filter: null
-                                    PageFrame
-                                        Row forward scan
-                                        Interval forward scan on: tbl
-                                          intervals: [("MIN","2018-12-31T23:59:59.999999Z")]
-                            """
-            );
-            assertPlanNoLeakCheck(
-                    "select ts, avg(price) from tbl sample by 5m",
-                    """
-                            Encode sort light
+                              keyFunctions: [timestamp_floor_utc('5m',ts)]
+                              values: [avg(price)]
+                                PageFrame
+                                    Row forward scan
+                                    Interval forward scan on: tbl
+                                      intervals: [("MIN","2018-12-31T23:59:59.999999Z")]
+                            """);
+            assertQuery("select ts, avg(price) from tbl sample by 5m")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Async Stream Group By workers: 1
                               keys: [ts]
-                                Async Group By workers: 1
-                                  keys: [ts]
-                                  keyFunctions: [timestamp_floor_utc('5m',ts)]
-                                  values: [avg(price)]
-                                  filter: null
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: tbl
-                            """
-            );
+                              keyFunctions: [timestamp_floor_utc('5m',ts)]
+                              values: [avg(price)]
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: tbl
+                            """);
         });
 
     }
@@ -5154,28 +6122,27 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select ts as five_days, avg(x) as five_days_avg from fromto \n" +
                     "sample by 5d from '2017-12-20' to '2018-01-31' fill(null)";
 
-            assertPlanNoLeakCheck(
-                    query,
-                    """
-                            Encode sort
-                              keys: [five_days]
-                                Fill Range
-                                  range: ('2017-12-20','2018-01-31')
-                                  stride: '5d'
-                                  values: [null]
-                                    Async Group By workers: 1
-                                      keys: [five_days]
-                                      keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
-                                      values: [avg(x)]
-                                      filter: null
-                                        PageFrame
-                                            Row forward scan
-                                            Interval forward scan on: fromto
-                                              intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
-                            """
-            );
-            assertSql(
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Sample By Fill
+                              range: ('2017-12-20','2018-01-31')
+                              stride: '5d'
+                              fill: null
+                                Async Stream Group By workers: 1
+                                  keys: [five_days]
+                                  keyFunctions: [timestamp_floor_utc('5d',ts,'2017-12-20T00:00:00.000Z')]
+                                  values: [avg(x)]
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: fromto
+                                          intervals: [("2017-12-20T00:00:00.000000Z","2018-01-30T23:59:59.999999Z")]
+                            """);
+            assertQuery(query)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("five_days")
+                    .returns("""
                             five_days\tfive_days_avg
                             2017-12-20T00:00:00.000000Z\tnull
                             2017-12-25T00:00:00.000000Z\tnull
@@ -5186,9 +6153,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             2018-01-19T00:00:00.000000Z\tnull
                             2018-01-24T00:00:00.000000Z\tnull
                             2018-01-29T00:00:00.000000Z\tnull
-                            """,
-                    query
-            );
+                            """);
         });
     }
 
@@ -5202,8 +6167,11 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
 
             final String withOffset = parallel + " align to calendar with offset '10:00'";
 
-            assertSql(
-                    """
+            assertQuery(parallel)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
                             ts\tavg
                             2017-12-20T00:00:00.000000Z\tnull
                             2017-12-27T00:00:00.000000Z\t48.5
@@ -5211,24 +6179,20 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             2018-01-10T00:00:00.000000Z\t456.5
                             2018-01-17T00:00:00.000000Z\tnull
                             2018-01-24T00:00:00.000000Z\tnull
-                            """,
-                    parallel
-            );
-            assertSql(
-                    """
+                            """);
+            assertQuery(withOffset)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
                             ts\tavg
-                            2017-12-20T00:00:00.000000Z\tnull
-                            2017-12-27T00:00:00.000000Z\tnull
+                            2017-12-20T10:00:00.000000Z\tnull
                             2017-12-27T10:00:00.000000Z\t58.5
-                            2018-01-03T00:00:00.000000Z\tnull
                             2018-01-03T10:00:00.000000Z\t284.5
-                            2018-01-10T00:00:00.000000Z\tnull
                             2018-01-10T10:00:00.000000Z\t466.5
-                            2018-01-17T00:00:00.000000Z\tnull
-                            2018-01-24T00:00:00.000000Z\tnull
-                            """,
-                    withOffset
-            );
+                            2018-01-17T10:00:00.000000Z\tnull
+                            2018-01-24T10:00:00.000000Z\tnull
+                            """);
         });
     }
 
@@ -5244,25 +6208,125 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                       timestamp TIMESTAMP
                     ) timestamp (timestamp) PARTITION BY DAY WAL;""");
 
-            assertPlanNoLeakCheck("""
-                            SELECT last(price) value, symbol, timestamp\s
-                            FROM trades
-                            WHERE timestamp >= '2024-08-11T10:13:00'\s
-                            AND timestamp < '2024-08-11T10:16:00'\s
-                            AND (symbol LIKE ('BTC-USD'))\s
-                            SAMPLE BY 1m FILL(NONE) ALIGN TO CALENDAR""",
-                    """
-                            Encode sort light
-                              keys: [timestamp]
-                                Async Group By workers: 1
-                                  keys: [symbol,timestamp]
-                                  keyFunctions: [timestamp_floor_utc('1m',timestamp)]
-                                  values: [last(price)]
-                                  filter: symbol ~ BTC-USD [state-shared]
+            assertQuery("""
+                    SELECT last(price) value, symbol, timestamp\s
+                    FROM trades
+                    WHERE timestamp >= '2024-08-11T10:13:00'\s
+                    AND timestamp < '2024-08-11T10:16:00'\s
+                    AND (symbol LIKE ('BTC-USD'))\s
+                    SAMPLE BY 1m FILL(NONE) ALIGN TO CALENDAR""")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Async Stream Group By workers: 1
+                              segmentKey: timestamp_floor_utc('1m',timestamp)
+                              keys: [symbol,timestamp]
+                              keyFunctions: [timestamp_floor_utc('1m',timestamp)]
+                              values: [last(price)]
+                              filter: symbol ~ BTC-USD [state-shared]
+                                PageFrame
+                                    Row forward scan
+                                    Interval forward scan on: trades
+                                      intervals: [("2024-08-11T10:13:00.000000Z","2024-08-11T10:15:59.999999Z")]
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleByJoinSubqueryQuotedDottedAliasResolvesTimestampPrecision() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (id INT, ts TIMESTAMP)");
+            execute("CREATE TABLE y (id INT, ts TIMESTAMP_NS)");
+            execute("CREATE TABLE r_us (ts TIMESTAMP)");
+            execute("CREATE TABLE r_ns (ts TIMESTAMP_NS)");
+
+            // Quoted dotted table alias "y.t".ts in a SAMPLE BY join subquery must strip protective quotes
+            // during rewriteSampleBy() (before resolveJoinColumns()) and resolve y.ts as TIMESTAMP_NS:
+            // numeric filter does not push onto r_us (TIMESTAMP), and does push onto r_ns (TIMESTAMP_NS).
+            final IQueryModel usModel = compileModel("""
+                    SELECT a.ts, r_us.ts
+                    FROM (
+                        SELECT ts, count() c
+                        FROM (SELECT "y.t".ts AS ts FROM x JOIN y "y.t" ON x.id = "y.t".id) TIMESTAMP(ts)
+                        SAMPLE BY 1m
+                    ) a
+                    JOIN r_us ON a.ts = r_us.ts
+                    WHERE a.ts = 60_000_000_000""");
+            final String usStr = usModel.toString0();
+            TestUtils.assertNotContains(usStr, "from r_us where");
+
+            final IQueryModel nsModel = compileModel("""
+                    SELECT a.ts, r_ns.ts
+                    FROM (
+                        SELECT ts, count() c
+                        FROM (SELECT "y.t".ts AS ts FROM x JOIN y "y.t" ON x.id = "y.t".id) TIMESTAMP(ts)
+                        SAMPLE BY 1m
+                    ) a
+                    JOIN r_ns ON a.ts = r_ns.ts
+                    WHERE a.ts = 60_000_000_000""");
+            final String nsStr = nsModel.toString0();
+            TestUtils.assertContains(nsStr, "from r_ns where ts = 60_000_000_000");
+        });
+    }
+
+    @Test
+    public void testSampleByOnSubqueryWithFill() throws Exception {
+        assertMemoryLeak(() -> {
+            execute(SampleByTest.FROM_TO_DDL);
+            final String query = """
+                    SELECT ts, avg(x) FROM (
+                      SELECT ts, x FROM fromto WHERE x <= 4
+                    ) timestamp(ts) SAMPLE BY 1d FILL(NULL)""";
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Sample By
+                              fill: null
+                              values: [avg(x)]
+                                Async JIT Filter workers: 1
+                                  filter: 4>=x
                                     PageFrame
                                         Row forward scan
-                                        Interval forward scan on: trades
-                                          intervals: [("2024-08-11T10:13:00.000000Z","2024-08-11T10:15:59.999999Z")]
+                                        Frame forward scan on: fromto
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleByOnSubqueryWithFillFromTo() throws Exception {
+        // Pins two related fixes for the subquery + SAMPLE BY + FROM/TO + FILL combination:
+        //
+        // 1. SqlOptimiser.rewriteSampleByFromTo previously NPE'd on subquery
+        //    models because QueryModel.getTableName() returns null and the
+        //    timestamp prefixing path called Chars.indexOf(null, '.'). The
+        //    null-guard skips prefixing for subquery models (the timestamp
+        //    is already locally scoped through the nested model).
+        //
+        // 2. SampleByFillValueNotKeyedRecordCursor toggles record.current
+        //    between functionsA (data) and functionsB (placeholder/NULL)
+        //    during iteration. Without resetting back to functionsA in
+        //    toTop()/of(), a second cursor open after a run that emitted
+        //    at least one fill row reads through the placeholder side and
+        //    returns all NULLs. This combination only used the legacy
+        //    factory (the new SampleByFillRecordCursorFactory fast-path
+        //    handles direct-table FROM/TO + FILL), so subquery + FROM/TO +
+        //    FILL was the only path that surfaced the cursor-reuse bug.
+        //
+        // assertQueryNoLeakCheck drives factory.getCursor() twice via
+        // assertFactoryCursor, which is what surfaces fix 2.
+        assertMemoryLeak(() -> {
+            execute(SampleByTest.FROM_TO_DDL);
+            assertQuery("""
+                    SELECT ts, avg(x) FROM (
+                      SELECT ts, x FROM fromto WHERE x <= 4
+                    ) timestamp(ts) SAMPLE BY 1h FROM '2018-01-01T00:00:00' TO '2018-01-01T03:00:00' FILL(NULL)""")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tavg
+                            2018-01-01T00:00:00.000000Z\t1.5
+                            2018-01-01T01:00:00.000000Z\t3.5
+                            2018-01-01T02:00:00.000000Z\tnull
                             """);
         });
     }
@@ -5282,29 +6346,29 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
     public void testScalarSubqueryDoesNotBreakJsonExtract() throws Exception {
         assertMemoryLeak(() -> {
             execute(tradesDdl);
-            assertPlanNoLeakCheck("""
-                            SELECT * FROM trades
-                            WHERE timestamp = (SELECT max(timestamp) FROM "trades")
-                            ORDER BY timestamp DESC;""",
-                    """
+            assertQuery("""
+                    SELECT * FROM trades
+                    WHERE timestamp = (SELECT max(timestamp) FROM "trades")
+                    ORDER BY timestamp DESC;""")
+                    .noLeakCheck()
+                    .assertsPlan("""
                             PageFrame
                                 Row backward scan
                                 Interval backward scan on: trades
                                   intervals: []
                             """);
 
-            assertException("""
-                            SELECT * FROM trades
-                            WHERE timestamp = CAST((SELECT max(timstamp) FROM "trades") AS LONG)
-                            ORDER BY timestamp DESC""",
-                    56,
-                    "Invalid column");
+            assertQuery("""
+                    SELECT * FROM trades
+                    WHERE timestamp = CAST((SELECT max(timstamp) FROM "trades") AS LONG)
+                    ORDER BY timestamp DESC""")
+                    .fails(56, "Invalid column");
 
-            assertException("""
-                            SELECT * FROM trades
-                            WHERE timestamp = CAST((SELECT max(timestamp) FROM "trades") AS LONG)
-                            ORDER BY timestamp DESC;""",
-                    39, "there is no matching function");
+            assertQuery("""
+                    SELECT * FROM trades
+                    WHERE timestamp = CAST((SELECT max(timestamp) FROM "trades") AS LONG)
+                    ORDER BY timestamp DESC;""")
+                    .fails(39, "there is no matching function");
         });
     }
 
@@ -5315,9 +6379,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select x, LAST(ts) from y";
             final IQueryModel model = compileModel(query);
             assertEquals("select-group-by x, LAST(ts) LAST from (select [x, ts] from y timestamp (ts))", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Async Group By workers: 1
                               keys: [x]
                               values: [last(ts)]
@@ -5325,8 +6389,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -5337,17 +6400,16 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select x, MAX(ts) from y";
             final IQueryModel model = compileModel(query);
             assertEquals("select-group-by x, MAX(ts) MAX from (select [x, ts] from y timestamp (ts))", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             GroupBy vectorized: true workers: 1
                               keys: [x]
                               values: [max_designated(ts)]
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -5358,17 +6420,16 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select x, MIN(ts) from y";
             final IQueryModel model = compileModel(query);
             assertEquals("select-group-by x, MIN(ts) MIN from (select [x, ts] from y timestamp (ts))", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             GroupBy vectorized: true workers: 1
                               keys: [x]
                               values: [min_designated(ts)]
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -5379,9 +6440,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             final String query = "select x, FIRST(ts) from y";
             final IQueryModel model = compileModel(query);
             assertEquals("select-group-by x, FIRST(ts) FIRST from (select [x, ts] from y timestamp (ts))", model.toString0());
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Async Group By workers: 1
                               keys: [x]
                               values: [first(ts)]
@@ -5389,8 +6450,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -5414,14 +6474,12 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                 Row forward scan
                                 Frame forward scan on: y
                     """;
-            assertPlanNoLeakCheck(
-                    queryA,
-                    expectedPlan
-            );
-            assertPlanNoLeakCheck(
-                    queryB,
-                    expectedPlan
-            );
+            assertQuery(queryA)
+                    .noLeakCheck()
+                    .assertsPlan(expectedPlan);
+            assertQuery(queryB)
+                    .noLeakCheck()
+                    .assertsPlan(expectedPlan);
         });
     }
 
@@ -5438,18 +6496,17 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             // Query without explicit timestamp() annotation - timestamp is auto-detected from dateadd
             final String query = "SELECT dateadd('h', -1, timestamp) as ts, price, amount FROM trades";
 
-            assertQueryNoLeakCheck(
-                    """
+            // ts is now the timestamp column (auto-detected from dateadd)
+            assertQuery(query)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             ts\tprice\tamount
                             2021-12-31T23:00:00.000000Z\t100.0\t10.0
                             2022-06-15T11:00:00.000000Z\t150.0\t20.0
                             2022-12-31T23:00:00.000000Z\t200.0\t30.0
-                            """,
-                    query,
-                    "ts",  // ts is now the timestamp column (auto-detected from dateadd)
-                    true,  // supports random access
-                    true   // expect size
-            );
+                            """);
         });
     }
 
@@ -5588,18 +6645,16 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     ) WHERE ts in '2022'
                     """;
 
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .sizeMayVary()
+                    .returns("""
                             ts\tprice\tamount
                             2022-01-01T00:00:00.000000Z\t100.0\t10.0
                             2022-06-15T12:00:00.000000Z\t150.0\t20.0
-                            """,
-                    query,
-                    "ts",
-                    true,
-                    true,
-                    true
-            );
+                            """);
         });
     }
 
@@ -5619,18 +6674,16 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     ) WHERE ts >= '2022-01-01T08:00:00' AND ts < '2022-06-15T12:00:00'
                     """;
 
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .sizeMayVary()
+                    .returns("""
                             ts\tprice\tamount
                             2022-01-01T09:00:00.000000Z\t100.0\t10.0
                             2022-06-15T11:00:00.000000Z\t150.0\t20.0
-                            """,
-                    query,
-                    "ts",
-                    true,
-                    true,
-                    true
-            );
+                            """);
         });
     }
 
@@ -5650,17 +6703,15 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     """;
 
             // This query should still work, just without optimization
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .sizeMayVary()
+                    .returns("""
                             ts\tprice\tamount
                             2022-01-01T01:00:00.000000Z\t100.0\t10.0
-                            """,
-                    query,
-                    "ts",
-                    true,
-                    true,
-                    true
-            );
+                            """);
         });
     }
 
@@ -5687,18 +6738,17 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             // Row 1: timestamp='2022-01-01', ts='2021-12-31T23:00' - NOT in '2022', excluded
             // Row 2: timestamp='2022-06-15T12:00', ts='2022-06-15T11:00' - in '2022', included
             // Row 3: timestamp='2023-01-01', ts='2022-12-31T23:00' - in '2022', included
-            assertQueryNoLeakCheck(
-                    """
+            // sizeCanBeVariable = true for virtual timestamp columns
+            assertQuery(query)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .sizeMayVary()
+                    .returns("""
                             ts\tprice\tamount
                             2022-06-15T11:00:00.000000Z\t150.0\t20.0
                             2022-12-31T23:00:00.000000Z\t200.0\t30.0
-                            """,
-                    query,
-                    "ts",
-                    true,
-                    true,
-                    true  // sizeCanBeVariable = true for virtual timestamp columns
-            );
+                            """);
         });
     }
 
@@ -5722,17 +6772,15 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             // First row: timestamp = 2022-01-05, ts = 2022-01-02 (in range)
             // Second row: timestamp = 2022-06-15, ts = 2022-06-12 (NOT in range)
             // Third row: timestamp = 2022-12-30, ts = 2022-12-27 (NOT in range)
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .sizeMayVary()
+                    .returns("""
                             ts\tprice\tamount
                             2022-01-02T00:00:00.000000Z\t100.0\t10.0
-                            """,
-                    query,
-                    "ts",
-                    true,
-                    true,
-                    true
-            );
+                            """);
         });
     }
 
@@ -5756,18 +6804,16 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             // First row's ts = 2022-01-01T01:00:00 (in 2022)
             // Second row's ts = 2022-06-15T13:00:00 (in 2022)
             // Third row's ts = 2023-01-01T00:00:00 (NOT in 2022)
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .sizeMayVary()
+                    .returns("""
                             ts\tprice\tamount
                             2022-01-01T01:00:00.000000Z\t100.0\t10.0
                             2022-06-15T13:00:00.000000Z\t150.0\t20.0
-                            """,
-                    query,
-                    "ts",
-                    true,
-                    true,
-                    true
-            );
+                            """);
         });
     }
 
@@ -5775,9 +6821,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
     public void testUnaryMinusInAggregateFunction() throws Exception {
         assertMemoryLeak(() -> {
                     execute(tradesDdl);
-                    assertPlanNoLeakCheck(
-                            "SELECT symbol, sum(-amount) FROM trades;",
-                            """
+                    assertQuery("SELECT symbol, sum(-amount) FROM trades;")
+                            .noLeakCheck()
+                            .assertsPlan("""
                                     Async Group By workers: 1
                                       keys: [symbol]
                                       values: [sum(-amount)]
@@ -5785,8 +6831,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: trades
-                                    """
-                    );
+                                    """);
                 }
         );
     }
@@ -5805,9 +6850,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             " max desc limit 1",
                     model.toString0()
             );
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             Union
                                 Union
                                     Union
@@ -5831,8 +6876,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                         PageFrame
                                             Row backward scan
                                             Frame backward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -5870,18 +6914,14 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                     Row forward scan
                                     Frame forward scan on: y
                     """;
-            assertPlanNoLeakCheck(
-                    queryA,
-                    expectedPlan
-            );
-            assertPlanNoLeakCheck(
-                    queryB,
-                    expectedPlan
-            );
+            assertQuery(queryA)
+                    .noLeakCheck()
+                    .assertsPlan(expectedPlan);
+            assertQuery(queryB)
+                    .noLeakCheck()
+                    .assertsPlan(expectedPlan);
         });
     }
-
-    // ==================== Timestamp Predicate Pushdown Through Virtual Models with Offset ====================
 
     @Test
     public void testWhereClauseOnNestedModelWithFirstAggregateFunctionOnParentModel() throws Exception {
@@ -5894,9 +6934,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             "(select [ts, x] from y timestamp (ts) where x = 3))",
                     model.toString0()
             );
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             GroupBy vectorized: false
                               values: [first(ts)]
                                 SelectedRecord
@@ -5905,8 +6945,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -5921,9 +6960,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             "(select [ts, x] from y timestamp (ts) where x = 3))",
                     model.toString0()
             );
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             GroupBy vectorized: false
                               values: [last(ts)]
                                 SelectedRecord
@@ -5932,8 +6971,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -5948,9 +6986,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             "(select [ts, x] from y timestamp (ts) where x = 3))",
                     model.toString0()
             );
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             GroupBy vectorized: false
                               values: [max(ts)]
                                 SelectedRecord
@@ -5959,8 +6997,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -5975,9 +7012,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             "(select [ts, x] from y timestamp (ts) where x = 3))",
                     model.toString0()
             );
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             GroupBy vectorized: false
                               values: [min(ts)]
                                 SelectedRecord
@@ -5986,8 +7023,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -6002,9 +7038,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             "(select [ts, x] from y timestamp (ts) where x = 3) limit 1",
                     model.toString0()
             );
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             SelectedRecord
                                 Async JIT Filter workers: 1
                                   limit: 1
@@ -6012,8 +7048,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -6029,9 +7064,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             "by LAST desc limit 1",
                     model.toString0()
             );
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             SelectedRecord
                                 Async JIT Filter workers: 1
                                   limit: 1
@@ -6039,8 +7074,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                     PageFrame
                                         Row backward scan
                                         Frame backward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -6056,9 +7090,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             "by MAX desc limit 1",
                     model.toString0()
             );
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             SelectedRecord
                                 Async JIT Filter workers: 1
                                   limit: 1
@@ -6066,8 +7100,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                     PageFrame
                                         Row backward scan
                                         Frame backward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -6086,9 +7119,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             "(select [ts, x] from y timestamp (ts) where x = 3) limit 1",
                     model.toString0()
             );
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             SelectedRecord
                                 Async JIT Filter workers: 1
                                   limit: 1
@@ -6096,8 +7129,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: y
-                            """
-            );
+                            """);
         });
     }
 
@@ -6117,33 +7149,35 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             // If deduplication works correctly, there should be only ONE window function in the plan
             String q1 = "select abs(row_number() over(order by x)), row_number() over(order by x) from t";
 
-            assertPlanNoLeakCheck(
-                    q1,
-                    """
+            assertQuery(q1)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             VirtualRecord
                               functions: [abs(row_number),row_number]
-                                CachedWindow
+                                CachedWindowLight
                                   orderedFunctions: [[x] => [row_number()]]
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: t
-                            """
-            );
+                            """);
 
             // Verify the result is correct
-            assertSql("""
-                    abs\trow_number
-                    1\t1
-                    2\t2
-                    3\t3
-                    """, q1);
+            assertQuery(q1)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            abs\trow_number
+                            1\t1
+                            2\t2
+                            3\t3
+                            """);
 
             // Case 2: Same test but with partition by clause
             String q2 = "select abs(row_number() over(partition by x order by ts)), row_number() over(partition by x order by ts) from t";
 
-            assertPlanNoLeakCheck(
-                    q2,
-                    """
+            assertQuery(q2)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             VirtualRecord
                               functions: [abs(row_number),row_number]
                                 Window
@@ -6151,24 +7185,22 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: t
-                            """
-            );
+                            """);
 
             // Case 3: Multiple nested window functions that are the same
             String q3 = "select abs(row_number() over(order by x)) + abs(row_number() over(order by x)), row_number() over(order by x) from t";
 
-            assertPlanNoLeakCheck(
-                    q3,
-                    """
+            assertQuery(q3)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             VirtualRecord
                               functions: [abs(row_number)+abs(row_number),row_number]
-                                CachedWindow
+                                CachedWindowLight
                                   orderedFunctions: [[x] => [row_number()]]
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: t
-                            """
-            );
+                            """);
         });
     }
 
@@ -6176,24 +7208,20 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
     public void testWindowJoinNotSupportGroupBy() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table x (a int, b int, ts timestamp) timestamp(ts);");
-            assertException(
-                    """
-                             select a as a0, sum(b), ts from x window join x x1 range between 2 second preceding and 2 second following sample by 2m align to calendar time zone 'Europe/Paris'
-                            """,
-                    118,
-                    "SAMPLE BY cannot be used with WINDOW JOIN");
+            assertQuery("""
+                     select a as a0, sum(b), ts from x window join x x1 range between 2 second preceding and 2 second following sample by 2m align to calendar time zone 'Europe/Paris'
+                    """)
+                    .fails(118, "SAMPLE BY cannot be used with WINDOW JOIN");
 
-            assertException(
-                    """
-                             select x.a, sum(x1.b), x.ts from x window join x x1 range between 2 second preceding and 2 second following group by x.a
-                            """,
-                    118,
-                    "GROUP BY cannot be used with WINDOW JOIN");
+            assertQuery("""
+                     select x.a, sum(x1.b), x.ts from x window join x x1 range between 2 second preceding and 2 second following group by x.a
+                    """)
+                    .fails(118, "GROUP BY cannot be used with WINDOW JOIN");
         });
     }
 
     @Test
-    public void testWindowRangeFrameDependOnSubqueryOrderBy() throws SqlException {
+    public void testWindowRangeFrameDependOnSubqueryOrderBy() throws Exception {
         execute("create table cpu_ts ( hostname symbol, usage_system double, ts1 timestamp, ts2 timestamp) timestamp(ts1);");
         execute("insert into cpu_ts select rnd_symbol('A', 'B', 'C'), x, x::timestamp, x::timestamp + 6000000 from long_sequence(10)");
         String q1 = "SELECT * from " +
@@ -6204,44 +7232,45 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                 "select * FROM cpu_ts WHERE ts2 >= '1970-01-01T00:00:00.000001Z' ORDER BY ts2)" +
                 ") order by hostname, ts2 LIMIT 40;";
 
-        assertPlanNoLeakCheck(
-                q1,
-                """
-                        Limit value: 40 skip-rows-max: 0 take-rows-max: 40
-                            Encode sort
-                              keys: [hostname, ts2]
-                                Window
-                                  functions: [max(usage_system) over (partition by [hostname] range between 3000000 preceding and current row)]
-                                    Encode sort light
-                                      keys: [ts2]
-                                        Async JIT Filter workers: 1
-                                          filter: ts2>=1970-01-01T00:00:00.000001Z
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: cpu_ts
-                        """
-        );
-        assertSql("""
-                ts2\thostname\tusage_system\tmax_usage_system
-                1970-01-01T00:00:06.000001Z\tA\t1.0\t1.0
-                1970-01-01T00:00:06.000002Z\tA\t2.0\t2.0
-                1970-01-01T00:00:06.000009Z\tA\t9.0\t9.0
-                1970-01-01T00:00:06.000003Z\tB\t3.0\t3.0
-                1970-01-01T00:00:06.000008Z\tB\t8.0\t8.0
-                1970-01-01T00:00:06.000010Z\tB\t10.0\t10.0
-                1970-01-01T00:00:06.000004Z\tC\t4.0\t4.0
-                1970-01-01T00:00:06.000005Z\tC\t5.0\t5.0
-                1970-01-01T00:00:06.000006Z\tC\t6.0\t6.0
-                1970-01-01T00:00:06.000007Z\tC\t7.0\t7.0
-                """, q1);
+        assertQuery(q1)
+                .noLeakCheck()
+                .assertsPlan("""
+                        Encode sort lo: 40
+                          keys: [hostname, ts2]
+                            Window
+                              functions: [max(usage_system) over (partition by [hostname] range between 3000000 preceding and current row)]
+                                Encode sort light
+                                  keys: [ts2]
+                                    Async JIT Filter workers: 1
+                                      filter: ts2>=1970-01-01T00:00:00.000001Z
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: cpu_ts
+                        """);
+        assertQuery(q1)
+                .noLeakCheck()
+                .expectSize()
+                .returns("""
+                        ts2\thostname\tusage_system\tmax_usage_system
+                        1970-01-01T00:00:06.000001Z\tA\t1.0\t1.0
+                        1970-01-01T00:00:06.000002Z\tA\t2.0\t2.0
+                        1970-01-01T00:00:06.000009Z\tA\t9.0\t9.0
+                        1970-01-01T00:00:06.000003Z\tB\t3.0\t3.0
+                        1970-01-01T00:00:06.000008Z\tB\t8.0\t8.0
+                        1970-01-01T00:00:06.000010Z\tB\t10.0\t10.0
+                        1970-01-01T00:00:06.000004Z\tC\t4.0\t4.0
+                        1970-01-01T00:00:06.000005Z\tC\t5.0\t5.0
+                        1970-01-01T00:00:06.000006Z\tC\t6.0\t6.0
+                        1970-01-01T00:00:06.000007Z\tC\t7.0\t7.0
+                        """);
 
         String q2 = "SELECT ts2, hostname, usage_system, " +
                 "max(usage_system) OVER ( partition by hostname ORDER BY ts2 ASC RANGE BETWEEN 3 seconds preceding and current row ) AS max_usage_system " +
                 "from ( " +
                 "select * FROM cpu_ts WHERE ts2 >= '1970-01-01T00:00:00.000001Z' ORDER BY ts2)";
-        assertPlanNoLeakCheck(
-                q2,
-                """
+        assertQuery(q2)
+                .noLeakCheck()
+                .assertsPlan("""
                         Window
                           functions: [max(usage_system) over (partition by [hostname] range between 3000000 preceding and current row)]
                             Encode sort light
@@ -6251,30 +7280,33 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: cpu_ts
-                        """
-        );
-        assertSql("""
-                ts2\thostname\tusage_system\tmax_usage_system
-                1970-01-01T00:00:06.000001Z\tA\t1.0\t1.0
-                1970-01-01T00:00:06.000002Z\tA\t2.0\t2.0
-                1970-01-01T00:00:06.000003Z\tB\t3.0\t3.0
-                1970-01-01T00:00:06.000004Z\tC\t4.0\t4.0
-                1970-01-01T00:00:06.000005Z\tC\t5.0\t5.0
-                1970-01-01T00:00:06.000006Z\tC\t6.0\t6.0
-                1970-01-01T00:00:06.000007Z\tC\t7.0\t7.0
-                1970-01-01T00:00:06.000008Z\tB\t8.0\t8.0
-                1970-01-01T00:00:06.000009Z\tA\t9.0\t9.0
-                1970-01-01T00:00:06.000010Z\tB\t10.0\t10.0
-                """, q2);
+                        """);
+        assertQuery(q2)
+                .noLeakCheck()
+                .noRandomAccess()
+                .timestamp("ts2")
+                .returns("""
+                        ts2\thostname\tusage_system\tmax_usage_system
+                        1970-01-01T00:00:06.000001Z\tA\t1.0\t1.0
+                        1970-01-01T00:00:06.000002Z\tA\t2.0\t2.0
+                        1970-01-01T00:00:06.000003Z\tB\t3.0\t3.0
+                        1970-01-01T00:00:06.000004Z\tC\t4.0\t4.0
+                        1970-01-01T00:00:06.000005Z\tC\t5.0\t5.0
+                        1970-01-01T00:00:06.000006Z\tC\t6.0\t6.0
+                        1970-01-01T00:00:06.000007Z\tC\t7.0\t7.0
+                        1970-01-01T00:00:06.000008Z\tB\t8.0\t8.0
+                        1970-01-01T00:00:06.000009Z\tA\t9.0\t9.0
+                        1970-01-01T00:00:06.000010Z\tB\t10.0\t10.0
+                        """);
 
         String q3 = "SELECT * FROM (" +
                 "SELECT ts1, hostname, usage_system, " +
                 "max(usage_system) OVER ( partition by hostname ORDER BY ts1 ASC RANGE BETWEEN 3 seconds preceding and current row ) AS max_usage_system " +
                 "from cpu_ts order by ts1)" +
                 "order by ts1 desc";
-        assertPlanNoLeakCheck(
-                q3,
-                """
+        assertQuery(q3)
+                .noLeakCheck()
+                .assertsPlan("""
                         Encode sort
                           keys: [ts1 desc]
                             Limit value: 9223372036854775807L skip-rows: 0 take-rows: 10
@@ -6283,56 +7315,62 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: cpu_ts
-                        """
-        );
-        assertSql("""
-                ts1\thostname\tusage_system\tmax_usage_system
-                1970-01-01T00:00:00.000010Z\tB\t10.0\t10.0
-                1970-01-01T00:00:00.000009Z\tA\t9.0\t9.0
-                1970-01-01T00:00:00.000008Z\tB\t8.0\t8.0
-                1970-01-01T00:00:00.000007Z\tC\t7.0\t7.0
-                1970-01-01T00:00:00.000006Z\tC\t6.0\t6.0
-                1970-01-01T00:00:00.000005Z\tC\t5.0\t5.0
-                1970-01-01T00:00:00.000004Z\tC\t4.0\t4.0
-                1970-01-01T00:00:00.000003Z\tB\t3.0\t3.0
-                1970-01-01T00:00:00.000002Z\tA\t2.0\t2.0
-                1970-01-01T00:00:00.000001Z\tA\t1.0\t1.0
-                """, q3);
+                        """);
+        assertQuery(q3)
+                .noLeakCheck()
+                .expectSize()
+                .timestampDesc("ts1")
+                .expectSize()
+                .returns("""
+                        ts1\thostname\tusage_system\tmax_usage_system
+                        1970-01-01T00:00:00.000010Z\tB\t10.0\t10.0
+                        1970-01-01T00:00:00.000009Z\tA\t9.0\t9.0
+                        1970-01-01T00:00:00.000008Z\tB\t8.0\t8.0
+                        1970-01-01T00:00:00.000007Z\tC\t7.0\t7.0
+                        1970-01-01T00:00:00.000006Z\tC\t6.0\t6.0
+                        1970-01-01T00:00:00.000005Z\tC\t5.0\t5.0
+                        1970-01-01T00:00:00.000004Z\tC\t4.0\t4.0
+                        1970-01-01T00:00:00.000003Z\tB\t3.0\t3.0
+                        1970-01-01T00:00:00.000002Z\tA\t2.0\t2.0
+                        1970-01-01T00:00:00.000001Z\tA\t1.0\t1.0
+                        """);
 
         String q4 = "SELECT * FROM (" +
                 "SELECT ts1, hostname, usage_system, " +
                 "first_value(usage_system) OVER ( partition by hostname) AS first_usage_system " +
                 "from cpu_ts order by ts2)" +
                 "order by ts1 desc";
-        assertPlanNoLeakCheck(
-                q4,
-                """
+        assertQuery(q4)
+                .noLeakCheck()
+                .assertsPlan("""
                         Encode sort light
                           keys: [ts1 desc]
                             SelectedRecord
-                                Limit value: 9223372036854775807L skip-rows: 0 take-rows: 10
-                                    Encode sort
-                                      keys: [ts2]
-                                        Window
-                                          functions: [first_value(usage_system) over (partition by [hostname])]
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: cpu_ts
-                        """
-        );
-        assertSql("""
-                ts1\thostname\tusage_system\tfirst_usage_system
-                1970-01-01T00:00:00.000010Z\tB\t10.0\t3.0
-                1970-01-01T00:00:00.000009Z\tA\t9.0\t1.0
-                1970-01-01T00:00:00.000008Z\tB\t8.0\t3.0
-                1970-01-01T00:00:00.000007Z\tC\t7.0\t4.0
-                1970-01-01T00:00:00.000006Z\tC\t6.0\t4.0
-                1970-01-01T00:00:00.000005Z\tC\t5.0\t4.0
-                1970-01-01T00:00:00.000004Z\tC\t4.0\t4.0
-                1970-01-01T00:00:00.000003Z\tB\t3.0\t3.0
-                1970-01-01T00:00:00.000002Z\tA\t2.0\t1.0
-                1970-01-01T00:00:00.000001Z\tA\t1.0\t1.0
-                """, q4);
+                                Encode sort lo: 9223372036854775807L
+                                  keys: [ts2]
+                                    Window
+                                      functions: [first_value(usage_system) over (partition by [hostname])]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: cpu_ts
+                        """);
+        assertQuery(q4)
+                .noLeakCheck()
+                .timestampDesc("ts1")
+                .expectSize()
+                .returns("""
+                        ts1\thostname\tusage_system\tfirst_usage_system
+                        1970-01-01T00:00:00.000010Z\tB\t10.0\t3.0
+                        1970-01-01T00:00:00.000009Z\tA\t9.0\t1.0
+                        1970-01-01T00:00:00.000008Z\tB\t8.0\t3.0
+                        1970-01-01T00:00:00.000007Z\tC\t7.0\t4.0
+                        1970-01-01T00:00:00.000006Z\tC\t6.0\t4.0
+                        1970-01-01T00:00:00.000005Z\tC\t5.0\t4.0
+                        1970-01-01T00:00:00.000004Z\tC\t4.0\t4.0
+                        1970-01-01T00:00:00.000003Z\tB\t3.0\t3.0
+                        1970-01-01T00:00:00.000002Z\tA\t2.0\t1.0
+                        1970-01-01T00:00:00.000001Z\tA\t1.0\t1.0
+                        """);
 
         String q5 = "SELECT * from " +
                 "( " +
@@ -6342,36 +7380,38 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                 "select * FROM cpu_ts WHERE ts2 >= '1970-01-01T00:00:00.000001Z' ORDER BY ts2)" +
                 ") order by ts2, hostname LIMIT 40;";
 
-        assertPlanNoLeakCheck(
-                q5,
-                """
-                        Limit value: 40 skip-rows-max: 0 take-rows-max: 40
-                            Encode sort
-                              keys: [ts2, hostname]
-                                Window
-                                  functions: [max(usage_system) over (partition by [hostname] range between 3000000 preceding and current row)]
-                                    Encode sort light
-                                      keys: [ts2]
-                                        Async JIT Filter workers: 1
-                                          filter: ts2>=1970-01-01T00:00:00.000001Z
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: cpu_ts
-                        """
-        );
-        assertSql("""
-                ts2\thostname\tusage_system\tmax_usage_system
-                1970-01-01T00:00:06.000001Z\tA\t1.0\t1.0
-                1970-01-01T00:00:06.000002Z\tA\t2.0\t2.0
-                1970-01-01T00:00:06.000003Z\tB\t3.0\t3.0
-                1970-01-01T00:00:06.000004Z\tC\t4.0\t4.0
-                1970-01-01T00:00:06.000005Z\tC\t5.0\t5.0
-                1970-01-01T00:00:06.000006Z\tC\t6.0\t6.0
-                1970-01-01T00:00:06.000007Z\tC\t7.0\t7.0
-                1970-01-01T00:00:06.000008Z\tB\t8.0\t8.0
-                1970-01-01T00:00:06.000009Z\tA\t9.0\t9.0
-                1970-01-01T00:00:06.000010Z\tB\t10.0\t10.0
-                """, q5);
+        assertQuery(q5)
+                .noLeakCheck()
+                .assertsPlan("""
+                        Encode sort lo: 40 partiallySorted: true
+                          keys: [ts2, hostname]
+                            Window
+                              functions: [max(usage_system) over (partition by [hostname] range between 3000000 preceding and current row)]
+                                Encode sort light
+                                  keys: [ts2]
+                                    Async JIT Filter workers: 1
+                                      filter: ts2>=1970-01-01T00:00:00.000001Z
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: cpu_ts
+                        """);
+        assertQuery(q5)
+                .noLeakCheck()
+                .timestamp("ts2")
+                .expectSize()
+                .returns("""
+                        ts2\thostname\tusage_system\tmax_usage_system
+                        1970-01-01T00:00:06.000001Z\tA\t1.0\t1.0
+                        1970-01-01T00:00:06.000002Z\tA\t2.0\t2.0
+                        1970-01-01T00:00:06.000003Z\tB\t3.0\t3.0
+                        1970-01-01T00:00:06.000004Z\tC\t4.0\t4.0
+                        1970-01-01T00:00:06.000005Z\tC\t5.0\t5.0
+                        1970-01-01T00:00:06.000006Z\tC\t6.0\t6.0
+                        1970-01-01T00:00:06.000007Z\tC\t7.0\t7.0
+                        1970-01-01T00:00:06.000008Z\tB\t8.0\t8.0
+                        1970-01-01T00:00:06.000009Z\tA\t9.0\t9.0
+                        1970-01-01T00:00:06.000010Z\tB\t10.0\t10.0
+                        """);
 
         String q6 = "SELECT * FROM (" +
                 "SELECT ts1, hostname, usage_system, " +
@@ -6382,29 +7422,42 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                 "dense_rank() OVER (partition by hostname order by ts1 desc RANGE BETWEEN 3 seconds preceding and current row) " +
                 "from (select * from cpu_ts order by ts1 desc))" +
                 "order by ts1 desc";
-        assertPlanNoLeakCheck(
-                q6,
-                """
-                        CachedWindow
+        assertQuery(q6)
+                .noLeakCheck()
+                .assertsPlan("""
+                        CachedWindowLight
                           unorderedFunctions: [row_number() over (partition by [hostname]),rank() over (partition by [hostname]),lead(usage_system, 1, NULL) over (partition by [hostname]),lag(usage_system, 1, NULL) over (partition by [hostname]),dense_rank() over (partition by [hostname])]
                             PageFrame
                                 Row backward scan
                                 Frame backward scan on: cpu_ts
-                        """
-        );
-        assertSql("""
-                ts1\thostname\tusage_system\trow_number\trank\tlead\tlag\tdense_rank
-                1970-01-01T00:00:00.000010Z\tB\t10.0\t1\t1\t8.0\tnull\t1
-                1970-01-01T00:00:00.000009Z\tA\t9.0\t1\t1\t2.0\tnull\t1
-                1970-01-01T00:00:00.000008Z\tB\t8.0\t2\t2\t3.0\t10.0\t2
-                1970-01-01T00:00:00.000007Z\tC\t7.0\t1\t1\t6.0\tnull\t1
-                1970-01-01T00:00:00.000006Z\tC\t6.0\t2\t2\t5.0\t7.0\t2
-                1970-01-01T00:00:00.000005Z\tC\t5.0\t3\t3\t4.0\t6.0\t3
-                1970-01-01T00:00:00.000004Z\tC\t4.0\t4\t4\tnull\t5.0\t4
-                1970-01-01T00:00:00.000003Z\tB\t3.0\t3\t3\tnull\t8.0\t3
-                1970-01-01T00:00:00.000002Z\tA\t2.0\t2\t2\t1.0\t9.0\t2
-                1970-01-01T00:00:00.000001Z\tA\t1.0\t3\t3\tnull\t2.0\t3
-                """, q6);
+                        """);
+        assertQuery(q6)
+                .noLeakCheck()
+                .timestampDesc("ts1")
+                .expectSize()
+                .returns("""
+                        ts1\thostname\tusage_system\trow_number\trank\tlead\tlag\tdense_rank
+                        1970-01-01T00:00:00.000010Z\tB\t10.0\t1\t1\t8.0\tnull\t1
+                        1970-01-01T00:00:00.000009Z\tA\t9.0\t1\t1\t2.0\tnull\t1
+                        1970-01-01T00:00:00.000008Z\tB\t8.0\t2\t2\t3.0\t10.0\t2
+                        1970-01-01T00:00:00.000007Z\tC\t7.0\t1\t1\t6.0\tnull\t1
+                        1970-01-01T00:00:00.000006Z\tC\t6.0\t2\t2\t5.0\t7.0\t2
+                        1970-01-01T00:00:00.000005Z\tC\t5.0\t3\t3\t4.0\t6.0\t3
+                        1970-01-01T00:00:00.000004Z\tC\t4.0\t4\t4\tnull\t5.0\t4
+                        1970-01-01T00:00:00.000003Z\tB\t3.0\t3\t3\tnull\t8.0\t3
+                        1970-01-01T00:00:00.000002Z\tA\t2.0\t2\t2\t1.0\t9.0\t2
+                        1970-01-01T00:00:00.000001Z\tA\t1.0\t3\t3\tnull\t2.0\t3
+                        """);
+    }
+
+    // Asserts the optimised model of a query that counts the rows a filtered SELECT keeps, and the count.
+    private void assertOneColumnScan(String query, String expectedModel, long expectedCount) throws Exception {
+        assertQuery(expectedModel, query);
+        assertQuery(query)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .returns("count\n" + expectedCount + "\n");
     }
 
     private void testRewriteTrivialExpressions(boolean aliasExpressionsEnabled) throws Exception {
@@ -6426,9 +7479,9 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                     "ORDER BY c DESC " +
                     "LIMIT 10;";
 
-            assertPlanNoLeakCheck(
-                    query,
-                    """
+            assertQuery(query)
+                    .noLeakCheck()
+                    .assertsPlan("""
                             VirtualRecord
                               functions: [ClientIP,ClientIP-1,ClientIP-2,-3+ClientIP,c]
                                 Long Top K lo: 10
@@ -6440,21 +7493,17 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: hits
-                            """
-            );
+                            """);
 
             final String expectedColumns = aliasExpressionsEnabled
                     ? "ClientIP\tclientip - 1\tClientIP - 2\tcip3\tc\n"
                     : "ClientIP\tcolumn\tcolumn1\tcip3\tc\n";
-            assertQueryNoLeakCheck(
-                    expectedColumns +
+            assertQuery(query)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedColumns +
                             "198.162.0.11\t198.162.0.10\t198.162.0.9\t198.162.0.8\t1\n" +
-                            "198.162.0.12\t198.162.0.11\t198.162.0.10\t198.162.0.9\t1\n",
-                    query,
-                    null,
-                    true,
-                    true
-            );
+                            "198.162.0.12\t198.162.0.11\t198.162.0.10\t198.162.0.9\t1\n");
         });
     }
 

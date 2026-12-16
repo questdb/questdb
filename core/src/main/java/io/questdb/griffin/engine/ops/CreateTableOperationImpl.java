@@ -83,7 +83,10 @@ public class CreateTableOperationImpl implements CreateTableOperation {
     private final String sqlText;
     private long batchO3MaxLag;
     private long batchSize;
+    private int dedupMode = TableUtils.DEDUP_MODE_UPSERT;
     private int defaultSymbolCapacity = -1;
+    private long expiryCleanupIntervalMicros;
+    private String expiryPredicate;
     private boolean ignoreIfExists;
     private String likeTableName;
     // position of the "like" table name in the SQL text, for error reporting
@@ -96,6 +99,7 @@ public class CreateTableOperationImpl implements CreateTableOperation {
     private CopyDataProgressReporter reporter = CopyDataProgressReporter.NOOP;
     private int selectSqlScanDirection;
     private int selectTextPosition;
+    private int tableFormat = TableUtils.TABLE_FORMAT_NATIVE;
     private int tableKind = TableUtils.TABLE_KIND_REGULAR_TABLE;
     private String tableName;
     private int tableNamePosition;
@@ -175,6 +179,10 @@ public class CreateTableOperationImpl implements CreateTableOperation {
             int maxUncommittedRows,
             int ttlHoursOrMonths,
             int ttlPosition,
+            String expiryPredicate,
+            long expiryCleanupIntervalMicros,
+            int tableFormat,
+            int dedupMode,
             boolean walEnabled,
             boolean autoIncludeTimestamp
     ) throws SqlException {
@@ -187,18 +195,18 @@ public class CreateTableOperationImpl implements CreateTableOperation {
         this.volumePosition = volumePosition;
         this.ignoreIfExists = ignoreIfExists;
         this.partitionByPosition = partitionByPosition;
+        this.tableFormat = tableFormat;
+        this.dedupMode = dedupMode;
         for (int i = 0, n = columnNames.size(); i < n; i++) {
             CharSequence colName = columnNames.get(i);
             this.columnNames.add(Chars.toString(colName));
             CreateTableColumnModel model = createColumnModelMap.get(colName);
             ObjList<CharSequence> coverNames = model.getCoveringColumnNames();
-            // Set the COVERING flag whenever resolveCoveringColumnIndices
-            // will produce a non-empty list — that is, either the user gave
-            // an INCLUDE clause, or auto-include applies (POSTING index on
-            // a column other than the designated timestamp).
-            boolean hasCovering = coverNames.size() > 0
-                    || (autoIncludeTimestamp && timestampIndex >= 0 && i != timestampIndex
-                    && IndexType.isPosting(model.getIndexType()));
+            // Covering iff the user gave an INCLUDE clause with at least one
+            // column. The timestamp auto-include only rounds out an explicit
+            // covering set (see resolveCoveringColumnIndices); a bare POSTING
+            // index with no INCLUDE is non-covering.
+            boolean hasCovering = coverNames.size() > 0;
             addColumnBits(
                     model.getColumnType(),
                     model.getSymbolCacheFlag(),
@@ -219,6 +227,8 @@ public class CreateTableOperationImpl implements CreateTableOperation {
         this.maxUncommittedRows = maxUncommittedRows;
         this.ttlHoursOrMonths = ttlHoursOrMonths;
         this.ttlPosition = ttlPosition;
+        this.expiryPredicate = expiryPredicate;
+        this.expiryCleanupIntervalMicros = expiryCleanupIntervalMicros;
         this.walEnabled = walEnabled;
 
         this.selectText = null;
@@ -245,6 +255,10 @@ public class CreateTableOperationImpl implements CreateTableOperation {
      * @param timestampColumnName         designated timestamp column name
      * @param timestampColumnNamePosition designated timestamp column name in user's input
      * @param volumeAlias                 the name of the "volume" where table is created, volumes are used to create table on different physical disks
+     * @param ttlHoursOrMonths            time-to-live of the table data, positive in hours, negative in months, zero for none
+     * @param ttlPosition                 the position of the TTL clause in user's input, it is used for error reporting
+     * @param tableFormat                 default storage format of new partitions, see TableUtils.TABLE_FORMAT_* constants
+     * @param dedupMode                   dedup mode, see TableUtils.DEDUP_MODE_* constants, it applies only when DEDUP keys are given
      * @param walEnabled                  WAL flag
      * @param defaultSymbolCapacity       the default symbol capacity value, usually comes from the configuration
      * @param maxUncommittedRows          max uncommitted rows for non-WAL tables, this is written to table's metadata to be used by ingress protocols
@@ -270,6 +284,10 @@ public class CreateTableOperationImpl implements CreateTableOperation {
             int volumePosition,
             int ttlHoursOrMonths,
             int ttlPosition,
+            String expiryPredicate,
+            long expiryCleanupIntervalMicros,
+            int tableFormat,
+            int dedupMode,
             boolean walEnabled,
             int defaultSymbolCapacity,
             int maxUncommittedRows,
@@ -295,6 +313,10 @@ public class CreateTableOperationImpl implements CreateTableOperation {
         this.timestampColumnNamePosition = timestampColumnNamePosition;
         this.ttlHoursOrMonths = ttlHoursOrMonths;
         this.ttlPosition = ttlPosition;
+        this.expiryPredicate = expiryPredicate;
+        this.expiryCleanupIntervalMicros = expiryCleanupIntervalMicros;
+        this.tableFormat = tableFormat;
+        this.dedupMode = dedupMode;
         this.defaultSymbolCapacity = defaultSymbolCapacity;
         this.batchSize = batchSize;
         this.batchO3MaxLag = batchO3MaxLag;
@@ -366,6 +388,21 @@ public class CreateTableOperationImpl implements CreateTableOperation {
             return coveringColumnIndicesList.getQuick(index);
         }
         return null;
+    }
+
+    @Override
+    public int getDedupMode() {
+        return dedupMode;
+    }
+
+    @Override
+    public long getExpiryCleanupIntervalMicros() {
+        return expiryCleanupIntervalMicros;
+    }
+
+    @Override
+    public String getExpiryPredicate() {
+        return expiryPredicate;
     }
 
     @Override
@@ -451,6 +488,11 @@ public class CreateTableOperationImpl implements CreateTableOperation {
     }
 
     @Override
+    public int getTableFormat() {
+        return tableFormat;
+    }
+
+    @Override
     public int getTableKind() {
         return tableKind;
     }
@@ -495,9 +537,14 @@ public class CreateTableOperationImpl implements CreateTableOperation {
     }
 
     public void initColumnMetadata(@Transient LowerCaseCharSequenceObjHashMap<CreateTableColumnModel> createColumnModelMap) {
-        assert columnNames.size() == 0;
-        assert columnBits.size() == 0;
-
+        // Only a create-as-select op scrapes its columns from the query. A CREATE MATERIALIZED VIEW retry
+        // calls this again after validateAndUpdateMetadataFromSelect() has filled the column lists for
+        // the discarded pass.
+        assert selectText != null;
+        columnNames.clear();
+        columnBits.clear();
+        coveringColumnIndicesList.clear();
+        parquetEncodingConfigs.clear();
         colNameToDedupClausePos.clear();
         colNameToIndexClausePos.clear();
         colNameToCastClausePos.clear();
@@ -604,10 +651,19 @@ public class CreateTableOperationImpl implements CreateTableOperation {
         this.timestampIndex = likeTableMetadata.getTimestampIndex();
         this.walEnabled = likeTableMetadata.isWalEnabled();
         this.ttlHoursOrMonths = likeTableMetadata.getTtlHoursOrMonths();
+        // Deliberately DO NOT inherit an EXPIRE ROWS policy: EXPIRE is materialized-view-only and CREATE
+        // TABLE (LIKE ...) always creates a plain table. Copying it would put a policy on a plain table that
+        // the read filter and cleanup job would then apply -- silently hiding and physically deleting rows on
+        // a table type the feature forbids. Leave expiryPredicate/expiryCleanupIntervalMicros at their default.
+        this.tableFormat = likeTableMetadata.getTableFormat();
+        this.dedupMode = likeTableMetadata.getDedupMode();
         columnNames.clear();
         columnBits.clear();
         coveringColumnIndicesList.clear();
         parquetEncodingConfigs.clear();
+        // A live view's dedup keys name the pair a repair upserts on, not a uniqueness guarantee; a
+        // plain table that inherited them would collapse rows the view legitimately emits.
+        final boolean isDedupKeyInherited = !likeTableMetadata.getTableToken().isLiveView();
         for (int i = 0; i < likeTableMetadata.getColumnCount(); i++) {
             TableColumnMetadata colMeta = likeTableMetadata.getColumnMetadata(i);
             addColumnBits(
@@ -616,7 +672,7 @@ public class CreateTableOperationImpl implements CreateTableOperation {
                     colMeta.getSymbolCapacity(),
                     colMeta.getIndexType(),
                     colMeta.getIndexValueBlockCapacity(),
-                    colMeta.isDedupKeyFlag(),
+                    isDedupKeyInherited && colMeta.isDedupKeyFlag(),
                     colMeta.isCovering(),
                     colMeta.getParquetEncodingConfig()
             );
@@ -745,7 +801,12 @@ public class CreateTableOperationImpl implements CreateTableOperation {
                 parquetEncodingConfig = augMeta.getParquetEncodingConfig();
             } else {
                 columnType = metadata.getColumnType(i);
-                if (ColumnType.isNull(columnType)) {
+                if (ColumnType.isNull(columnType) && tableKind == TableUtils.TABLE_KIND_TEMP_PARQUET_EXPORT) {
+                    // A Parquet export writes a bare NULL as a STRING column of NULLs, as its other
+                    // modes do, see HybridColumnMaterializer. The row copier leaves the column out,
+                    // and the writer fills it with NULL.
+                    columnType = ColumnType.STRING;
+                } else if (ColumnType.isNull(columnType)) {
                     throw SqlException
                             .$(0, "cannot create NULL-type column, please use type cast, e.g. ")
                             .put(columnName).put("::").put("type");
@@ -755,7 +816,12 @@ public class CreateTableOperationImpl implements CreateTableOperation {
                 indexType = IndexType.NONE;
                 isDedupKey = false;
                 indexBlockCapacity = 0;
-                parquetEncodingConfig = 0;
+                // A Parquet export encodes its temp table, so the table keeps the PARQUET(...) config the select
+                // carries for each column, which the streaming export paths apply too. A user's CREATE TABLE AS
+                // SELECT starts every column from the defaults.
+                parquetEncodingConfig = tableKind == TableUtils.TABLE_KIND_TEMP_PARQUET_EXPORT
+                        ? metadata.getColumnMetadata(i).getParquetEncodingConfig()
+                        : 0;
             }
 
             if (!ColumnType.isSymbol(columnType) && IndexType.isIndexed(indexType)) {
@@ -769,13 +835,11 @@ public class CreateTableOperationImpl implements CreateTableOperation {
             }
             this.columnNames.add(columnName);
             ObjList<CharSequence> coverNames = augmentedCoveringNames.get(columnName);
-            // Set the COVERING flag whenever resolveCoveringFromAugmented
-            // will produce a non-empty list — that is, either the user gave
-            // an INCLUDE clause, or auto-include applies (POSTING index on
-            // a column other than the designated timestamp).
-            boolean hasCovering = (coverNames != null && coverNames.size() > 0)
-                    || (autoIncludeTimestamp && this.timestampIndex >= 0 && i != this.timestampIndex
-                    && IndexType.isPosting(indexType));
+            // Covering iff the user gave an INCLUDE clause with at least one
+            // column. The timestamp auto-include only rounds out an explicit
+            // covering set (see resolveCoveringFromAugmented); a bare POSTING
+            // index with no INCLUDE is non-covering.
+            boolean hasCovering = coverNames != null && coverNames.size() > 0;
             this.addColumnBits(
                     columnType,
                     symbolCacheFlag,
@@ -800,6 +864,42 @@ public class CreateTableOperationImpl implements CreateTableOperation {
             throw SqlException.position(firstDedupColumnPos)
                     .put("deduplicate key list must include dedicated timestamp column");
         }
+    }
+
+    // Resolves the INCLUDE names of the column at columnIndex of a CREATE column list to positions in the list, or
+    // returns null when the column has no INCLUDE. CREATE MATERIALIZED VIEW checks its column list with it too.
+    static @Nullable IntList resolveCoveringColumnIndices(
+            int columnIndex,
+            CreateTableColumnModel model,
+            LowerCaseCharSequenceIntHashMap nameToIndex
+    ) throws SqlException {
+        final ObjList<CharSequence> coverNames = model.getCoveringColumnNames();
+        if (coverNames.size() == 0) {
+            return null;
+        }
+        final IntList coverPositions = model.getCoveringColumnPositions();
+        final IntList indices = new IntList(coverNames.size());
+        for (int j = 0, m = coverNames.size(); j < m; j++) {
+            CharSequence covName = coverNames.get(j);
+            int covPos = coverPositions.getQuick(j);
+            int idx = nameToIndex.get(covName);
+            if (idx < 0) {
+                throw SqlException.position(covPos)
+                        .put("INCLUDE column doesn't exist [column=").put(covName).put(']');
+            }
+            if (idx == columnIndex) {
+                throw SqlException.position(covPos)
+                        .put("INCLUDE must not contain the indexed column [column=").put(covName).put(']');
+            }
+            for (int k = 0; k < j; k++) {
+                if (indices.getQuick(k) == idx) {
+                    throw SqlException.position(covPos)
+                            .put("duplicate column in INCLUDE [column=").put(covName).put(']');
+                }
+            }
+            indices.add(idx);
+        }
+        return indices;
     }
 
     private static void maybeAppendTimestamp(IntList indices, int timestampIndex) {
@@ -853,41 +953,14 @@ public class CreateTableOperationImpl implements CreateTableOperation {
         }
         for (int i = 0, n = allColumnNames.size(); i < n; i++) {
             CreateTableColumnModel model = modelMap.get(allColumnNames.get(i));
-            ObjList<CharSequence> coverNames = model.getCoveringColumnNames();
-            IntList coverPositions = model.getCoveringColumnPositions();
-            IntList indices = null;
-            if (coverNames.size() > 0) {
-                indices = new IntList(coverNames.size());
-                for (int j = 0, m = coverNames.size(); j < m; j++) {
-                    CharSequence covName = coverNames.get(j);
-                    int covPos = coverPositions.getQuick(j);
-                    int idx = nameToIndex.get(covName);
-                    if (idx < 0) {
-                        throw SqlException.position(covPos)
-                                .put("INCLUDE column doesn't exist [column=").put(covName).put(']');
-                    }
-                    if (idx == i) {
-                        throw SqlException.position(covPos)
-                                .put("INCLUDE must not contain the indexed column [column=").put(covName).put(']');
-                    }
-                    for (int k = 0; k < j; k++) {
-                        if (indices.getQuick(k) == idx) {
-                            throw SqlException.position(covPos)
-                                    .put("duplicate column in INCLUDE [column=").put(covName).put(']');
-                        }
-                    }
-                    indices.add(idx);
-                }
-            }
-            // Auto-append the designated timestamp on POSTING indexes,
-            // including the bare INDEX TYPE POSTING case where the user
-            // gave no INCLUDE list. Skip when this column is itself the
-            // timestamp (you cannot cover yourself).
-            if (autoIncludeTimestamp && timestampIndex >= 0 && i != timestampIndex
+            IntList indices = resolveCoveringColumnIndices(i, model, nameToIndex);
+            // Auto-append the designated timestamp on POSTING indexes, but only
+            // when the user gave an INCLUDE clause with at least one column -- a
+            // bare INDEX TYPE POSTING (no INCLUDE) stays non-covering. Skip when
+            // this column is itself the timestamp (you cannot cover yourself).
+            if (autoIncludeTimestamp && indices != null && indices.size() > 0
+                    && timestampIndex >= 0 && i != timestampIndex
                     && IndexType.isPosting(model.getIndexType())) {
-                if (indices == null) {
-                    indices = new IntList(1);
-                }
                 maybeAppendTimestamp(indices, timestampIndex);
             }
             coveringColumnIndicesList.add(indices);
@@ -914,16 +987,13 @@ public class CreateTableOperationImpl implements CreateTableOperation {
                     indices.add(idx);
                 }
             }
-            // Auto-append the designated timestamp on POSTING indexes,
-            // including the no-INCLUDE case (the out-of-line INDEX(...)
-            // clause used by CTAS does not accept INCLUDE today, so this
-            // is the only way users get covering on CTAS). Skip when this
-            // column is itself the timestamp.
-            if (autoIncludeTimestamp && timestampIndex >= 0 && i != timestampIndex
+            // Auto-append the designated timestamp on POSTING indexes, but only
+            // when the user gave an INCLUDE clause with at least one column -- a
+            // bare INDEX TYPE POSTING (no INCLUDE) stays non-covering. Skip when
+            // this column is itself the timestamp.
+            if (autoIncludeTimestamp && indices != null && indices.size() > 0
+                    && timestampIndex >= 0 && i != timestampIndex
                     && IndexType.isPosting(getIndexType(i))) {
-                if (indices == null) {
-                    indices = new IntList(1);
-                }
                 maybeAppendTimestamp(indices, timestampIndex);
             }
             coveringColumnIndicesList.add(indices);

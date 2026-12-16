@@ -41,6 +41,7 @@ import io.questdb.griffin.engine.functions.constants.IntervalConstant;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.NotNull;
@@ -73,12 +74,16 @@ public class IntervalFunctionFactory implements FunctionFactory {
             long lo = driver.from(loFunc.getTimestamp(null), leftTimestampType);
             long hi = driver.from(hiFunc.getTimestamp(null), rightTimestampType);
             if (lo == Numbers.LONG_NULL || hi == Numbers.LONG_NULL) {
-                return driver.getIntervalConstantNull();
+                final Function result = driver.getIntervalConstantNull();
+                Misc.freeObjList(args);
+                return result;
             }
             if (lo > hi) {
                 throw SqlException.position(position).put("invalid interval boundaries");
             }
-            return IntervalConstant.newInstance(lo, hi, intervalType);
+            final Function result = IntervalConstant.newInstance(lo, hi, intervalType);
+            Misc.freeObjList(args);
+            return result;
         }
         if ((loFunc.isConstant() || loFunc.isRuntimeConstant())
                 && (hiFunc.isConstant() || hiFunc.isRuntimeConstant())) {

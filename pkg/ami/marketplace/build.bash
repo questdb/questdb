@@ -26,15 +26,32 @@
 
 set -euxo pipefail
 QUESTDB_DATA_DIR=/var/lib/questdb
+GRAALVM_RELEASE_TAG=graal-25.6.5.1
+GRAALVM_ARCHIVE_VERSION=25i6-25.0.5.1
+GRAALVM_HOME=/usr/lib/jvm/graalvm-community-java25
+GRAALVM_TARBALL=graalvm-community-jdk-${GRAALVM_ARCHIVE_VERSION}_linux-x64_bin.tar.gz
+GRAALVM_BASE_URL=https://github.com/graalvm/graalvm-ce-builds/releases/download/${GRAALVM_RELEASE_TAG}
 
 # Install dependencies
 sudo dnf update -y -q
 sudo dnf install -y -q \
-    java-11-amazon-corretto-headless \
     ec2-instance-connect \
     amazon-ssm-agent \
     amazon-cloudwatch-agent \
     jq
+
+# Install GraalVM Community JDK 25 and make it the system default JVM.
+wget -q "${GRAALVM_BASE_URL}/${GRAALVM_TARBALL}"
+wget -q "${GRAALVM_BASE_URL}/${GRAALVM_TARBALL}.sha256"
+GRAALVM_HASH="$(awk '{sub(/\r$/, "")} NF {print $1; exit}' "${GRAALVM_TARBALL}.sha256")"
+echo "${GRAALVM_HASH}  ${GRAALVM_TARBALL}" | sha256sum -c -
+sudo mkdir -p "${GRAALVM_HOME}"
+sudo tar -xzf "${GRAALVM_TARBALL}" --strip-components=1 -C "${GRAALVM_HOME}"
+rm -f "${GRAALVM_TARBALL}" "${GRAALVM_TARBALL}.sha256"
+sudo alternatives --install /usr/bin/java java "${GRAALVM_HOME}/bin/java" 250000
+sudo alternatives --set java "${GRAALVM_HOME}/bin/java"
+sudo alternatives --install /usr/bin/javac javac "${GRAALVM_HOME}/bin/javac" 250000
+sudo alternatives --set javac "${GRAALVM_HOME}/bin/javac"
 
 sudo mv /tmp/scripts/1-per-boot.sh /var/lib/cloud/scripts/per-boot/
 sudo mv /tmp/assets/99-questdb.conf /etc/sysctl.d/

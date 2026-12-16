@@ -26,6 +26,7 @@ package io.questdb.cairo;
 
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -36,18 +37,24 @@ import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.CharSink;
+import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCursorFactory {
     private final ObjList<CharSequence> columnNames = new ObjList<>();
+    // whether the statement sets an OVERRIDABLE variable of the view the scan reads through, see authorizeSelect()
+    private final boolean isViewReadOverridden;
     private final RecordMetadata metadata;
     private final long metadataVersion;
+    // a column name with ViewDefinition.OTHER_READ_COLUMN_PREFIX, to look it up in the dependencies of the view
+    private final StringSink otherReadColumnName = new StringSink();
     private final TableToken tableToken;
     private final boolean updateQuery;
     private final String viewName;
     private final int viewPosition;
     private @Nullable ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions;
+    private long pushdownPartitionTableVersion = -1;
 
     AbstractPartitionFrameCursorFactory(
             TableToken tableToken,
@@ -55,6 +62,7 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
             RecordMetadata metadata,
             @Nullable String viewName,
             int viewPosition,
+            boolean isViewReadOverridden,
             boolean updateQuery
     ) {
         this.tableToken = tableToken;
@@ -62,6 +70,7 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
         this.metadata = metadata;
         this.viewName = viewName;
         this.viewPosition = viewPosition;
+        this.isViewReadOverridden = isViewReadOverridden;
         this.updateQuery = updateQuery;
     }
 
@@ -86,15 +95,11 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
     }
 
     @Override
-    public boolean hasParquetFormatPartitions(SqlExecutionContext executionContext) {
-        try (MetadataCacheReader metadataRO = executionContext.getCairoEngine().getMetadataCache().readLock()) {
-            CairoTable table = metadataRO.getTable(tableToken);
-            return table != null && table.hasParquetPartitions();
-        }
-    }
-
-    @Override
-    public void setPushdownFilterCondition(ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions) {
+    public void setPushdownFilterCondition(
+            long partitionTableVersion,
+            @Nullable ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions
+    ) {
+        this.pushdownPartitionTableVersion = partitionTableVersion;
         this.pushdownFilterConditions = pushdownFilterConditions;
     }
 
@@ -131,11 +136,19 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
 
             // columns not referenced by the view require explicit permission
             final LowerCaseCharSequenceHashSet depCols = viewDefinition.getDependencies().get(tableToken.getTableName());
-            if (!depCols.contains("*")) {
+            // A null depCols means the view's persisted dependency map has no entry for this base
+            // table - either a dependency-collector gap missed the reference, or the base table was
+            // renamed after the view was created. Fail safe: treat the table as not covered by the
+            // view, so every column read here requires explicit per-column SELECT on the base table.
+            // A statement that sets an OVERRIDABLE variable of the view can make it read any column
+            // the variable sees, so it reads the columns the view lends only to other reads as the
+            // reader, see ViewDefinition.OTHER_READ_COLUMN_PREFIX.
+            final boolean isOtherReadLent = depCols != null && !isViewReadOverridden;
+            if (depCols == null || !(depCols.contains("*") || (isOtherReadLent && depCols.contains(ViewDefinition.OTHER_READ_WILDCARD)))) {
                 columnNames.clear();
                 for (int i = 0, n = columnIndexes.size(); i < n; i++) {
                     final String columnName = metadata.getColumnName(columnIndexes.getQuick(i));
-                    if (!depCols.contains(columnName)) {
+                    if (depCols == null || !(depCols.contains(columnName) || (isOtherReadLent && isOtherReadColumn(depCols, columnName)))) {
                         columnNames.add(columnName);
                     }
                 }
@@ -158,9 +171,28 @@ abstract class AbstractPartitionFrameCursorFactory implements PartitionFrameCurs
     }
 
     TableReader getReader(SqlExecutionContext executionContext) {
-        return executionContext.getReader(
+        final TableReader reader = executionContext.getReader(
                 tableToken,
                 metadataVersion
         );
+        if (pushdownPartitionTableVersion > -1) {
+            final long currentPartitionTableVersion = reader.getTxFile().getPartitionTableVersion();
+            if (currentPartitionTableVersion != pushdownPartitionTableVersion) {
+                final boolean hasParquetPushdown = pushdownFilterConditions != null;
+                if (!executionContext.isPartitionFormatChangeTolerated()
+                        && reader.hasParquetPartitions() != hasParquetPushdown) {
+                    Misc.free(reader);
+                    throw TableReferenceOutOfDateException.ofPartitionFormatChange(tableToken);
+                }
+                pushdownPartitionTableVersion = currentPartitionTableVersion;
+            }
+        }
+        return reader;
+    }
+
+    private boolean isOtherReadColumn(LowerCaseCharSequenceHashSet depCols, CharSequence columnName) {
+        otherReadColumnName.clear();
+        otherReadColumnName.put(ViewDefinition.OTHER_READ_COLUMN_PREFIX).put(columnName);
+        return depCols.contains(otherReadColumnName);
     }
 }

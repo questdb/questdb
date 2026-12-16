@@ -25,8 +25,10 @@
 package io.questdb.test.cairo.wal;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.DurableEpochManifest;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnVersionReader;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.EmptySymbolMapReader;
 import io.questdb.cairo.MicrosTimestampDriver;
@@ -34,13 +36,20 @@ import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.SymbolMapReader;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.CommitMode;
+import io.questdb.cairo.wal.LocalDurabilityPolicy;
+import io.questdb.cairo.RecoveryCoordinator;
+import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.TableWriterMetadata;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.arr.DirectArray;
 import io.questdb.cairo.file.BlockFileReader;
+import io.questdb.cairo.file.BlockFileWriter;
+import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.mv.MatViewStateReader;
 import io.questdb.cairo.security.AllowAllSecurityContext;
@@ -50,6 +59,9 @@ import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMARW;
 import io.questdb.cairo.vm.api.MemoryCMR;
 import io.questdb.cairo.vm.api.MemoryMARW;
+import io.questdb.cairo.wal.ApplyWal2TableJob;
+import io.questdb.cairo.wal.CheckWalTransactionsJob;
+import io.questdb.cairo.wal.ColumnarRowAppender;
 import io.questdb.cairo.wal.DefaultWalDirectoryPolicy;
 import io.questdb.cairo.wal.SymbolMapDiff;
 import io.questdb.cairo.wal.SymbolMapDiffEntry;
@@ -58,11 +70,13 @@ import io.questdb.cairo.wal.WalDataRecord;
 import io.questdb.cairo.wal.WalDirectoryPolicy;
 import io.questdb.cairo.wal.WalEventCursor;
 import io.questdb.cairo.wal.WalEventReader;
+import io.questdb.cairo.wal.WalPurgeJob;
 import io.questdb.cairo.wal.WalReader;
 import io.questdb.cairo.wal.WalTxnDetails;
 import io.questdb.cairo.wal.WalTxnType;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cairo.wal.seq.TableTransactionLogFile;
 import io.questdb.cairo.wal.seq.TableTransactionLogV1;
 import io.questdb.cairo.wal.seq.TableTransactionLogV2;
@@ -77,6 +91,7 @@ import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolUtils;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Chars;
+import io.questdb.std.str.DirectString;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.DirectBinarySequence;
@@ -111,6 +126,8 @@ import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
+import org.junit.Assume;
+import org.junit.Ignore;
 import org.junit.Test;
 
 import java.io.File;
@@ -133,12 +150,71 @@ public class WalWriterTest extends AbstractCairoTest {
 
     @Test
     public void apply1RowCommits1Writer() throws Exception {
+        // 1,000,000 single-row commits. On macOS a commit's device barrier is fcntl(F_FULLFSYNC), and a
+        // million of them do not fit the 20-minute test timeout. The behaviour under test, 1-row commit
+        // application, is platform-independent and stays covered on Linux.
+        Assume.assumeFalse("1M single-row commits cannot complete under F_FULLFSYNC (see comment)", Os.isOSX());
         testApply1RowCommitManyWriters(Micros.SECOND_MICROS, 1_000_000, 1);
     }
 
     @Test
     public void apply1RowCommitsManyWriters() throws Exception {
+        // Skipped on macOS for the same reason as apply1RowCommits1Writer.
+        Assume.assumeFalse("1M single-row commits cannot complete under F_FULLFSYNC (see comment)", Os.isOSX());
         testApply1RowCommitManyWriters(Micros.SECOND_MICROS, 1_000_000, 16);
+    }
+
+    /**
+     * Adaptive coverage for the 1-row-commit apply path, at a row count that fits the 20-minute test
+     * timeout with margin. The 1M arms run under nosync because under adaptive they time out on real
+     * storage.
+     */
+    @Test
+    public void apply1RowCommitsAdaptive() throws Exception {
+        testApply1RowCommitManyWriters(Micros.SECOND_MICROS, 20_000, 1, "adaptive");
+    }
+
+    /**
+     * Benchmark, not a behavioural test: measures the adaptive apply time of a fixed row count at several
+     * rows-per-commit values, since the durability cost is per commit. Runs only with
+     * {@code -Dquestdb.bench.batchSweep=true}; the result is in the BATCH SWEEP log lines. Run it on a
+     * real filesystem: on tmpfs fdatasync is a no-op and the numbers mean nothing.
+     */
+    @Test
+    public void adaptiveBatchSizeSweep() throws Exception {
+        // A property gate rather than @Ignore, because @Ignore also skips a test selected explicitly.
+        Assume.assumeTrue(
+                "set -Dquestdb.bench.batchSweep=true to run the batch-size sweep",
+                Boolean.getBoolean("questdb.bench.batchSweep")
+        );
+        batchSizeSweep("adaptive");
+    }
+
+    /**
+     * The {@code nosync} baseline for {@link #adaptiveBatchSizeSweep()}. It is a separate test method
+     * because the commit mode is fixed when the per-test configuration is built, so one method cannot run
+     * two modes.
+     */
+    @Test
+    public void nosyncBatchSizeSweep() throws Exception {
+        Assume.assumeTrue(
+                "set -Dquestdb.bench.batchSweep=true to run the batch-size sweep",
+                Boolean.getBoolean("questdb.bench.batchSweep")
+        );
+        batchSizeSweep("nosync");
+    }
+
+    private void batchSizeSweep(String commitMode) throws Exception {
+        final int totalRows = 100_000;
+        for (int rowsPerCommit : new int[]{1, 10, 100, 1_000}) {
+            final long start = System.nanoTime();
+            testApplyRowCommits(Micros.SECOND_MICROS, totalRows, 1, commitMode, rowsPerCommit);
+            final long elapsedMs = (System.nanoTime() - start) / 1_000_000;
+            LOG.info().$("BATCH SWEEP mode=").$(commitMode)
+                    .$(" rowsPerCommit=").$(rowsPerCommit)
+                    .$(" totalRows=").$(totalRows)
+                    .$(" elapsedMs=").$(elapsedMs).$();
+        }
     }
 
     @Test
@@ -148,9 +224,10 @@ public class WalWriterTest extends AbstractCairoTest {
 
     @Test
     public void test1RowCommitEqualSize() throws Exception {
-        // Force 1 by 1 commit application
+        // Force 1 by 1 commit application: a 1-byte adaptive block holds a single row
         setProperty(PropertyKey.CAIRO_MAX_UNCOMMITTED_ROWS, 1);
         setProperty(PropertyKey.CAIRO_WAL_SQUASH_UNCOMMITTED_ROWS_MULTIPLIER, 1);
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_BLOCK_SIZE, 1);
 
         assertMemoryLeak(() -> {
             execute("create table sm (id int, ts timestamp, y long, s string, v varchar, m symbol) timestamp(ts) partition by DAY WAL dedup upsert keys (ts, id)");
@@ -161,12 +238,14 @@ public class WalWriterTest extends AbstractCairoTest {
             drainWalQueue();
 
             assertSqlCursors("sm", "select * from sm order by id");
-            assertSql(
-                    """
+            assertQuery("select count(*), min(ts), max(ts) from sm")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("""
                             count\tmin\tmax
                             2\t2022-02-24T00:00:00.000000Z\t2022-02-24T00:00:00.000000Z
-                            """, "select count(*), min(ts), max(ts) from sm"
-            );
+                            """);
         });
     }
 
@@ -337,6 +416,9 @@ public class WalWriterTest extends AbstractCairoTest {
 
     @Test
     public void testAddColumnsRollLargeSegment() throws Exception {
+        // The bug this guards is a Java int overflow (platform-independent); writing >2GB is
+        // very slow on the hosted Mac and Windows runners, so run on Linux only.
+        Assume.assumeTrue(Os.isLinux());
         assertMemoryLeak(() -> {
             // This test reproduces a bug where rolling a large segment file sized over 2GB
             // resulted in int overflow and commit exception.
@@ -616,6 +698,51 @@ public class WalWriterTest extends AbstractCairoTest {
                 assertNull(dataInfo.nextSymbolMapDiff());
 
                 assertFalse(eventCursor.hasNext());
+            }
+        });
+    }
+
+    @Test
+    public void testWalReaderRebindSameSegmentGrowsMapping() throws Exception {
+        // WalReader.of() reuses the column mmaps when rebinding to the SAME
+        // (table, wal, segment) with only a larger rowCount - the live view drain
+        // re-opens a segment once per base commit, so many opens share a segment.
+        // Rebind one reader instance to segment 0 at rowCount 1, 2, 3: the reuse
+        // path must remap each retained fixed- and var-size column in place at the
+        // new size, so every row - including the ones newly in range - reads back
+        // correctly, and nothing leaks (assertMemoryLeak).
+        assertMemoryLeak(() -> {
+            TableToken tableToken = createTable(testName.getMethodName());
+
+            final String walName;
+            try (WalWriter walWriter = engine.getWalWriter(tableToken)) {
+                walName = walWriter.getWalName();
+                for (int i = 0; i < 3; i++) {
+                    TableWriter.Row row = walWriter.newRow(i * 1000L);
+                    row.putByte(0, (byte) ((i + 1) * 10));
+                    row.putStr(1, "v" + i);
+                    row.append();
+                }
+                walWriter.commit(); // one segment (segment 0), three rows
+            }
+
+            try (WalReader reader = new WalReader(engine.getConfiguration())) {
+                for (int rowCount = 1; rowCount <= 3; rowCount++) {
+                    // The 2nd and 3rd of() rebind to the same segment; only rowCount grows.
+                    reader.of(tableToken, walName, 0, rowCount);
+                    assertEquals(3, reader.getColumnCount());
+                    assertEquals(rowCount, reader.size());
+
+                    final RecordCursor cursor = reader.getDataCursor();
+                    final Record record = cursor.getRecord();
+                    for (int i = 0; i < rowCount; i++) {
+                        assertTrue("row " + i + " missing at rowCount " + rowCount, cursor.hasNext());
+                        assertEquals((i + 1) * 10, record.getByte(0));
+                        TestUtils.assertEquals("v" + i, record.getStrA(1));
+                        assertEquals(i * 1000L, record.getTimestamp(2));
+                    }
+                    assertFalse("unexpected extra row at rowCount " + rowCount, cursor.hasNext());
+                }
             }
         });
     }
@@ -923,6 +1050,54 @@ public class WalWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWalWriterWritesSymbolsInFullWhenColumnVersionIsBehindTxn() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE cv_behind (ts TIMESTAMP, s SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO cv_behind VALUES (0, 'a')");
+            execute("ALTER TABLE cv_behind ADD COLUMN y LONG");
+            drainWalQueue();
+            final TableToken token = engine.verifyTableName("cv_behind");
+            engine.releaseInactive();
+            try (Path path = new Path(); MemoryCMARW mem = Vm.getCMARWInstance()) {
+                path.of(configuration.getDbRoot()).concat(token).concat(TableUtils.COLUMN_VERSION_FILE_NAME).$();
+                mem.smallFile(configuration.getFilesFacade(), path.$(), MemoryTag.MMAP_DEFAULT);
+                final long version = mem.getLong(ColumnVersionReader.OFFSET_VERSION_64);
+                Assert.assertTrue(version > 0);
+                // _txn still names `version`; a stable _cv one behind it is a state no writer can repair. The
+                // symbol-map bootstrap must neither loop on it nor fail every later INSERT.
+                mem.putLong(ColumnVersionReader.OFFSET_VERSION_64, version - 1);
+                mem.close();
+                try {
+                    // Freeze the clock: the diagnosis must not depend on a deadline arriving. The tick guard
+                    // turns a regression into a bounded failure instead of a hung test.
+                    final AtomicInteger ticks = new AtomicInteger();
+                    testMicrosClock = () -> {
+                        if (ticks.incrementAndGet() > 100_000) {
+                            throw new AssertionError("WalWriter spun on a _cv that is behind _txn");
+                        }
+                        return 1_000_000L;
+                    };
+                    try (WalWriter walWriter = engine.getWalWriter(token)) {
+                        // The table's symbol keys are out of reach, so the writer does not reuse them: it writes
+                        // every symbol value into the segment, and WAL apply maps them.
+                        Assert.assertEquals(0, walWriter.getSymbolCountWatermark(1));
+                        final TableWriter.Row row = walWriter.newRow(1);
+                        row.putSym(1, "a");
+                        row.append();
+                        walWriter.commit();
+                    }
+                } finally {
+                    testMicrosClock = defaultMicrosecondClock;
+                    mem.smallFile(configuration.getFilesFacade(), path.$(), MemoryTag.MMAP_DEFAULT);
+                    mem.putLong(ColumnVersionReader.OFFSET_VERSION_64, version);
+                }
+            }
+            drainWalQueue();
+            assertQuery("select s, count() from cv_behind").expectSize().returns("s\tcount\na\t2\n");
+        });
+    }
+
+    @Test
     public void testAlterAddChangeLag() throws Exception {
         assertMemoryLeak(() -> {
             TableToken tableToken = createTable(testName.getMethodName());
@@ -932,12 +1107,14 @@ public class WalWriterTest extends AbstractCairoTest {
 
             drainWalQueue();
             Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tableToken));
-            assertSql(
-                    """
+            assertQuery(tableToken.getTableName())
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
                             a\tb\tts\ti2
                             0\t\t2022-02-24T00:00:00.000000Z\t2
-                            """, tableToken.getTableName()
-            );
+                            """);
         });
     }
 
@@ -951,12 +1128,14 @@ public class WalWriterTest extends AbstractCairoTest {
 
             drainWalQueue();
             Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tableToken));
-            assertSql(
-                    """
+            assertQuery(tableToken.getTableName())
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
                             a\tb\tts\ti2
                             0\t\t2022-02-24T00:00:00.000000Z\t2
-                            """, tableToken.getTableName()
-            );
+                            """);
         });
     }
 
@@ -975,12 +1154,14 @@ public class WalWriterTest extends AbstractCairoTest {
 
             drainWalQueue();
             Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tableToken));
-            assertSql(
-                    """
+            assertQuery(tableToken.getTableName())
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
                             a\tb\tts\tsym2\ti2
                             0\t\t2022-02-24T00:00:00.000000Z\t\t2
-                            """, tableToken.getTableName()
-            );
+                            """);
         });
     }
 
@@ -1001,12 +1182,14 @@ public class WalWriterTest extends AbstractCairoTest {
             drainWalQueue();
 
 
-            assertSql(
-                    """
+            assertQuery(tableToken.getTableName())
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
                             a\tb\tts\tc
                             1\t\t1970-01-01T00:00:00.000000Z\tnull
-                            """, tableToken.getTableName()
-            );
+                            """);
         });
     }
 
@@ -1083,6 +1266,35 @@ public class WalWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testApplyMakesProgressWithZeroTimeQuota() throws Exception {
+        // With the apply time quota set to zero, every WAL apply pass enters with a
+        // deadline at "now": the lookahead's do-while exits after a single small batch,
+        // and the apply loop's main while-condition fails after the firstRun txn. Despite
+        // both budgets being immediately exhausted, the firstRun guard plus repeated
+        // job invocations must still drain the entire backlog correctly.
+        node1.setProperty(PropertyKey.CAIRO_WAL_APPLY_TABLE_TIME_QUOTA, 0);
+        node1.setProperty(PropertyKey.CAIRO_WAL_APPLY_LOOK_AHEAD_TXN_COUNT, 1);
+        // The adaptive block sizes the lookahead to its rows; 1 byte keeps it at one row
+        node1.setProperty(PropertyKey.CAIRO_WAL_APPLY_BLOCK_SIZE, 1);
+
+        assertMemoryLeak(() -> {
+            String tableName = testName.getMethodName();
+            execute("CREATE TABLE " + tableName + " (val INT, ts TIMESTAMP)" +
+                    " TIMESTAMP(ts) PARTITION BY DAY WAL");
+            for (int i = 0; i < 20; i++) {
+                execute("INSERT INTO " + tableName + " VALUES (" + i +
+                        ", '2024-01-01T00:00:" + String.format("%02d", i) + ".000000Z')");
+            }
+            drainWalQueue();
+            assertQuery("SELECT count(*) FROM " + tableName)
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("count\n20\n");
+        });
+    }
+
+    @Test
     public void testApplyManySmallCommits2Writers() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table sm (id int, ts timestamp, y long, s string, v varchar, m symbol) timestamp(ts) partition by DAY WAL");
@@ -1139,14 +1351,25 @@ public class WalWriterTest extends AbstractCairoTest {
 
                     drainWalQueue();
                     Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tableToken));
-                    assertSql(
-                            "count\tmin\tmax\n" +
-                                    (c + 1) * totalRows + "\t2022-02-24T00:00:00.000000Z\t" + Micros.toUSecString(ts - tsIncrement) + "\n", "select count(*), min(ts), max(ts) from sm"
-                    );
+                    assertQuery("select count(*), min(ts), max(ts) from sm")
+                            .noLeakCheck()
+                            .expectSize()
+                            .noRandomAccess()
+                            .returns("count\tmin\tmax\n" +
+                                    (c + 1) * totalRows + "\t2022-02-24T00:00:00.000000Z\t" + Micros.toUSecString(ts - tsIncrement) + "\n");
                     assertSqlCursors("sm", "select * from sm order by id");
-                    assertSql("id\tts\ty\ts\tv\tm\n", "select * from sm WHERE id <> cast(s as int)");
-                    assertSql("id\tts\ty\ts\tv\tm\n", "select * from sm WHERE id <> cast(v as int)");
-                    assertSql("id\tts\ty\ts\tv\tm\n", "select * from sm WHERE id % " + symbolCount + " <> cast(m as int)");
+                    assertQuery("select * from sm WHERE id <> cast(s as int)")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .returns("id\tts\ty\ts\tv\tm\n");
+                    assertQuery("select * from sm WHERE id <> cast(v as int)")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .returns("id\tts\ty\ts\tv\tm\n");
+                    assertQuery("select * from sm WHERE id % " + symbolCount + " <> cast(m as int)")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .returns("id\tts\ty\ts\tv\tm\n");
                 }
             }
         });
@@ -1250,10 +1473,11 @@ public class WalWriterTest extends AbstractCairoTest {
 
             // Verify total row count
             long expectedRows = (long) batches * batchSize + 1;
-            assertSql(
-                    "count\n" + expectedRows + "\n",
-                    "SELECT count() FROM " + tableName
-            );
+            assertQuery("SELECT count() FROM " + tableName)
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("count\n" + expectedRows + "\n");
 
             // With the fix, each batch should need very few allocate calls
             // (page-sized extends). Without the fix, each batch would produce
@@ -1270,13 +1494,34 @@ public class WalWriterTest extends AbstractCairoTest {
 
     @Test
     public void testBitmapIndexMaxRowIsInclusiveAfterWalO3AppendToNonLastPartition() throws Exception {
+        // Classic (non-composite) O3 rewrite: physical row space equals logical row space, so the
+        // index's max row is the live row count minus one.
+        testBitmapIndexMaxRowIsInclusiveAfterWalO3AppendToNonLastPartition0(false, 19);
+    }
+
+    @Test
+    public void testBitmapIndexMaxRowIsInclusiveAfterWalO3AppendToNonLastPartitionMergeAppend() throws Exception {
+        // Merge-append relocates the merged piece to the files' physical tail (10 old + 20 merged
+        // rows land at physical offset 10), so the index's max row is the physical tail, not the
+        // live row count. The backdated batch ties the existing piece's tsHi exactly, and that tie
+        // needs to actually be claimed by a MERGE rather than spared into a plain in-place APPEND
+        // (O3CompositeMergeStrategy.computeActions spares a tail-piece tie whenever the commit
+        // cannot need a dedup comparison) - DEDUP UPSERT KEYS forces the comparison so the tie is
+        // claimed, without changing which rows are live since (ts, val) is unique per row.
+        testBitmapIndexMaxRowIsInclusiveAfterWalO3AppendToNonLastPartition0(true, 29);
+    }
+
+    private void testBitmapIndexMaxRowIsInclusiveAfterWalO3AppendToNonLastPartition0(
+            boolean mergeAppendEnabled, long expectedMaxRow
+    ) throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, mergeAppendEnabled);
         assertMemoryLeak(() -> {
             String tableName = testName.getMethodName();
             execute("CREATE TABLE " + tableName + " (" +
                     "sym SYMBOL NOCACHE INDEX CAPACITY 4," +
                     "val INT," +
                     "ts TIMESTAMP" +
-                    ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    ") TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, val)");
 
             execute("INSERT INTO " + tableName +
                     " SELECT 'sym_' || x, x::INT, '2022-01-01T00:00:00.000000Z'" +
@@ -1290,11 +1535,71 @@ public class WalWriterTest extends AbstractCairoTest {
                     " FROM long_sequence(10)");
             drainWalQueue();
 
-            assertSql(
-                    "count\n21\n",
-                    "SELECT count() FROM " + tableName
-            );
-            assertBitmapIndexMaxValue(tableName, "2022-01-01", "sym", 19);
+            assertQuery("SELECT count() FROM " + tableName)
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("count\n21\n");
+            assertBitmapIndexMaxValue(tableName, expectedMaxRow);
+        });
+    }
+
+    /**
+     * A cancel that cannot rewind its columns distresses the writer; the table takes rows through a fresh one.
+     */
+    @Test
+    public void testCancelColumnarWriteFailureDistressesWriter() throws Exception {
+        final long pageSize = 16_384;
+        setProperty(PropertyKey.CAIRO_WAL_WRITER_DATA_APPEND_PAGE_SIZE, pageSize);
+        final AtomicBoolean isMmapFailing = new AtomicBoolean();
+        final AtomicInteger failedMmaps = new AtomicInteger();
+        ff = new TestFilesFacadeImpl() {
+            @Override
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                if (isMmapFailing.compareAndSet(true, false)) {
+                    failedMmaps.incrementAndGet();
+                    return FilesFacade.MAP_FAILED;
+                }
+                return super.mmap(fd, len, offset, flags, memoryTag);
+            }
+        };
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, val INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken token = engine.verifyTableName("t");
+            final WalWriter w = engine.getWalWriter(token);
+            try {
+                final ColumnarRowAppender appender = w.getColumnarRowAppender();
+                final int rowCount = rowsCrossingAppendPages(pageSize);
+                appender.beginColumnarWrite(rowCount);
+                // The designated timestamp column crosses onto later pages: the cancel
+                // maps its first page again.
+                w.putServerAssignedTimestampColumnar(rowCount, 1_000_000L);
+                isMmapFailing.set(true);
+                try {
+                    appender.cancelColumnarWrite();
+                    Assert.fail("the cancel must fail");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "could not mmap");
+                }
+                Assert.assertEquals("test setup: the cancel must map a page", 1, failedMmaps.get());
+                Assert.assertTrue(w.isDistressed());
+                Assert.assertTrue(w.isInColumnarWrite());
+            } finally {
+                w.close();
+            }
+            Assert.assertFalse("the pool must expel the distressed writer", w.isOpen());
+            try (WalWriter w2 = engine.getWalWriter(token)) {
+                Assert.assertNotSame(w, w2);
+                TableWriter.Row row = w2.newRow(2_000_000L);
+                row.putInt(1, 7);
+                row.append();
+                w2.commit();
+            }
+            drainWalQueue();
+            assertQuery("SELECT ts, val FROM t").expectSize().timestamp("ts").returns("""
+                    ts\tval
+                    1970-01-01T00:00:02.000000Z\t7
+                    """);
         });
     }
 
@@ -1739,7 +2044,7 @@ public class WalWriterTest extends AbstractCairoTest {
                         while (cursor.hasNext()) {
                             assertEquals((segmentId % numOfSegments) * maxRowCount + n, record.getInt(0));
                             assertEquals(n, record.getInt(1)); // New symbol value every row
-                            assertEquals("test" + ((segmentId % numOfSegments) * maxRowCount + n), record.getSymA(1));
+                            TestUtils.assertEquals("test" + ((segmentId % numOfSegments) * maxRowCount + n), record.getSymA(1));
                             assertEquals(n, record.getRowId());
                             n++;
                         }
@@ -1806,6 +2111,47 @@ public class WalWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDirectUtf8UsesPointerDecoder() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (s STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken tableToken = engine.verifyTableName("x");
+            final long ptr = Unsafe.malloc(2, MemoryTag.NATIVE_DEFAULT);
+            try {
+                Unsafe.putByte(ptr, (byte) 0xC3);
+                Unsafe.putByte(ptr + 1, (byte) 0xA9);
+
+                final AtomicInteger indexedReadCount = new AtomicInteger();
+                final DirectUtf8String value = new DirectUtf8String() {
+                    @Override
+                    public byte byteAt(int index) {
+                        indexedReadCount.incrementAndGet();
+                        return Unsafe.getByte(ptr() + index);
+                    }
+                };
+                value.of(ptr, ptr + 2);
+
+                try (WalWriter writer = engine.getWalWriter(tableToken)) {
+                    final TableWriter.Row row = writer.newRow(1);
+                    row.putStrUtf8(0, value);
+                    row.append();
+                    writer.commit();
+                }
+                Assert.assertEquals(0, indexedReadCount.get());
+            } finally {
+                Unsafe.free(ptr, 2, MemoryTag.NATIVE_DEFAULT);
+            }
+
+            drainWalQueue();
+            assertQuery("SELECT s FROM x")
+                    .expectSize()
+                    .returns("""
+                            s
+                            é
+                            """);
+        });
+    }
+
+    @Test
     public void testDropIndex() throws Exception {
         assertMemoryLeak(() -> {
             Rnd rnd = TestUtils.generateRandom(LOG);
@@ -1832,9 +2178,11 @@ public class WalWriterTest extends AbstractCairoTest {
             public long getPageSize() {
                 RuntimeException e = new RuntimeException("Test failure");
                 e.fillInStackTrace();
-                final StackTraceElement[] stackTrace = e.getStackTrace();
-                if (stackTrace[4].getClassName().endsWith("TableSequencerImpl")) {
-                    throw e;
+                for (StackTraceElement frame : e.getStackTrace()) {
+                    if ("io.questdb.cairo.wal.seq.SequencerMetadata".equals(frame.getClassName())
+                            && "openTableSequencerMetadata".equals(frame.getMethodName())) {
+                        throw e;
+                    }
                 }
                 return Files.PAGE_SIZE;
             }
@@ -1867,7 +2215,7 @@ public class WalWriterTest extends AbstractCairoTest {
                     throw new RuntimeException("Test failure");
                 } catch (Exception e) {
                     final StackTraceElement[] stackTrace = e.getStackTrace();
-                    if (stackTrace[1].getClassName().endsWith("TableSequencerImpl") && stackTrace[1].getMethodName().equals("createSequencerDir")) {
+                    if (stackTrace[1].getClassName().endsWith("TableSequencerImpl") && stackTrace[1].getMethodName().equals("createSequencerFiles")) {
                         return 1;
                     }
                 }
@@ -1914,7 +2262,10 @@ public class WalWriterTest extends AbstractCairoTest {
             drainWalQueue();
 
             Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tableToken));
-            assertSql(expected, "select a,b from " + tableName);
+            assertQuery("select a,b from " + tableName)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expected);
 
             // mix with new format
             final String tableName1 = "testExtractNewWalEvents";
@@ -1925,7 +2276,10 @@ public class WalWriterTest extends AbstractCairoTest {
             drainWalQueue();
 
             Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tableToken1));
-            assertSql(expected, "select a,b from " + tableName1);
+            assertQuery("select a,b from " + tableName1)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expected);
         });
     }
 
@@ -1947,6 +2301,93 @@ public class WalWriterTest extends AbstractCairoTest {
                 Assert.assertFalse(e.isTableDropped());
                 TestUtils.assertContains(e.getFlyweightMessage(), "could not open read-write");
             }
+        });
+    }
+
+    @Test
+    public void testFormatParquetBornParquetPartitionKeepsColumnTopValues() throws Exception {
+        // On a FORMAT PARQUET table, an earlier partition created by a single batched
+        // WAL apply is born parquet in one commit. Columns added after table creation
+        // must keep their values; the bug read them back as NULL once decoded to
+        // native. The split-apply variant below is the control.
+        assertMemoryLeak(() -> {
+            String tableName = testName.getMethodName();
+            execute("CREATE TABLE " + tableName + " (x LONG, s SYMBOL, ts TIMESTAMP) " +
+                    "TIMESTAMP(ts) PARTITION BY DAY WAL");
+
+            execute("INSERT INTO " + tableName + " (x, s, ts) SELECT x, rnd_symbol('a','b'), " +
+                    "timestamp_sequence('2022-02-25T05:00:00.000000Z', 1_000_000L) FROM long_sequence(1000)");
+            drainWalQueue();
+
+            // new_i/new_s get a columnTop on the existing 2022-02-25 partition.
+            execute("ALTER TABLE " + tableName + " ADD COLUMN new_i INT");
+            execute("ALTER TABLE " + tableName + " ADD COLUMN new_s SYMBOL");
+
+            execute("ALTER TABLE " + tableName + " SET FORMAT PARQUET");
+            execute("ALTER TABLE " + tableName + " CONVERT PARTITION TO PARQUET WHERE ts >= '2022-02-25T00:00:00.000000Z'");
+            drainWalQueue();
+
+            // No drain between the inserts so they apply as one block: the earlier
+            // 2022-02-24 partition is born parquet in a single commit.
+            execute("INSERT INTO " + tableName + " (x, s, new_i, new_s, ts) SELECT 100+x, 'b', x::int, 'z2', " +
+                    "timestamp_sequence('2022-02-24T17:54:46.000000Z', 1_000_000L) FROM long_sequence(523)");
+            execute("INSERT INTO " + tableName + " (x, s, new_i, new_s, ts) VALUES " +
+                    "(1, 'a', -607368144, 'z1', '2022-02-24T16:58:10.458430Z')");
+            execute("INSERT INTO " + tableName + " (x, s, new_i, new_s, ts) SELECT 1000+x, 'a', x::int, 'z3', " +
+                    "timestamp_sequence('2022-02-24T18:30:00.000000Z', 1_000_000L) FROM long_sequence(500)");
+            drainWalQueue();
+
+            execute("ALTER TABLE " + tableName + " CONVERT PARTITION TO NATIVE WHERE ts < '2022-02-25T00:00:00.000000Z'");
+            drainWalQueue();
+
+            assertQuery("SELECT * FROM " + tableName + " WHERE ts = '2022-02-24T16:58:10.458430Z'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("x\ts\tts\tnew_i\tnew_s\n" +
+                            "1\ta\t2022-02-24T16:58:10.458430Z\t-607368144\tz1\n");
+        });
+    }
+
+    @Test
+    public void testFormatParquetSplitApplyKeepsColumnTopValues() throws Exception {
+        // Same as testFormatParquetBornParquetPartitionKeepsColumnTopValues, but the
+        // inserts are drained one at a time, so 2022-02-24 is created then O3-merged
+        // rather than born parquet in one block. This path was always correct;
+        // it isolates the trigger to the batched apply.
+        assertMemoryLeak(() -> {
+            String tableName = testName.getMethodName();
+            execute("CREATE TABLE " + tableName + " (x LONG, s SYMBOL, ts TIMESTAMP) " +
+                    "TIMESTAMP(ts) PARTITION BY DAY WAL");
+
+            execute("INSERT INTO " + tableName + " (x, s, ts) SELECT x, rnd_symbol('a','b'), " +
+                    "timestamp_sequence('2022-02-25T05:00:00.000000Z', 1_000_000L) FROM long_sequence(1000)");
+            drainWalQueue();
+
+            execute("ALTER TABLE " + tableName + " ADD COLUMN new_i INT");
+            execute("ALTER TABLE " + tableName + " ADD COLUMN new_s SYMBOL");
+
+            execute("ALTER TABLE " + tableName + " SET FORMAT PARQUET");
+            execute("ALTER TABLE " + tableName + " CONVERT PARTITION TO PARQUET WHERE ts >= '2022-02-25T00:00:00.000000Z'");
+            drainWalQueue();
+
+            execute("INSERT INTO " + tableName + " (x, s, new_i, new_s, ts) SELECT 100+x, 'b', x::int, 'z2', " +
+                    "timestamp_sequence('2022-02-24T17:54:46.000000Z', 1_000_000L) FROM long_sequence(523)");
+            drainWalQueue();
+            execute("INSERT INTO " + tableName + " (x, s, new_i, new_s, ts) VALUES " +
+                    "(1, 'a', -607368144, 'z1', '2022-02-24T16:58:10.458430Z')");
+            drainWalQueue();
+            execute("INSERT INTO " + tableName + " (x, s, new_i, new_s, ts) SELECT 1000+x, 'a', x::int, 'z3', " +
+                    "timestamp_sequence('2022-02-24T18:30:00.000000Z', 1_000_000L) FROM long_sequence(500)");
+            drainWalQueue();
+
+            execute("ALTER TABLE " + tableName + " CONVERT PARTITION TO NATIVE WHERE ts < '2022-02-25T00:00:00.000000Z'");
+            drainWalQueue();
+
+            assertQuery("SELECT * FROM " + tableName + " WHERE ts = '2022-02-24T16:58:10.458430Z'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("x\ts\tts\tnew_i\tnew_s\n" +
+                            "1\ta\t2022-02-24T16:58:10.458430Z\t-607368144\tz1\n");
         });
     }
 
@@ -2013,7 +2454,7 @@ public class WalWriterTest extends AbstractCairoTest {
                 path.of(root).concat("v1_drop");
                 ff.mkdir(path.$(), configuration.getMkDirMode());
 
-                TableTransactionLogV1 v1 = new TableTransactionLogV1(configuration);
+                TableTransactionLogV1 v1 = new TableTransactionLogV1(configuration, LocalDurabilityPolicy.ALWAYS_ON, () -> new long[]{0, -1});
                 v1.create(path.of(root).concat("v1_drop"), 65_897);
                 v1.open(path);
 
@@ -2111,6 +2552,13 @@ public class WalWriterTest extends AbstractCairoTest {
                 assertSegmentLocked(tableName, 1, 1);
 
                 drainWalQueue();
+                if (configuration.getCommitMode() == CommitMode.ADAPTIVE) {
+                    // The WAL purge keeps the WAL above the older of the two save points, which recovery falls back
+                    // to; one more save point at the applied cut moves the older one past segment 0.
+                    try (TableWriter writer = getWriter(tableToken)) {
+                        writer.advanceDurableEpoch(configuration.getMicrosecondClock().getTicks() / 1000L);
+                    }
+                }
                 drainPurgeJob();
 
                 // Segment 0 was purged since writer moved to segment 1
@@ -2172,22 +2620,100 @@ public class WalWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMalformedDirectUtf8IsRejected() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (s STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken tableToken = engine.verifyTableName("x");
+            final long ptr = Unsafe.malloc(2, MemoryTag.NATIVE_DEFAULT);
+            try {
+                Unsafe.putByte(ptr, (byte) '1');
+                Unsafe.putByte(ptr + 1, (byte) 0xC3);
+
+                try (WalWriter writer = engine.getWalWriter(tableToken)) {
+                    TableWriter.Row row = writer.newRow(1);
+                    try {
+                        row.putStrUtf8(0, new DirectUtf8String().of(ptr, ptr + 2));
+                        Assert.fail("expected the malformed value to be rejected");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "invalid UTF8 in value for");
+                    }
+                    row.cancel();
+
+                    // the segment stays usable, and the rejected value left no trace
+                    row = writer.newRow(2);
+                    row.putStr(0, "ok");
+                    row.append();
+                    writer.commit();
+                }
+            } finally {
+                Unsafe.free(ptr, 2, MemoryTag.NATIVE_DEFAULT);
+            }
+
+            drainWalQueue();
+            assertQuery("SELECT s FROM x ORDER BY ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s
+                            ok
+                            """);
+        });
+    }
+
+    @Test
+    public void testMalformedUtf8IsRejected() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (s STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken tableToken = engine.verifyTableName("x");
+
+            try (WalWriter writer = engine.getWalWriter(tableToken)) {
+                TableWriter.Row row = writer.newRow(1);
+                try {
+                    row.putStrUtf8(0, new Utf8String(new byte[]{'1', (byte) 0xC3}, false));
+                    Assert.fail("expected the malformed value to be rejected");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "invalid UTF8 in value for");
+                }
+                row.cancel();
+
+                row = writer.newRow(2);
+                row.putStr(0, "ok");
+                row.append();
+                writer.commit();
+            }
+
+            drainWalQueue();
+            assertQuery("SELECT s FROM x ORDER BY ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s
+                            ok
+                            """);
+        });
+    }
+
+    @Test
     public void testMaxLagTxnCount() throws Exception {
         node1.setProperty(PropertyKey.CAIRO_WAL_APPLY_TABLE_TIME_QUOTA, 0);
         configOverrideWalMaxLagTxnCount();
+        // Merge-append refuses WAL lag for the whole table, which defeats this test's premise of
+        // rows sitting invisible in the writer's lag buffer.
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
         assertMemoryLeak(() -> {
             TableToken tableToken = createTable(testName.getMethodName());
 
             execute("insert into " + tableToken.getTableName() + "(ts) values ('2023-08-04T23:00:00.000000Z')");
             tickWalQueue(1);
 
-            assertSql(
-                    """
+            assertQuery(tableToken.getTableName())
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
                             a\tb\tts
                             0\t\t2023-08-04T23:00:00.000000Z
-                            """,
-                    tableToken.getTableName()
-            );
+                            """);
 
             execute("insert into " + tableToken.getTableName() + "(ts) values ('2023-08-04T22:00:00.000000Z')");
             execute("insert into " + tableToken.getTableName() + "(ts) values ('2023-08-04T21:00:00.000000Z')");
@@ -2203,28 +2729,30 @@ public class WalWriterTest extends AbstractCairoTest {
             tickWalQueue(2);
 
             // We expect all, but the last row to be visible.
-            assertSql(
-                    """
+            assertQuery(tableToken.getTableName())
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
                             a\tb\tts
                             0\t\t2023-08-04T21:00:00.000000Z
                             0\t\t2023-08-04T22:00:00.000000Z
                             0\t\t2023-08-04T23:00:00.000000Z
-                            """,
-                    tableToken.getTableName()
-            );
+                            """);
 
             drainWalQueue();
 
-            assertSql(
-                    """
+            assertQuery(tableToken.getTableName())
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
                             a\tb\tts
                             0\t\t2023-08-04T20:00:00.000000Z
                             0\t\t2023-08-04T21:00:00.000000Z
                             0\t\t2023-08-04T22:00:00.000000Z
                             0\t\t2023-08-04T23:00:00.000000Z
-                            """,
-                    tableToken.getTableName()
-            );
+                            """);
         });
     }
 
@@ -2402,11 +2930,111 @@ public class WalWriterTest extends AbstractCairoTest {
                             assertExceptionNoLeakCheck("Exception expected");
                         } catch (Exception e) {
                             // this exception will be handled in ILP/PG/HTTP
-                            assertEquals("[0] expected to read table structure changes but there is no saved in the sequencer [structureVersionLo=0]", e.getMessage());
+                            assertEquals("[0] expected to read table structure changes but there is none saved in the sequencer [structureVersionLo=0]", e.getMessage());
                         }
                     }
                 }
         );
+    }
+
+    @Test
+    public void testPostingIndexResealAfterSplitSquashReadsShortKeyFile() throws Exception {
+        // Reproduces the WalWriterFuzzTest.testConvertPartitionToParquet crash: a freshly-added
+        // non-covering POSTING symbol column whose post-squash reseal opens its .pk
+        // (PostingIndexWriter.of(isInit=false)) while the reported key-file length lags the writer
+        // that extended it. The old code sized the mapping from ff.length(keyFile), so the head
+        // entry fell outside a short mapping and openExisting read past it, distressing the writer
+        // and suspending the table. The FilesFacade below makes ff.length report only
+        // KEY_FILE_RESERVED (8192) for new_col.pk on the squash-target partition, while the header
+        // still points at a head entry in the entry region. The fix sizes the mapping from the
+        // header's regionLimit instead, so a lagging length no longer matters.
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_HOT_COMMITS, 0);
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 1);
+        node1.setProperty(PropertyKey.CAIRO_O3_MID_PARTITION_MAX_SPLITS, 1);
+        node1.setProperty(PropertyKey.CAIRO_O3_LAST_PARTITION_MAX_SPLITS, 1);
+
+        final AtomicBoolean sabotageKeyFileLength = new AtomicBoolean(false);
+        // Counts how many times the sabotage actually clamped a real (>8192) length down to
+        // the reserved window. The predicate below is naming-dependent (partition-dir and .pk
+        // conventions); if either ever changes, the clamp silently stops firing and the test
+        // would pass on both buggy and fixed code. Asserting this counter is > 0 after the
+        // drain keeps the regression guard honest instead of going vacuous.
+        final AtomicInteger sabotageClampCount = new AtomicInteger(0);
+        ff = new TestFilesFacadeImpl() {
+            @Override
+            public long length(LPSZ name) {
+                // Shorten new_col.pk only on the main 2022-02-24 partition (not the
+                // "2022-02-24T..." split tail nor the 2022-02-25 spill partition).
+                if (sabotageKeyFileLength.get()
+                        && Utf8s.containsAscii(name, "new_col.pk")
+                        && Utf8s.containsAscii(name, "2022-02-24")
+                        && !Utf8s.containsAscii(name, "2022-02-24T")) {
+                    final long real = super.length(name);
+                    if (real > PostingIndexUtils.KEY_FILE_RESERVED) {
+                        sabotageClampCount.incrementAndGet();
+                        return PostingIndexUtils.KEY_FILE_RESERVED;
+                    }
+                    return real;
+                }
+                return super.length(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE pidx (" +
+                    "  c1 LONG," +
+                    "  ts TIMESTAMP," +
+                    "  v LONG" +
+                    ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+
+            // In-order fill across the whole 2022-02-24 day (max ts ~23:55).
+            execute("INSERT INTO pidx SELECT x, " +
+                    "  ('2022-02-24'::timestamp + x*123_000_000L)::timestamp, x " +
+                    "FROM long_sequence(700)");
+            drainWalQueue();
+
+            final TableToken token = engine.verifyTableName("pidx");
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+
+            // Non-covering POSTING symbol column with columnTop == partition size (row-less).
+            execute("ALTER TABLE pidx ADD COLUMN new_col SYMBOL INDEX TYPE POSTING");
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+
+            sabotageKeyFileLength.set(true);
+
+            // O3 batch inside 2022-02-24's tail (23:49:38) spilling into 2022-02-25: splits
+            // 2022-02-24 (row-less head; new_col rows in the split tail), then squashes the tail
+            // back into the head, whose reseal opens the short new_col.pk on the main partition.
+            execute("INSERT INTO pidx (c1, ts, v, new_col) SELECT " +
+                    "  1000 + x, " +
+                    "  ('2022-02-24T23:49:38.712565Z'::timestamp + x*12_000_000L)::timestamp, " +
+                    "  1000 + x, " +
+                    "  rnd_symbol('K1','K2','K3') " +
+                    "FROM long_sequence(68)");
+            drainWalQueue();
+
+            Assert.assertTrue(
+                    "sabotage never clamped a real key-file length -- partition/.pk naming changed, the test is vacuous",
+                    sabotageClampCount.get() > 0
+            );
+            Assert.assertFalse(
+                    "posting-index reseal after split/squash must not suspend the table",
+                    engine.getTableSequencerAPI().isSuspended(token)
+            );
+            assertQuery("SELECT count() FROM pidx")
+                    .noLeakCheck().noRandomAccess().expectSize().returns("count\n768\n");
+            // The reseal rebuilt new_col's posting index from the column data. The plan check
+            // pins the count to the index execution path -- an "Index forward scan on: new_col"
+            // per IN value -- so the query is guaranteed to exercise the rebuilt index and not a
+            // full/async-filter scan (a routing or optimizer change that silently stopped using
+            // the index would fail here). count() == 68 then proves the index returns exactly the
+            // O3 rows carrying a new_col value; a rebuild that produced wrong rowids fails the count.
+            assertQuery("SELECT count() FROM pidx WHERE new_col IN ('K1','K2','K3')")
+                    .noLeakCheck().noRandomAccess().expectSize()
+                    .withPlanContaining("Index forward scan on: new_col")
+                    .returns("count\n68\n");
+        });
     }
 
     @Test
@@ -2616,8 +3244,8 @@ public class WalWriterTest extends AbstractCairoTest {
                         TestUtils.assertEquals(String.valueOf((char) (65 + i % 26)), record.getStrA(22));
                         TestUtils.assertEquals("abcdefghijklmnopqrstuvwxyz".substring(0, i % 26 + 1), record.getStrA(23));
 
-                        assertEquals(String.valueOf(i), record.getSymA(24));
-                        assertEquals(String.valueOf((char) (65 + i % 26)), record.getSymA(25));
+                        TestUtils.assertEquals(String.valueOf(i), record.getSymA(24));
+                        TestUtils.assertEquals(String.valueOf((char) (65 + i % 26)), record.getSymA(25));
 
                         TestUtils.assertEquals((i % 2) == 0 ? "Щось" : "Таке-Сяке", record.getSymA(26));
                         TestUtils.assertEquals((i % 2) == 0 ? "Щось" : "Таке-Сяке", record.getStrA(27));
@@ -2688,6 +3316,16 @@ public class WalWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testReadMatViewStateDefersUnappliedTxnsWithoutStateV1() throws Exception {
+        assertMemoryLeak(() -> testReadMatViewStateDefersUnappliedTxnsWithoutState(0));
+    }
+
+    @Test
+    public void testReadMatViewStateDefersUnappliedTxnsWithoutStateV2() throws Exception {
+        assertMemoryLeak(() -> testReadMatViewStateDefersUnappliedTxnsWithoutState(2));
+    }
+
+    @Test
     public void testReadMatViewStateInvalidFileFormat() throws Exception {
         assertMemoryLeak(() -> {
             final String tableName = "testReadMatViewStateInvalidFileFormat";
@@ -2725,6 +3363,167 @@ public class WalWriterTest extends AbstractCairoTest {
                 }
             }
         });
+    }
+
+    @Test
+    public void testReadMatViewStateStopsAtPurgedTxnLogParts() throws Exception {
+        // One transaction per txn-log part: 1 without view state, 2 the refresh commit of base txn 42 and 3 a column
+        // added, and _mv.s holds base txn 7. The WAL purge job deletes the parts below the one of the applied seqTxn, so
+        // the load must not open them: it passes the column change and takes the state file at the first deleted part.
+        assertMemoryLeak(() -> {
+            final int chunkSizeOld = node1.getConfiguration().getDefaultSeqPartTxnCount();
+            node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 1);
+            try (
+                    Path path = new Path();
+                    MemoryCMR txnMem = Vm.getCMRInstance();
+                    BlockFileReader reader = new BlockFileReader(configuration);
+                    WalEventReader walEventReader = new WalEventReader(configuration);
+                    BlockFileWriter stateWriter = new BlockFileWriter(configuration.getFilesFacade(), configuration.getCommitMode())
+            ) {
+                final TableToken tableToken = createTable(
+                        new TableModel(configuration, "testReadMatViewStatePurgedParts", PartitionBy.YEAR)
+                                .col("a", ColumnType.BYTE)
+                                .timestamp("ts")
+                                .wal()
+                );
+                final MatViewStateReader matViewStateReader = new MatViewStateReader();
+                path.of(configuration.getDbRoot()).concat(tableToken.getDirName());
+                final int tableLen = path.size();
+                stateWriter.of(path.concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$());
+                MatViewState.append(
+                        Numbers.LONG_NULL,
+                        7,
+                        false,
+                        null,
+                        Numbers.LONG_NULL,
+                        null,
+                        -1,
+                        Long.MIN_VALUE,
+                        Numbers.LONG_NULL,
+                        0,
+                        stateWriter
+                );
+                try (WalWriter walWriter = engine.getWalWriter(tableToken)) {
+                    TableWriter.Row row = walWriter.newRow(0);
+                    row.putByte(0, (byte) 1);
+                    row.append();
+                    walWriter.commit();
+                    row = walWriter.newRow(0);
+                    row.putByte(0, (byte) 2);
+                    row.append();
+                    walWriter.commitMatView(42, 42, 42, 0, 1);
+                    addColumn(walWriter, "c", ColumnType.INT);
+                }
+
+                // the part of the first transaction gone: the refresh commit gives the state, and the scan for an
+                // unapplied view state event with the base table id ends at the deleted part
+                removeTxnLogPart(path, tableLen, 0);
+                assertTrue(WalUtils.readMatViewState(path.trimTo(tableLen), tableToken, configuration, txnMem, walEventReader, reader, matViewStateReader, -1));
+                assertEquals(42, matViewStateReader.getLastRefreshBaseTxn());
+
+                // the part of the refresh commit gone too, as the purge leaves it once the column change applied
+                removeTxnLogPart(path, tableLen, 1);
+                assertTrue(WalUtils.readMatViewState(path.trimTo(tableLen), tableToken, configuration, txnMem, walEventReader, reader, matViewStateReader, 3));
+                assertEquals(7, matViewStateReader.getLastRefreshBaseTxn());
+                assertTrue(WalUtils.readMatViewState(path.trimTo(tableLen), tableToken, configuration, txnMem, walEventReader, reader, matViewStateReader, -1));
+                assertEquals(7, matViewStateReader.getLastRefreshBaseTxn());
+
+                // without the state file there is no state to load
+                path.trimTo(tableLen).concat(MatViewState.MAT_VIEW_STATE_FILE_NAME);
+                assertTrue(configuration.getFilesFacade().removeQuiet(path.$()));
+                assertFalse(WalUtils.readMatViewState(path.trimTo(tableLen), tableToken, configuration, txnMem, walEventReader, reader, matViewStateReader, 3));
+                assertFalse(WalUtils.readMatViewState(path.trimTo(tableLen), tableToken, configuration, txnMem, walEventReader, reader, matViewStateReader, -1));
+            } finally {
+                node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, chunkSizeOld);
+            }
+        });
+    }
+
+    @Test
+    public void testReadMatViewStateTakesStateFileAtUnreadableTxnLogPart() throws Exception {
+        // One transaction per txn-log part: 1 without view state, 2 the refresh commit of base txn 42 and 3 a column
+        // added, and _mv.s holds base txn 7. A part that exists but cannot be opened, as one that the WAL purge job
+        // deletes during the load, gives the state file's state, as a deleted part does.
+        final AtomicBoolean isPartOpenFailArmed = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                if (isPartOpenFailArmed.get()
+                        && Utf8s.containsAscii(name, "testReadMatViewStateUnreadablePart")
+                        && Utf8s.endsWithAscii(name, TXNLOG_PARTS_DIR + Files.SEPARATOR + "1")) {
+                    return -1;
+                }
+                return super.openRO(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            final int chunkSizeOld = node1.getConfiguration().getDefaultSeqPartTxnCount();
+            node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 1);
+            try (
+                    Path path = new Path();
+                    MemoryCMR txnMem = Vm.getCMRInstance();
+                    BlockFileReader reader = new BlockFileReader(configuration);
+                    WalEventReader walEventReader = new WalEventReader(configuration);
+                    BlockFileWriter stateWriter = new BlockFileWriter(configuration.getFilesFacade(), configuration.getCommitMode())
+            ) {
+                final TableToken tableToken = createTable(
+                        new TableModel(configuration, "testReadMatViewStateUnreadablePart", PartitionBy.YEAR)
+                                .col("a", ColumnType.BYTE)
+                                .timestamp("ts")
+                                .wal()
+                );
+                final MatViewStateReader matViewStateReader = new MatViewStateReader();
+                path.of(configuration.getDbRoot()).concat(tableToken.getDirName());
+                final int tableLen = path.size();
+                stateWriter.of(path.concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$());
+                MatViewState.append(
+                        Numbers.LONG_NULL,
+                        7,
+                        false,
+                        null,
+                        Numbers.LONG_NULL,
+                        null,
+                        -1,
+                        Long.MIN_VALUE,
+                        Numbers.LONG_NULL,
+                        0,
+                        stateWriter
+                );
+                try (WalWriter walWriter = engine.getWalWriter(tableToken)) {
+                    TableWriter.Row row = walWriter.newRow(0);
+                    row.putByte(0, (byte) 1);
+                    row.append();
+                    walWriter.commit();
+                    row = walWriter.newRow(0);
+                    row.putByte(0, (byte) 2);
+                    row.append();
+                    walWriter.commitMatView(42, 42, 42, 0, 1);
+                    addColumn(walWriter, "c", ColumnType.INT);
+                }
+
+                // the part of the refresh commit readable: the load passes the column change to the commit
+                assertTrue(WalUtils.readMatViewState(path.trimTo(tableLen), tableToken, configuration, txnMem, walEventReader, reader, matViewStateReader, 3));
+                assertEquals(42, matViewStateReader.getLastRefreshBaseTxn());
+
+                isPartOpenFailArmed.set(true);
+                assertTrue(WalUtils.readMatViewState(path.trimTo(tableLen), tableToken, configuration, txnMem, walEventReader, reader, matViewStateReader, 3));
+                assertEquals(7, matViewStateReader.getLastRefreshBaseTxn());
+                assertTrue(WalUtils.readMatViewState(path.trimTo(tableLen), tableToken, configuration, txnMem, walEventReader, reader, matViewStateReader, -1));
+                assertEquals(7, matViewStateReader.getLastRefreshBaseTxn());
+            } finally {
+                node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, chunkSizeOld);
+            }
+        });
+    }
+
+    @Test
+    public void testReadMatViewStateTakesAppliedEventBelowStructuralTxnsV1() throws Exception {
+        assertMemoryLeak(() -> testReadMatViewStateTakesAppliedEventBelowStructuralTxns(0));
+    }
+
+    @Test
+    public void testReadMatViewStateTakesAppliedEventBelowStructuralTxnsV2() throws Exception {
+        assertMemoryLeak(() -> testReadMatViewStateTakesAppliedEventBelowStructuralTxns(2));
     }
 
     @Test
@@ -2770,6 +3569,54 @@ public class WalWriterTest extends AbstractCairoTest {
     @Test
     public void testReadMatViewStateV2() throws Exception {
         assertMemoryLeak(() -> testReadMatViewState(2));
+    }
+
+    @Test
+    public void testReadWalTxnDetailsBoundedByDeadline() throws Exception {
+        // The lookahead pre-read in WalTxnDetails.readObservableTxnMeta normally tries
+        // to fill the row budget by re-iterating loadTransactionDetails until it reaches
+        // maxLookaheadRows or runs out of sequencer transactions. For tables with very
+        // small commits this can spin for a long time on a large backlog, holding up
+        // the apply worker before any commit happens. The deadline parameter caps how
+        // much wall-clock time the lookahead loop is allowed to spend.
+        final int batchSize = 3;
+        final int totalTxns = 20;
+        node1.setProperty(PropertyKey.CAIRO_WAL_APPLY_LOOK_AHEAD_TXN_COUNT, batchSize);
+        // An adaptive block would make the look-ahead load a whole block past the deadline
+        node1.setProperty(PropertyKey.CAIRO_WAL_APPLY_BLOCK_SIZE, 0);
+
+        assertMemoryLeak(() -> {
+            String tableName = testName.getMethodName();
+            execute("CREATE TABLE " + tableName + " (val INT, ts TIMESTAMP)" +
+                    " TIMESTAMP(ts) PARTITION BY DAY WAL");
+            TableToken tableToken = engine.verifyTableName(tableName);
+
+            for (int i = 0; i < totalTxns; i++) {
+                execute("INSERT INTO " + tableName + " VALUES (" + i +
+                        ", '2024-01-01T00:00:" + String.format("%02d", i) + ".000000Z')");
+            }
+
+            // Freeze the test clock so the deadline check is fully deterministic.
+            setCurrentMicros(1_000_000L);
+            try (TableWriter writer = getWriter(tableToken)) {
+                long applied = writer.getAppliedSeqTxn();
+
+                // Deadline already at "now" so the do-while runs exactly one iteration of
+                // size CAIRO_WAL_APPLY_LOOK_AHEAD_TXN_COUNT and then bails out.
+                try (TransactionLogCursor cursor = engine.getTableSequencerAPI().getCursor(
+                        tableToken, applied)) {
+                    writer.readWalTxnDetails(cursor, currentMicros);
+                }
+                Assert.assertEquals(applied + batchSize, writer.getWalTnxDetails().getLastSeqTxn());
+
+                // No deadline. The remaining txns load on top of the already-loaded prefix.
+                try (TransactionLogCursor cursor = engine.getTableSequencerAPI().getCursor(
+                        tableToken, applied)) {
+                    writer.readWalTxnDetails(cursor, Long.MAX_VALUE);
+                }
+                Assert.assertEquals(applied + totalTxns, writer.getWalTnxDetails().getLastSeqTxn());
+            }
+        });
     }
 
     @Test
@@ -3084,6 +3931,107 @@ public class WalWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWalReaderSymbolKeyMissUsesNotFoundSentinel() throws Exception {
+        assertMemoryLeak(() -> {
+            final String tableName = testName.getMethodName();
+            final TableToken tableToken = createTable(
+                    new TableModel(configuration, tableName, PartitionBy.YEAR)
+                            .col("s", ColumnType.SYMBOL)
+                            .timestamp("ts")
+                            .wal()
+            );
+
+            final String walName;
+            try (WalWriter walWriter = engine.getWalWriter(tableToken)) {
+                walName = walWriter.getWalName();
+
+                TableWriter.Row row = walWriter.newRow(0);
+                row.putSym(0, "present");
+                row.append();
+
+                row = walWriter.newRow(1);
+                row.putSym(0, null);
+                row.append();
+                walWriter.commit();
+            }
+
+            try (WalReader reader = engine.getWalReader(
+                    sqlExecutionContext.getSecurityContext(),
+                    tableToken,
+                    walName,
+                    0,
+                    2
+            )) {
+                final int symbolCount = reader.getSymbolCount(0);
+                Assert.assertEquals(1, symbolCount);
+                Assert.assertEquals(0, reader.getSymbolKey(0, "present", symbolCount));
+                Assert.assertEquals(VALUE_NOT_FOUND, reader.getSymbolKey(0, "missing", symbolCount));
+            }
+        });
+    }
+
+    @Test
+    public void testWalReaderIncrementalSymbolMapsMatchFullRebuild() throws Exception {
+        // A same-segment rebind (the live-view drain re-opens one segment per base
+        // commit) must fold ONLY newly-appended events into the symbol maps instead of
+        // clearing and rescanning the whole event history each time. This asserts two
+        // things: (1) the incrementally-maintained maps resolve every symbol key
+        // identically to a from-scratch full rebuild (correctness), and (2) the
+        // incremental reader folds each DATA record exactly once across N rebinds while
+        // the naive per-bind full rebuild re-folds 1+2+...+N records (the quadratic the
+        // fix removes).
+        assertMemoryLeak(() -> {
+            final String tableName = testName.getMethodName();
+            final TableToken tableToken = createTable(
+                    new TableModel(configuration, tableName, PartitionBy.YEAR)
+                            .col("s1", ColumnType.SYMBOL)
+                            .col("s2", ColumnType.SYMBOL)
+                            .timestamp("ts")
+                            .wal()
+            );
+
+            final int commits = 8;
+            try (
+                    WalWriter walWriter = engine.getWalWriter(tableToken);
+                    WalReader incReader = new WalReader(engine.getConfiguration())
+            ) {
+                final String walName = walWriter.getWalName();
+                long fullFoldTotal = 0;
+                long rowCount = 0;
+                for (int c = 0; c < commits; c++) {
+                    // Each commit reuses a shared symbol, adds a fresh symbol, and leaves
+                    // s2 null until commit 3 (a first-seen-mid-segment symbol column).
+                    TableWriter.Row row = walWriter.newRow(c);
+                    row.putSym(0, "shared");
+                    row.putSym(1, c >= 3 ? "vshared" : null);
+                    row.append();
+                    row = walWriter.newRow(c);
+                    row.putSym(0, "s1_" + c);
+                    row.putSym(1, c >= 3 ? ("v" + c) : null);
+                    row.append();
+                    walWriter.commit();
+                    rowCount += 2;
+
+                    // Incremental rebind on the same reader instance (same segment 0,
+                    // growing rowCount) - after the first bind this folds only new events.
+                    incReader.of(tableToken, walName, 0, rowCount);
+                    // Full-rebuild oracle: a fresh reader always clears + full-walks.
+                    try (WalReader fullReader = new WalReader(engine.getConfiguration())) {
+                        fullReader.of(tableToken, walName, 0, rowCount);
+                        fullFoldTotal += fullReader.getSymbolMapFoldedRecords();
+                        assertSameSymbolResolution(incReader, fullReader, 0);
+                        assertSameSymbolResolution(incReader, fullReader, 1);
+                    }
+                }
+                // Incremental: each of the `commits` DATA records folded exactly once.
+                Assert.assertEquals(commits, incReader.getSymbolMapFoldedRecords());
+                // Naive per-bind full rebuild: re-folds every present record each time.
+                Assert.assertEquals((long) commits * (commits + 1) / 2, fullFoldTotal);
+            }
+        });
+    }
+
+    @Test
     public void testRemovingSymbolColumn() throws Exception {
         assertMemoryLeak(() -> {
             final String tableName = testName.getMethodName();
@@ -3141,8 +4089,8 @@ public class WalWriterTest extends AbstractCairoTest {
                 final Record record = cursor.getRecord();
                 assertTrue(cursor.hasNext());
                 assertEquals(12, record.getInt(0));
-                assertEquals("symb", record.getSymA(1));
-                assertEquals("symc", record.getSymA(2));
+                TestUtils.assertEquals("symb", record.getSymA(1));
+                TestUtils.assertEquals("symc", record.getSymA(2));
                 assertEquals(0, record.getRowId());
                 assertFalse(cursor.hasNext());
 
@@ -3197,7 +4145,7 @@ public class WalWriterTest extends AbstractCairoTest {
                 final Record record = cursor.getRecord();
                 assertTrue(cursor.hasNext());
                 assertEquals(133, record.getInt(0));
-                assertEquals("Таке-Сяке", record.getSymA(2));
+                TestUtils.assertEquals("Таке-Сяке", record.getSymA(2));
                 assertEquals(0, record.getRowId());
                 assertFalse(cursor.hasNext());
 
@@ -3896,6 +4844,324 @@ public class WalWriterTest extends AbstractCairoTest {
         });
     }
 
+    /**
+     * The rollback keeps the rows appended between the two marks.
+     */
+    @Test
+    public void testSavepointMarkedAgainReplacesEarlierMark() throws Exception {
+        setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 10);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            try (WalWriter w = engine.getWalWriter(engine.verifyTableName("t"))) {
+                appendSavepointRow(w, 1, 1_000_000L);
+                w.markSavepoint();
+                appendSavepointRow(w, 2, 2_000_000L);
+                w.markSavepoint();
+                appendSavepointRow(w, 91, 9_000_000L);
+                w.rollbackToSavepoint();
+                Assert.assertEquals(2, w.getUncommittedRowCount());
+                appendSavepointRow(w, 3, 3_000_000L);
+                w.commit();
+            }
+            drainWalQueue();
+            assertQuery("SELECT minTimestamp, maxTimestamp, rowCount FROM wal_transactions('t')")
+                    .noRandomAccess()
+                    .returns("""
+                            minTimestamp\tmaxTimestamp\trowCount
+                            1970-01-01T00:00:01.000000Z\t1970-01-01T00:00:03.000000Z\t3
+                            """);
+            assertQuery("SELECT v, ts FROM t").expectSize().timestamp("ts").returns("""
+                    v\tts
+                    1\t1970-01-01T00:00:01.000000Z
+                    2\t1970-01-01T00:00:02.000000Z
+                    3\t1970-01-01T00:00:03.000000Z
+                    """);
+        });
+    }
+
+    /**
+     * A started, unappended row's timestamp and value go too: the next row takes its own slot, with nulls.
+     */
+    @Test
+    public void testSavepointRollbackDropsStartedRow() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            try (WalWriter w = engine.getWalWriter(engine.verifyTableName("t"))) {
+                appendSavepointRow(w, 1, 1_000_000L);
+                w.markSavepoint();
+                w.newRow(2_000_000L).putInt(0, 99);
+                w.rollbackToSavepoint();
+                Assert.assertEquals(1, w.getUncommittedRowCount());
+                w.newRow(3_000_000L).append();
+                w.commit();
+            }
+            drainWalQueue();
+            assertQuery("SELECT v, ts FROM t").expectSize().timestamp("ts").returns("""
+                    v\tts
+                    1\t1970-01-01T00:00:01.000000Z
+                    null\t1970-01-01T00:00:03.000000Z
+                    """);
+        });
+    }
+
+    /**
+     * The rollback cannot remap an earlier page: the writer refuses a second rollback and commits nothing.
+     */
+    @Test
+    public void testSavepointRollbackFailureDistressesWriter() throws Exception {
+        final long pageSize = 16_384;
+        setProperty(PropertyKey.CAIRO_WAL_WRITER_DATA_APPEND_PAGE_SIZE, pageSize);
+        final AtomicBoolean isMmapFailing = new AtomicBoolean();
+        final AtomicInteger failedMmaps = new AtomicInteger();
+        ff = new TestFilesFacadeImpl() {
+            @Override
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                if (isMmapFailing.compareAndSet(true, false)) {
+                    failedMmaps.incrementAndGet();
+                    return FilesFacade.MAP_FAILED;
+                }
+                return super.mmap(fd, len, offset, flags, memoryTag);
+            }
+        };
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken token = engine.verifyTableName("t");
+            try (WalWriter w = engine.getWalWriter(token)) {
+                appendSavepointRow(w, 1, 1_000_000L);
+                w.markSavepoint();
+                // The designated timestamp column crosses onto later pages: the rollback to row
+                // 1 maps its first page again.
+                for (int i = 0, n = rowsCrossingAppendPages(pageSize); i < n; i++) {
+                    appendSavepointRow(w, 100 + i, 2_000_000L + i);
+                }
+                isMmapFailing.set(true);
+                try {
+                    w.rollbackToSavepoint();
+                    Assert.fail("the rollback must fail");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "could not mmap");
+                }
+                Assert.assertEquals("test setup: the rewind must map a page", 1, failedMmaps.get());
+                Assert.assertTrue(w.isDistressed());
+                try {
+                    w.rollbackToSavepoint();
+                    Assert.fail("a distressed writer must refuse the rollback");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "WAL writer is distressed");
+                }
+                Assert.assertEquals("the refusal does no I/O", 1, failedMmaps.get());
+            }
+            try (WalWriter w = engine.getWalWriter(token)) {
+                appendSavepointRow(w, 7, 7_000_000L);
+                w.commit();
+            }
+            drainWalQueue();
+            assertQuery("SELECT v, ts FROM t").expectSize().timestamp("ts").returns("""
+                    v\tts
+                    7\t1970-01-01T00:00:07.000000Z
+                    """);
+        });
+    }
+
+    /**
+     * The writer stays as it was: the columnar write completes and its rows commit.
+     */
+    @Test
+    public void testSavepointRollbackRefusedDuringColumnarWrite() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            try (WalWriter w = engine.getWalWriter(engine.verifyTableName("t"))) {
+                appendSavepointRow(w, 1, 1_000_000L);
+                w.markSavepoint();
+                final ColumnarRowAppender appender = w.getColumnarRowAppender();
+                appender.beginColumnarWrite(2);
+                w.putServerAssignedTimestampColumnar(2, 2_000_000L);
+                try {
+                    w.rollbackToSavepoint();
+                    Assert.fail("the rollback must refuse a columnar write in progress");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "cannot rollback to savepoint during columnar write");
+                }
+                Assert.assertTrue(w.isInColumnarWrite());
+                Assert.assertFalse(w.isDistressed());
+                appender.endColumnarWrite(2_000_000L, 2_000_000L, false);
+                Assert.assertEquals(3, w.getUncommittedRowCount());
+                w.commit();
+            }
+            drainWalQueue();
+            assertQuery("SELECT v, ts FROM t").expectSize().timestamp("ts").returns("""
+                    v\tts
+                    1\t1970-01-01T00:00:01.000000Z
+                    null\t1970-01-01T00:00:02.000000Z
+                    null\t1970-01-01T00:00:02.000000Z
+                    """);
+        });
+    }
+
+    /**
+     * Rows before the mark are out of order and the rolled back row is not: the flag stays, the table reads sorted.
+     */
+    @Test
+    public void testSavepointRollbackRestoresOutOfOrderOfRowsBeforeMark() throws Exception {
+        setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 10);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken token = engine.verifyTableName("t");
+            final String walName;
+            final int segmentId;
+            try (WalWriter w = engine.getWalWriter(token)) {
+                walName = w.getWalName();
+                segmentId = w.getSegmentId();
+                appendSavepointRow(w, 2, 3_000_000L);
+                appendSavepointRow(w, 1, 2_000_000L);
+                w.markSavepoint();
+                appendSavepointRow(w, 91, 9_000_000L);
+                w.rollbackToSavepoint();
+                appendSavepointRow(w, 3, 4_000_000L);
+                w.commit();
+            }
+            assertWalEventOutOfOrder(token, walName, segmentId, 3, true);
+            drainWalQueue();
+            assertQuery("SELECT minTimestamp, maxTimestamp, rowCount FROM wal_transactions('t')")
+                    .noRandomAccess()
+                    .returns("""
+                            minTimestamp\tmaxTimestamp\trowCount
+                            1970-01-01T00:00:02.000000Z\t1970-01-01T00:00:04.000000Z\t3
+                            """);
+            assertQuery("SELECT v, ts FROM t").expectSize().timestamp("ts").returns("""
+                    v\tts
+                    1\t1970-01-01T00:00:02.000000Z
+                    2\t1970-01-01T00:00:03.000000Z
+                    3\t1970-01-01T00:00:04.000000Z
+                    """);
+        });
+    }
+
+    /**
+     * Rows after the mark widen the bounds and break the order; the rollback restores both, or does nothing.
+     */
+    @Test
+    public void testSavepointRollbackRestoresTransactionBounds() throws Exception {
+        setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 10);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken token = engine.verifyTableName("t");
+            final String walName;
+            final int segmentId;
+            try (WalWriter w = engine.getWalWriter(token)) {
+                walName = w.getWalName();
+                segmentId = w.getSegmentId();
+                appendSavepointRow(w, 1, 2_000_000L);
+                appendSavepointRow(w, 2, 3_000_000L);
+                w.markSavepoint();
+                appendSavepointRow(w, 91, 9_000_000L);
+                appendSavepointRow(w, 92, 1_000_000L);
+                Assert.assertEquals(4, w.getUncommittedRowCount());
+                w.rollbackToSavepoint();
+                Assert.assertEquals(2, w.getUncommittedRowCount());
+                w.rollbackToSavepoint();
+                Assert.assertEquals("nothing appended since the mark", 2, w.getUncommittedRowCount());
+                appendSavepointRow(w, 3, 4_000_000L);
+                w.commit();
+            }
+            assertWalEventOutOfOrder(token, walName, segmentId, 3, false);
+            drainWalQueue();
+            assertQuery("SELECT minTimestamp, maxTimestamp, rowCount FROM wal_transactions('t')")
+                    .noRandomAccess()
+                    .returns("""
+                            minTimestamp\tmaxTimestamp\trowCount
+                            1970-01-01T00:00:02.000000Z\t1970-01-01T00:00:04.000000Z\t3
+                            """);
+            assertQuery("SELECT v, ts FROM t").expectSize().timestamp("ts").returns("""
+                    v\tts
+                    1\t1970-01-01T00:00:02.000000Z
+                    2\t1970-01-01T00:00:03.000000Z
+                    3\t1970-01-01T00:00:04.000000Z
+                    """);
+        });
+    }
+
+    /**
+     * Fixed, timestamp, var-size and symbol columns, with rolled back values longer than the rows around them.
+     */
+    @Test
+    public void testSavepointRollbackRewindsEveryColumnType() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t (
+                        i INT, vc VARCHAR, s STRING, bin BINARY, arr DOUBLE[], sym SYMBOL, l256 LONG256, u UUID, ts TIMESTAMP
+                    ) TIMESTAMP(ts) PARTITION BY DAY WAL""");
+            final long bin = Unsafe.malloc(2, MemoryTag.NATIVE_DEFAULT);
+            try (DirectArray array = new DirectArray(); WalWriter w = engine.getWalWriter(engine.verifyTableName("t"))) {
+                appendEveryTypeRow(w, array, bin, 1, "v1-\u00e9\u20ac", 1_000_000L);
+                appendEveryTypeRow(w, array, bin, 2, "v2-\u00e9\u20ac", 2_000_000L);
+                w.markSavepoint();
+                appendEveryTypeRow(w, array, bin, 91, "a rolled back VARCHAR too long to be inlined, 91", 3_000_000L);
+                appendEveryTypeRow(w, array, bin, 92, "a rolled back VARCHAR too long to be inlined, 92", 4_000_000L);
+                w.rollbackToSavepoint();
+                appendEveryTypeRow(w, array, bin, 3, "v3-\u00e9\u20ac", 5_000_000L);
+                final TableWriter.Row row = w.newRow(6_000_000L);
+                row.putInt(0, 4);
+                row.append();
+                w.commit();
+            } finally {
+                Unsafe.free(bin, 2, MemoryTag.NATIVE_DEFAULT);
+            }
+            drainWalQueue();
+            assertQuery("SELECT i, vc, s, base64(bin, 100) bin, arr, sym, l256, u, ts FROM t").expectSize().timestamp("ts").returns("""
+                    i\tvc\ts\tbin\tarr\tsym\tl256\tu\tts
+                    1\tv1-\u00e9\u20ac\ts1\tAQI=\t[1.0,1.5]\tsym1\t0x01000000000000000100000000000000010000000000000001\ta0eebc99-9c0b-4ef8-bb6d-6bb9bd380001\t1970-01-01T00:00:01.000000Z
+                    2\tv2-\u00e9\u20ac\ts2\tAgM=\t[2.0,2.5]\tsym2\t0x02000000000000000200000000000000020000000000000002\ta0eebc99-9c0b-4ef8-bb6d-6bb9bd380002\t1970-01-01T00:00:02.000000Z
+                    3\tv3-\u00e9\u20ac\ts3\tAwQ=\t[3.0,3.5]\tsym3\t0x03000000000000000300000000000000030000000000000003\ta0eebc99-9c0b-4ef8-bb6d-6bb9bd380003\t1970-01-01T00:00:05.000000Z
+                    4\t\t\t\tnull\t\t\t\t1970-01-01T00:00:06.000000Z
+                    """);
+        });
+    }
+
+    /**
+     * A mark of no rows with a segment roll pending: the savepoint counts from the transaction's start.
+     */
+    @Test
+    public void testSavepointWithoutRowsSurvivesSegmentRoll() throws Exception {
+        setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 10);
+        setProperty(PropertyKey.CAIRO_WAL_SEGMENT_ROLLOVER_ROW_COUNT, 2);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            try (WalWriter w = engine.getWalWriter(engine.verifyTableName("t"))) {
+                appendSavepointRow(w, 1, 1_000_000L);
+                appendSavepointRow(w, 2, 2_000_000L);
+                // The segment reached the rollover row count: the next row rolls it.
+                w.commit();
+                final int segmentId = w.getSegmentId();
+                w.markSavepoint();
+                final ColumnarRowAppender appender = w.getColumnarRowAppender();
+                appender.beginColumnarWrite(3);
+                w.putServerAssignedTimestampColumnar(3, 5_000_000L);
+                appender.endColumnarWrite(5_000_000L, 5_000_000L, false);
+                Assert.assertEquals("test setup: the block must roll the segment", segmentId + 1, w.getSegmentId());
+                Assert.assertEquals(3, w.getUncommittedRowCount());
+                w.rollbackToSavepoint();
+                Assert.assertEquals(0, w.getUncommittedRowCount());
+                appendSavepointRow(w, 3, 3_000_000L);
+                w.commit();
+            }
+            drainWalQueue();
+            assertQuery("SELECT segmentId, minTimestamp, maxTimestamp, rowCount FROM wal_transactions('t')")
+                    .noRandomAccess()
+                    .returns("""
+                            segmentId\tminTimestamp\tmaxTimestamp\trowCount
+                            0\t1970-01-01T00:00:01.000000Z\t1970-01-01T00:00:02.000000Z\t2
+                            1\t1970-01-01T00:00:03.000000Z\t1970-01-01T00:00:03.000000Z\t1
+                            """);
+            assertQuery("SELECT v, ts FROM t").expectSize().timestamp("ts").returns("""
+                    v\tts
+                    1\t1970-01-01T00:00:01.000000Z
+                    2\t1970-01-01T00:00:02.000000Z
+                    3\t1970-01-01T00:00:03.000000Z
+                    """);
+        });
+    }
+
     @Test
     public void testSequencerFilesNotCached() throws Exception {
         AtomicInteger fdOpenCount = new AtomicInteger();
@@ -3943,7 +5209,11 @@ public class WalWriterTest extends AbstractCairoTest {
 
             drainWalQueue();
 
-            assertSql("count\n10\n", "select count() from " + tableName);
+            assertQuery("select count() from " + tableName)
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("count\n10\n");
             ff.close(fd);
 
             Assert.assertEquals(1, fdOpenCount.get());
@@ -4172,13 +5442,14 @@ public class WalWriterTest extends AbstractCairoTest {
             drainWalQueue();
 
             // Verify data
-            assertSql(
-                    """
+            assertQuery("select * from " + tableName)
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
                             s\tvalue\tts
                             reused_symbol\t200\t1970-01-01T00:00:02.000000Z
-                            """,
-                    "select * from " + tableName
-            );
+                            """);
 
             // Check symbol table - only one symbol should exist (reused from cache)
             try (TableReader reader = getReader(tableName)) {
@@ -4228,13 +5499,14 @@ public class WalWriterTest extends AbstractCairoTest {
             drainWalQueue();
 
             // Verify data
-            assertSql(
-                    """
+            assertQuery("select * from " + tableName)
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
                             s\tvalue\tts
                             real_symbol\t999\t1970-01-01T00:01:40.000000Z
-                            """,
-                    "select * from " + tableName
-            );
+                            """);
 
             // Check symbol table - all 11 symbols should exist (10 cancelled + 1 committed)
             try (TableReader reader = getReader(tableName)) {
@@ -4295,13 +5567,14 @@ public class WalWriterTest extends AbstractCairoTest {
             drainWalQueue();
 
             // Query the data - what do we get?
-            assertSql(
-                    """
+            assertQuery("select * from " + tableName)
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
                             s\tvalue\tts
                             sym_committed\t200\t1970-01-01T00:00:02.000000Z
-                            """,
-                    "select * from " + tableName
-            );
+                            """);
 
             // Check symbol table - both symbols should exist (cancelled + committed)
             try (TableReader reader = getReader(tableName)) {
@@ -4329,39 +5602,44 @@ public class WalWriterTest extends AbstractCairoTest {
                     .wal();
             tableToken = createTable(model);
 
-            try (TableWriter tableWriter = getWriter(tableToken)) {
+            final String walName;
+            final IntList walSymbolCounts = new IntList();
+            // Seed the table's symbol maps with keys 0-4, so the segment under test has to start its
+            // symbol diff at key 5. A WAL table takes no direct TableWriter row appends, so the seed goes
+            // through a WAL of its own. It stays open while the segment under test is written, which keeps
+            // that segment on a second WAL at segment 0, the shape the WalReader assertions below expect.
+            try (WalWriter seedWriter = engine.getWalWriter(tableToken)) {
                 for (int i = 0; i < 5; i++) {
-                    TableWriter.Row row = tableWriter.newRow(0);
+                    TableWriter.Row row = seedWriter.newRow(0);
                     row.putByte(0, (byte) i);
                     row.putSym(1, "sym" + i);
                     row.putSym(2, "s" + i % 2);
                     row.putSym(3, "symbol" + i % 2);
                     row.append();
                 }
-                tableWriter.commit();
-            }
+                seedWriter.commit();
+                drainWalQueue();
 
-            final String walName;
-            final IntList walSymbolCounts = new IntList();
-            try (WalWriter walWriter = engine.getWalWriter(tableToken)) {
-                walName = walWriter.getWalName();
-                for (int i = 0; i < 10; i++) {
-                    TableWriter.Row row = walWriter.newRow(0);
-                    row.putByte(0, (byte) i);
-                    row.putSym(1, "sym" + i);
-                    row.putSym(2, "s" + i % 2);
-                    row.putSym(3, "symbol" + i % 3);
-                    row.append();
+                try (WalWriter walWriter = engine.getWalWriter(tableToken)) {
+                    walName = walWriter.getWalName();
+                    for (int i = 0; i < 10; i++) {
+                        TableWriter.Row row = walWriter.newRow(0);
+                        row.putByte(0, (byte) i);
+                        row.putSym(1, "sym" + i);
+                        row.putSym(2, "s" + i % 2);
+                        row.putSym(3, "symbol" + i % 3);
+                        row.append();
+                    }
+
+                    assertNull(walWriter.getSymbolMapReader(0));
+                    walSymbolCounts.add(walWriter.getSymbolMapReader(1).getSymbolCount());
+                    walSymbolCounts.add(walWriter.getSymbolMapReader(2).getSymbolCount());
+                    walSymbolCounts.add(walWriter.getSymbolMapReader(3).getSymbolCount());
+
+                    assertNull(walWriter.getSymbolMapReader(1).valueOf(10));
+
+                    walWriter.commit();
                 }
-
-                assertNull(walWriter.getSymbolMapReader(0));
-                walSymbolCounts.add(walWriter.getSymbolMapReader(1).getSymbolCount());
-                walSymbolCounts.add(walWriter.getSymbolMapReader(2).getSymbolCount());
-                walSymbolCounts.add(walWriter.getSymbolMapReader(3).getSymbolCount());
-
-                assertNull(walWriter.getSymbolMapReader(1).valueOf(10));
-
-                walWriter.commit();
             }
 
             try (
@@ -4375,15 +5653,15 @@ public class WalWriterTest extends AbstractCairoTest {
                 while (cursor.hasNext()) {
                     assertEquals(i, record.getByte(0));
                     assertEquals(i, record.getInt(1));
-                    assertEquals("sym" + i, record.getSymA(1));
-                    assertEquals("sym" + i, reader.getSymbolMapReader(1).valueOf(i));
+                    TestUtils.assertEquals("sym" + i, record.getSymA(1));
+                    TestUtils.assertEquals("sym" + i, reader.getSymbolMapReader(1).valueOf(i));
                     assertEquals(i % 2, record.getInt(2));
-                    assertEquals("s" + i % 2, record.getSymA(2));
-                    assertEquals("s" + i % 2, reader.getSymbolMapReader(2).valueOf(i % 2));
+                    TestUtils.assertEquals("s" + i % 2, record.getSymA(2));
+                    TestUtils.assertEquals("s" + i % 2, reader.getSymbolMapReader(2).valueOf(i % 2));
                     assertEquals(i % 2, record.getInt(3));
-                    assertEquals("symbol" + i % 2, record.getSymA(3));
-                    assertEquals(record.getSymB(3), record.getSymA(3));
-                    assertEquals("symbol" + i % 2, reader.getSymbolMapReader(3).valueOf(i % 2));
+                    TestUtils.assertEquals("symbol" + i % 2, record.getSymA(3));
+                    TestUtils.assertEquals(record.getSymB(3), record.getSymA(3));
+                    TestUtils.assertEquals("symbol" + i % 2, reader.getSymbolMapReader(3).valueOf(i % 2));
                     i++;
                 }
                 assertEquals(i, reader.getTransientRowCount());
@@ -4402,12 +5680,12 @@ public class WalWriterTest extends AbstractCairoTest {
                 while (cursor.hasNext()) {
                     assertEquals(i, record.getByte(0));
                     assertEquals(i, record.getInt(1));
-                    assertEquals("sym" + i, record.getSymA(1));
+                    TestUtils.assertEquals("sym" + i, record.getSymA(1));
                     assertEquals(i % 2, record.getInt(2));
-                    assertEquals("s" + i % 2, record.getSymA(2));
+                    TestUtils.assertEquals("s" + i % 2, record.getSymA(2));
                     assertEquals(i % 3, record.getInt(3));
-                    assertEquals("symbol" + i % 3, record.getSymA(3));
-                    assertEquals(record.getSymB(3), record.getSymA(3));
+                    TestUtils.assertEquals("symbol" + i % 3, record.getSymA(3));
+                    TestUtils.assertEquals(record.getSymB(3), record.getSymA(3));
                     i++;
                 }
                 assertEquals(i, reader.size());
@@ -4589,6 +5867,156 @@ public class WalWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTenantCloseRunsPoolBookkeepingWhenColumnarCancelFails() throws Exception {
+        // M2 follow-up: cleanupBeforeClose() also cancels a pending columnar
+        // write, via WalColumnarRowAppender.cancelColumnarWrite() ->
+        // WalWriter.cancelColumnarWrite(startRowId) -> setAppendPosition() --
+        // the same IO-performing rollback call as
+        // testTenantCloseRunsPoolBookkeepingWhenRollbackFails(). Before the
+        // distressed latch was added to cleanupBeforeClose(), this path had
+        // no try/catch and no distressed marking on failure, so routing
+        // close() purely on isDistressed() would have handed this half-
+        // cancelled, still-open writer back to the pool via returnToPool() --
+        // a poisoned instance handed to the next acquirer, worse than the
+        // plain stranding covered above. WalWriterTenant.close() still routes
+        // on isCleanedUp, not just isDistressed(), so this stays correct even
+        // if a future cleanup failure mode doesn't latch. This test pins both:
+        // the pool routing above, and that the latch stops the expel branch's
+        // retry from re-running the failing IO (mapFailures == 1, asserted
+        // below).
+        final long pageSize = 16_384;
+        setProperty(PropertyKey.CAIRO_WAL_WRITER_DATA_APPEND_PAGE_SIZE, pageSize);
+        AtomicBoolean armed = new AtomicBoolean(false);
+        AtomicInteger mapFailures = new AtomicInteger();
+        ff = new TestFilesFacadeImpl() {
+            @Override
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                // Persistent while armed, unlike a one-shot: the expel branch
+                // re-enters cleanupBeforeClose() via super.close(), and a
+                // one-shot injection would let that retry silently succeed,
+                // hiding whether close retried the failed IO at all.
+                if (armed.get()) {
+                    mapFailures.incrementAndGet();
+                    return FilesFacade.MAP_FAILED;
+                }
+                return super.mmap(fd, len, offset, flags, memoryTag);
+            }
+        };
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tenant_close_columnar (ts TIMESTAMP, val INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            TableToken token = engine.verifyTableName("tenant_close_columnar");
+
+            WalWriter w = engine.getWalWriter(token);
+            ColumnarRowAppender appender = w.getColumnarRowAppender();
+            final int rowCount = rowsCrossingAppendPages(pageSize);
+            appender.beginColumnarWrite(rowCount);
+            // cancelColumnarWrite() rolls back every column's append pointer
+            // regardless of what was written, so writing only the designated-
+            // timestamp column -- and pushing it across a page boundary, same
+            // mechanism as the row-oriented test above -- is enough to force
+            // the ff.mmap() remap on cancel.
+            w.putServerAssignedTimestampColumnar(rowCount, 1_000_000L);
+
+            armed.set(true);
+            try {
+                w.close();
+                Assert.fail("close must propagate the columnar cancel failure");
+            } catch (CairoException expected) {
+            } finally {
+                armed.set(false);
+            }
+            Assert.assertEquals("cleanup must not retry the failed IO on the expel path", 1, mapFailures.get());
+
+            // In-body discriminator: on the unfixed pool the stranded busy
+            // entry kept this writer open with its fds. The fresh acquire
+            // below does NOT discriminate -- the pool simply hands out the
+            // next free slot even when an entry is stranded -- it only proves
+            // the pool still functions; assertMemoryLeak's shutdown check
+            // backstops the stranded entry itself.
+            Assert.assertFalse("expelled writer must be fully closed", w.isOpen());
+            try (WalWriter w2 = engine.getWalWriter(token)) {
+                Assert.assertNotSame(w, w2);
+                TableWriter.Row row = w2.newRow(2_000_000L);
+                row.putInt(1, 1);
+                row.append();
+                w2.commit();
+            }
+        });
+    }
+
+    @Test
+    public void testTenantCloseRunsPoolBookkeepingWhenRollbackFails() throws Exception {
+        // M2: the pooled WAL writer's close() ran cleanupBeforeClose() before any
+        // pool bookkeeping and outside any try/finally -- unlike WalWriter.close()
+        // itself, which is try { cleanupBeforeClose(); } finally { doClose(...); }.
+        // A rollback IO failure therefore propagated before returnToPool/
+        // expelFromPool ran, stranding the pool entry as busy with the writer's
+        // fds open, permanently. rollback0() marks the writer distressed before
+        // rethrowing, so with the try/finally in place the failure routes to the
+        // expel branch: full close, entry released, exception still propagates.
+        //
+        // The injection targets ff.mmap(), not ff.truncate()/ff.allocate(): a
+        // rollback to offset 0 only performs real IO when it forces MemoryPARWImpl
+        // to remap a different page (jumpTo()'s p > pageLo && p < pageHi fast path
+        // otherwise just moves the in-memory append pointer, and TableUtils
+        // .allocateDiskSpaceAligned() skips ff.allocate() whenever the file is already
+        // that long, which it is once rows have been appended). A small append
+        // page size plus enough buffered rows forces the designated-timestamp
+        // column across a page boundary, so its rollback must remap page 0 via
+        // ff.mmap() -- confirmed empirically by instrumenting every FilesFacade
+        // method the WAL writer path could plausibly touch during close().
+        final long pageSize = 16_384;
+        setProperty(PropertyKey.CAIRO_WAL_WRITER_DATA_APPEND_PAGE_SIZE, pageSize);
+        AtomicBoolean armed = new AtomicBoolean(false);
+        ff = new TestFilesFacadeImpl() {
+            @Override
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                if (armed.compareAndSet(true, false)) {
+                    return FilesFacade.MAP_FAILED;
+                }
+                return super.mmap(fd, len, offset, flags, memoryTag);
+            }
+        };
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tenant_close (ts TIMESTAMP, val INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            TableToken token = engine.verifyTableName("tenant_close");
+
+            WalWriter w = engine.getWalWriter(token);
+            // Buffer enough uncommitted rows that the designated-timestamp column's
+            // append pointer crosses into a second page: rollback to row 0 then has
+            // to remap page 0, forcing a real ff.mmap() call.
+            final int rowCount = rowsCrossingAppendPages(pageSize);
+            for (int i = 0; i < rowCount; i++) {
+                TableWriter.Row row = w.newRow(1_000_000L + i);
+                row.putInt(1, i);
+                row.append();
+            }
+
+            armed.set(true);
+            try {
+                w.close();
+                Assert.fail("close must propagate the rollback failure -- the ff.mmap() injection never fired,"
+                        + " so rolling back " + rowCount + " rows never left page 0"
+                        + " of the " + Files.ceilPageSize(pageSize) + "-byte effective append page");
+            } catch (CairoException expected) {
+            } finally {
+                armed.set(false);
+            }
+
+            // In-body discriminator: on the unfixed pool the stranded busy
+            // entry kept this writer open with its fds. The fresh acquire
+            // below does NOT discriminate -- the pool simply hands out the
+            // next free slot even when an entry is stranded -- it only proves
+            // the pool still functions; assertMemoryLeak's shutdown check
+            // backstops the stranded entry itself.
+            Assert.assertFalse("expelled writer must be fully closed", w.isOpen());
+            try (WalWriter w2 = engine.getWalWriter(token)) {
+                Assert.assertNotNull(w2);
+            }
+        });
+    }
+
+    @Test
     public void testTruncateFollowedByTwoInserts() throws Exception {
         // Reproduces a block-sizing bug: after TRUNCATE, two INSERT WAL transactions
         // are visible to the applier, but the second INSERT gets LAST_ROW_COMMIT
@@ -4649,7 +6077,8 @@ public class WalWriterTest extends AbstractCairoTest {
                         startTxn + 2,
                         TableWriterPressureControl.EMPTY,
                         Long.MAX_VALUE,
-                        Long.MIN_VALUE
+                        Long.MIN_VALUE,
+                        false
                 );
 
                 assertEquals(2, blockSize);
@@ -4657,16 +6086,56 @@ public class WalWriterTest extends AbstractCairoTest {
 
             // Drain and verify data correctness.
             drainWalQueue();
-            assertSql(
-                    """
+            assertQuery(tableName)
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
                             val\tts
                             2\t2022-02-26T20:00:00.000000Z
                             3\t2022-02-26T21:00:00.000000Z
                             4\t2022-02-27T06:00:00.000000Z
                             5\t2022-02-27T07:00:00.000000Z
-                            """,
-                    tableName
-            );
+                            """);
+        });
+    }
+
+    @Test
+    public void testTruncateParquetThenBlockCommitIntoEarlierPartition() throws Exception {
+        // TRUNCATE resets the writer's append horizon. A stale one would survive a block commit into an
+        // earlier partition, and on a parquet table the next single-transaction commit would suspend the table.
+        assertMemoryLeak(() -> {
+            String tableName = testName.getMethodName();
+            execute("CREATE TABLE " + tableName + " (ts TIMESTAMP, val INT, sym SYMBOL)" +
+                    " TIMESTAMP(ts) PARTITION BY DAY FORMAT PARQUET WAL");
+            TableToken tableToken = engine.verifyTableName(tableName);
+
+            execute("INSERT INTO " + tableName + " VALUES ('2022-02-25T10:00:00.000000Z', 1, 'a')");
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tableToken));
+
+            // Queue everything, then drain once, so a single writer applies all of it.
+            execute("TRUNCATE TABLE " + tableName);
+            // Two consecutive INSERTs form a block that lands in an earlier partition than
+            // the one TRUNCATE dropped.
+            execute("INSERT INTO " + tableName + " VALUES ('2022-02-24T10:00:00.000000Z', 2, 'b')");
+            execute("INSERT INTO " + tableName + " VALUES ('2022-02-24T11:00:00.000000Z', 3, 'c')");
+            // A structural change ends the block, so the next INSERT applies on its own.
+            execute("ALTER TABLE " + tableName + " RENAME COLUMN val TO val2");
+            execute("INSERT INTO " + tableName + " VALUES ('2022-02-25T12:00:00.000000Z', 4, 'd')");
+            drainWalQueue();
+
+            Assert.assertFalse("table suspended", engine.getTableSequencerAPI().isSuspended(tableToken));
+            assertQuery(tableName)
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tval2\tsym
+                            2022-02-24T10:00:00.000000Z\t2\tb
+                            2022-02-24T11:00:00.000000Z\t3\tc
+                            2022-02-25T12:00:00.000000Z\t4\td
+                            """);
         });
     }
 
@@ -4681,6 +6150,1209 @@ public class WalWriterTest extends AbstractCairoTest {
             } catch (UnsupportedOperationException ex) {
                 TestUtils.assertContains(ex.getMessage(), "cannot truncate symbol tables on WAL table");
             }
+        });
+    }
+
+    @Test
+    public void testTxnTrackerIfExistsDoesNotCreateOrInstall() throws Exception {
+        assertMemoryLeak(() -> {
+            TableToken tableToken = createTable(testName.getMethodName());
+            // registerTable() eagerly installs a tracker; purge it to reproduce the "no tracker
+            // exists yet" case the same way a completed table drop does.
+            engine.getTableSequencerAPI().purgeTxnTracker(tableToken.getDirName());
+            Assert.assertNull(engine.getTableSequencerAPI().getTxnTrackerIfExists(tableToken));
+            // The non-creating accessor must not install one as a side effect of the miss above.
+            Assert.assertNull(engine.getTableSequencerAPI().getTxnTrackerIfExists(tableToken));
+
+            final SeqTxnTracker created = engine.getTableSequencerAPI().getTxnTracker(tableToken);
+            // Once a tracker exists, the non-creating accessor returns that same instance.
+            Assert.assertSame(created, engine.getTableSequencerAPI().getTxnTrackerIfExists(tableToken));
+
+            // No OSS caller passes a pre-resolved tracker to isWalApplySuspended(TableToken,
+            // SeqTxnTracker): the 1-arg overload (CairoEngine:2975) always resolves one before
+            // delegating here, so every OSS write path goes through that leg. The two callers
+            // that pass an already-resolved tracker directly are both ENT. Pin its distinctive
+            // legs: a null tracker (no lookup in hand yet) skips the hard-suspension check and
+            // falls through to the config list, while a resolved tracker's hard-suspended flag
+            // short-circuits ahead of the config list either way.
+            final TableToken unconfiguredToken = createTable(testName.getMethodName() + "_unconfigured");
+            final SeqTxnTracker unconfiguredTracker = engine.getTableSequencerAPI().getTxnTracker(unconfiguredToken);
+            setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_TABLES, tableToken.getDirName());
+            try {
+                // 2-arg overload, null-tracker leg: config list decides, no tracker consulted
+                Assert.assertTrue(engine.isWalApplySuspended(tableToken, null));
+                Assert.assertFalse(engine.isWalApplySuspended(unconfiguredToken, null));
+                // 2-arg overload, tracker-hit leg short-circuits ahead of the config list
+                unconfiguredTracker.setHardSuspended(true);
+                Assert.assertTrue(engine.isWalApplySuspended(unconfiguredToken, unconfiguredTracker));
+                Assert.assertFalse(engine.isWalApplySuspended(unconfiguredToken, created));
+            } finally {
+                setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_TABLES, null);
+            }
+        });
+    }
+
+    @Test
+    public void testWalApplySuspendDeniesSequencerCommit() throws Exception {
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            execute("create table t (ts timestamp, x int) timestamp(ts) partition by day wal");
+            final TableToken tt = engine.verifyTableName("t");
+            // Acquire the writer first, then suspend: the commit must be denied at the sequencer.
+            try (WalWriter walWriter = engine.getWalWriter(tt)) {
+                execute("alter table t suspend wal");
+                TableWriter.Row row = walWriter.newRow(0);
+                row.putInt(1, 1);
+                row.append();
+                try {
+                    walWriter.commit();
+                    Assert.fail("expected the commit to be denied");
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isTableSuspended());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testWalApplySuspendDeniesWrites() throws Exception {
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            execute("create table t (ts timestamp, x int) timestamp(ts) partition by day wal");
+            execute("insert into t values ('2024-01-01T00:00:00.000000Z', 1)");
+            drainWalQueue();
+            assertQuery("select count() from t").noLeakCheck().expectSize().noRandomAccess().returns("count\n1\n");
+
+            // A suspended table denies WAL writes, like a dropped table but with a distinct error.
+            execute("alter table t suspend wal");
+            try {
+                execute("insert into t values ('2024-01-02T00:00:00.000000Z', 2)");
+                Assert.fail("expected the write to be denied");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isTableSuspended());
+                Assert.assertFalse(e.isTableDropped());
+                Assert.assertTrue(Chars.contains(e.getFlyweightMessage(), "table is suspended"));
+            }
+
+            // RESUME re-allows writes.
+            execute("alter table t resume wal");
+            execute("insert into t values ('2024-01-02T00:00:00.000000Z', 2)");
+            drainWalQueue();
+            assertQuery("select count() from t").noLeakCheck().expectSize().noRandomAccess().returns("count\n2\n");
+        });
+    }
+
+    @Test
+    public void testWalApplySuspendExcludesPendingTxnFromApply() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table t (ts timestamp, x int) timestamp(ts) partition by day wal");
+            // Pending WAL exists before suspension; it must not be applied while suspended.
+            execute("insert into t values ('2024-01-01T00:00:00.000000Z', 1)");
+            execute("alter table t suspend wal");
+            Assert.assertTrue(engine.isWalApplySuspended(engine.verifyTableName("t")));
+
+            try (ApplyWal2TableJob walApplyJob = createWalApplyJob()) {
+                walApplyJob.drain(0);
+            }
+            assertQuery("select count() from t").noLeakCheck().expectSize().noRandomAccess().returns("count\n0\n");
+
+            // RESUME lets the pending transaction apply.
+            execute("alter table t resume wal");
+            try (ApplyWal2TableJob walApplyJob = createWalApplyJob()) {
+                walApplyJob.drain(0);
+            }
+            assertQuery("select count() from t").noLeakCheck().expectSize().noRandomAccess().returns("count\n1\n");
+        });
+    }
+
+    @Test
+    public void testRebaseWalTableKeepsDataResetsSequencerAndStaysWritable() throws Exception {
+        // REBASE WAL requires suspension to block writes.
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            execute("create table t (ts timestamp, x int) timestamp(ts) partition by day wal");
+            execute("insert into t values" +
+                    " ('2024-01-01T00:00:00.000000Z', 1)," +
+                    " ('2024-01-02T00:00:00.000000Z', 2)," +
+                    " ('2024-01-03T00:00:00.000000Z', 3)");
+            drainWalQueue();
+            assertQuery("select count() from t").noLeakCheck().expectSize().noRandomAccess().returns("count\n3\n");
+
+            final TableToken oldToken = engine.verifyTableName("t");
+            final int oldTableId = oldToken.getTableId();
+
+            // Rebase requires the table to be hard-suspended first.
+            execute("alter table t suspend wal");
+            execute("alter table t rebase wal");
+            drainWalQueue();
+
+            final TableToken newToken = engine.verifyTableName("t");
+            // New identity (dir + id), old dir dropped.
+            Assert.assertNotEquals(oldToken.getDirName(), newToken.getDirName());
+            Assert.assertNotEquals(oldTableId, newToken.getTableId());
+            Assert.assertNull(engine.getTableTokenByDirName(oldToken.getDirName()));
+
+            // Applied data is preserved (hard-linked), counter is reset to a fresh sequencer.
+            assertQuery("select count() from t").noLeakCheck().expectSize().noRandomAccess().returns("count\n3\n");
+            Assert.assertTrue(engine.getTableSequencerAPI().getTxnTracker(newToken).getSeqTxn() <= 2);
+
+            // The rebased table is live and writable.
+            execute("insert into t values ('2024-01-04T00:00:00.000000Z', 4)");
+            drainWalQueue();
+            assertQuery("select count() from t").noLeakCheck().expectSize().noRandomAccess().returns("count\n4\n");
+        });
+    }
+
+    /**
+     * {@code ALTER TABLE ... REBASE WAL} on a nosync instance, from a source that still has the save point an
+     * adaptive run left (nothing opened it since the mode changed). The clone is a new table with no lazy state:
+     * it must not carry the source's save point, which binds metadata the clone no longer has, and a startup
+     * then leaves it as it is.
+     */
+    @Test
+    public void testRebaseWalCloneDoesNotInheritTheSourceSavePoint() throws Exception {
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "adaptive");
+        try {
+            assertMemoryLeak(() -> {
+                execute("create table t (ts timestamp, x int) timestamp(ts) partition by day wal");
+                execute("insert into t values ('2024-01-01T00:00:00.000000Z', 1)");
+                drainWalQueue();
+                final TableToken oldToken = engine.verifyTableName("t");
+                engine.releaseInactive();
+
+                // The operator turns adaptive off. Nothing opens the table in between, so it keeps its save point.
+                setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+                final FilesFacade ff = configuration.getFilesFacade();
+                try (Path path = new Path()) {
+                    path.of(configuration.getDbRoot()).concat(oldToken);
+                    Assert.assertTrue("precondition: the source still has its save point",
+                            DurableEpochManifest.exists(ff, path, path.size()));
+                }
+
+                execute("alter table t suspend wal");
+                execute("alter table t rebase wal");
+                drainWalQueue();
+
+                final TableToken newToken = engine.verifyTableName("t");
+                Assert.assertNotEquals(oldToken.getDirName(), newToken.getDirName());
+
+                try (Path path = new Path()) {
+                    path.of(configuration.getDbRoot()).concat(newToken);
+                    Assert.assertFalse("a nosync clone has no save point", DurableEpochManifest.exists(ff, path, path.size()));
+                }
+
+                // A startup leaves the clone as it is.
+                new RecoveryCoordinator(engine).recover();
+                assertQuery("select count() from t").noLeakCheck().expectSize().noRandomAccess().returns("count\n1\n");
+            });
+        } finally {
+            setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        }
+    }
+
+    /**
+     * REBASE clones {@code _meta} and then resets its metadataVersion in place. That field is checksummed
+     * into the meta-format minor-version word, so rewriting it without re-stamping the checksum switches
+     * off the version gate, and every gated tail field then reads as absent on the clone, for example TTL
+     * as 0. Nothing fails: the rebased table silently loses properties.
+     *
+     * <p>The ADD COLUMN lifts metadataVersion off 0, so that resetting it to 0 changes the value the
+     * checksum covers; without it the reset is a no-op and the test proves nothing.
+     */
+    @Test
+    public void testRebaseWalPreservesVersionGatedMetadata() throws Exception {
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        try {
+            assertMemoryLeak(() -> {
+                execute("create table t (ts timestamp, x int) timestamp(ts) partition by day ttl 3 days wal");
+                execute("insert into t values ('2024-01-01T00:00:00.000000Z', 1)");
+                drainWalQueue();
+                // Lift metadataVersion off zero, so the clone's reset changes it.
+                execute("alter table t add column y int");
+                drainWalQueue();
+
+                final TableToken oldToken = engine.verifyTableName("t");
+                engine.releaseInactive();
+                try (TableReaderMetadata md = new TableReaderMetadata(configuration, oldToken)) {
+                    md.loadMetadata();
+                    Assert.assertEquals("precondition: TTL is set before the rebase", 72, md.getTtlHoursOrMonths());
+                    Assert.assertTrue("precondition: metadataVersion must be off 0, or the reset changes nothing",
+                            md.getMetadataVersion() > 0);
+                }
+
+                execute("alter table t suspend wal");
+                execute("alter table t rebase wal");
+                drainWalQueue();
+
+                final TableToken newToken = engine.verifyTableName("t");
+                Assert.assertNotEquals(oldToken.getDirName(), newToken.getDirName());
+                try (TableReaderMetadata md = new TableReaderMetadata(configuration, newToken)) {
+                    md.loadMetadata();
+                    Assert.assertEquals("REBASE must not silently drop TTL", 72, md.getTtlHoursOrMonths());
+                }
+                assertQuery("select count() from t").noLeakCheck().expectSize().noRandomAccess().returns("count\n1\n");
+            });
+        } finally {
+            setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        }
+    }
+
+    @Test
+    public void testRebaseWalComplexTablePreservesDataAndIndexes() throws Exception {
+        // REBASE clones the applied table via hard-links. This exercises the clone over a table with
+        // column tops, several column-version ALTERs, multiple partitions (mixed native + parquet),
+        // symbol columns and all symbol index types, then verifies the rebased table returns the
+        // identical data and is still queryable by every index.
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            // Designated ts, a default-indexed symbol plus one symbol per index type, a plain symbol
+            // (to add+drop an index), and varied scalar types including UUID.
+            execute("""
+                    create table t (
+                      ts timestamp,
+                      sym_def symbol index,
+                      sym_bmp symbol index type bitmap,
+                      sym_post symbol index type posting,
+                      sym_postd symbol index type posting delta,
+                      sym_poste symbol index type posting ef,
+                      sym_plain symbol,
+                      i int, l long, d double, str string, vch varchar, b boolean, ts2 timestamp, u uuid
+                    ) timestamp(ts) partition by day wal""");
+
+            // Day 1 + day 2, before the column top is added.
+            execute("""
+                    insert into t values
+                     ('2024-01-01T00:00:00.000000Z','A','A','A','A','A','P', 1, 10, 1.5, 's1', 'v1', true,  '2020-01-01T00:00:00.000000Z', '11111111-1111-1111-1111-111111111111'),
+                     ('2024-01-02T00:00:00.000000Z','B','B','B','B','B','P', 2, 20, 2.5, 's2', 'v2', false, '2020-01-02T00:00:00.000000Z', '22222222-2222-2222-2222-222222222222')""");
+            // Apply so day1/day2 exist and ADD COLUMN turns them into a genuine column top.
+            drainWalQueue();
+
+            // Column top: day1/day2 have no topcol; day3/day4 do.
+            execute("alter table t add column topcol int");
+            execute("""
+                    insert into t values
+                     ('2024-01-03T00:00:00.000000Z','A','C','A','C','A','P', 3, 30, 3.5, 's3', 'v3', true,  '2020-01-03T00:00:00.000000Z', '33333333-3333-3333-3333-333333333333', 300),
+                     ('2024-01-04T00:00:00.000000Z','B','C','B','C','B','P', 4, 40, 4.5, 's4', 'v4', false, '2020-01-04T00:00:00.000000Z', '44444444-4444-4444-4444-444444444444', 400)""");
+
+            // Column-version ALTERs: add+drop an index, change a symbol capacity (BITMAP only),
+            // rename a column, and drop a column.
+            execute("alter table t alter column sym_plain add index");
+            execute("alter table t alter column sym_plain drop index");
+            execute("alter table t alter column sym_bmp symbol capacity 2048");
+            execute("alter table t rename column str to str_renamed");
+            execute("alter table t drop column l");
+
+            // Convert the two earliest (historic) partitions to parquet; day3/day4 stay native.
+            execute("alter table t convert partition to parquet where ts < '2024-01-03'");
+
+            // Apply everything BEFORE suspend: REBASE discards any pending (unapplied) WAL txns.
+            drainWalQueue();
+
+            // The conversion really happened: day1/day2 are parquet, day3/day4 are still native.
+            assertQuery("select count() from table_partitions('t') where isParquet = true").noLeakCheck().expectSize().noRandomAccess().returns("count\n2\n");
+
+            // Capture the full dataset and the indexed-query results to diff against the rebased table.
+            final StringSink fullExpected = new StringSink();
+            printSql("select * from t order by ts", fullExpected);
+            final StringSink defExpected = new StringSink();
+            printSql("select ts, sym_def from t where sym_def = 'A' order by ts", defExpected);
+            final StringSink postExpected = new StringSink();
+            printSql("select ts, sym_post from t where sym_post = 'A' order by ts", postExpected);
+
+            final TableToken oldToken = engine.verifyTableName("t");
+            final int oldTableId = oldToken.getTableId();
+
+            execute("alter table t suspend wal");
+            execute("alter table t rebase wal");
+            drainWalQueue();
+
+            // New identity: different dir + table id, old dir dropped, fresh sequencer (empty seed).
+            final TableToken newToken = engine.verifyTableName("t");
+            Assert.assertNotEquals(oldToken.getDirName(), newToken.getDirName());
+            Assert.assertNotEquals(oldTableId, newToken.getTableId());
+            Assert.assertNull(engine.getTableTokenByDirName(oldToken.getDirName()));
+            Assert.assertTrue(engine.getTableSequencerAPI().getTxnTracker(newToken).getSeqTxn() <= 2);
+
+            // Identical full dataset: all columns, all rows, the column-top NULLs (day1/day2 topcol),
+            // and both parquet partitions reproduced exactly.
+            assertQuery("select * from t order by ts").noLeakCheck().inferRandomAccess().inferTimestamp().sizeMayVary().returns(fullExpected);
+
+            // Indexed queries return the same rows AND still use an index scan after the rebase.
+            assertQuery("select ts, sym_def from t where sym_def = 'A' order by ts").noLeakCheck().inferRandomAccess().inferTimestamp().sizeMayVary().returns(defExpected);
+            assertQuery("select ts, sym_post from t where sym_post = 'A' order by ts").noLeakCheck().inferRandomAccess().inferTimestamp().sizeMayVary().returns(postExpected);
+            assertIndexScan("select * from t where sym_def = 'A'", "sym_def");
+            assertIndexScan("select * from t where sym_bmp = 'C'", "sym_bmp");
+            assertIndexScan("select * from t where sym_post = 'A'", "sym_post");
+            assertIndexScan("select * from t where sym_postd = 'C'", "sym_postd");
+            assertIndexScan("select * from t where sym_poste = 'A'", "sym_poste");
+
+            // The clone preserved the parquet partitions: still 2 parquet after the rebase.
+            assertQuery("select count() from table_partitions('t') where isParquet = true").noLeakCheck().expectSize().noRandomAccess().returns("count\n2\n");
+
+            // The rebased table is still writable.
+            execute("""
+                    insert into t values
+                     ('2024-01-05T00:00:00.000000Z','A','C','A','C','A','P', 5, 5.5, 's5', 'v5', true, '2020-01-05T00:00:00.000000Z', '55555555-5555-5555-5555-555555555555', 500)""");
+            drainWalQueue();
+            assertQuery("select count() from t").noLeakCheck().expectSize().noRandomAccess().returns("count\n5\n");
+        });
+    }
+
+    @Test
+    public void testRebaseWalDiscardsPendingStructuralChange() throws Exception {
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            execute("create table t (ts timestamp, x int) timestamp(ts) partition by day wal");
+            execute("insert into t values ('2024-01-01T00:00:00.000000Z', 1)");
+            drainWalQueue();
+
+            // Queue pending WAL transactions that never get applied: a data row and a STRUCTURAL change.
+            execute("insert into t values ('2024-01-02T00:00:00.000000Z', 2)");
+            execute("alter table t add column c int");
+            // Suspend before draining, so the two pending txns above stay unapplied.
+            execute("alter table t suspend wal");
+
+            execute("alter table t rebase wal");
+            drainWalQueue();
+
+            // Only the applied row survives; the pending insert AND the structural add-column are discarded.
+            assertQuery("select count() from t").noLeakCheck().expectSize().noRandomAccess().returns("count\n1\n");
+            assertQuery("select count() from table_columns('t')").noLeakCheck().expectSize().noRandomAccess().returns("count\n2\n");
+        });
+    }
+
+    @Test
+    public void testRebaseWalKeepsFormatParquet() throws Exception {
+        // REBASE keeps the FORMAT PARQUET that an ALTER set, together with DEDUP SKIP: the rebased table
+        // still writes new partitions as Parquet and discards a row that repeats the dedup key of a stored row.
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("ALTER TABLE t SET FORMAT PARQUET");
+            execute("ALTER TABLE t DEDUP ENABLE SKIP KEYS(ts)");
+            execute("INSERT INTO t VALUES ('2024-01-01T00:00:00.000000Z', 10)");
+            drainWalQueue();
+
+            final String expectedDdl = """
+                    ddl
+                    CREATE TABLE 't' (\s
+                    \tts TIMESTAMP,
+                    \tv LONG
+                    ) timestamp(ts) PARTITION BY DAY FORMAT PARQUET
+                    DEDUP SKIP KEYS(ts);
+                    """;
+            assertQuery("SHOW CREATE TABLE t").noLeakCheck().noRandomAccess().returns(expectedDdl);
+
+            execute("ALTER TABLE t SUSPEND WAL");
+            execute("ALTER TABLE t REBASE WAL");
+            drainWalQueue();
+
+            final TableToken tableToken = engine.verifyTableName("t");
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tableToken));
+            assertQuery("SHOW CREATE TABLE t").noLeakCheck().noRandomAccess().returns(expectedDdl);
+            try (TableReaderMetadata initialMetadata = openInitialMetadata(tableToken)) {
+                Assert.assertEquals(TableUtils.TABLE_FORMAT_PARQUET, initialMetadata.getTableFormat());
+                Assert.assertEquals(TableUtils.DEDUP_MODE_SKIP, initialMetadata.getDedupMode());
+            }
+
+            execute("INSERT INTO t VALUES ('2024-01-01T00:00:00.000000Z', 30)");
+            drainWalQueue();
+            execute("INSERT INTO t VALUES ('2024-01-02T00:00:00.000000Z', 20)");
+            drainWalQueue();
+            assertQuery("t")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tv
+                            2024-01-01T00:00:00.000000Z\t10
+                            2024-01-02T00:00:00.000000Z\t20
+                            """);
+            assertQuery("SELECT name, isParquet FROM table_partitions('t')")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("""
+                            name\tisParquet
+                            2024-01-01\ttrue
+                            2024-01-02\ttrue
+                            """);
+        });
+    }
+
+    @Test
+    public void testRebaseWalKeepsKeyedDedupSkip() throws Exception {
+        // DEDUP SKIP with a key besides the designated timestamp, the usual setup. After REBASE, the table
+        // applies the two empty seed transactions, stays SKIP, and keeps the stored row of every key, while
+        // a row with a new key gets in. A replica that builds the table from txn_seq/_meta.0 gets SKIP too.
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("ALTER TABLE t DEDUP ENABLE SKIP KEYS(ts, sym)");
+            execute("ALTER TABLE t SET TTL 2 DAYS");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2024-01-01T00:00:00.000000Z', 'a', 10),
+                    ('2024-01-01T00:00:00.000000Z', 'b', 20)
+                    """);
+            drainWalQueue();
+            final String ddl = showCreateTable("t");
+            TestUtils.assertContains(ddl, "TTL 2 DAYS");
+            TestUtils.assertContains(ddl, "DEDUP SKIP KEYS(ts,sym)");
+
+            execute("ALTER TABLE t SUSPEND WAL");
+            execute("ALTER TABLE t REBASE WAL");
+            drainWalQueue();
+
+            final TableToken tableToken = engine.verifyTableName("t");
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tableToken));
+            assertQuery("SHOW CREATE TABLE t").noLeakCheck().noRandomAccess().returns(ddl);
+            try (TableReaderMetadata initialMetadata = openInitialMetadata(tableToken)) {
+                Assert.assertEquals(TableUtils.DEDUP_MODE_SKIP, initialMetadata.getDedupMode());
+                Assert.assertEquals(48, initialMetadata.getTtlHoursOrMonths());
+            }
+            try (TableReaderMetadata replicaMetadata = openReplicaBootstrapMetadata(tableToken)) {
+                Assert.assertEquals(TableUtils.DEDUP_MODE_SKIP, replicaMetadata.getDedupMode());
+                Assert.assertEquals(48, replicaMetadata.getTtlHoursOrMonths());
+                Assert.assertTrue(replicaMetadata.isDedupKey(replicaMetadata.getColumnIndex("sym")));
+            }
+
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2024-01-01T00:00:00.000000Z', 'a', 30),
+                    ('2024-01-01T00:00:00.000000Z', 'c', 40)
+                    """);
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tableToken));
+            assertQuery("SELECT * FROM t ORDER BY sym")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            ts\tsym\tv
+                            2024-01-01T00:00:00.000000Z\ta\t10
+                            2024-01-01T00:00:00.000000Z\tb\t20
+                            2024-01-01T00:00:00.000000Z\tc\t40
+                            """);
+        });
+    }
+
+    @Test
+    public void testRebaseWalKeepsKeyedDedupUpsert() throws Exception {
+        // The UPSERT counterpart of testRebaseWalKeepsKeyedDedupSkip: after REBASE, the table applies the two
+        // empty seed transactions and stays UPSERT, so a re-sent row replaces the stored row of its key.
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("ALTER TABLE t DEDUP ENABLE UPSERT KEYS(ts, sym)");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2024-01-01T00:00:00.000000Z', 'a', 10),
+                    ('2024-01-01T00:00:00.000000Z', 'b', 20)
+                    """);
+            drainWalQueue();
+            final String ddl = showCreateTable("t");
+            TestUtils.assertContains(ddl, "DEDUP UPSERT KEYS(ts,sym)");
+
+            execute("ALTER TABLE t SUSPEND WAL");
+            execute("ALTER TABLE t REBASE WAL");
+            drainWalQueue();
+
+            final TableToken tableToken = engine.verifyTableName("t");
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tableToken));
+            assertQuery("SHOW CREATE TABLE t").noLeakCheck().noRandomAccess().returns(ddl);
+
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2024-01-01T00:00:00.000000Z', 'a', 30),
+                    ('2024-01-01T00:00:00.000000Z', 'c', 40)
+                    """);
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tableToken));
+            assertQuery("SELECT * FROM t ORDER BY sym")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            ts\tsym\tv
+                            2024-01-01T00:00:00.000000Z\ta\t30
+                            2024-01-01T00:00:00.000000Z\tb\t20
+                            2024-01-01T00:00:00.000000Z\tc\t40
+                            """);
+        });
+    }
+
+    @Test
+    public void testRebaseWalKeepsMetaHeaderFields() throws Exception {
+        // REBASE resets the metadata version of the cloned _meta. The header fields that the
+        // Metadata Format Minor Version checksum guards (dedup mode, TTL, Parquet encoding config)
+        // must survive the reset. The ALTERs take the metadata version above zero, so a reset that
+        // left the checksum as it was made readers fall back to the defaults.
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("ALTER TABLE t DEDUP ENABLE SKIP KEYS(ts)");
+            execute("ALTER TABLE t SET TTL 2 DAYS");
+            execute("ALTER TABLE t ALTER COLUMN v SET PARQUET(delta_binary_packed, zstd(3))");
+            execute("INSERT INTO t VALUES ('2024-01-01T00:00:00.000000Z', 10)");
+            drainWalQueue();
+
+            final String expectedDdl = """
+                    ddl
+                    CREATE TABLE 't' (\s
+                    \tts TIMESTAMP,
+                    \tv LONG PARQUET(delta_binary_packed, zstd(3))
+                    ) timestamp(ts) PARTITION BY DAY TTL 2 DAYS
+                    DEDUP SKIP KEYS(ts);
+                    """;
+            assertQuery("SHOW CREATE TABLE t").noLeakCheck().noRandomAccess().returns(expectedDdl);
+            final int encodingConfig;
+            try (TableReader reader = engine.getReader(engine.verifyTableName("t"))) {
+                encodingConfig = reader.getMetadata().getColumnMetadata(1).getParquetEncodingConfig();
+            }
+            Assert.assertNotEquals(0, encodingConfig);
+
+            execute("ALTER TABLE t SUSPEND WAL");
+            execute("ALTER TABLE t REBASE WAL");
+            drainWalQueue();
+
+            assertQuery("SHOW CREATE TABLE t").noLeakCheck().noRandomAccess().returns(expectedDdl);
+
+            // Replicas rebuild _meta from the sequencer's initial metadata, which REBASE writes from the
+            // reset _meta, so it must carry the same header fields.
+            try (TableReaderMetadata initialMetadata = openInitialMetadata(engine.verifyTableName("t"))) {
+                Assert.assertEquals(TableUtils.DEDUP_MODE_SKIP, initialMetadata.getDedupMode());
+                Assert.assertEquals(48, initialMetadata.getTtlHoursOrMonths());
+                Assert.assertEquals(encodingConfig, initialMetadata.getColumnMetadata(1).getParquetEncodingConfig());
+            }
+
+            // The rebased table still discards a row that repeats the dedup key of a stored row.
+            execute("INSERT INTO t VALUES ('2024-01-01T00:00:00.000000Z', 30)");
+            drainWalQueue();
+            assertQuery("t")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tv
+                            2024-01-01T00:00:00.000000Z\t10
+                            """);
+        });
+    }
+
+    @Test
+    public void testRebaseWalKeepsMetaHeaderFieldsOnSecondRebase() throws Exception {
+        // A rebased table starts over at metadata version zero. An ALTER takes it above zero again, and the
+        // next REBASE must keep the header fields as well, including the one that ALTER changed.
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("ALTER TABLE t DEDUP ENABLE SKIP KEYS(ts)");
+            execute("ALTER TABLE t SET TTL 2 DAYS");
+            execute("INSERT INTO t VALUES ('2024-01-01T00:00:00.000000Z', 10)");
+            drainWalQueue();
+            execute("ALTER TABLE t SUSPEND WAL");
+            execute("ALTER TABLE t REBASE WAL");
+            drainWalQueue();
+
+            execute("ALTER TABLE t SET TTL 4 DAYS");
+            drainWalQueue();
+            execute("ALTER TABLE t SUSPEND WAL");
+            execute("ALTER TABLE t REBASE WAL");
+            drainWalQueue();
+
+            final TableToken tableToken = engine.verifyTableName("t");
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tableToken));
+            assertQuery("SHOW CREATE TABLE t")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            ddl
+                            CREATE TABLE 't' (\s
+                            \tts TIMESTAMP,
+                            \tv LONG
+                            ) timestamp(ts) PARTITION BY DAY TTL 4 DAYS
+                            DEDUP SKIP KEYS(ts);
+                            """);
+            try (TableReaderMetadata initialMetadata = openInitialMetadata(tableToken)) {
+                Assert.assertEquals(TableUtils.DEDUP_MODE_SKIP, initialMetadata.getDedupMode());
+                Assert.assertEquals(96, initialMetadata.getTtlHoursOrMonths());
+            }
+
+            execute("INSERT INTO t VALUES ('2024-01-01T00:00:00.000000Z', 30)");
+            drainWalQueue();
+            assertQuery("t")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tv
+                            2024-01-01T00:00:00.000000Z\t10
+                            """);
+        });
+    }
+
+    @Test
+    public void testRebaseWalKeepsRebaseSourceMarkerThroughDropCleanup() throws Exception {
+        // REBASE WAL drops the old dir through the ordinary WAL drop path, so ApplyWal2TableJob's
+        // cleanDroppedTableDirectory sweeps its files. That sweep must NOT delete the `_rebase_source`
+        // marker: the Enterprise replication uploader stats it to record the dir in index.msgpack as a
+        // rebase SOURCE (high bit on last_txn, deleted_at null) instead of a plain drop, which is what
+        // keeps the object-store baseline for the rebased table. Deleting it turns the source into a
+        // drop that wipes the replica.
+        //
+        // The sweep only reaches the dir when the rebase could not tombstone it itself - its
+        // `removeQuiet(_txn/_meta)` is best-effort and loses to open handles on Windows, where the drop
+        // is then applied on the NEXT boot, a whole restart before the uploader gets to the marker. This
+        // test reproduces that by refusing those two removals, so WalPurgeJob still sees a live-looking
+        // table and pings ApplyWal2TableJob to clean the files.
+        //
+        // The sweep must still tombstone the dir (`_txn`/`_meta` removed): WalPurgeJob only reclaims a
+        // dropped dir once it no longer looks like a table, otherwise it just pings ApplyWal2TableJob and
+        // the two ping-pong forever, leaking the dir. Hence "skip the marker", not "skip the sweep".
+        final AtomicReference<String> oldDirName = new AtomicReference<>();
+        final AtomicBoolean denyTombstone = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean removeQuiet(LPSZ name) {
+                if (denyTombstone.get()) {
+                    final String dir = oldDirName.get();
+                    if (Utf8s.endsWithAscii(name, dir + Files.SEPARATOR + TableUtils.TXN_FILE_NAME)
+                            || Utf8s.endsWithAscii(name, dir + Files.SEPARATOR + TableUtils.META_FILE_NAME)) {
+                        return false;
+                    }
+                }
+                return super.removeQuiet(name);
+            }
+        };
+
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(ff, () -> {
+            execute("create table t (ts timestamp, x int) timestamp(ts) partition by day wal");
+            execute("insert into t values ('2024-01-01T00:00:00.000000Z', 1)");
+            drainWalQueue();
+
+            final TableToken oldToken = engine.verifyTableName("t");
+            oldDirName.set(oldToken.getDirName());
+
+            execute("alter table t suspend wal");
+            denyTombstone.set(true);
+            try {
+                execute("alter table t rebase wal");
+            } finally {
+                denyTombstone.set(false);
+            }
+            Assert.assertNotEquals(oldToken.getDirName(), engine.verifyTableName("t").getDirName());
+
+            try (Path p = new Path()) {
+                p.of(configuration.getDbRoot()).concat(oldToken.getDirName());
+                final int len = p.size();
+                // Precondition: the rebase could not tombstone the dir, so it still looks like a table
+                // and the drop-file sweep is the one that will clean it.
+                Assert.assertTrue(ff.exists(p.concat(TableUtils.TXN_FILE_NAME).$()));
+                Assert.assertTrue(ff.exists(p.trimTo(len).concat(TableUtils.META_FILE_NAME).$()));
+            }
+
+            // Stand in for the restart: the rebase leaves the old token hard-suspended (REBASE requires
+            // SUSPEND WAL first) and ApplyWal2TableJob skips suspended tokens, so the sweep only reaches
+            // the dir on the next boot - which is exactly when the real failure happens, a whole restart
+            // before the replication uploader gets to read the marker. Hard-suspension lives on the
+            // SeqTxnTracker and a fresh process rebuilds it unsuspended.
+            engine.getTableSequencerAPI().getTxnTracker(oldToken).setHardSuspended(false);
+
+            // WalPurgeJob now sees a live-looking dropped table and pings ApplyWal2TableJob, whose sweep
+            // runs on the next drain.
+            engine.releaseInactive();
+            drainPurgeJob();
+            drainWalQueue();
+
+            try (Path p = new Path()) {
+                p.of(configuration.getDbRoot()).concat(oldToken.getDirName());
+                final int len = p.size();
+                Assert.assertTrue(
+                        "the drop sweep must keep the _rebase_source marker for the replication uploader",
+                        ff.exists(p.concat(WalUtils.REBASE_SOURCE_FILE_NAME).$())
+                );
+                // ... while still tombstoning the dir, so WalPurgeJob can reclaim it below.
+                Assert.assertFalse(
+                        "_txn must be removed so the dir stops looking like a live table",
+                        ff.exists(p.trimTo(len).concat(TableUtils.TXN_FILE_NAME).$())
+                );
+                Assert.assertFalse(
+                        "_meta must be removed so the dir stops looking like a live table",
+                        ff.exists(p.trimTo(len).concat(TableUtils.META_FILE_NAME).$())
+                );
+            }
+
+            // Keeping the marker must not strand the dir: WalPurgeJob still reclaims the lot.
+            engine.releaseInactive();
+            drainPurgeJob();
+            try (Path p = new Path()) {
+                Assert.assertFalse(
+                        "the old table dir must still be reclaimed by WalPurgeJob",
+                        ff.exists(p.of(configuration.getDbRoot()).concat(oldToken.getDirName()).$())
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testRebaseWalReclaimsOldTableDirAfterPurge() throws Exception {
+        // Regression test for M1 [OSS]: REBASE WAL must NOT leak the old table dir. The teardown leaves the
+        // old dir's reverse-map entry in the dropped state rebaseSwap set (it does not purgeToken it), so
+        // WalPurgeJob - which enumerates tables solely via forAllWalTables (the reverse map) - still visits
+        // the dir and reclaims it like any dropped table. Before the fix the teardown called
+        // removeTableToken, which erased the entry, so the purge job never visited the dir and it leaked
+        // forever (txn_seq, _rebase_source marker, symbol maps) - exactly the oversized log the operator
+        // rebased to shed.
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            execute("create table t (ts timestamp, x int) timestamp(ts) partition by day wal");
+            execute("insert into t values" +
+                    " ('2024-01-01T00:00:00.000000Z', 1)," +
+                    " ('2024-01-02T00:00:00.000000Z', 2)," +
+                    " ('2024-01-03T00:00:00.000000Z', 3)");
+            drainWalQueue();
+            assertQuery("select count() from t").noLeakCheck().expectSize().noRandomAccess().returns("count\n3\n");
+
+            final TableToken oldToken = engine.verifyTableName("t");
+
+            // Rebase requires the table to be hard-suspended first.
+            execute("alter table t suspend wal");
+            execute("alter table t rebase wal");
+            drainWalQueue();
+
+            // The rebase swapped to a fresh dir; the old dir's entry is kept but marked dropped (so it no
+            // longer resolves by dir name, yet WalPurgeJob can still enumerate it via includeDropped).
+            final TableToken newToken = engine.verifyTableName("t");
+            Assert.assertNotEquals(oldToken.getDirName(), newToken.getDirName());
+            Assert.assertNull(engine.getTableTokenByDirName(oldToken.getDirName()));
+            Assert.assertTrue("old dir entry must be kept as dropped, not purged", engine.isTableDropped(oldToken));
+
+            // Close inactive readers/writers/sequencers, drain the WAL queue, then run WalPurgeJob to
+            // completion - the reclamation path that deletes dropped table dirs.
+            engine.releaseInactive();
+            drainWalQueue();
+            try (WalPurgeJob job = new WalPurgeJob(
+                    engine,
+                    configuration.getFilesFacade(),
+                    configuration.getMicrosecondClock())
+            ) {
+                //noinspection StatementWithEmptyBody
+                while (job.run()) {
+                }
+            }
+
+            // The old table dir (with its _rebase_source marker and txn_seq log) is gone, and the purge job
+            // removed the reverse-map entry too - no permanent leak.
+            final FilesFacade ff = configuration.getFilesFacade();
+            try (Path p = new Path()) {
+                Assert.assertFalse(
+                        "M1: the old table dir must be reclaimed by WalPurgeJob",
+                        ff.exists(p.of(configuration.getDbRoot()).concat(oldToken.getDirName()).$())
+                );
+            }
+            Assert.assertFalse("old dir entry must be fully removed after purge", engine.isTableDropped(oldToken));
+
+            // The rebased table is unaffected: still queryable and writable.
+            assertQuery("select count() from t").noLeakCheck().expectSize().noRandomAccess().returns("count\n3\n");
+            execute("insert into t values ('2024-01-04T00:00:00.000000Z', 4)");
+            drainWalQueue();
+            assertQuery("select count() from t").noLeakCheck().expectSize().noRandomAccess().returns("count\n4\n");
+        });
+    }
+
+    @Test
+    public void testRebaseWalRejectedForNonWalTable() throws Exception {
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            execute("create table t (ts timestamp, x int) timestamp(ts) partition by day bypass wal");
+            try {
+                execute("alter table t rebase wal");
+                Assert.fail("expected rejection");
+            } catch (SqlException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "is not a WAL table");
+            }
+        });
+    }
+
+    @Test
+    public void testRebaseWalRejectedWhenNotSuspended() throws Exception {
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            execute("create table t (ts timestamp, x int) timestamp(ts) partition by day wal");
+            try {
+                execute("alter table t rebase wal");
+                Assert.fail("expected rejection");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "requires the table to be suspended first");
+            }
+        });
+    }
+
+    @Test
+    public void testRebaseWalRejectedWhenWriteNotDenied() throws Exception {
+        // write-denial defaults to false; rebase requires it so suspension actually blocks writes.
+        assertMemoryLeak(() -> {
+            execute("create table t (ts timestamp, x int) timestamp(ts) partition by day wal");
+            execute("alter table t suspend wal");
+            try {
+                execute("alter table t rebase wal");
+                Assert.fail("expected rejection");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "cairo.wal.apply.suspended.write.denied=true");
+            }
+        });
+    }
+
+    @Test
+    public void testRebaseWalSucceedsWhenConfigSuspendsSameName() throws Exception {
+        // Regression: a cairo.wal.apply.suspended.tables entry that shares the table's logical name
+        // must not block REBASE WAL. The config list is matched by dir name, and the rebased table
+        // gets a fresh dir, so its seed commit (getWalWriter on the new dir) is not denied. Before the
+        // fix the config was matched by logical name, which the new dir shared, so the seed threw
+        // "table is suspended" and the rebase rolled back.
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        // Logical name in the list; with dir-name matching this no longer suspends the table by itself.
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_TABLES, "t");
+        assertMemoryLeak(() -> {
+            execute("create table t (ts timestamp, x int) timestamp(ts) partition by day wal");
+            execute("insert into t values" +
+                    " ('2024-01-01T00:00:00.000000Z', 1)," +
+                    " ('2024-01-02T00:00:00.000000Z', 2)");
+            drainWalQueue();
+            assertQuery("select count() from t").noLeakCheck().expectSize().noRandomAccess().returns("count\n2\n");
+
+            final TableToken oldToken = engine.verifyTableName("t");
+
+            // Hard-suspend to block writes (the rebase precondition), then rebase.
+            execute("alter table t suspend wal");
+            execute("alter table t rebase wal");
+            drainWalQueue();
+
+            final TableToken newToken = engine.verifyTableName("t");
+            Assert.assertNotEquals(oldToken.getDirName(), newToken.getDirName());
+            // The fresh dir is not in the config list, so the rebased table is live and writable.
+            Assert.assertFalse(engine.isWalApplySuspended(newToken));
+
+            assertQuery("select count() from t").noLeakCheck().expectSize().noRandomAccess().returns("count\n2\n");
+            execute("insert into t values ('2024-01-03T00:00:00.000000Z', 3)");
+            drainWalQueue();
+            assertQuery("select count() from t").noLeakCheck().expectSize().noRandomAccess().returns("count\n3\n");
+        });
+    }
+
+    @Test
+    public void testRebaseWalSeedFailureCommitsNewDirUnseeded() throws Exception {
+        // REBASE WAL commits the registry swap (drop old, register new) and only then seeds the new
+        // sequencer with empty transactions - the seed must follow the swap so the WAL apply job it wakes
+        // sees the table live under its new dir. That seed (getWalWriter on the new dir plus
+        // commitRebaseSeed) does real I/O and can fail on a full disk or a transient FS error. The swap is
+        // intentionally NOT rolled back on a seed failure: the table stays committed on the new dir, intact
+        // but unseeded - acceptable for this rare admin op. Crucially there is no data loss (the new dir
+        // hard-links the partitions), and a name-registry reload (what a restart does) still finds the table
+        // on the new dir. The failure is injected by refusing to open the new segment's _event file, which
+        // is the only _event file opened during a rebase and only after the swap has committed.
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+
+        final AtomicBoolean failSeed = new AtomicBoolean(false);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (failSeed.get() && Utf8s.endsWithAscii(name, EVENT_FILE_NAME)) {
+                    return -1;
+                }
+                return super.openRW(name, opts);
+            }
+        };
+
+        assertMemoryLeak(ff, () -> {
+            execute("create table t (ts timestamp, x int) timestamp(ts) partition by day wal");
+            execute("insert into t values" +
+                    " ('2024-01-01T00:00:00.000000Z', 1)," +
+                    " ('2024-01-02T00:00:00.000000Z', 2)," +
+                    " ('2024-01-03T00:00:00.000000Z', 3)");
+            drainWalQueue();
+            assertQuery("select count() from t").noLeakCheck().expectSize().noRandomAccess().returns("count\n3\n");
+
+            final TableToken oldToken = engine.verifyTableName("t");
+
+            // Rebase requires the table to be hard-suspended first.
+            execute("alter table t suspend wal");
+
+            // Arm the seed failure, then rebase: the swap commits, the empty-seed commit then throws.
+            failSeed.set(true);
+            try {
+                execute("alter table t rebase wal");
+                Assert.fail("expected the seed I/O failure to abort the rebase");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), EVENT_FILE_NAME);
+            } finally {
+                failSeed.set(false);
+            }
+
+            // The swap committed before the seed failed, so the name now resolves to the NEW dir (a fresh
+            // tableId), not the old one. The data survives via the new dir's hard-linked partitions.
+            final TableToken afterToken = engine.verifyTableName("t");
+            Assert.assertNotEquals(oldToken.getDirName(), afterToken.getDirName());
+            Assert.assertNotEquals(oldToken.getTableId(), afterToken.getTableId());
+            assertQuery("select count() from t").noLeakCheck().expectSize().noRandomAccess().returns("count\n3\n");
+
+            // A name-registry reload (what a restart does) still finds the table on the new dir: registerName
+            // durably logged ADD(new) and dropTable logged DROP(old) to tables.d.
+            engine.releaseInactive();
+            engine.reloadTableNames();
+            engine.reconcileTableNameRegistryState();
+            final TableToken afterReload = engine.verifyTableName("t");
+            Assert.assertEquals(afterToken.getDirName(), afterReload.getDirName());
+            assertQuery("select count() from t").noLeakCheck().expectSize().noRandomAccess().returns("count\n3\n");
+
+            // The rebased table is functional (not suspended - the rebase installed a fresh sequencer): keep
+            // ingesting on the new dir.
+            execute("insert into t values ('2024-01-04T00:00:00.000000Z', 4)");
+            drainWalQueue();
+            assertQuery("select count() from t").noLeakCheck().expectSize().noRandomAccess().returns("count\n4\n");
+        });
+    }
+
+    @Test
+    public void testRebaseWalSeedsAppliedAloneThenEachInsertApplied() throws Exception {
+        // An idle REBASE: the apply job reaches the two empty seed transactions before any new row and applies
+        // them on their own. That must leave the table as it was, and every later insert, applied in a pass of
+        // its own, must become visible.
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            // in order in the same day, out of order before the table's min (a new partition), a later day
+            final String[] inserts = {"2022-02-24T01:00:00.000000Z", "2022-02-23T23:00:00.000000Z", "2022-02-26T01:00:00.000000Z"};
+            for (boolean empty : new boolean[]{true, false}) {
+                final String name = empty ? "empty_table" : "table_with_rows";
+                execute("create table " + name + " (x long, ts timestamp) timestamp(ts) partition by day wal");
+                String min = null;
+                String max = null;
+                int rowCount = 0;
+                if (!empty) {
+                    min = max = "2022-02-24T00:00:00.000000Z";
+                    rowCount = 1;
+                    execute("insert into " + name + " values (0, '" + min + "')");
+                }
+                drainWalQueue();
+                execute("alter table " + name + " suspend wal");
+                execute("alter table " + name + " rebase wal");
+                drainWalQueueBounded(name + " seeds");
+                assertRebasedTableState(name, name + " seeds", 2, min, max, rowCount);
+
+                for (int i = 0; i < inserts.length; i++) {
+                    final String ts = inserts[i];
+                    execute("insert into " + name + " values (" + (i + 1) + ", '" + ts + "')");
+                    final String label = name + " insert " + ts;
+                    drainWalQueueBounded(label);
+                    min = min == null || ts.compareTo(min) < 0 ? ts : min;
+                    max = max == null || ts.compareTo(max) > 0 ? ts : max;
+                    rowCount++;
+                    assertRebasedTableState(name, label, 3 + i, min, max, rowCount);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testRebaseWalSeedsAppliedWithTheFirstInsertKeepTheMinTimestamp() throws Exception {
+        // The two empty seed transactions REBASE WAL writes are applied in one block with the first insert when
+        // no apply pass runs in between. A transaction with no rows must not move the table's min or max
+        // timestamp; the seeds record min and max timestamp 0.
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            final String[][] cases = {
+                    // row before the REBASE (null: an empty table), first insert after it, expected min, expected max
+                    {"2022-02-24T00:00:00.000000Z", "2022-02-24T01:00:00.000000Z", "2022-02-24T00:00:00.000000Z", "2022-02-24T01:00:00.000000Z"},
+                    {"2022-02-24T00:00:00.000000Z", "2022-02-23T23:00:00.000000Z", "2022-02-23T23:00:00.000000Z", "2022-02-24T00:00:00.000000Z"},
+                    {"2022-02-24T00:00:00.000000Z", "2022-02-26T01:00:00.000000Z", "2022-02-24T00:00:00.000000Z", "2022-02-26T01:00:00.000000Z"},
+                    {null, "2022-02-24T01:00:00.000000Z", "2022-02-24T01:00:00.000000Z", "2022-02-24T01:00:00.000000Z"},
+            };
+            int n = 0;
+            for (String[] c : cases) {
+                final String name = "t" + n++;
+                execute("create table " + name + " (x long, ts timestamp) timestamp(ts) partition by day wal");
+                final int rowCount = c[0] != null ? 2 : 1;
+                if (c[0] != null) {
+                    execute("insert into " + name + " values (1, '" + c[0] + "')");
+                }
+                drainWalQueue();
+                execute("alter table " + name + " suspend wal");
+                execute("alter table " + name + " rebase wal");
+                // No apply pass between the REBASE and the insert.
+                execute("insert into " + name + " values (2, '" + c[1] + "')");
+                drainWalQueue();
+                final String label = name + " insert=" + c[1];
+                Assert.assertFalse(label, engine.getTableSequencerAPI().isSuspended(engine.verifyTableName(name)));
+                assertQuery("select table_min_timestamp, table_max_timestamp from tables() where table_name = '" + name + "'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("table_min_timestamp\ttable_max_timestamp\n" + c[2] + '\t' + c[3] + '\n');
+                assertQuery("select min(ts), max(ts), count() from " + name)
+                        .noLeakCheck()
+                        .expectSize()
+                        .noRandomAccess()
+                        .returns("min\tmax\tcount\n" + c[2] + '\t' + c[3] + '\t' + rowCount + '\n');
+                assertQuery("select count() from table_partitions('" + name + "') where minTimestamp < '2022'")
+                        .noLeakCheck()
+                        .expectSize()
+                        .noRandomAccess()
+                        .returns("count\n0\n");
+            }
+        });
+    }
+
+    @Test
+    public void testWalApplySuspendForcesAllNonStructuralAlters() throws Exception {
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            // Every non-structural change must force-apply on a hard-suspended table (no tableSuspended).
+            final String[] nonStructural = {
+                    "alter table %s drop partition list '2024-01-01'",
+                    "alter table %s force drop partition list '2024-01-01'",
+                    "alter table %s detach partition list '2024-01-01'",
+                    "alter table %s squash partitions",
+                    "alter table %s alter column sym drop index",
+                    "alter table %s alter column sym2 add index",
+                    "alter table %s alter column sym nocache",
+                    "alter table %s alter column sym2 cache",
+                    "alter table %s alter column sym2 symbol capacity 1024",
+                    "alter table %s set param maxUncommittedRows = 1000",
+                    "alter table %s set param o3MaxLag = 10s",
+                    "alter table %s set ttl 4 weeks",
+                    "alter table %s convert partition to parquet list '2024-01-01'",
+            };
+            int n = 0;
+            for (String alter : nonStructural) {
+                final String table = "tns_" + (n++);
+                createSuspendableTable(table);
+                execute("alter table " + table + " suspend wal");
+                execute(String.format(alter, table)); // force-applied; must not throw
+            }
+
+            // CONVERT ... TO NATIVE needs a parquet partition first (done before suspending).
+            createSuspendableTable("tns_native");
+            execute("alter table tns_native convert partition to parquet list '2024-01-01'");
+            drainWalQueue();
+            execute("alter table tns_native suspend wal");
+            execute("alter table tns_native convert partition to native list '2024-01-01'"); // must not throw
+
+            // Every structural change stays denied on a hard-suspended table.
+            final String[] structural = {
+                    "alter table %s add column y int",
+                    "alter table %s drop column x",
+                    "alter table %s rename column x to z",
+                    "alter table %s alter column x type long",
+                    "alter table %s dedup enable upsert keys(ts)",
+            };
+            int s = 0;
+            for (String alter : structural) {
+                final String table = "ts_" + (s++);
+                createSuspendableTable(table);
+                execute("alter table " + table + " suspend wal");
+                try {
+                    execute(String.format(alter, table));
+                    Assert.fail("expected the structural change to be denied: " + alter);
+                } catch (CairoException e) {
+                    Assert.assertTrue(alter + " -> " + e.getMessage(), e.isTableSuspended());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testWalApplySuspendForcesNonStructuralAlter() throws Exception {
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            execute("create table t (ts timestamp, sym symbol index, x int) timestamp(ts) partition by day wal");
+            execute("insert into t values ('2024-01-01T00:00:00.000000Z', 'A', 1)");
+            drainWalQueue();
+            assertQuery("select count() from t").noLeakCheck().expectSize().noRandomAccess().returns("count\n1\n");
+
+            final TableToken tt = engine.verifyTableName("t");
+            try (TableReader reader = engine.getReader(tt)) {
+                Assert.assertTrue(reader.getMetadata().isColumnIndexed(reader.getMetadata().getColumnIndex("sym")));
+            }
+
+            execute("alter table t suspend wal");
+
+            // Non-structural change is force-applied directly to the suspended table (WAL bypass),
+            // even though WAL writes are denied.
+            execute("alter table t alter column sym drop index");
+            try (TableReader reader = engine.getReader(tt)) {
+                Assert.assertFalse(reader.getMetadata().isColumnIndexed(reader.getMetadata().getColumnIndex("sym")));
+            }
+
+            // A structural change is not forced; it stays denied on the hard-suspended table.
+            try {
+                execute("alter table t add column y int");
+                Assert.fail("expected the structural change to be denied");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isTableSuspended());
+            }
+        });
+    }
+
+    @Test
+    public void testWalApplySuspendViaConfigDeniesWrites() throws Exception {
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            execute("create table t (ts timestamp, x int) timestamp(ts) partition by day wal");
+            execute("insert into t values ('2024-01-01T00:00:00.000000Z', 1)");
+            drainWalQueue();
+            assertQuery("select count() from t").noLeakCheck().expectSize().noRandomAccess().returns("count\n1\n");
+
+            // The reloadable config list suspends the table and denies writes.
+            final String dirName = engine.verifyTableName("t").getDirName();
+            setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_TABLES, dirName);
+            Assert.assertTrue(engine.isWalApplySuspended(engine.verifyTableName("t")));
+            try {
+                execute("insert into t values ('2024-01-02T00:00:00.000000Z', 2)");
+                Assert.fail("expected the write to be denied");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isTableSuspended());
+            }
+
+            // Removing it from the config (a reload) re-allows writes.
+            setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_TABLES, null);
+            Assert.assertFalse(engine.isWalApplySuspended(engine.verifyTableName("t")));
+            execute("insert into t values ('2024-01-02T00:00:00.000000Z', 2)");
+            drainWalQueue();
+            assertQuery("select count() from t").noLeakCheck().expectSize().noRandomAccess().returns("count\n2\n");
+        });
+    }
+
+    @Test
+    public void testWalApplySuspendWriteDeniedFlagIsReloadable() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table t (ts timestamp, x int) timestamp(ts) partition by day wal");
+            execute("alter table t suspend wal");
+            Assert.assertTrue(engine.isWalApplySuspended(engine.verifyTableName("t")));
+
+            // Flag off (default): a suspended table still accepts writes (buffered for later apply).
+            Assert.assertFalse(engine.getConfiguration().isWalApplySuspendedWriteDenied());
+            execute("insert into t values ('2024-01-01T00:00:00.000000Z', 1)");
+
+            // Turn the flag on at runtime (reload): writes are now denied.
+            setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+            Assert.assertTrue(engine.getConfiguration().isWalApplySuspendedWriteDenied());
+            try {
+                execute("insert into t values ('2024-01-02T00:00:00.000000Z', 2)");
+                Assert.fail("expected the write to be denied");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isTableSuspended());
+            }
+
+            // Turn it back off (reload): writes are accepted again.
+            setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "false");
+            Assert.assertFalse(engine.getConfiguration().isWalApplySuspendedWriteDenied());
+            execute("insert into t values ('2024-01-03T00:00:00.000000Z', 3)");
+
+            // Resume and apply: the two accepted rows materialize, the denied one was never written.
+            execute("alter table t resume wal");
+            drainWalQueue();
+            assertQuery("select count() from t").noLeakCheck().expectSize().noRandomAccess().returns("count\n2\n");
         });
     }
 
@@ -4755,12 +7427,14 @@ public class WalWriterTest extends AbstractCairoTest {
 
                     drainWalQueue();
 
-                    assertSql(
-                            """
+                    assertQuery(tableName)
+                            .noLeakCheck()
+                            .expectSize()
+                            .timestamp("ts")
+                            .returns("""
                                     a\tb\tts
                                     1\t\t1970-01-01T00:00:00.000000Z
-                                    """, tableName
-                    );
+                                    """);
                 }
         );
     }
@@ -4854,12 +7528,14 @@ public class WalWriterTest extends AbstractCairoTest {
 
             drainWalQueue();
 
-            assertSql(
-                    """
+            assertQuery(tableName)
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
                             a\tb\tts
                             1\t\t1970-01-01T00:00:00.000000Z
-                            """, tableName
-            );
+                            """);
         });
     }
 
@@ -5025,6 +7701,49 @@ public class WalWriterTest extends AbstractCairoTest {
         });
     }
 
+    // A row of the table of testSavepointRollbackRewindsEveryColumnType with every column
+    // set from i, and the VARCHAR as given.
+    private static void appendEveryTypeRow(WalWriter w, DirectArray array, long bin, int i, String varchar, long ts) {
+        final TableWriter.Row row = w.newRow(ts);
+        row.putInt(0, i);
+        row.putVarchar(1, new Utf8String(varchar));
+        row.putStr(2, "s" + i);
+        Unsafe.putByte(bin, (byte) i);
+        Unsafe.putByte(bin + 1, (byte) (i + 1));
+        row.putBin(3, bin, 2);
+        array.setType(ColumnType.encodeArrayType(ColumnType.DOUBLE, 1));
+        array.setDimLen(0, 2);
+        array.applyShape();
+        array.putDouble(0, i);
+        array.putDouble(1, i + 0.5);
+        row.putArray(4, array);
+        row.putSym(5, "sym" + i);
+        row.putLong256(6, i, i, i, i);
+        row.putUuid(7, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd38" + (i < 10 ? "000" : "00") + i);
+        row.append();
+    }
+
+    // A row of a table (v INT, ts TIMESTAMP).
+    private static void appendSavepointRow(WalWriter w, int v, long ts) {
+        final TableWriter.Row row = w.newRow(ts);
+        row.putInt(0, v);
+        row.append();
+    }
+
+    // The out-of-order flag that the WAL event of the segment's only transaction carries.
+    private static void assertWalEventOutOfOrder(TableToken token, String walName, int segmentId, long segmentRows, boolean isOutOfOrderExpected) {
+        try (WalReader reader = engine.getWalReader(AllowAllSecurityContext.INSTANCE, token, walName, segmentId, segmentRows)) {
+            final WalEventCursor eventCursor = reader.getWalEventCursor();
+            assertTrue(eventCursor.hasNext());
+            assertEquals(WalTxnType.DATA, eventCursor.getType());
+            final WalEventCursor.DataInfo dataInfo = eventCursor.getDataInfo();
+            assertEquals(0, dataInfo.getStartRowID());
+            assertEquals(segmentRows, dataInfo.getEndRowID());
+            assertEquals(isOutOfOrderExpected, dataInfo.isOutOfOrder());
+            assertFalse(eventCursor.hasNext());
+        }
+    }
+
     @SuppressWarnings("SameParameterValue")
     private static void checkWalEvents(TableToken tableToken, long refreshTxn, boolean newFormat) {
         try (Path path = new Path();
@@ -5079,6 +7798,274 @@ public class WalWriterTest extends AbstractCairoTest {
                 .col("b", ColumnType.STRING)
                 .timestamp("ts")
                 .wal();
+    }
+
+    // drainWalQueue() that fails instead of spinning for ever when the apply job keeps reporting work.
+    private static void drainWalQueueBounded(String label) {
+        try (ApplyWal2TableJob walApplyJob = createWalApplyJob()) {
+            final CheckWalTransactionsJob checkWalTransactionsJob = new CheckWalTransactionsJob(engine);
+            do {
+                int runs = 0;
+                while (walApplyJob.run()) {
+                    Assert.assertTrue(label + ": the WAL apply job keeps reporting work", ++runs < 100);
+                }
+            } while (checkWalTransactionsJob.run());
+        }
+    }
+
+    private static Path initialMetadataPath(Path path, TableToken tableToken) {
+        return path.of(configuration.getDbRoot()).concat(tableToken).concat(WalUtils.SEQ_DIR).concat(WalUtils.INITIAL_META_FILE_NAME);
+    }
+
+    // Opens txn_seq/_meta.0, the sequencer's initial metadata that a replica rebuilds the table's _meta from.
+    private static TableReaderMetadata openInitialMetadata(TableToken tableToken) {
+        final TableReaderMetadata metadata = new TableReaderMetadata(configuration);
+        try (Path path = new Path()) {
+            metadata.loadMetadata(initialMetadataPath(path, tableToken).$());
+            return metadata;
+        } catch (Throwable th) {
+            Misc.free(metadata);
+            throw th;
+        }
+    }
+
+    // Builds a table from txn_seq/_meta.0 the way a replica does when it first registers the table: it reloads
+    // the initial metadata and creates the table files from it. Opens the metadata of the result.
+    private static TableReaderMetadata openReplicaBootstrapMetadata(TableToken tableToken) {
+        final FilesFacade ff = configuration.getFilesFacade();
+        final String replicaDirName = "replica_bootstrap";
+        try (
+                Path path = new Path();
+                MemoryCMARW metaMem = Vm.getCMARWInstance();
+                TableWriterMetadata initialMetadata = new TableWriterMetadata(tableToken)
+        ) {
+            metaMem.smallFile(ff, initialMetadataPath(path, tableToken).$(), MemoryTag.MMAP_DEFAULT);
+            initialMetadata.reload(path, metaMem);
+            path.of(configuration.getDbRoot()).concat(replicaDirName);
+            final int tableDirLen = path.size();
+            Assert.assertEquals(0, ff.mkdirs(path.slash(), configuration.getMkDirMode()));
+            TableUtils.createTableOrViewOrMatViewFiles(
+                    ff,
+                    metaMem,
+                    null,
+                    null,
+                    path.trimTo(tableDirLen),
+                    tableDirLen,
+                    replicaDirName,
+                    initialMetadata,
+                    ColumnType.VERSION,
+                    tableToken.getTableId(),
+                    configuration.getCommitMode()
+            );
+        }
+        final TableReaderMetadata metadata = new TableReaderMetadata(configuration);
+        try (Path path = new Path()) {
+            metadata.loadMetadata(path.of(configuration.getDbRoot()).concat(replicaDirName).concat(TableUtils.META_FILE_NAME).$());
+            return metadata;
+        } catch (Throwable th) {
+            Misc.free(metadata);
+            throw th;
+        }
+    }
+
+    private static int rowsCrossingAppendPages(long requestedPageSize) {
+        // PropServerConfiguration wraps CAIRO_WAL_WRITER_DATA_APPEND_PAGE_SIZE
+        // in Files.ceilPageSize(), and Files.PAGE_SIZE is the OS allocation
+        // granularity: 4 KB on Linux x64, 16 KB on macOS arm64, but 64 KB on
+        // Windows (GetSystemInfo().dwAllocationGranularity). A hard-coded row
+        // count is therefore a silent no-op on Windows -- the append pointer
+        // never leaves page 0, rollback takes jumpTo()'s in-page fast path,
+        // and the injected ff.mmap() failure never fires. The WAL designated
+        // timestamp occupies a 128-bit (timestamp, rowId) pair per row, so
+        // size the count off the effective page size: two full pages plus a
+        // margin, which also lands the append pointer mid-page instead of
+        // exactly on a page boundary.
+        final long timestampEntryBytes = 2L * Long.BYTES;
+        return (int) ((Files.ceilPageSize(requestedPageSize) / timestampEntryBytes) * 2 + 100);
+    }
+
+    // Deletes a part of the table's transaction log, as the WAL purge job does with the parts below the one of the
+    // applied seqTxn.
+    private static void removeTxnLogPart(Path path, int tableLen, int part) {
+        path.trimTo(tableLen).concat(SEQ_DIR).concat(TXNLOG_PARTS_DIR).slash().put(part);
+        assertTrue(configuration.getFilesFacade().removeQuiet(path.$()));
+        path.trimTo(tableLen);
+    }
+
+    private static String showCreateTable(String tableName) throws SqlException {
+        printSql("SHOW CREATE TABLE " + tableName);
+        return sink.toString();
+    }
+
+    // The load passes the unapplied transactions without view state to the newest view state event below them. When it
+    // reaches the applied transactions without one, it takes the state from the newest applied transaction: its view
+    // state event, or _mv.s, which holds the state of the applied transactions, when it has none; without _mv.s it goes
+    // on below them. The transactions are 1, 3 and 4 without view state and 2 the refresh commit of base txn 42, and
+    // _mv.s holds base txn 7, as after an apply of the refresh commit that failed to write it.
+    private static void testReadMatViewStateDefersUnappliedTxnsWithoutState(int chunkSize) {
+        int chunkSizeOld = node1.getConfiguration().getDefaultSeqPartTxnCount();
+        node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, chunkSize);
+        final String tableName = "testReadMatViewStateDefers" + (chunkSize > 0 ? "_v2" : "_v1");
+        TableModel model = new TableModel(configuration, tableName, PartitionBy.YEAR)
+                .col("a", ColumnType.BYTE)
+                .col("b", ColumnType.SYMBOL)
+                .timestamp("ts")
+                .wal();
+        final TableToken tableToken = createTable(model);
+
+        final FilesFacade ff = configuration.getFilesFacade();
+        try (
+                Path path = new Path();
+                MemoryCMR txnMem = Vm.getCMRInstance();
+                BlockFileReader reader = new BlockFileReader(configuration);
+                WalEventReader walEventReader = new WalEventReader(configuration);
+                BlockFileWriter stateWriter = new BlockFileWriter(ff, configuration.getCommitMode())
+        ) {
+            final MatViewStateReader matViewStateReader = new MatViewStateReader();
+            path.of(configuration.getDbRoot()).concat(tableToken.getDirName());
+            final int tableLen = path.size();
+            stateWriter.of(path.concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$());
+            MatViewState.append(
+                    Numbers.LONG_NULL,
+                    7,
+                    false,
+                    null,
+                    Numbers.LONG_NULL,
+                    null,
+                    -1,
+                    Long.MIN_VALUE,
+                    Numbers.LONG_NULL,
+                    0,
+                    stateWriter
+            );
+
+            try (WalWriter walWriter = engine.getWalWriter(tableToken)) {
+                final TableWriter.Row row = walWriter.newRow(0);
+                row.putByte(0, (byte) 1);
+                row.append();
+                walWriter.commit();
+            }
+            // a transaction without view state alone: the state file, at the first transaction
+            assertTrue(WalUtils.readMatViewState(path.trimTo(tableLen), tableToken, configuration, txnMem, walEventReader, reader, matViewStateReader, 0));
+            assertEquals(7, matViewStateReader.getLastRefreshBaseTxn());
+            assertTrue(WalUtils.readMatViewState(path.trimTo(tableLen), tableToken, configuration, txnMem, walEventReader, reader, matViewStateReader, -1));
+            assertEquals(7, matViewStateReader.getLastRefreshBaseTxn());
+
+            try (WalWriter walWriter = engine.getWalWriter(tableToken)) {
+                for (int i = 2; i < 5; i++) {
+                    final TableWriter.Row row = walWriter.newRow(0);
+                    row.putByte(0, (byte) i);
+                    row.append();
+                    if (i == 2) {
+                        walWriter.commitMatView(42, 42, 42, 0, 1);
+                    } else {
+                        walWriter.commit();
+                    }
+                }
+            }
+            // every transaction unapplied: the refresh commit below the two without view state
+            assertTrue(WalUtils.readMatViewState(path.trimTo(tableLen), tableToken, configuration, txnMem, walEventReader, reader, matViewStateReader, 0));
+            assertEquals(42, matViewStateReader.getLastRefreshBaseTxn());
+            // the refresh commit applied, the two above it not: the refresh commit, the newest applied transaction
+            assertTrue(WalUtils.readMatViewState(path.trimTo(tableLen), tableToken, configuration, txnMem, walEventReader, reader, matViewStateReader, 2));
+            assertEquals(42, matViewStateReader.getLastRefreshBaseTxn());
+            // every transaction applied: the state file, at the newest applied transaction, which carries no view state
+            assertTrue(WalUtils.readMatViewState(path.trimTo(tableLen), tableToken, configuration, txnMem, walEventReader, reader, matViewStateReader, 4));
+            assertEquals(7, matViewStateReader.getLastRefreshBaseTxn());
+            // the applied seqTxn unknown: every transaction counts as unapplied
+            assertTrue(WalUtils.readMatViewState(path.trimTo(tableLen), tableToken, configuration, txnMem, walEventReader, reader, matViewStateReader, -1));
+            assertEquals(42, matViewStateReader.getLastRefreshBaseTxn());
+
+            path.trimTo(tableLen).concat(MatViewState.MAT_VIEW_STATE_FILE_NAME);
+            assertTrue(ff.removeQuiet(path.$()));
+            // without the state file, the load goes on below the applied transactions
+            assertTrue(WalUtils.readMatViewState(path.trimTo(tableLen), tableToken, configuration, txnMem, walEventReader, reader, matViewStateReader, 2));
+            assertEquals(42, matViewStateReader.getLastRefreshBaseTxn());
+            // and past applied transactions without view state, to the newest view state event
+            assertTrue(WalUtils.readMatViewState(path.trimTo(tableLen), tableToken, configuration, txnMem, walEventReader, reader, matViewStateReader, 4));
+            assertEquals(42, matViewStateReader.getLastRefreshBaseTxn());
+        } finally {
+            node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, chunkSizeOld);
+        }
+    }
+
+    // A structural transaction carries no WAL event, so the load passes it and takes the state from the newest
+    // transaction with one: the event of the refresh commit of base txn 42, whether the column change above it is
+    // applied or not. _mv.s holds base txn 7, as after an apply of the refresh commit that failed to write it. The
+    // transactions are 1 without view state, 2 the refresh commit and 3 a column added.
+    private static void testReadMatViewStateTakesAppliedEventBelowStructuralTxns(int chunkSize) {
+        int chunkSizeOld = node1.getConfiguration().getDefaultSeqPartTxnCount();
+        node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, chunkSize);
+        final String tableName = "testReadMatViewStateStructural" + (chunkSize > 0 ? "_v2" : "_v1");
+        TableModel model = new TableModel(configuration, tableName, PartitionBy.YEAR)
+                .col("a", ColumnType.BYTE)
+                .col("b", ColumnType.SYMBOL)
+                .timestamp("ts")
+                .wal();
+        final TableToken tableToken = createTable(model);
+
+        try (
+                Path path = new Path();
+                MemoryCMR txnMem = Vm.getCMRInstance();
+                BlockFileReader reader = new BlockFileReader(configuration);
+                WalEventReader walEventReader = new WalEventReader(configuration);
+                BlockFileWriter stateWriter = new BlockFileWriter(configuration.getFilesFacade(), configuration.getCommitMode())
+        ) {
+            final MatViewStateReader matViewStateReader = new MatViewStateReader();
+            path.of(configuration.getDbRoot()).concat(tableToken.getDirName());
+            final int tableLen = path.size();
+            stateWriter.of(path.concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$());
+            MatViewState.append(
+                    Numbers.LONG_NULL,
+                    7,
+                    false,
+                    null,
+                    Numbers.LONG_NULL,
+                    null,
+                    -1,
+                    Long.MIN_VALUE,
+                    Numbers.LONG_NULL,
+                    0,
+                    stateWriter
+            );
+
+            try (WalWriter walWriter = engine.getWalWriter(tableToken)) {
+                TableWriter.Row row = walWriter.newRow(0);
+                row.putByte(0, (byte) 1);
+                row.append();
+                walWriter.commit();
+                row = walWriter.newRow(0);
+                row.putByte(0, (byte) 2);
+                row.append();
+                walWriter.commitMatView(42, 42, 42, 0, 1);
+                addColumn(walWriter, "c", ColumnType.INT);
+            }
+            try (TransactionLogCursor cursor = engine.getTableSequencerAPI().getCursor(tableToken, 2)) {
+                assertTrue(cursor.hasNext());
+                assertEquals(3, cursor.getTxn());
+                assertEquals(TableTransactionLogFile.STRUCTURAL_CHANGE_WAL_ID, cursor.getWalId());
+                assertFalse(cursor.hasNext());
+            }
+
+            // the refresh commit applied, the column added above it not
+            assertTrue(WalUtils.readMatViewState(path.trimTo(tableLen), tableToken, configuration, txnMem, walEventReader, reader, matViewStateReader, 2));
+            assertEquals(42, matViewStateReader.getLastRefreshBaseTxn());
+            // every transaction applied: the refresh commit below the applied column change
+            assertTrue(WalUtils.readMatViewState(path.trimTo(tableLen), tableToken, configuration, txnMem, walEventReader, reader, matViewStateReader, 3));
+            assertEquals(42, matViewStateReader.getLastRefreshBaseTxn());
+            // the applied seqTxn unknown: the column change counts as unapplied, and the refresh commit below it gives
+            // the state
+            assertTrue(WalUtils.readMatViewState(path.trimTo(tableLen), tableToken, configuration, txnMem, walEventReader, reader, matViewStateReader, -1));
+            assertEquals(42, matViewStateReader.getLastRefreshBaseTxn());
+
+            path.trimTo(tableLen).concat(MatViewState.MAT_VIEW_STATE_FILE_NAME);
+            assertTrue(configuration.getFilesFacade().removeQuiet(path.$()));
+            // without the state file, the load goes on below the applied column change, to the refresh commit
+            assertTrue(WalUtils.readMatViewState(path.trimTo(tableLen), tableToken, configuration, txnMem, walEventReader, reader, matViewStateReader, 3));
+            assertEquals(42, matViewStateReader.getLastRefreshBaseTxn());
+        } finally {
+            node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, chunkSizeOld);
+        }
     }
 
     private static void testReadMatViewState(int chunkSize) {
@@ -5177,15 +8164,15 @@ public class WalWriterTest extends AbstractCairoTest {
         }
     }
 
-    private void assertBitmapIndexMaxValue(String tableName, CharSequence partitionName, CharSequence columnName, long expectedMaxValue) {
+    private void assertBitmapIndexMaxValue(String tableName, long expectedMaxRow) {
         try (
                 Path path = new Path().of(configuration.getDbRoot())
                         .concat(engine.verifyTableName(tableName))
-                        .concat(partitionName);
+                        .concat("2022-01-01");
                 MemoryCMR keyMem = Vm.getCMRInstance()
         ) {
             final FilesFacade ff = configuration.getFilesFacade();
-            final LPSZ keyPath = path.concat(columnName).put(".k").$();
+            final LPSZ keyPath = path.concat("sym").put(".k").$();
             keyMem.of(
                     ff,
                     keyPath,
@@ -5197,7 +8184,7 @@ public class WalWriterTest extends AbstractCairoTest {
             );
             assertEquals(
                     "bitmap index max row must be inclusive",
-                    expectedMaxValue,
+                    expectedMaxRow,
                     keyMem.getLong(BITMAP_INDEX_MAX_VALUE_OFFSET)
             );
         }
@@ -5226,6 +8213,13 @@ public class WalWriterTest extends AbstractCairoTest {
         assertNull(symbolMapDiff.nextEntry());
     }
 
+    // Asserts that the EXPLAIN plan for `sql` chooses an index scan on `column`. The "Index forward scan
+    // on: <col>" text is the stable contract across both BITMAP and POSTING index types and over both
+    // native and parquet partitions; the exact plan also embeds the integer symbol key, which is brittle.
+    private void assertIndexScan(String sql, String column) throws Exception {
+        assertQuery(sql).noLeakCheck().assertsPlanContaining("Index forward scan on: " + column);
+    }
+
     private void assertIsDropped(TableTransactionLogFile log, Path path, String dir) {
         log.addEntry(0, 1, 1, 1, 100, 0, 0, 0);
         assertFalse("should not be dropped after normal entry", log.isDropped());
@@ -5240,6 +8234,40 @@ public class WalWriterTest extends AbstractCairoTest {
             assertTrue(cursor.hasNext());
             assertEquals(DROP_TABLE_WAL_ID, cursor.getWalId());
         }
+    }
+
+    // Applied up to the sequencer, not suspended, the rows and the table's min and max as expected (null min and
+    // max: no rows), and no partition without rows.
+    private void assertRebasedTableState(String name, String label, long txn, String min, String max, int rowCount) throws Exception {
+        Assert.assertFalse(label, engine.getTableSequencerAPI().isSuspended(engine.verifyTableName(name)));
+        assertQuery("select writerTxn, sequencerTxn from wal_tables() where name = '" + name + "'")
+                .noLeakCheck()
+                .noRandomAccess()
+                .returns("writerTxn\tsequencerTxn\n" + txn + '\t' + txn + '\n');
+        final String minText = min != null ? min : "";
+        final String maxText = max != null ? max : "";
+        if (min != null) {
+            assertQuery("select table_min_timestamp, table_max_timestamp from tables() where table_name = '" + name + "'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("table_min_timestamp\ttable_max_timestamp\n" + min + '\t' + max + '\n');
+        } else {
+            // No rows: the values of a table that never had any.
+            try (TableReader reader = engine.getReader(engine.verifyTableName(name))) {
+                Assert.assertEquals(label, Long.MAX_VALUE, reader.getMinTimestamp());
+                Assert.assertEquals(label, Long.MIN_VALUE, reader.getMaxTimestamp());
+            }
+        }
+        assertQuery("select min(ts), max(ts), count() from " + name)
+                .noLeakCheck()
+                .expectSize()
+                .noRandomAccess()
+                .returns("min\tmax\tcount\n" + minText + '\t' + maxText + '\t' + rowCount + '\n');
+        assertQuery("select count() from table_partitions('" + name + "') where numRows = 0")
+                .noLeakCheck()
+                .expectSize()
+                .noRandomAccess()
+                .returns("count\n0\n");
     }
 
     private void assertWalFileExist(Path path, TableToken tableName, String walName, int segment, String fileName) {
@@ -5292,6 +8320,15 @@ public class WalWriterTest extends AbstractCairoTest {
         return tableToken;
     }
 
+    private void createSuspendableTable(String table) throws Exception {
+        execute("create table " + table + " (ts timestamp, sym symbol index, sym2 symbol nocache, x int) timestamp(ts) partition by day wal");
+        execute("insert into " + table + " values" +
+                " ('2024-01-01T00:00:00.000000Z', 'A', 'a', 1)," +
+                " ('2024-01-02T00:00:00.000000Z', 'B', 'b', 2)," +
+                " ('2024-01-03T00:00:00.000000Z', 'C', 'c', 3)");
+        drainWalQueue();
+    }
+
     private void generateRow(WalWriter writer, Rnd threadRnd, long timestamp) {
         var row = writer.newRow(timestamp);
         var meta = writer.getMetadata();
@@ -5322,8 +8359,42 @@ public class WalWriterTest extends AbstractCairoTest {
     }
 
     private void testApply1RowCommitManyWriters(long tsStep, int totalRows, int walWriterCount) throws Exception {
+        // The volume arms run under nosync; see the overload's javadoc.
+        testApply1RowCommitManyWriters(tsStep, totalRows, walWriterCount, "nosync");
+    }
+
+    /**
+     * Applies {@code totalRows} single-row commits across {@code walWriterCount} writers.
+     * <p>
+     * The caller passes the commit mode instead of inheriting the suite default: each commit under a
+     * syncing mode costs a device barrier, so a million commits under adaptive or sync exceed the
+     * 20-minute test timeout. The behaviour under test, 1-row commit application, does not depend on the
+     * mode; {@link #apply1RowCommitsAdaptive()} covers the adaptive path at a row count that fits.
+     */
+    private void testApply1RowCommitManyWriters(long tsStep, int totalRows, int walWriterCount, String commitMode) throws Exception {
+        testApplyRowCommits(tsStep, totalRows, walWriterCount, commitMode, 1);
+    }
+
+    /**
+     * As above, but committing every {@code rowsPerCommit} rows; {@link #adaptiveBatchSizeSweep()} varies it.
+     */
+    private void testApplyRowCommits(long tsStep, int totalRows, int walWriterCount, String commitMode, int rowsPerCommit) throws Exception {
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, commitMode);
         setProperty(PropertyKey.CAIRO_MAX_UNCOMMITTED_ROWS, 500_000);
         assertMemoryLeak(() -> {
+            // setProperty takes effect only while the per-test configuration is being built, so a second
+            // call of this helper in one test method silently keeps the first call's mode. The assertion
+            // enforces one commit mode per test method.
+            final int expectedMode = CommitMode.fromString(commitMode);
+            Assert.assertEquals(
+                    "requested commit mode '" + commitMode + "' did not reach the engine (got "
+                            + configuration.getCommitMode() + "). setProperty is honoured only while the"
+                            + " per-test configuration is being built -- use ONE mode per @Test method.",
+                    expectedMode,
+                    configuration.getCommitMode()
+            );
+            // Dropped first because adaptiveBatchSizeSweep calls this helper once per batch size.
+            execute("drop table if exists sm");
             execute("create table sm (id int, ts timestamp, y long, s string, v varchar, m symbol) timestamp(ts) partition by DAY WAL");
             TableToken tableToken = engine.verifyTableName("sm");
 
@@ -5357,7 +8428,9 @@ public class WalWriterTest extends AbstractCairoTest {
                     stringSink.put(i % symbolCount);
                     row.putSym(5, stringSink);
                     row.append();
-                    writer.commit();
+                    if (rowsPerCommit <= 1 || (i + 1) % rowsPerCommit == 0) {
+                        writer.commit();
+                    }
 
                     ts += tsStep;
                 }
@@ -5384,14 +8457,25 @@ public class WalWriterTest extends AbstractCairoTest {
             }
 
             Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tableToken));
-            assertSql(
-                    "count\tmin\tmax\n" +
-                            totalRows + "\t2022-02-24T00:00:00.000000Z\t" + Micros.toUSecString(ts - tsStep) + "\n", "select count(*), min(ts), max(ts) from sm"
-            );
+            assertQuery("select count(*), min(ts), max(ts) from sm")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("count\tmin\tmax\n" +
+                            totalRows + "\t2022-02-24T00:00:00.000000Z\t" + Micros.toUSecString(ts - tsStep) + "\n");
             assertSqlCursors("sm", "select * from sm order by id");
-            assertSql("id\tts\ty\ts\tv\tm\n", "select * from sm WHERE id <> cast(s as int)");
-            assertSql("id\tts\ty\ts\tv\tm\n", "select * from sm WHERE id <> cast(v as int)");
-            assertSql("id\tts\ty\ts\tv\tm\n", "select * from sm WHERE id % " + symbolCount + " <> cast(m as int)");
+            assertQuery("select * from sm WHERE id <> cast(s as int)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("id\tts\ty\ts\tv\tm\n");
+            assertQuery("select * from sm WHERE id <> cast(v as int)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("id\tts\ty\ts\tv\tm\n");
+            assertQuery("select * from sm WHERE id % " + symbolCount + " <> cast(m as int)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("id\tts\ty\ts\tv\tm\n");
 
             Assert.assertTrue(engine.getTableSequencerAPI().getTxnTracker(tableToken).getMemPressureControl().getMaxBlockRowCount() > 1000);
 
@@ -5482,6 +8566,22 @@ public class WalWriterTest extends AbstractCairoTest {
                     "Binary sequences not equals at offset " + i
                             + ". Expected byte: " + expectedByte + ", actual byte: " + actualByte + ".",
                     expectedByte, actualByte
+            );
+        }
+    }
+
+    private static void assertSameSymbolResolution(WalReader a, WalReader b, int col) {
+        final int countB = b.getSymbolCount(col);
+        Assert.assertEquals("symbol count col=" + col, countB, a.getSymbolCount(col));
+        final DirectString va = new DirectString();
+        final DirectString vb = new DirectString();
+        for (int key = 0; key < countB; key++) {
+            final CharSequence sa = a.getSymbolValue(col, key, va);
+            final CharSequence sb = b.getSymbolValue(col, key, vb);
+            Assert.assertEquals(
+                    "value col=" + col + " key=" + key,
+                    sb == null ? null : Chars.toString(sb),
+                    sa == null ? null : Chars.toString(sa)
             );
         }
     }

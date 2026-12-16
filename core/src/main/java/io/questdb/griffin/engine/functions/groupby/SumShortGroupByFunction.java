@@ -117,7 +117,7 @@ public class SumShortGroupByFunction extends LongFunction implements GroupByFunc
 
     @Override
     public int getComputeBatchArgType() {
-        return ColumnType.INT;
+        return ColumnType.SHORT;
     }
 
     @Override
@@ -192,5 +192,10 @@ public class SumShortGroupByFunction extends LongFunction implements GroupByFunc
     @Override
     public boolean supportsParallelism() {
         return UnaryFunction.super.supportsParallelism();
+    }
+
+    @Override
+    public boolean isStateSelfContained() {
+        return true;
     }
 }

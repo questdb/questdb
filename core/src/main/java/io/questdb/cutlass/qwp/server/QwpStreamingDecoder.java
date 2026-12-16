@@ -28,7 +28,7 @@ import io.questdb.cutlass.qwp.protocol.QwpColumnCursor;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.cutlass.qwp.protocol.QwpMessageCursor;
 import io.questdb.cutlass.qwp.protocol.QwpParseException;
-import io.questdb.cutlass.qwp.protocol.QwpSchemaRegistry;
+import io.questdb.cutlass.qwp.protocol.QwpSchemaCache;
 import io.questdb.cutlass.qwp.protocol.QwpTableBlockCursor;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
@@ -50,7 +50,7 @@ import io.questdb.std.QuietCloseable;
  * <p>
  * <b>Usage:</b>
  * <pre>{@code
- * QwpStreamingDecoder decoder = new QwpStreamingDecoder(schemaRegistry);
+ * QwpStreamingDecoder decoder = new QwpStreamingDecoder();
  * try {
  *     QwpMessageCursor message = decoder.decode(address, length);
  *     while (message.hasNextTable()) {
@@ -80,18 +80,22 @@ import io.questdb.std.QuietCloseable;
 public class QwpStreamingDecoder implements QuietCloseable {
 
     private final QwpMessageCursor messageCursor;
-    private final QwpSchemaRegistry schemaRegistry;
 
-    /**
-     * Creates a streaming decoder without a schema registry.
-     */
     public QwpStreamingDecoder() {
-        this(null, QwpConstants.DEFAULT_MAX_ROWS_PER_TABLE);
+        this(QwpConstants.DEFAULT_MAX_ROWS_PER_TABLE);
     }
 
-    public QwpStreamingDecoder(QwpSchemaRegistry schemaRegistry, int maxRowsPerTable) {
-        this.schemaRegistry = schemaRegistry;
-        this.messageCursor = new QwpMessageCursor(maxRowsPerTable);
+    public QwpStreamingDecoder(int maxRowsPerTable) {
+        this(maxRowsPerTable, QwpConstants.MAX_COLUMN_NAME_LENGTH);
+    }
+
+    /**
+     * @param maxRowsPerTable maximum row count accepted in a table block
+     * @param maxNameLength   maximum table and column name length in bytes,
+     *                        normally the server's {@code cairo.max.file.name.length}
+     */
+    public QwpStreamingDecoder(int maxRowsPerTable, int maxNameLength) {
+        this.messageCursor = new QwpMessageCursor(maxRowsPerTable, maxNameLength);
     }
 
     @Override
@@ -115,7 +119,7 @@ public class QwpStreamingDecoder implements QuietCloseable {
     public QwpMessageCursor decode(long messageAddress, int messageLength, ObjList<String> connectionSymbolDict)
             throws QwpParseException {
         messageCursor.clear();
-        messageCursor.of(messageAddress, messageLength, schemaRegistry, connectionSymbolDict);
+        messageCursor.of(messageAddress, messageLength, connectionSymbolDict);
         return messageCursor;
     }
 
@@ -146,10 +150,14 @@ public class QwpStreamingDecoder implements QuietCloseable {
         messageCursor.clear();
     }
 
-    public void resetConnectionState() {
-        reset();
-        if (schemaRegistry != null) {
-            schemaRegistry.clear();
-        }
+    /**
+     * Sets where table blocks keep each table's schema parse; null parses every block.
+     */
+    public void setSchemaCache(QwpSchemaCache schemaCache) {
+        messageCursor.setSchemaCache(schemaCache);
+    }
+
+    void releaseCachedResources() {
+        messageCursor.releaseCachedResources();
     }
 }

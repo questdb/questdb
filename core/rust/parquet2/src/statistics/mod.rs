@@ -23,6 +23,13 @@ pub trait Statistics: Send + Sync + std::fmt::Debug {
     fn physical_type(&self) -> &PhysicalType;
 
     fn null_count(&self) -> Option<i64>;
+
+    /// Whether a `min_value` is present. Lets callers test for the bound without
+    /// the allocation `serialize_statistics` would incur.
+    fn has_min_value(&self) -> bool;
+
+    /// Whether a `max_value` is present.
+    fn has_max_value(&self) -> bool;
 }
 
 impl PartialEq for &dyn Statistics {
@@ -122,10 +129,8 @@ pub fn serialize_statistics(statistics: &dyn Statistics) -> ParquetStatistics {
         PhysicalType::Int96 => {
             primitive::write::<[u32; 3]>(statistics.as_any().downcast_ref().unwrap())
         }
-        PhysicalType::Float => primitive::write::<f32>(statistics.as_any().downcast_ref().unwrap()),
-        PhysicalType::Double => {
-            primitive::write::<f64>(statistics.as_any().downcast_ref().unwrap())
-        }
+        PhysicalType::Float => primitive::write_f32(statistics.as_any().downcast_ref().unwrap()),
+        PhysicalType::Double => primitive::write_f64(statistics.as_any().downcast_ref().unwrap()),
         PhysicalType::ByteArray => binary::write(statistics.as_any().downcast_ref().unwrap()),
         PhysicalType::FixedLenByteArray(_) => {
             fixed_len_binary::write(statistics.as_any().downcast_ref().unwrap())

@@ -30,20 +30,45 @@ import org.junit.Test;
 public class StringDistinctAggSymbolGroupByFunctionFactoryTest extends AbstractCairoTest {
 
     @Test
+    public void testCastOfNonStaticSymbolAggregatesText() throws Exception {
+        // 'a' has two rnd_symbol keys.
+        assertQuery("SELECT string_distinct_agg(rnd_symbol('a', 'a', 'b')::STRING, ',') IN ('a,b', 'b,a') v FROM long_sequence(100)")
+                .noRandomAccess()
+                .expectSize()
+                .returns("""
+                        v
+                        true
+                        """);
+    }
+
+    @Test
+    public void testCastToStringUsesKeyComparison() throws Exception {
+        assertQuery("SELECT string_distinct_agg(s::STRING, ',') v FROM x")
+                .ddl("CREATE TABLE x AS (SELECT (CASE x % 3 WHEN 0 THEN 'b' WHEN 1 THEN 'a' END)::SYMBOL s FROM long_sequence(9))")
+                .noRandomAccess()
+                .expectSize()
+                .withPlanContaining("values: [string_distinct_agg(s,,)]")
+                .returns("""
+                        v
+                        a,b
+                        """);
+    }
+
+    @Test
     public void testConstantNull() throws Exception {
         String expected = """
                 string_distinct_agg
                 
                 """;
-        assertQuery(
-                expected,
-                "select string_distinct_agg(null::symbol, ',') from x",
-                "create table x as (select * from (select timestamp_sequence(0, 100000) ts from long_sequence(5)) timestamp(ts))",
-                null,
-                false,
-                true
-        );
-        assertSql(expected, "select string_agg(distinct null, ',') from x");
+        assertQuery("select string_distinct_agg(null::symbol, ',') from x")
+                .ddl("create table x as (select * from (select timestamp_sequence(0, 100000) ts from long_sequence(5)) timestamp(ts))")
+                .noRandomAccess()
+                .expectSize()
+                .returns(expected);
+        assertQuery("select string_agg(distinct null, ',') from x")
+                .noRandomAccess()
+                .expectSize()
+                .returns(expected);
     }
 
     @Test
@@ -52,15 +77,15 @@ public class StringDistinctAggSymbolGroupByFunctionFactoryTest extends AbstractC
                 string_distinct_agg
                 aaa
                 """;
-        assertQuery(
-                expected,
-                "select string_distinct_agg('aaa'::symbol, ',') from x",
-                "create table x as (select * from (select timestamp_sequence(0, 100000) ts from long_sequence(5)) timestamp(ts))",
-                null,
-                false,
-                true
-        );
-        assertSql(expected, "select string_agg(distinct 'aaa'::symbol, ',') from x");
+        assertQuery("select string_distinct_agg('aaa'::symbol, ',') from x")
+                .ddl("create table x as (select * from (select timestamp_sequence(0, 100000) ts from long_sequence(5)) timestamp(ts))")
+                .noRandomAccess()
+                .expectSize()
+                .returns(expected);
+        assertQuery("select string_agg(distinct 'aaa'::symbol, ',') from x")
+                .noRandomAccess()
+                .expectSize()
+                .returns(expected);
     }
 
     @Test
@@ -74,22 +99,20 @@ public class StringDistinctAggSymbolGroupByFunctionFactoryTest extends AbstractC
                 e\tabc,ccc
                 f\tccc,abc,bbb
                 """;
-        assertQuery(
-                expected,
-                "select a, string_distinct_agg(s, ',') from x order by a",
-                "create table x as (" +
+        assertQuery("select a, string_distinct_agg(s, ',') from x order by a")
+                .ddl("create table x as (" +
                         "select * from (" +
                         "   select " +
                         "       rnd_symbol('a','b','c','d','e','f') a," +
                         "       rnd_symbol('abc', 'aaa', 'bbb', 'ccc') s, " +
                         "       timestamp_sequence(0, 100000) ts " +
                         "   from long_sequence(30)" +
-                        ") timestamp(ts))",
-                null,
-                true,
-                true
-        );
-        assertSql(expected, "select a, string_agg(distinct s, ',') from x group by a order by a");
+                        ") timestamp(ts))")
+                .expectSize()
+                .returns(expected);
+        assertQuery("select a, string_agg(distinct s, ',') from x group by a order by a")
+                .expectSize()
+                .returns(expected);
     }
 
     @Test
@@ -100,22 +123,20 @@ public class StringDistinctAggSymbolGroupByFunctionFactoryTest extends AbstractC
                 b\t
                 c\t
                 """;
-        assertQuery(
-                expected,
-                "select a, string_distinct_agg(s, ',') from x order by a",
-                "create table x as (" +
+        assertQuery("select a, string_distinct_agg(s, ',') from x order by a")
+                .ddl("create table x as (" +
                         "select * from (" +
                         "   select " +
                         "       rnd_symbol('a','b','c') a," +
                         "       null::symbol s, " +
                         "       timestamp_sequence(0, 100000) ts " +
                         "   from long_sequence(5)" +
-                        ") timestamp(ts))",
-                null,
-                true,
-                true
-        );
-        assertSql(expected, "select a, string_agg(distinct s, ',') from x group by a order by a");
+                        ") timestamp(ts))")
+                .expectSize()
+                .returns(expected);
+        assertQuery("select a, string_agg(distinct s, ',') from x group by a order by a")
+                .expectSize()
+                .returns(expected);
     }
 
     @Test
@@ -124,22 +145,22 @@ public class StringDistinctAggSymbolGroupByFunctionFactoryTest extends AbstractC
                 max
                 15
                 """;
-        assertQuery(
-                expected,
-                "select max(length(agg)) from (select a, string_distinct_agg(s, ',') agg from x)",
-                "create table x as (" +
+        assertQuery("select max(length(agg)) from (select a, string_distinct_agg(s, ',') agg from x)")
+                .ddl("create table x as (" +
                         "select * from (" +
                         "   select " +
                         "       rnd_symbol(200,10,10,0) a," +
                         "       rnd_symbol('abc', 'aaa', 'bbb', 'ccc') s, " +
                         "       timestamp_sequence(0, 100000) ts " +
                         "   from long_sequence(1000)" +
-                        ") timestamp(ts))",
-                null,
-                false,
-                true
-        );
-        assertSql(expected, "select max(length(agg)) from (select a, string_agg(distinct s, ',') agg from x)");
+                        ") timestamp(ts))")
+                .noRandomAccess()
+                .expectSize()
+                .returns(expected);
+        assertQuery("select max(length(agg)) from (select a, string_agg(distinct s, ',') agg from x)")
+                .noRandomAccess()
+                .expectSize()
+                .returns(expected);
     }
 
     @Test
@@ -149,22 +170,20 @@ public class StringDistinctAggSymbolGroupByFunctionFactoryTest extends AbstractC
                 \taaa
                 a\taaa
                 """;
-        assertQuery(
-                expected,
-                "select a, string_distinct_agg(s, ',') from x",
-                "create table x as (" +
+        assertQuery("select a, string_distinct_agg(s, ',') from x")
+                .ddl("create table x as (" +
                         "select * from (" +
                         "   select " +
                         "       rnd_symbol(null, 'a') a," +
                         "       rnd_symbol(null, 'aaa') s, " +
                         "       timestamp_sequence(0, 100000) ts " +
                         "   from long_sequence(20)" +
-                        ") timestamp(ts))",
-                null,
-                true,
-                true
-        );
-        assertSql(expected, "select a, string_agg(distinct s, ',') from x group by a order by a");
+                        ") timestamp(ts))")
+                .expectSize()
+                .returns(expected);
+        assertQuery("select a, string_agg(distinct s, ',') from x group by a order by a")
+                .expectSize()
+                .returns(expected);
     }
 
     @Test
@@ -173,15 +192,27 @@ public class StringDistinctAggSymbolGroupByFunctionFactoryTest extends AbstractC
                 string_distinct_agg
                 abc,bbb,aaa,ccc
                 """;
-        assertQuery(
-                expected,
-                "select string_distinct_agg(s, ',') from x",
-                "create table x as (select * from (select rnd_symbol('abc', 'aaa', 'bbb', 'ccc') s, timestamp_sequence(0, 100000) ts from long_sequence(5)) timestamp(ts))",
-                null,
-                false,
-                true
-        );
-        assertSql(expected, "select string_agg(distinct s, ',') from x");
+        assertQuery("select string_distinct_agg(s, ',') from x")
+                .ddl("create table x as (select * from (select rnd_symbol('abc', 'aaa', 'bbb', 'ccc') s, timestamp_sequence(0, 100000) ts from long_sequence(5)) timestamp(ts))")
+                .noRandomAccess()
+                .expectSize()
+                .returns(expected);
+        assertQuery("select string_agg(distinct s, ',') from x")
+                .noRandomAccess()
+                .expectSize()
+                .returns(expected);
+    }
+
+    @Test
+    public void testNoArguments() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (s SYMBOL)");
+            assertException(
+                    "SELECT string_distinct_agg() FROM x",
+                    7,
+                    "function `string_distinct_agg` requires arguments"
+            );
+        });
     }
 
     @Test
@@ -197,30 +228,20 @@ public class StringDistinctAggSymbolGroupByFunctionFactoryTest extends AbstractC
                 abc
                 """;
 
-        assertQuery(
-                expected,
-                "select string_distinct_agg(s, ',') from x",
-                ddl,
-                null,
-                ddl2,
-                expected2,
-                false,
-                true,
-                false
-        );
+        assertQuery("select string_distinct_agg(s, ',') from x")
+                .ddl(ddl)
+                .mutateWith(ddl2)
+                .noRandomAccess()
+                .expectSize()
+                .returns(expected, expected2);
 
         execute("drop table x");
 
-        assertQuery(
-                expected,
-                "select string_agg(distinct s, ',') from x",
-                ddl,
-                null,
-                ddl2,
-                expected2,
-                false,
-                true,
-                false
-        );
+        assertQuery("select string_agg(distinct s, ',') from x")
+                .ddl(ddl)
+                .mutateWith(ddl2)
+                .noRandomAccess()
+                .expectSize()
+                .returns(expected, expected2);
     }
 }

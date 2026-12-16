@@ -634,8 +634,203 @@ Java_io_questdb_std_Vect_oooMergeCopyArrayColumn(JNIEnv *env, jclass cl,
     });
 }
 
-// 1 oooMergeCopyStrColumnWithTop removed and now executed as Merge Copy without Top
-// 2 oooMergeCopyBinColumnWithTop removed and now executed as Merge Copy without Top
+// Column-top aware merge family. `src_data_top` is the data-side column top in ROWS: a data-side
+// merge row below it has no entry in the column file and is emitted as the type's NULL, so the
+// caller no longer has to materialize a nulls+data image into scratch space first. `src_data_fix`
+// / `src_data_var` are UNBIASED (the file's first stored row is logical row `src_data_top`).
+// Deliberately scalar - see ooo_dispatch.h.
+JNIEXPORT void JNICALL
+Java_io_questdb_std_Vect_oooMergeCopyStrColumnWithTop(JNIEnv *env, jclass cl,
+                                                      jlong merge_index,
+                                                      jlong merge_index_size,
+                                                      jlong src_data_top,
+                                                      jlong src_data_fix,
+                                                      jlong src_data_var,
+                                                      jlong src_ooo_fix,
+                                                      jlong src_ooo_var,
+                                                      jlong dst_fix,
+                                                      jlong dst_var,
+                                                      jlong dst_var_offset) {
+    merge_copy_var_column_top_vanilla<int32_t>(
+            reinterpret_cast<index_t *>(merge_index),
+            __JLONG_REINTERPRET_CAST__(int64_t, merge_index_size),
+            reinterpret_cast<int64_t *>(src_data_fix),
+            reinterpret_cast<char *>(src_data_var),
+            reinterpret_cast<int64_t *>(src_ooo_fix),
+            reinterpret_cast<char *>(src_ooo_var),
+            reinterpret_cast<int64_t *>(dst_fix),
+            reinterpret_cast<char *>(dst_var),
+            __JLONG_REINTERPRET_CAST__(int64_t, dst_var_offset),
+            2,
+            __JLONG_REINTERPRET_CAST__(int64_t, src_data_top)
+    );
+}
+
+JNIEXPORT void JNICALL
+Java_io_questdb_std_Vect_oooMergeCopyBinColumnWithTop(JNIEnv *env, jclass cl,
+                                                      jlong merge_index,
+                                                      jlong merge_index_size,
+                                                      jlong src_data_top,
+                                                      jlong src_data_fix,
+                                                      jlong src_data_var,
+                                                      jlong src_ooo_fix,
+                                                      jlong src_ooo_var,
+                                                      jlong dst_fix,
+                                                      jlong dst_var,
+                                                      jlong dst_var_offset) {
+    merge_copy_var_column_top_vanilla<int64_t>(
+            reinterpret_cast<index_t *>(merge_index),
+            __JLONG_REINTERPRET_CAST__(int64_t, merge_index_size),
+            reinterpret_cast<int64_t *>(src_data_fix),
+            reinterpret_cast<char *>(src_data_var),
+            reinterpret_cast<int64_t *>(src_ooo_fix),
+            reinterpret_cast<char *>(src_ooo_var),
+            reinterpret_cast<int64_t *>(dst_fix),
+            reinterpret_cast<char *>(dst_var),
+            __JLONG_REINTERPRET_CAST__(int64_t, dst_var_offset),
+            1,
+            __JLONG_REINTERPRET_CAST__(int64_t, src_data_top)
+    );
+}
+
+JNIEXPORT void JNICALL
+Java_io_questdb_std_Vect_oooMergeCopyVarcharColumnWithTop(JNIEnv *env, jclass cl,
+                                                          jlong merge_index,
+                                                          jlong merge_index_size,
+                                                          jlong src_data_top,
+                                                          jlong src_data_fix,
+                                                          jlong src_data_var,
+                                                          jlong src_ooo_fix,
+                                                          jlong src_ooo_var,
+                                                          jlong dst_fix,
+                                                          jlong dst_var,
+                                                          jlong dst_var_offset) {
+    merge_copy_varchar_column_top_vanilla(
+            reinterpret_cast<index_t *>(merge_index),
+            __JLONG_REINTERPRET_CAST__(int64_t, merge_index_size),
+            reinterpret_cast<int64_t *>(src_data_fix),
+            reinterpret_cast<char *>(src_data_var),
+            reinterpret_cast<int64_t *>(src_ooo_fix),
+            reinterpret_cast<char *>(src_ooo_var),
+            reinterpret_cast<int64_t *>(dst_fix),
+            reinterpret_cast<char *>(dst_var),
+            __JLONG_REINTERPRET_CAST__(int64_t, dst_var_offset),
+            __JLONG_REINTERPRET_CAST__(int64_t, src_data_top)
+    );
+}
+
+JNIEXPORT void JNICALL
+Java_io_questdb_std_Vect_oooMergeCopyArrayColumnWithTop(JNIEnv *env, jclass cl,
+                                                        jlong merge_index,
+                                                        jlong merge_index_size,
+                                                        jlong src_data_top,
+                                                        jlong src_data_fix,
+                                                        jlong src_data_var,
+                                                        jlong src_ooo_fix,
+                                                        jlong src_ooo_var,
+                                                        jlong dst_fix,
+                                                        jlong dst_var,
+                                                        jlong dst_var_offset) {
+    merge_copy_array_column_top_vanilla(
+            reinterpret_cast<index_t *>(merge_index),
+            __JLONG_REINTERPRET_CAST__(int64_t, merge_index_size),
+            reinterpret_cast<int64_t *>(src_data_fix),
+            reinterpret_cast<char *>(src_data_var),
+            reinterpret_cast<int64_t *>(src_ooo_fix),
+            reinterpret_cast<char *>(src_ooo_var),
+            reinterpret_cast<int64_t *>(dst_fix),
+            reinterpret_cast<char *>(dst_var),
+            __JLONG_REINTERPRET_CAST__(int64_t, dst_var_offset),
+            __JLONG_REINTERPRET_CAST__(int64_t, src_data_top)
+    );
+}
+
+// Fixed-width column-top aware merges. `null_value` points at one element of the column's width
+// holding that type's NULL bit pattern, so one template covers every fixed type.
+JNIEXPORT void JNICALL
+Java_io_questdb_std_Vect_mergeShuffle8BitWithTop(JNIEnv *env, jclass cl, jlong src1, jlong src2, jlong dest,
+                                                 jlong index, jlong count, jlong srcDataTop, jlong pNullValue) {
+    merge_shuffle_top_vanilla<int8_t>(
+            reinterpret_cast<int8_t *>(src1),
+            reinterpret_cast<int8_t *>(src2),
+            reinterpret_cast<int8_t *>(dest),
+            reinterpret_cast<index_t *>(index),
+            __JLONG_REINTERPRET_CAST__(int64_t, count),
+            __JLONG_REINTERPRET_CAST__(int64_t, srcDataTop),
+            reinterpret_cast<int8_t *>(pNullValue)
+    );
+}
+
+JNIEXPORT void JNICALL
+Java_io_questdb_std_Vect_mergeShuffle16BitWithTop(JNIEnv *env, jclass cl, jlong src1, jlong src2, jlong dest,
+                                                  jlong index, jlong count, jlong srcDataTop, jlong pNullValue) {
+    merge_shuffle_top_vanilla<int16_t>(
+            reinterpret_cast<int16_t *>(src1),
+            reinterpret_cast<int16_t *>(src2),
+            reinterpret_cast<int16_t *>(dest),
+            reinterpret_cast<index_t *>(index),
+            __JLONG_REINTERPRET_CAST__(int64_t, count),
+            __JLONG_REINTERPRET_CAST__(int64_t, srcDataTop),
+            reinterpret_cast<int16_t *>(pNullValue)
+    );
+}
+
+JNIEXPORT void JNICALL
+Java_io_questdb_std_Vect_mergeShuffle32BitWithTop(JNIEnv *env, jclass cl, jlong src1, jlong src2, jlong dest,
+                                                  jlong index, jlong count, jlong srcDataTop, jlong pNullValue) {
+    merge_shuffle_top_vanilla<int32_t>(
+            reinterpret_cast<int32_t *>(src1),
+            reinterpret_cast<int32_t *>(src2),
+            reinterpret_cast<int32_t *>(dest),
+            reinterpret_cast<index_t *>(index),
+            __JLONG_REINTERPRET_CAST__(int64_t, count),
+            __JLONG_REINTERPRET_CAST__(int64_t, srcDataTop),
+            reinterpret_cast<int32_t *>(pNullValue)
+    );
+}
+
+JNIEXPORT void JNICALL
+Java_io_questdb_std_Vect_mergeShuffle64BitWithTop(JNIEnv *env, jclass cl, jlong src1, jlong src2, jlong dest,
+                                                  jlong index, jlong count, jlong srcDataTop, jlong pNullValue) {
+    merge_shuffle_top_vanilla<int64_t>(
+            reinterpret_cast<int64_t *>(src1),
+            reinterpret_cast<int64_t *>(src2),
+            reinterpret_cast<int64_t *>(dest),
+            reinterpret_cast<index_t *>(index),
+            __JLONG_REINTERPRET_CAST__(int64_t, count),
+            __JLONG_REINTERPRET_CAST__(int64_t, srcDataTop),
+            reinterpret_cast<int64_t *>(pNullValue)
+    );
+}
+
+JNIEXPORT void JNICALL
+Java_io_questdb_std_Vect_mergeShuffle128BitWithTop(JNIEnv *env, jclass cl, jlong src1, jlong src2, jlong dest,
+                                                   jlong index, jlong count, jlong srcDataTop, jlong pNullValue) {
+    merge_shuffle_top_vanilla<__int128>(
+            reinterpret_cast<__int128 *>(src1),
+            reinterpret_cast<__int128 *>(src2),
+            reinterpret_cast<__int128 *>(dest),
+            reinterpret_cast<index_t *>(index),
+            __JLONG_REINTERPRET_CAST__(int64_t, count),
+            __JLONG_REINTERPRET_CAST__(int64_t, srcDataTop),
+            reinterpret_cast<__int128 *>(pNullValue)
+    );
+}
+
+JNIEXPORT void JNICALL
+Java_io_questdb_std_Vect_mergeShuffle256BitWithTop(JNIEnv *env, jclass cl, jlong src1, jlong src2, jlong dest,
+                                                   jlong index, jlong count, jlong srcDataTop, jlong pNullValue) {
+    merge_shuffle_top_vanilla<long_256bit>(
+            reinterpret_cast<long_256bit *>(src1),
+            reinterpret_cast<long_256bit *>(src2),
+            reinterpret_cast<long_256bit *>(dest),
+            reinterpret_cast<index_t *>(index),
+            __JLONG_REINTERPRET_CAST__(int64_t, count),
+            __JLONG_REINTERPRET_CAST__(int64_t, srcDataTop),
+            reinterpret_cast<long_256bit *>(pNullValue)
+    );
+}
+
 
 DECLARE_DISPATCHER(merge_copy_var_column_int64);
 JNIEXPORT void JNICALL
@@ -1308,6 +1503,33 @@ struct encoded_5x {
     }
 };
 
+// Variable-length key entry. k1/k2 hold the first 16 bytes of the
+// normalized key (byteswapped for uint64_t comparison); the full key
+// lives in a separate heap. The key field arrives from Java as a heap
+// offset and is rebased to an absolute pointer before sorting. Keys
+// of up to 16 bytes have no heap copy and are never dereferenced.
+struct encoded_var {
+    uint64_t k1;
+    uint64_t k2;
+    uint64_t len;
+    uint64_t key;
+    uint64_t rowId;
+
+    bool operator<(const encoded_var &other) const {
+        if (k1 != other.k1) return k1 < other.k1;
+        if (k2 != other.k2) return k2 < other.k2;
+        const uint64_t minLen = len < other.len ? len : other.len;
+        if (minLen > 16) {
+            int c = memcmp(reinterpret_cast<const void *>(key + 16),
+                           reinterpret_cast<const void *>(other.key + 16),
+                           minLen - 16);
+            if (c != 0) return c < 0;
+        }
+        if (len != other.len) return len < other.len;
+        return rowId < other.rowId;
+    }
+};
+
 // Maps ENTRY_LONGS to the corresponding encoded entry type.
 template <int ENTRY_LONGS>
 struct entry_traits;
@@ -1347,6 +1569,40 @@ struct encoded_less {
     bool operator()(const encoded_5x &a, const encoded_5x &b) const {
         return a < b;
     }
+    bool operator()(const encoded_var &a, const encoded_var &b) const {
+        return a < b;
+    }
+};
+
+// Entries in a partition that exhausted both prefix words are known to tie
+// on k1/k2; compare the heap tails directly.
+struct encoded_tail_less {
+    bool operator()(const encoded_var &a, const encoded_var &b) const {
+        const uint64_t minLen = a.len < b.len ? a.len : b.len;
+        if (minLen > 16) {
+            int c = memcmp(reinterpret_cast<const void *>(a.key + 16),
+                           reinterpret_cast<const void *>(b.key + 16),
+                           minLen - 16);
+            if (c != 0) return c < 0;
+        }
+        if (a.len != b.len) return a.len < b.len;
+        return a.rowId < b.rowId;
+    }
+};
+
+// Fixed entries radix over every word including rowId; once all bytes are
+// consumed a partition is fully tied. Variable entries radix only the two
+// prefix words, and partitions that exhaust them are finished by pdqsort,
+// whose comparator continues into the key heap.
+template <typename T>
+struct encoded_radix_traits {
+    static constexpr int max_word_index = static_cast<int>(sizeof(T) / sizeof(uint64_t)) - 1;
+    static constexpr bool has_tail = false;
+};
+template <>
+struct encoded_radix_traits<encoded_var> {
+    static constexpr int max_word_index = 1;
+    static constexpr bool has_tail = true;
 };
 
 // MSD (Most Significant Digit) radix sort across multiple key words.
@@ -1395,14 +1651,18 @@ void msd_radix_byte(T *arr, int64_t count, int shift, int wordIndex,
         }
 
         // Single bucket: advance to next byte/word iteratively.
-        // When all words are exhausted, elements are byte-identical
-        // and no sorting is needed.
+        // When all radixable words are exhausted, fixed entries are
+        // byte-identical; variable entries fall through to pdqsort, which
+        // compares the key tails in the heap.
         if (shift > 0) {
             shift -= 8;
         } else if (wordIndex < maxWordIndex) {
             shift = 56;
             wordIndex++;
         } else {
+            if constexpr (encoded_radix_traits<T>::has_tail) {
+                pdqsort(arr, arr + count, encoded_tail_less{});
+            }
             return;
         }
     }
@@ -1448,6 +1708,8 @@ void msd_radix_byte(T *arr, int64_t count, int shift, int wordIndex,
                 // Current word fully partitioned; advance to the next key word
                 msd_radix_byte<T>(arr + sum, counts[v], 56, wordIndex + 1,
                                   maxWordIndex);
+            } else if constexpr (encoded_radix_traits<T>::has_tail) {
+                pdqsort(arr + sum, arr + sum + counts[v], encoded_tail_less{});
             }
         }
         sum += counts[v];
@@ -1462,8 +1724,7 @@ void msd_radix_byte(T *arr, int64_t count, int shift, int wordIndex,
 // cairo.sql.sort.encoded.parallel.threshold (default: 1,024,000).
 template <typename T>
 void ska_sort_entries(T *arr, int64_t count, int64_t parallelThreshold) {
-    constexpr int ENTRY_LONGS = static_cast<int>(sizeof(T) / sizeof(uint64_t));
-    constexpr int maxWordIndex = ENTRY_LONGS - 1;
+    constexpr int maxWordIndex = encoded_radix_traits<T>::max_word_index;
 
     if (count < parallelThreshold) {
         msd_radix_byte<T>(arr, count, 56, 0, maxWordIndex);
@@ -1498,7 +1759,10 @@ void ska_sort_entries(T *arr, int64_t count, int64_t parallelThreshold) {
             shift = 56;
             wordIndex++;
         } else {
-            return; // all bytes identical, nothing to sort
+            if constexpr (encoded_radix_traits<T>::has_tail) {
+                pdqsort(arr, arr + count, encoded_tail_less{});
+            }
+            return; // all radixable bytes identical
         }
         memset(counts, 0, sizeof(counts));
         for (int64_t i = 0; i < count; i++) {
@@ -1531,14 +1795,17 @@ void ska_sort_entries(T *arr, int64_t count, int64_t parallelThreshold) {
     }
 
     // Compute next shift/wordIndex for recursive sorts
-    int nextShift;
-    int nextWordIndex;
+    int nextShift = 0;
+    int nextWordIndex = 0;
+    bool hasNextByte = true;
     if (shift > 0) {
         nextShift = shift - 8;
         nextWordIndex = wordIndex;
     } else if (wordIndex < maxWordIndex) {
         nextShift = 56;
         nextWordIndex = wordIndex + 1;
+    } else if constexpr (encoded_radix_traits<T>::has_tail) {
+        hasNextByte = false;
     } else {
         return; // last byte was the final one
     }
@@ -1568,8 +1835,12 @@ void ska_sort_entries(T *arr, int64_t count, int64_t parallelThreshold) {
     if (numThreads < 2) {
         // Single bucket or single core: sort sequentially
         for (int i = 0; i < numWork; i++) {
-            msd_radix_byte<T>(work[i].ptr, work[i].count,
-                              nextShift, nextWordIndex, maxWordIndex);
+            if (hasNextByte) {
+                msd_radix_byte<T>(work[i].ptr, work[i].count,
+                                  nextShift, nextWordIndex, maxWordIndex);
+            } else if constexpr (encoded_radix_traits<T>::has_tail) {
+                pdqsort(work[i].ptr, work[i].ptr + work[i].count, encoded_tail_less{});
+            }
         }
         return;
     }
@@ -1581,12 +1852,66 @@ void ska_sort_entries(T *arr, int64_t count, int64_t parallelThreshold) {
             for (;;) {
                 int idx = nextIdx.fetch_add(1, std::memory_order_relaxed);
                 if (idx >= numWork) break;
-                msd_radix_byte<T>(work[idx].ptr, work[idx].count,
-                                  nextShift, nextWordIndex, maxWordIndex);
+                if (hasNextByte) {
+                    msd_radix_byte<T>(work[idx].ptr, work[idx].count,
+                                      nextShift, nextWordIndex, maxWordIndex);
+                } else if constexpr (encoded_radix_traits<T>::has_tail) {
+                    pdqsort(work[idx].ptr, work[idx].ptr + work[idx].count, encoded_tail_less{});
+                }
             }
         });
     }
     for (int t = 0; t < numThreads; t++) threads[t].join();
+}
+
+// Merges the adjacent sorted runs [first, mid) and [mid, last), moving the
+// shorter run to scratch, which must hold it. Like TimSort, it leaves the
+// entries that are already in place alone and rotates runs that do not
+// interleave.
+template <typename T>
+void merge_runs(T *first, T *mid, T *last, T *scratch) {
+    encoded_less cmp;
+    first = std::upper_bound(first, mid, *mid, cmp);
+    last = std::lower_bound(mid, last, *(mid - 1), cmp);
+    if (first == mid || mid == last) {
+        return;
+    }
+    if (cmp(*(last - 1), *first)) {
+        if (mid - first <= last - mid) {
+            const int64_t n = mid - first;
+            __MEMCPY(scratch, first, n * sizeof(T));
+            __MEMMOVE(first, mid, (last - mid) * sizeof(T));
+            __MEMCPY(last - n, scratch, n * sizeof(T));
+        } else {
+            const int64_t n = last - mid;
+            __MEMCPY(scratch, mid, n * sizeof(T));
+            __MEMMOVE(first + n, first, (mid - first) * sizeof(T));
+            __MEMCPY(first, scratch, n * sizeof(T));
+        }
+        return;
+    }
+    if (mid - first <= last - mid) {
+        const int64_t n = mid - first;
+        __MEMCPY(scratch, first, n * sizeof(T));
+        T *a = scratch;
+        T *const aEnd = scratch + n;
+        T *b = mid;
+        T *out = first;
+        while (a < aEnd && b < last) {
+            *out++ = cmp(*b, *a) ? *b++ : *a++;
+        }
+        __MEMCPY(out, a, (aEnd - a) * sizeof(T));
+    } else {
+        const int64_t n = last - mid;
+        __MEMCPY(scratch, mid, n * sizeof(T));
+        T *a = mid;
+        T *b = scratch + n;
+        T *out = last;
+        while (a > first && b > scratch) {
+            *--out = cmp(*(b - 1), *(a - 1)) ? *--a : *--b;
+        }
+        __MEMCPY(first, scratch, (b - scratch) * sizeof(T));
+    }
 }
 
 // vergesort_entries: adaptive sort with jump-sampling run detection.
@@ -1595,10 +1920,12 @@ void ska_sort_entries(T *arr, int64_t count, int64_t parallelThreshold) {
 // 2. Probes for natural runs by jumping unstable_limit positions at a time,
 //    then extending outward from the sample point. Random data triggers
 //    only ~log2(n) probes instead of scanning every element.
+// 3. Merges the runs pairwise through scratch, or radix sorts the whole
+//    array when scratch cannot hold the shorter run of a pair.
 //
 // O(n) for already-sorted data, O(n log n) for random data.
 template <typename T>
-void vergesort_entries(T *arr, int64_t count, int64_t parallelThreshold) {
+void vergesort_entries(T *arr, int64_t count, int64_t parallelThreshold, T *scratch, int64_t scratchCount) {
     if (count < 128) {
         ska_sort_entries<T>(arr, count, parallelThreshold);
         return;
@@ -1684,45 +2011,76 @@ void vergesort_entries(T *arr, int64_t count, int64_t parallelThreshold) {
     }
     bounds[numBounds++] = count;
 
-    if (numBounds <= 2) return;
-
-    // Multiple sorted runs detected. Fall back to radix sort on the
-    // entire array instead of std::inplace_merge, which may heap-allocate.
-    ska_sort_entries<T>(arr, count, parallelThreshold);
+    while (numBounds > 2) {
+        int kept = 0;
+        int i = 0;
+        for (; i + 2 < numBounds; i += 2) {
+            const int64_t left = bounds[i + 1] - bounds[i];
+            const int64_t right = bounds[i + 2] - bounds[i + 1];
+            if ((left < right ? left : right) > scratchCount) {
+                ska_sort_entries<T>(arr, count, parallelThreshold);
+                return;
+            }
+            merge_runs<T>(arr + bounds[i], arr + bounds[i + 1], arr + bounds[i + 2], scratch);
+            bounds[kept++] = bounds[i];
+        }
+        for (; i < numBounds; i++) {
+            bounds[kept++] = bounds[i];
+        }
+        numBounds = kept;
+    }
 }
 
 template <int ENTRY_LONGS>
-void sort_encoded_impl(uint8_t *addr, int64_t count, int64_t parallelThreshold) {
+void sort_encoded_impl(uint8_t *addr, int64_t count, int64_t parallelThreshold, uint8_t *scratch, int64_t scratchSize) {
     if (count <= 1) return;
 
     using T = typename entry_traits<ENTRY_LONGS>::type;
-    vergesort_entries<T>(reinterpret_cast<T *>(addr), count, parallelThreshold);
+    vergesort_entries<T>(reinterpret_cast<T *>(addr), count, parallelThreshold,
+                         reinterpret_cast<T *>(scratch), scratchSize / static_cast<int64_t>(sizeof(T)));
 }
 
 extern "C" {
 
 JNIEXPORT void JNICALL Java_io_questdb_std_Vect_sortEncodedEntries(
     JNIEnv *env, jclass cl, jlong addr, jlong count, jint keyLongs,
-    jlong parallelThreshold) {
+    jlong parallelThreshold, jlong scratchAddr, jlong scratchSize) {
     auto *base = reinterpret_cast<uint8_t *>(addr);
+    auto *scratch = reinterpret_cast<uint8_t *>(scratchAddr);
 
     switch (keyLongs) {
         case 1:
-            sort_encoded_impl<2>(base, count, parallelThreshold);
+            sort_encoded_impl<2>(base, count, parallelThreshold, scratch, scratchSize);
             break;
         case 2:
-            sort_encoded_impl<3>(base, count, parallelThreshold);
+            sort_encoded_impl<3>(base, count, parallelThreshold, scratch, scratchSize);
             break;
         case 3:
-            sort_encoded_impl<4>(base, count, parallelThreshold);
+            sort_encoded_impl<4>(base, count, parallelThreshold, scratch, scratchSize);
             break;
         case 4:
-            sort_encoded_impl<5>(base, count, parallelThreshold);
+            sort_encoded_impl<5>(base, count, parallelThreshold, scratch, scratchSize);
             break;
         default:
             assert(false && "unsupported keyLongs");
             break;  // Java side validates keyLongs
     }
+}
+
+JNIEXPORT void JNICALL Java_io_questdb_std_Vect_sortEncodedVarEntries(
+    JNIEnv *env, jclass cl, jlong addr, jlong count, jlong heapAddr,
+    jlong parallelThreshold, jlong scratchAddr, jlong scratchSize) {
+    if (count <= 1) {
+        return;
+    }
+    auto *entries = reinterpret_cast<encoded_var *>(addr);
+    if (heapAddr != 0) {
+        for (int64_t i = 0; i < count; i++) {
+            entries[i].key += static_cast<uint64_t>(heapAddr);
+        }
+    }
+    vergesort_entries<encoded_var>(entries, count, parallelThreshold, reinterpret_cast<encoded_var *>(scratchAddr),
+                                   scratchSize / static_cast<int64_t>(sizeof(encoded_var)));
 }
 
 JNIEXPORT void JNICALL
@@ -1940,7 +2298,6 @@ Java_io_questdb_std_Vect_mergeShuffle256Bit(JNIEnv *env, jclass cl, jlong src1, 
     });
 }
 
-// Methods 13-16 were mergeShuffleWithTop(s) and replaced with calls to simple mergeShuffle(s)
 
 DECLARE_DISPATCHER(flatten_index);
 JNIEXPORT void JNICALL
@@ -2290,7 +2647,7 @@ Java_io_questdb_std_Vect_sortVarcharColumn(JNIEnv *env, jclass cl, jlong mergedT
         const int64_t flags = a1 & 0x0f;
         if ((flags & 5) == 0) {
             // not inlined and not null
-            const int64_t size = ((a1 >> 4) & 0xffffff);
+            const int64_t size = ((a1 >> 4) & VARCHAR_DATA_LENGTH_MASK);
             platform_memcpy(reinterpret_cast<void *>(tgt_data + offset),
                             reinterpret_cast<const void *>(src_data + (a2 >> 16)),
                             size);

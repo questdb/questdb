@@ -117,10 +117,13 @@ public class RegexpReplaceVarcharFunctionFactory extends RegexpReplaceStrFunctio
         if (!pattern.isRuntimeConstant() && !replacement.isRuntimeConstant()) {
             final CharSequence patternStr = pattern.getStrA(null);
             if (patternStr == null) {
+                // FunctionParser drops the arguments once the factory returns, so close them here
+                Misc.freeObjList(args);
                 return VarcharConstant.NULL;
             }
             CharSequence replacementStr = replacement.getStrA(null);
             if (replacementStr == null) {
+                Misc.freeObjList(args);
                 return VarcharConstant.NULL;
             }
             // Optimize for patterns like "^https?://(?:www\.)?([^/]+)/.*$" and replacements like "$1".
@@ -133,6 +136,7 @@ public class RegexpReplaceVarcharFunctionFactory extends RegexpReplaceStrFunctio
             ) {
                 final Matcher matcher = RegexUtils.createMatcher(pattern, patternPos);
                 if (matcher == null) {
+                    Misc.freeObjList(args);
                     return VarcharConstant.NULL;
                 }
                 try {
@@ -140,11 +144,12 @@ public class RegexpReplaceVarcharFunctionFactory extends RegexpReplaceStrFunctio
                     if (group > matcher.groupCount()) {
                         throw SqlException.$(replacementPos, "no group ").put(group);
                     }
-                    if (canSkipUtf8Decoding(patternStr)) {
-                        return new SingleGroupAsciiFunc(value, matcher, Chars.toString(replacementStr), group, position);
-                    } else {
-                        return new SingleGroupFunc(value, matcher, Chars.toString(replacementStr), group, position);
-                    }
+                    final Function result = canSkipUtf8Decoding(patternStr)
+                            ? new SingleGroupAsciiFunc(value, matcher, Chars.toString(replacementStr), group, position)
+                            : new SingleGroupFunc(value, matcher, Chars.toString(replacementStr), group, position);
+                    Misc.free(pattern);
+                    Misc.free(replacement);
+                    return result;
                 } catch (NumericException ignore) {
                 }
             }

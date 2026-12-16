@@ -31,6 +31,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.DoubleConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 import static io.questdb.griffin.engine.functions.groupby.ApproxPercentileDoubleGroupByFunctionFactory.checkAndReturnPrecision;
@@ -61,6 +62,7 @@ public class ApproxMedianDoubleGroupByFunctionFactory implements FunctionFactory
         final int precisionPosition = argPositions.getQuick(1);
 
         final int precision = checkAndReturnPrecision(precisionFunc, precisionPosition);
+        Misc.free(precisionFunc);
 
         if (precision > 2) {
             return new ApproxPercentileDoublePackedGroupByFunction(exprFunc, percentileFunc, precision, position);

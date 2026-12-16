@@ -58,6 +58,7 @@ public class LowerCaseUtf8SequenceObjHashMap<V> extends AbstractLowerCaseUtf8Seq
     public final void clear() {
         super.clear();
         list.clear();
+        Arrays.fill(values, null);
     }
 
     public V get(Utf8Sequence key) {
@@ -113,6 +114,18 @@ public class LowerCaseUtf8SequenceObjHashMap<V> extends AbstractLowerCaseUtf8Seq
             Utf8Sequence key = keys[-index - 1];
             super.removeAt(index);
             list.remove(key);
+        }
+    }
+
+    public void removeAtQuick(int keyIndex, int listIndex) {
+        assert keyIndex < 0 : "removeAtQuick expects a present key (negative keyIndex)";
+        if (keyIndex < 0) {
+            assert list.getQuick(listIndex) == keys[-keyIndex - 1];
+            super.removeAt(keyIndex);
+            Utf8Sequence lastKey = list.popLast();
+            if (listIndex < list.size()) {
+                list.setQuick(listIndex, lastKey);
+            }
         }
     }
 

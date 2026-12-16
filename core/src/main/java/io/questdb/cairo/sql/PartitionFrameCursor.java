@@ -25,6 +25,7 @@
 package io.questdb.cairo.sql;
 
 import io.questdb.cairo.TableReader;
+import io.questdb.std.LongList;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
@@ -37,12 +38,57 @@ public interface PartitionFrameCursor extends QuietCloseable, SymbolTableSource 
     default void calculateSize(RecordCursor.Counter counter) {
     }
 
+    default void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, RecordCursor.Counter counter) {
+        calculateSize(counter);
+    }
+
     /**
      * Returns the table reader. The same TableReader is available on each partition frame.
      *
      * @return the table reader
      */
     TableReader getTableReader();
+
+    /**
+     * An upper bound on the number of partition frames this cursor can produce, when one is
+     * cheap to derive from metadata the cursor has already resolved, or -1 when unknown. An
+     * implementation that answers must never under-count: the walk may produce fewer frames
+     * than the bound (it skips intersections that hold no rows) but never more. Callers may
+     * therefore use the bound to reject frame-proportional work eagerly, but not to size
+     * anything exactly.
+     */
+    default long getFrameCountUpperBound() {
+        return -1;
+    }
+
+    /**
+     * The designated-timestamp intervals this cursor confines its frames to, or null when
+     * it applies no interval filter or cannot describe the one it applies. Flat (lo, hi)
+     * pairs in the timestamp column's own units, CLOSED at both ends, ascending and
+     * disjoint; an EMPTY list means the filter admits nothing, which is distinct from the
+     * null "no filter" answer.
+     * <p>
+     * A caller may only rely on this together with {@link #hasIntervalFilter()}: a non-null
+     * list means the cursor's rows are exactly the table rows whose timestamp falls in one
+     * of these intervals, so a caller holding rows of its own can apply the same filter to
+     * them and stay row-for-row consistent with the scan.
+     * <p>
+     * The list belongs to the cursor and is not a copy: an implementation may re-point or
+     * rewrite it on the next {@code of()} / {@code getCursor()}. Read it, or copy it, before
+     * reopening the cursor.
+     */
+    default @Nullable LongList getIntervals() {
+        return null;
+    }
+
+    /**
+     * Returns whether a frame of this cursor may decode to fewer rows than it declares (see
+     * {@link TableReader#hasInexactRowCount()}). Checks only the partitions this cursor can
+     * reach, binding their delta partition states.
+     */
+    default boolean hasInexactRowCount() {
+        return getTableReader().hasInexactRowCount();
+    }
 
     /**
      * Returns true if this cursor applies interval filtering to partitions.
@@ -64,6 +110,17 @@ public interface PartitionFrameCursor extends QuietCloseable, SymbolTableSource 
     @Nullable PartitionFrame next(long skipTarget);
 
     /**
+     * Fetches the next partition frame, honoring {@code skipTarget} as {@link #next(long)} does.
+     * When {@code isParquetRowGroupFilterActive} is {@code true}, Parquet partitions are opened
+     * rather than collapsed into whole-partition skip skeletons, so a caller with an active
+     * Parquet row-group pushdown filter can prune row groups and charge only surviving rows
+     * against the skip.
+     */
+    default @Nullable PartitionFrame next(long skipTarget, boolean isParquetRowGroupFilterActive) {
+        return next(skipTarget);
+    }
+
+    /**
      * Reload the partition frame and return the cursor to the beginning of
      * the partition frame
      *
@@ -76,6 +133,24 @@ public interface PartitionFrameCursor extends QuietCloseable, SymbolTableSource 
      * @return number of rows in all partition frames.
      */
     long size();
+
+    /**
+     * Returns a cheap O(1) row-count estimate from already-loaded metadata without opening
+     * partitions or binding Delta Runs, or -1 if unavailable. May over- or under-count on
+     * cold Delta tables; callers that need an exact count must use {@link #size()}.
+     */
+    default long sizeEstimate() {
+        return size();
+    }
+
+    /**
+     * Returns a row-count upper bound (never less than the rows yielded), or -1 if unavailable.
+     * May open Delta partition catalogs on cold Delta tables to include late Run rows, unlike
+     * {@link #sizeEstimate()} which stays O(1) on already-loaded metadata.
+     */
+    default long sizeUpperBound() {
+        return sizeEstimate();
+    }
 
     /**
      * @return true if cursor supports fast size calculation,

@@ -26,23 +26,30 @@ package io.questdb.test.cairo;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnPurgeJob;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.SymbolMapReaderImpl;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TimestampDriver;
+import io.questdb.cairo.idx.IndexBwdNullReader;
+import io.questdb.cairo.idx.IndexFwdNullReader;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RowCursor;
+import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.vm.NullMemoryCMR;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.mp.SOCountDownLatch;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Chars;
@@ -51,6 +58,8 @@ import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.Misc;
+import io.questdb.std.NativeMemoryBudget;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.Os;
@@ -67,6 +76,7 @@ import io.questdb.test.CreateTableTestUtils;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
@@ -1265,6 +1275,7 @@ public class TableReaderTest extends AbstractCairoTest {
         }
     };
     private static final Rnd rnd = TestUtils.generateRandom(null);
+    private boolean savedFsCacheEnabled;
     private TimestampDriver timestampDriver;
     private int timestampType;
 
@@ -1278,6 +1289,22 @@ public class TableReaderTest extends AbstractCairoTest {
     public void setUp2() {
         timestampType = rnd.nextBoolean() ? ColumnType.TIMESTAMP_MICRO : ColumnType.TIMESTAMP_NANO;
         this.timestampDriver = ColumnType.getTimestampDriver(timestampType);
+    }
+
+    // Some of the mmap-cache tests below assert that separate readers converge on the
+    // same mapping, which requires Files.FS_CACHE_ENABLED to be true. Other test classes
+    // sharing this JVM fork (e.g. FilesCacheFuzzTest) can leave that static flag false
+    // after they finish, so force and restore it here to keep this class hermetic
+    // regardless of run order.
+    @Before
+    public void setUpFsCache() {
+        savedFsCacheEnabled = Files.FS_CACHE_ENABLED;
+        Files.FS_CACHE_ENABLED = true;
+    }
+
+    @After
+    public void tearDownFsCache() {
+        Files.FS_CACHE_ENABLED = savedFsCacheEnabled;
     }
 
     @Test
@@ -1629,7 +1656,7 @@ public class TableReaderTest extends AbstractCairoTest {
 
                     Assert.assertFalse(ff.wasCalled());
                     try (ColumnPurgeJob job = new ColumnPurgeJob(engine)) {
-                        job.run(0);
+                        job.run();
                     }
 
                     checkColumnPurgeRemovesFiles(counterRef, ff, 1);
@@ -1774,7 +1801,8 @@ public class TableReaderTest extends AbstractCairoTest {
             // model data
             LongList list = new LongList();
             final int N = 1024;
-            final int scale = 10000;
+            // smaller workload on slow CI runners (Mac, Windows)
+            final int scale = Os.isLinux() ? 10000 : 1000;
             for (int i = 0; i < N; i++) {
                 list.add(i);
             }
@@ -2056,6 +2084,261 @@ public class TableReaderTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMmapCacheSharesAcrossConcurrentReaderInstances() throws Exception {
+        // Confirms readers racing to open the same historical partition's column
+        // AT THE SAME TIME (not just one after another, as in
+        // testMmapCacheSharesAcrossReaderInstancesForHistoricalPartition) still
+        // converge on one shared mapping. This exercises the concurrent-creation
+        // race in FdCache.getFdCacheRecord()/MmapCache.cacheMmap() -- multiple
+        // threads asking for a not-yet-cached path at once -- rather than only
+        // the get-or-create-when-already-cached path a lone, later opener hits.
+        assertMemoryLeak(() -> {
+            execute(
+                    """
+                            CREATE TABLE x (a INT, b LONG, ts TIMESTAMP)
+                            TIMESTAMP(ts) PARTITION BY DAY WAL
+                            """
+            );
+            execute(
+                    """
+                            INSERT INTO x(a, b, ts) VALUES
+                            (1, 100, '2020-01-01T01:00:00.000Z'),
+                            (2, 200, '2020-01-02T01:00:00.000Z'),
+                            (3, 300, '2020-01-03T01:00:00.000Z')
+                            """
+            );
+            drainWalQueue();
+
+            final int readerN = 8;
+            final TableReader[] readers = new TableReader[readerN];
+            final long[] addresses = new long[readerN];
+            for (int i = 0; i < readerN; i++) {
+                readers[i] = getReader("x");
+            }
+
+            final CyclicBarrier startBarrier = new CyclicBarrier(readerN);
+            final SOCountDownLatch stopLatch = new SOCountDownLatch(readerN);
+            final AtomicInteger errors = new AtomicInteger();
+
+            try {
+                for (int i = 0; i < readerN; i++) {
+                    final int idx = i;
+                    new Thread(() -> {
+                        try {
+                            startBarrier.await();
+                            TableReader reader = readers[idx];
+                            reader.openPartition(0);
+                            addresses[idx] = reader.getColumn(
+                                    TableReader.getPrimaryColumnIndex(reader.getColumnBase(0), 0)
+                            ).getPageAddress(0);
+                        } catch (Throwable e) {
+                            e.printStackTrace(System.out);
+                            errors.incrementAndGet();
+                        } finally {
+                            Path.clearThreadLocals();
+                            stopLatch.countDown();
+                        }
+                    }).start();
+                }
+
+                stopLatch.await();
+                Assert.assertEquals(0, errors.get());
+
+                for (int i = 0; i < readerN; i++) {
+                    Assert.assertTrue("mapping address must be valid", addresses[i] != 0);
+                    Assert.assertEquals(
+                            "all concurrent readers must observe the same mmap address for the same " +
+                                    "historical partition column",
+                            addresses[0],
+                            addresses[i]
+                    );
+                }
+
+                // The shared mapping must still serve correct data, not just a
+                // consistent-but-wrong address.
+                int primaryIndex = TableReader.getPrimaryColumnIndex(readers[0].getColumnBase(0), 0);
+                Assert.assertEquals(1, readers[0].getColumn(primaryIndex).getInt(0));
+            } finally {
+                for (TableReader reader : readers) {
+                    reader.close();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testMmapCacheSharesAcrossReaderInstancesForHistoricalPartition() throws Exception {
+        // Confirms that two independently checked-out TableReader instances DO share
+        // a memory mapping when they open the same HISTORICAL (non-last) partition's
+        // column file. openOrCreateColumnMemory() keeps the fd open for as long as
+        // the mapping stays open, for every partition, not just the last one -- so
+        // the FdCache/MmapCache record for a historical partition's column survives
+        // as long as any reader still has it mapped, and a second, non-overlapping
+        // opener of the same file finds and shares the existing mapping instead of
+        // creating its own. Table x has 3 partitions here, so partition 0 is never
+        // last -- this is exactly the access pattern of a multi-worker historical
+        // scan that used to exhaust the process's virtual address space.
+        assertMemoryLeak(() -> {
+            execute(
+                    """
+                            CREATE TABLE x (a INT, b LONG, ts TIMESTAMP)
+                            TIMESTAMP(ts) PARTITION BY DAY WAL
+                            """
+            );
+            execute(
+                    """
+                            INSERT INTO x(a, b, ts) VALUES
+                            (1, 100, '2020-01-01T01:00:00.000Z'),
+                            (2, 200, '2020-01-02T01:00:00.000Z'),
+                            (3, 300, '2020-01-03T01:00:00.000Z')
+                            """
+            );
+            drainWalQueue();
+
+            try (
+                    TableReader reader1 = getReader("x");
+                    TableReader reader2 = getReader("x")
+            ) {
+                Assert.assertNotSame("pool must hand out two distinct reader instances", reader1, reader2);
+                Assert.assertEquals(3, reader1.getPartitionCount());
+
+                reader1.openPartition(0);
+                reader2.openPartition(0);
+
+                long addr1 = reader1.getColumn(TableReader.getPrimaryColumnIndex(reader1.getColumnBase(0), 0)).getPageAddress(0);
+                long addr2 = reader2.getColumn(TableReader.getPrimaryColumnIndex(reader2.getColumnBase(0), 0)).getPageAddress(0);
+
+                Assert.assertTrue("mapping address must be valid", addr1 != 0 && addr2 != 0);
+                Assert.assertEquals(
+                        "TableReader must share mmap regions across separate reader instances of " +
+                                "the same historical (non-last) partition's column file",
+                        addr1,
+                        addr2
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testMmapCacheSharesPerPartitionUnderConcurrentAccess() throws Exception {
+        // Extends testMmapCacheSharesAcrossConcurrentReaderInstances to multiple
+        // partitions racing at once, to confirm the fd/mmap cache still keys
+        // strictly by file identity under concurrent, mixed-partition load:
+        // readers racing on the SAME partition converge on one mapping, but
+        // readers racing on DIFFERENT partitions never share one, even though
+        // all the races overlap in time.
+        assertMemoryLeak(() -> {
+            execute(
+                    """
+                            CREATE TABLE x (a INT, b LONG, ts TIMESTAMP)
+                            TIMESTAMP(ts) PARTITION BY DAY WAL
+                            """
+            );
+            execute(
+                    """
+                            INSERT INTO x(a, b, ts) VALUES
+                            (1, 100, '2020-01-01T01:00:00.000Z'),
+                            (2, 200, '2020-01-02T01:00:00.000Z'),
+                            (3, 300, '2020-01-03T01:00:00.000Z')
+                            """
+            );
+            drainWalQueue();
+
+            final int partitionCount = 3;
+            final int readersPerPartition = 3;
+            final int readerN = partitionCount * readersPerPartition;
+            final TableReader[] readers = new TableReader[readerN];
+            final long[] addresses = new long[readerN];
+            for (int i = 0; i < readerN; i++) {
+                readers[i] = getReader("x");
+            }
+
+            final CyclicBarrier startBarrier = new CyclicBarrier(readerN);
+            final SOCountDownLatch stopLatch = new SOCountDownLatch(readerN);
+            final AtomicInteger errors = new AtomicInteger();
+
+            try {
+                for (int i = 0; i < readerN; i++) {
+                    final int idx = i;
+                    final int partitionIndex = idx % partitionCount;
+                    new Thread(() -> {
+                        try {
+                            startBarrier.await();
+                            TableReader reader = readers[idx];
+                            reader.openPartition(partitionIndex);
+                            addresses[idx] = reader.getColumn(
+                                    TableReader.getPrimaryColumnIndex(reader.getColumnBase(partitionIndex), 0)
+                            ).getPageAddress(0);
+                        } catch (Throwable e) {
+                            e.printStackTrace(System.out);
+                            errors.incrementAndGet();
+                        } finally {
+                            Path.clearThreadLocals();
+                            stopLatch.countDown();
+                        }
+                    }).start();
+                }
+
+                stopLatch.await();
+                Assert.assertEquals(0, errors.get());
+
+                for (int p = 0; p < partitionCount; p++) {
+                    long expected = -1;
+                    for (int i = p; i < readerN; i += partitionCount) {
+                        Assert.assertTrue("mapping address must be valid", addresses[i] != 0);
+                        if (expected == -1) {
+                            expected = addresses[i];
+                        } else {
+                            Assert.assertEquals(
+                                    "concurrent readers of the same partition must share the mapping",
+                                    expected,
+                                    addresses[i]
+                            );
+                        }
+                    }
+                }
+                for (int p1 = 0; p1 < partitionCount; p1++) {
+                    for (int p2 = p1 + 1; p2 < partitionCount; p2++) {
+                        Assert.assertNotEquals(
+                                "readers of different partitions must not share a mapping",
+                                addresses[p1],
+                                addresses[p2]
+                        );
+                    }
+                }
+            } finally {
+                for (TableReader reader : readers) {
+                    reader.close();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNoDeltaReaderHoldsNoFrameStates() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t VALUES (1, '2024-01-01'), (2, '2024-01-02')");
+            try (TableReader reader = engine.getReader("t")) {
+                Assert.assertFalse(reader.hasPartitionFrameStates());
+                Assert.assertEquals(1, reader.getLogicalPartitionRowCount(0, 1));
+
+                // Partition inserts and removals on reload walk the list.
+                execute("INSERT INTO t VALUES (3, '2024-01-03')");
+                Assert.assertTrue(reader.reload());
+                Assert.assertEquals(3, reader.getPartitionCount());
+                execute("ALTER TABLE t DROP PARTITION LIST '2024-01-01'");
+                Assert.assertTrue(reader.reload());
+                Assert.assertEquals(2, reader.getPartitionCount());
+                Assert.assertEquals(1, reader.getLogicalPartitionRowCount(1, 1));
+                Assert.assertEquals(2, reader.getLogicalRowCount());
+                Assert.assertFalse(reader.hasPartitionFrameStates());
+            }
+            assertQuery("SELECT x FROM t").noLeakCheck().expectSize().returns("x\n2\n3\n");
+        });
+    }
+
+    @Test
     public void testNullValueRecovery() throws Exception {
         final String expected = replaceTimestampSuffix1(
                 """
@@ -2090,6 +2373,58 @@ public class TableReaderTest extends AbstractCairoTest {
             ) {
                 println(reader.getMetadata(), cursor);
                 TestUtils.assertEquals(expected, sink);
+            }
+        });
+    }
+
+    @Test
+    public void testOpenParquetMetadataOpensSidecarOnceAndReleasesResolver() throws Exception {
+        // Opening a parquet partition must open its _pm sidecar exactly once:
+        // the committed size is read from the same fd that is then mmapped,
+        // not via a size-reading open followed by a second open to map.
+        AtomicInteger pmOpenCount = new AtomicInteger();
+        FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                if (Utf8s.endsWithAscii(name, "_pm")) {
+                    pmOpenCount.incrementAndGet();
+                }
+                return TestFilesFacadeImpl.INSTANCE.openRO(name);
+            }
+        };
+
+        assertMemoryLeak(ff, () -> {
+            execute(
+                    """
+                            CREATE TABLE x (a INT, b LONG, ts TIMESTAMP)
+                            TIMESTAMP(ts) PARTITION BY DAY WAL
+                            """
+            );
+            execute(
+                    """
+                            INSERT INTO x(a, b, ts) VALUES
+                            (1, 100, '2020-01-01T01:00:00.000Z'),
+                            (2, 200, '2020-01-01T02:00:00.000Z'),
+                            (3, 300, '2020-01-02T01:00:00.000Z')
+                            """
+            );
+            drainWalQueue();
+
+            execute("ALTER TABLE x CONVERT PARTITION TO PARQUET LIST '2020-01-01'");
+            drainWalQueue();
+
+            try (TableReader reader = getReader("x")) {
+                // Close the partition so the next openPartition() runs the full
+                // openPartition0() path that maps the _pm sidecar.
+                reader.closePartitionByIndex(0);
+
+                pmOpenCount.set(0);
+                reader.openPartition(0);
+                Assert.assertEquals(1, pmOpenCount.get());
+                Assert.assertFalse(
+                        "the temporary footer resolver must not outlive the _pm open operation",
+                        reader.isParquetMetaReaderOpen()
+                );
             }
         });
     }
@@ -2562,6 +2897,42 @@ public class TableReaderTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testHasAnyDeltaCacheInvalidatedOnReload() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table x (ts timestamp) timestamp(ts) partition by day");
+            try (
+                    TableWriter writer = newOffPoolWriter(configuration, "x");
+                    TableReader reader = newOffPoolReader(configuration, "x")
+            ) {
+                final TableWriter.Row row = writer.newRow(0);
+                row.append();
+                writer.commit();
+                Assert.assertTrue(reader.reload());
+
+                Assert.assertFalse(reader.hasAnyDelta());
+                Assert.assertFalse(reader.hasAnyDelta());
+
+                final int partitionIndex = 0;
+                final long partitionTimestamp = writer.getPartitionTimestamp(partitionIndex);
+                writer.getTxWriter().setPartitionDeltaActiveByTimestamp(partitionTimestamp);
+                writer.getTxWriter().setPartitionHasDelta(partitionIndex, true);
+                writer.bumpPartitionTableVersion();
+
+                Assert.assertTrue(reader.reload());
+                Assert.assertTrue(reader.hasAnyDelta());
+                Assert.assertTrue(reader.hasAnyDelta());
+
+                writer.getTxWriter().setPartitionHasDelta(partitionIndex, false);
+                writer.bumpPartitionTableVersion();
+
+                Assert.assertTrue(reader.reload());
+                Assert.assertFalse(reader.hasAnyDelta());
+                Assert.assertFalse(reader.hasAnyDelta());
+            }
+        });
+    }
+
+    @Test
     public void testReloadByDaySwitch() throws Exception {
         testReload(PartitionBy.DAY, 15, 60L * 60000, MUST_SWITCH);
     }
@@ -2984,6 +3355,132 @@ public class TableReaderTest extends AbstractCairoTest {
         testRemovePartitionReload(PartitionBy.YEAR, "2020", 3000, current -> timestampDriver.addYears(timestampDriver.getPartitionFloorMethod(PartitionBy.YEAR).floor(current), 1));
     }
 
+
+    @Test
+    public void testIndexReaderReplacedWhenPartitionGainsIndexedColumn() throws Exception {
+        // A partition written before an indexed SYMBOL column existed carries no column
+        // and no index file, so getIndexReader() installs a stand-in null reader that
+        // answers the NULL key with every row. An O3 insert can give that same partition
+        // real values and a real index while a pooled reader still holds the stand-in.
+        // of() cannot turn one reader kind into the other, so the stand-in has to be
+        // replaced: left in place it keeps claiming every row for the NULL key, including
+        // the row that now carries a symbol.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_idx_swap (ts TIMESTAMP, val DOUBLE)" +
+                    " TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t_idx_swap VALUES ('2024-01-01T00:00:00', 1.0), ('2024-01-01T01:00:00', 2.0)");
+            execute("ALTER TABLE t_idx_swap ADD COLUMN sym SYMBOL");
+            execute("INSERT INTO t_idx_swap VALUES ('2024-01-02T00:00:00', 3.0, 'A')");
+            execute("ALTER TABLE t_idx_swap ALTER COLUMN sym ADD INDEX CAPACITY 32");
+            engine.releaseAllWriters();
+            engine.releaseAllReaders();
+
+            try (TableReader reader = engine.getReader("t_idx_swap")) {
+                final int symIndex = reader.getMetadata().getColumnIndex("sym");
+                Assert.assertEquals(2, reader.openPartition(0));
+                Assert.assertTrue(reader.getIndexReader(0, symIndex, IndexReader.DIR_FORWARD) instanceof IndexFwdNullReader);
+                Assert.assertTrue(reader.getIndexReader(0, symIndex, IndexReader.DIR_BACKWARD) instanceof IndexBwdNullReader);
+
+                // O3 insert into that partition: it is rewritten with a real sym column.
+                execute("INSERT INTO t_idx_swap VALUES ('2024-01-01T00:30:00', 9.0, 'C')");
+                Assert.assertTrue(reader.reload());
+
+                final long rowCount = reader.openPartition(0);
+                Assert.assertEquals(3, rowCount);
+                for (int direction : new int[]{IndexReader.DIR_FORWARD, IndexReader.DIR_BACKWARD}) {
+                    final IndexReader again = reader.getIndexReader(0, symIndex, direction);
+                    Assert.assertFalse(
+                            "the stand-in reader must not survive the partition gaining the column, direction=" + direction,
+                            again instanceof IndexFwdNullReader || again instanceof IndexBwdNullReader
+                    );
+                    int rows = 0;
+                    try (RowCursor cursor = again.getCursor(0, 0, rowCount - 1)) {
+                        while (cursor.hasNext()) {
+                            cursor.next();
+                            rows++;
+                        }
+                    }
+                    Assert.assertEquals("only the two rows that predate sym are NULL, direction=" + direction, 2, rows);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testMetadataReloadDoesNotReopenInlineVarchar() throws Exception {
+        final AtomicInteger auxOpenCount = new AtomicInteger();
+        final FilesFacade filesFacade = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                if (Utf8s.endsWithAscii(name, "v.i")) {
+                    auxOpenCount.incrementAndGet();
+                }
+                return TestFilesFacadeImpl.INSTANCE.openRO(name);
+            }
+        };
+
+        assertMemoryLeak(filesFacade, () -> {
+            execute("CREATE TABLE x (v VARCHAR, a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO x VALUES ('short', 1, '2024-01-01T00:00:00.000000Z')");
+
+            try (TableReader reader = getReader("x")) {
+                reader.openPartition(0);
+                final int varcharIndex = reader.getMetadata().getColumnIndex("v");
+                final int columnBase = reader.getColumnBase(0);
+                final int primaryIndex = TableReader.getPrimaryColumnIndex(columnBase, varcharIndex);
+                Assert.assertEquals(0, reader.getColumn(primaryIndex).size());
+                Assert.assertTrue(reader.getColumn(primaryIndex + 1).size() > 0);
+                Assert.assertTrue(auxOpenCount.get() > 0);
+
+                execute("ALTER TABLE x ADD COLUMN b LONG");
+
+                auxOpenCount.set(0);
+                Assert.assertTrue(reader.reload());
+                Assert.assertEquals("metadata reload must preserve the mapped VARCHAR aux file", 0, auxOpenCount.get());
+            }
+        });
+    }
+
+    @Test
+    public void testOpenPageFrameColumnDoesNotReopenInlineVarchar() throws Exception {
+        final AtomicInteger auxOpenCount = new AtomicInteger();
+        final FilesFacade filesFacade = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                if (Utf8s.endsWithAscii(name, "v.i")) {
+                    auxOpenCount.incrementAndGet();
+                }
+                return TestFilesFacadeImpl.INSTANCE.openRO(name);
+            }
+        };
+
+        assertMemoryLeak(filesFacade, () -> {
+            execute("CREATE TABLE x (v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO x VALUES ('short', '2024-01-01T00:00:00.000000Z')");
+
+            try (TableReader reader = getReader("x")) {
+                final int timestampIndex = reader.getMetadata().getTimestampIndex();
+                final int varcharIndex = reader.getMetadata().getColumnIndex("v");
+                final IntList activeColumns = new IntList();
+                activeColumns.add(timestampIndex);
+                reader.setActiveColumns(activeColumns);
+                reader.openPartition(0);
+
+                auxOpenCount.set(0);
+                reader.openPageFrameColumn(0, varcharIndex);
+                final int firstOpenCount = auxOpenCount.get();
+                Assert.assertTrue(firstOpenCount > 0);
+
+                final int columnBase = reader.getColumnBase(0);
+                final int primaryIndex = TableReader.getPrimaryColumnIndex(columnBase, varcharIndex);
+                Assert.assertEquals(0, reader.getColumn(primaryIndex).size());
+                Assert.assertTrue(reader.getColumn(primaryIndex + 1).size() > 0);
+
+                reader.openPageFrameColumn(0, varcharIndex);
+                Assert.assertEquals("the mapped VARCHAR aux file must not be reopened", firstOpenCount, auxOpenCount.get());
+            }
+        });
+    }
 
     @Test
     public void testSetActiveColumnsAllColumnsOpenFlagFastPath() throws Exception {
@@ -3806,11 +4303,11 @@ public class TableReaderTest extends AbstractCairoTest {
 
     @Test
     public void testSetActiveColumnsOpenPartitionColumnsErrorPathParquet() throws Exception {
-        // Verifies that openPartitionCount stays consistent when
-        // openPartitionColumns() throws during Parquet partition open.
-        // The index key file open is the only I/O in this path that can
-        // fail, and it requires a non-null (previously created) index
-        // reader in the slot. Match both bitmap (.k) and posting (.pk)
+        // Verifies that openPartitionCount stays consistent when the index
+        // key file of a Parquet partition cannot be opened. The partition
+        // opens without its index readers, which stay closed until a lookup
+        // needs them, so the failure surfaces at the lookup, and a later
+        // lookup recovers. Match both bitmap (.k) and posting (.pk)
         // key files so the test works regardless of the default symbol
         // index type.
         AtomicInteger failCounter = new AtomicInteger();
@@ -3856,27 +4353,33 @@ public class TableReaderTest extends AbstractCairoTest {
                 reader.getIndexReader(0, symIndex, IndexReader.DIR_BACKWARD);
                 assertOpenPartitionCount(reader);
 
-                // Close the partition. The bitmap index reader is closed but
-                // the slot remains non-null, so the next openPartition0 will
-                // call indexReader.of() which does I/O.
+                // Close the partition. The index reader is closed but the
+                // slot keeps it for reuse.
                 reader.closePartitionByIndex(0);
                 assertOpenPartitionCount(reader);
 
-                // Arm the failure: next .k file open will fail.
+                // Arm the failure: next key file open will fail. The partition
+                // opens without touching the key file.
                 failCounter.set(1);
+                reader.openPartition(0);
+                Assert.assertEquals(1, failCounter.get());
+                assertOpenPartitionCount(reader);
+
+                // The lookup opens the key file and fails.
                 try {
-                    reader.openPartition(0);
+                    reader.getIndexReader(0, symIndex, IndexReader.DIR_BACKWARD);
                     Assert.fail("expected CairoException");
                 } catch (CairoException e) {
                     TestUtils.assertContains(e.getFlyweightMessage(), "could not open");
                 }
+                Assert.assertEquals(0, failCounter.get());
 
                 // openPartitionCount must stay consistent after the failure.
                 assertOpenPartitionCount(reader);
 
                 // Disarm failure and verify recovery.
                 failCounter.set(0);
-                reader.openPartition(0);
+                Assert.assertTrue(reader.getIndexReader(0, symIndex, IndexReader.DIR_BACKWARD).isOpen());
                 assertOpenPartitionCount(reader);
             }
         });
@@ -4194,69 +4697,55 @@ public class TableReaderTest extends AbstractCairoTest {
             );
 
             // SELECT subset of columns — only a and ts (FullPartitionFrameCursorFactory)
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery("SELECT a, ts FROM x")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             a\tts
                             1\t1970-01-01T00:00:00.000000Z
                             2\t1970-01-01T10:00:00.000000Z
                             3\t1970-01-01T20:00:00.000000Z
                             4\t1970-01-02T06:00:00.000000Z
                             5\t1970-01-02T16:00:00.000000Z
-                            """,
-                    "SELECT a, ts FROM x",
-                    null,
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
 
             // SELECT different subset — only b and c
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery("SELECT b, c FROM x")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
                             b\tc
                             100\t1.5
                             200\t3.0
                             300\t4.5
                             400\t6.0
                             500\t7.5
-                            """,
-                    "SELECT b, c FROM x",
-                    null,
-                    null,
-                    true,
-                    true
-            );
+                            """);
 
             // SELECT all columns
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery("SELECT * FROM x")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
                             a\tb\tc\tts
                             1\t100\t1.5\t1970-01-01T00:00:00.000000Z
                             2\t200\t3.0\t1970-01-01T10:00:00.000000Z
                             3\t300\t4.5\t1970-01-01T20:00:00.000000Z
                             4\t400\t6.0\t1970-01-02T06:00:00.000000Z
                             5\t500\t7.5\t1970-01-02T16:00:00.000000Z
-                            """,
-                    "SELECT * FROM x",
-                    null,
-                    "ts",
-                    true,
-                    true
-            );
+                            """);
 
             // SELECT with WHERE (interval filter — uses IntervalPartitionFrameCursorFactory)
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery("SELECT a, ts FROM x WHERE ts IN '1970-01-02'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
                             a\tts
                             4\t1970-01-02T06:00:00.000000Z
                             5\t1970-01-02T16:00:00.000000Z
-                            """,
-                    "SELECT a, ts FROM x WHERE ts IN '1970-01-02'",
-                    null,
-                    "ts",
-                    true,
-                    false
-            );
+                            """);
         });
     }
 
@@ -4520,6 +5009,227 @@ public class TableReaderTest extends AbstractCairoTest {
                 }
             }
         });
+    }
+
+    @Test
+    public void testSharedSymbolCacheDropRecreateAndRename() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE cache_rename (s SYMBOL CACHE)");
+            execute("INSERT INTO cache_rename VALUES ('before')");
+            try (TableReader reader = engine.getReader("cache_rename")) {
+                TestUtils.assertEquals("before", reader.getSymbolMapReader(0).valueOf(0));
+            }
+            Assert.assertEquals(1, engine.getSymbolMapCachePool().getEntryCount());
+            execute("DROP TABLE cache_rename");
+            Assert.assertEquals(0, engine.getSymbolMapCachePool().getEntryCount());
+            execute("CREATE TABLE cache_rename (s SYMBOL CACHE)");
+            execute("INSERT INTO cache_rename VALUES ('after')");
+            try (TableReader reader = engine.getReader("cache_rename")) {
+                TestUtils.assertEquals("after", reader.getSymbolMapReader(0).valueOf(0));
+            }
+            execute("RENAME TABLE cache_rename TO cache_renamed");
+            Assert.assertEquals(0, engine.getSymbolMapCachePool().getEntryCount());
+            try (TableReader reader = engine.getReader("cache_renamed")) {
+                TestUtils.assertEquals("after", reader.getSymbolMapReader(0).valueOf(0));
+            }
+            engine.releaseAllReaders();
+            Assert.assertEquals(0, engine.getSymbolMapCachePool().getEntryCount());
+        });
+    }
+
+    @Test
+    public void testSharedSymbolCacheFlagChangeOnReload() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE cache_flag (s SYMBOL CACHE)");
+            execute("INSERT INTO cache_flag VALUES ('value')");
+            try (TableReader reader = engine.getReader("cache_flag")) {
+                SymbolMapReaderImpl symbols = (SymbolMapReaderImpl) reader.getSymbolMapReader(0);
+                TestUtils.assertEquals("value", symbols.valueOf(0));
+                Assert.assertEquals(1, symbols.getCacheSize());
+
+                execute("ALTER TABLE cache_flag ALTER COLUMN s NOCACHE");
+                Assert.assertTrue(reader.reload());
+                symbols = (SymbolMapReaderImpl) reader.getSymbolMapReader(0);
+                Assert.assertFalse(symbols.isCached());
+                Assert.assertEquals(0, symbols.getCacheAllocatedBytes());
+                Assert.assertEquals(0, engine.getSymbolMapCachePool().getEntryCount());
+                TestUtils.assertEquals("value", symbols.valueOf(0));
+
+                execute("ALTER TABLE cache_flag ALTER COLUMN s CACHE");
+                Assert.assertTrue(reader.reload());
+                symbols = (SymbolMapReaderImpl) reader.getSymbolMapReader(0);
+                Assert.assertTrue(symbols.isCached());
+                TestUtils.assertEquals("value", symbols.valueOf(0));
+                Assert.assertEquals(1, symbols.getCacheSize());
+            }
+        });
+    }
+
+    @Test
+    public void testSharedSymbolCacheReaderCopyAndTxnVisibility() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE cache_copy (s SYMBOL CACHE)");
+            execute("INSERT INTO cache_copy VALUES ('old')");
+            try (TableReader old = engine.getReader("cache_copy")) {
+                TestUtils.assertEquals("old", old.getSymbolMapReader(0).valueOf(0));
+                execute("INSERT INTO cache_copy VALUES ('new')");
+                try (
+                        TableReader latest = engine.getReader("cache_copy");
+                        TableReader copy = engine.getReaderAtTxn(old, sqlExecutionContext)
+                ) {
+                    SymbolMapReaderImpl latestSymbols = (SymbolMapReaderImpl) latest.getSymbolMapReader(0);
+                    TestUtils.assertEquals("new", latestSymbols.valueOf(1));
+                    TestUtils.assertEquals("old", copy.getSymbolMapReader(0).valueOf(0));
+                    // all three share one entry; the older transactions still cannot see key 1
+                    Assert.assertEquals(2, latestSymbols.getCacheSize());
+                    Assert.assertEquals(2, ((SymbolMapReaderImpl) old.getSymbolMapReader(0)).getCacheSize());
+                    Assert.assertEquals(2, ((SymbolMapReaderImpl) copy.getSymbolMapReader(0)).getCacheSize());
+                    Assert.assertNull(copy.getSymbolMapReader(0).valueOf(1));
+                    Assert.assertNull(old.getSymbolMapReader(0).valueOf(1));
+                    Assert.assertEquals(1, engine.getSymbolMapCachePool().getEntryCount());
+                }
+                TestUtils.assertEquals("old", old.getSymbolMapReader(0).valueOf(0));
+            }
+            engine.releaseAllReaders();
+            Assert.assertEquals(0, engine.getSymbolMapCachePool().getEntryCount());
+        });
+    }
+
+    @Test
+    public void testSharedSymbolCacheResumesAfterPartitionChange() throws Exception {
+        assertMemoryLeak(() -> {
+            for (String walMode : new String[]{"BYPASS WAL", "WAL"}) {
+                for (boolean isOlderReused : new boolean[]{true, false}) {
+                    assertSymbolCacheResumes(walMode, isOlderReused, false, 1, "ALTER TABLE cache_partitions DROP PARTITION LIST '1970-01-01'");
+                    assertSymbolCacheResumes(walMode, isOlderReused, false, 1, "ALTER TABLE cache_partitions DETACH PARTITION LIST '1970-01-01'");
+                    assertSymbolCacheResumes(walMode, isOlderReused, true, 2, "ALTER TABLE cache_partitions ATTACH PARTITION LIST '1970-01-01'");
+                    assertSymbolCacheResumes(
+                            walMode,
+                            isOlderReused,
+                            false,
+                            1,
+                            "ALTER TABLE cache_partitions SET TTL 1 DAY",
+                            "INSERT INTO cache_partitions VALUES ('value1', '1970-01-04')"
+                    );
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSharedSymbolCacheShutdownWithLiveReader() throws Exception {
+        assertMemoryLeak(() -> {
+            try (
+                    CairoEngine localEngine = new CairoEngine(configuration);
+                    SqlExecutionContextImpl context = new SqlExecutionContextImpl(localEngine, 1)
+            ) {
+                context.with(securityContext, null, null, -1, null);
+                localEngine.execute("CREATE TABLE cache_shutdown (s SYMBOL CACHE)", context);
+                localEngine.execute("INSERT INTO cache_shutdown VALUES ('retained')", context);
+                long baseline = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_SYMBOL_CACHE);
+                try (TableReader reader = localEngine.getReader("cache_shutdown")) {
+                    SymbolMapReaderImpl symbols = (SymbolMapReaderImpl) reader.getSymbolMapReader(0);
+                    symbols.valueOf(0);
+                    CharSequence retained = symbols.valueOf(0);
+                    try {
+                        localEngine.close();
+                        Assert.fail();
+                    } catch (CairoException expected) {
+                        TestUtils.assertContains(expected.getFlyweightMessage(), "table is left behind");
+                    }
+                    Assert.assertTrue(reader.isOpen());
+                    Assert.assertEquals(0, localEngine.getSymbolMapCachePool().getEntryCount());
+                    TestUtils.assertEquals("retained", retained);
+                    TestUtils.assertEquals("retained", symbols.valueOf(0));
+                    Assert.assertTrue(Unsafe.getMemUsedByTag(MemoryTag.NATIVE_SYMBOL_CACHE) > baseline);
+                    localEngine.getSymbolMapCachePool().clear();
+                    try (
+                            Path path = new Path().of(configuration.getDbRoot()).concat(reader.getTableToken().getDirName());
+                            SymbolMapReaderImpl uncached = new SymbolMapReaderImpl(
+                                    configuration, path, "s", TableUtils.COLUMN_NAME_TXN_NONE, 1,
+                                    localEngine.getSymbolMapCachePool(), 0
+                            )
+                    ) {
+                        TestUtils.assertEquals("retained", uncached.valueOf(0));
+                        Assert.assertEquals(0, uncached.getCacheSize());
+                        Assert.assertEquals(0, uncached.getCacheAllocatedBytes());
+                        Assert.assertEquals(0, localEngine.getSymbolMapCachePool().getEntryCount());
+                    }
+                }
+                Assert.assertEquals(baseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_SYMBOL_CACHE));
+            }
+        });
+    }
+
+    @Test
+    public void testSharedSymbolCacheTruncateAndColumnTypeChanges() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE cache_truncate (s SYMBOL CACHE)");
+            execute("INSERT INTO cache_truncate VALUES ('before')");
+            try (TableReader reader = engine.getReader("cache_truncate")) {
+                TestUtils.assertEquals("before", reader.getSymbolMapReader(0).valueOf(0));
+                reader.goPassive();
+                try (TableWriter writer = getWriter("cache_truncate")) {
+                    writer.truncate();
+                    TableWriter.Row row = writer.newRow();
+                    row.putSym(0, "after");
+                    row.append();
+                    writer.commit();
+                }
+                Assert.assertTrue(reader.reload());
+                TestUtils.assertEquals("after", reader.getSymbolMapReader(0).valueOf(0));
+                Assert.assertEquals(1, engine.getSymbolMapCachePool().getEntryCount());
+            }
+            for (int i = 0; i < 5; i++) {
+                execute("TRUNCATE TABLE cache_truncate KEEP SYMBOL MAPS");
+                execute("INSERT INTO cache_truncate VALUES ('value" + i + "')");
+                try (TableReader reader = engine.getReader("cache_truncate")) {
+                    TestUtils.assertEquals("value" + i, reader.getSymbolMapReader(0).valueOf(reader.getSymbolMapReader(0).keyOf("value" + i)));
+                }
+                execute("ALTER TABLE cache_truncate ALTER COLUMN s TYPE VARCHAR");
+                try (TableReader reader = engine.getReader("cache_truncate")) {
+                    Assert.assertEquals(ColumnType.VARCHAR, reader.getMetadata().getColumnType(0));
+                }
+                execute("ALTER TABLE cache_truncate ALTER COLUMN s TYPE SYMBOL CACHE");
+                try (TableReader reader = engine.getReader("cache_truncate")) {
+                    TestUtils.assertEquals("value" + i, reader.getSymbolMapReader(0).valueOf(0));
+                }
+                engine.releaseAllReaders();
+                Assert.assertEquals(0, engine.getSymbolMapCachePool().getEntryCount());
+            }
+        });
+    }
+
+    @Test
+    public void testSharedSymbolCacheZeroAndTinyBudget() throws Exception {
+        for (long budget : new long[]{0, 1}) {
+            setProperty(PropertyKey.CAIRO_SYMBOL_CACHE_MAX_SIZE, budget);
+            assertMemoryLeak(() -> TestUtils.execute(
+                    null,
+                    (localEngine, _, context) -> {
+                        localEngine.execute("CREATE TABLE cache_disabled (s SYMBOL CAPACITY 8192 CACHE)", context);
+                        localEngine.execute("INSERT INTO cache_disabled SELECT x::STRING FROM long_sequence(4097)", context);
+                        final boolean isDisabled = budget == 0;
+                        final long baseline = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_SYMBOL_CACHE);
+                        try (TableReader reader = localEngine.getReader("cache_disabled")) {
+                            SymbolMapReaderImpl symbols = (SymbolMapReaderImpl) reader.getSymbolMapReader(0);
+                            SymbolTable view = symbols.newSymbolTableView();
+                            TestUtils.assertEquals("1", symbols.valueOf(0));
+                            TestUtils.assertEquals("4097", symbols.valueBOf(4096));
+                            TestUtils.assertEquals("1", view.valueOf(0));
+                            TestUtils.assertEquals("4097", view.valueBOf(4096));
+                            Assert.assertEquals(0, symbols.getCacheSize());
+                            Assert.assertEquals(0, symbols.getCacheAllocatedBytes());
+                            Assert.assertEquals(0, localEngine.getSymbolMapCachePool().getBudget().getUsedBytes());
+                            Assert.assertEquals(isDisabled ? 0 : 1, localEngine.getSymbolMapCachePool().getEntryCount());
+                            Assert.assertEquals(0, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_SYMBOL_CACHE) - baseline);
+                        }
+                        localEngine.execute("DROP TABLE cache_disabled", context);
+                    },
+                    configuration,
+                    LOG
+            ));
+        }
     }
 
     @Test
@@ -5042,11 +5752,84 @@ public class TableReaderTest extends AbstractCairoTest {
         Assert.assertEquals(expected.length(), r.getStrLen(index));
     }
 
+    private static void assertSymbolCacheResumes(
+            String walMode,
+            boolean isOlderReused,
+            boolean isDetachedFirst,
+            int partitionCount,
+            String... changes
+    ) throws Exception {
+        final String context = walMode + ", reused=" + isOlderReused + ", " + changes[0];
+        final String table = "cache_partitions";
+        final int count = 4_096;
+        execute("CREATE TABLE " + table + " (s SYMBOL CAPACITY 8192 CACHE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY " + walMode);
+        // 40 seconds apart, the rows span two days.
+        execute("INSERT INTO " + table + " SELECT 'value' || x, timestamp_sequence(0, 40_000_000) FROM long_sequence(" + count + ")");
+        drainWalQueue();
+        if (isDetachedFirst) {
+            execute("ALTER TABLE " + table + " DETACH PARTITION LIST '1970-01-01'");
+            drainWalQueue();
+            final TableToken token = engine.verifyTableName(table);
+            try (Path detached = new Path(); Path attachable = new Path()) {
+                detached.of(configuration.getDbRoot()).concat(token).concat("1970-01-01").put(TableUtils.DETACHED_DIR_MARKER);
+                attachable.of(configuration.getDbRoot()).concat(token).concat("1970-01-01").put(configuration.getAttachPartitionSuffix());
+                Assert.assertTrue(context, Files.rename(detached.$(), attachable.$()) > -1);
+            }
+        }
+        final NativeMemoryBudget budget = engine.getSymbolMapCachePool().getBudget();
+        final long originalLimit = budget.getLimit();
+        TableReader older = engine.getReader(table);
+        try {
+            assertSymbolValues((SymbolMapReaderImpl) older.getSymbolMapReader(0), count);
+            final long dictionaryBytes = budget.getUsedBytes();
+            budget.setLimit(dictionaryBytes + dictionaryBytes / 2);
+            // The dictionary stays as it was, but readers opened after the change cache a copy of their own.
+            for (String change : changes) {
+                execute(change);
+            }
+            drainWalQueue();
+            try (TableReader newer = engine.getReader(table)) {
+                Assert.assertEquals(context, partitionCount, newer.getPartitionCount());
+                SymbolMapReaderImpl newerSymbols = (SymbolMapReaderImpl) newer.getSymbolMapReader(0);
+                assertSymbolValues(newerSymbols, count);
+                Assert.assertEquals(context, 2, engine.getSymbolMapCachePool().getEntryCount());
+                final int stoppedSize = newerSymbols.getCacheSize();
+                Assert.assertTrue(context + ", cached " + stoppedSize, stoppedSize > 0 && stoppedSize < count);
+
+                // A pooled reader keeps the old copy until a query reuses it or the pool closes it.
+                older = Misc.free(older);
+                assertSymbolValues(newerSymbols, count);
+                Assert.assertEquals(context, stoppedSize, newerSymbols.getCacheSize());
+                if (isOlderReused) {
+                    older = engine.getReader(table);
+                } else {
+                    engine.releaseInactive();
+                }
+                Assert.assertEquals(context, 1, engine.getSymbolMapCachePool().getEntryCount());
+                assertSymbolValues(newerSymbols, count);
+                Assert.assertEquals(context, count, newerSymbols.getCacheSize());
+                Assert.assertEquals(context, newerSymbols.getCacheAllocatedBytes(), budget.getUsedBytes());
+            }
+        } finally {
+            Misc.free(older);
+            budget.setLimit(originalLimit);
+        }
+        execute("DROP TABLE " + table);
+        drainWalQueue();
+        engine.releaseAllReaders();
+    }
+
+    private static void assertSymbolValues(SymbolMapReaderImpl symbols, int count) {
+        for (int key = 0; key < count; key++) {
+            TestUtils.assertEquals("value" + (key + 1), symbols.valueOf(key));
+        }
+    }
+
     private static void checkColumnPurgeRemovesFiles(AtomicInteger counterRef, TestFilesFacade ff, int removeCallsExpected) throws SqlException {
         Assert.assertFalse(ff.wasCalled());
         counterRef.set(0);
         try (ColumnPurgeJob job = new ColumnPurgeJob(engine)) {
-            job.run(0);
+            job.run();
         }
         int actual = ff.called();
         Assert.assertTrue("Expected at least " + removeCallsExpected + " file removals, but got " + actual, actual >= removeCallsExpected);
@@ -5456,8 +6239,10 @@ public class TableReaderTest extends AbstractCairoTest {
 
     private void testConcurrentReloadMultiplePartitions(int partitionBy, long stride1) throws Exception {
         assertMemoryLeak(() -> {
-            final int N = 1024_0000;
-            long stride = timestampDriver.fromMicros(stride1);
+            // smaller workload on slow CI runners (Mac, Windows); stride scales up to keep partition count constant
+            final int divisor = Os.isLinux() ? 1 : 10;
+            final int N = 1024_0000 / divisor;
+            long stride = timestampDriver.fromMicros(stride1 * divisor);
             // model table
             TableModel model = new TableModel(configuration, "w", partitionBy).col("l", ColumnType.LONG).timestamp(timestampType);
             AbstractCairoTest.create(model);

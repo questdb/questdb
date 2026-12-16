@@ -25,6 +25,7 @@
 package io.questdb.cairo.pool;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.TableToken;
@@ -33,14 +34,19 @@ import io.questdb.cairo.pool.ex.PoolClosedException;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.ConcurrentHashMap;
+import io.questdb.std.LongList;
+import io.questdb.std.Misc;
 import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
+import java.lang.invoke.VarHandle;
 import java.util.Arrays;
 import java.util.Map;
 
+// Entries are keyed per table token and hold a fixed array of allocation slots.
 public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends AbstractPool implements ResourcePool<T> {
     public final static String LOCKED = "pool is locked";
     public final static String NO_LOCK_REASON = "unknown";
@@ -56,31 +62,29 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
     private final int maxEntries;
     private final int maxSegments;
     private final int segmentSize;
-    private final ThreadLocal<ResourcePoolSupervisor<T>> threadLocalPoolSupervisor;
 
     public AbstractMultiTenantPool(CairoConfiguration configuration, int maxSegments, long inactiveTtlMillis) {
         super(configuration, inactiveTtlMillis);
         this.maxSegments = maxSegments;
         this.segmentSize = configuration.getPoolSegmentSize();
         this.maxEntries = maxSegments * configuration.getPoolSegmentSize();
-        if (configuration.cairoResourcePoolTracingEnabled()) {
-            threadLocalPoolSupervisor = new io.questdb.std.ThreadLocal<>(TracingResourcePoolSupervisor::new);
-        } else {
-            threadLocalPoolSupervisor = new ThreadLocal<>();
-        }
-    }
-
-    public void configureThreadLocalPoolSupervisor(@NotNull ResourcePoolSupervisor<T> poolSupervisor) {
-        this.threadLocalPoolSupervisor.set(poolSupervisor);
     }
 
     public Map<CharSequence, Entry<T>> entries() {
         return entries;
     }
 
+    public void entries(ConcurrentHashMap.EntryCursor<Entry<T>> cursor) {
+        cursor.of(entries);
+    }
+
     @Override
     public T get(TableToken tableToken) {
-        return get0(tableToken, null);
+        return get0(tableToken, null, null);
+    }
+
+    protected T getWithSupervisor(TableToken tableToken, @Nullable ResourcePoolSupervisor<T> supervisor) {
+        return get0(tableToken, null, supervisor);
     }
 
     public int getBusyCount() {
@@ -103,6 +107,65 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
         return maxEntries;
     }
 
+    /**
+     * Adds the id of the thread that holds each slot of the table, in every segment, to the sink,
+     * one id per slot, and takes no slot. Leaves out the slots that the calling thread holds with
+     * no tenant, those of a {@link #lock} that the thread holds, which lock() on the thread passes
+     * over. A failed lock() keeps no slot. A slot of the calling thread that holds a tenant counts:
+     * lock() fails on it.
+     */
+    public void getOwnerThreads(TableToken tableToken, LongList sink) {
+        Entry<T> e = entries.get(tableToken.getDirName());
+        if (e == null) {
+            return;
+        }
+        final long thread = Thread.currentThread().threadId();
+        do {
+            for (int i = 0; i < segmentSize; i++) {
+                final long owner = Unsafe.arrayGetVolatile(e.allocations, i);
+                // same thread, don't need to order reads
+                if (owner != UNALLOCATED && (owner != thread || e.getTenant(i) != null)) {
+                    sink.add(owner);
+                }
+            }
+            e = e.next;
+        } while (e != null);
+    }
+
+    /**
+     * Force-reclaims every slot the calling thread still has checked out, closing its tenant and resetting
+     * ownership: the WAL-writer counterpart of {@link WriterPool#releaseCrashOrphanedWriters()}. Only the
+     * caller's own slots are reclaimed; a healthy engine sees no effect.
+     *
+     * @return the number of orphaned tenants reclaimed
+     */
+    @TestOnly
+    public int releaseCrashOrphanedTenants() {
+        final long thread = Thread.currentThread().threadId();
+        int reclaimed = 0;
+        for (Entry<T> e : entries.values()) {
+            Entry<T> entry = e;
+            do {
+                for (int i = 0; i < segmentSize; i++) {
+                    if (Unsafe.arrayGetVolatile(entry.allocations, i) == thread && entry.getTenant(i) != null) {
+                        closeTenant(thread, entry, i, PoolListener.EV_EXPIRE, PoolConstants.CR_POOL_CLOSE);
+                        Unsafe.arrayPutOrdered(entry.allocations, i, UNALLOCATED);
+                        reclaimed++;
+                    }
+                }
+                entry = entry.next;
+            } while (entry != null);
+        }
+        // Drop the emptied per-dir-name entries so a later reuse of the same dir name cannot inherit a
+        // stale (possibly dropped-flagged) entry -- mirrors releaseAll's full-close entry sweep.
+        for (Map.Entry<CharSequence, Entry<T>> me : entries.entrySet()) {
+            if (isEntryEmpty(me.getValue())) {
+                entries.remove(me.getKey(), me.getValue());
+            }
+        }
+        return reclaimed;
+    }
+
     public int getSegmentSize() {
         return segmentSize;
     }
@@ -111,19 +174,32 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
         return false;
     }
 
+    /**
+     * Locks the entry of the table: closes its idle tenants and keeps every slot, so that no tenant can be taken until
+     * {@link #unlock(TableToken)}. The thread that holds the lock may take it again. Fails when another thread holds
+     * the lock or a tenant is busy. A lock that fails, or throws, keeps nothing: it frees the slots it took and lets go
+     * of the lock of the entry if it took it; only the idle tenants it met stay closed.
+     */
     public boolean lock(TableToken tableToken) {
-        Entry<T> e = getEntry(tableToken);
+        final Entry<T> rootEntry = getEntry(tableToken);
         final long thread = Thread.currentThread().threadId();
-        if (Unsafe.cas(e, LOCK_OWNER, UNLOCKED, thread) || e.lockOwner == thread) {
+        final boolean isHeld = rootEntry.lockOwner == thread;
+        if (isHeld || Unsafe.cas(rootEntry, LOCK_OWNER, UNLOCKED, thread)) {
+            Entry<T> e = rootEntry;
             do {
                 for (int i = 0; i < segmentSize; i++) {
                     if (Unsafe.cas(e.allocations, i, UNALLOCATED, thread)) {
-                        closeTenant(thread, e, i, PoolListener.EV_LOCK_CLOSE, PoolConstants.CR_NAME_LOCK);
+                        try {
+                            closeTenant(thread, e, i, PoolListener.EV_LOCK_CLOSE, PoolConstants.CR_NAME_LOCK);
+                        } catch (Throwable th) {
+                            releaseFailedLock(rootEntry, thread, isHeld);
+                            throw th;
+                        }
                     } else if (Unsafe.arrayGetVolatile(e.allocations, i) == thread) {
                         // same thread, don't need to order reads
                         if (e.getTenant(i) != null) {
                             // this thread has busy reader, it should close first
-                            e.lockOwner = UNLOCKED;
+                            releaseFailedLock(rootEntry, thread, isHeld);
                             return false;
                         }
                     } else {
@@ -132,7 +208,7 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
                                 .$(", owner=").$(e.allocations[i])
                                 .$(", thread=").$(thread)
                                 .I$();
-                        e.lockOwner = UNLOCKED;
+                        releaseFailedLock(rootEntry, thread, isHeld);
                         return false;
                     }
                 }
@@ -154,7 +230,7 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
             } while (e != null);
         } else {
             LOG.error().$("already locked [table=").$(tableToken)
-                    .$(", owner=").$(e.lockOwner)
+                    .$(", owner=").$(rootEntry.lockOwner)
                     .I$();
             notifyListener(thread, tableToken, PoolListener.EV_LOCK_BUSY, -1, -1);
             return false;
@@ -179,6 +255,9 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
                 entries.remove(token.getDirName());
             }
 
+            // Finish releasing the tenants before propagating a fatal flush stop. Ordinary close errors
+            // remain log-only, as before.
+            CairoError closeFailure = null;
             Entry<T> e = firstEntry;
             while (e != null) {
                 for (int i = 0; i < segmentSize; i++) {
@@ -188,6 +267,9 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
                         } catch (Throwable th) {
                             LOG.critical().$("error on closing pool item [table=").$(token)
                                     .$(", error=").$(th).I$();
+                            if (closeFailure == null && th instanceof CairoError error && CairoException.isDataSyncFailure(error)) {
+                                closeFailure = error;
+                            }
                         }
                         Unsafe.arrayPutOrdered(e.allocations, i, UNALLOCATED);
                     }
@@ -203,11 +285,57 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
 
                 e = e.next;
             }
+            if (closeFailure != null) {
+                throw closeFailure;
+            }
         }
     }
 
-    public void removeThreadLocalPoolSupervisor() {
-        this.threadLocalPoolSupervisor.remove();
+    /**
+     * Closes every pooled tenant that no thread holds, however recently a thread returned it, and leaves the
+     * tenants in use with their holders. Unlike {@link #releaseAll()}, which shuts the pool down and detaches
+     * the tenants in use, this method suits a live pool.
+     */
+    public void releaseIdle() {
+        // releaseAll() takes its idle path, which skips the tenants in use, for any deadline below Long.MAX_VALUE
+        releaseAll(Long.MAX_VALUE - 1);
+    }
+
+    /**
+     * Closes currently idle (unallocated) tenants for which {@link #shouldReturnToPool} returns
+     * {@code false}, without disturbing checked-out tenants or still-poolable idle tenants.
+     */
+    public boolean releaseIdleUnpoolable() {
+        final long thread = Thread.currentThread().threadId();
+        boolean isRemoved = false;
+        Throwable closeFailure = null;
+        for (Entry<T> e : entries.values()) {
+            do {
+                for (int i = 0; i < segmentSize; i++) {
+                    final T r = e.getTenant(i);
+                    if (r != null && !shouldReturnToPool(r)) {
+                        if (Unsafe.cas(e.allocations, i, UNALLOCATED, thread)) {
+                            final T current = e.getTenant(i);
+                            if (current != null && !shouldReturnToPool(current)) {
+                                isRemoved = true;
+                                try {
+                                    closeTenant(thread, e, i, PoolListener.EV_EXPIRE, PoolConstants.CR_IDLE);
+                                } catch (Throwable th) {
+                                    final TableToken token = current.getTableToken();
+                                    LOG.critical().$("error on closing idle unpoolable pool item [table=").$(token)
+                                            .$(", error=").$(th).I$();
+                                    closeFailure = Misc.foldCleanupFailurePreferringError(closeFailure, th);
+                                }
+                            }
+                            Unsafe.arrayPutOrdered(e.allocations, i, UNALLOCATED);
+                        }
+                    }
+                }
+                e = e.next;
+            } while (e != null);
+        }
+        CairoException.rethrowCleanupFailure(closeFailure);
+        return isRemoved;
     }
 
     public void unlock(TableToken tableToken) {
@@ -250,8 +378,14 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
     private void closeTenant(long thread, Entry<T> entry, int index, short ev, int reason) {
         T tenant = entry.getTenant(index);
         if (tenant != null) {
-            tenant.goodbye();
-            tenant.close();
+            try {
+                tenant.goodbye();
+                tenant.close();
+            } catch (Throwable th) {
+                // The tenant has left the pool: a slot that kept it would hand it out again, detached
+                entry.assignTenant(index, null);
+                throw th;
+            }
             LOG.debug().$("closed [table=").$(tenant.getTableToken())
                     .$(", at=").$(entry.index).$(':').$(index)
                     .$(", reason=").$(PoolConstants.closeReasonText(reason))
@@ -261,7 +395,17 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
         }
     }
 
-    private T get0(TableToken tableToken, @Nullable T copyOfTenant) {
+    private void disposeOnReturn(Entry<T> e, int index, T tenant, TableToken tableToken) {
+        LOG.info().$("close on return [table=").$(tableToken)
+                .$(", dropped=").$(tenant.getRootEntry().dropped)
+                .$(", at=").$(e.index).$(':').$(index)
+                .I$();
+        tenant.goodbye();
+        e.assignTenant(index, null);
+        Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
+    }
+
+    private T get0(TableToken tableToken, @Nullable T copyOfTenant, @Nullable ResourcePoolSupervisor<T> poolSupervisor) {
         Entry<T> rootEntry = getEntry(tableToken);
         Entry<T> e = rootEntry;
 
@@ -291,7 +435,16 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
                     Unsafe.arrayPutOrdered(e.releaseOrAcquireTimes, i, clock.getTicks());
                     // got lock, allocate if needed
                     T tenant = e.getTenant(i);
-                    ResourcePoolSupervisor<T> supervisor = threadLocalPoolSupervisor.get();
+                    // The query-scoped supervisor is supplied by the borrowing caller; it lives
+                    // on SqlExecutionContext (passed in via CairoEngine.getReader) so it travels
+                    // with a continuation that parks and resumes on a different worker. When none
+                    // is supplied and resource pool tracing is enabled, fall back to a per-borrow
+                    // tracing supervisor so the debug "left behind" attribution keeps working for
+                    // every pool, including non-SQL borrows that have no execution context.
+                    ResourcePoolSupervisor<T> supervisor = poolSupervisor;
+                    if (supervisor == null && getConfiguration().cairoResourcePoolTracingEnabled()) {
+                        supervisor = new TracingResourcePoolSupervisor<>();
+                    }
                     if (tenant == null) {
                         try {
                             LOG.debug()
@@ -393,11 +546,45 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
         return e;
     }
 
+    private boolean isEntryEmpty(Entry<T> e) {
+        do {
+            for (int i = 0; i < segmentSize; i++) {
+                if (Unsafe.arrayGetVolatile(e.allocations, i) != UNALLOCATED || e.getTenant(i) != null) {
+                    return false;
+                }
+            }
+            e = e.next;
+        } while (e != null);
+        return true;
+    }
+
     private void notifyListener(long thread, TableToken token, short event, int segment, int position) {
         PoolListener listener = getPoolListener();
         if (listener != null) {
             listener.onEvent(getListenerSrc(), thread, token, event, (short) segment, (short) position);
         }
+    }
+
+    /**
+     * Undoes a {@link #lock(TableToken)} that met a busy tenant, or a tenant that did not close: hands back the slots
+     * it took, whose tenants it closed, and the lock of the entry, which sits in the root entry whichever segment the
+     * lock stopped in. Without that, no other thread could take those slots or lock the entry, and a stop past the
+     * first segment would leave the entry locked for good.
+     */
+    private void releaseFailedLock(Entry<T> rootEntry, long thread, boolean isHeld) {
+        // A thread that holds the lock holds every slot, without a tenant, and the last segment refuses a next one:
+        // taking the lock again neither fails nor closes a tenant
+        assert !isHeld : "lock() failed for the thread that holds it";
+        for (Entry<T> e = rootEntry; e != null; e = e.next) {
+            for (int i = 0; i < segmentSize; i++) {
+                // A slot this thread holds without a tenant is one this lock() took: outside lock(), a thread holds a
+                // slot only together with the tenant it took from it, and the walks of the pool hand theirs back
+                if (Unsafe.arrayGetVolatile(e.allocations, i) == thread && e.getTenant(i) == null) {
+                    Unsafe.arrayPutOrdered(e.allocations, i, UNALLOCATED);
+                }
+            }
+        }
+        rootEntry.lockOwner = UNLOCKED;
     }
 
     @Override
@@ -428,11 +615,11 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
         }
     }
 
-    protected T getCopyOf(@NotNull T srcTenant) {
+    protected T getCopyOf(@NotNull T srcTenant, @Nullable ResourcePoolSupervisor<T> supervisor) {
         if (!isCopyOfSupported()) {
             throw new UnsupportedOperationException("getCopyOf is not supported by this pool");
         }
-        return get0(srcTenant.getTableToken(), srcTenant);
+        return get0(srcTenant.getTableToken(), srcTenant, supervisor);
     }
 
     protected abstract byte getListenerSrc();
@@ -472,7 +659,13 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
                             // check if deadline violation still holds
                             if (deadline > e.releaseOrAcquireTimes[i]) {
                                 removed = true;
-                                closeTenant(thread, e, i, PoolListener.EV_EXPIRE, closeReason);
+                                try {
+                                    closeTenant(thread, e, i, PoolListener.EV_EXPIRE, closeReason);
+                                } catch (Throwable th) {
+                                    // the close left the slot empty, see closeTenant(): free it as well
+                                    Unsafe.arrayPutOrdered(e.allocations, i, UNALLOCATED);
+                                    throw th;
+                                }
                             }
                             Unsafe.arrayPutOrdered(e.allocations, i, UNALLOCATED);
                         } else {
@@ -506,6 +699,22 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
                     .put("table is left behind on pool shutdown [table=").put(leftBehind).put(']');
         }
 
+        // On a full release (pool close / @TestOnly engine.clear()) every tenant above is now closed,
+        // so also drop the now-empty per-dir-name entries. Otherwise a dropped or ALTER TABLE ... REBASE
+        // WAL'd table leaves its entry behind flagged dropped -- cleared only once WalPurgeJob fully
+        // deletes the dir and calls removeTableToken -- and a later reuse of the same dir name (tests
+        // reset the table-id generator and recreate e.g. base_price~1) inherits that stale flag and
+        // disposes every writer on return. Gated to Long.MAX_VALUE: releaseInactive() runs concurrently
+        // with get() in production, where removing an entry out from under a live borrow is unsafe.
+        if (deadline == Long.MAX_VALUE) {
+            for (Map.Entry<CharSequence, Entry<T>> me : entries.entrySet()) {
+                final Entry<T> e = me.getValue();
+                if (isEntryEmpty(e)) {
+                    entries.remove(me.getKey(), e);
+                }
+            }
+        }
+
         // when we are timing out entries the result is "true" if there was any work done
         // when we're closing pool, the result is true when pool is empty
         if (closeReason == PoolConstants.CR_IDLE) {
@@ -534,29 +743,30 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
                     .I$();
             notifyListener(thread, tableToken, PoolListener.EV_RETURN, e.index, index);
 
+            // Fast path: if already dropped or declined by pool policy, dispose while we still hold
+            // exclusive ownership of the slot so no concurrent get0() can borrow it first.
+            if (tenant.getRootEntry().dropped || !shouldReturnToPool(tenant)) {
+                disposeOnReturn(e, index, tenant, tableToken);
+                return false;
+            }
+
             // release the entry for anyone to pick up
             e.releaseOrAcquireTimes[index] = clock.getTicks();
             Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
-            if (tenant.getRootEntry().dropped) {
-                // Table is dropped (entry removed or replaced) - dispose instead of returning
-                // Make sure no one else has taken it in the meantime
+            VarHandle.fullFence();
+            if (tenant.getRootEntry().dropped || !shouldReturnToPool(tenant)) {
+                // Table was dropped or pool policy flipped concurrently (e.g. node demoted to replica)
+                // - dispose instead of returning. Make sure no one else has taken it in the meantime.
                 if (Unsafe.cas(e.allocations, index, UNALLOCATED, owner)) {
                     // Check if our tenant is still in the entry slot.
-                    // If notifyDropped() already closed it, the slot will be null.
-                    // This prevents double-close when notifyDropped() races with returnToPool().
+                    // If notifyDropped() or releaseIdleUnpoolable() already closed it, the slot will be null.
+                    // This prevents double-close when notifyDropped()/releaseIdleUnpoolable() races with returnToPool().
                     if (e.getTenant(index) != tenant) {
-                        // Tenant was already closed by notifyDropped(), just release the slot
+                        // Tenant was already closed concurrently, just release the slot
                         Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
                         return true; // Tell caller not to close (already closed)
                     }
-                    LOG.info().$("close on return, table is dropped [table=").$(tableToken)
-                            .$(", at=").$(e.index).$(':').$(index)
-                            .I$();
-
-                    tenant.goodbye();
-                    e.assignTenant(index, null);
-                    Unsafe.arrayPutOrdered(e.allocations, index, UNALLOCATED);
-
+                    disposeOnReturn(e, index, tenant, tableToken);
                     return false;
                 }
             }
@@ -577,6 +787,10 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
         }
         throw CairoException.critical(0).put("double close [table=").put(tableToken)
                 .put(", index=").put(index).put(']');
+    }
+
+    protected boolean shouldReturnToPool(T tenant) {
+        return true;
     }
 
     public static final class Entry<T> {

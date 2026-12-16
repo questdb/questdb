@@ -42,6 +42,8 @@ import io.questdb.std.Interval;
 import io.questdb.std.Long256;
 import io.questdb.std.Long256Impl;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
@@ -50,6 +52,8 @@ import io.questdb.std.str.DirectString;
 import io.questdb.std.str.DirectUtf8String;
 import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import java.io.Closeable;
 
@@ -68,14 +72,34 @@ public class RecordChain implements Closeable, RecordCursor, RecordSinkSPI, Wind
     private RecordChainRecord recordC;
     private SymbolTableSource symbolTableResolver;
 
+    /**
+     * Sink may be null when the caller does not need {@code put(Record)} - e.g. the
+     * Light window chain only allocates rows via {@link #beginRecord} and writes via
+     * {@link RecordSinkSPI} methods, never copying a full record. Calling
+     * {@code put(Record)} on a chain constructed without a sink throws NPE.
+     */
     public RecordChain(
             @Transient @NotNull ColumnTypes columnTypes,
-            @NotNull RecordSink recordSink,
+            @Nullable RecordSink recordSink,
             long pageSize,
             int maxPages
     ) {
+        this(columnTypes, recordSink, pageSize, maxPages, null);
+    }
+
+    public RecordChain(
+            @Transient @NotNull ColumnTypes columnTypes,
+            @Nullable RecordSink recordSink,
+            long pageSize,
+            int maxPages,
+            String maxPagesConfigKey
+    ) {
+        this(columnTypes, recordSink, Vm.getCARWInstance(pageSize, maxPages, MemoryTag.NATIVE_RECORD_CHAIN, maxPagesConfigKey));
+    }
+
+    protected RecordChain(@Transient @NotNull ColumnTypes columnTypes, @Nullable RecordSink recordSink, MemoryCARW mem) {
+        this.mem = mem;
         try {
-            this.mem = Vm.getCARWInstance(pageSize, maxPages, MemoryTag.NATIVE_RECORD_CHAIN);
             this.recordSink = recordSink;
             this.columnCount = columnTypes.getColumnCount();
             this.recordA = this.newChainRecord();
@@ -131,7 +155,8 @@ public class RecordChain implements Closeable, RecordCursor, RecordSinkSPI, Wind
     public void clear() {
         // memory will self-extend on write
         // reads are prevented by setting nextRecordOffset to -1
-        mem.close();
+        // Misc.free is null-safe: the ctor calls close() on its error path, where mem may be null.
+        Misc.free(mem);
         nextRecordOffset = -1L;
         varAppendOffset = 0L;
     }
@@ -145,6 +170,15 @@ public class RecordChain implements Closeable, RecordCursor, RecordSinkSPI, Wind
     @Override
     public long getAddress(long recordOffset, int columnIndex) {
         return addressOf(getOffsetOfColumn(recordOffset, columnIndex));
+    }
+
+    public long getAppendOffset() {
+        return mem.getAppendOffset();
+    }
+
+    @TestOnly
+    public long getReservedBytes() {
+        return mem.size();
     }
 
     public long getOffsetOfColumn(long recordOffset, int columnIndex) {
@@ -203,6 +237,21 @@ public class RecordChain implements Closeable, RecordCursor, RecordSinkSPI, Wind
         mem.putLong(rowToDataOffset(recordOffset), varAppendOffset);
         recordOffset += 8;
         // appendAddressFor grows the memory if necessary
+        long byteCount = ArrayTypeDriver.getPlainValueSize(value);
+        final long appendAddress = mem.appendAddressFor(varAppendOffset, byteCount);
+        ArrayTypeDriver.appendPlainValue(appendAddress, value);
+        varAppendOffset += byteCount;
+    }
+
+    @Override
+    public void putArray(long recordOffset, int columnIndex, @NotNull ArrayView value) {
+        // For variable-size columns (like arrays), the pointer is stored at the beginning of the record
+        // Calculate the offset: rowToDataOffset + columnOffsets[columnIndex]
+        // (do NOT add varOffset since array columns are already in the var-size area)
+        long columnOffset = rowToDataOffset(recordOffset) + columnOffsets[columnIndex];
+        // Write the pointer to where the array data will be stored
+        mem.putLong(columnOffset, varAppendOffset);
+        // Write the actual array data
         long byteCount = ArrayTypeDriver.getPlainValueSize(value);
         final long appendAddress = mem.appendAddressFor(varAppendOffset, byteCount);
         ArrayTypeDriver.appendPlainValue(appendAddress, value);
@@ -355,6 +404,21 @@ public class RecordChain implements Closeable, RecordCursor, RecordSinkSPI, Wind
         ((RecordChainRecord) record).of(rowToDataOffset(row));
     }
 
+    /**
+     * Binds the per-query native memory tracker. The chain is lazy by design
+     * (the inner MemoryCARW does not allocate native memory until the first
+     * write), so factories can safely set the tracker between cursors as long
+     * as the chain's backing has been released first via {@link #clear()} or
+     * {@link #close()}.
+     */
+    public void setMemoryTracker(@Nullable MemoryTracker tracker) {
+        mem.setMemoryTracker(tracker);
+    }
+
+    public void reserve(long bytes) {
+        mem.extend(bytes);
+    }
+
     public void setSymbolTableResolver(SymbolTableSource resolver) {
         this.symbolTableResolver = resolver;
     }
@@ -367,6 +431,14 @@ public class RecordChain implements Closeable, RecordCursor, RecordSinkSPI, Wind
     @Override
     public void skip(int bytes) {
         mem.skip(bytes);
+    }
+
+    @Override
+    public void skipVarSize() {
+        // The column's owner, such as a window function's pass 2, writes the slot later.
+        // Until then it holds NULL rather than whatever the freshly allocated memory held,
+        // which a reader would dereference as a pointer.
+        putNull();
     }
 
     @Override

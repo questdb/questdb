@@ -28,6 +28,7 @@ import io.questdb.cairo.AttachDetachStatus;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.UpdateOperator;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.wal.MetadataService;
 import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
@@ -86,8 +87,18 @@ public interface MetadataServiceStub extends MetadataService {
     }
 
     @Override
-    default boolean enableDeduplicationWithUpsertKeys(LongList columnsIndexes) {
+    default boolean enableDeduplication(LongList columnsIndexes, int dedupMode) {
         return false;
+    }
+
+    @Override
+    default void forceReindex(
+            @Nullable CharSequence columnName,
+            LongList partitions,
+            int tableNamePosition,
+            @Nullable SqlExecutionCircuitBreaker circuitBreaker
+    ) {
+        throw CairoException.critical(0).put("force reindex does not update sequencer metadata");
     }
 
     default void forceRemovePartitions(LongList partitionTimestamps) {
@@ -95,7 +106,22 @@ public interface MetadataServiceStub extends MetadataService {
     }
 
     @Override
+    default long getExpiryCleanupIntervalMicros() {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    default String getExpiryPredicate() {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
     default int getMetaMaxUncommittedRows() {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    default int getMetaTableFormat() {
         throw new UnsupportedOperationException();
     }
 
@@ -150,6 +176,11 @@ public interface MetadataServiceStub extends MetadataService {
     }
 
     @Override
+    default void setMetaExpiry(String predicate, long cleanupIntervalMicros) {
+        throw CairoException.critical(0).put("change of row-expiry policy does not update sequencer metadata");
+    }
+
+    @Override
     default void setMetaMaxUncommittedRows(int maxUncommittedRows) {
         throw CairoException.critical(0).put("change of max uncommitted does not update sequencer metadata");
     }
@@ -157,6 +188,11 @@ public interface MetadataServiceStub extends MetadataService {
     @Override
     default void setMetaO3MaxLag(long o3MaxLagUs) {
         throw CairoException.critical(0).put("change of o3MaxLag does not update sequencer metadata");
+    }
+
+    @Override
+    default void setMetaTableFormat(int tableFormat) {
+        throw CairoException.critical(0).put("change of table format does not update sequencer metadata");
     }
 
     @Override

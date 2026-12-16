@@ -26,37 +26,29 @@ package io.questdb.cairo.sql;
 
 import io.questdb.cairo.TableToken;
 import io.questdb.std.FlyweightMessageContainer;
-import io.questdb.std.ThreadLocal;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 
 public class TableReferenceOutOfDateException extends RuntimeException implements FlyweightMessageContainer {
     private static final String prefix = "cached query plan cannot be used because table schema has changed [table=";
-    private static final ThreadLocal<TableReferenceOutOfDateException> tlException = new ThreadLocal<>(TableReferenceOutOfDateException::new);
     private final StringSink message = (StringSink) new StringSink().put(prefix);
 
     public static TableReferenceOutOfDateException of(CharSequence outdatedTableName) {
-        TableReferenceOutOfDateException ex = tlException.get();
-        // This is to have correct stack trace in local debugging with -ea option
-        assert (ex = new TableReferenceOutOfDateException()) != null;
+        TableReferenceOutOfDateException ex = new TableReferenceOutOfDateException();
         ex.message.clear(prefix.length());
         ex.message.put(outdatedTableName).put(']');
         return ex;
     }
 
     public static TableReferenceOutOfDateException of(Utf8Sequence outdatedTableName) {
-        TableReferenceOutOfDateException ex = tlException.get();
-        // This is to have correct stack trace in local debugging with -ea option
-        assert (ex = new TableReferenceOutOfDateException()) != null;
+        TableReferenceOutOfDateException ex = new TableReferenceOutOfDateException();
         ex.message.clear(prefix.length());
         ex.message.put(outdatedTableName).put(']');
         return ex;
     }
 
     public static TableReferenceOutOfDateException of(TableToken tableToken) {
-        TableReferenceOutOfDateException ex = tlException.get();
-        // This is to have correct stack trace in local debugging with -ea option
-        assert (ex = new TableReferenceOutOfDateException()) != null;
+        TableReferenceOutOfDateException ex = new TableReferenceOutOfDateException();
         ex.message.clear(prefix.length());
         ex.message.put(tableToken.getTableName()).put(']');
         return ex;
@@ -69,9 +61,7 @@ public class TableReferenceOutOfDateException extends RuntimeException implement
             long expectedMetadataVersion,
             long actualMetadataVersion
     ) {
-        TableReferenceOutOfDateException ex = tlException.get();
-        // This is to have correct stack trace in local debugging with -ea option
-        assert (ex = new TableReferenceOutOfDateException()) != null;
+        TableReferenceOutOfDateException ex = new TableReferenceOutOfDateException();
         ex.message.clear(prefix.length());
         ex.message.put(tableToken.getTableName())
                 .put("', expectedTableId=").put(expectedTableId)
@@ -81,14 +71,42 @@ public class TableReferenceOutOfDateException extends RuntimeException implement
         return ex;
     }
 
+    public static TableReferenceOutOfDateException ofExpiryPolicyChange(TableToken tableToken) {
+        TableReferenceOutOfDateException ex = new TableReferenceOutOfDateException();
+        ex.message.clear();
+        ex.message.put("cached statement cannot be used because the EXPIRE ROWS policy of the materialized view has changed [view=")
+                .put(tableToken.getTableName()).put(']');
+        return ex;
+    }
+
     public static TableReferenceOutOfDateException ofOutdatedView(TableToken tableToken, long expectedTxn, long actualTxn) {
-        TableReferenceOutOfDateException ex = tlException.get();
+        TableReferenceOutOfDateException ex = new TableReferenceOutOfDateException();
         // This is to have correct stack trace in local debugging with -ea option
-        assert (ex = new TableReferenceOutOfDateException()) != null;
         ex.message.clear(prefix.length());
         ex.message.put(tableToken.getTableName())
                 .put("', expectedSeqTxn=").put(expectedTxn)
                 .put(", actualSeqTxn=").put(actualTxn).put(']');
+        return ex;
+    }
+
+    public static TableReferenceOutOfDateException ofPartitionFormatChange(TableToken tableToken) {
+        TableReferenceOutOfDateException ex = new TableReferenceOutOfDateException();
+        ex.message.clear();
+        ex.message.put("cached query plan cannot be used because table partition format has changed [table=").put(tableToken.getTableName()).put(']');
+        return ex;
+    }
+
+    /**
+     * Returns the exception for a plan built on the table of id expectedTableId, whose name another table, of id
+     * actualTableId, has taken since. The message gives no metadata version: nothing has read the metadata of the
+     * table that took the name.
+     */
+    public static TableReferenceOutOfDateException ofReplacedTable(TableToken tableToken, int expectedTableId, int actualTableId) {
+        TableReferenceOutOfDateException ex = new TableReferenceOutOfDateException();
+        ex.message.clear(prefix.length());
+        ex.message.put(tableToken.getTableName())
+                .put("', expectedTableId=").put(expectedTableId)
+                .put(", actualTableId=").put(actualTableId).put(']');
         return ex;
     }
 

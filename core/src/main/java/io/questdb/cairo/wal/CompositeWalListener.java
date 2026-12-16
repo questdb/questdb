@@ -24,14 +24,23 @@
 
 package io.questdb.cairo.wal;
 
+import io.questdb.cairo.ErrorTag;
 import io.questdb.cairo.TableToken;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.NotNull;
 
 /**
- * Fans out WAL events to a dynamic list of listeners. Iteration on the hot path
- * (commit thread) reads a volatile snapshot. Add/remove rebuild the snapshot
- * under a monitor and publish atomically, so callbacks never see a torn list.
+ * Fans out WAL events to a primary listener and to a dynamic list of additional
+ * listeners. The primary listener fills the engine's single-listener slot, see
+ * {@link io.questdb.cairo.CairoEngine#setWalListener(WalListener)}: replacing it is
+ * a single volatile write, so a commit thread delivers each event to exactly one of
+ * the old and the new primary. The primary receives each event before the
+ * additional listeners.
+ * <p>
+ * Additional listeners come and go via {@link #add(WalListener)} and
+ * {@link #remove(WalListener)}. Iteration on the hot path (commit thread) reads a
+ * volatile snapshot. Add/remove rebuild the snapshot under a monitor and publish
+ * atomically, so callbacks never see a torn list.
  * <p>
  * Listeners must execute quickly and must not block on I/O or long-running work,
  * since callbacks fire on the WAL writer's commit thread.
@@ -39,6 +48,7 @@ import org.jetbrains.annotations.NotNull;
 public class CompositeWalListener implements WalListener {
     private final Object writeLock = new Object();
     private volatile ObjList<WalListener> listeners = new ObjList<>(0);
+    private volatile @NotNull WalListener primary = DefaultWalListener.INSTANCE;
 
     public void add(@NotNull WalListener listener) {
         synchronized (writeLock) {
@@ -59,18 +69,27 @@ public class CompositeWalListener implements WalListener {
 
     @Override
     public void dataTxnCommitted(TableToken tableToken, long txn, long timestamp, int walId, int segmentId, int segmentTxn) {
+        primary.dataTxnCommitted(tableToken, txn, timestamp, walId, segmentId, segmentTxn);
         ObjList<WalListener> snapshot = listeners;
         for (int i = 0, n = snapshot.size(); i < n; i++) {
             snapshot.getQuick(i).dataTxnCommitted(tableToken, txn, timestamp, walId, segmentId, segmentTxn);
         }
     }
 
+    public @NotNull WalListener getPrimary() {
+        return primary;
+    }
+
+    /**
+     * Whether no additional listener is registered. The primary listener does not count.
+     */
     public boolean isEmpty() {
         return listeners.size() == 0;
     }
 
     @Override
     public void nonDataTxnCommitted(TableToken tableToken, long txn, long timestamp) {
+        primary.nonDataTxnCommitted(tableToken, txn, timestamp);
         ObjList<WalListener> snapshot = listeners;
         for (int i = 0, n = snapshot.size(); i < n; i++) {
             snapshot.getQuick(i).nonDataTxnCommitted(tableToken, txn, timestamp);
@@ -102,18 +121,30 @@ public class CompositeWalListener implements WalListener {
 
     @Override
     public void segmentClosed(final TableToken tableToken, long txn, int walId, int segmentId) {
+        primary.segmentClosed(tableToken, txn, walId, segmentId);
         ObjList<WalListener> snapshot = listeners;
         for (int i = 0, n = snapshot.size(); i < n; i++) {
             snapshot.getQuick(i).segmentClosed(tableToken, txn, walId, segmentId);
         }
     }
 
+    /**
+     * Replaces the primary listener. Additional listeners stay registered.
+     */
+    public void setPrimary(@NotNull WalListener primary) {
+        this.primary = primary;
+    }
+
+    /**
+     * The number of additional listeners. The primary listener does not count.
+     */
     public int size() {
         return listeners.size();
     }
 
     @Override
     public void tableCreated(TableToken tableToken, long timestamp) {
+        primary.tableCreated(tableToken, timestamp);
         ObjList<WalListener> snapshot = listeners;
         for (int i = 0, n = snapshot.size(); i < n; i++) {
             snapshot.getQuick(i).tableCreated(tableToken, timestamp);
@@ -122,6 +153,7 @@ public class CompositeWalListener implements WalListener {
 
     @Override
     public void tableDropped(TableToken tableToken, long txn, long timestamp) {
+        primary.tableDropped(tableToken, txn, timestamp);
         ObjList<WalListener> snapshot = listeners;
         for (int i = 0, n = snapshot.size(); i < n; i++) {
             snapshot.getQuick(i).tableDropped(tableToken, txn, timestamp);
@@ -130,6 +162,7 @@ public class CompositeWalListener implements WalListener {
 
     @Override
     public void tableRenamed(TableToken tableToken, long txn, long timestamp, TableToken oldTableToken) {
+        primary.tableRenamed(tableToken, txn, timestamp, oldTableToken);
         ObjList<WalListener> snapshot = listeners;
         for (int i = 0, n = snapshot.size(); i < n; i++) {
             snapshot.getQuick(i).tableRenamed(tableToken, txn, timestamp, oldTableToken);
@@ -137,7 +170,17 @@ public class CompositeWalListener implements WalListener {
     }
 
     @Override
+    public void tableSuspendedOnApplyFailure(TableToken tableToken, ErrorTag errorTag, CharSequence errorMessage) {
+        primary.tableSuspendedOnApplyFailure(tableToken, errorTag, errorMessage);
+        ObjList<WalListener> snapshot = listeners;
+        for (int i = 0, n = snapshot.size(); i < n; i++) {
+            snapshot.getQuick(i).tableSuspendedOnApplyFailure(tableToken, errorTag, errorMessage);
+        }
+    }
+
+    @Override
     public void walClosed(TableToken tableToken, long txn, int walId) {
+        primary.walClosed(tableToken, txn, walId);
         ObjList<WalListener> snapshot = listeners;
         for (int i = 0, n = snapshot.size(); i < n; i++) {
             snapshot.getQuick(i).walClosed(tableToken, txn, walId);

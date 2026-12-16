@@ -25,6 +25,8 @@
 package io.questdb.test.cutlass.pgwire;
 
 import io.questdb.PropertyKey;
+import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
@@ -40,6 +42,51 @@ public class PGParquetTest extends BasePGTest {
         super.setUp();
         node1.setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 13);
         node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+    }
+
+    @Test
+    public void testNativePlanCacheRecompilesAfterParquetConversion() throws Exception {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "CREATE TABLE x (val VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY"
+            )) {
+                Assert.assertFalse(ps.execute());
+            }
+            try (PreparedStatement ps = connection.prepareStatement(
+                    """
+                            INSERT INTO x
+                            SELECT x::VARCHAR, timestamp_sequence('2024-01-01', 100_000)
+                            FROM long_sequence(5000)
+                            """
+            )) {
+                Assert.assertFalse(ps.execute());
+            }
+
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "INSERT INTO x VALUES ('5001', '2024-01-02T02:00:00.000000Z')"
+            )) {
+                Assert.assertFalse(ps.execute());
+            }
+
+            final String query = "SELECT val FROM x WHERE val = '-1'";
+            final String expected = "val[VARCHAR]\n";
+            try (PreparedStatement ps = connection.prepareStatement(query); ResultSet rs = ps.executeQuery()) {
+                assertResultSet(expected, sink, rs);
+            }
+
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "ALTER TABLE x CONVERT PARTITION TO PARQUET WHERE ts >= 0 WITH (bloom_filter_columns = 'val')"
+            )) {
+                Assert.assertFalse(ps.execute());
+            }
+
+            ParquetRowGroupFilter.resetRowGroupsSkipped();
+            try (PreparedStatement ps = connection.prepareStatement(query); ResultSet rs = ps.executeQuery()) {
+                sink.clear();
+                assertResultSet(expected, sink, rs);
+            }
+            Assert.assertTrue(ParquetRowGroupFilter.getRowGroupsSkipped() > 0);
+        });
     }
 
     @Test
@@ -152,5 +199,48 @@ public class PGParquetTest extends BasePGTest {
                 }
             }
         });
+    }
+
+    @Test
+    public void testReadParquetPartialFieldIdsPreparedTwice() throws Exception {
+        // DuckDB wrote BIGINT b, without a field id, at position 0 and INT a, of field id 0, at position 1, and
+        // reads a = 0, 1, ..., 9 and b = 0, 10, ..., 90. The query workers turn on the parallel read_parquet().
+        final int previousWorkerCount = sharedQueryWorkerCount;
+        final String previousInputRoot = inputRoot;
+        sharedQueryWorkerCount = 2;
+        inputRoot = root;
+        try {
+            assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+                java.nio.file.Files.copy(
+                        java.nio.file.Paths.get(TestUtils.getTestResourcePath("/sqllogictest/data/parquet-testing/partial_field_ids_widths.parquet")),
+                        java.nio.file.Paths.get(root, "partial_field_ids_widths.parquet"),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING
+                );
+                final String expected = """
+                        a[INTEGER],b[BIGINT]
+                        0,0
+                        1,10
+                        2,20
+                        3,30
+                        4,40
+                        5,50
+                        6,60
+                        7,70
+                        8,80
+                        9,90
+                        """;
+                try (PreparedStatement ps = connection.prepareStatement("SELECT a, b FROM read_parquet('partial_field_ids_widths.parquet')")) {
+                    for (int i = 0; i < 2; i++) {
+                        try (ResultSet rs = ps.executeQuery()) {
+                            sink.clear();
+                            assertResultSet(expected, sink, rs);
+                        }
+                    }
+                }
+            });
+        } finally {
+            sharedQueryWorkerCount = previousWorkerCount;
+            inputRoot = previousInputRoot;
+        }
     }
 }

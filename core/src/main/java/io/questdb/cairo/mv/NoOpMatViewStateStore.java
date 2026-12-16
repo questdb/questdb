@@ -26,6 +26,7 @@ package io.questdb.cairo.mv;
 
 import io.questdb.cairo.TableToken;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 public class NoOpMatViewStateStore implements MatViewStateStore {
@@ -50,7 +51,21 @@ public class NoOpMatViewStateStore implements MatViewStateStore {
     }
 
     @Override
+    public void enqueueAddRefreshRange(
+            TableToken matViewToken,
+            TableToken baseTableToken,
+            long rangeFrom,
+            long rangeTo,
+            long baseTableTxn
+    ) {
+    }
+
+    @Override
     public void enqueueFullRefresh(TableToken matViewToken) {
+    }
+
+    @Override
+    public void enqueueFullRefresh(TableToken matViewToken, @Nullable Object fullRefreshOwner) {
     }
 
     @Override
@@ -59,6 +74,16 @@ public class NoOpMatViewStateStore implements MatViewStateStore {
 
     @Override
     public void enqueueInvalidate(TableToken matViewToken, String invalidationReason) {
+    }
+
+    @Override
+    public void enqueueInvalidate(
+            TableToken matViewToken,
+            String invalidationReason,
+            @Nullable TableToken invalidationBaseTableToken,
+            long invalidationBaseTxn,
+            boolean isInvalidationForced
+    ) {
     }
 
     @Override
@@ -74,8 +99,18 @@ public class NoOpMatViewStateStore implements MatViewStateStore {
     }
 
     @Override
+    public long getLastBaseTableTruncateTxn(TableToken baseTableToken) {
+        return -1;
+    }
+
+    @Override
     public MatViewState getViewState(TableToken matViewToken) {
         return null;
+    }
+
+    @Override
+    public boolean isRefreshQueueEmpty() {
+        return true;
     }
 
     @Override
@@ -91,7 +126,49 @@ public class NoOpMatViewStateStore implements MatViewStateStore {
     }
 
     @Override
+    public void notifyBaseTableTruncate(TableToken baseTableToken, long seqTxn) {
+    }
+
+    @Override
+    public void notifyRefreshRetry(TableToken matViewToken, long retryAfterMicros) {
+    }
+
+    @Override
+    public void reenqueueFailedPendingTasks() {
+    }
+
+    @Override
+    public void reenqueuePendingOnResume(TableToken matViewToken) {
+    }
+
+    @Override
+    public void reenqueueRefreshTask(MatViewRefreshTask task) {
+        // No-op: a read-only/replica node discards its refresh queue and rebuilds from disk on promote.
+    }
+
+    @Override
     public void removeViewState(TableToken matViewToken) {
+    }
+
+    @Override
+    public void requestPendingFullRefreshReenqueue(MatViewState viewState) {
+    }
+
+    @Override
+    public void requestPendingIncrementalRefreshReenqueue(MatViewState viewState) {
+    }
+
+    @Override
+    public void requestPendingInvalidationReenqueue(MatViewState viewState) {
+    }
+
+    @Override
+    public void syncViewDefinition(
+            @NotNull TableToken matViewToken,
+            @NotNull MatViewState state,
+            @NotNull MatViewDefinition expected,
+            @NotNull MatViewDefinition updated
+    ) {
     }
 
     @Override

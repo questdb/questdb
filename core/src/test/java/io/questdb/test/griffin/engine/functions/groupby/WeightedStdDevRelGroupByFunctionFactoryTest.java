@@ -35,14 +35,16 @@ public class WeightedStdDevRelGroupByFunctionFactoryTest extends AbstractCairoTe
     public void testWeightedStddevRelAllSameValues() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tango as (SELECT 17.2151921 value, rnd_double() weight FROM long_sequence(100))");
-            assertSql(
-                    "weighted_stddev_rel\n0.0\n",
-                    "SELECT weighted_stddev_rel(value, weight) FROM tango"
-            );
-            assertSql(
-                    "weighted_stddev\n0.0\n",
-                    "SELECT weighted_stddev(value, weight) FROM tango"
-            );
+            assertQuery("SELECT weighted_stddev_rel(value, weight) FROM tango")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("weighted_stddev_rel\n0.0\n");
+            assertQuery("SELECT weighted_stddev(value, weight) FROM tango")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("weighted_stddev\n0.0\n");
         });
     }
 
@@ -50,14 +52,16 @@ public class WeightedStdDevRelGroupByFunctionFactoryTest extends AbstractCairoTe
     public void testWeightedStddevRelDoubleValues() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tango as (SELECT x::DOUBLE x FROM long_sequence(100))");
-            assertSql(
-                    "weighted_stddev_rel\n23.84414071334121\n",
-                    "SELECT weighted_stddev_rel(x, 101.0 - x) FROM tango"
-            );
-            assertSql(
-                    "weighted_stddev\n23.84414071334121\n",
-                    "SELECT weighted_stddev(x, 101.0 - x) FROM tango"
-            );
+            assertQuery("SELECT weighted_stddev_rel(x, 101.0 - x) FROM tango")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("weighted_stddev_rel\n23.84414071334121\n");
+            assertQuery("SELECT weighted_stddev(x, 101.0 - x) FROM tango")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("weighted_stddev\n23.84414071334121\n");
         });
     }
 
@@ -67,14 +71,16 @@ public class WeightedStdDevRelGroupByFunctionFactoryTest extends AbstractCairoTe
             execute("CREATE TABLE tango(x DOUBLE)");
             execute("INSERT INTO 'tango' VALUES (null)");
             execute("INSERT INTO 'tango' SELECT x FROM long_sequence(100)");
-            assertSql(
-                    "weighted_stddev_rel\n23.84414071334121\n",
-                    "SELECT weighted_stddev_rel(x, 101.0 - x) FROM tango"
-            );
-            assertSql(
-                    "weighted_stddev\n23.84414071334121\n",
-                    "SELECT weighted_stddev(x, 101.0 - x) FROM tango"
-            );
+            assertQuery("SELECT weighted_stddev_rel(x, 101.0 - x) FROM tango")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("weighted_stddev_rel\n23.84414071334121\n");
+            assertQuery("SELECT weighted_stddev(x, 101.0 - x) FROM tango")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("weighted_stddev\n23.84414071334121\n");
         });
     }
 
@@ -82,14 +88,16 @@ public class WeightedStdDevRelGroupByFunctionFactoryTest extends AbstractCairoTe
     public void testWeightedStddevRelFloatValues() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tango as (SELECT x::FLOAT value, (101.0 - x)::FLOAT weight FROM long_sequence(100))");
-            assertSql(
-                    "weighted_stddev_rel\n23.84414071334121\n",
-                    "SELECT weighted_stddev_rel(value, weight) FROM tango"
-            );
-            assertSql(
-                    "weighted_stddev\n23.84414071334121\n",
-                    "SELECT weighted_stddev(value, weight) FROM tango"
-            );
+            assertQuery("SELECT weighted_stddev_rel(value, weight) FROM tango")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("weighted_stddev_rel\n23.84414071334121\n");
+            assertQuery("SELECT weighted_stddev(value, weight) FROM tango")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("weighted_stddev\n23.84414071334121\n");
         });
     }
 
@@ -97,12 +105,16 @@ public class WeightedStdDevRelGroupByFunctionFactoryTest extends AbstractCairoTe
     public void testWeightedStddevRelHugeValuesAndWeights() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tango as (SELECT 100_000_000 * x x FROM long_sequence(1_000_000))");
-            assertSql(
-                    "weighted_stddev_rel\n2.3570253538446816E13\n", "SELECT weighted_stddev_rel(x, x) FROM tango"
-            );
-            assertSql(
-                    "weighted_stddev\n2.3570253538446816E13\n", "SELECT weighted_stddev(x, x) FROM tango"
-            );
+            assertQuery("SELECT weighted_stddev_rel(x, x) FROM tango")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("weighted_stddev_rel\n2.3570253538446816E13\n");
+            assertQuery("SELECT weighted_stddev(x, x) FROM tango")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("weighted_stddev\n2.3570253538446816E13\n");
         });
     }
 
@@ -110,14 +122,16 @@ public class WeightedStdDevRelGroupByFunctionFactoryTest extends AbstractCairoTe
     public void testWeightedStddevRelIntValues() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tango as (SELECT x::INT value, (101 - x) weight FROM long_sequence(100))");
-            assertSql(
-                    "weighted_stddev_rel\n23.84414071334121\n",
-                    "SELECT weighted_stddev_rel(value, weight) FROM tango"
-            );
-            assertSql(
-                    "weighted_stddev\n23.84414071334121\n",
-                    "SELECT weighted_stddev(value, weight) FROM tango"
-            );
+            assertQuery("SELECT weighted_stddev_rel(value, weight) FROM tango")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("weighted_stddev_rel\n23.84414071334121\n");
+            assertQuery("SELECT weighted_stddev(value, weight) FROM tango")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("weighted_stddev\n23.84414071334121\n");
         });
     }
 
@@ -125,54 +139,64 @@ public class WeightedStdDevRelGroupByFunctionFactoryTest extends AbstractCairoTe
     public void testWeightedStddevRelNoValues() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tango(x int)");
-            assertSql(
-                    "weighted_stddev_rel\nnull\n", "SELECT weighted_stddev_rel(x, x) FROM tango"
-            );
-            assertSql(
-                    "weighted_stddev\nnull\n", "SELECT weighted_stddev(x, x) FROM tango"
-            );
+            assertQuery("SELECT weighted_stddev_rel(x, x) FROM tango")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("weighted_stddev_rel\nnull\n");
+            assertQuery("SELECT weighted_stddev(x, x) FROM tango")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("weighted_stddev\nnull\n");
         });
     }
 
     @Test
     public void testWeightedStddevRelNullValues() throws Exception {
         assertMemoryLeak(() -> {
-            assertSql(
-                    "weighted_stddev_rel\nnull\n",
-                    "SELECT weighted_stddev_rel(x, 1.0) FROM (SELECT null::double x FROM long_sequence(100))"
-            );
-            assertSql(
-                    "weighted_stddev\nnull\n",
-                    "SELECT weighted_stddev(x, 1.0) FROM (SELECT null::double x FROM long_sequence(100))"
-            );
+            assertQuery("SELECT weighted_stddev_rel(x, 1.0) FROM (SELECT null::double x FROM long_sequence(100))")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("weighted_stddev_rel\nnull\n");
+            assertQuery("SELECT weighted_stddev(x, 1.0) FROM (SELECT null::double x FROM long_sequence(100))")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("weighted_stddev\nnull\n");
         });
     }
 
     @Test
     public void testWeightedStddevRelNullValuesAndWeights() throws Exception {
         assertMemoryLeak(() -> {
-            assertSql(
-                    "weighted_stddev_rel\nnull\n",
-                    "SELECT weighted_stddev_rel(x, x) FROM (SELECT null::double x FROM long_sequence(100))"
-            );
-            assertSql(
-                    "weighted_stddev\nnull\n",
-                    "SELECT weighted_stddev(x, x) FROM (SELECT null::double x FROM long_sequence(100))"
-            );
+            assertQuery("SELECT weighted_stddev_rel(x, x) FROM (SELECT null::double x FROM long_sequence(100))")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("weighted_stddev_rel\nnull\n");
+            assertQuery("SELECT weighted_stddev(x, x) FROM (SELECT null::double x FROM long_sequence(100))")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("weighted_stddev\nnull\n");
         });
     }
 
     @Test
     public void testWeightedStddevRelNullWeights() throws Exception {
         assertMemoryLeak(() -> {
-            assertSql(
-                    "weighted_stddev_rel\nnull\n",
-                    "SELECT weighted_stddev_rel(1.0, x) FROM (SELECT null::double x FROM long_sequence(100))"
-            );
-            assertSql(
-                    "weighted_stddev\nnull\n",
-                    "SELECT weighted_stddev(1.0, x) FROM (SELECT null::double x FROM long_sequence(100))"
-            );
+            assertQuery("SELECT weighted_stddev_rel(1.0, x) FROM (SELECT null::double x FROM long_sequence(100))")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("weighted_stddev_rel\nnull\n");
+            assertQuery("SELECT weighted_stddev(1.0, x) FROM (SELECT null::double x FROM long_sequence(100))")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("weighted_stddev\nnull\n");
         });
     }
 
@@ -181,12 +205,16 @@ public class WeightedStdDevRelGroupByFunctionFactoryTest extends AbstractCairoTe
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tango(x double)");
             execute("INSERT INTO 'tango' VALUES (17.2151920)");
-            assertSql(
-                    "weighted_stddev_rel\nnull\n", "SELECT weighted_stddev_rel(x, x) FROM tango"
-            );
-            assertSql(
-                    "weighted_stddev\nnull\n", "SELECT weighted_stddev(x, x) FROM tango"
-            );
+            assertQuery("SELECT weighted_stddev_rel(x, x) FROM tango")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("weighted_stddev_rel\nnull\n");
+            assertQuery("SELECT weighted_stddev(x, x) FROM tango")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("weighted_stddev\nnull\n");
         });
     }
 
@@ -220,20 +248,80 @@ public class WeightedStdDevRelGroupByFunctionFactoryTest extends AbstractCairoTe
             double stddev0 = Double.parseDouble(hour0Stddev.trim().split("\n")[1]);
             double stddev2 = Double.parseDouble(hour2Stddev.trim().split("\n")[1]);
 
-            assertSql(
-                    "ts\tround\n" +
+            assertQuery("SELECT ts, round(weighted_stddev_rel(value, weight), 8) FROM test_fill SAMPLE BY 1h FILL(PREV)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("ts\tround\n" +
                             "1970-01-01T00:00:00.000000Z\t" + stddev0 + "\n" +
                             "1970-01-01T01:00:00.000000Z\t" + stddev0 + "\n" +
-                            "1970-01-01T02:00:00.000000Z\t" + stddev2 + "\n",
-                    "SELECT ts, round(weighted_stddev_rel(value, weight), 8) FROM test_fill SAMPLE BY 1h FILL(PREV)"
-            );
-            assertSql(
-                    "ts\tround\n" +
+                            "1970-01-01T02:00:00.000000Z\t" + stddev2 + "\n");
+            assertQuery("SELECT ts, round(weighted_stddev_rel(value, weight), 8) FROM test_fill SAMPLE BY 1h FILL(NULL)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("ts\tround\n" +
                             "1970-01-01T00:00:00.000000Z\t" + stddev0 + "\n" +
                             "1970-01-01T01:00:00.000000Z\tnull\n" +
-                            "1970-01-01T02:00:00.000000Z\t" + stddev2 + "\n",
-                    "SELECT ts, round(weighted_stddev_rel(value, weight), 8) FROM test_fill SAMPLE BY 1h FILL(NULL)"
-            );
+                            "1970-01-01T02:00:00.000000Z\t" + stddev2 + "\n");
+        });
+    }
+
+    @Test
+    public void testWeightedStddevRelSampleByFillNegativeWeight() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE test_fill (value DOUBLE, weight DOUBLE, ts TIMESTAMP) TIMESTAMP(ts)");
+            // Hour 2 holds a negative weight and returns NULL. Hours 1 and 3 are gaps.
+            execute("""
+                    INSERT INTO test_fill VALUES
+                        (1.0, 1.0, '1970-01-01T00:00'),
+                        (2.0, 1.0, '1970-01-01T00:30'),
+                        (3.0, 1.0, '1970-01-01T00:45'),
+                        (1.0, 3.0, '1970-01-01T02:00'),
+                        (2.0, -1.0, '1970-01-01T02:15'),
+                        (3.0, 2.0, '1970-01-01T02:30'),
+                        (1.0, 1.0, '1970-01-01T04:00'),
+                        (2.0, 1.0, '1970-01-01T04:15'),
+                        (3.0, 1.0, '1970-01-01T04:30'),
+                        (4.0, 1.0, '1970-01-01T04:45'),
+                        (5.0, 1.0, '1970-01-01T04:50')
+                    """);
+            assertQuery("SELECT ts, round(weighted_stddev_rel(value, weight), 12) FROM test_fill SAMPLE BY 1h FILL(PREV)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tround
+                            1970-01-01T00:00:00.000000Z\t1.0
+                            1970-01-01T01:00:00.000000Z\t1.0
+                            1970-01-01T02:00:00.000000Z\tnull
+                            1970-01-01T03:00:00.000000Z\tnull
+                            1970-01-01T04:00:00.000000Z\t1.581138830084
+                            """);
+            assertQuery("SELECT ts, round(weighted_stddev_rel(value, weight), 12) FROM test_fill SAMPLE BY 1h FILL(LINEAR)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tround
+                            1970-01-01T00:00:00.000000Z\t1.0
+                            1970-01-01T01:00:00.000000Z\tnull
+                            1970-01-01T02:00:00.000000Z\tnull
+                            1970-01-01T03:00:00.000000Z\tnull
+                            1970-01-01T04:00:00.000000Z\t1.581138830084
+                            """);
+            assertQuery("SELECT ts, round(weighted_stddev_rel(value, weight), 12) FROM test_fill SAMPLE BY 1h FILL(NULL)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tround
+                            1970-01-01T00:00:00.000000Z\t1.0
+                            1970-01-01T01:00:00.000000Z\tnull
+                            1970-01-01T02:00:00.000000Z\tnull
+                            1970-01-01T03:00:00.000000Z\tnull
+                            1970-01-01T04:00:00.000000Z\t1.581138830084
+                            """);
         });
     }
 
@@ -242,88 +330,156 @@ public class WeightedStdDevRelGroupByFunctionFactoryTest extends AbstractCairoTe
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tango as (SELECT x::DOUBLE x FROM long_sequence(100))");
             execute("INSERT INTO 'tango' VALUES (null)");
-            assertSql(
-                    "weighted_stddev_rel\n23.84414071334121\n",
-                    "SELECT weighted_stddev_rel(x, 101.0 - x) FROM tango"
-            );
-            assertSql(
-                    "weighted_stddev\n23.84414071334121\n",
-                    "SELECT weighted_stddev(x, 101.0 - x) FROM tango"
-            );
+            assertQuery("SELECT weighted_stddev_rel(x, 101.0 - x) FROM tango")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("weighted_stddev_rel\n23.84414071334121\n");
+            assertQuery("SELECT weighted_stddev(x, 101.0 - x) FROM tango")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("weighted_stddev\n23.84414071334121\n");
         });
     }
 
     @Test
     public void testWeightedStddevRelZeroAndNegativeWeight() throws Exception {
         assertMemoryLeak(() -> {
-            assertSql(
-                    """
+            assertQuery("SELECT weighted_stddev_rel(x, 0) FROM long_sequence(10)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
                             weighted_stddev_rel
                             null
-                            """,
-                    "SELECT weighted_stddev_rel(x, 0) FROM long_sequence(10)"
-            );
-            assertSql(
-                    """
+                            """);
+            assertQuery("SELECT weighted_stddev(x, 0) FROM long_sequence(10)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
                             weighted_stddev
                             null
-                            """,
-                    "SELECT weighted_stddev(x, 0) FROM long_sequence(10)"
-            );
-            assertSql(
-                    """
+                            """);
+            assertQuery("""
+                    SELECT weighted_stddev_rel(
+                        x,
+                        CASE WHEN x < 3 THEN 1 ELSE 0 END
+                    ) FROM long_sequence(10)
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
                             weighted_stddev_rel
                             0.7071067811865476
-                            """,
-                    """
-                            SELECT weighted_stddev_rel(
-                                x,
-                                CASE WHEN x < 3 THEN 1 ELSE 0 END
-                            ) FROM long_sequence(10)
-                            """
-            );
-            assertSql(
-                    """
+                            """);
+            assertQuery("""
+                    SELECT weighted_stddev(
+                        x,
+                        CASE WHEN x < 3 THEN 1 ELSE 0 END
+                    ) FROM long_sequence(10)
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
                             weighted_stddev
                             0.7071067811865476
-                            """,
-                    """
-                            SELECT weighted_stddev(
-                                x,
-                                CASE WHEN x < 3 THEN 1 ELSE 0 END
-                            ) FROM long_sequence(10)
-                            """
-            );
+                            """);
+            // A negative weight makes the result NULL. The running weight sum never reaches zero here.
+            assertQuery("SELECT weighted_stddev_rel(x, CASE WHEN x = 1 THEN -1 ELSE x END) FROM long_sequence(11)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            weighted_stddev_rel
+                            null
+                            """);
+            assertQuery("SELECT weighted_stddev(x, CASE WHEN x = 1 THEN -1 ELSE x END) FROM long_sequence(11)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            weighted_stddev
+                            null
+                            """);
+            // Negative zero is a zero weight, which skips the row.
+            assertQuery("""
+                    SELECT weighted_stddev_rel(
+                        x,
+                        CASE WHEN x < 3 THEN 1.0 ELSE x * -0.0 END
+                    ) FROM long_sequence(10)
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            weighted_stddev_rel
+                            0.7071067811865476
+                            """);
+            // A NULL sample skips the row, whatever its weight.
+            assertQuery("""
+                    SELECT weighted_stddev_rel(
+                        CASE WHEN x = 5 THEN NULL ELSE x END,
+                        CASE WHEN x = 5 THEN -1 ELSE 1 END
+                    ) FROM long_sequence(10)
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            weighted_stddev_rel
+                            3.2058973436118907
+                            """);
+            // A negative weight affects its own group only.
+            assertQuery("""
+                    SELECT x % 2 k, weighted_stddev_rel(x, CASE WHEN x = 7 THEN -1 ELSE 1 END)
+                    FROM long_sequence(10)
+                    ORDER BY k
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tweighted_stddev_rel
+                            0\t3.1622776601683795
+                            1\tnull
+                            """);
             // Weights sum to zero
-            assertSql(
-                    """
+            assertQuery("SELECT weighted_stddev_rel(x, x - 6) FROM long_sequence(11)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
                             weighted_stddev_rel
                             null
-                            """,
-                    "SELECT weighted_stddev_rel(x, x - 6) FROM long_sequence(11)"
-            );
-            assertSql(
-                    """
+                            """);
+            assertQuery("SELECT weighted_stddev(x, x - 6) FROM long_sequence(11)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
                             weighted_stddev
                             null
-                            """,
-                    "SELECT weighted_stddev(x, x - 6) FROM long_sequence(11)"
-            );
+                            """);
             // Weights all negative
-            assertSql(
-                    """
+            assertQuery("SELECT weighted_stddev_rel(x, x - 12) FROM long_sequence(11)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
                             weighted_stddev_rel
                             null
-                            """,
-                    "SELECT weighted_stddev_rel(x, x - 12) FROM long_sequence(11)"
-            );
-            assertSql(
-                    """
+                            """);
+            assertQuery("SELECT weighted_stddev(x, x - 12) FROM long_sequence(11)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
                             weighted_stddev
                             null
-                            """,
-                    "SELECT weighted_stddev(x, x - 12) FROM long_sequence(11)"
-            );
+                            """);
         });
     }
 

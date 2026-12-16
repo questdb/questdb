@@ -24,126 +24,209 @@
 
 package io.questdb.cairo;
 
-import io.questdb.griffin.engine.table.parquet.OwnedMemoryPartitionDescriptor;
-import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
+import io.questdb.cairo.vm.Vm;
+import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
-import io.questdb.griffin.engine.table.parquet.PartitionUpdater;
 import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
 import io.questdb.std.DirectIntList;
-import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Unsafe;
 
-import java.io.Closeable;
-
-public class O3ParquetMergeContext implements Closeable {
+public class O3ParquetMergeContext extends ParquetConversionContext {
+    // Initial size of the rebase aux arena (see getRebaseAuxMem). Grown on demand.
+    private static final long REBASE_AUX_ARENA_PAGE_SIZE = 16 * 1024;
     private ObjList<O3ParquetMergeStrategy.MergeAction> actionsBuf;
-    private IntList activeColIndices;
-    private IntList activeToDecodeIdx;
-    private PartitionDescriptor chunkDescriptor;
+    private DirectIntList bloomFilterColumns;
+    // The column ids of the non-timestamp dedup keys, see TableUtils.collectDedupKeyIds()
+    private DirectIntList dedupKeyIds;
+    // Non-owning descriptor for the O3-only writers (writeFreshParquetFromO3 +
+    // copyO3ToRowGroup). Column pointers reference already-sorted/deduped O3
+    // source buffers — and the merge index for the designated timestamp — so
+    // nothing in this descriptor needs to be freed by the descriptor itself.
+    private PartitionDescriptor freshPartitionDescriptor;
     private LongList gapO3Ranges;
+    // Whether the merge index waits for the pass that puts the rows of each timestamp in dedup key order, see
+    // setMergeKeySortPending()
+    private boolean isMergeKeySortPending;
+    // Whether the first stage of the merge that keepRowGroupMerge() kept prepared the designated timestamp and
+    // the dedup key columns only
+    private boolean isPreparedMergeKeyColumnsOnly;
+    // The MERGE among the unchanged merge actions whose row groups hold NULLs of a column without NULL that may
+    // be the rows of the column top that the output keeps, -1 when there is none, see setKeptTopMergeAction()
+    private int keptTopMergeAction = -1;
+    // Decode buffers of the designated timestamp and the dedup key columns of a SKIP row group merge.
+    // They are apart from getRowGroupBuffers() because a parquet rewrite can copy row groups through
+    // ParquetRowGroupMaterializer, which decodes into the shared buffers, between the two stages of
+    // the merge. See O3PartitionJob.mergeRowGroupPrepare().
+    private RowGroupBuffers keyRowGroupBuffers;
+    // The first stage of a row group merge hands the number of active columns, the active column
+    // lists and the merge index, which this context owns, to the second stage. The lists are apart
+    // from the shared lists of ParquetConversionContext for the same reason as keyRowGroupBuffers.
+    private int mergeActiveColCount;
+    private IntList mergeActiveColIndices;
+    private IntList mergeActiveToDecodeIdx;
+    // the dedup version whose keys order the rows of the merge index within each timestamp, see
+    // setMergeDedupSortVersion()
+    private long mergeDedupSortVersion = ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET;
     private LongList mergeDstBufs;
+    // the columns that the first stage of the row group merge decoded
+    private int mergeFirstStageDecodedColumnCount;
+    private long mergeIndexAddr;
+    private long mergeIndexSize;
+    // the stored designated timestamps of the row group merge, as its first stage decoded them
+    private long mergeTimestampDataAddr;
     private LongList nullBufs;
-    private IntIntHashMap parquetColIdToIdx;
-    private DirectIntList parquetColumns;
-    private ParquetMetaFileReader parquetMetaReader;
-    private ParquetPartitionDecoder partitionDecoder;
-    private OwnedMemoryPartitionDescriptor partitionDescriptor;
-    private PartitionUpdater partitionUpdater;
+    // The merge action whose row group merge keepRowGroupMerge() kept, -1 when there is none, and the rows that
+    // its dedup dropped
+    private int preparedMergeActionIndex = -1;
+    private long preparedMergeDuplicateCount;
+    private MemoryCARW rebaseAuxMem;
     private LongList rgO3Ranges;
     private LongList rowGroupBounds;
-    private RowGroupBuffers rowGroupBuffers;
+    private LongList rowGroupIndexRowLos;
+    private IntList rowGroupOrder;
     private LongList srcPtrs;
-    private IntList tableToParquetIdx;
+    // The merge actions [unchangedMergeActionLo, unchangedMergeActionHi) of the partition whose MERGEs the merge loop
+    // leaves as stored, see setUnchangedMergeActions()
+    private int unchangedMergeActionHi;
+    private int unchangedMergeActionLo;
 
     public O3ParquetMergeContext() {
+        super(MemoryTag.NATIVE_O3);
         actionsBuf = new ObjList<>();
-        activeColIndices = new IntList();
-        activeToDecodeIdx = new IntList();
-        chunkDescriptor = new PartitionDescriptor();
+        bloomFilterColumns = new DirectIntList(16, MemoryTag.NATIVE_O3);
+        dedupKeyIds = new DirectIntList(8, MemoryTag.NATIVE_O3);
+        freshPartitionDescriptor = new PartitionDescriptor();
         gapO3Ranges = new LongList();
+        keyRowGroupBuffers = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_PARTITION_UPDATER);
+        mergeActiveColIndices = new IntList();
+        mergeActiveToDecodeIdx = new IntList();
         mergeDstBufs = new LongList();
         nullBufs = new LongList();
-        parquetColumns = new DirectIntList(64, MemoryTag.NATIVE_O3);
-        parquetColIdToIdx = new IntIntHashMap();
-        parquetMetaReader = new ParquetMetaFileReader();
-        partitionDecoder = new ParquetPartitionDecoder();
-        partitionDescriptor = new OwnedMemoryPartitionDescriptor();
-        partitionUpdater = new PartitionUpdater();
+        rebaseAuxMem = Vm.getCARWInstance(REBASE_AUX_ARENA_PAGE_SIZE, Integer.MAX_VALUE, MemoryTag.NATIVE_O3);
         rgO3Ranges = new LongList();
-        rowGroupBuffers = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_PARTITION_UPDATER);
         rowGroupBounds = new LongList();
+        rowGroupIndexRowLos = new LongList();
+        rowGroupOrder = new IntList();
         srcPtrs = new LongList();
-        tableToParquetIdx = new IntList();
     }
 
+    @Override
     public void clear() {
-        activeColIndices.clear();
-        activeToDecodeIdx.clear();
-        chunkDescriptor.clear();
+        super.clear();
+        bloomFilterColumns.clear();
+        dedupKeyIds.clear();
+        freshPartitionDescriptor.clear();
         gapO3Ranges.clear();
         mergeDstBufs.clear();
         nullBufs.clear();
-        parquetColIdToIdx.clear();
-        parquetColumns.clear();
-        parquetMetaReader.clear();
-        partitionDescriptor.clear();
         rgO3Ranges.clear();
         rowGroupBounds.clear();
+        rowGroupIndexRowLos.clear();
+        rowGroupOrder.clear();
         srcPtrs.clear();
-        tableToParquetIdx.clear();
+        keptTopMergeAction = -1;
+        unchangedMergeActionLo = 0;
+        unchangedMergeActionHi = 0;
     }
 
     @Override
     public void close() {
         actionsBuf = null;
-        activeColIndices = null;
-        activeToDecodeIdx = null;
-        chunkDescriptor = Misc.free(chunkDescriptor);
+        bloomFilterColumns = Misc.free(bloomFilterColumns);
+        dedupKeyIds = Misc.free(dedupKeyIds);
+        freshPartitionDescriptor = Misc.free(freshPartitionDescriptor);
         gapO3Ranges = null;
-        mergeDstBufs = null;
-        nullBufs = null;
-        parquetColIdToIdx = null;
-        parquetColumns = Misc.free(parquetColumns);
-        if (parquetMetaReader != null) {
-            // Reader does not own its mmap; clear() releases the lazily
-            // allocated native handle and zeros all fields.
-            parquetMetaReader.clear();
-            parquetMetaReader = null;
+        keyRowGroupBuffers = Misc.free(keyRowGroupBuffers);
+        mergeActiveColIndices = null;
+        mergeActiveToDecodeIdx = null;
+        // The merge index and the lists below are normally freed per row group,
+        // but on abnormal shutdown (worker thread death) they may still hold native
+        // memory. Each list stores [addr, size, addr, size] per column. Walk and free
+        // before dropping the references.
+        if (mergeIndexAddr != 0) {
+            mergeIndexAddr = Unsafe.free(mergeIndexAddr, mergeIndexSize, MemoryTag.NATIVE_O3);
+            mergeIndexSize = 0;
         }
-        partitionDecoder = Misc.free(partitionDecoder);
-        partitionDescriptor = Misc.free(partitionDescriptor);
-        partitionUpdater = Misc.free(partitionUpdater);
+        mergeDstBufs = freeNativePairsAndNull(mergeDstBufs);
+        nullBufs = freeNativePairsAndNull(nullBufs);
+        rebaseAuxMem = Misc.free(rebaseAuxMem);
         rgO3Ranges = null;
-        rowGroupBuffers = Misc.free(rowGroupBuffers);
         rowGroupBounds = null;
+        rowGroupIndexRowLos = null;
+        rowGroupOrder = null;
         srcPtrs = null;
-        tableToParquetIdx = null;
+        super.close();
+    }
+
+    /**
+     * Frees the native memory of a row group merge: the merge index and the source buffers that
+     * the merge allocated for converted, column top and missing columns. Call it once per row group,
+     * after the merge, whichever way it ends. A second call frees nothing.
+     */
+    public void freeRowGroupMerge() {
+        freeNativePairs(nullBufs);
+        if (mergeIndexAddr != 0) {
+            mergeIndexAddr = Unsafe.free(mergeIndexAddr, mergeIndexSize, MemoryTag.NATIVE_O3);
+        }
+        mergeIndexSize = 0;
+        mergeActiveColCount = 0;
+        mergeDedupSortVersion = ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET;
+        isMergeKeySortPending = false;
+        mergeFirstStageDecodedColumnCount = 0;
+        mergeTimestampDataAddr = 0;
+        preparedMergeActionIndex = -1;
     }
 
     public ObjList<O3ParquetMergeStrategy.MergeAction> getActionsBuf() {
         return actionsBuf;
     }
 
-    public IntList getActiveColIndices(int columnCount) {
-        activeColIndices.setPos(columnCount);
-        return activeColIndices;
+    public DirectIntList getBloomFilterColumns() {
+        return bloomFilterColumns;
     }
 
-    public IntList getActiveToDecodeIdx(int columnCount) {
-        activeToDecodeIdx.setPos(columnCount);
-        return activeToDecodeIdx;
+    public DirectIntList getDedupKeyIds() {
+        return dedupKeyIds;
     }
 
-    public PartitionDescriptor getChunkDescriptor() {
-        return chunkDescriptor;
+    public PartitionDescriptor getFreshPartitionDescriptor() {
+        return freshPartitionDescriptor;
     }
 
     public LongList getGapO3Ranges() {
         return gapO3Ranges;
+    }
+
+    // the MERGE that setKeptTopMergeAction() named, -1 when there is none
+    public int getKeptTopMergeAction() {
+        return keptTopMergeAction;
+    }
+
+    public RowGroupBuffers getKeyRowGroupBuffers() {
+        keyRowGroupBuffers.reopen();
+        return keyRowGroupBuffers;
+    }
+
+    public int getMergeActiveColCount() {
+        return mergeActiveColCount;
+    }
+
+    public IntList getMergeActiveColIndices() {
+        return mergeActiveColIndices;
+    }
+
+    public IntList getMergeActiveToDecodeIdx() {
+        return mergeActiveToDecodeIdx;
+    }
+
+    // the dedup version that the row groups the merge writes claim, see setMergeDedupSortVersion()
+    public long getMergeDedupSortVersion() {
+        return mergeDedupSortVersion;
     }
 
     public LongList getMergeDstBufs(int colCount) {
@@ -153,6 +236,26 @@ public class O3ParquetMergeContext implements Closeable {
         return mergeDstBufs;
     }
 
+    // the columns that the first stage of the row group merge decoded, see setMergeFirstStage()
+    public int getMergeFirstStageDecodedColumnCount() {
+        return mergeFirstStageDecodedColumnCount;
+    }
+
+    public long getMergeIndexAddr() {
+        return mergeIndexAddr;
+    }
+
+    // Number of rows of the merged row group, one merge index entry per row
+    public long getMergeRowCount() {
+        return mergeIndexSize / TableWriter.TIMESTAMP_MERGE_ENTRY_BYTES;
+    }
+
+    // the stored designated timestamps of the row group merge, see setMergeFirstStage()
+    public long getMergeTimestampDataAddr() {
+        assert mergeTimestampDataAddr != 0;
+        return mergeTimestampDataAddr;
+    }
+
     public LongList getNullBufs(int colCount) {
         final int requiredLen = colCount * 4;
         nullBufs.setPos(requiredLen);
@@ -160,29 +263,24 @@ public class O3ParquetMergeContext implements Closeable {
         return nullBufs;
     }
 
-    public IntIntHashMap getParquetColIdToIdx() {
-        parquetColIdToIdx.clear();
-        return parquetColIdToIdx;
+    public int getPreparedMergeActionIndex() {
+        return preparedMergeActionIndex;
     }
 
-    public DirectIntList getParquetColumns() {
-        return parquetColumns;
+    public long getPreparedMergeDuplicateCount() {
+        return preparedMergeDuplicateCount;
     }
 
-    public ParquetMetaFileReader getParquetMetaReader() {
-        return parquetMetaReader;
-    }
-
-    public ParquetPartitionDecoder getPartitionDecoder() {
-        return partitionDecoder;
-    }
-
-    public OwnedMemoryPartitionDescriptor getPartitionDescriptor() {
-        return partitionDescriptor;
-    }
-
-    public PartitionUpdater getPartitionUpdater() {
-        return partitionUpdater;
+    /**
+     * Reusable scratch arena for window-relative rebased var-column aux vectors.
+     * The caller sizes it once per apply (a later resize moves earlier slots),
+     * then hands out base+offset slots. {@link #releaseDecodeBuffers()} frees it
+     * when the partition task ends, as does {@link #close()}, and the next resize
+     * allocates it again: a slot is valid until the next resize or the end of the
+     * task.
+     */
+    public MemoryCARW getRebaseAuxMem() {
+        return rebaseAuxMem;
     }
 
     public LongList getRgO3Ranges() {
@@ -193,8 +291,12 @@ public class O3ParquetMergeContext implements Closeable {
         return rowGroupBounds;
     }
 
-    public RowGroupBuffers getRowGroupBuffers() {
-        return rowGroupBuffers;
+    public LongList getRowGroupIndexRowLos() {
+        return rowGroupIndexRowLos;
+    }
+
+    public IntList getRowGroupOrder() {
+        return rowGroupOrder;
     }
 
     public LongList getSrcPtrs(int colCount) {
@@ -204,22 +306,136 @@ public class O3ParquetMergeContext implements Closeable {
         return srcPtrs;
     }
 
-    public IntList getTableToParquetIdx(int columnCount) {
-        tableToParquetIdx.setAll(columnCount, -1);
-        return tableToParquetIdx;
+    public boolean isMergeKeySortPending() {
+        return isMergeKeySortPending;
+    }
+
+    public boolean isPreparedMergeKeyColumnsOnly() {
+        return isPreparedMergeKeyColumnsOnly;
+    }
+
+    // Whether the merge loop leaves the row groups of the MERGE at the given action index as stored, see
+    // setUnchangedMergeActions()
+    public boolean isUnchangedMergeAction(int actionIndex) {
+        return actionIndex >= unchangedMergeActionLo && actionIndex < unchangedMergeActionHi;
     }
 
     /**
-     * Releases the Rust-owned partition updater (file descriptors) held by
-     * the context while keeping it pooled for reuse. Call after each
-     * processParquetPartition() invocation.
-     * <p>
-     * Does not touch {@link ParquetMetaFileReader}: the caller owns the
-     * {@code _pm} mapping and is responsible for the {@code clear() + munmap}
-     * pair on the reader. See the lifecycle contract on
-     * {@link ParquetMetaFileReader}.
+     * Keeps the row group merge that the first stage, or both stages, prepared for the merge action
+     * at the given index, instead of freeing it: the merge loop completes it when it reaches the
+     * action. {@link #freeRowGroupMerge()} frees it and forgets the action.
+     *
+     * @param actionIndex      the index of the merge action
+     * @param duplicateCount   the rows that the dedup of the merge dropped
+     * @param isKeyColumnsOnly whether the first stage prepared the designated timestamp and the dedup
+     *                         key columns only, and the second stage has not run
      */
-    public void releaseResources() {
-        partitionUpdater.close();
+    public void keepRowGroupMerge(int actionIndex, long duplicateCount, boolean isKeyColumnsOnly) {
+        assert mergeIndexAddr != 0;
+        preparedMergeActionIndex = actionIndex;
+        preparedMergeDuplicateCount = duplicateCount;
+        isPreparedMergeKeyColumnsOnly = isKeyColumnsOnly;
+    }
+
+    /**
+     * Takes the MERGE that {@link #setKeptTopMergeAction(int)} named out of the unchanged merge actions: the merge
+     * loop merges it, because its merge writes its row groups otherwise than stored.
+     */
+    public void mergeKeptTopMergeAction() {
+        assert isUnchangedMergeAction(keptTopMergeAction);
+        unchangedMergeActionLo = keptTopMergeAction + 1;
+        keptTopMergeAction = -1;
+    }
+
+    /**
+     * Starts a row group merge with the given column count of the table. The previous merge must
+     * have been freed with {@link #freeRowGroupMerge()}.
+     */
+    public void ofRowGroupMerge(int columnCount) {
+        assert mergeIndexAddr == 0;
+        mergeActiveColIndices.setPos(columnCount);
+        mergeActiveToDecodeIdx.setPos(columnCount);
+        mergeActiveColCount = 0;
+        mergeDedupSortVersion = ParquetMetaFileReader.DEDUP_SORT_VERSION_UNSET;
+        isMergeKeySortPending = false;
+    }
+
+    /**
+     * Allocates the merge index of a row group merge for the given number of rows, or resizes the
+     * index the merge already has. This context owns the index until {@link #freeRowGroupMerge()}.
+     */
+    public long reallocMergeIndex(long rowCount) {
+        final long size = rowCount * TableWriter.TIMESTAMP_MERGE_ENTRY_BYTES;
+        if (mergeIndexAddr == 0) {
+            mergeIndexAddr = Unsafe.malloc(size, MemoryTag.NATIVE_O3);
+        } else {
+            mergeIndexAddr = Unsafe.realloc(mergeIndexAddr, mergeIndexSize, size, MemoryTag.NATIVE_O3);
+        }
+        mergeIndexSize = size;
+        return mergeIndexAddr;
+    }
+
+    @Override
+    public void releaseDecodeBuffers() {
+        super.releaseDecodeBuffers();
+        Misc.free(keyRowGroupBuffers);
+        Misc.free(rebaseAuxMem);
+    }
+
+    /**
+     * Names the MERGE among the merge actions of {@link #setUnchangedMergeActions(int, int)} that the merge loop leaves
+     * as stored only when the partition updater finds that its merge writes its row groups as stored, see
+     * {@code O3PartitionJob.isUpsertIdenticalUpToPartitionMax()}, otherwise {@link #mergeKeptTopMergeAction()} takes
+     * it out. {@link #clear()} forgets it.
+     */
+    public void setKeptTopMergeAction(int actionIndex) {
+        keptTopMergeAction = actionIndex;
+    }
+
+    public void setMergeActiveColCount(int mergeActiveColCount) {
+        this.mergeActiveColCount = mergeActiveColCount;
+    }
+
+    /**
+     * Records the dedup version whose keys order the rows of the merge index within each timestamp, in column id
+     * order as WAL apply compares them, or {@link ParquetMetaFileReader#DEDUP_SORT_VERSION_UNSET} when the index
+     * is not known to have such an order. The row groups that the merge writes hold the rows in the order of the
+     * index and claim this version in {@code _pm}. Whoever builds or rebuilds the merge index sets it:
+     * {@link #ofRowGroupMerge(int)} and {@link #freeRowGroupMerge()} reset it to no claim.
+     */
+    public void setMergeDedupSortVersion(long dedupSortVersion) {
+        mergeDedupSortVersion = dedupSortVersion;
+    }
+
+    /**
+     * Records what the first stage of a row group merge decoded: the address of the stored designated
+     * timestamps of its row groups, in the decode buffers of the stage, and the number of columns it
+     * decoded. The address stays valid until the next decode into those buffers; the buffers of a stage
+     * that decodes the keys only take no other decode before {@link #freeRowGroupMerge()}.
+     */
+    public void setMergeFirstStage(long timestampDataAddr, int decodedColumnCount) {
+        mergeTimestampDataAddr = timestampDataAddr;
+        mergeFirstStageDecodedColumnCount = decodedColumnCount;
+    }
+
+    /**
+     * Records whether the merge index waits for the pass that puts the rows of each timestamp in dedup key order. The
+     * first stage of an UPSERT merge of the keys only leaves the pass to {@code O3PartitionJob.sortPendingMergeKeys()}:
+     * the UPSERT identity check compares the merge index with the stored rows by position, see
+     * {@code O3PartitionJob.isUpsertIdenticalUpToPartitionMax()}. {@link #ofRowGroupMerge(int)} and
+     * {@link #freeRowGroupMerge()} reset it.
+     */
+    public void setMergeKeySortPending(boolean isMergeKeySortPending) {
+        this.isMergeKeySortPending = isMergeKeySortPending;
+    }
+
+    /**
+     * Sets the merge actions {@code [actionLo, actionHi)} whose MERGEs the UPSERT identity check found to reproduce
+     * their row groups as stored, see {@code O3PartitionJob.isUpsertIdenticalUpToPartitionMax()}: the merge loop
+     * leaves those row groups as they are. {@link #clear()} empties the range.
+     */
+    public void setUnchangedMergeActions(int actionLo, int actionHi) {
+        unchangedMergeActionLo = actionLo;
+        unchangedMergeActionHi = actionHi;
     }
 }

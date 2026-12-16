@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypeDriver;
+import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.IndexBuilder;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.TableToken;
@@ -43,6 +44,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.cairo.sql.async.PageFrameSequence;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCM;
 import io.questdb.cairo.vm.api.MemoryCMARW;
@@ -56,9 +58,11 @@ import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Rows;
+import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 
 import static io.questdb.cairo.ColumnType.isVarSize;
@@ -67,6 +71,8 @@ import static io.questdb.cairo.TableUtils.iFile;
 
 public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
     private static final Log LOG = LogFactory.getLog(UpdateOperatorImpl.class);
+    // The indexed columns whose COVERING index the partition being updated must rebuild, see rebuildIndexes().
+    private final IntList coveringIndexColumns = new IntList();
     private final long dataAppendPageSize;
     private final ObjList<MemoryCMARW> dstColumns = new ObjList<>();
     private final FilesFacade ff;
@@ -89,6 +95,9 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
         this.tableWriter = tableWriter;
         this.rootLen = rootLen;
         this.purgingOperator = purgingOperator;
+        // The builder keeps its default NOSYNC commit mode: the update rebuilds its indexes under new column name
+        // txns, and under SYNC finishPartitionUpdate() fsyncs the partition directory before the commit that names
+        // them.
         this.indexBuilder = new IndexBuilder(configuration);
         this.dataAppendPageSize = tableWriter.getDataAppendPageSize();
         this.fileOpenOpts = configuration.getWriterFileOpenOpts();
@@ -122,6 +131,11 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
 
             // Partition to update
             int partitionIndex = -1;
+            // The timestamps of the first and the last partition the update rewrites. The cursor returns rows in
+            // ascending row id order, so the partitions come in ascending timestamp order.
+            long rewrittenPartitionTimestampLo = Numbers.LONG_NULL;
+            long rewrittenPartitionTimestampHi = Numbers.LONG_NULL;
+            boolean isFatalFlushFailure = false;
             try {
                 final TableRecordMetadata tableMetadata = tableWriter.getMetadata();
 
@@ -154,6 +168,7 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                 op.forceTestTimeout();
                 // Row by row updates for now
                 // This should happen parallel per file (partition and column)
+                PageFrameSequence.enterUntrackedScope();
                 try (RecordCursor recordCursor = factory.getCursor(sqlExecutionContext)) {
                     Record masterRecord = recordCursor.getRecord();
 
@@ -178,13 +193,10 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                         final long currentRow = Rows.toLocalRowID(rowId);
 
                         if (rowPartitionIndex != partitionIndex) {
-                            if (tableWriter.isPartitionReadOnly(rowPartitionIndex)) {
-                                throw CairoException.critical(0)
-                                        .put("cannot update read-only partition [table=").put(tableToken.getTableName())
-                                        .put(", partitionTimestamp=").ts(
-                                                tableWriter.getTimestampType(),
-                                                tableWriter.getPartitionTimestamp(rowPartitionIndex))
-                                        .put(']');
+                            checkPartitionCanUpdate(tableToken, rowPartitionIndex);
+                            rewrittenPartitionTimestampHi = tableWriter.getPartitionTimestamp(rowPartitionIndex);
+                            if (rewrittenPartitionTimestampLo == Numbers.LONG_NULL) {
+                                rewrittenPartitionTimestampLo = rewrittenPartitionTimestampHi;
                             }
                             if (partitionIndex > -1) {
                                 LOG.info()
@@ -196,23 +208,12 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                                         .$(", minRow=").$(minRow)
                                         .I$();
 
-                                copyColumns(
-                                        partitionIndex,
-                                        affectedColumnCount,
-                                        prevRow,
-                                        minRow
-                                );
-
-                                updateEffectiveColumnTops(
-                                        tableWriter,
-                                        partitionIndex,
-                                        updateColumnIndexes,
-                                        affectedColumnCount,
-                                        minRow
-                                );
-
-                                rebuildIndexes(tableWriter.getPartitionTimestamp(partitionIndex), tableMetadata, tableWriter);
+                                finishPartitionUpdate(partitionIndex, affectedColumnCount, prevRow, minRow, tableMetadata);
                             }
+
+                            // A composite (multi-piece) partition has no row where "live position" and "physical file
+                            // position" coincide in general, which this row-by-row streaming rewrite assumes
+                            tableWriter.compactPartitionNoCommit(rowPartitionIndex);
 
                             openColumns(srcColumns, rowPartitionIndex, false);
                             openColumns(dstColumns, rowPartitionIndex, true);
@@ -240,19 +241,10 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                     }
 
                     if (partitionIndex > -1) {
-                        copyColumns(partitionIndex, affectedColumnCount, prevRow, minRow);
-
-                        updateEffectiveColumnTops(
-                                tableWriter,
-                                partitionIndex,
-                                updateColumnIndexes,
-                                affectedColumnCount,
-                                minRow
-                        );
-
-                        rebuildIndexes(tableWriter.getPartitionTimestamp(partitionIndex), tableMetadata, tableWriter);
+                        finishPartitionUpdate(partitionIndex, affectedColumnCount, prevRow, minRow, tableMetadata);
                     }
                 } finally {
+                    PageFrameSequence.leaveUntrackedScope();
                     Misc.freeObjList(srcColumns);
                     Misc.freeObjList(dstColumns);
                     // todo: we are opening columns incrementally, e.g. if we don't have enough objects
@@ -264,7 +256,17 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
 
                 if (partitionIndex > -1) {
                     op.forceTestTimeout();
-                    tableWriter.commit();
+                    final long committedTxnBefore = tableWriter.getCommittedTxn();
+                    try {
+                        tableWriter.commit();
+                    } finally {
+                        if (tableWriter.getCommittedTxn() != committedTxnBefore) {
+                            tableWriter.recordCommittedChangedPartitionTimestamps(
+                                    rewrittenPartitionTimestampLo,
+                                    rewrittenPartitionTimestampHi
+                            );
+                        }
+                    }
                     tableWriter.openLastPartition();
                     purgingOperator.purge(
                             path.trimTo(rootLen),
@@ -285,8 +287,16 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                         .I$();
 
                 return rowsUpdated;
+            } catch (Throwable th) {
+                isFatalFlushFailure = sqlExecutionContext.getCairoEngine().isDataSyncFailureFatal(th);
+                if (isFatalFlushFailure) {
+                    // Rollback would only replace this failure with a refusal from the poisoned engine.
+                    tableWriter.markDistressed();
+                    sqlExecutionContext.getCairoEngine().handleDataSyncFailure(th);
+                }
+                throw th;
             } finally {
-                if (partitionIndex > -1) {
+                if (partitionIndex > -1 && !isFatalFlushFailure) {
                     // Rollback here.
                     // Some exceptions can be proceeded without rollback
                     // but update has to be rolled back in case of the caller does not
@@ -321,6 +331,40 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
             return Math.min(firstUpdatedPartitionRowId, columnTop);
         }
         return firstUpdatedPartitionRowId;
+    }
+
+    private void checkPartitionCanUpdate(TableToken tableToken, int rowPartitionIndex) {
+        if (tableWriter.isPartitionReadOnly(rowPartitionIndex)) {
+            // The read-only flag is sequenced, so this fails deterministically on every instance.
+            // Although partition-manipulation errors are generally WAL-tolerable, UPDATE commands
+            // must remain unapplied: skipping one would lose DML already acknowledged at sequencing.
+            throw CairoException.partitionManipulationRecoverable()
+                    .put("cannot update read-only partition [table=").put(tableToken.getTableName())
+                    .put(", partitionTimestamp=").ts(
+                            tableWriter.getTimestampType(),
+                            tableWriter.getPartitionTimestamp(rowPartitionIndex))
+                    .put(']');
+        }
+        if (tableWriter.isPartitionDeltaActive(rowPartitionIndex)) {
+            // Like the read-only case, the UPDATE stays unapplied: the apply fails and suspends the
+            // WAL. The delta-write bit is set only by the replicated delta-switch event, so every
+            // instance fails identically. The insert-only commit-run model cannot express an
+            // in-place update of the frozen base.
+            throw CairoException.partitionManipulationRecoverable()
+                    .put("cannot update delta-active partition [table=").put(tableToken.getTableName())
+                    .put(", partitionTimestamp=").ts(
+                            tableWriter.getTimestampType(),
+                            tableWriter.getPartitionTimestamp(rowPartitionIndex))
+                    .put(']');
+        }
+        if (tableWriter.isPartitionParquet(rowPartitionIndex)) {
+            throw CairoException.nonCritical()
+                    .put("cannot update parquet-format partition [table=").put(tableToken.getTableName())
+                    .put(", partitionTimestamp=").ts(
+                            tableWriter.getTimestampType(),
+                            tableWriter.getPartitionTimestamp(rowPartitionIndex))
+                    .put("]; parquet partitions are read-only (e.g. converted by a TO PARQUET storage policy), restrict the UPDATE to native partitions");
+        }
     }
 
     private static void fillUpdatesGapWithNull(
@@ -561,7 +605,8 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                     dstFixMem,
                     dstVarMem,
                     columnType,
-                    shl
+                    shl,
+                    0
             );
         }
 
@@ -574,7 +619,8 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                         srcVarMem, dstFixMem,
                         dstVarMem,
                         columnType,
-                        shl
+                        shl,
+                        oldColumnTop - newColumnTop
                 );
             } else {
                 // prevRow < oldColumnTop
@@ -609,7 +655,8 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                             dstFixMem,
                             dstVarMem,
                             columnType,
-                            shl
+                            shl,
+                            oldColumnTop - newColumnTop
                     );
                 }
             }
@@ -655,7 +702,8 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
             MemoryCMARW dstFixMem,
             MemoryCMARW dstDataMem,
             int columnType,
-            int shl
+            int shl,
+            long dstRowShift
     ) {
         if (ColumnType.isVarSize(columnType)) {
             final ColumnTypeDriver columnTypeDriver = ColumnType.getDriver(columnType);
@@ -664,9 +712,11 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
             long srcDataAddr = srcDataMem.addressOf(dataOffsetLo);
             long copyToOffset = dstDataMem.getAppendOffset();
             dstDataMem.putBlockOfBytes(srcDataAddr, srcDataSize);
-            dstFixMem.jumpTo(columnTypeDriver.getAuxVectorSize(rowHi));
+            // The destination file starts at the new column top, the source file at the old one,
+            // so the same partition row sits dstRowShift rows further into the destination.
+            dstFixMem.jumpTo(columnTypeDriver.getAuxVectorSize(rowHi + dstRowShift));
             long dstAddrLimit = dstFixMem.getAppendAddress();
-            dstFixMem.jumpTo(columnTypeDriver.getAuxVectorOffset(rowLo));
+            dstFixMem.jumpTo(columnTypeDriver.getAuxVectorOffset(rowLo + dstRowShift));
             long dstAddr = dstFixMem.getAppendAddress();
             long dstAddrSize = dstAddrLimit - dstAddr;
 
@@ -678,12 +728,120 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                     dstAddr,
                     dstAddrSize
             );
-            dstFixMem.jumpTo(columnTypeDriver.getAuxVectorSize(rowHi));
+            dstFixMem.jumpTo(columnTypeDriver.getAuxVectorSize(rowHi + dstRowShift));
         } else {
             dstFixMem.putBlockOfBytes(
                     srcFixMem.addressOf(rowLo << shl),
                     (rowHi - rowLo) << shl
             );
+        }
+    }
+
+    private void finishPartitionUpdate(
+            int partitionIndex,
+            int affectedColumnCount,
+            long prevRow,
+            long minRow,
+            TableRecordMetadata tableMetadata
+    ) {
+        copyColumns(partitionIndex, affectedColumnCount, prevRow, minRow);
+        updateEffectiveColumnTops(
+                tableWriter,
+                partitionIndex,
+                updateColumnIndexes,
+                affectedColumnCount,
+                minRow
+        );
+        final boolean isSync = tableWriter.getEffectiveCommitMode() == CommitMode.SYNC;
+        if (isSync) {
+            syncUpdatedColumns(affectedColumnCount);
+        }
+        rebuildIndexes(partitionIndex, tableMetadata);
+        if (isSync) {
+            // The names this update added to the partition directory, the new column versions, the links of the
+            // indexed columns it moved and the rebuilt index files, must survive a power loss before the commit
+            // that names them.
+            tableWriter.fsyncPartitionDirUnderSync(tableWriter.getPartitionTimestamp(partitionIndex), tableWriter.getPartitionNameTxn(partitionIndex));
+        }
+        tableWriter.markPartitionDataChanged(partitionIndex);
+    }
+
+    /**
+     * Whether the column has a COVERING posting index that INCLUDEs an updated column, while not being updated itself.
+     */
+    private boolean includesUpdatedColumn(TableRecordMetadata tableMetadata, int columnIndex) {
+        if (tableMetadata.getColumnType(columnIndex) <= 0
+                || !tableMetadata.isColumnIndexed(columnIndex)
+                || !IndexType.isPosting(tableMetadata.getColumnIndexType(columnIndex))
+                || updateColumnIndexes.indexOf(columnIndex, 0, updateColumnIndexes.size()) > -1) {
+            return false;
+        }
+        final IntList coveredColumns = tableMetadata.getColumnMetadata(columnIndex).getCoveringColumnIndices();
+        if (coveredColumns == null) {
+            return false;
+        }
+        for (int i = 0, n = updateColumnIndexes.size(); i < n; i++) {
+            if (coveredColumns.indexOf(updateColumnIndexes.getQuick(i), 0, coveredColumns.size()) > -1) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Moves an indexed column of the partition to a new column version without changing its data, the way the
+     * updated columns move: hard-links its data file under the new version, links the covering sidecars of the
+     * indexes that INCLUDE it, and queues the old version, index files included, for purge. Its index can then be
+     * rebuilt under the new version while readers of earlier txns keep using the old one.
+     *
+     * @return false when the column has no data in the partition, and so no index to rebuild
+     */
+    private boolean moveIndexedColumnToNewVersion(int partitionIndex, int columnIndex, TableRecordMetadata tableMetadata) {
+        final long partitionTimestamp = tableWriter.getPartitionTimestamp(partitionIndex);
+        final long columnTop = tableWriter.getColumnTop(partitionTimestamp, columnIndex, -1L);
+        if (columnTop == -1L) {
+            return false;
+        }
+        final long partitionNameTxn = tableWriter.getPartitionNameTxn(partitionIndex);
+        final String columnName = tableMetadata.getColumnName(columnIndex);
+        final long columnNameTxn = tableWriter.getColumnNameTxn(partitionTimestamp, columnIndex);
+        try {
+            TableUtils.setPathForNativePartition(
+                    path.trimTo(rootLen),
+                    tableMetadata.getTimestampType(),
+                    tableWriter.getPartitionBy(),
+                    partitionTimestamp,
+                    partitionNameTxn
+            );
+            final int partitionPathLen = path.size();
+            if (!ff.exists(dFile(path, columnName, columnNameTxn))) {
+                return false;
+            }
+            tableWriter.upsertColumnVersion(partitionTimestamp, columnIndex, columnTop);
+            final long newColumnNameTxn = tableWriter.getColumnNameTxn(partitionTimestamp, columnIndex);
+            final Path newDataFile = Path.getThreadLocal2(path.trimTo(partitionPathLen));
+            dFile(newDataFile, columnName, newColumnNameTxn);
+            // An earlier attempt at this update that rolled back can have left the link behind.
+            ff.removeQuiet(newDataFile.$());
+            if (ff.hardLink(dFile(path.trimTo(partitionPathLen), columnName, columnNameTxn), newDataFile.$()) == -1) {
+                throw CairoException.critical(ff.errno())
+                        .put("cannot hardLink [src=").put(path)
+                        .put(", hardLink=").put(newDataFile)
+                        .put(']');
+            }
+            tableWriter.linkCoveringSidecars(columnIndex, partitionTimestamp, partitionNameTxn, columnNameTxn, newColumnNameTxn);
+            purgingOperator.add(
+                    columnIndex,
+                    columnName,
+                    ColumnType.SYMBOL,
+                    tableMetadata.getColumnIndexType(columnIndex),
+                    columnNameTxn,
+                    partitionTimestamp,
+                    partitionNameTxn
+            );
+            return true;
+        } finally {
+            path.trimTo(rootLen);
         }
     }
 
@@ -717,6 +875,16 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                     if (rowCount > 0) {
                         // columnTop == -1 means column did not exist at the partition
                         purgingOperator.add(columnIndex, columnName, columnType, indexType, existingVersion, partitionTimestamp, partitionNameTxn);
+                    }
+                    final long newVersion = tableWriter.getColumnNameTxn(partitionTimestamp, columnIndex);
+                    if (newVersion != existingVersion) {
+                        // A rolled-back attempt can leave a file under the new version, even a hard link to the
+                        // committed data of an indexed column (see moveIndexedColumnToNewVersion). Unlink it rather
+                        // than write into it.
+                        removeStaleFile(dFile(path.trimTo(pathTrimToLen), columnName, newVersion));
+                        if (isVarSize(columnType)) {
+                            removeStaleFile(iFile(path.trimTo(pathTrimToLen), columnName, newVersion));
+                        }
                     }
                 }
 
@@ -774,12 +942,20 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
         }
     }
 
-    private void rebuildIndexes(
-            long partitionTimestamp,
-            TableRecordMetadata tableMetadata,
-            TableWriter tableWriter
-    ) {
+    private void rebuildIndexes(int partitionIndex, TableRecordMetadata tableMetadata) {
+        final long partitionTimestamp = tableWriter.getPartitionTimestamp(partitionIndex);
         int pathTrimToLen = path.size();
+        // A COVERING index holds copies of the columns it INCLUDEs, so one that INCLUDEs an updated column is rebuilt
+        // along with the updated indexed columns. Its own column moves to a new version first, as theirs did, so the
+        // rebuild does not touch the index readers of earlier txns use. Every move comes before every rebuild: an
+        // index can INCLUDE a column that moves.
+        coveringIndexColumns.clear();
+        for (int columnIndex = 0, n = tableMetadata.getColumnCount(); columnIndex < n; columnIndex++) {
+            if (includesUpdatedColumn(tableMetadata, columnIndex)
+                    && moveIndexedColumnToNewVersion(partitionIndex, columnIndex, tableMetadata)) {
+                coveringIndexColumns.add(columnIndex);
+            }
+        }
         indexBuilder.of(path.trimTo(rootLen));
         for (int i = 0, n = updateColumnIndexes.size(); i < n; i++) {
             int columnIndex = updateColumnIndexes.get(i);
@@ -788,7 +964,36 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                 indexBuilder.reindexAfterUpdate(ff, partitionTimestamp, colName, tableWriter);
             }
         }
+        for (int i = 0, n = coveringIndexColumns.size(); i < n; i++) {
+            indexBuilder.reindexAfterUpdate(ff, partitionTimestamp, tableMetadata.getColumnName(coveringIndexColumns.getQuick(i)), tableWriter);
+        }
         indexBuilder.clear();
         path.trimTo(pathTrimToLen);
+    }
+
+    private void removeStaleFile(LPSZ file) {
+        if (!ff.removeQuiet(file)) {
+            final int errno = ff.errno();
+            if (ff.exists(file)) {
+                throw CairoException.critical(errno).put("cannot remove stale column file [path=").put(file).put(']');
+            }
+        }
+    }
+
+    /**
+     * Under SYNC, makes the column files this update wrote in the partition durable before the commit that names
+     * them, data before aux: an aux that became durable before its data could point past the end of the durable
+     * data after a power loss. The update writes these files through their mappings, so it flushes them with
+     * {@link MemoryCMARW#flushFile(boolean)}, which off Linux writes the mapped pages into the file first. A failed
+     * flush is a data-sync failure.
+     */
+    private void syncUpdatedColumns(int affectedColumnCount) {
+        for (int i = 0; i < affectedColumnCount; i++) {
+            final MemoryCMARW dstVarMem = dstColumns.get(2 * i + 1);
+            if (dstVarMem != null) {
+                dstVarMem.flushFile(false);
+            }
+            dstColumns.get(2 * i).flushFile(false);
+        }
     }
 }

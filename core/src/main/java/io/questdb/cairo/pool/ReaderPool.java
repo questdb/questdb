@@ -28,6 +28,7 @@ import io.questdb.MessageBus;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.PartitionOverwriteControl;
+import io.questdb.cairo.SymbolMapCachePool;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TxnScoreboardPool;
@@ -40,12 +41,18 @@ public class ReaderPool extends AbstractMultiTenantPool<ReaderPool.R> {
 
     private final MessageBus messageBus;
     private final PartitionOverwriteControl partitionOverwriteControl;
+    private final SymbolMapCachePool symbolMapCachePool;
     private final TxnScoreboardPool txnScoreboardPool;
     private ReaderListener readerListener;
 
     public ReaderPool(CairoConfiguration configuration, TxnScoreboardPool scoreboardPool, MessageBus messageBus, PartitionOverwriteControl partitionOverwriteControl) {
+        this(configuration, scoreboardPool, null, messageBus, partitionOverwriteControl);
+    }
+
+    public ReaderPool(CairoConfiguration configuration, TxnScoreboardPool scoreboardPool, @Nullable SymbolMapCachePool symbolMapCachePool, MessageBus messageBus, PartitionOverwriteControl partitionOverwriteControl) {
         super(configuration, configuration.getReaderPoolMaxSegments(), configuration.getInactiveReaderTTL());
         this.txnScoreboardPool = scoreboardPool;
+        this.symbolMapCachePool = symbolMapCachePool;
         this.messageBus = messageBus;
         this.partitionOverwriteControl = partitionOverwriteControl;
     }
@@ -66,18 +73,25 @@ public class ReaderPool extends AbstractMultiTenantPool<ReaderPool.R> {
 
     @Override
     public ReaderPool.R get(TableToken tableToken) {
-        if (tableToken.isView()) {
-            throw CairoException.critical(0).put("cannot get a reader for view [view=").put(tableToken).put(']');
-        }
+        // Live views are WAL-backed tables backed by a real on-disk _meta + WAL;
+        // queries route through the standard TableReader machinery, and their
+        // tokens are not flagged isView(). Regular SQL views remain rejected here.
+        checkNotView(tableToken);
         return super.get(tableToken);
     }
 
+    public ReaderPool.R get(TableToken tableToken, @Nullable ResourcePoolSupervisor<TableReader> supervisor) {
+        checkNotView(tableToken);
+        return getWithSupervisor(tableToken, asReaderSupervisor(supervisor));
+    }
+
     /**
-     * Returns a pooled table reader that is pointed at the same transaction number
-     * as the source reader.
+     * Returns a reader fixed at the source reader's current snapshot.
+     * The source reader must stay active at that snapshot until the returned reader closes.
+     * Do not close, reload, or make the source reader passive while the returned reader remains active.
      */
-    public TableReader getCopyOf(TableReader srcReader) {
-        return getCopyOf((ReaderPool.R) srcReader);
+    public TableReader getCopyOf(TableReader srcReader, @Nullable ResourcePoolSupervisor<TableReader> supervisor) {
+        return getCopyOf((ReaderPool.R) srcReader, asReaderSupervisor(supervisor));
     }
 
     public int getDetachedRefCount(TableReader reader) {
@@ -107,20 +121,41 @@ public class ReaderPool extends AbstractMultiTenantPool<ReaderPool.R> {
         return PoolListener.SRC_READER;
     }
 
+    // The public reader-pool API exposes the supervisor as ResourcePoolSupervisor<TableReader>
+    // (so callers never name the internal ReaderPool.R type), while the generic pool machinery
+    // is parameterized by R. The cast is safe by contravariance: the pool only ever hands R
+    // instances -- which are TableReaders -- to the supervisor, so a TableReader-typed consumer
+    // stands in for an R-typed one.
+    @SuppressWarnings("unchecked")
+    private static ResourcePoolSupervisor<R> asReaderSupervisor(@Nullable ResourcePoolSupervisor<TableReader> supervisor) {
+        return (ResourcePoolSupervisor<R>) (ResourcePoolSupervisor<?>) supervisor;
+    }
+
+    private static void checkNotView(TableToken tableToken) {
+        if (tableToken.isView()) {
+            throw CairoException.critical(0).put("cannot get a reader for view [view=").put(tableToken).put(']');
+        }
+    }
+
     @Override
     protected R newCopyOfTenant(R srcReader, Entry<R> rootEntry, Entry<R> entry, int index, ResourcePoolSupervisor<R> supervisor) {
-        return new R(this, rootEntry, entry, index, srcReader, txnScoreboardPool, messageBus, readerListener, partitionOverwriteControl, supervisor);
+        return new R(this, rootEntry, entry, index, srcReader, txnScoreboardPool, symbolMapCachePool, messageBus, readerListener, partitionOverwriteControl, supervisor);
     }
 
     @Override
     protected R newTenant(TableToken tableToken, Entry<R> rootEntry, Entry<R> entry, int index, ResourcePoolSupervisor<R> supervisor) {
-        return new R(this, rootEntry, entry, index, tableToken, txnScoreboardPool, messageBus, readerListener, partitionOverwriteControl, supervisor);
+        return new R(this, rootEntry, entry, index, tableToken, txnScoreboardPool, symbolMapCachePool, messageBus, readerListener, partitionOverwriteControl, supervisor);
     }
 
     @TestOnly
     @FunctionalInterface
     public interface ReaderListener {
-        void onOpenPartition(TableToken tableToken, int partitionIndex);
+        /**
+         * Runs on the calling thread each time a pooled reader is asked to open a partition,
+         * before it does. A partition the reader has not opened yet gets mapped under the
+         * reader's current scan profile.
+         */
+        void onOpenPartition(TableReader reader, int partitionIndex);
     }
 
     public static class R extends TableReader implements PoolTenant<R> {
@@ -144,12 +179,13 @@ public class ReaderPool extends AbstractMultiTenantPool<ReaderPool.R> {
                 int index,
                 TableToken tableToken,
                 TxnScoreboardPool txnScoreboardPool,
+                @Nullable SymbolMapCachePool symbolMapCachePool,
                 MessageBus messageBus,
                 ReaderListener readerListener,
                 PartitionOverwriteControl partitionOverwriteControl,
                 ResourcePoolSupervisor<R> supervisor
         ) {
-            super(entry.getIndex() * pool.getSegmentSize() + index, pool.getConfiguration(), tableToken, txnScoreboardPool, messageBus, partitionOverwriteControl);
+            super(entry.getIndex() * pool.getSegmentSize() + index, pool.getConfiguration(), tableToken, txnScoreboardPool, symbolMapCachePool, messageBus, partitionOverwriteControl);
             this.pool = pool;
             this.rootEntry = rootEntry;
             this.entry = entry;
@@ -165,12 +201,13 @@ public class ReaderPool extends AbstractMultiTenantPool<ReaderPool.R> {
                 int index,
                 R srcReader,
                 TxnScoreboardPool txnScoreboardPool,
+                @Nullable SymbolMapCachePool symbolMapCachePool,
                 MessageBus messageBus,
                 ReaderListener readerListener,
                 PartitionOverwriteControl partitionOverwriteControl,
                 ResourcePoolSupervisor<R> supervisor
         ) {
-            super(entry.getIndex() * pool.getSegmentSize() + index, pool.getConfiguration(), srcReader, txnScoreboardPool, messageBus, partitionOverwriteControl);
+            super(entry.getIndex() * pool.getSegmentSize() + index, pool.getConfiguration(), srcReader, txnScoreboardPool, symbolMapCachePool, messageBus, partitionOverwriteControl);
             this.pool = pool;
             this.rootEntry = rootEntry;
             this.entry = entry;
@@ -194,14 +231,31 @@ public class ReaderPool extends AbstractMultiTenantPool<ReaderPool.R> {
                         supervisor.onResourceReturned(this);
                         supervisor = null;
                     }
-                    goPassive();
                     final AbstractMultiTenantPool<R> pool = this.pool;
+                    try {
+                        goPassive();
+                    } catch (Throwable th) {
+                        try {
+                            super.close();
+                        } catch (Throwable closeFailure) {
+                            th.addSuppressed(closeFailure);
+                        } finally {
+                            if (pool != null) {
+                                pool.expelFromPool(this);
+                            }
+                            goodbye();
+                        }
+                        throw th;
+                    }
                     if (pool == null || entry == null || !pool.returnToPool(this)) {
                         super.close();
                     }
                 } else {
-                    closeExcessPartitions();
-                    detachedRefCount--;
+                    try {
+                        closeExcessPartitions();
+                    } finally {
+                        detachedRefCount--;
+                    }
                 }
             }
         }
@@ -251,7 +305,7 @@ public class ReaderPool extends AbstractMultiTenantPool<ReaderPool.R> {
         @Override
         public long openPartition(int partitionIndex) {
             if (readerListener != null) {
-                readerListener.onOpenPartition(getTableToken(), partitionIndex);
+                readerListener.onOpenPartition(this, partitionIndex);
             }
             return super.openPartition(partitionIndex);
         }
@@ -259,23 +313,17 @@ public class ReaderPool extends AbstractMultiTenantPool<ReaderPool.R> {
         @Override
         public void refresh(ResourcePoolSupervisor<R> supervisor) {
             this.supervisor = supervisor;
-            try {
-                goActive();
-            } catch (Throwable ex) {
-                close();
-                throw ex;
-            }
+            // Do NOT close() here on failure: get0() owns disposal via goodbye()+close().
+            // Closing here returnToPool()'s the reader (slot released, tenant still assigned)
+            // before get0() disposes it, letting a concurrent get() acquire a torn-down reader.
+            goActive();
         }
 
         @Override
         public void refreshAt(@Nullable ResourcePoolSupervisor<R> supervisor, R srcReader) {
             this.supervisor = supervisor;
-            try {
-                goActiveAtTxn(srcReader);
-            } catch (Throwable ex) {
-                close();
-                throw ex;
-            }
+            // See refresh(): get0() owns disposal on failure; closing here re-publishes the reader.
+            goActiveAtTxn(srcReader);
         }
 
         @Override

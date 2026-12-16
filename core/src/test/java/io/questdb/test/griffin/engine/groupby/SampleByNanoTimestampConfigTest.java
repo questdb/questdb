@@ -29,8 +29,8 @@ import io.questdb.ServerMain;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Chars;
-import io.questdb.std.Misc;
 import io.questdb.test.AbstractBootstrapTest;
+import io.questdb.test.QueryAssertion;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -95,6 +95,8 @@ public class SampleByNanoTimestampConfigTest extends AbstractBootstrapTest {
             if (!Chars.empty(alignment)) {
                 createDummyConfiguration(PropertyKey.CAIRO_SQL_SAMPLEBY_DEFAULT_ALIGNMENT_CALENDAR + "="
                         + Chars.equals(alignment, "calendar"));
+            } else {
+                createDummyConfiguration();
             }
         });
 
@@ -109,7 +111,19 @@ public class SampleByNanoTimestampConfigTest extends AbstractBootstrapTest {
                 engine.execute(dml, sqlExecutionContext);
                 drainWalQueue(engine);
 
-                TestUtils.assertSql(engine, sqlExecutionContext, query, Misc.getThreadLocalSink(), expected);
+                // getMemUsedByFactories() accounts factory-tagged native memory
+                // process-wide, so background ServerMain threads (telemetry,
+                // mat-view refresh) allocating during the query get charged to this
+                // cursor and trip the post-close check. Skip it for the same reason
+                // ServerMainCleanStartupTest does: it is meaningful only in a bare
+                // CairoEngine, not under a full ServerMain.
+                new QueryAssertion(engine, sqlExecutionContext, () -> {
+                }, query)
+                        .noLeakCheck()
+                        .noMemoryUsageCheck()
+                        .timestamp("ts")
+                        .noRandomAccess()
+                        .returns(expected);
             }
         }
     }

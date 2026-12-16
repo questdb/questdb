@@ -37,6 +37,7 @@ import io.questdb.griffin.engine.functions.AbstractGeoHashFunction;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.constants.Constants;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 
@@ -83,8 +84,11 @@ public class GeoHashFromCoordinatesFunctionFactory implements FunctionFactory {
                 throw SqlException.$(argPositions.getQuick(1), "latitude must be in [-90.0..90.0] range");
             }
 
-            return Constants.getGeoHashConstantWithType(GeoHashes.fromCoordinatesDegUnsafe(lat, lon, bits), type);
+            final Function result = Constants.getGeoHashConstantWithType(GeoHashes.fromCoordinatesDegUnsafe(lat, lon, bits), type);
+            Misc.freeObjList(args);
+            return result;
         } else {
+            Misc.free(bitsArg);
             return new FromCoordinatesFixedBitsFunction(lonArg, latArg, bits);
         }
     }

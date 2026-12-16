@@ -25,8 +25,13 @@
 package io.questdb.cutlass.qwp.server.egress;
 
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.ReaderScanProfile;
+import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.sql.InsertOperation;
+import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
@@ -34,8 +39,11 @@ import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.cutlass.SelectCacheKey;
 import io.questdb.cutlass.http.HttpConnectionContext;
+import io.questdb.cutlass.http.HttpConstants;
 import io.questdb.cutlass.http.HttpException;
 import io.questdb.cutlass.http.HttpFullFatServerConfiguration;
 import io.questdb.cutlass.http.HttpRawSocket;
@@ -49,8 +57,9 @@ import io.questdb.cutlass.qwp.codec.QwpResultBatchBuffer;
 import io.questdb.cutlass.qwp.codec.QwpServerInfoProvider;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.cutlass.qwp.protocol.QwpParseException;
-import io.questdb.cutlass.qwp.server.QwpWebSocketHttpProcessor;
-import io.questdb.cutlass.qwp.server.QwpWebSocketUpgradeProcessor;
+import io.questdb.cutlass.qwp.protocol.QwpVarint;
+import io.questdb.cutlass.qwp.server.QwpIngressHttpProcessor;
+import io.questdb.cutlass.qwp.server.QwpIngressUpgradeProcessor;
 import io.questdb.cutlass.qwp.websocket.WebSocketCloseCode;
 import io.questdb.cutlass.qwp.websocket.WebSocketFrameParser;
 import io.questdb.cutlass.qwp.websocket.WebSocketFrameWriter;
@@ -59,9 +68,11 @@ import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.SqlTimeoutException;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.network.Net;
 import io.questdb.network.PeerDisconnectedException;
 import io.questdb.network.PeerIsSlowToReadException;
 import io.questdb.network.PeerIsSlowToWriteException;
@@ -69,7 +80,9 @@ import io.questdb.network.ServerDisconnectException;
 import io.questdb.network.Socket;
 import io.questdb.std.AssociativeCache;
 import io.questdb.std.ConcurrentAssociativeCache;
+import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.Misc;
+import io.questdb.std.Mutable;
 import io.questdb.std.NoOpAssociativeCache;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -77,7 +90,10 @@ import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import io.questdb.std.Zstd;
+import io.questdb.std.datetime.NanosecondClock;
+import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * HTTP request processor for the QWP egress endpoint at {@code /read/v1}.
@@ -113,6 +129,13 @@ import io.questdb.std.str.Utf8Sequence;
  * per-batch {@link QwpResultBatchBuffer}, and the connection-scoped SYMBOL
  * dictionary shared across queries on the same connection.
  * <p>
+ * A request can ask for what /exec reports besides the rows, through the
+ * query-details bits of {@code query_flags} (advertised by
+ * {@code CAP_QUERY_DETAILS}): the error position, execution statistics, the
+ * size of the whole result set, and a row window to page through it. The
+ * answers ride as trailers on {@code QUERY_ERROR}, {@code RESULT_END} and
+ * {@code EXEC_DONE}; a request without those bits gets the baseline frames.
+ * <p>
  * Wire-level flags on every {@code RESULT_BATCH}: {@code FLAG_DELTA_SYMBOL_DICT}
  * (SYMBOL values ship once per connection, per-row payload is a varint id) and
  * {@code FLAG_GORILLA} (TIMESTAMP / TIMESTAMP_NANOS / DATE columns carry a 1-byte
@@ -122,10 +145,12 @@ import io.questdb.std.str.Utf8Sequence;
 public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietCloseable {
 
     /**
-     * Phase 1 batch cap. Size-based cap is indirectly enforced by the rawSocket
-     * send buffer capacity (rejections become QUERY_ERROR). Larger batches
-     * amortise per-batch overhead (schema-reference emit, WS header, send
-     * syscall, client queue hand-off) across more rows, which is the dominant
+     * Phase 1 row cap on a single batch. The size cap is enforced separately
+     * via partial-emit: {@link QwpResultBatchBuffer#findLargestEmittablePrefix}
+     * binary-searches the largest row prefix that fits inside the send buffer
+     * and the remainder carries over into the next batch. Larger batches
+     * amortise per-batch overhead (WS header, send syscall, client queue
+     * hand-off) across more rows, which is the dominant
      * per-byte throughput lever once the per-row emit cost has been
      * columnarised. Client cap is 1_048_576 so there is ample headroom for
      * future raises if wider schemas benefit.
@@ -135,15 +160,38 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      * into no-ops.
      */
     public static final int MAX_ROWS_PER_BATCH = 16_384;
-    private static final Log LOG = LogFactory.getLog(QwpEgressUpgradeProcessor.class);
+    /**
+     * {@link #pageFrameOrder} of a query that streams through its RecordCursor.
+     */
+    public static final int NO_PAGE_FRAMES = -1;
+    // Tests swap this logger via reflection through LogFactory.enableGuaranteedLogging().
+    @SuppressWarnings("FieldMayBeFinal")
+    private static Log LOG = LogFactory.getLog(QwpEgressUpgradeProcessor.class);
     private static final LocalValue<QwpEgressProcessorState> LV = new LocalValue<>();
     private static final NoOpAssociativeCache<RecordCursorFactory> NO_OP_SELECT_CACHE = new NoOpAssociativeCache<>();
+    // Carries the byte count of a 4xx upgrade rejection staged in the raw
+    // response buffer by onHeadersReady, to be flushed by onRequestComplete
+    // (which is allowed to propagate PeerIsSlowToReadException to the
+    // framework's park-on-write path). Mirrors the same construct on the
+    // ingress side; sized for the rare 400 / 426 rejection paths --
+    // successful upgrades use the QwpEgressProcessorState handshake flush
+    // flags instead and never touch this LocalValue.
+    private static final LocalValue<RejectFlushTracker> REJECT_FLUSH = new LocalValue<>();
     /**
-     * Upper bound for the SERVER_INFO body: 26 bytes fixed fields plus 65535
-     * bytes for each of cluster_id and node_id. The frame writer truncates each
-     * id at the u16 wire cap, so the bound is tight rather than defensive.
+     * Space the handshake send buffer must have left for the SERVER_INFO frame
+     * after the 101 response: 26 bytes of fixed body fields, 2 bytes for the
+     * CAP_ZONE length prefix, 2 bytes for the browser compression trailer, and
+     * 65535 bytes -- the u16 wire cap -- for each of cluster_id and node_id.
+     * <p>
+     * A configured zone_id shares that same reservation instead of extending
+     * it: {@link QwpEgressFrameWriter#writeServerInfo} gives each id whatever
+     * is left of the cap it was handed and truncates the rest, so the frame
+     * cannot overrun the buffer even with all three ids at their wire maximum.
+     * Sizing the check for two full-length ids keeps the required buffer at
+     * ~128 KB rather than ~192 KB while still rejecting one too small to carry
+     * a realistic SERVER_INFO.
      */
-    private static final int SERVER_INFO_BODY_MAX_BYTES = 26 + 0xFFFF + 0xFFFF;
+    private static final int SERVER_INFO_BODY_MAX_BYTES = 26 + 2 + 2 + 0xFFFF + 0xFFFF;
     /**
      * Largest WebSocket frame header the server emits for its own frames:
      * 2-byte base + 8-byte extended length (no masking on server-to-client).
@@ -160,6 +208,15 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      * pays a single volatile read per resume call when left at the default.
      */
     public static volatile int DEBUG_FORCE_INTERNAL_ERROR_ON_RESUME = 0;
+    /**
+     * Test-only: when set to {@code N > 0}, the next {@code N} SELECT cursor-open
+     * attempts throw {@link TableReferenceOutOfDateException} before any bytes are
+     * streamed to the client. Tests use this to exercise the bounded stale-plan
+     * recompile loop deterministically without racing real DDL. Production leaves
+     * the counter at 0 and pays one volatile read per SELECT cursor open.
+     */
+    @TestOnly
+    public static volatile int DEBUG_FORCE_STALE_PLAN_RECOMPILES = 0;
     /**
      * Test-only: when set to {@code N > 0}, {@link #streamResults} throws
      * {@link PeerDisconnectedException#INSTANCE} once {@code N} batches have
@@ -180,8 +237,20 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
     private final CairoEngine engine;
     private final int forceRecvFragmentationChunkSize;
     private final WebSocketFrameParser frameParser = new WebSocketFrameParser();
+    private final HttpFullFatServerConfiguration httpConfiguration;
+    private final boolean isBrowserTlsTerminationEnabled;
+    private final int maxSqlRecompileAttempts;
     private final QwpEgressMetrics metrics;
+    // Times the QUERY_FLAG_STATS durations. The HTTP clock, which /exec times
+    // its queries with, so http.frozen.clock freezes both.
+    private final NanosecondClock nanosecondClock;
     private final int recvBufferSize;
+    // Carries the QUERY_FLAG_SKIP_ROWS row count into RecordCursor.skipRows.
+    // One per processor: a processor serves one worker, and the skip runs
+    // synchronously inside handleQueryRequest.
+    private final RecordCursor.Counter rowWindowSkipCounter = new RecordCursor.Counter();
+    // builds the principal-qualified select cache key, see SelectCacheKey
+    private final StringSink scopedSelectCacheKeySink = new StringSink();
     /**
      * Per-worker cache of compiled {@link RecordCursorFactory} keyed by SQL text.
      * {@code HttpServer.bind} calls {@code factory.newInstance()} once per HTTP
@@ -199,20 +268,78 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             int sharedWorkerCount
     ) {
         this.engine = engine;
+        this.httpConfiguration = httpConfiguration;
         this.forceRecvFragmentationChunkSize = httpConfiguration.getHttpContextConfiguration()
                 .getForceRecvFragmentationChunkSize();
         this.metrics = engine.getMetrics().qwpEgressMetrics();
+        this.nanosecondClock = httpConfiguration.getHttpContextConfiguration().getNanosecondClock();
+        this.isBrowserTlsTerminationEnabled = httpConfiguration.isBrowserTlsTerminationEnabled();
         this.recvBufferSize = httpConfiguration.getRecvBufferSize();
+        this.maxSqlRecompileAttempts = engine.getConfiguration().getMaxSqlRecompileAttempts();
         this.sharedWorkerCount = sharedWorkerCount;
         this.selectCache = httpConfiguration.isQueryCacheEnabled()
                 ? new ConcurrentAssociativeCache<>(httpConfiguration.getConcurrentCacheConfiguration())
                 : NO_OP_SELECT_CACHE;
     }
 
+    /**
+     * Returns the message a {@code QUERY_ERROR} reports for {@code e}. Under
+     * {@link QwpEgressMsgKind#QUERY_FLAG_ERROR_POSITION} ({@code isBare}) that is
+     * the bare message, which the {@code error} of /exec carries too; the
+     * baseline frame keeps {@code getMessage()}, whose {@code [n]} prefix is a
+     * position or an errno depending on the error. Falls back to the class name
+     * for an error without a message. Exposed for unit tests.
+     */
+    public static CharSequence errorMessage(Throwable e, boolean isBare) {
+        if (isBare && e instanceof FlyweightMessageContainer container) {
+            final CharSequence msg = container.getFlyweightMessage();
+            if (msg != null) {
+                return msg;
+            }
+        }
+        final String msg = e.getMessage();
+        return msg != null ? msg : e.getClass().getSimpleName();
+    }
+
+    /**
+     * Returns the {@code position} a {@code QUERY_ERROR} reports under
+     * {@link QwpEgressMsgKind#QUERY_FLAG_ERROR_POSITION}: the position the SQL
+     * engine attached to the error, matching the {@code position} of /exec, or
+     * {@link QwpEgressMsgKind#NO_ERROR_POSITION} for an error that does not come
+     * from compiling or running the SQL text. Exposed for unit tests.
+     */
+    public static int errorPosition(Throwable e) {
+        if (e instanceof SqlException
+                || e instanceof ImplicitCastException
+                || e instanceof CairoException
+                || e instanceof CairoError) {
+            return ((FlyweightMessageContainer) e).getPosition();
+        }
+        return QwpEgressMsgKind.NO_ERROR_POSITION;
+    }
+
     // Exposed for unit tests in a different package that verify the error ->
     // status mapping (QwpEgressCancelTest). No production callers outside
     // this class.
     public static byte mapErrorStatus(Throwable e) {
+        return mapErrorStatus(e, false);
+    }
+
+    /**
+     * Maps a query failure to its {@code QUERY_ERROR} status. {@code hasQueryTimeout}
+     * tells whether the query carried a per-query timeout
+     * ({@link QwpEgressMsgKind#QUERY_FLAG_TIMEOUT}). Only such a client knows
+     * {@link QwpConstants#STATUS_QUERY_TIMEOUT}, so a timeout of any other query
+     * keeps {@link QwpConstants#STATUS_LIMIT_EXCEEDED}.
+     */
+    public static byte mapErrorStatus(Throwable e, boolean hasQueryTimeout) {
+        // A statement that ran out of time waiting for the table writer. It extends
+        // SqlException, but a time limit is not a parse error. The server's writer
+        // limits raise it, never the client's timeout, so it stays a server limit
+        // whether or not the query carried a timeout.
+        if (e instanceof SqlTimeoutException) {
+            return QwpConstants.STATUS_LIMIT_EXCEEDED;
+        }
         // SqlException covers both syntax errors and semantic errors (e.g., table not found).
         // Its getMessage() already embeds the "[position] text" form.
         if (e instanceof SqlException) {
@@ -225,6 +352,12 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         if (e instanceof QwpParseException) {
             return QwpConstants.STATUS_PARSE_ERROR;
         }
+        // Single-row overflow is a data-shape failure (one row exceeds the
+        // configured send buffer). Surface as a limit error so the client can
+        // act on it -- generic INTERNAL_ERROR would mask the diagnostic.
+        if (e instanceof QwpRowExceedsBufferException) {
+            return QwpConstants.STATUS_LIMIT_EXCEEDED;
+        }
         if (e instanceof CairoException ce) {
             if (ce.isAuthorizationError()) {
                 return QwpConstants.STATUS_SECURITY_ERROR;
@@ -232,6 +365,13 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             // Explicit cancellation (setCancellation=true) surfaces as STATUS_CANCELLED.
             if (ce.isCancellation()) {
                 return QwpConstants.STATUS_CANCELLED;
+            }
+            // The query ran past its own timeout, as opposed to other interruptions
+            // such as a dropped connection.
+            if (hasQueryTimeout
+                    && ce.isInterruption()
+                    && ce.getInterruptionReason() == SqlExecutionCircuitBreaker.STATE_TIMEOUT) {
+                return QwpConstants.STATUS_QUERY_TIMEOUT;
             }
             // Non-cancellation interruptions (query timeout, circuit breaker) and
             // out-of-memory both map to STATUS_LIMIT_EXCEEDED -- the client can
@@ -244,9 +384,235 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         return QwpConstants.STATUS_INTERNAL_ERROR;
     }
 
+    /**
+     * Resolves the optional client compression preference. Native clients use
+     * the upgrade header; browsers use the URL parameter because the browser
+     * WebSocket API cannot set custom headers. When both are present the URL
+     * parameter wins: it can only have come from the client's own connect URL,
+     * so a reverse proxy cannot override the browser's choice by injecting a
+     * header -- the same threat {@link #negotiateMaxBatchRows} guards against
+     * by taking the stricter of its two carriers.
+     * <p>
+     * The caller advertises {@code CAP_COMPRESSION}, and appends the codec and
+     * level to SERVER_INFO, exactly when the URL parameter is present. Because
+     * the URL parameter always wins, that is also exactly when its value
+     * decided the wire, so a client that asked through the URL learns the
+     * result, while a header-only client, which reads
+     * {@code X-QWP-Content-Encoding} instead, never meets a trailer it does not
+     * expect. That does not cover a request with no URL parameter: a header
+     * injected into it still compresses the wire while SERVER_INFO says
+     * nothing, and a browser behind such an intermediary would decode
+     * compressed frames as raw. A browser client closes that gap by always
+     * sending the parameter, {@code raw} included, which the server then
+     * reports back as a raw codec.
+     * <p>
+     * <b>The URL carrier must be percent-encoded.</b> The two carriers share a
+     * value grammar ({@code zstd;level=1}), but only the header is delivered
+     * verbatim: the query string goes through
+     * {@code HttpHeaderParser.urlDecode}, which re-keys the parameter on every
+     * unescaped {@code '='}. So {@code ?qwp_accept_encoding=zstd;level=5}
+     * parses as the parameter {@code zstd;level} with value {@code 5} and the
+     * {@code qwp_accept_encoding} key is not present at all -- the request is
+     * silently read as "no preference" and the wire stays raw. Clients must
+     * send {@code ?qwp_accept_encoding=zstd%3Blevel%3D5}, which every
+     * {@code URLSearchParams}/{@code encodeURIComponent}-based URL builder
+     * produces already. The bare {@code ?qwp_accept_encoding=zstd} form carries
+     * no {@code '='} and is unaffected either way.
+     */
+    public static Utf8Sequence negotiateAcceptEncoding(Utf8Sequence headerValue, Utf8Sequence urlParamValue) {
+        return urlParamValue != null ? urlParamValue : headerValue;
+    }
+
+    /**
+     * Resolves the optional client batch-row preference. Native clients use
+     * the upgrade header; browsers use the URL parameter because the browser
+     * WebSocket API cannot set custom headers. When both are present, both
+     * limits apply and the lower valid value wins. This prevents a reverse
+     * proxy from widening the browser client's URL-bound limit by injecting a
+     * header.
+     */
+    public static int negotiateMaxBatchRows(Utf8Sequence headerValue, Utf8Sequence urlParamValue) {
+        return Math.min(parseMaxBatchRows(headerValue), parseMaxBatchRows(urlParamValue));
+    }
+
+    /**
+     * Returns the order to ask {@code factory} for page frames in, or
+     * {@link #NO_PAGE_FRAMES} when the query streams through its RecordCursor:
+     * a factory without page frames does, and so does one whose page frames do
+     * not carry their column data, see
+     * {@link RecordCursorFactory#producesMaterializedPageFrames()}, and a query
+     * with a row window, which needs the RecordCursor's {@code skipRows} and
+     * {@code size}. A backward scan asks for
+     * {@link PartitionFrameCursorFactory#ORDER_DESC} frames, which come last
+     * first; {@link QwpResultBatchBuffer#appendPageFrameBackward} then appends
+     * each frame's rows, stored ascending, last to first. Exposed for unit tests.
+     */
+    public static int pageFrameOrder(RecordCursorFactory factory, boolean hasRowWindow) {
+        if (hasRowWindow || !factory.supportsPageFrameCursor() || !factory.producesMaterializedPageFrames()) {
+            return NO_PAGE_FRAMES;
+        }
+        return factory.getScanDirection() == RecordCursorFactory.SCAN_DIRECTION_BACKWARD
+                ? PartitionFrameCursorFactory.ORDER_DESC
+                : PartitionFrameCursorFactory.ORDER_ASC;
+    }
+
+    /**
+     * Returns the worst-case number of bytes a {@code RESULT_END} frame takes in
+     * the send buffer: the WebSocket header reservation, the QWP message header,
+     * msg_kind, request_id, the final_seq and total_rows varints, and the
+     * row_count varint and the statistics block the request asked for, every
+     * varint at its longest. Exposed for unit tests.
+     */
+    public static int resultEndWorstCase(boolean isRowCountRequested, boolean isStatsRequested) {
+        return QwpEgressFrameWriter.WS_HEADER_RESERVATION + QwpConstants.HEADER_SIZE + 1 + 8
+                + 2 * QwpVarint.MAX_VARINT_BYTES
+                + (isRowCountRequested ? QwpVarint.MAX_VARINT_BYTES : 0)
+                + (isStatsRequested ? QwpEgressFrameWriter.QUERY_STATS_MAX_BYTES : 0);
+    }
+
+    /**
+     * Returns the bound on the rows a row window reads from the cursor after
+     * skipping to its start, which {@code RecordCursor.skipRows} takes as
+     * {@code maxRowsAfterSkip}: {@code maxRows}, or no bound when the request
+     * asked for the row count and the cursor does not know its size,
+     * {@code cursorSize} -1. Such a count reads the rest of the cursor with
+     * {@code calculateSize}, and the bound would cut it short. A cursor that
+     * knows its size reports it whatever its position, and keeps the bound, so
+     * a page-frame scan decodes only the window's rows. Exposed for unit tests.
+     */
+    public static long rowWindowReadBound(long maxRows, boolean isRowCountRequested, long cursorSize) {
+        return isRowCountRequested && cursorSize < 0 ? RecordCursor.UNBOUNDED_ROW_COUNT : maxRows;
+    }
+
+    /**
+     * Writes a RESULT_END body followed by the trailers the request asked for:
+     * {@code row_count} under {@link QwpEgressMsgKind#QUERY_FLAG_COUNT_ROWS},
+     * then the statistics block under {@link QwpEgressMsgKind#QUERY_FLAG_STATS}.
+     * The frame, its WebSocket header reservation included, takes at most
+     * {@link #resultEndWorstCase} bytes. Exposed for unit tests.
+     *
+     * @return address just past the body
+     */
+    public static long writeResultEndBody(
+            long bodyStart,
+            QwpEgressProcessorState state,
+            long requestId,
+            long finalSeq,
+            long totalRows
+    ) {
+        long p = QwpEgressFrameWriter.writeResultEnd(bodyStart, requestId, finalSeq, totalRows);
+        if (state.isRowCountRequested()) {
+            // streamResults counts the rows before it ends the stream.
+            assert state.getQueryRowCount() > -1 : "RESULT_END before the row count";
+            p = QwpVarint.encode(p, state.getQueryRowCount());
+        }
+        return writeQueryStatsIfRequested(p, state);
+    }
+
+    /**
+     * Writes a self-contained {@code SERVER_INFO} WebSocket frame into the given
+     * buffer region and returns the total number of bytes written (WS header +
+     * QWP message). The frame has the shape {@code [WS header][QWP header][body]};
+     * the body layout is defined on {@link QwpEgressMsgKind#SERVER_INFO}.
+     * <p>
+     * Unlike {@link #sendFrame}, this helper builds the frame in place without
+     * the {@code WS_HEADER_RESERVATION} trick: the QWP payload is written at
+     * offset {@code +2} (the common-case WS header size for payloads below 126
+     * bytes), and on the rare path where a larger header is required the
+     * payload is memmoved to make room. SERVER_INFO with default cluster + node
+     * ids sits comfortably below 126 bytes, so the memmove is cold.
+     *
+     * @return total bytes written, or -1 if {@code bufSize} is too small
+     */
+    public static int writeServerInfoFrame(
+            long bufAddr,
+            int bufSize,
+            byte qwpVersion,
+            QwpServerInfoProvider provider,
+            long serverWallNs,
+            boolean advertiseCompression,
+            byte compressionCodec,
+            byte compressionLevel
+    ) {
+        // 26 bytes covers the fixed body; CAP_ZONE adds another 2 bytes for the
+        // zone_id length prefix, and browser compression adds its 2-byte trailer.
+        // Size for the worst case unconditionally (a few bytes are negligible
+        // against the egress send buffer).
+        int compressionTrailerSize = advertiseCompression ? 2 : 0;
+        int minSize = 2 + QwpConstants.HEADER_SIZE + 28 + compressionTrailerSize;
+        if (bufSize < minSize) {
+            return -1;
+        }
+        // Optimistic 2-byte WS header; fix up after measuring the QWP payload.
+        long qwpStart = bufAddr + 2;
+        long bodyStart = QwpEgressFrameWriter.writeMessageHeader(
+                qwpStart, qwpVersion, (byte) 0, 0, 0);
+        int bodyCap = bufSize - 2 - QwpConstants.HEADER_SIZE - compressionTrailerSize;
+        // This processor implements the per-query timeout and the query
+        // details, so it advertises CAP_QUERY_TIMEOUT and CAP_QUERY_DETAILS
+        // itself, for every provider; CAP_COMPRESSION follows this connection's
+        // negotiation.
+        int capabilities = (provider.getCapabilities() & ~QwpEgressMsgKind.CAP_COMPRESSION)
+                | QwpEgressMsgKind.CAP_QUERY_TIMEOUT
+                | QwpEgressMsgKind.CAP_QUERY_DETAILS
+                | (advertiseCompression ? QwpEgressMsgKind.CAP_COMPRESSION : 0);
+        long bodyEnd = QwpEgressFrameWriter.writeServerInfo(
+                bodyStart,
+                bodyCap,
+                provider.role(),
+                provider.getEpoch(),
+                capabilities,
+                serverWallNs,
+                provider.getClusterId(),
+                provider.getNodeId(),
+                provider.getZoneId()
+        );
+        if (bodyEnd < 0) {
+            return -1;
+        }
+        if (advertiseCompression) {
+            Unsafe.putByte(bodyEnd++, compressionCodec);
+            Unsafe.putByte(bodyEnd++, compressionLevel);
+        }
+        int qwpSize = (int) (bodyEnd - qwpStart);
+        int qwpPayloadLen = qwpSize - QwpConstants.HEADER_SIZE;
+        QwpEgressFrameWriter.patchPayloadLength(qwpStart, qwpPayloadLen);
+
+        int wsHeaderSize = WebSocketFrameWriter.headerSize(qwpSize, false);
+        if (wsHeaderSize != 2) {
+            // Rare branch: SERVER_INFO body grew past the 2-byte-header threshold.
+            // Shift the QWP bytes to make room for the longer WS header.
+            if (bufSize < wsHeaderSize + qwpSize) {
+                return -1;
+            }
+            Unsafe.copyMemory(qwpStart, bufAddr + wsHeaderSize, qwpSize);
+        }
+        WebSocketFrameWriter.writeBinaryFrameHeader(bufAddr, qwpSize);
+        return wsHeaderSize + qwpSize;
+    }
+
     @Override
     public void close() {
         Misc.free(selectCache);
+    }
+
+    @Override
+    public boolean isBrowserCredentialAccepted(HttpConnectionContext context) {
+        final HttpRequestHeader requestHeader = context.getRequestHeader();
+        return httpConfiguration.getQwpBrowserAllowedOrigins().isAllowed(requestHeader.getHeader(HttpConstants.HEADER_ORIGIN))
+                && selectBrowserWebSocketProtocol(requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_SEC_WEBSOCKET_PROTOCOL)) != null;
+    }
+
+    @Override
+    public boolean isCrossOriginBrowserUpgrade(HttpConnectionContext context) {
+        return QwpIngressHttpProcessor.isCrossOrigin(context.getRequestHeader(), isSecureConnection(context));
+    }
+
+    @Override
+    public boolean isCrossSiteRequestAccepted() {
+        // validateHandshake() admits browser origins by the QWP policy, which
+        // includes the origins listed in qwp.browser.allowed.origins
+        return true;
     }
 
     @Override
@@ -268,11 +634,14 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         if (state.isWsHandshakeSent()) {
             metrics.connectionCountGauge().dec();
         }
-        try {
-            state.onDisconnected();
-        } finally {
-            LV.set(context, null);
-        }
+        // Leave the state instance in the LocalValueMap slot. onDisconnected
+        // releases the per-connection resources (cursor / factory / dict /
+        // zstd CCtx) via clear(); the connection-scoped native
+        // scaffolding (pageFrameMemoryPool, pageFrameAddressCache,
+        // zstdCompressScratch) is sized to the HttpConnectionContext and gets
+        // reused by the next connection that lands on this context. The
+        // LocalValueMap invokes close() at HTTP context teardown.
+        state.onDisconnected();
     }
 
     @Override
@@ -281,53 +650,78 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         long bufferAddr = rawSocket.getBufferAddress();
         int bufferSize = rawSocket.getBufferSize();
 
-        String validationError = QwpWebSocketHttpProcessor.validateHandshake(context.getRequestHeader());
+        String validationError = QwpIngressHttpProcessor.validateHandshake(
+                context.getRequestHeader(),
+                isSecureConnection(context),
+                httpConfiguration.getQwpBrowserAllowedOrigins()
+        );
         if (validationError != null) {
             LOG.error().$("Egress WebSocket handshake validation failed [fd=").$(context.getFd())
                     .$(", error=").$(validationError).I$();
-            try {
-                final boolean versionError = QwpWebSocketHttpProcessor.isVersionValidationError(validationError);
-                final int written = versionError
-                        ? QwpWebSocketUpgradeProcessor.writeUpgradeRequiredResponse(bufferAddr, bufferSize)
-                        : QwpWebSocketUpgradeProcessor.writeBadRequestResponse(bufferAddr, bufferSize, validationError);
-                if (written <= 0) {
-                    throw HttpException.instance("egress handshake error response does not fit send buffer");
-                }
-                rawSocket.send(written);
-            } catch (PeerIsSlowToReadException e) {
-                throw HttpException.instance("Egress handshake rejected: ").put(validationError);
+            final boolean versionError = QwpIngressHttpProcessor.isVersionValidationError(validationError);
+            final int written = versionError
+                    ? QwpIngressUpgradeProcessor.writeUpgradeRequiredResponse(bufferAddr, bufferSize)
+                    : QwpIngressUpgradeProcessor.writeBadRequestResponse(bufferAddr, bufferSize, validationError);
+            if (written <= 0) {
+                throw HttpException.instance("egress handshake error response does not fit send buffer");
             }
+            // Defer rawSocket.send to onRequestComplete (mirrors the ingress
+            // reject path). onHeadersReady is forbidden from throwing
+            // PeerIsSlowToReadException, so a small send-fragmentation cap
+            // splitting the reject body across two sends would otherwise
+            // turn into a fatal HttpException -- killing the connection
+            // before the residual fragment reached the client and stranding
+            // the diagnostic mid-frame.
+            stageReject(context, written);
             return;
         }
 
         HttpRequestHeader requestHeader = context.getRequestHeader();
-        Utf8Sequence wsKey = QwpWebSocketHttpProcessor.getWebSocketKey(requestHeader);
+        Utf8Sequence wsKey = QwpIngressHttpProcessor.getWebSocketKey(requestHeader);
 
         int negotiatedVersion = negotiateQwpVersion(requestHeader, context.getFd());
         // Pick the compression codec now so the response size reflects the
         // optional X-QWP-Content-Encoding header. The negotiator returns
         // RESULT_NONE when the header is absent or no supported codec is
         // listed, which leaves the wire raw and omits the response header.
-        Utf8Sequence acceptEncoding = requestHeader.getHeader(
-                QwpWebSocketHttpProcessor.HEADER_X_QWP_ACCEPT_ENCODING);
+        Utf8Sequence acceptEncodingHeader = requestHeader.getHeader(
+                QwpIngressHttpProcessor.HEADER_X_QWP_ACCEPT_ENCODING);
+        Utf8Sequence acceptEncodingUrlParam = requestHeader.getUrlParam(
+                QwpIngressHttpProcessor.URL_PARAM_QWP_ACCEPT_ENCODING);
+        // A client that asked through the URL cannot read the Content-Encoding
+        // response header and needs the codec in the SERVER_INFO frame. The URL
+        // value always wins, so its presence also means it decided the wire;
+        // negotiateAcceptEncoding documents the case this leaves uncovered.
+        boolean browserCompressionNegotiation = acceptEncodingUrlParam != null;
+        Utf8Sequence acceptEncoding = negotiateAcceptEncoding(acceptEncodingHeader, acceptEncodingUrlParam);
         long negotiatedCompression = QwpEgressCompressionNegotiator.negotiate(acceptEncoding);
         byte negotiatedCodec = QwpEgressCompressionNegotiator.codec(negotiatedCompression);
         byte negotiatedLevel = QwpEgressCompressionNegotiator.level(negotiatedCompression);
-        String contentEncodingHeader = QwpEgressCompressionNegotiator.responseHeaderValue(
-                negotiatedCodec, negotiatedLevel);
+        // Apply the operator's force-level override (if any). Read from the
+        // live configuration on every handshake -- a hot config reload picks
+        // up the new value on the next new connection. Already-established
+        // connections keep their negotiated level since the ZSTD context is
+        // built once and mutating its level mid-stream is not safe.
+        byte effectiveLevel = QwpEgressCompressionNegotiator.resolveEffectiveZstdLevel(
+                negotiatedCodec, negotiatedLevel,
+                engine.getConfiguration().getQwpEgressForcedZstdLevel());
+        byte[] contentEncodingHeaderBytes = QwpEgressCompressionNegotiator.responseHeaderValue(
+                negotiatedCodec, effectiveLevel);
 
-        String acceptKey = QwpWebSocketHttpProcessor.computeAcceptKey(wsKey);
-        int requiredHandshakeSize = QwpWebSocketHttpProcessor.responseSize(
-                acceptKey, negotiatedVersion, contentEncodingHeader);
-        // v2 appends a SERVER_INFO WebSocket frame right after the 101 response
-        // bytes, in the same send buffer. Reserve an upper-bound for the frame so
-        // a tiny send buffer that would fit the 101 response alone but not the
-        // follow-up frame is rejected here rather than silently truncating
-        // SERVER_INFO on the wire. The upper bound matches the fixed part of the
-        // frame plus the 16-bit-capped cluster + node id strings.
-        int serverInfoUpperBound = negotiatedVersion >= QwpConstants.VERSION_2
-                ? WS_HEADER_MAX_BYTES + QwpConstants.HEADER_SIZE + SERVER_INFO_BODY_MAX_BYTES
-                : 0;
+        byte[] acceptKey = QwpIngressHttpProcessor.computeAcceptKey(wsKey);
+        byte[] sessionCookieValueBytes = QwpIngressHttpProcessor.getSessionCookieValueBytes(context);
+        boolean isQwpV1WebSocketProtocolSelected = selectBrowserWebSocketProtocol(
+                requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_SEC_WEBSOCKET_PROTOCOL)) != null;
+        int requiredHandshakeSize = QwpIngressHttpProcessor.responseSize(
+                acceptKey, negotiatedVersion, contentEncodingHeaderBytes, false, null, null,
+                sessionCookieValueBytes, false, isQwpV1WebSocketProtocolSelected);
+        // The server appends a SERVER_INFO WebSocket frame right after the 101
+        // response bytes, in the same send buffer. Reserve an upper-bound for the
+        // frame so a tiny send buffer that would fit the 101 response alone but
+        // not the follow-up frame is rejected here rather than silently
+        // truncating SERVER_INFO on the wire. The upper bound matches the fixed
+        // part of the frame plus the 16-bit-capped cluster + node id strings.
+        int serverInfoUpperBound = WS_HEADER_MAX_BYTES + QwpConstants.HEADER_SIZE + SERVER_INFO_BODY_MAX_BYTES;
         if (requiredHandshakeSize + serverInfoUpperBound > bufferSize) {
             throw HttpException.instance("egress 101 handshake response does not fit send buffer [required=")
                     .put(requiredHandshakeSize + serverInfoUpperBound).put(", available=").put(bufferSize).put(']');
@@ -335,54 +729,52 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
 
         QwpEgressProcessorState state = LV.get(context);
         if (state == null) {
-            state = new QwpEgressProcessorState(engine.getConfiguration());
+            state = new QwpEgressProcessorState(engine.getConfiguration(), nanosecondClock);
             LV.set(context, state);
         } else {
             state.clear();
         }
         state.of(context.getFd(), context.getSecurityContext());
         state.setNegotiatedVersion((byte) negotiatedVersion);
-        state.setCompression(negotiatedCodec, negotiatedLevel);
-        // Optional client preference for per-batch row cap. Absent or malformed
-        // header falls back to the server's hard cap. Values outside [1, MAX]
-        // are clamped rather than rejected so one buggy client doesn't break
-        // the handshake -- the server-authoritative cap is always applied.
+        state.setCompression(negotiatedCodec, effectiveLevel);
+        // Optional client preference for per-batch row cap. Browsers cannot
+        // set the header, so they carry the same preference in the URL. Read
+        // both carriers because a proxy may add the header; the stricter valid
+        // value wins. Absent or malformed values fall back to the hard cap.
         Utf8Sequence maxBatchRowsHeader = requestHeader.getHeader(
-                QwpWebSocketHttpProcessor.HEADER_X_QWP_MAX_BATCH_ROWS);
-        int effectiveMaxBatchRows = MAX_ROWS_PER_BATCH;
-        if (maxBatchRowsHeader != null) {
-            int clientRequested = Numbers.parseNonNegativeIntQuiet(maxBatchRowsHeader);
-            if (clientRequested > 0) {
-                effectiveMaxBatchRows = Math.min(clientRequested, MAX_ROWS_PER_BATCH);
-            }
-        }
+                QwpIngressHttpProcessor.HEADER_X_QWP_MAX_BATCH_ROWS);
+        Utf8Sequence maxBatchRowsUrlParam = requestHeader.getUrlParam(
+                QwpIngressHttpProcessor.URL_PARAM_QWP_MAX_BATCH_ROWS);
+        int effectiveMaxBatchRows = negotiateMaxBatchRows(maxBatchRowsHeader, maxBatchRowsUrlParam);
         state.setMaxBatchRows(effectiveMaxBatchRows);
 
-        int bytesWritten = QwpWebSocketHttpProcessor.writeResponse(
-                bufferAddr, acceptKey, negotiatedVersion, contentEncodingHeader);
-        // For v2 and above, append an unsolicited SERVER_INFO WebSocket frame to
-        // the same send buffer. The client reads it as the first frame after the
-        // upgrade handshake completes, which lets it route reads to primary vs
-        // replica without a round trip. Old (v1) clients don't get this frame.
-        if (negotiatedVersion >= QwpConstants.VERSION_2) {
-            // server_wall_ns on the SERVER_INFO frame is spec'd as nanoseconds
-            // since the epoch. We source it from the configured MicrosecondClock
-            // (wall-clock µs) and upshift, which gives honest µs precision in a
-            // ns-typed field rather than the 1 ms quantum a currentTimeMillis
-            // upshift would leave on the wire.
-            long serverWallNs = engine.getConfiguration().getMicrosecondClock().getTicks() * 1000L;
-            int frameBytes = writeServerInfoFrame(
-                    bufferAddr + bytesWritten,
-                    bufferSize - bytesWritten,
-                    (byte) negotiatedVersion,
-                    engine.getQwpServerInfoProvider(),
-                    serverWallNs
-            );
-            if (frameBytes < 0) {
-                throw HttpException.instance("egress SERVER_INFO frame does not fit send buffer");
-            }
-            bytesWritten += frameBytes;
+        int bytesWritten = QwpIngressHttpProcessor.writeResponse(
+                bufferAddr, acceptKey, negotiatedVersion, contentEncodingHeaderBytes, false, null, null,
+                sessionCookieValueBytes, false, isQwpV1WebSocketProtocolSelected);
+        // Append an unsolicited SERVER_INFO WebSocket frame to the same send
+        // buffer. The client reads it as the first frame after the upgrade
+        // handshake completes, which lets it route reads to primary vs replica
+        // without a round trip.
+        // server_wall_ns on the SERVER_INFO frame is spec'd as nanoseconds since
+        // the epoch. We source it from the configured MicrosecondClock
+        // (wall-clock us) and upshift, which gives honest us precision in a
+        // ns-typed field rather than the 1 ms quantum a currentTimeMillis
+        // upshift would leave on the wire.
+        long serverWallNs = engine.getConfiguration().getMicrosecondClock().getTicks() * 1000L;
+        int frameBytes = writeServerInfoFrame(
+                bufferAddr + bytesWritten,
+                bufferSize - bytesWritten,
+                (byte) negotiatedVersion,
+                engine.getQwpServerInfoProvider(),
+                serverWallNs,
+                browserCompressionNegotiation,
+                negotiatedCodec,
+                effectiveLevel
+        );
+        if (frameBytes < 0) {
+            throw HttpException.instance("egress SERVER_INFO frame does not fit send buffer");
         }
+        bytesWritten += frameBytes;
         // The HttpRequestProcessor contract forbids PeerIsSlowToReadException
         // from onHeadersReady, so we defer the raw-socket send to
         // onRequestComplete where PISR propagates cleanly into the framework's
@@ -395,6 +787,21 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
     @Override
     public void onRequestComplete(HttpConnectionContext context)
             throws PeerDisconnectedException, PeerIsSlowToReadException, ServerDisconnectException {
+        RejectFlushTracker rejectTracker = REJECT_FLUSH.get(context);
+        if (rejectTracker != null && rejectTracker.pendingBytes > 0) {
+            // Flush the deferred 400 / 426 reject body. PISR propagates into
+            // the framework's park-on-write path; resumeSend picks the
+            // residual flush back up and disconnects after the last byte.
+            // pendingBytes stays non-zero until the send returns normally so
+            // resumeSend can recognise that it is still in the reject path.
+            HttpRawSocket rawSocketReject = context.getRawResponseSocket();
+            rawSocketReject.send(rejectTracker.pendingBytes);
+            rejectTracker.pendingBytes = 0;
+            // Send completed in a single call. Throw HttpException so the
+            // framework tears the connection down after the reject body has
+            // fully landed on the wire.
+            throw HttpException.instance("Egress WebSocket upgrade rejected");
+        }
         QwpEgressProcessorState state = LV.get(context);
         if (state == null || !state.isHandshakeFlushPending()) {
             // Either we're already past the handshake (protocol-switched
@@ -416,6 +823,11 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
     }
 
     @Override
+    public boolean processServiceAccountCookie(HttpConnectionContext context, SecurityContext securityContext) {
+        return context.getCookieHandler().processServiceAccountCookie(context, securityContext);
+    }
+
+    @Override
     public void resumeRecv(HttpConnectionContext context)
             throws PeerIsSlowToWriteException, ServerDisconnectException, PeerIsSlowToReadException {
         QwpEgressProcessorState state = LV.get(context);
@@ -433,7 +845,9 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             if (recvBufferLen >= recvBufferSize) {
                 LOG.error().$("Egress WebSocket frame too large for recv buffer [fd=").$(context.getFd())
                         .$(", bufferSize=").$(recvBufferSize).I$();
-                throw ServerDisconnectException.INSTANCE;
+                sendFatalClose(context,
+                        "frame payload exceeds receive buffer capacity");
+                return; // unreachable -- sendFatalClose always throws.
             }
 
             int remaining = recvBufferSize - recvBufferLen;
@@ -492,6 +906,17 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
     @Override
     public void resumeSend(HttpConnectionContext context)
             throws PeerDisconnectedException, PeerIsSlowToReadException, ServerDisconnectException {
+        RejectFlushTracker rejectTracker = REJECT_FLUSH.get(context);
+        if (rejectTracker != null && rejectTracker.pendingBytes > 0) {
+            // Residual bytes of a 4xx upgrade reject were parked mid-write.
+            // Flush the rest (PISR re-parks until the kernel takes the last
+            // byte) and then close the connection -- there is no protocol to
+            // switch to on a reject.
+            context.resumeResponseSend();
+            rejectTracker.pendingBytes = 0;
+            throw ServerDisconnectException.INSTANCE;
+        }
+
         QwpEgressProcessorState state = LV.get(context);
 
         // 1. Flush any deferred bytes from the previous send, regardless of
@@ -502,7 +927,17 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                 .I$();
         context.resumeResponseSend();
 
-        // 2. If the handshake response was parked mid-write, the flush above
+        // 2. If a CLOSE frame (echo or fatal diagnostic) was parked mid-write
+        //    by handleClose / sendFatalClose, the flush above finishes it.
+        //    Tear the connection down now -- the bytes are on the wire, and
+        //    there is nothing else this connection should do.
+        if (state != null && state.isPendingDisconnectAfterFlush()) {
+            state.setPendingDisconnectAfterFlush(false);
+            gracefulCloseAndDisconnect(context);
+            return; // unreachable -- gracefulCloseAndDisconnect always throws.
+        }
+
+        // 3. If the handshake response was parked mid-write, the flush above
         //    just completed it. Finalise the protocol switch now so subsequent
         //    recvs parse WebSocket frames rather than HTTP.
         if (state != null && state.isHandshakeFlushPending()) {
@@ -521,12 +956,17 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             return;
         }
 
-        // 2. Otherwise, continue the streaming loop from the cursor's current position.
+        // 4. Otherwise, continue the streaming loop from the cursor's current position.
         try {
+            // The deferred send has drained while both the cursor timer and SQL
+            // execution owner were parked. Resume timing before admission, then
+            // mount the owner before executing another streaming segment.
+            state.resumeSqlExecutionOwner();
             streamResults(context, state);
         } catch (PeerDisconnectedException e) {
             throw e;
         } catch (PeerIsSlowToReadException e) {
+            state.parkSqlExecutionOwner();
             LOG.debug().$("Egress resumeSend re-parked [fd=").$(context.getFd())
                     .$(", requestId=").$(state.getStreamingRequestId())
                     .$(", batchSeq=").$(state.getStreamingBatchSeq())
@@ -548,9 +988,9 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             // error. Mirrors the catch in {@link #handleQueryRequest}.
             state.getBatchBuffer().rollbackCurrentBatch();
             state.endStreaming();
+            byte status = mapErrorStatusAndMark(t, state);
             try {
-                sendQueryError(context, state, failedRequestId, mapErrorStatus(t),
-                        t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage());
+                sendQueryError(context, state, failedRequestId, status, t);
             } catch (PeerDisconnectedException | PeerIsSlowToReadException sendFail) {
                 throw sendFail;
             } catch (Throwable ignored) {
@@ -577,6 +1017,27 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
     }
 
     /**
+     * Waits for the writer operation of a non-SELECT statement. INSERT, INSERT AS
+     * SELECT, CREATE TABLE AS SELECT, DROP, and an UPDATE or ALTER that finds the
+     * writer free all complete inside {@code execute()}. Such a statement has taken
+     * effect, so this method returns at once, even past a per-query timeout, as
+     * {@code /exec} does. A statement queued behind a busy writer waits through
+     * {@link OperationFuture#await()}, bounded by the server-side writer limits
+     * ({@code cairo.writer.alter.busy.wait.timeout} and
+     * {@code cairo.writer.alter.max.wait.timeout}) whatever the client's timeout:
+     * that wait spins the worker without checking the circuit breaker, so a client
+     * must not be able to lengthen it.
+     */
+    private static void awaitOperation(OperationFuture fut) throws SqlException {
+        if (fut.getStatus() == OperationFuture.QUERY_COMPLETE) {
+            // The statement has taken effect. Report it as done even past its
+            // timeout, or a client that retries it would apply it twice.
+            return;
+        }
+        fut.await();
+    }
+
+    /**
      * Returns {@code true} when a compiled query should stream result rows back
      * to the client. {@code SELECT} and {@code EXPLAIN} always do; {@code
      * PSEUDO_SELECT} only when the compiler produced a cursor (it returns null
@@ -590,12 +1051,34 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
     }
 
     private static int parseClientMaxVersion(HttpRequestHeader requestHeader) {
-        Utf8Sequence maxVersionHeader = requestHeader.getHeader(QwpWebSocketHttpProcessor.HEADER_X_QWP_MAX_VERSION);
+        Utf8Sequence maxVersionHeader = requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_X_QWP_MAX_VERSION);
         if (maxVersionHeader == null) {
-            return QwpConstants.VERSION_1;
+            return QwpConstants.VERSION;
         }
         int parsed = Numbers.parseNonNegativeIntQuiet(maxVersionHeader);
-        return parsed >= QwpConstants.VERSION_1 ? parsed : QwpConstants.VERSION_1;
+        return parsed >= QwpConstants.VERSION ? parsed : QwpConstants.VERSION;
+    }
+
+    private static int parseMaxBatchRows(Utf8Sequence value) {
+        if (value != null) {
+            int clientRequested = Numbers.parseNonNegativeIntQuiet(value);
+            if (clientRequested > 0) {
+                return Math.min(clientRequested, MAX_ROWS_PER_BATCH);
+            }
+        }
+        return MAX_ROWS_PER_BATCH;
+    }
+
+    /**
+     * Returns the subprotocol the 101 response names for a browser offer:
+     * questdb.qwp.v1 when offered, otherwise null. Egress does not negotiate
+     * durable ACK, so an offer of only questdb.qwp.durable-ack.v1 selects
+     * nothing. The credential gate accepts exactly the offers this selects.
+     */
+    private static Utf8Sequence selectBrowserWebSocketProtocol(Utf8Sequence offeredProtocols) {
+        return QwpIngressHttpProcessor.containsWebSocketProtocol(offeredProtocols, QwpIngressHttpProcessor.WEBSOCKET_PROTOCOL_QWP_V1)
+                ? QwpIngressHttpProcessor.WEBSOCKET_PROTOCOL_QWP_V1
+                : null;
     }
 
     /**
@@ -615,89 +1098,94 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         rawSocket.send(wsHeaderSize + qwpSize);
     }
 
-    /**
-     * Writes a self-contained {@code SERVER_INFO} WebSocket frame into the given
-     * buffer region and returns the total number of bytes written (WS header +
-     * QWP message). The frame has the shape {@code [WS header][QWP header][body]};
-     * the body layout is defined on {@link QwpEgressMsgKind#SERVER_INFO}.
-     * <p>
-     * Unlike {@link #sendFrame}, this helper builds the frame in place without
-     * the {@code WS_HEADER_RESERVATION} trick: the QWP payload is written at
-     * offset {@code +2} (the common-case WS header size for payloads below 126
-     * bytes), and on the rare path where a larger header is required the
-     * payload is memmoved to make room. SERVER_INFO with default cluster + node
-     * ids sits comfortably below 126 bytes, so the memmove is cold.
-     *
-     * @return total bytes written, or -1 if {@code bufSize} is too small
-     */
-    private static int writeServerInfoFrame(
-            long bufAddr,
-            int bufSize,
-            byte qwpVersion,
-            QwpServerInfoProvider provider,
-            long serverWallNs
-    ) {
-        int minSize = 2 + QwpConstants.HEADER_SIZE + 26;
-        if (bufSize < minSize) {
-            return -1;
+    private static void stageReject(HttpConnectionContext context, int bytesWritten) {
+        RejectFlushTracker tracker = REJECT_FLUSH.get(context);
+        if (tracker == null) {
+            tracker = new RejectFlushTracker();
+            REJECT_FLUSH.set(context, tracker);
         }
-        // Optimistic 2-byte WS header; fix up after measuring the QWP payload.
-        long qwpStart = bufAddr + 2;
-        long bodyStart = QwpEgressFrameWriter.writeMessageHeader(
-                qwpStart, qwpVersion, (byte) 0, 0, 0);
-        int bodyCap = bufSize - 2 - QwpConstants.HEADER_SIZE;
-        long bodyEnd = QwpEgressFrameWriter.writeServerInfo(
-                bodyStart,
-                bodyCap,
-                provider.role(),
-                provider.getEpoch(),
-                provider.getCapabilities(),
-                serverWallNs,
-                provider.getClusterId(),
-                provider.getNodeId()
-        );
-        if (bodyEnd < 0) {
-            return -1;
-        }
-        int qwpSize = (int) (bodyEnd - qwpStart);
-        int qwpPayloadLen = qwpSize - QwpConstants.HEADER_SIZE;
-        QwpEgressFrameWriter.patchPayloadLength(qwpStart, qwpPayloadLen);
-
-        int wsHeaderSize = WebSocketFrameWriter.headerSize(qwpSize, false);
-        if (wsHeaderSize != 2) {
-            // Rare branch: SERVER_INFO body grew past the 2-byte-header threshold.
-            // Shift the QWP bytes to make room for the longer WS header.
-            if (bufSize < wsHeaderSize + qwpSize) {
-                return -1;
-            }
-            Unsafe.copyMemory(qwpStart, bufAddr + wsHeaderSize, qwpSize);
-        }
-        WebSocketFrameWriter.writeBinaryFrameHeader(bufAddr, qwpSize);
-        return wsHeaderSize + qwpSize;
+        tracker.pendingBytes = bytesWritten;
     }
 
     /**
-     * Detaches the streaming factory from {@code state} and puts it into the
-     * compile cache keyed by the query's SQL text. Idempotent: safe to call
-     * even when the factory was already detached (no-op), or when the SQL
-     * text is null (drops the factory via {@link Misc#free}). Called on the
-     * successful-completion paths only -- error/cancel paths continue to free
-     * the factory via the normal {@link QwpEgressProcessorState#endStreaming}
-     * route so a cursor that threw never seeds the cache with a poisoned factory.
+     * Writes the statistics block when the current request set
+     * {@link QwpEgressMsgKind#QUERY_FLAG_STATS}, at most
+     * {@link QwpEgressFrameWriter#QUERY_STATS_MAX_BYTES}. {@code execute_ns} ends
+     * now, as the terminator frame is composed. The clamps keep each varint
+     * unsigned should a clock run backwards.
+     *
+     * @return address just past what was written
      */
-    private void cacheStreamingFactoryIfAvailable(QwpEgressProcessorState state) {
-        RecordCursorFactory factory = state.detachStreamingFactory();
-        if (factory == null) {
-            return;
+    private static long writeQueryStatsIfRequested(long p, QwpEgressProcessorState state) {
+        if (!state.isStatsRequested()) {
+            return p;
         }
-        CharSequence sqlText = state.getStreamingSqlText();
-        if (sqlText == null) {
-            // Factory was detached but we have no SQL key to cache against.
-            // Shouldn't happen in the normal flow; belt-and-braces free.
-            Misc.free(factory);
-            return;
+        return QwpEgressFrameWriter.writeQueryStats(
+                p,
+                Math.max(0, state.getQueryCompileNanos()),
+                Math.max(0, state.getQueryElapsedNanos()),
+                Math.max(0, state.getQueryCountNanos()),
+                Math.max(0, state.getQueryClientWaitNanos()),
+                state.isQueryJitCompiled()
+        );
+    }
+
+    /**
+     * Step 1 of the cache-reset emission. Checks whether any connection-scoped
+     * cache has exceeded its soft cap; if so, applies the matching server-side
+     * reset NOW so that the new query's cursor and first batch allocate
+     * against a fresh cache, and stashes the bitmask on state for
+     * {@link #emitPendingCacheReset} to emit on the wire once
+     * {@code streamingActive=true}.
+     * <p>
+     * Splitting "apply locally" from "emit on the wire" keeps the wire-send
+     * inside a streaming-active region so a PISR park is recoverable via
+     * {@code resumeSend} -> {@code streamResults}. Emitting from
+     * {@code handleQueryRequest} -- the earlier shape -- abandoned the query
+     * on PISR because {@code resumeSend} saw {@code streamingActive=false},
+     * drained the CACHE_RESET bytes, and returned; the QUERY_REQUEST was
+     * never processed and the client hung waiting for a response.
+     * <p>
+     * Called at query-completion boundaries (after {@code RESULT_END},
+     * {@code EXEC_DONE}, or {@code QUERY_ERROR}) -- never mid-stream, because
+     * resetting the dict mid-stream would invalidate ids referenced by
+     * in-flight RESULT_BATCH frames.
+     */
+    private boolean applyCacheResetForUpcomingQuery(
+            HttpConnectionContext context,
+            QwpEgressProcessorState state,
+            boolean forceDictReset
+    ) {
+        byte resetMask = state.computeCacheResetMask(forceDictReset);
+        if (resetMask == 0) {
+            return false;
         }
-        selectCache.put(sqlText, factory);
+        state.applyCacheReset(resetMask);
+        // OR-merge rather than overwrite: an earlier query may have staged
+        // bits whose CACHE_RESET frame never went out (a non-SELECT routed
+        // through executeNonSelect, or a SELECT that threw before
+        // emitPendingCacheReset ran). Overwriting
+        // would drop those bits while the server-side caches they cleared
+        // stay cleared -- the client would keep its stale entries and the
+        // next batch's deltaStart would land out of sync with connDictSize.
+        state.mergePendingCacheResetMask(resetMask);
+        // Notify the extension as soon as the server-side caches reset, so it can
+        // terminate or rebind any stream that references the previous dict
+        // entries. The CACHE_RESET frame itself goes on the wire later, from
+        // emitPendingCacheReset(), and stays staged on the state until then.
+        try {
+            engine.getQwpEgressExtension().onCacheReset(context, state, resetMask);
+        } catch (Throwable t) {
+            LOG.error().$("Egress extension onCacheReset failed [fd=").$(context.getFd())
+                    .$(", error=").$(t).I$();
+        }
+        if ((resetMask & QwpEgressMsgKind.RESET_MASK_DICT) != 0) {
+            metrics.markCacheResetDict();
+        }
+        LOG.debug().$("Egress cache reset staged [fd=").$(context.getFd())
+                .$(", mask=0x").$(Integer.toHexString(resetMask & 0xFF))
+                .I$();
+        return true;
     }
 
     private void dispatchEgressMessage(
@@ -726,14 +1214,69 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         }
     }
 
+    // Egress message dispatch and query execution
+
+    /**
+     * Step 2 of the cache-reset emission. Writes the CACHE_RESET frame using
+     * the bitmask staged by {@link #applyCacheResetForUpcomingQuery} and
+     * sends it. Clears the staged mask BEFORE the send so that a PISR park
+     * (residual bytes drained by {@code resumeResponseSend}) does not cause a
+     * re-entry through {@code streamResults} to double-emit the frame.
+     * <p>
+     * Called at the top of {@link #streamResults}, before the first batch.
+     * The CACHE_RESET frame ordering invariant (must arrive before any
+     * RESULT_BATCH for the new query) is satisfied: this site runs after
+     * {@code beginStreaming} but strictly before {@code beginBatch} on the
+     * first iteration.
+     */
+    private void emitPendingCacheReset(HttpConnectionContext context, QwpEgressProcessorState state)
+            throws PeerDisconnectedException, PeerIsSlowToReadException {
+        byte resetMask = state.getPendingCacheResetMask();
+        if (resetMask == 0) {
+            return;
+        }
+        HttpRawSocket rawSocket = context.getRawResponseSocket();
+        long bufAddr = rawSocket.getBufferAddress();
+        long qwpStart = bufAddr + QwpEgressFrameWriter.WS_HEADER_RESERVATION;
+        long bodyStart = QwpEgressFrameWriter.writeMessageHeader(
+                qwpStart, state.getNegotiatedVersion(), (byte) 0, 0, 0 /* payload len patched */);
+        long bodyEnd = QwpEgressFrameWriter.writeCacheReset(bodyStart, resetMask);
+        int qwpSize = (int) (bodyEnd - qwpStart);
+        int qwpPayloadLen = qwpSize - QwpConstants.HEADER_SIZE;
+        QwpEgressFrameWriter.patchPayloadLength(qwpStart, qwpPayloadLen);
+        // Clear the staged mask BEFORE the send. On PISR the residual bytes
+        // live in the framework send buffer (resumeResponseSend drains them);
+        // resumeSend then re-enters streamResults, and a non-zero mask there
+        // would re-write the same CACHE_RESET on top of the already-buffered
+        // bytes and double-emit it on the wire.
+        state.setPendingCacheResetMask((byte) 0);
+        sendFrame(rawSocket, bufAddr, qwpStart, qwpSize);
+    }
+
     /**
      * Runs a non-SELECT {@link CompiledQuery} synchronously and replies with an
      * {@code EXEC_DONE}. The HTTP worker blocks until the operation future
      * completes -- same shape that {@code JsonQueryProcessor} uses, minus its
      * async-retry dance (egress doesn't have an HTTP-level retry hook so a
-     * bounded await is pointless). Throws so the caller's catch maps it to a
+     * bounded await is pointless). The server-side writer limits bound the wait
+     * (see {@link #awaitOperation}). Throws so the caller's catch maps it to a
      * {@code QUERY_ERROR}.
      */
+    /**
+     * Ends streaming and puts a cacheable SELECT factory into this processor's
+     * compile cache, keyed by the query's SQL text, once the state has closed the
+     * cursor and ended the execution owner. EXPLAIN and PSEUDO_SELECT factories
+     * deliberately stay uncached and endStreaming() frees them; a later cache hit
+     * cannot then lose their statement type by being classified as SELECT. Called
+     * on the successful-completion paths only -- error/cancel/disconnect paths call
+     * endStreaming() without a cache, so a cursor that threw never seeds the cache
+     * with a poisoned factory, and a connection that outlives this processor never
+     * puts its factory into this processor's closed cache.
+     */
+    private void endStreamingAndCacheFactory(QwpEgressProcessorState state) {
+        state.endStreaming(selectCache);
+    }
+
     private void executeNonSelect(
             HttpConnectionContext context,
             QwpEgressProcessorState state,
@@ -742,13 +1285,15 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             long requestId
     ) throws Exception {
         final short type = cq.getType();
+        // rows_affected is an unsigned varint on the wire: a statement without a
+        // row count (DDL, parse-time-executed) reports 0, never a negative sentinel.
         long rowsAffected = 0;
         switch (type) {
             case CompiledQuery.INSERT:
             case CompiledQuery.INSERT_AS_SELECT: {
                 try (InsertOperation op = cq.popInsertOperation()) {
                     try (OperationFuture fut = op.execute(sqlCtx)) {
-                        fut.await();
+                        awaitOperation(fut);
                         rowsAffected = fut.getAffectedRowsCount();
                     }
                 }
@@ -756,14 +1301,14 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             }
             case CompiledQuery.UPDATE: {
                 try (OperationFuture fut = cq.execute(sqlCtx, state.getEventSubSequence(), true)) {
-                    fut.await();
+                    awaitOperation(fut);
                     rowsAffected = fut.getAffectedRowsCount();
                 }
                 break;
             }
             case CompiledQuery.ALTER: {
                 try (OperationFuture fut = cq.execute(state.getEventSubSequence())) {
-                    fut.await();
+                    awaitOperation(fut);
                 }
                 break;
             }
@@ -771,20 +1316,22 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             case CompiledQuery.CREATE_TABLE:
             case CompiledQuery.CREATE_TABLE_AS_SELECT:
             case CompiledQuery.CREATE_MAT_VIEW:
+            case CompiledQuery.CREATE_LIVE_VIEW:
             case CompiledQuery.CREATE_VIEW: {
                 try (
                         Operation op = cq.getOperation();
                         OperationFuture fut = op.execute(sqlCtx, state.getEventSubSequence())
                 ) {
-                    fut.await();
+                    awaitOperation(fut);
                 }
                 break;
             }
             case CompiledQuery.COPY_REMOTE: {
                 // Ingress `/write/v4` is the supported channel for bulk load.
+                // The error points at the start of the statement, as on /exec.
                 cq.closeAllButSelect();
                 sendQueryError(context, state, requestId, QwpConstants.STATUS_PARSE_ERROR,
-                        "COPY ... FROM is not supported on egress");
+                        "COPY ... FROM is not supported on egress", 0);
                 return;
             }
             default: {
@@ -792,7 +1339,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                 // VACUUM, CHECKPOINT, BEGIN / COMMIT / ROLLBACK, DEALLOCATE,
                 // TABLE_RESUME / SUSPEND / SET_TYPE, CREATE/ALTER USER, etc.)
                 // need no further execute -- the compiler already did the work.
-                rowsAffected = cq.getAffectedRowsCount();
+                // They carry no row count.
                 break;
             }
         }
@@ -811,7 +1358,23 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         context.switchProtocol();
     }
 
-    // Egress message dispatch and query execution
+    /**
+     * Half-closes the write side of the socket so the kernel emits FIN instead
+     * of an abortive RST, then raises ServerDisconnect so the framework tears
+     * the connection down. shutdown(WR) is best-effort.
+     */
+    private void gracefulCloseAndDisconnect(HttpConnectionContext context)
+            throws ServerDisconnectException {
+        try {
+            Socket socket = context.getSocket();
+            if (socket != null) {
+                socket.shutdown(Net.SHUT_WR);
+                context.drainRecvBuffer();
+            }
+        } catch (Throwable ignored) {
+        }
+        throw ServerDisconnectException.INSTANCE;
+    }
 
     /**
      * CANCEL handler: decodes the target {@code requestId} and, if it matches
@@ -849,7 +1412,8 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         }
     }
 
-    private void handleClose(HttpConnectionContext context, long payload, int length) {
+    private void handleClose(HttpConnectionContext context, QwpEgressProcessorState state, long payload, int length)
+            throws PeerIsSlowToReadException {
         int closeCode = -1;
         if (length >= 2) {
             int high = Unsafe.getByte(payload) & 0xFF;
@@ -865,10 +1429,19 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                     WebSocketCloseCode.NORMAL_CLOSURE,
                     null);
             if (written > 0) {
-                rawSocket.send(written);
+                try {
+                    rawSocket.send(written);
+                } catch (PeerIsSlowToReadException e) {
+                    // CLOSE frame was partially written under a small send
+                    // fragmentation cap. The framework holds the residual
+                    // bytes; resumeSend completes the flush and then runs
+                    // gracefulCloseAndDisconnect.
+                    state.setPendingDisconnectAfterFlush(true);
+                    throw e;
+                }
             }
-        } catch (PeerDisconnectedException | PeerIsSlowToReadException e) {
-            // Best effort
+        } catch (PeerDisconnectedException e) {
+            // Peer is gone, nothing more to do.
         }
     }
 
@@ -912,8 +1485,12 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                     .$(", remaining=").$(state.getStreamingCreditRemaining()).I$();
             state.clearStreamingCreditSuspended();
             try {
+                state.resumeSqlExecutionOwner();
                 streamResults(context, state);
-            } catch (PeerDisconnectedException | PeerIsSlowToReadException e) {
+            } catch (PeerDisconnectedException e) {
+                throw e;
+            } catch (PeerIsSlowToReadException e) {
+                state.parkSqlExecutionOwner();
                 throw e;
             } catch (Throwable t) {
                 LOG.error().$("Egress CREDIT resume failed [fd=").$(context.getFd())
@@ -925,9 +1502,11 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                 // client's next delta symbol section fails to decode.
                 state.getBatchBuffer().rollbackCurrentBatch();
                 state.endStreaming();
+                byte status = mapErrorStatusAndMark(t, state);
                 try {
-                    sendQueryError(context, state, targetRequestId, mapErrorStatus(t),
-                            t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage());
+                    sendQueryError(context, state, targetRequestId, status, t);
+                } catch (PeerDisconnectedException | PeerIsSlowToReadException sendFail) {
+                    throw sendFail;
                 } catch (Throwable ignored) {
                 }
             }
@@ -937,17 +1516,27 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         }
     }
 
-    private void handlePing(HttpConnectionContext context, long payload, int length) {
-        try {
-            HttpRawSocket rawSocket = context.getRawResponseSocket();
-            int frameSize = WebSocketFrameWriter.headerSize(length, false) + length;
-            if (frameSize <= rawSocket.getBufferSize()) {
-                int written = WebSocketFrameWriter.writePongFrame(rawSocket.getBufferAddress(), payload, length);
-                rawSocket.send(written);
-            }
-        } catch (PeerDisconnectedException | PeerIsSlowToReadException e) {
-            LOG.debug().$("Egress failed to send pong [fd=").$(context.getFd()).I$();
+    private void handlePing(HttpConnectionContext context, long payload, int length)
+            throws PeerDisconnectedException, PeerIsSlowToReadException {
+        HttpRawSocket rawSocket = context.getRawResponseSocket();
+        int frameSize = WebSocketFrameWriter.headerSize(length, false) + length;
+        if (frameSize > rawSocket.getBufferSize()) {
+            // PING payloads are RFC-capped at 125 bytes, so a real client
+            // cannot trigger this. Log loudly and drop instead of crashing.
+            LOG.error().$("Egress pong frame exceeds response buffer [fd=").$(context.getFd())
+                    .$(", frameSize=").$(frameSize)
+                    .$(", bufferSize=").$(rawSocket.getBufferSize()).I$();
+            return;
         }
+        int written = WebSocketFrameWriter.writePongFrame(rawSocket.getBufferAddress(), payload, length);
+        // PeerDisconnected / PeerIsSlowToRead must propagate. Swallowing
+        // PISR here leaves the partially-written pong parked in the
+        // response sink with no one to drain it, since the framework only
+        // re-arms the fd for write when the exception escapes -- the
+        // client then waits indefinitely for the pong. PeerDisconnected
+        // converts to ServerDisconnectException in resumeRecv.
+        rawSocket.send(written);
+        LOG.debug().$("Egress WebSocket pong sent [fd=").$(context.getFd()).I$();
     }
 
     private void handleQueryRequest(
@@ -963,103 +1552,170 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         // beginStreaming without freeing the previous ones. Reject early, before we touch
         // bind variables or the SQL compiler. The requestId lives at a fixed offset
         // (msg_kind + requestId), so we can peek it without invoking the full decoder.
+        // The rejection is a baseline QUERY_ERROR: the request's flags are never
+        // read, and the per-query details on state belong to the streaming query.
         if (state.isStreamingActive()) {
             if (length >= 9) {
                 requestId = Unsafe.getLong(payload + 1);
             }
-            sendQueryError(context, state, requestId, QwpConstants.STATUS_PARSE_ERROR,
+            sendBaselineQueryError(context, state, requestId, QwpConstants.STATUS_PARSE_ERROR,
                     "Phase 1 egress supports a single in-flight query per connection");
             return;
         }
 
+        // Starts the execution clock of QUERY_FLAG_STATS and drops the previous
+        // query's details. The flags stay 0, so the baseline frames, until the
+        // request decodes.
+        state.beginQuery();
         QwpEgressRequestDecoder decoder = state.getDecoder();
         boolean streamingHandedOff = false;
         RecordCursorFactory factory = null;
         RecordCursor cursor = null;
         PageFrameCursor pageFrameCursor = null;
+        boolean isPageFrameBackward = false;
         try {
+            // Seed requestId before decoding so a decode failure (e.g. a malformed
+            // query_flags trailer) still reports the right id instead of 0.
+            if (length >= 9) {
+                requestId = Unsafe.getLong(payload + 1);
+            }
+            // Cleared first, so a request that fails to decode does not inherit the
+            // previous query's timeout. The streaming check above returned before
+            // this point, so no query of this connection is still running.
+            state.setHasQueryTimeout(false);
             decoder.decodeQueryRequest(payload, length, state.getBindVariableService());
             requestId = decoder.requestId;
+            state.setHasQueryTimeout(decoder.timeoutMs > 0);
+            state.setQueryDetails(decoder.queryFlags, decoder.maxRows);
+            boolean forceDictReset = (decoder.queryFlags & QwpEgressMsgKind.QUERY_FLAG_RESET_DICT) != 0;
             metrics.markQueryStarted();
             // Check connection-scoped cache caps BEFORE processing the new
-            // query. If any soft cap is over, emit a CACHE_RESET and flush the
-            // indicated caches so the query about to start allocates fresh
-            // ids (schema) / fresh dict entries. Doing this here -- between
-            // queries, not between batches -- guarantees the reset fires at
-            // a clean frame boundary and never interleaves with a RESULT_BATCH
-            // already staged in the response buffer.
-            maybeEmitCacheReset(context, state);
+            // query. If any soft cap is over, apply the matching local reset
+            // so the new query's cursor and dict allocations see a fresh
+            // cache; stash the bitmask so streamResults emits the
+            // CACHE_RESET frame once streamingActive=true (which keeps the
+            // wire-send recoverable through resumeSend on PISR). Doing the
+            // apply here -- between queries, not between batches -- guarantees
+            // the reset fires at a clean frame boundary and never interleaves
+            // with a RESULT_BATCH already staged in the response buffer.
+            boolean cacheResetApplied = applyCacheResetForUpcomingQuery(context, state, forceDictReset);
             LOG.info().$("Egress QUERY_REQUEST [fd=").$(context.getFd())
                     .$(", requestId=").$(requestId)
                     .$(", sqlLen=").$(decoder.sql.length()).I$();
 
             SqlExecutionContextImpl sqlCtx = context.getOrCreateSqlExecutionContext(engine, sharedWorkerCount);
+            NetworkSqlExecutionCircuitBreaker circuitBreaker = context.getOrCreateCircuitBreaker(engine);
+            circuitBreaker.resetTimer();
             sqlCtx.with(
                     context.getSecurityContext(),
                     state.getBindVariableService(),
                     null,
                     context.getFd(),
-                    null
+                    circuitBreaker.of(context.getFd())
             );
             sqlCtx.initNow();
+            // The breaker is shared with the plain-HTTP processors that may have served this
+            // connection before the upgrade; /exec and /exp set per-statement timeouts on it,
+            // so reset to the default, matching JsonQueryProcessor.
+            circuitBreaker.resetMaxTimeToDefault();
+            if (decoder.timeoutMs > 0) {
+                // The client's per-query timeout replaces query.timeout for this
+                // query, like the Statement-Timeout header of /exec. The reset above
+                // restores the default for the next query on this connection.
+                circuitBreaker.setTimeout(decoder.timeoutMs);
+            }
 
-            // Retry-once loop: a factory returned by the compile cache may have a
-            // stale TableReader reference if the table was dropped+recreated after
-            // the factory was compiled (matching by SQL text alone; tableId and
-            // metadataVersion don't survive). Detected by
-            // {@link TableReferenceOutOfDateException} on cursor open. We drop the
-            // stale factory and recompile. Two consecutive occurrences means the
-            // table changed mid-recompile -- rare and probably indicates an abusive
-            // DDL pattern; propagate as a normal error.
+            // Bounded retry loop: a cached SELECT factory or compiled INSERT can
+            // become stale after a concurrent schema change. Cursor acquisition or
+            // insert writer validation throws TableReferenceOutOfDateException before
+            // producing query results. Recompile with HTTP/PGWire's bounded
+            // maxSqlRecompileAttempts behavior.
             //
-            // Schema-id allocation is intentionally OUTSIDE this loop. Mutating
-            // the per-connection schema cache before getCursor would let a
-            // TableReferenceOutOfDateException leave a fingerprint behind; the
-            // retry would then see the fingerprint as "reuse" and ship the first
-            // batch in reference mode against an id the client never registered.
             // Compose the select-cache key: SQL text on its own for bindless
             // queries (existing shape), or [type0,type1,...]sql when binds are
             // present so factories compiled under different bind signatures
             // occupy different cache slots. A SQL-only key can otherwise
             // return a factory whose bind signature does not match the
-            // current request. Mirrors pgwire's TypesAndSelect design.
-            final CharSequence cacheKey = decoder.buildSelectCacheKey(state.getBindVariableService());
-            int attempts = 0;
-            while (true) {
-                attempts++;
+            // current request. Mirrors pgwire's TypesAndSelect design. The principal's
+            // select cache scope qualifies the key, see SecurityContext.getSelectCacheScope().
+            final CharSequence cacheKey = SelectCacheKey.of(
+                    sqlCtx.getSecurityContext().getSelectCacheScope(),
+                    decoder.buildSelectCacheKey(state.getBindVariableService()),
+                    scopedSelectCacheKeySink
+            );
+            short compiledQueryType = CompiledQuery.SELECT;
+            boolean queryCacheable = true;
+            // A row window (QUERY_FLAG_SKIP_ROWS / QUERY_FLAG_MAX_ROWS) streams
+            // through the RecordCursor: skipRows() positions it as SQL LIMIT
+            // does, and size() or calculateSize() count the rows past it as
+            // /exec's count does. The page-frame path has neither.
+            final boolean hasRowWindow = decoder.skipRows > 0 || decoder.maxRows != Long.MAX_VALUE;
+            for (int retries = 0; ; retries++) {
                 try {
                     // Cache lookup only on first attempt. Retry always recompiles.
-                    if (attempts == 1) {
+                    if (retries == 0) {
                         factory = selectCache.poll(cacheKey);
                     }
                     if (factory == null) {
                         try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                            final long compileStartNanos = nanosecondClock.getTicks();
                             CompiledQuery cq = compiler.compile(decoder.sql, sqlCtx);
+                            state.addQueryCompileNanos(nanosecondClock.getTicks() - compileStartNanos);
                             short type = cq.getType();
+                            compiledQueryType = type;
+                            queryCacheable = type == CompiledQuery.SELECT && cq.isCacheable();
                             // Non-SELECT (DDL / INSERT / UPDATE / parse-time-executed) -- route to the
                             // synchronous exec path which awaits the operation and replies with an
                             // EXEC_DONE carrying the op type + rows affected. Non-SELECTs are never
                             // cached: they mutate state and can't be reused as plans.
                             if (!isStreamingType(type, cq)) {
+                                try {
+                                    // Keep the request's owner across stale-plan retries, as on the streaming path.
+                                    if (!state.isSqlExecutionOwnerStarted()) {
+                                        state.beginSqlExecutionOwner(decoder.sql, sqlCtx, type);
+                                    }
+                                } catch (RuntimeException | Error e) {
+                                    cq.freeAfterOwnerStartFailure(e);
+                                    throw e;
+                                }
+                                state.publishSqlExecutionOwner(decoder.sql, sqlCtx.containsSecret());
                                 executeNonSelect(context, state, sqlCtx, cq, requestId);
+                                // A non-SELECT never streams, so it misses the scratch shrink
+                                // beginStreaming owns. Run it here when this query reset the dict.
+                                if (cacheResetApplied) {
+                                    state.getBatchBuffer().resetForNewQuery();
+                                }
                                 return;
                             }
                             factory = cq.getRecordCursorFactory();
                         }
                     }
-                    // Acquire the cursor inside the retry loop --
-                    // TableReferenceOutOfDateException can fire only here, never from
-                    // factory or metadata access. Prefer the PageFrameCursor fast path
-                    // when the factory supports it: it hands us flat column addresses
-                    // per frame and lets the SYMBOL fast path resolve dict keys via
-                    // PageFrameMemoryRecord.getInt. Factories that don't support it
-                    // (filtered/joined/grouped queries) keep the existing RecordCursor
-                    // path without change.
-                    if (factory.supportsPageFrameCursor()) {
-                        int order = factory.getScanDirection() == RecordCursorFactory.SCAN_DIRECTION_BACKWARD
-                                ? PartitionFrameCursorFactory.ORDER_DESC
-                                : PartitionFrameCursorFactory.ORDER_ASC;
-                        pageFrameCursor = factory.getPageFrameCursor(sqlCtx, order);
+                    if (!state.isSqlExecutionOwnerStarted()) {
+                        state.beginSqlExecutionOwner(decoder.sql, sqlCtx, compiledQueryType);
+                    }
+                    // Acquire the cursor inside the retry loop so a stale SELECT factory
+                    // can be recompiled. Prefer the PageFrameCursor fast path when the
+                    // factory supports it and its frames carry their column data: the
+                    // columnar emit reads each frame's page addresses directly, and the
+                    // SYMBOL fast path resolves dict keys via PageFrameMemoryRecord.getInt.
+                    // A single-key covering index scan (sym = 'x') supports page frames
+                    // but produces them metadata-only: its covered columns exist only once
+                    // the engine's parallel decode has drained the frame cursor, frozen the
+                    // posting readers and decoded each frame on a worker. Its RecordCursor
+                    // reads the same values from the index sidecar row by row, as fast,
+                    // without buffering a decoded frame. Factories that don't support page
+                    // frames (filtered/joined/grouped queries) keep the RecordCursor path
+                    // without change. A backward scan takes its frames newest first, and
+                    // the stream reads each one from its last row down.
+                    int forcedStalePlanRecompiles = DEBUG_FORCE_STALE_PLAN_RECOMPILES;
+                    if (forcedStalePlanRecompiles > 0) {
+                        DEBUG_FORCE_STALE_PLAN_RECOMPILES = forcedStalePlanRecompiles - 1;
+                        throw TableReferenceOutOfDateException.of("qwp_debug_stale_plan");
+                    }
+                    final int pageFrameOrder = pageFrameOrder(factory, hasRowWindow);
+                    isPageFrameBackward = pageFrameOrder == PartitionFrameCursorFactory.ORDER_DESC;
+                    if (pageFrameOrder != NO_PAGE_FRAMES) {
+                        pageFrameCursor = factory.getPageFrameCursor(sqlCtx, pageFrameOrder);
                     }
                     if (pageFrameCursor == null) {
                         cursor = factory.getCursor(sqlCtx);
@@ -1068,58 +1724,53 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                 } catch (TableReferenceOutOfDateException e) {
                     // Free any partially-acquired resources from this attempt. After
                     // beginStreaming{,PageFrame} they'd be owned by state, but the
-                    // exception fires BEFORE that (on getCursor / getPageFrameCursor),
-                    // so we still own them here.
+                    // exception fires before that, so we still own them here.
+                    // executeNonSelect closes the failed INSERT operation's resources.
+                    cursor = Misc.free(cursor);
+                    pageFrameCursor = Misc.free(pageFrameCursor);
                     factory = Misc.free(factory);
-                    if (attempts >= 2) {
-                        // Fresh compile also raced with a DDL -- unusual, propagate.
-                        throw e;
+                    if (retries == maxSqlRecompileAttempts) {
+                        throw SqlException.$(0, e.getFlyweightMessage());
                     }
-                    LOG.info().$("Egress cached factory stale, recompiling [fd=").$(context.getFd())
+                    LOG.info().$("Egress query plan stale, recompiling [fd=").$(context.getFd())
                             .$(", requestId=").$(requestId)
+                            .$(", retry=").$(retries + 1)
                             .$(", error=").$safe(e.getFlyweightMessage()).I$();
                 }
             }
-            // Cursor acquired without TableReferenceOutOfDateException -- safe to
-            // mutate the per-connection schema cache now. (See loop comment.)
+            state.publishSqlExecutionOwner(decoder.sql, sqlCtx.containsSecret());
+            state.setQueryJitCompiled(factory.usesCompiledFilter());
+            if (hasRowWindow) {
+                skipRowWindowStart(state, cursor, decoder.skipRows, decoder.maxRows);
+            }
             RecordMetadata metadata = factory.getMetadata();
             int columnCount = metadata.getColumnCount();
             ObjList<QwpEgressColumnDef> columnDefs = state.borrowColumnDefs(columnCount);
             for (int i = 0; i < columnCount; i++) {
                 columnDefs.getQuick(i).of(metadata.getColumnName(i), metadata.getColumnType(i));
             }
-            int schemaId = state.findOrAllocateSchemaId(columnDefs);
-            if (schemaId == QwpEgressProcessorState.SCHEMA_ID_EXHAUSTED) {
-                // The connection has registered DEFAULT_MAX_SCHEMAS_PER_CONNECTION distinct
-                // schemas already; this query's shape is new and would need a fresh id the
-                // client would reject. Surface a controlled error and free the
-                // factory + cursor so the connection stays usable for queries against
-                // schemas already cached.
-                pageFrameCursor = Misc.free(pageFrameCursor);
-                cursor = Misc.free(cursor);
-                factory = Misc.free(factory);
-                sendQueryError(context, state, requestId, QwpConstants.STATUS_LIMIT_EXCEEDED,
-                        "connection schema cache exhausted ("
-                                + QwpConstants.DEFAULT_MAX_SCHEMAS_PER_CONNECTION
-                                + " distinct schemas); reconnect to reset");
-                return;
-            }
-            boolean schemaAlreadyKnown = state.wasLastSchemaIdReuse();
             // Hand the composite cache key to beginStreaming so cache-back
             // on successful completion writes under the same [types]sql key
             // used to poll. State stringifies the CharSequence into its own
             // heap copy, so the decoder's scratch is free to be overwritten
             // by the next request on this connection.
             if (pageFrameCursor != null) {
-                // Streaming mode asks the cursor to release page cache pages
-                // after reading, so a 10M-row scan doesn't evict the server's
-                // working set. Same hint used by the parquet exporter.
-                pageFrameCursor.setStreamingMode(true);
-                state.beginStreamingPageFrame(requestId, factory, pageFrameCursor,
-                        columnCount, schemaId, schemaAlreadyKnown, decoder.initialCredit, cacheKey);
+                // SEQUENTIAL_CACHED hints the kernel to read ahead and to drop
+                // page cache after streaming, so a 10M-row scan doesn't evict
+                // the server's working set: Linux gives the pages read through
+                // a MADV_SEQUENTIAL mapping no recency, so reclaim takes them
+                // first. Unlike SEQUENTIAL_EVICT (used by the parquet exporter),
+                // the partition stays mapped on pool return so the next QWP
+                // query reuses the FdCache. A backward scan needs the hint as
+                // much as a forward one, but the hint's readahead only runs
+                // forward, so it reads its frames ahead itself, see
+                // QwpBackwardReadAhead.
+                pageFrameCursor.setScanProfile(ReaderScanProfile.SEQUENTIAL_CACHED);
+                state.beginStreamingPageFrame(requestId, factory, pageFrameCursor, isPageFrameBackward,
+                        sqlCtx.getMemoryTracker(), columnCount, decoder.initialCredit, cacheKey, compiledQueryType, queryCacheable);
             } else {
                 state.beginStreaming(requestId, factory, cursor,
-                        columnCount, schemaId, schemaAlreadyKnown, decoder.initialCredit, cacheKey);
+                        columnCount, decoder.initialCredit, cacheKey, compiledQueryType, queryCacheable);
             }
             streamingHandedOff = true;     // ownership of factory + cursor passed to state
             // Streaming may complete here (cursor short and fast), or throw PeerIsSlowToReadException
@@ -1134,8 +1785,13 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             }
             throw e;
         } catch (PeerIsSlowToReadException e) {
-            // Streaming parked. State retains the cursor for resumeSend to continue.
-            LOG.debug().$("Egress streaming parked (slow peer) [fd=").$(context.getFd())
+            // The response is committed to the HTTP send buffer. A streaming query
+            // retains its cursor and parks its owner until resumeSend drains it;
+            // a non-streaming statement reaches finally below and ends its owner.
+            if (streamingHandedOff && state.isStreamingActive()) {
+                state.parkSqlExecutionOwner();
+            }
+            LOG.debug().$("Egress query response parked (slow peer) [fd=").$(context.getFd())
                     .$(", requestId=").$(requestId)
                     .$(", batchSeq=").$(state.getStreamingBatchSeq())
                     .$(", rowsEmitted=").$(state.getStreamingRowsEmitted())
@@ -1159,19 +1815,17 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                 Misc.free(pageFrameCursor);
                 Misc.free(factory);
             }
-            byte status = mapErrorStatus(e);
-            if (status == QwpConstants.STATUS_CANCELLED) {
-                metrics.markQueryCancelled();
-            } else {
-                metrics.markQueryErrored();
-            }
+            byte status = mapErrorStatusAndMark(e, state);
             try {
-                sendQueryError(context, state, requestId, status,
-                        e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+                sendQueryError(context, state, requestId, status, e);
             } catch (PeerDisconnectedException | PeerIsSlowToReadException sendFail) {
                 throw sendFail;
             } catch (Throwable ignored) {
                 // Best-effort error report; drop.
+            }
+        } finally {
+            if (!streamingHandedOff) {
+                state.endSqlExecutionOwner();
             }
         }
     }
@@ -1203,71 +1857,31 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             case WebSocketOpcode.PING -> handlePing(context, payload, length);
             case WebSocketOpcode.PONG -> LOG.debug().$("Egress pong [fd=").$(context.getFd()).I$();
             case WebSocketOpcode.CLOSE -> {
-                handleClose(context, payload, length);
+                handleClose(context, state, payload, length);
                 throw ServerDisconnectException.INSTANCE;
             }
             default -> LOG.debug().$("Egress unknown opcode [fd=").$(context.getFd()).$(", opcode=").$(opcode).I$();
         }
     }
 
-    /**
-     * Checks whether any connection-scoped cache has exceeded its soft cap and,
-     * if so, emits a {@code CACHE_RESET} frame and applies the matching server-
-     * side reset so both peers stay in lockstep. Called at query-completion
-     * boundaries (after {@code RESULT_END}, {@code EXEC_DONE}, or
-     * {@code QUERY_ERROR}) -- never mid-stream, because resetting the dict or
-     * the schema cache mid-stream would invalidate ids referenced by in-flight
-     * RESULT_BATCH frames.
-     */
-    private void maybeEmitCacheReset(
-            HttpConnectionContext context,
-            QwpEgressProcessorState state
-    ) throws PeerDisconnectedException, PeerIsSlowToReadException {
-        byte resetMask = state.computeCacheResetMask();
-        if (resetMask == 0) {
-            return;
+    private boolean isSecureConnection(HttpConnectionContext context) {
+        return context.getSocket().isTlsSessionStarted() || isBrowserTlsTerminationEnabled;
+    }
+
+    private byte mapErrorStatusAndMark(Throwable e, QwpEgressProcessorState state) {
+        byte status = mapErrorStatus(e, state.hasQueryTimeout());
+        if (status == QwpConstants.STATUS_CANCELLED) {
+            metrics.markQueryCancelled();
+        } else {
+            metrics.markQueryErrored();
         }
-        HttpRawSocket rawSocket = context.getRawResponseSocket();
-        long bufAddr = rawSocket.getBufferAddress();
-        long qwpStart = bufAddr + QwpEgressFrameWriter.WS_HEADER_RESERVATION;
-        long bodyStart = QwpEgressFrameWriter.writeMessageHeader(
-                qwpStart, state.getNegotiatedVersion(), (byte) 0, 0, 0 /* payload len patched */);
-        long bodyEnd = QwpEgressFrameWriter.writeCacheReset(bodyStart, resetMask);
-        int qwpSize = (int) (bodyEnd - qwpStart);
-        int qwpPayloadLen = qwpSize - QwpConstants.HEADER_SIZE;
-        QwpEgressFrameWriter.patchPayloadLength(qwpStart, qwpPayloadLen);
-        // Apply the local reset BEFORE sending. rawSocket.send commits bytes
-        // to the response sink before it attempts the flush that may throw
-        // PeerIsSlowToReadException; bytes queued that way flush on resume,
-        // so the client is guaranteed to see the CACHE_RESET frame once the
-        // connection drains. Applying the reset first keeps server and client
-        // views aligned even on the parked-send path.
-        state.applyCacheReset(resetMask);
-        // Notify the extension before the frame goes on the wire so any
-        // extension-side termination it triggers ships AFTER the CACHE_RESET
-        // (the resumeSend pump emits termination frames on the next pass).
-        try {
-            engine.getQwpEgressExtension().onCacheReset(context, state, resetMask);
-        } catch (Throwable t) {
-            LOG.error().$("Egress extension onCacheReset failed [fd=").$(context.getFd())
-                    .$(", error=").$(t).I$();
-        }
-        if ((resetMask & QwpEgressMsgKind.RESET_MASK_DICT) != 0) {
-            metrics.markCacheResetDict();
-        }
-        if ((resetMask & QwpEgressMsgKind.RESET_MASK_SCHEMAS) != 0) {
-            metrics.markCacheResetSchemas();
-        }
-        LOG.debug().$("Egress cache reset [fd=").$(context.getFd())
-                .$(", mask=0x").$(Integer.toHexString(resetMask & 0xFF))
-                .I$();
-        sendFrame(rawSocket, bufAddr, qwpStart, qwpSize);
+        return status;
     }
 
     private int negotiateQwpVersion(HttpRequestHeader requestHeader, long fd) {
         int clientMaxVersion = parseClientMaxVersion(requestHeader);
-        int negotiated = Math.min(clientMaxVersion, QwpConstants.MAX_SUPPORTED_VERSION);
-        Utf8Sequence clientId = requestHeader.getHeader(QwpWebSocketHttpProcessor.HEADER_X_QWP_CLIENT_ID);
+        int negotiated = Math.min(clientMaxVersion, QwpConstants.VERSION);
+        Utf8Sequence clientId = requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_X_QWP_CLIENT_ID);
         if (clientId != null) {
             LOG.info().$("Egress QWP version negotiated [fd=").$(fd)
                     .$(", clientId=").$(clientId)
@@ -1301,7 +1915,9 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                         LOG.error().$("Egress WebSocket frame too large [fd=").$(context.getFd())
                                 .$(", payloadLength=").$(frameParser.getPayloadLength())
                                 .$(", bufferSize=").$(recvBufferSize).I$();
-                        throw ServerDisconnectException.INSTANCE;
+                        sendFatalClose(context,
+                                "frame payload exceeds maximum size");
+                        return; // unreachable -- sendFatalClose always throws.
                     }
                     break;
                 }
@@ -1328,6 +1944,21 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
     }
 
     /**
+     * Sends a baseline {@code QUERY_ERROR}, without the position trailer,
+     * whatever the current request asked for. For a request whose flags were
+     * never read.
+     */
+    private void sendBaselineQueryError(
+            HttpConnectionContext context,
+            QwpEgressProcessorState state,
+            long requestId,
+            byte status,
+            CharSequence msg
+    ) throws PeerDisconnectedException, PeerIsSlowToReadException {
+        sendQueryErrorFrame(context, state, requestId, status, msg, false, QwpEgressMsgKind.NO_ERROR_POSITION);
+    }
+
+    /**
      * Ack for a non-SELECT query that completed successfully. Body is small and
      * always fits in the send buffer's header reservation plus a handful of bytes,
      * so this is a one-shot send -- no chunking.
@@ -1344,19 +1975,104 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         long qwpStart = bufAddr + QwpEgressFrameWriter.WS_HEADER_RESERVATION;
         long bodyStart = QwpEgressFrameWriter.writeMessageHeader(
                 qwpStart, state.getNegotiatedVersion(), (byte) 0, 0, 0 /* payload len patched */);
-        long bodyEnd = QwpEgressFrameWriter.writeExecDone(bodyStart, requestId, opType, rowsAffected);
+        long bodyEnd = writeQueryStatsIfRequested(
+                QwpEgressFrameWriter.writeExecDone(bodyStart, requestId, opType, rowsAffected),
+                state
+        );
         int qwpSize = (int) (bodyEnd - qwpStart);
         int qwpPayloadLen = qwpSize - QwpConstants.HEADER_SIZE;
         QwpEgressFrameWriter.patchPayloadLength(qwpStart, qwpPayloadLen);
         sendFrame(rawSocket, bufAddr, qwpStart, qwpSize);
     }
 
+    /**
+     * Best-effort emission of a WebSocket-protocol CLOSE frame followed by a
+     * graceful half-close before disconnection. Used for irrecoverable framing
+     * errors (oversized frame, exhausted recv buffer) where the client must be
+     * told the reason rather than just seeing ECONNRESET.
+     * <p>
+     * The egress send path lacks the granular state machine the ingress side
+     * uses, so when the send buffer is mid-stream and the inline write returns
+     * {@code PeerIsSlowToReadException} / {@code PeerDisconnectedException} we
+     * fall through to the half-close and disconnect rather than attempting to
+     * defer. The framework still flushes whatever bytes it queued before
+     * teardown; clients tolerant of a missing CLOSE see the same behaviour as
+     * before, while the common ready-buffer case now lands the diagnostic.
+     */
+    private void sendFatalClose(HttpConnectionContext context, CharSequence reason)
+            throws ServerDisconnectException, PeerIsSlowToReadException {
+        QwpEgressProcessorState state = LV.get(context);
+        try {
+            HttpRawSocket rawSocket = context.getRawResponseSocket();
+            int written = WebSocketFrameWriter.writeCloseFrame(
+                    rawSocket.getBufferAddress(),
+                    rawSocket.getBufferSize(),
+                    WebSocketCloseCode.MESSAGE_TOO_BIG,
+                    reason
+            );
+            if (written > 0) {
+                try {
+                    rawSocket.send(written);
+                } catch (PeerIsSlowToReadException e) {
+                    // CLOSE(1009) frame was partially written under a small
+                    // send fragmentation cap. The framework holds the
+                    // residual bytes; resumeSend completes the flush and
+                    // then runs gracefulCloseAndDisconnect. Swallowing PISR
+                    // here would tear the connection down mid-frame and the
+                    // client would see EOF instead of the diagnostic.
+                    if (state != null) {
+                        state.setPendingDisconnectAfterFlush(true);
+                    }
+                    throw e;
+                }
+            }
+        } catch (PeerDisconnectedException ignored) {
+            // Peer is gone -- disconnect anyway.
+        }
+        gracefulCloseAndDisconnect(context);
+    }
+
+    /**
+     * Sends the {@code QUERY_ERROR} that reports {@code e}. Under
+     * {@link QwpEgressMsgKind#QUERY_FLAG_ERROR_POSITION} the frame carries the
+     * bare message and the position trailer, matching the {@code error} and
+     * {@code position} of /exec; see {@link #errorMessage} and
+     * {@link #errorPosition}.
+     */
     private void sendQueryError(
             HttpConnectionContext context,
             QwpEgressProcessorState state,
             long requestId,
             byte status,
-            CharSequence msg
+            Throwable e
+    ) throws PeerDisconnectedException, PeerIsSlowToReadException {
+        sendQueryError(context, state, requestId, status, errorMessage(e, state.isErrorPositionRequested()), errorPosition(e));
+    }
+
+    /**
+     * Sends a {@code QUERY_ERROR} carrying {@code msg}, with the {@code position}
+     * trailer when the current request set
+     * {@link QwpEgressMsgKind#QUERY_FLAG_ERROR_POSITION}.
+     */
+    private void sendQueryError(
+            HttpConnectionContext context,
+            QwpEgressProcessorState state,
+            long requestId,
+            byte status,
+            CharSequence msg,
+            int position
+    ) throws PeerDisconnectedException, PeerIsSlowToReadException {
+        sendQueryErrorFrame(context, state, requestId, status, msg, state.isErrorPositionRequested(), position);
+    }
+
+    private void sendQueryErrorFrame(
+            HttpConnectionContext context,
+            QwpEgressProcessorState state,
+            long requestId,
+            byte status,
+            CharSequence msg,
+            boolean hasPosition,
+            int position
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
         HttpRawSocket rawSocket = context.getRawResponseSocket();
         long bufAddr = rawSocket.getBufferAddress();
@@ -1365,10 +2081,13 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         long bodyStart = QwpEgressFrameWriter.writeMessageHeader(
                 qwpStart, state.getNegotiatedVersion(), (byte) 0, 0, 0);
         // Cap UTF-8 encoding so it can't overflow either the wire u16 length OR the send buffer.
-        // Reserve a few bytes for the header + WS framing already accounted for.
+        // Reserve a few bytes for the header + WS framing already accounted for, and
+        // for the position trailer when it follows the message.
         int msgCap = Math.min(0xFFFF, bufSize - QwpEgressFrameWriter.WS_HEADER_RESERVATION
-                - QwpConstants.HEADER_SIZE - 12 /* prelude bytes */);
-        long bodyEnd = QwpEgressFrameWriter.writeQueryError(bodyStart, requestId, status, msg, msgCap);
+                - QwpConstants.HEADER_SIZE - 12 /* prelude bytes */ - (hasPosition ? Integer.BYTES : 0));
+        long bodyEnd = hasPosition
+                ? QwpEgressFrameWriter.writeQueryError(bodyStart, requestId, status, msg, msgCap, position)
+                : QwpEgressFrameWriter.writeQueryError(bodyStart, requestId, status, msg, msgCap);
         int qwpSize = (int) (bodyEnd - qwpStart);
         int qwpPayloadLen = qwpSize - QwpConstants.HEADER_SIZE;
         QwpEgressFrameWriter.patchPayloadLength(qwpStart, qwpPayloadLen);
@@ -1395,9 +2114,8 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             long requestId,
             long batchSeq,
             QwpResultBatchBuffer batchBuffer,
-            long schemaId,
-            boolean writeFullSchema,
-            int rowsThisBatch
+            boolean isFirstBatch,
+            int rowsToShip
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
         // Asserts the caller bumped streamingBatchSeq (via state.onStreamingBatchSent)
         // BEFORE reaching the socket. See QwpEgressProcessorState.consumeBatchSeqCommit.
@@ -1424,11 +2142,18 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         long bufLimit = bufAddr + bufSize;
         int deltaSize = batchBuffer.emitDeltaSection(preludeEnd, bufLimit);
         if (deltaSize < 0) {
-            throw HttpException.instance("egress: batch too large for send buffer");
+            // Defensive: streamResults pre-computed the size and chose
+            // rowsToShip such that the table block fits, but the delta
+            // section is independent. This indicates a bookkeeping bug; the
+            // partial-emit search assumes deltaSize bytes are within budget.
+            throw HttpException.instance("egress: delta section overflows send buffer");
         }
-        int tableBlockSize = batchBuffer.emitTableBlock(preludeEnd + deltaSize, bufLimit, schemaId, writeFullSchema);
+        int tableBlockSize = batchBuffer.emitTableBlockPrefix(
+                preludeEnd + deltaSize, bufLimit, rowsToShip, isFirstBatch);
         if (tableBlockSize < 0) {
-            throw HttpException.instance("egress: batch too large for send buffer");
+            // Same defensive guard as above. With compute-first sizing this
+            // path is unreachable for well-formed callers.
+            throw HttpException.instance("egress: table block overflows send buffer");
         }
         long qwpEnd = preludeEnd + deltaSize + tableBlockSize;
 
@@ -1471,14 +2196,13 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         int qwpPayloadLen = qwpSize - QwpConstants.HEADER_SIZE;
         QwpEgressFrameWriter.patchPayloadLength(qwpStart, qwpPayloadLen);
 
-        // Debit credit and record the metric BEFORE sendFrame: rawSocket.send
-        // commits bytes to the response sink and may then throw
-        // PeerIsSlowToReadException while the committed bytes are queued for
-        // resumeResponseSend. The bytes always reach the wire, so budget and
-        // counters must always shrink / advance. Post-send updates get skipped
-        // by PISR and the stream drifts (stale credit, under-reported rows).
+        // Commits BEFORE sendFrame: rawSocket.send commits bytes to the
+        // response sink and may throw PeerIsSlowToReadException while the
+        // committed bytes are queued for resumeResponseSend. The bytes always
+        // reach the wire, so bookkeeping must always advance.
         state.consumeStreamingCredit(qwpSize);
-        metrics.markBatchSent(qwpSize, rowsThisBatch);
+        batchBuffer.advanceStartRow(rowsToShip);
+        metrics.markBatchSent(qwpSize, rowsToShip);
         sendFrame(rawSocket, bufAddr, qwpStart, qwpSize);
     }
 
@@ -1490,8 +2214,9 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      * <p>
      * Falls back to two sends when the batch is too large to fit both frames
      * in the send buffer. The worst-case RESULT_END footprint is small
-     * (~41 bytes incl. reservation) so the fallback only triggers for batches
-     * that already fill the buffer to within tens of bytes of capacity.
+     * (51 bytes, 102 with the trailers a request can ask for, see
+     * {@link #resultEndWorstCase}) so the fallback only triggers for batches
+     * that already fill the buffer to within that many bytes of capacity.
      * <p>
      * Metric bookkeeping for the RESULT_BATCH portion happens internally,
      * right before the send call, so it survives a
@@ -1503,8 +2228,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             long requestId,
             long batchSeq,
             QwpResultBatchBuffer batchBuffer,
-            long schemaId,
-            boolean writeFullSchema,
+            boolean isFirstBatch,
             long totalRows,
             int rowsThisBatch
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
@@ -1528,11 +2252,12 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         long bufLimit = bufAddr + bufSize;
         int deltaSize = batchBuffer.emitDeltaSection(preludeEnd, bufLimit);
         if (deltaSize < 0) {
-            throw HttpException.instance("egress: batch too large for send buffer");
+            throw HttpException.instance("egress: delta section overflows send buffer");
         }
-        int tableBlockSize = batchBuffer.emitTableBlock(preludeEnd + deltaSize, bufLimit, schemaId, writeFullSchema);
+        int tableBlockSize = batchBuffer.emitTableBlockPrefix(
+                preludeEnd + deltaSize, bufLimit, rowsThisBatch, isFirstBatch);
         if (tableBlockSize < 0) {
-            throw HttpException.instance("egress: batch too large for send buffer");
+            throw HttpException.instance("egress: table block overflows send buffer");
         }
         long qwp1End = preludeEnd + deltaSize + tableBlockSize;
 
@@ -1563,11 +2288,11 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
 
         // Worst-case RESULT_END footprint: WS reservation (10) + QWP header (12)
         // + msg_kind (1) + requestId (8) + finalSeq varint (<= 10) + totalRows
-        // varint (<= 10) = 51 bytes. Checking upfront avoids a half-built second
-        // frame that we'd have to rewind.
-        final int resultEndWorstCase = QwpEgressFrameWriter.WS_HEADER_RESERVATION
-                + QwpConstants.HEADER_SIZE + 1 + 8 + 10 + 10;
-        if (frame1Size + resultEndWorstCase > bufSize) {
+        // varint (<= 10) = 51 bytes, plus the row_count varint and the
+        // statistics block when the request asked for them. Checking upfront
+        // avoids a half-built second frame that we'd have to rewind.
+        final int resultEndMaxBytes = resultEndWorstCase(state.isRowCountRequested(), state.isStatsRequested());
+        if (frame1Size + resultEndMaxBytes > bufSize) {
             // Batch fills the buffer: cannot coalesce. Fall back to two sends,
             // matching the pre-coalesce shape.
             if (qwp1Start - ws1HeaderSize != bufAddr) {
@@ -1578,9 +2303,16 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             // park on PeerIsSlowToReadException after committing bytes to the
             // sink; the bytes still reach the wire via resumeResponseSend, so
             // the counters must always advance.
+            batchBuffer.advanceStartRow(rowsThisBatch);
             metrics.markBatchSent(qwp1Size, rowsThisBatch);
+            // A send that parks leaves the stream active: resumeSend re-enters
+            // streamResults, which finds no more rows and ends the stream with
+            // RESULT_END. Until then the stream keeps its factory and cursor, so
+            // the factory goes back into the compile cache only now: the no-op
+            // cache frees what it gets, and another query could take a cached
+            // factory and reopen its cursor under the parked stream.
             rawSocket.send(frame1Size);
-            state.endStreaming();
+            endStreamingAndCacheFactory(state);
             sendResultEnd(context, state, requestId, batchSeq, totalRows);
             return;
         }
@@ -1597,7 +2329,8 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         long qwp2Start = bufAddr + frame1Size + QwpEgressFrameWriter.WS_HEADER_RESERVATION;
         long body2Start = QwpEgressFrameWriter.writeMessageHeader(
                 qwp2Start, state.getNegotiatedVersion(), (byte) 0, 0, 0 /* payload len patched */);
-        long body2End = QwpEgressFrameWriter.writeResultEnd(body2Start, requestId, batchSeq, totalRows);
+        long body2End = writeResultEndBody(body2Start, state, requestId, batchSeq, totalRows);
+        assert body2End - bufAddr <= frame1Size + resultEndMaxBytes : "RESULT_END outgrew its reservation";
         int qwp2Size = (int) (body2End - qwp2Start);
         QwpEgressFrameWriter.patchPayloadLength(qwp2Start, qwp2Size - QwpConstants.HEADER_SIZE);
         int ws2HeaderSize = WebSocketFrameWriter.headerSize(qwp2Size, false);
@@ -1610,9 +2343,8 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         // Release cursor/factory BEFORE the kernel gets the bytes. Otherwise the
         // client can observe RESULT_END and issue a DROP TABLE while we still
         // hold the TableReader. See the matching notes on the two-send paths.
-        state.endStreaming();
-        // Record the RESULT_BATCH metric BEFORE rawSocket.send, same reasoning
-        // as the two-send fallback branch above.
+        endStreamingAndCacheFactory(state);
+        batchBuffer.advanceStartRow(rowsThisBatch);
         metrics.markBatchSent(qwp1Size, rowsThisBatch);
         rawSocket.send(frame1Size + ws2HeaderSize + qwp2Size);
     }
@@ -1629,11 +2361,41 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         long qwpStart = bufAddr + QwpEgressFrameWriter.WS_HEADER_RESERVATION;
         long bodyStart = QwpEgressFrameWriter.writeMessageHeader(
                 qwpStart, state.getNegotiatedVersion(), (byte) 0, 0, 0 /* payload len patched */);
-        long bodyEnd = QwpEgressFrameWriter.writeResultEnd(bodyStart, requestId, finalSeq, totalRows);
+        long bodyEnd = writeResultEndBody(bodyStart, state, requestId, finalSeq, totalRows);
         int qwpSize = (int) (bodyEnd - qwpStart);
         int qwpPayloadLen = qwpSize - QwpConstants.HEADER_SIZE;
         QwpEgressFrameWriter.patchPayloadLength(qwpStart, qwpPayloadLen);
         sendFrame(rawSocket, bufAddr, qwpStart, qwpSize);
+    }
+
+    /**
+     * Positions a freshly opened cursor at the start of the row window: skips
+     * {@code skipRows} rows and records how many the result set had to skip.
+     * The bound {@link #rowWindowReadBound} returns goes along as the rows
+     * read after the skip, which lets a page-frame scan decode only that many,
+     * the way {@code LIMIT lo, hi} does. Like {@code LIMIT}, this runs even
+     * without a skip when the bound is finite.
+     */
+    private void skipRowWindowStart(
+            QwpEgressProcessorState state,
+            RecordCursor cursor,
+            long skipRows,
+            long maxRows
+    ) {
+        final boolean isRowCountRequested = state.isRowCountRequested();
+        final long maxRowsAfterSkip = rowWindowReadBound(
+                maxRows,
+                isRowCountRequested,
+                isRowCountRequested ? cursor.size() : -1
+        );
+        if (skipRows == 0 && maxRowsAfterSkip == RecordCursor.UNBOUNDED_ROW_COUNT) {
+            return;
+        }
+        rowWindowSkipCounter.set(skipRows);
+        cursor.skipRows(rowWindowSkipCounter, maxRowsAfterSkip);
+        // The counter keeps the rows the cursor ran out before skipping.
+        state.onRowWindowRowsSkipped(skipRows - rowWindowSkipCounter.get());
+        rowWindowSkipCounter.clear();
     }
 
     /**
@@ -1643,15 +2405,27 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      */
     private void streamResults(HttpConnectionContext context, QwpEgressProcessorState state)
             throws PeerDisconnectedException, PeerIsSlowToReadException {
+        // Flush any CACHE_RESET frame staged by handleQueryRequest before
+        // streaming the first batch. The frame must reach the client before
+        // any RESULT_BATCH from the new query so the client drops its dict
+        // cache before the server starts reusing the id space.
+        // Running inside the streaming-active region means a PISR park here
+        // re-enters through resumeSend -> streamResults and the query
+        // continues; running it inside handleQueryRequest (the previous shape)
+        // would abandon the query on PISR because resumeSend saw
+        // streamingActive=false. Idempotent: getPendingCacheResetMask returns
+        // 0 once consumed, so resumeSend re-entries skip the emit.
+        emitPendingCacheReset(context, state);
         QwpResultBatchBuffer batchBuffer = state.getBatchBuffer();
         ObjList<QwpEgressColumnDef> columnDefs = state.borrowColumnDefs(state.getStreamingColumnCount());
         long requestId = state.getStreamingRequestId();
-        int schemaId = state.getStreamingSchemaId();
         // Page-frame path is used when the factory supports it (typical full scans);
         // everything else comes through the RecordCursor path. Both feed the same
         // batchBuffer; the only difference is how we walk rows.
-        final boolean pageFrame = state.isStreamingPageFrame();
-        final RecordCursor cursor = pageFrame ? null : state.getStreamingCursor();
+        final boolean isPageFrame = state.isStreamingPageFrame();
+        final boolean isPageFrameBackward = isPageFrame && state.isStreamingPageFrameBackward();
+        final RecordCursor cursor = isPageFrame ? null : state.getStreamingCursor();
+        final NetworkSqlExecutionCircuitBreaker circuitBreaker = context.getOrCreateCircuitBreaker(engine);
 
         while (true) {
             // Test-only: when the global counter is armed, fire a simulated
@@ -1682,11 +2456,18 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                         .$(", batchSeq=").$(state.getStreamingBatchSeq())
                         .$(", rowsEmitted=").$(state.getStreamingRowsEmitted())
                         .I$();
+                // Drop a suffix left by a partial emit; otherwise the next query
+                // skips beginBatch and ships these rows as its own.
+                batchBuffer.rollbackCurrentBatch();
                 state.endStreaming();
                 metrics.markQueryCancelled();
-                sendQueryError(context, state, requestId, QwpConstants.STATUS_CANCELLED, "cancelled by client");
+                sendQueryError(context, state, requestId, QwpConstants.STATUS_CANCELLED, "cancelled by client",
+                        QwpEgressMsgKind.NO_ERROR_POSITION);
                 return;
             }
+            // The page-frame path never consults the breaker inside the SQL layer; this
+            // between-batch check is the only timeout/disconnect enforcement it gets.
+            circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
             // Credit-limited streams park when the client-advertised budget hits
             // zero. The next CREDIT frame replenishes via handleCredit and
             // re-enters streamResults to continue.
@@ -1696,59 +2477,115 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                         .$(", batchSeq=").$(state.getStreamingBatchSeq())
                         .I$();
                 state.markStreamingCreditSuspended();
+                state.parkSqlExecutionOwner();
+                metrics.markStreamingCreditSuspended();
                 return;
             }
-            // Passing the symbol-table source lets the batch buffer pick up native
-            // SymbolTables for SYMBOL columns, taking the getInt-based fast path.
-            batchBuffer.beginBatch(columnDefs, state.getStreamingSymbolTableSource(), state.getConnSymbolDict());
+            // beginBatch wires the columnDefs + symbol-table source onto the
+            // scratch pool. It MUST fire when the buffer is logically empty
+            // (no suffix carried over from a prior partial emit). Suffix-
+            // carryover iterations skip it -- the scratches are already
+            // partially filled and re-running beginBatch would clear them.
+            final boolean hasCarriedRows = batchBuffer.getRowCount() > 0;
+            if (!hasCarriedRows) {
+                batchBuffer.beginBatch(columnDefs, state.getStreamingSymbolTableSource(), state.getConnSymbolDict());
+            }
             // Effective cap = server MAX clamped against any client preference
             // set during the handshake. Read once per batch so a later config
             // change (e.g. a hypothetical PER-QUERY knob) would not partially
-            // apply within the inner loop.
+            // apply within the inner loop. Drain a suffix left by partial emit
+            // before appending more rows. Scratch positions reset when the
+            // suffix is exhausted, so the next iteration can reuse them from 0.
+            final HttpRawSocket rawSocket = context.getRawResponseSocket();
+            final int bufSize = rawSocket.getBufferSize();
             final int batchCap = state.getMaxBatchRows();
-            int rowsThisBatch = 0;
-            if (pageFrame) {
-                // Columnar fast path: walk frames and hand each slice to the batch
-                // buffer as a (frame, lo, hi) triple. For NATIVE-format frames the
-                // buffer copies column-at-a-time via direct page addresses; for
-                // Parquet frames and column types without a columnar fast path it
-                // falls back to per-row through the bound page-frame record.
-                PageFrame frame;
-                while (rowsThisBatch < batchCap
-                        && (frame = state.advanceToPageFrame()) != null) {
-                    long lo = state.getStreamingPageFrameRow();
-                    long rowsAvailable = state.getStreamingPageFrameRowHi() - lo;
-                    int rowsBudget = batchCap - rowsThisBatch;
-                    long hi = lo + Math.min(rowsBudget, rowsAvailable);
-                    batchBuffer.appendPageFrame(frame, state.getStreamingPageFrameMemoryRecord(), lo, hi);
-                    int rowsFromSlice = (int) (hi - lo);
-                    state.consumePageFrameRows(rowsFromSlice);
-                    rowsThisBatch += rowsFromSlice;
+            // The row window of QUERY_FLAG_MAX_ROWS caps the rows taken from the
+            // cursor too. Once it is full the loops below take none, so the
+            // cursor is never read past the window. Without the flag the window
+            // is effectively unbounded.
+            final int rowsRequested = hasCarriedRows ? 0 : (int) Math.min(batchCap, state.getRowWindowRemaining());
+            int rowsToAdd = rowsRequested;
+            // Dict ships as one wire unit; cap on wire bytes (heap + per-entry
+            // varint headers). 60% leaves room for prelude + schema + table block.
+            final int dictBudgetWireBytes = (bufSize * 6) / 10;
+            boolean isCursorExhausted;
+            boolean dictCapHit = false;
+            // The first batch of a query (batch_seq == 0) carries the schema inline;
+            // continuation batches carry rows only.
+            final boolean isFirstBatch = state.getStreamingBatchSeq() == 0;
+            if (isPageFrame) {
+                // Slices of at most PAGE_FRAME_SLICE_ROWS rows, with a check of the
+                // dictionary size after each.
+                PageFrame frame = null;
+                while (rowsToAdd > 0 && (frame = state.advanceToPageFrame()) != null) {
+                    final long rowsEmitted = state.getStreamingPageFrameRow();
+                    final long frameRows = state.getStreamingPageFrameRowHi();
+                    final int sliceRows = (int) Math.min(
+                            Math.min(rowsToAdd, frameRows - rowsEmitted),
+                            QwpEgressProcessorState.PAGE_FRAME_SLICE_ROWS
+                    );
+                    // A backward frame goes out last row first: the next slice is the
+                    // top of the rows it has left, appended in reverse.
+                    final long lo = isPageFrameBackward ? frameRows - rowsEmitted - sliceRows : rowsEmitted;
+                    if (isPageFrameBackward) {
+                        // Where the OS does not read advised pages, advise() reads the next
+                        // window of rows itself and waits for storage, and a batch can take
+                        // several such reads: check the breaker, for the query timeout, a
+                        // cancelled query and a dropped connection, before each slice, so the
+                        // stream stops between windows, not at the end of the batch.
+                        circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                        // Readahead only follows forward access: have this slice and the rows
+                        // below it on their way into memory before the walk down reads them.
+                        // The first batch goes out as soon as its own rows are in memory, so it
+                        // tells the read-ahead the lowest row of the frame it can take; later
+                        // batches let windows span batches, which reads in larger requests.
+                        final long batchLo = isFirstBatch ? Math.max(0, lo + sliceRows - rowsToAdd) : 0;
+                        metrics.markReadAhead(state.getBackwardReadAhead().advise(lo, batchLo, circuitBreaker));
+                        batchBuffer.appendPageFrameBackward(frame, state.getStreamingPageFrameMemoryRecord(), lo, lo + sliceRows);
+                    } else {
+                        batchBuffer.appendPageFrame(frame, state.getStreamingPageFrameMemoryRecord(), lo, lo + sliceRows);
+                    }
+                    state.consumePageFrameRows(sliceRows);
+                    rowsToAdd -= sliceRows;
+                    if (batchBuffer.currentBatchDeltaWireBytes() > dictBudgetWireBytes) {
+                        dictCapHit = true;
+                        break;
+                    }
                 }
+                isCursorExhausted = rowsToAdd > 0 && frame == null;
             } else {
-                while (rowsThisBatch < batchCap && cursor.hasNext()) {
+                boolean hasMore = true;
+                while (rowsToAdd > 0 && (hasMore = cursor.hasNext())) {
                     batchBuffer.appendRow(cursor.getRecord());
-                    rowsThisBatch++;
+                    rowsToAdd--;
+                    if (batchBuffer.currentBatchDeltaWireBytes() > dictBudgetWireBytes) {
+                        dictCapHit = true;
+                        break;
+                    }
                 }
+                isCursorExhausted = !hasMore;
             }
-            boolean cursorExhausted = rowsThisBatch < batchCap;
-            boolean writeFullSchema = !state.isStreamingFullSchemaSent();
+            state.onRowWindowRowsAppended(rowsRequested - rowsToAdd);
+            // The stream ends when the cursor runs dry or the row window fills
+            // up, whichever comes first.
+            final boolean isStreamComplete = isCursorExhausted || state.getRowWindowRemaining() == 0;
+            if (isStreamComplete && state.isRowCountPending()) {
+                // Count before the last frames go out: RESULT_END carries the
+                // count. When the window ended first, this reads the rest of
+                // the cursor, so a failure here ends the query with QUERY_ERROR
+                // through the same rollback as a failed batch.
+                state.computeQueryRowCount(isCursorExhausted, circuitBreaker);
+            }
+            int rowsBuffered = batchBuffer.getRowCount();
             // Empty trailing batch AND we've already shipped at least one RESULT_BATCH on
             // this query -- skip straight to RESULT_END. The getStreamingBatchSeq() > 0
-            // guard is load-bearing: without it, a query whose schema is already known on
-            // the connection (streamingFullSchemaSent primed to true at beginStreaming) and
-            // whose cursor is empty would take this shortcut on the very first iteration
-            // and ship zero RESULT_BATCH frames, violating spec section 7.
-            if (rowsThisBatch == 0 && state.getStreamingBatchSeq() > 0) {
+            // guard is load-bearing: without it, an empty cursor would take this shortcut
+            // on the very first iteration and ship zero RESULT_BATCH frames, violating
+            // spec section 7 (every query response carries the schema in batch 0).
+            if (rowsBuffered == 0 && state.getStreamingBatchSeq() > 0) {
                 long finalSeq = state.getStreamingBatchSeq() - 1;
                 long totalRows = state.getStreamingRowsEmitted();
-                // Detach factory + SQL text BEFORE endStreaming so endStreaming
-                // doesn't free the factory -- we put it back into the compile
-                // cache for reuse instead. Cache-before-send so PeerIsSlowToReadException
-                // (framework parks and resumes) doesn't strand the factory outside
-                // the cache, and connection drops still drain via selectCache.close().
-                cacheStreamingFactoryIfAvailable(state);
-                state.endStreaming();
+                endStreamingAndCacheFactory(state);
                 sendResultEnd(context, state, requestId, finalSeq, totalRows);
                 return;
             }
@@ -1764,6 +2601,36 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                 throw CairoException.critical(0)
                         .put("synthetic internal error on resume (DEBUG_FORCE_INTERNAL_ERROR_ON_RESUME)");
             }
+            // Compute-first dispatch: ask the buffer how big a full emit would
+            // be. If it fits, ship everything in one frame (happy path,
+            // byte-identical to today). If not, binary-search the largest
+            // emittable prefix and ship that; the suffix stays in the buffer
+            // for the next loop iteration.
+            int preludeBytes = 1 + 8 + QwpVarint.encodedLength(state.getStreamingBatchSeq());
+            int deltaBytes = batchBuffer.computeDeltaSize();
+            long budget = (long) bufSize
+                    - QwpEgressFrameWriter.WS_HEADER_RESERVATION
+                    - QwpConstants.HEADER_SIZE
+                    - preludeBytes
+                    - deltaBytes;
+            int rowsToShip;
+            boolean isPartialEmit;
+            int fullSize = batchBuffer.computeTableBlockSize(rowsBuffered, isFirstBatch);
+            if (fullSize <= budget) {
+                rowsToShip = rowsBuffered;
+                isPartialEmit = false;
+            } else {
+                int k = batchBuffer.findLargestEmittablePrefix(budget, isFirstBatch);
+                if (k <= 0) {
+                    throw QwpRowExceedsBufferException.instance(
+                            batchBuffer.getColumnCount(), bufSize, rowsBuffered, k == -1);
+                }
+                rowsToShip = k;
+                isPartialEmit = true;
+            }
+            if (dictCapHit || isPartialEmit) {
+                metrics.markBatchOverflowSplit();
+            }
             // Advance the streaming sequence BEFORE the network send. HttpRawSocket.send commits
             // bytes to the response sink (buffer.onWrite) before flushSingle() -- which is what
             // throws PeerIsSlowToReadException. The parked bytes are delivered to the client by
@@ -1771,33 +2638,49 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             // advanced the sequence after the throw, resume would re-emit the next batch with
             // the same seq number, producing two batches labelled seq=N with different rows.
             long currentSeq = state.getStreamingBatchSeq();
-            state.onStreamingBatchSent(rowsThisBatch);
-            if (cursorExhausted) {
-                // Last batch on this cursor. Compose RESULT_BATCH + RESULT_END into
-                // the send buffer and hand both frames to the kernel in a single
-                // rawSocket.send() call. Small queries pay one syscall and one TCP
-                // segment instead of two, which is the bulk of the latency floor
-                // on localhost round-trips.
+            state.onStreamingBatchSent(rowsToShip);
+            if (isStreamComplete && !isPartialEmit) {
+                // Last batch on this cursor and everything fits. Compose
+                // RESULT_BATCH + RESULT_END into the send buffer and hand both
+                // frames to the kernel in a single rawSocket.send() call.
+                // Partial-emit iterations cannot take this shortcut because
+                // the suffix still has to ship in a later iteration.
                 long totalRows = state.getStreamingRowsEmitted();
-                // Cache the factory for the next query with this SQL text. Must
-                // happen before sendResultBatchAndEnd because that method calls
-                // state.endStreaming() internally; after it runs, state no longer
-                // has the factory reference.
-                cacheStreamingFactoryIfAvailable(state);
+                // sendResultBatchAndEnd ends streaming and caches the factory for the
+                // next query with this SQL text.
                 sendResultBatchAndEnd(context, state, requestId, currentSeq,
-                        batchBuffer, schemaId, writeFullSchema, totalRows, rowsThisBatch);
-                // Metric is recorded inside sendResultBatchAndEnd before the
-                // send to survive a PeerIsSlowToReadException park. Credit
-                // bookkeeping is moot on the cursor-exhausted branch:
-                // sendResultBatchAndEnd calls state.endStreaming() before the
-                // send, which resets streamingCreditInitial to 0 and makes
-                // consumeStreamingCredit a no-op.
+                        batchBuffer, isFirstBatch, totalRows, rowsToShip);
                 return;
             }
             sendResultBatch(context, state, requestId, currentSeq, batchBuffer,
-                    schemaId, writeFullSchema, rowsThisBatch);
-            // Credit debit and metric update both live inside sendResultBatch
-            // so they survive a PeerIsSlowToReadException park.
+                    isFirstBatch, rowsToShip);
+            // Credit debit, metric update and advanceStartRow
+            // all live inside the send functions so they commit before any
+            // PeerIsSlowToReadException thrown by sendFrame.
+        }
+    }
+
+    // Per-connection holder for the byte count of a 4xx upgrade rejection
+    // deferred from onHeadersReady to onRequestComplete. Lazily allocated;
+    // only connections that actually trigger a reject pay the single-object
+    // cost.
+    //
+    // Implements Mutable so LocalValueMap.clear() (invoked by
+    // HttpConnectionContext.reset() on every request boundary AND
+    // HttpConnectionContext.clear() on pool-return via super.clear()) resets
+    // pendingBytes to 0. Without this, a PeerDisconnectedException thrown by
+    // the staged send in onRequestComplete (which skips the
+    // pendingBytes = 0 reset) would leave a stale value on the context; the
+    // next pool reuse of that context would land a legitimate upgrade on a
+    // tracker whose pendingBytes > 0 still drives the reject branch and
+    // throws HttpException instead of finalising the 101 handshake. Mirrors
+    // the same construct in QwpWebSocketUpgradeProcessor.
+    private static final class RejectFlushTracker implements Mutable {
+        int pendingBytes;
+
+        @Override
+        public void clear() {
+            pendingBytes = 0;
         }
     }
 }

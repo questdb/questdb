@@ -25,21 +25,31 @@
 package io.questdb.cairo.pool;
 
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.BatchCallback;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.ExpiryValidationResult;
 import io.questdb.griffin.ExpressionParserListener;
+import io.questdb.griffin.MatViewQueryValidator;
+import io.questdb.griffin.MatViewSqlValidator;
 import io.questdb.griffin.QueryBuilder;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.griffin.model.ExecutionModel;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.IQueryModel;
 import io.questdb.griffin.model.InsertModel;
 import io.questdb.std.BytecodeAssembler;
+import io.questdb.std.LowerCaseCharSequenceHashSet;
+import io.questdb.std.LowerCaseCharSequenceObjHashMap;
+import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.CharSink;
 import org.jetbrains.annotations.NotNull;
@@ -123,14 +133,38 @@ public final class SqlCompilerPool extends AbstractMultiTenantPool<SqlCompilerPo
         }
 
         @Override
+        public @Nullable String addExplicitColumnNames(
+                MatViewDefinition viewDefinition,
+                ObjList<CharSequence> viewColumnNames,
+                SqlExecutionContext executionContext,
+                GenericRecordMetadata sqlColumns
+        ) {
+            return delegate.addExplicitColumnNames(viewDefinition, viewColumnNames, executionContext, sqlColumns);
+        }
+
+        @Override
         public void clear() {
             delegate.clear();
+        }
+
+        @Override
+        public void collectMatViewBareSelectNames(
+                MatViewDefinition viewDefinition,
+                SqlExecutionContext executionContext,
+                LowerCaseCharSequenceHashSet sink
+        ) throws SqlException {
+            delegate.collectMatViewBareSelectNames(viewDefinition, executionContext, sink);
         }
 
         @Override
         public void close() {
             // revert any debug flags
             setFullFatJoins(false);
+            // Release what the borrow still owns. A model the caller abandoned - a generateExecutionModel()
+            // result nothing generated from - can still hold a factory, and the compiler sits idle in the
+            // pool until someone borrows it again. A full clear() would also drop the SQL text and the
+            // flyweight CompiledQuery, which the caller may still be reading.
+            freeUntransferredTableNameFunctions();
             final AbstractMultiTenantPool<C> pool = this.pool;
             if (pool != null && entry != null) {
                 if (pool.returnToPool(this)) {
@@ -138,6 +172,17 @@ public final class SqlCompilerPool extends AbstractMultiTenantPool<SqlCompilerPo
                 }
             }
             delegate.close();
+        }
+
+        @Override
+        public void collectOtherReadDependencies(
+                CharSequence viewSql,
+                SqlExecutionContext executionContext,
+                LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies,
+                SqlUtil.ViewCompileRecord compileRecord,
+                boolean isOrderByKept
+        ) throws SqlException {
+            delegate.collectOtherReadDependencies(viewSql, executionContext, dependencies, compileRecord, isOrderByKept);
         }
 
         @Override
@@ -156,6 +201,21 @@ public final class SqlCompilerPool extends AbstractMultiTenantPool<SqlCompilerPo
         }
 
         @Override
+        public long expiryTimestampThreshold(SqlExecutionContext executionContext, RecordMetadata metadata, CharSequence predicate, CharSequence timestampColumn) {
+            return delegate.expiryTimestampThreshold(executionContext, metadata, predicate, timestampColumn);
+        }
+
+        @Override
+        public void freeUntransferredTableNameFunctions() {
+            delegate.freeUntransferredTableNameFunctions();
+        }
+
+        @Override
+        public boolean isExpiryCleanupReclaiming(SqlExecutionContext executionContext, RecordMetadata metadata, CharSequence predicate) {
+            return delegate.isExpiryCleanupReclaiming(executionContext, metadata, predicate);
+        }
+
+        @Override
         public ExecutionModel generateExecutionModel(CharSequence sqlText, SqlExecutionContext executionContext) throws SqlException {
             return delegate.generateExecutionModel(sqlText, executionContext);
         }
@@ -168,6 +228,33 @@ public final class SqlCompilerPool extends AbstractMultiTenantPool<SqlCompilerPo
                 boolean generateProgressLogger
         ) throws SqlException {
             return delegate.generateSelectWithRetries(queryModel, insertModel, executionContext, generateProgressLogger);
+        }
+
+        @Override
+        public RecordCursorFactory generateSelectWithoutRetries(
+                IQueryModel queryModel,
+                SqlExecutionContext executionContext,
+                boolean generateProgressLogger
+        ) throws SqlException {
+            return delegate.generateSelectWithoutRetries(queryModel, executionContext, generateProgressLogger);
+        }
+
+        @Override
+        public ExecutionModel generateViewExecutionModel(
+                CharSequence viewSql,
+                SqlExecutionContext executionContext,
+                LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies
+        ) throws SqlException {
+            return delegate.generateViewExecutionModel(viewSql, executionContext, dependencies);
+        }
+
+        @Override
+        public RecordCursorFactory generateViewMetadataFactory(
+                CharSequence viewSql,
+                SqlExecutionContext executionContext,
+                SqlUtil.ViewCompileRecord compileRecord
+        ) throws SqlException {
+            return delegate.generateViewMetadataFactory(viewSql, executionContext, compileRecord);
         }
 
         @Override
@@ -211,8 +298,18 @@ public final class SqlCompilerPool extends AbstractMultiTenantPool<SqlCompilerPo
         }
 
         @Override
+        public ExpressionNode parseExpression(CharSequence expression) throws SqlException {
+            return delegate.parseExpression(expression);
+        }
+
+        @Override
         public QueryBuilder query() {
             return delegate.query();
+        }
+
+        @Override
+        public ExpiryValidationResult validateExpiryPredicateOnMetadata(SqlExecutionContext executionContext, RecordMetadata metadata, CharSequence predicate, int position) throws SqlException {
+            return delegate.validateExpiryPredicateOnMetadata(executionContext, metadata, predicate, position);
         }
 
         @Override
@@ -248,6 +345,28 @@ public final class SqlCompilerPool extends AbstractMultiTenantPool<SqlCompilerPo
         @Override
         public void updateTableToken(TableToken tableToken) {
             this.tableToken = tableToken;
+        }
+
+        @Override
+        public void compileMatViewSql(
+                SqlExecutionContext executionContext,
+                CharSequence matViewName,
+                String sql,
+                int sqlPosition,
+                MatViewQueryValidator validator
+        ) throws SqlException {
+            delegate.compileMatViewSql(executionContext, matViewName, sql, sqlPosition, validator);
+        }
+
+        @Override
+        public void validateMatViewSql(
+                MatViewDefinition viewDefinition,
+                boolean isCompiling,
+                boolean isReadingBareNamesAsColumns,
+                SqlExecutionContext executionContext,
+                MatViewSqlValidator validator
+        ) throws SqlException {
+            delegate.validateMatViewSql(viewDefinition, isCompiling, isReadingBareNamesAsColumns, executionContext, validator);
         }
     }
 }

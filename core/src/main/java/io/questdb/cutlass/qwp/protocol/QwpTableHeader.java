@@ -49,6 +49,7 @@ import io.questdb.std.str.Utf8s;
 public class QwpTableHeader {
 
     private final QwpVarint.DecodeResult decodeResult = new QwpVarint.DecodeResult();
+    private final int maxNameLength;
     private final int maxRowCount;
     private final DirectUtf8String tableNameUtf8 = new DirectUtf8String();
     private int bytesConsumed;
@@ -61,10 +62,23 @@ public class QwpTableHeader {
     }
 
     public QwpTableHeader(int maxRowCount) {
+        this(maxRowCount, QwpConstants.MAX_TABLE_NAME_LENGTH);
+    }
+
+    /**
+     * @param maxRowCount   maximum row count accepted in a table block
+     * @param maxNameLength maximum table name length in bytes, normally the
+     *                      server's {@code cairo.max.file.name.length}
+     */
+    public QwpTableHeader(int maxRowCount, int maxNameLength) {
         if (maxRowCount < 1 || maxRowCount > QwpConstants.DEFAULT_MAX_ROWS_PER_TABLE) {
             throw new IllegalArgumentException("maxRowCount must be between 1 and " + QwpConstants.DEFAULT_MAX_ROWS_PER_TABLE);
         }
+        if (maxNameLength < 1) {
+            throw new IllegalArgumentException("maxNameLength must be positive");
+        }
         this.maxRowCount = maxRowCount;
+        this.maxNameLength = maxNameLength;
     }
 
     /**
@@ -128,14 +142,14 @@ public class QwpTableHeader {
                     "empty table name"
             );
         }
-        if (decodeResult.value > QwpConstants.MAX_TABLE_NAME_LENGTH) {
+        if (decodeResult.value > maxNameLength) {
             throw QwpParseException.create(
                     QwpParseException.ErrorCode.INVALID_TABLE_NAME,
-                    "table name too long: " + decodeResult.value + " bytes (max " + QwpConstants.MAX_TABLE_NAME_LENGTH + ")"
+                    "table name too long: " + decodeResult.value + " bytes (max " + maxNameLength + ")"
             );
         }
         int nameLenInt = (int) decodeResult.value;
-        if (offset + nameLenInt > length) {
+        if ((long) offset + nameLenInt > length) {
             throw QwpParseException.headerTooShort();
         }
 
@@ -149,13 +163,14 @@ public class QwpTableHeader {
             throw QwpParseException.headerTooShort();
         }
         QwpVarint.decode(address + offset, limit, decodeResult);
-        this.rowCount = decodeResult.value;
-        if (rowCount > maxRowCount) {
+        long decodedRowCount = decodeResult.value;
+        if (decodedRowCount < 0 || decodedRowCount > maxRowCount) {
             throw QwpParseException.create(
                     QwpParseException.ErrorCode.ROW_COUNT_EXCEEDED,
-                    "row count exceeds maximum: " + rowCount + " (max " + maxRowCount + ')'
+                    "row count exceeds maximum: " + Long.toUnsignedString(decodedRowCount) + " (max " + maxRowCount + ')'
             );
         }
+        this.rowCount = decodedRowCount;
         offset += decodeResult.bytesRead;
 
         // Parse column count
@@ -164,10 +179,10 @@ public class QwpTableHeader {
         }
         QwpVarint.decode(address + offset, limit, decodeResult);
         long colCount = decodeResult.value;
-        if (colCount > QwpConstants.MAX_COLUMNS_PER_TABLE) {
+        if (colCount < 0 || colCount > QwpConstants.MAX_COLUMNS_PER_TABLE) {
             throw QwpParseException.create(
                     QwpParseException.ErrorCode.COLUMN_COUNT_EXCEEDED,
-                    "column count exceeds maximum: " + colCount + " (max " + QwpConstants.MAX_COLUMNS_PER_TABLE + ")"
+                    "column count exceeds maximum: " + Long.toUnsignedString(colCount) + " (max " + QwpConstants.MAX_COLUMNS_PER_TABLE + ")"
             );
         }
         this.columnCount = (int) colCount;

@@ -33,6 +33,8 @@ import io.questdb.griffin.engine.functions.DoubleFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.Numbers;
+import io.questdb.std.Unsafe;
+import io.questdb.std.Vect;
 import org.jetbrains.annotations.NotNull;
 
 /**
@@ -44,6 +46,45 @@ public class KSumDoubleGroupByFunction extends DoubleFunction implements GroupBy
 
     public KSumDoubleGroupByFunction(@NotNull Function arg) {
         this.arg = arg;
+    }
+
+    @Override
+    public void computeBatch(MapValue mapValue, long dataAddr, int rowCount, long startRowId) {
+        if (rowCount > 0) {
+            double batchSum = Vect.sumDoubleKahan(dataAddr, rowCount);
+            if (!Numbers.isFinite(batchSum)) {
+                // No finite rows, or a sum that overflowed in SIMD lanes: re-sum in row order as computeNext does.
+                batchSum = 0;
+                double bc = 0;
+                boolean hasFinite = false;
+                for (int i = 0; i < rowCount; i++) {
+                    final double v = Unsafe.getDouble(dataAddr + ((long) i << 3));
+                    if (Numbers.isFinite(v)) {
+                        final double y = v - bc;
+                        final double t = batchSum + y;
+                        bc = (t - batchSum) - y;
+                        batchSum = t;
+                        hasFinite = true;
+                    }
+                }
+                if (!hasFinite) {
+                    return;
+                }
+            }
+            final long existingCount = mapValue.getLong(valueIndex + 2);
+            if (existingCount > 0) {
+                final double sum = mapValue.getDouble(valueIndex);
+                final double c = mapValue.getDouble(valueIndex + 1);
+                final double y = batchSum - c;
+                final double t = sum + y;
+                mapValue.putDouble(valueIndex, t);
+                mapValue.putDouble(valueIndex + 1, t - sum - y);
+            } else {
+                mapValue.putDouble(valueIndex, batchSum);
+                mapValue.putDouble(valueIndex + 1, 0.0);
+            }
+            mapValue.addLong(valueIndex + 2, 1);
+        }
     }
 
     @Override
@@ -125,7 +166,7 @@ public class KSumDoubleGroupByFunction extends DoubleFunction implements GroupBy
             final long destCount = destValue.getLong(valueIndex + 2);
             if (destCount > 0) {
                 final double destSum = destValue.getDouble(valueIndex);
-                final double y = srcSum - srcC;
+                final double y = srcSum - srcC - destValue.getDouble(valueIndex + 1);
                 final double t = destSum + y;
                 destValue.putDouble(valueIndex, t);
                 destValue.putDouble(valueIndex + 1, t - destSum - y);
@@ -151,7 +192,17 @@ public class KSumDoubleGroupByFunction extends DoubleFunction implements GroupBy
     }
 
     @Override
+    public boolean supportsBatchComputation() {
+        return true;
+    }
+
+    @Override
     public boolean supportsParallelism() {
         return UnaryFunction.super.supportsParallelism();
+    }
+
+    @Override
+    public boolean isStateSelfContained() {
+        return true;
     }
 }

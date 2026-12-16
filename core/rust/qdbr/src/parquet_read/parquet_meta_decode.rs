@@ -1,16 +1,375 @@
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet::qdb_metadata::{QdbMetaCol, QdbMetaColFormat};
 use crate::parquet_metadata::reader::ParquetMetaReader;
+use crate::parquet_metadata::row_group::RowGroupBlockReader;
 use crate::parquet_metadata::types::{ColumnFlags, StatFlags};
 use crate::parquet_read::decode_column::{
     decode_column_chunk_filtered_with_params, decode_column_chunk_with_params,
     reconstruct_descriptor,
 };
-use crate::parquet_read::{DecodeContext, RowGroupBuffers};
+use crate::parquet_read::row_groups::{
+    decode_records_top_rows, has_no_null_sentinel, plan_decode_conversion, post_convert, DecodeAs,
+};
+use crate::parquet_read::{DecodeContext, RowGroupBuffers, VarcharSliceBufGuard};
+use parquet2::compression::Compression;
+use parquet2::metadata::Descriptor;
 use parquet2::schema::Repetition;
 use qdb_core::col_type::{ColumnType, ColumnTypeTag};
 
 use crate::parquet_read::row_groups::ParquetColumnIndex;
+
+/// Source of column-chunk bytes for a row-group decode.
+pub enum ColumnChunkSource<'a> {
+    File(&'a [u8]),
+    Buffers(&'a [u64]),
+}
+
+impl<'a> ColumnChunkSource<'a> {
+    /// Validate the source shape against the requested column count.
+    /// `File` has no per-column shape to check; `Buffers` must hold two
+    /// entries (addr, size) per column.
+    fn validate(&self, col_pairs_len: usize) -> ParquetResult<()> {
+        match self {
+            Self::File(file_data) => {
+                if file_data.is_empty() {
+                    return Err(fmt_err!(InvalidType, "parquet file data is empty"));
+                }
+                Ok(())
+            }
+            Self::Buffers(chunks) => {
+                if chunks.len() != 2 * col_pairs_len {
+                    return Err(fmt_err!(
+                        InvalidType,
+                        "chunks slice length {} does not match expected {} (2 * column count)",
+                        chunks.len(),
+                        2 * col_pairs_len
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Return the column-chunk byte slice for column at `dest_col_idx`.
+    fn chunk_data(
+        &self,
+        dest_col_idx: usize,
+        parquet_col_idx: usize,
+        col_start: usize,
+        col_len: usize,
+    ) -> ParquetResult<&'a [u8]> {
+        match self {
+            Self::File(file_data) => col_start
+                .checked_add(col_len)
+                .and_then(|col_end| file_data.get(col_start..col_end))
+                .ok_or_else(|| {
+                    fmt_err!(
+                        InvalidType,
+                        "column chunk range {}..{} exceeds file data length {} (parquet column {})",
+                        col_start,
+                        col_start.saturating_add(col_len),
+                        file_data.len(),
+                        parquet_col_idx
+                    )
+                }),
+            Self::Buffers(chunks) => {
+                let slice = chunk_slice(chunks, dest_col_idx, parquet_col_idx)?;
+                // Pages self-terminate, so a wrong lease size is otherwise
+                // silently tolerated; assert it matches the `_pm` length.
+                debug_assert_eq!(
+                    slice.len(),
+                    col_len,
+                    "buffer chunk length {} != _pm col_len {} (parquet column {})",
+                    slice.len(),
+                    col_len,
+                    parquet_col_idx
+                );
+                Ok(slice)
+            }
+        }
+    }
+}
+
+/// Per-column data derived from `_pm` metadata, ready for handoff to
+/// `decode_column_chunk_with_params`. Shared between the mmap and
+/// buffer-based decode paths.
+struct PreparedColumn<'a> {
+    col_info: QdbMetaCol,
+    compression: Compression,
+    descriptor: Descriptor,
+    num_values: i64,
+    /// Absolute byte offset of the column chunk inside the parquet file.
+    /// Used by the mmap path; ignored by the buffer-based path.
+    col_start: usize,
+    /// Compressed byte length of the column chunk.
+    col_len: usize,
+    column_name: &'a str,
+    /// True when the column is statistically all-null and the caller should
+    /// skip the actual page decode.
+    is_all_null: bool,
+    original_column_type: ColumnType,
+    col_top: usize,
+}
+
+/// The row-group-invariant half of a [`PreparedColumn`]: the column type/info,
+/// the reconstructed parquet descriptor, and the column name. These depend only
+/// on `column_idx`, so `decode_row_group_range` builds them once per column
+/// instead of once per (column, row group).
+struct PreparedColumnMeta<'a> {
+    col_info: QdbMetaCol,
+    descriptor: Descriptor,
+    column_name: &'a str,
+    original_column_type: ColumnType,
+}
+
+/// The per-row-group half of a [`PreparedColumn`]: column-chunk codec, value
+/// count, byte range, and the all-null fast-path flag. Read fresh for each row
+/// group from its [`RowGroupBlockReader`].
+struct PreparedChunk {
+    compression: Compression,
+    num_values: i64,
+    col_start: usize,
+    col_len: usize,
+    is_all_null: bool,
+    col_top: usize,
+    /// Every value of the chunk is ASCII, by the chunk's own flag.
+    is_ascii: bool,
+}
+
+impl PreparedChunk {
+    /// The column info to decode this chunk with: the column's, with the ASCII flag the chunk
+    /// adds for itself.
+    fn col_info(&self, mut col_info: QdbMetaCol) -> QdbMetaCol {
+        if self.is_ascii {
+            col_info.ascii = Some(true);
+        }
+        col_info
+    }
+}
+
+/// Resolve the decode-time column type from the sidecar's stored column type
+/// and the caller-requested target type. Mirrors the resolution that
+/// [`crate::parquet_read::row_groups::ParquetDecoder::decode_row_group`]
+/// performs on the legacy file path so both planning paths share semantics.
+///
+/// Returns `(column_type, original_column_type)` where `column_type` is what
+/// the per-page decoder should produce, and `original_column_type` is the
+/// type the buffer holds before [`post_convert`] runs. They differ when
+/// [`plan_decode_conversion`] picks `DecodeAs::Source` and post_convert is
+/// expected to convert in place.
+fn resolve_decode_column_type(
+    sidecar_column_type: ColumnType,
+    to_column_type: ColumnType,
+    column_idx: usize,
+) -> ParquetResult<(ColumnType, ColumnType)> {
+    let mut column_type = sidecar_column_type;
+
+    // Symbol columns in QDB-written parquet are stored as BYTE_ARRAY (UTF-8),
+    // matching String/Varchar/VarcharSlice physically.
+    if column_type.tag() == ColumnTypeTag::Symbol
+        && (to_column_type.tag() == ColumnTypeTag::Varchar
+            || to_column_type.tag() == ColumnTypeTag::VarcharSlice
+            || to_column_type.tag() == ColumnTypeTag::String)
+    {
+        column_type = to_column_type;
+    }
+
+    // VarcharSlice is a zero-copy decode format over the same UTF-8 bytes
+    // that back Varchar/String.
+    if (column_type.tag() == ColumnTypeTag::Varchar || column_type.tag() == ColumnTypeTag::String)
+        && to_column_type.tag() == ColumnTypeTag::VarcharSlice
+    {
+        column_type = to_column_type;
+    }
+
+    let original_column_type = column_type;
+    if column_type != to_column_type {
+        match plan_decode_conversion(column_type.tag(), to_column_type.tag()) {
+            Some(DecodeAs::Target) => column_type = to_column_type,
+            Some(DecodeAs::Source) => {} // post_convert handles the conversion
+            None => {
+                return Err(fmt_err!(
+                    InvalidType,
+                    "requested column type {} does not match file column type {}, column index: {}",
+                    to_column_type,
+                    column_type,
+                    column_idx
+                ));
+            }
+        }
+    }
+
+    Ok((column_type, original_column_type))
+}
+
+/// Count of column-top rows that fall inside the decoded window.
+///
+/// `rg_column_top` is the per-row-group column top: for a no-sentinel source in a chunk without
+/// definition levels (a Required column of QuestDB 9.4.x and older) it equals the column chunk's
+/// null count and leads the chunk. The decoded buffer starts at row-group row `row_group_lo`, so
+/// the leading nulls present in this window are the column-top rows minus those skipped before
+/// the window start, clamped to the window length.
+fn window_leading_nulls(rg_column_top: usize, row_group_lo: usize, row_group_hi: usize) -> usize {
+    rg_column_top
+        .saturating_sub(row_group_lo)
+        .min(row_group_hi.saturating_sub(row_group_lo))
+}
+
+/// Whether a `_pm` decode that records no column-top rows takes them from the chunk null counts,
+/// as leading rows: a source type without a NULL sentinel whose chunk has no definition levels (a
+/// Required column of QuestDB 9.4.x and older), which decodes its top rows as the stored 0 at any
+/// width. The decode of a chunk with definition levels at the width of such a type records them
+/// itself, and to a type with a NULL writes that NULL. The null count of a source type with a
+/// NULL counts its NULLs, not a column top.
+fn takes_counted_column_top(
+    original_column_type: ColumnType,
+    decode_type: ColumnType,
+    has_def_levels: bool,
+) -> bool {
+    has_no_null_sentinel(original_column_type.tag())
+        && (!has_def_levels || has_no_null_sentinel(decode_type.tag()))
+}
+
+/// Builds the row-group-invariant [`PreparedColumnMeta`] from the `_pm` column
+/// descriptor: bounds check, base column type with the Symbol->Varchar /
+/// Varchar->VarcharSlice overrides, column name, and reconstructed descriptor.
+fn prepare_column_meta<'a>(
+    parquet_meta_reader: &'a ParquetMetaReader,
+    column_idx: usize,
+    to_column_type: ColumnType,
+    col_count: u32,
+) -> ParquetResult<PreparedColumnMeta<'a>> {
+    if column_idx >= col_count as usize {
+        return Err(fmt_err!(
+            InvalidType,
+            "column index {} out of range [0,{})",
+            column_idx,
+            col_count
+        ));
+    }
+
+    let col_desc = parquet_meta_reader.column_descriptor(column_idx)?;
+    let col_type_code = col_desc.col_type;
+    let sidecar_column_type = ColumnType::try_from(col_type_code)?;
+
+    let (column_type, original_column_type) =
+        resolve_decode_column_type(sidecar_column_type, to_column_type, column_idx)?;
+
+    let flags = ColumnFlags(col_desc.flags);
+    let field_rep = flags
+        .repetition()
+        .unwrap_or(crate::parquet_metadata::types::FieldRepetition::Optional);
+    let repetition: Repetition = field_rep.into();
+
+    let column_name = parquet_meta_reader
+        .column_name(column_idx)
+        .unwrap_or("<unknown>");
+
+    let format = if flags.is_local_key_global() {
+        Some(QdbMetaColFormat::LocalKeyIsGlobal)
+    } else {
+        None
+    };
+    // The header flag covers the whole column, but only in a snapshot that still vouches for
+    // it; prepare_chunk() reads the flag each chunk carries for itself.
+    let ascii = if flags.is_ascii() && parquet_meta_reader.is_header_ascii_valid() {
+        Some(true)
+    } else {
+        None
+    };
+
+    let col_info = QdbMetaCol {
+        id: None,
+        column_type,
+        column_top: 0,
+        format,
+        ascii,
+    };
+
+    let descriptor = reconstruct_descriptor(
+        col_desc.physical_type,
+        col_desc.fixed_byte_len,
+        col_desc.max_rep_level,
+        col_desc.max_def_level,
+        repetition,
+    );
+
+    Ok(PreparedColumnMeta {
+        col_info,
+        descriptor,
+        column_name,
+        original_column_type,
+    })
+}
+
+/// Reads the per-row-group [`PreparedChunk`] for `column_idx` from `rg_block`:
+/// byte range (mmap path only), compressed length, codec, value count, and the
+/// statistically-all-null flag.
+fn prepare_chunk(
+    rg_block: &RowGroupBlockReader<'_>,
+    column_idx: usize,
+) -> ParquetResult<PreparedChunk> {
+    let chunk = rg_block.column_chunk(column_idx)?;
+    let stat_flags = StatFlags(chunk.stat_flags);
+    let is_all_null = stat_flags.has_null_count() && chunk.null_count == chunk.num_values;
+
+    let col_start = chunk.byte_range_start as usize;
+    let col_len = chunk.total_compressed as usize;
+    let compression: Compression = chunk
+        .codec()
+        .map_err(|e| fmt_err!(InvalidType, "invalid codec: {}", e))?
+        .into();
+    let num_values = i64::try_from(chunk.num_values).map_err(|_| {
+        fmt_err!(
+            InvalidType,
+            "num_values {} out of i64 range",
+            chunk.num_values
+        )
+    })?;
+
+    let col_top = if stat_flags.has_null_count() {
+        usize::try_from(chunk.null_count).unwrap_or(0)
+    } else {
+        0
+    };
+
+    Ok(PreparedChunk {
+        compression,
+        num_values,
+        col_start,
+        col_len,
+        is_all_null,
+        col_top,
+        is_ascii: chunk.flags().is_ascii(),
+    })
+}
+
+/// Builds a [`PreparedColumn`] from the `_pm` metadata for the given column.
+/// This is the shared body of `decode_row_group`/`decode_row_group_filtered`
+/// (and their buffer-based variants): the row-group-invariant column metadata
+/// joined with the per-row-group chunk metadata.
+fn prepare_column<'a>(
+    parquet_meta_reader: &'a ParquetMetaReader,
+    rg_block: &RowGroupBlockReader<'_>,
+    column_idx: usize,
+    to_column_type: ColumnType,
+    col_count: u32,
+) -> ParquetResult<PreparedColumn<'a>> {
+    let meta = prepare_column_meta(parquet_meta_reader, column_idx, to_column_type, col_count)?;
+    let chunk = prepare_chunk(rg_block, column_idx)?;
+    Ok(PreparedColumn {
+        col_info: chunk.col_info(meta.col_info),
+        compression: chunk.compression,
+        descriptor: meta.descriptor,
+        num_values: chunk.num_values,
+        col_start: chunk.col_start,
+        col_len: chunk.col_len,
+        column_name: meta.column_name,
+        is_all_null: chunk.is_all_null,
+        original_column_type: meta.original_column_type,
+        col_top: chunk.col_top,
+    })
+}
 
 /// Decode a row group using metadata from a `_pm` sidecar file.
 ///
@@ -20,17 +379,25 @@ use crate::parquet_read::row_groups::ParquetColumnIndex;
 /// `PartitionDecoder` for compatibility with `PageFrameMemoryPool`.
 /// The `column_type` from Java is used for Symbol->Varchar and
 /// Varchar->VarcharSlice overrides; the base type comes from `_pm`.
+///
+/// `source` selects where the column-chunk bytes come from: the mmap'd
+/// parquet file, or per-column buffers fetched from object storage.
 #[allow(clippy::too_many_arguments)]
 pub fn decode_row_group(
     ctx: &mut DecodeContext,
     row_group_bufs: &mut RowGroupBuffers,
-    file_data: &[u8],
+    source: ColumnChunkSource<'_>,
     parquet_meta_reader: &ParquetMetaReader,
     col_pairs: &[(ParquetColumnIndex, ColumnType)],
     row_group_index: usize,
     row_group_lo: usize,
     row_group_hi: usize,
 ) -> ParquetResult<usize> {
+    // Release the varchar-slice reuse pool and scratch vecs on every exit
+    // path, including the error returns below: buffers stranded in the
+    // context after a failed decode are invisible to the Java cache budget.
+    let mut ctx_guard = VarcharSliceBufGuard::new(ctx);
+    let ctx = ctx_guard.ctx();
     let rg_count = parquet_meta_reader.row_group_count();
     if row_group_index >= rg_count as usize {
         return Err(fmt_err!(
@@ -41,6 +408,8 @@ pub fn decode_row_group(
         ));
     }
 
+    source.validate(col_pairs.len())?;
+
     let rg_block = parquet_meta_reader.row_group(row_group_index)?;
     let col_count = parquet_meta_reader.column_count();
 
@@ -48,117 +417,222 @@ pub fn decode_row_group(
 
     let mut decoded = 0usize;
     for (dest_col_idx, &(column_idx, to_column_type)) in col_pairs.iter().enumerate() {
-        let column_idx = column_idx as usize;
-        if column_idx >= col_count as usize {
-            return Err(fmt_err!(
-                InvalidType,
-                "column index {} out of range [0,{})",
-                column_idx,
-                col_count
-            ));
-        }
-
-        let col_desc = parquet_meta_reader.column_descriptor(column_idx)?;
-        let col_type_code = col_desc.col_type;
-        let mut column_type = ColumnType::new_raw(col_type_code)
-            .ok_or_else(|| fmt_err!(InvalidType, "unknown column type code: {}", col_type_code))?;
-
-        // Apply the same Symbol->Varchar and Varchar->VarcharSlice overrides
-        // as ParquetDecoder::decode_row_group().
-        if column_type.tag() == ColumnTypeTag::Symbol
-            && (to_column_type.tag() == ColumnTypeTag::Varchar
-                || to_column_type.tag() == ColumnTypeTag::VarcharSlice)
-        {
-            column_type = to_column_type;
-        }
-        if column_type.tag() == ColumnTypeTag::Varchar
-            && to_column_type.tag() == ColumnTypeTag::VarcharSlice
-        {
-            column_type = to_column_type;
-        }
-
-        let flags = ColumnFlags(col_desc.flags);
-        let field_rep = flags
-            .repetition()
-            .unwrap_or(crate::parquet_metadata::types::FieldRepetition::Optional);
-        let repetition: Repetition = field_rep.into();
-
-        let column_name = parquet_meta_reader
-            .column_name(column_idx)
-            .unwrap_or("<unknown>");
-
-        let format = if flags.is_local_key_global() {
-            Some(QdbMetaColFormat::LocalKeyIsGlobal)
-        } else {
-            None
-        };
-        let ascii = if flags.is_ascii() { Some(true) } else { None };
+        let prepared = prepare_column(
+            parquet_meta_reader,
+            &rg_block,
+            column_idx as usize,
+            to_column_type,
+            col_count,
+        )?;
 
         let column_chunk_bufs = &mut row_group_bufs.column_bufs[dest_col_idx];
-        let col_info = QdbMetaCol { column_type, column_top: 0, format, ascii };
-
-        let chunk = rg_block.column_chunk(column_idx)?;
-        let stat_flags = StatFlags(chunk.stat_flags);
-        if stat_flags.has_null_count() && chunk.null_count == chunk.num_values {
+        if prepared.is_all_null {
             column_chunk_bufs.reset();
             decoded = row_group_hi.saturating_sub(row_group_lo);
             continue;
         }
-        let col_start = chunk.byte_range_start as usize;
-        let col_len = chunk.total_compressed as usize;
-        let compression = chunk
-            .codec()
-            .map_err(|e| fmt_err!(InvalidType, "invalid codec: {}", e))?;
-        let compression: parquet2::compression::Compression = compression.into();
-        let num_values = i64::try_from(chunk.num_values).map_err(|_| {
-            fmt_err!(
-                InvalidType,
-                "num_values {} out of i64 range",
-                chunk.num_values
-            )
-        })?;
 
-        let descriptor = reconstruct_descriptor(
-            col_desc.physical_type,
-            col_desc.fixed_byte_len,
-            col_desc.max_rep_level,
-            col_desc.max_def_level,
-            column_name,
-            repetition,
+        let chunk_data = source.chunk_data(
+            dest_col_idx,
+            column_idx as usize,
+            prepared.col_start,
+            prepared.col_len,
+        )?;
+        let has_def_levels = prepared.descriptor.max_def_level > 0;
+        let records_top_rows = decode_records_top_rows(
+            prepared.original_column_type,
+            prepared.col_info.column_type,
+            &prepared.descriptor,
         );
-
-        match decode_column_chunk_with_params(
+        decoded = decode_column_chunk_with_params(
             ctx,
             column_chunk_bufs,
-            file_data,
-            col_start,
-            col_len,
-            compression,
-            descriptor,
-            num_values,
-            col_info,
+            chunk_data,
+            prepared.compression,
+            prepared.descriptor,
+            prepared.num_values,
+            prepared.col_info,
             row_group_lo,
             row_group_hi,
-            column_name,
+            prepared.column_name,
             row_group_index,
-        ) {
-            Ok(count) => decoded = count,
-            Err(err) => return Err(err),
+            true,
+            records_top_rows,
+        )?;
+
+        if !records_top_rows
+            && takes_counted_column_top(
+                prepared.original_column_type,
+                prepared.col_info.column_type,
+                has_def_levels,
+            )
+        {
+            let leading_nulls = window_leading_nulls(prepared.col_top, row_group_lo, row_group_hi);
+            column_chunk_bufs.add_top_rows(0, leading_nulls)?;
         }
+        post_convert(
+            prepared.original_column_type,
+            to_column_type,
+            column_chunk_bufs,
+        )?;
     }
 
     Ok(decoded)
 }
 
+/// Decode a contiguous run of whole row groups [row_group_lo_idx, row_group_hi_idx]
+/// (both inclusive) into one set of column buffers, as if they were a single row group.
+///
+/// The chunk `source` must be [`ColumnChunkSource::File`]. The `Buffers` layout carries
+/// one `[addr, size]` pair per column with no row-group dimension (see `chunk_slice`), so
+/// it cannot express more than one row group's chunks; it is rejected up front rather than
+/// silently re-decoding the first group's buffer for every group in the range.
+///
+/// Used by the O3 parquet merge when a timestamp value straddles row-group boundaries:
+/// the tied groups must be decoded and deduplicated together so a dedup key at the shared
+/// timestamp is compared against every existing copy, regardless of which row group holds
+/// it. Each column resets its buffer on the first group of the run and appends the rest;
+/// the var-size sinks write absolute data_vec offsets, so appended chunks stay consistent
+/// without offset fixup. The all-null-chunk fast path is intentionally NOT taken here so
+/// that every group contributes its full row count to the concatenation. The column-top rows
+/// of a no-in-band-sentinel source sit at their rows of the concatenation, each group's from
+/// its own offset: an earlier group that an O3 merge rewrote holds values where a later group
+/// still holds its top, so the tops of a run are not one leading block in general.
+/// post_convert stamps the target NULL sentinel over them, and the result equals the
+/// per-group decode_row_group results laid end to end.
+pub fn decode_row_group_range(
+    ctx: &mut DecodeContext,
+    row_group_bufs: &mut RowGroupBuffers,
+    source: ColumnChunkSource<'_>,
+    parquet_meta_reader: &ParquetMetaReader,
+    col_pairs: &[(ParquetColumnIndex, ColumnType)],
+    row_group_lo_idx: usize,
+    row_group_hi_idx: usize,
+) -> ParquetResult<usize> {
+    // Buffers has one [addr,size] pair per column and no row-group dimension,
+    // so a multi-row-group range would silently re-decode one group's buffer.
+    // Range decode is the local-mmap (File) path only.
+    if matches!(source, ColumnChunkSource::Buffers(_)) {
+        return Err(fmt_err!(
+            InvalidType,
+            "decode_row_group_range requires a File source; Buffers has no row-group dimension"
+        ));
+    }
+
+    source.validate(col_pairs.len())?;
+
+    let rg_count = parquet_meta_reader.row_group_count() as usize;
+    if row_group_hi_idx >= rg_count {
+        return Err(fmt_err!(
+            InvalidType,
+            "row group index {} out of range [0,{})",
+            row_group_hi_idx,
+            rg_count
+        ));
+    }
+    if row_group_lo_idx > row_group_hi_idx {
+        return Err(fmt_err!(
+            InvalidType,
+            "row group range [{},{}] is empty",
+            row_group_lo_idx,
+            row_group_hi_idx
+        ));
+    }
+
+    let col_count = parquet_meta_reader.column_count();
+    row_group_bufs.ensure_n_columns(col_pairs.len())?;
+
+    let mut total = 0usize;
+    for (dest_col_idx, &(column_idx, to_column_type)) in col_pairs.iter().enumerate() {
+        // Column type, name and descriptor are invariant across the row groups in
+        // the range, so build them once per column rather than once per row group.
+        let meta = prepare_column_meta(
+            parquet_meta_reader,
+            column_idx as usize,
+            to_column_type,
+            col_count,
+        )?;
+        let column_chunk_bufs = &mut row_group_bufs.column_bufs[dest_col_idx];
+        let mut col_decoded = 0usize;
+        // The column-top rows of a no-in-band-sentinel source (Boolean/Byte/Short/Char) sit
+        // at their own rows of each group, which the concatenation shifts by the rows of the
+        // groups before it. The decode of a chunk with definition levels records them as it
+        // reads them; a chunk without (a 9.4.x Required column) leads with them.
+        let records_top_rows = decode_records_top_rows(
+            meta.original_column_type,
+            meta.col_info.column_type,
+            &meta.descriptor,
+        );
+        let takes_counted_top = !records_top_rows
+            && takes_counted_column_top(
+                meta.original_column_type,
+                meta.col_info.column_type,
+                meta.descriptor.max_def_level > 0,
+            );
+        for rg in row_group_lo_idx..=row_group_hi_idx {
+            let rg_block = parquet_meta_reader.row_group(rg)?;
+            let chunk = prepare_chunk(&rg_block, column_idx as usize)?;
+
+            let chunk_data = source.chunk_data(
+                dest_col_idx,
+                column_idx as usize,
+                chunk.col_start,
+                chunk.col_len,
+            )?;
+
+            let chunk_decoded = decode_column_chunk_with_params(
+                ctx,
+                column_chunk_bufs,
+                chunk_data,
+                chunk.compression,
+                meta.descriptor.clone(),
+                chunk.num_values,
+                chunk.col_info(meta.col_info),
+                0,
+                chunk.num_values as usize,
+                meta.column_name,
+                rg,
+                rg == row_group_lo_idx,
+                records_top_rows,
+            )?;
+            if takes_counted_top {
+                let leading_nulls = window_leading_nulls(chunk.col_top, 0, chunk_decoded);
+                column_chunk_bufs.add_top_rows(col_decoded, col_decoded + leading_nulls)?;
+            }
+            col_decoded += chunk_decoded;
+        }
+
+        // decode_column_chunk_with_params emits the source physical width for every
+        // DecodeAs::Source conversion (e.g. INT->LONG stays i32 here, decimal narrowing
+        // keeps the source width, DATE<->TIMESTAMP stays unscaled); finish the conversion
+        // in place exactly as decode_row_group does, so the O3 merge sees target-typed
+        // buffers rather than raw source bytes. The column-top rows collected above stamp
+        // the target NULL sentinel for a no-in-band-sentinel source, and reach Java for
+        // fixed->var conversions.
+        post_convert(meta.original_column_type, to_column_type, column_chunk_bufs)?;
+
+        if dest_col_idx > 0 && total != col_decoded {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "column chunk size {col_decoded} does not match previous size {total}",
+            ));
+        }
+        total = col_decoded;
+    }
+
+    Ok(total)
+}
+
 /// Decode a row group with row-level filtering using `_pm` metadata.
 ///
 /// When `FILL_NULLS` is true, unfiltered rows are filled with nulls.
-/// When false, unfiltered rows are skipped.
+/// When false, unfiltered rows are skipped. `source` selects the
+/// column-chunk byte source, same as [`decode_row_group`].
 #[allow(clippy::too_many_arguments)]
 pub fn decode_row_group_filtered<const FILL_NULLS: bool>(
     ctx: &mut DecodeContext,
     row_group_bufs: &mut RowGroupBuffers,
-    file_data: &[u8],
+    source: ColumnChunkSource<'_>,
     parquet_meta_reader: &ParquetMetaReader,
     column_offset: usize,
     col_pairs: &[(ParquetColumnIndex, ColumnType)],
@@ -167,6 +641,13 @@ pub fn decode_row_group_filtered<const FILL_NULLS: bool>(
     row_group_hi: usize,
     filtered_rows: &[i64],
 ) -> ParquetResult<usize> {
+    source.validate(col_pairs.len())?;
+
+    // Release the varchar-slice reuse pool and scratch vecs on every exit
+    // path, including the error returns below: buffers stranded in the
+    // context after a failed decode are invisible to the Java cache budget.
+    let mut ctx_guard = VarcharSliceBufGuard::new(ctx);
+    let ctx = ctx_guard.ctx();
     let rg_block = parquet_meta_reader.row_group(row_group_index)?;
     let col_count = parquet_meta_reader.column_count();
 
@@ -174,54 +655,16 @@ pub fn decode_row_group_filtered<const FILL_NULLS: bool>(
 
     let mut decoded = 0usize;
     for (dest_col_idx, &(column_idx, to_column_type)) in col_pairs.iter().enumerate() {
-        let column_idx = column_idx as usize;
-        if column_idx >= col_count as usize {
-            return Err(fmt_err!(
-                InvalidType,
-                "column index {} out of range [0,{})",
-                column_idx,
-                col_count
-            ));
-        }
+        let prepared = prepare_column(
+            parquet_meta_reader,
+            &rg_block,
+            column_idx as usize,
+            to_column_type,
+            col_count,
+        )?;
 
-        let col_desc = parquet_meta_reader.column_descriptor(column_idx)?;
-        let col_type_code = col_desc.col_type;
-        let mut column_type = ColumnType::new_raw(col_type_code)
-            .ok_or_else(|| fmt_err!(InvalidType, "unknown column type code: {}", col_type_code))?;
-
-        if column_type.tag() == ColumnTypeTag::Symbol
-            && (to_column_type.tag() == ColumnTypeTag::Varchar
-                || to_column_type.tag() == ColumnTypeTag::VarcharSlice)
-        {
-            column_type = to_column_type;
-        }
-        if column_type.tag() == ColumnTypeTag::Varchar
-            && to_column_type.tag() == ColumnTypeTag::VarcharSlice
-        {
-            column_type = to_column_type;
-        }
-
-        let flags = ColumnFlags(col_desc.flags);
-        let field_rep = flags
-            .repetition()
-            .unwrap_or(crate::parquet_metadata::types::FieldRepetition::Optional);
-        let repetition: Repetition = field_rep.into();
-        let column_name = parquet_meta_reader
-            .column_name(column_idx)
-            .unwrap_or("<unknown>");
-        let format = if flags.is_local_key_global() {
-            Some(QdbMetaColFormat::LocalKeyIsGlobal)
-        } else {
-            None
-        };
-        let ascii = if flags.is_ascii() { Some(true) } else { None };
-
-        let chunk = rg_block.column_chunk(column_idx)?;
-        let buf_idx = column_offset + dest_col_idx;
-        let column_chunk_bufs = &mut row_group_bufs.column_bufs[buf_idx];
-        let col_info = QdbMetaCol { column_type, column_top: 0, format, ascii };
-        let stat_flags = StatFlags(chunk.stat_flags);
-        if stat_flags.has_null_count() && chunk.null_count == chunk.num_values {
+        let column_chunk_bufs = &mut row_group_bufs.column_bufs[column_offset + dest_col_idx];
+        if prepared.is_all_null {
             column_chunk_bufs.reset();
             decoded = if FILL_NULLS {
                 row_group_hi.saturating_sub(row_group_lo)
@@ -230,51 +673,84 @@ pub fn decode_row_group_filtered<const FILL_NULLS: bool>(
             };
             continue;
         }
-        let col_start = chunk.byte_range_start as usize;
-        let col_len = chunk.total_compressed as usize;
-        let compression: parquet2::compression::Compression = chunk
-            .codec()
-            .map_err(|e| fmt_err!(InvalidType, "invalid codec: {}", e))?
-            .into();
-        let num_values = i64::try_from(chunk.num_values).map_err(|_| {
-            fmt_err!(
-                InvalidType,
-                "num_values {} out of i64 range",
-                chunk.num_values
-            )
-        })?;
 
-        let descriptor = reconstruct_descriptor(
-            col_desc.physical_type,
-            col_desc.fixed_byte_len,
-            col_desc.max_rep_level,
-            col_desc.max_def_level,
-            column_name,
-            repetition,
+        let chunk_data = source.chunk_data(
+            dest_col_idx,
+            column_idx as usize,
+            prepared.col_start,
+            prepared.col_len,
+        )?;
+        let has_def_levels = prepared.descriptor.max_def_level > 0;
+        let records_top_rows = decode_records_top_rows(
+            prepared.original_column_type,
+            prepared.col_info.column_type,
+            &prepared.descriptor,
         );
-
-        match decode_column_chunk_filtered_with_params::<FILL_NULLS>(
+        decoded = decode_column_chunk_filtered_with_params::<FILL_NULLS>(
             ctx,
             column_chunk_bufs,
-            file_data,
-            col_start,
-            col_len,
-            compression,
-            descriptor,
-            num_values,
-            col_info,
+            chunk_data,
+            prepared.compression,
+            prepared.descriptor,
+            prepared.num_values,
+            prepared.col_info,
             row_group_lo,
             row_group_hi,
             filtered_rows,
-            column_name,
+            prepared.column_name,
             row_group_index,
-        ) {
-            Ok(count) => decoded = count,
-            Err(err) => return Err(err),
+            records_top_rows,
+        )?;
+
+        if !records_top_rows
+            && takes_counted_column_top(
+                prepared.original_column_type,
+                prepared.col_info.column_type,
+                has_def_levels,
+            )
+        {
+            // Column-top rows fall at the window start. FILL_NULLS keeps every window row, so
+            // the leading-null count is the window column top directly; the compacting
+            // (FILL_NULLS = false) path emits only matched rows, so count just the matched rows
+            // whose window-relative index lands inside the column top. Mirrors the canonical
+            // ParquetDecoder::decode_row_group_filtered in row_groups.rs.
+            let window_column_top =
+                window_leading_nulls(prepared.col_top, row_group_lo, row_group_hi);
+            let leading_nulls = if FILL_NULLS {
+                window_column_top
+            } else {
+                filtered_rows.partition_point(|&r| (r as usize) < window_column_top)
+            };
+            column_chunk_bufs.add_top_rows(0, leading_nulls)?;
         }
+        post_convert(
+            prepared.original_column_type,
+            to_column_type,
+            column_chunk_bufs,
+        )?;
     }
 
     Ok(decoded)
+}
+
+/// Borrow the column-chunk byte slice at position `dest_col_idx` from the
+/// flat `[addr0, size0, addr1, size1, ...]` chunk descriptor array.
+fn chunk_slice<'a>(
+    chunks: &[u64],
+    dest_col_idx: usize,
+    parquet_column_idx: usize,
+) -> ParquetResult<&'a [u8]> {
+    let addr = chunks[2 * dest_col_idx] as *const u8;
+    let len = chunks[2 * dest_col_idx + 1] as usize;
+    if addr.is_null() || len == 0 {
+        return Err(fmt_err!(
+            InvalidType,
+            "chunk buffer null or empty for parquet column {} (slot {})",
+            parquet_column_idx,
+            dest_col_idx
+        ));
+    }
+    Ok(unsafe { std::slice::from_raw_parts(addr, len) })
 }
 
 /// Find the row group containing the given timestamp using `_pm` metadata.
@@ -595,6 +1071,96 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    fn decode_invalid_sidecar_column_type() -> ParquetResult<()> {
+        for code in [-1, 0, 255] {
+            let mut writer = ParquetMetaWriter::new();
+            writer.add_column("x", 0, code, ColumnFlags::new(), 0, PHYS_INT64, 0, 0);
+            let mut rg = RowGroupBlockBuilder::new(1);
+            rg.set_num_rows(1);
+            let mut chunk = ColumnChunkRaw::zeroed();
+            chunk.num_values = 1;
+            rg.set_column_chunk(0, chunk)?;
+            writer.add_row_group(rg);
+            let (pm_bytes, file_size) = writer.finish()?;
+            let reader = ParquetMetaReader::from_file_size(&pm_bytes, file_size)?;
+            let tas = crate::allocator::TestAllocatorState::new();
+            let mut ctx = DecodeContext::new(std::ptr::null(), 0);
+            let mut bufs = RowGroupBuffers::new(tas.allocator());
+            let col_pairs = [(0, ColumnType::new(ColumnTypeTag::Long, 0))];
+            // Type validation must precede accessing page bytes on both mmap and
+            // buffered (remote) reads, including filtered and multi-group reads.
+            for is_buffered in [false, true] {
+                let source = || {
+                    if is_buffered {
+                        ColumnChunkSource::Buffers(&[0, 0])
+                    } else {
+                        ColumnChunkSource::File(&[0])
+                    }
+                };
+                let err =
+                    decode_row_group(&mut ctx, &mut bufs, source(), &reader, &col_pairs, 0, 0, 1)
+                        .unwrap_err();
+                assert!(
+                    err.to_string().contains("column type")
+                        || err.to_string().contains("column tag"),
+                    "{err}"
+                );
+                let err = decode_row_group_filtered::<false>(
+                    &mut ctx,
+                    &mut bufs,
+                    source(),
+                    &reader,
+                    0,
+                    &col_pairs,
+                    0,
+                    0,
+                    1,
+                    &[0],
+                )
+                .unwrap_err();
+                assert!(
+                    err.to_string().contains("column type")
+                        || err.to_string().contains("column tag"),
+                    "{err}"
+                );
+                let err = decode_row_group_filtered::<true>(
+                    &mut ctx,
+                    &mut bufs,
+                    source(),
+                    &reader,
+                    0,
+                    &col_pairs,
+                    0,
+                    0,
+                    1,
+                    &[0],
+                )
+                .unwrap_err();
+                assert!(
+                    err.to_string().contains("column type")
+                        || err.to_string().contains("column tag"),
+                    "{err}"
+                );
+            }
+            let err = decode_row_group_range(
+                &mut ctx,
+                &mut bufs,
+                ColumnChunkSource::File(&[0]),
+                &reader,
+                &col_pairs,
+                0,
+                0,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("column type") || err.to_string().contains("column tag"),
+                "{err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn decode_single_timestamp_column() -> ParquetResult<()> {
         let (parquet_data, parquet_meta_bytes, parquet_meta_file_size) =
             build_matched_parquet_meta(10)?;
@@ -611,7 +1177,7 @@ mod tests {
         let decoded = decode_row_group(
             &mut ctx,
             &mut bufs,
-            &parquet_data,
+            ColumnChunkSource::File(&parquet_data),
             &reader,
             &col_pairs,
             0,
@@ -647,7 +1213,7 @@ mod tests {
         let err = decode_row_group(
             &mut ctx,
             &mut bufs,
-            &parquet_data,
+            ColumnChunkSource::File(&parquet_data),
             &reader,
             &col_pairs,
             5,
@@ -679,7 +1245,7 @@ mod tests {
         let err = decode_row_group(
             &mut ctx,
             &mut bufs,
-            &parquet_data,
+            ColumnChunkSource::File(&parquet_data),
             &reader,
             &col_pairs,
             0,
@@ -691,6 +1257,98 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("column index 99 out of range"));
+        Ok(())
+    }
+
+    #[test]
+    fn decode_row_group_error_releases_varchar_slice_bufs() -> ParquetResult<()> {
+        let (parquet_data, parquet_meta_bytes, parquet_meta_file_size) =
+            build_matched_parquet_meta(10)?;
+        let reader =
+            ParquetMetaReader::from_file_size(&parquet_meta_bytes, parquet_meta_file_size)?;
+
+        let tas = crate::allocator::TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let mut ctx = DecodeContext::new(parquet_data.as_ptr(), parquet_data.len() as u64);
+        let mut bufs = RowGroupBuffers::new(allocator);
+
+        // Simulate buffers parked or staged by an in-flight decode.
+        ctx.varchar_slice_buf_pool.park(vec![0u8; 4096]);
+        ctx.varchar_slice_page_bufs_scratch.push(vec![0u8; 1024]);
+        ctx.varchar_slice_dict_bufs_scratch.push(vec![0u8; 1024]);
+
+        // Column 99 doesn't exist, so the decode fails.
+        let col_pairs = [(99i32, ColumnType::new(ColumnTypeTag::Timestamp, 0))];
+        let res = decode_row_group(
+            &mut ctx,
+            &mut bufs,
+            ColumnChunkSource::File(&parquet_data),
+            &reader,
+            &col_pairs,
+            0,
+            0,
+            10,
+        );
+        assert!(res.is_err());
+        assert!(
+            ctx.varchar_slice_buf_pool.is_empty(),
+            "a failed row-group decode must release the varchar-slice reuse pool"
+        );
+        assert!(
+            ctx.varchar_slice_page_bufs_scratch.is_empty(),
+            "a failed row-group decode must release the page-buffer scratch"
+        );
+        assert!(
+            ctx.varchar_slice_dict_bufs_scratch.is_empty(),
+            "a failed row-group decode must release the dict-buffer scratch"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_row_group_filtered_error_releases_varchar_slice_bufs() -> ParquetResult<()> {
+        let (parquet_data, parquet_meta_bytes, parquet_meta_file_size) =
+            build_matched_parquet_meta(10)?;
+        let reader =
+            ParquetMetaReader::from_file_size(&parquet_meta_bytes, parquet_meta_file_size)?;
+
+        let tas = crate::allocator::TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let mut ctx = DecodeContext::new(parquet_data.as_ptr(), parquet_data.len() as u64);
+        let mut bufs = RowGroupBuffers::new(allocator);
+
+        // Simulate buffers parked or staged by an in-flight decode.
+        ctx.varchar_slice_buf_pool.park(vec![0u8; 4096]);
+        ctx.varchar_slice_page_bufs_scratch.push(vec![0u8; 1024]);
+        ctx.varchar_slice_dict_bufs_scratch.push(vec![0u8; 1024]);
+
+        // Column 99 doesn't exist, so the decode fails.
+        let col_pairs = [(99i32, ColumnType::new(ColumnTypeTag::Timestamp, 0))];
+        let res = decode_row_group_filtered::<false>(
+            &mut ctx,
+            &mut bufs,
+            ColumnChunkSource::File(&parquet_data),
+            &reader,
+            0,
+            &col_pairs,
+            0,
+            0,
+            10,
+            &[0, 1],
+        );
+        assert!(res.is_err());
+        assert!(
+            ctx.varchar_slice_buf_pool.is_empty(),
+            "a failed filtered decode must release the varchar-slice reuse pool"
+        );
+        assert!(
+            ctx.varchar_slice_page_bufs_scratch.is_empty(),
+            "a failed filtered decode must release the page-buffer scratch"
+        );
+        assert!(
+            ctx.varchar_slice_dict_bufs_scratch.is_empty(),
+            "a failed filtered decode must release the dict-buffer scratch"
+        );
         Ok(())
     }
 
@@ -710,7 +1368,7 @@ mod tests {
         decode_row_group(
             &mut ctx,
             &mut bufs,
-            &parquet_data,
+            ColumnChunkSource::File(&parquet_data),
             &reader,
             &col_pairs,
             0,
@@ -750,7 +1408,7 @@ mod tests {
         let decoded = decode_row_group_filtered::<false>(
             &mut ctx,
             &mut bufs,
-            &parquet_data,
+            ColumnChunkSource::File(&parquet_data),
             &reader,
             0,
             &col_pairs,
@@ -779,7 +1437,7 @@ mod tests {
     fn build_matched_parquet_meta(row_count: usize) -> ParquetResult<(Vec<u8>, Vec<u8>, u64)> {
         use crate::parquet::qdb_metadata::QdbMeta;
         use crate::parquet::tests::ColumnTypeTagExt;
-        use crate::parquet_metadata::convert::convert_from_parquet;
+        use crate::parquet_metadata::convert::{convert_from_parquet, NoBloomFilterSource};
         use crate::parquet_write::file::ParquetWriter;
         use crate::parquet_write::schema::{Column, ParquetEncodingConfig, Partition};
         use parquet2::compression::CompressionOptions;
@@ -804,8 +1462,10 @@ mod tests {
             column_top: 0,
             designated_timestamp: true,
             not_null_hint: true,
+            strided_timestamp_16: false,
             designated_timestamp_ascending: true,
             parquet_encoding_config: ParquetEncodingConfig::from_raw(0),
+            dense_symbol_dictionary: false,
         };
 
         let partition = Partition { table: "test".to_string(), columns: vec![col] };
@@ -831,9 +1491,866 @@ mod tests {
             })
             .map(|j| QdbMeta::deserialize(j).unwrap());
 
-        let (parquet_meta_bytes, parquet_meta_file_size) =
-            convert_from_parquet(&metadata, qdb_meta.as_ref(), 0, 0, None)?;
+        let (parquet_meta_bytes, parquet_meta_file_size) = convert_from_parquet(
+            &metadata,
+            qdb_meta.as_ref(),
+            0,
+            0,
+            &NoBloomFilterSource,
+            None,
+        )?;
 
         Ok((parquet_buf, parquet_meta_bytes, parquet_meta_file_size))
+    }
+
+    /// Build a parquet + `_pm` with a designated timestamp column ("ts", index 0)
+    /// and an INT value column ("v", index 1) written across `row_group_size`-sized
+    /// row groups, so a range decode can span more than one group. `values` is the
+    /// raw i32 content of "v".
+    fn build_int_col_parquet_meta(
+        values: &[i32],
+        row_group_size: usize,
+    ) -> ParquetResult<(Vec<u8>, Vec<u8>, u64)> {
+        use crate::parquet::qdb_metadata::QdbMeta;
+        use crate::parquet::tests::ColumnTypeTagExt;
+        use crate::parquet_metadata::convert::{convert_from_parquet, NoBloomFilterSource};
+        use crate::parquet_write::file::ParquetWriter;
+        use crate::parquet_write::schema::{Column, ParquetEncodingConfig, Partition};
+        use parquet2::compression::CompressionOptions;
+        use parquet2::read::read_metadata_with_size;
+        use parquet2::write::Version;
+        use std::io::Cursor;
+
+        let row_count = values.len();
+        let ts_values: Vec<i64> = (0..row_count as i64).collect();
+        let ts_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(ts_values.as_ptr() as *const u8, ts_values.len() * 8)
+        };
+        let ts_static: &'static [u8] = Box::leak(ts_bytes.to_vec().into_boxed_slice());
+        let int_bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * 4) };
+        let int_static: &'static [u8] = Box::leak(int_bytes.to_vec().into_boxed_slice());
+
+        let ts_col = Column {
+            name: "ts",
+            data_type: ColumnTypeTag::Timestamp.into_type(),
+            id: 0,
+            row_count,
+            primary_data: ts_static,
+            secondary_data: &[],
+            symbol_offsets: &[],
+            column_top: 0,
+            designated_timestamp: true,
+            not_null_hint: true,
+            strided_timestamp_16: false,
+            designated_timestamp_ascending: true,
+            parquet_encoding_config: ParquetEncodingConfig::from_raw(0),
+            dense_symbol_dictionary: false,
+        };
+        let int_col = Column {
+            name: "v",
+            data_type: ColumnTypeTag::Int.into_type(),
+            id: 1,
+            row_count,
+            primary_data: int_static,
+            secondary_data: &[],
+            symbol_offsets: &[],
+            column_top: 0,
+            designated_timestamp: false,
+            not_null_hint: false,
+            strided_timestamp_16: false,
+            designated_timestamp_ascending: false,
+            parquet_encoding_config: ParquetEncodingConfig::from_raw(0),
+            dense_symbol_dictionary: false,
+        };
+
+        let partition = Partition {
+            table: "test".to_string(),
+            columns: vec![ts_col, int_col],
+        };
+
+        let mut parquet_buf = Vec::new();
+        ParquetWriter::new(&mut parquet_buf)
+            .with_statistics(true)
+            .with_compression(CompressionOptions::Uncompressed)
+            .with_version(Version::V1)
+            .with_row_group_size(Some(row_group_size))
+            .finish(partition)
+            .unwrap();
+
+        let mut cursor = Cursor::new(&parquet_buf);
+        let metadata = read_metadata_with_size(&mut cursor, parquet_buf.len() as u64).unwrap();
+        let qdb_meta = metadata
+            .key_value_metadata
+            .as_ref()
+            .and_then(|kvs| {
+                kvs.iter()
+                    .find(|kv| kv.key == "questdb")
+                    .and_then(|kv| kv.value.as_deref())
+            })
+            .map(|j| QdbMeta::deserialize(j).unwrap());
+
+        let (parquet_meta_bytes, parquet_meta_file_size) = convert_from_parquet(
+            &metadata,
+            qdb_meta.as_ref(),
+            0,
+            0,
+            &NoBloomFilterSource,
+            None,
+        )?;
+
+        Ok((parquet_buf, parquet_meta_bytes, parquet_meta_file_size))
+    }
+
+    /// Slice the parquet file into one owned byte vector per requested column,
+    /// using the chunks' byte_range_start/total_compressed recorded in `_pm`.
+    /// Returns the owned buffers (kept alive by the caller) and a flat
+    /// `[addr, size, addr, size, ...]` chunks array referencing them.
+    fn slice_chunks_from_parquet(
+        parquet_data: &[u8],
+        reader: &ParquetMetaReader,
+        row_group_index: usize,
+        col_pairs: &[(ParquetColumnIndex, ColumnType)],
+    ) -> ParquetResult<(Vec<Vec<u8>>, Vec<u64>)> {
+        let rg = reader.row_group(row_group_index)?;
+        let mut bufs = Vec::with_capacity(col_pairs.len());
+        let mut chunks = Vec::with_capacity(2 * col_pairs.len());
+        for &(col_idx, _) in col_pairs {
+            let chunk = rg.column_chunk(col_idx as usize)?;
+            let start = chunk.byte_range_start as usize;
+            let len = chunk.total_compressed as usize;
+            let owned = parquet_data[start..start + len].to_vec();
+            chunks.push(owned.as_ptr() as u64);
+            chunks.push(len as u64);
+            bufs.push(owned);
+        }
+        Ok((bufs, chunks))
+    }
+
+    #[test]
+    fn decode_row_group_buffers_matches_file() -> ParquetResult<()> {
+        let (parquet_data, pm_bytes, parquet_meta_file_size) = build_matched_parquet_meta(50)?;
+        let reader = ParquetMetaReader::from_file_size(&pm_bytes, parquet_meta_file_size)?;
+
+        let tas = crate::allocator::TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let col_pairs = [(0i32, ColumnType::new(ColumnTypeTag::Timestamp, 0))];
+
+        let mut ref_ctx = DecodeContext::new(parquet_data.as_ptr(), parquet_data.len() as u64);
+        let mut ref_bufs = RowGroupBuffers::new(allocator.clone());
+        let ref_decoded = decode_row_group(
+            &mut ref_ctx,
+            &mut ref_bufs,
+            ColumnChunkSource::File(&parquet_data),
+            &reader,
+            &col_pairs,
+            0,
+            0,
+            50,
+        )?;
+
+        let (_owned, chunks) = slice_chunks_from_parquet(&parquet_data, &reader, 0, &col_pairs)?;
+        let mut buf_ctx = DecodeContext::new(std::ptr::null(), 0);
+        let mut buf_bufs = RowGroupBuffers::new(allocator);
+        let buf_decoded = decode_row_group(
+            &mut buf_ctx,
+            &mut buf_bufs,
+            ColumnChunkSource::Buffers(&chunks),
+            &reader,
+            &col_pairs,
+            0,
+            0,
+            50,
+        )?;
+
+        assert_eq!(ref_decoded, buf_decoded);
+        assert_eq!(
+            ref_bufs.column_bufs[0].data_vec,
+            buf_bufs.column_bufs[0].data_vec
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_row_group_filtered_from_buffers_matches_mmap() -> ParquetResult<()> {
+        let (parquet_data, pm_bytes, parquet_meta_file_size) = build_matched_parquet_meta(100)?;
+        let reader = ParquetMetaReader::from_file_size(&pm_bytes, parquet_meta_file_size)?;
+
+        let tas = crate::allocator::TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let col_pairs = [(0i32, ColumnType::new(ColumnTypeTag::Timestamp, 0))];
+        let filtered_rows: Vec<i64> = vec![0, 5, 10, 50, 99];
+
+        let mut ref_ctx = DecodeContext::new(parquet_data.as_ptr(), parquet_data.len() as u64);
+        let mut ref_bufs = RowGroupBuffers::new(allocator.clone());
+        let ref_decoded = decode_row_group_filtered::<false>(
+            &mut ref_ctx,
+            &mut ref_bufs,
+            ColumnChunkSource::File(&parquet_data),
+            &reader,
+            0,
+            &col_pairs,
+            0,
+            0,
+            100,
+            &filtered_rows,
+        )?;
+
+        let (_owned, chunks) = slice_chunks_from_parquet(&parquet_data, &reader, 0, &col_pairs)?;
+        let mut buf_ctx = DecodeContext::new(std::ptr::null(), 0);
+        let mut buf_bufs = RowGroupBuffers::new(allocator);
+        let buf_decoded = decode_row_group_filtered::<false>(
+            &mut buf_ctx,
+            &mut buf_bufs,
+            ColumnChunkSource::Buffers(&chunks),
+            &reader,
+            0,
+            &col_pairs,
+            0,
+            0,
+            100,
+            &filtered_rows,
+        )?;
+
+        assert_eq!(ref_decoded, buf_decoded);
+        assert_eq!(
+            ref_bufs.column_bufs[0].data_vec,
+            buf_bufs.column_bufs[0].data_vec
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_row_group_filtered_fill_nulls_buffers_matches_file() -> ParquetResult<()> {
+        let (parquet_data, pm_bytes, parquet_meta_file_size) = build_matched_parquet_meta(20)?;
+        let reader = ParquetMetaReader::from_file_size(&pm_bytes, parquet_meta_file_size)?;
+
+        let tas = crate::allocator::TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let col_pairs = [(0i32, ColumnType::new(ColumnTypeTag::Timestamp, 0))];
+        let filtered_rows: Vec<i64> = vec![1, 3, 7, 15];
+
+        let mut ref_ctx = DecodeContext::new(parquet_data.as_ptr(), parquet_data.len() as u64);
+        let mut ref_bufs = RowGroupBuffers::new(allocator.clone());
+        let ref_decoded = decode_row_group_filtered::<true>(
+            &mut ref_ctx,
+            &mut ref_bufs,
+            ColumnChunkSource::File(&parquet_data),
+            &reader,
+            0,
+            &col_pairs,
+            0,
+            0,
+            20,
+            &filtered_rows,
+        )?;
+
+        let (_owned, chunks) = slice_chunks_from_parquet(&parquet_data, &reader, 0, &col_pairs)?;
+        let mut buf_ctx = DecodeContext::new(std::ptr::null(), 0);
+        let mut buf_bufs = RowGroupBuffers::new(allocator);
+        let buf_decoded = decode_row_group_filtered::<true>(
+            &mut buf_ctx,
+            &mut buf_bufs,
+            ColumnChunkSource::Buffers(&chunks),
+            &reader,
+            0,
+            &col_pairs,
+            0,
+            0,
+            20,
+            &filtered_rows,
+        )?;
+
+        assert_eq!(ref_decoded, buf_decoded);
+        assert_eq!(
+            ref_bufs.column_bufs[0].data_vec,
+            buf_bufs.column_bufs[0].data_vec
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_row_group_from_buffers_rejects_short_chunks_array() -> ParquetResult<()> {
+        let (_parquet_data, pm_bytes, parquet_meta_file_size) = build_matched_parquet_meta(10)?;
+        let reader = ParquetMetaReader::from_file_size(&pm_bytes, parquet_meta_file_size)?;
+
+        let tas = crate::allocator::TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let col_pairs = [(0i32, ColumnType::new(ColumnTypeTag::Timestamp, 0))];
+        let chunks: Vec<u64> = vec![]; // expected 2, got 0
+
+        let mut ctx = DecodeContext::new(std::ptr::null(), 0);
+        let mut bufs = RowGroupBuffers::new(allocator);
+        let err = decode_row_group(
+            &mut ctx,
+            &mut bufs,
+            ColumnChunkSource::Buffers(&chunks),
+            &reader,
+            &col_pairs,
+            0,
+            0,
+            10,
+        );
+        assert!(err.is_err());
+        let msg = err.unwrap_err().to_string();
+        assert!(
+            msg.contains("chunks slice length 0 does not match expected 2"),
+            "unexpected error: {msg}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_row_group_from_buffers_rejects_null_chunk() -> ParquetResult<()> {
+        let (_parquet_data, pm_bytes, parquet_meta_file_size) = build_matched_parquet_meta(10)?;
+        let reader = ParquetMetaReader::from_file_size(&pm_bytes, parquet_meta_file_size)?;
+
+        let tas = crate::allocator::TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let col_pairs = [(0i32, ColumnType::new(ColumnTypeTag::Timestamp, 0))];
+        // The non-all-null timestamp column has a null/empty buffer pair.
+        let chunks: Vec<u64> = vec![0, 0];
+
+        let mut ctx = DecodeContext::new(std::ptr::null(), 0);
+        let mut bufs = RowGroupBuffers::new(allocator);
+        let err = decode_row_group(
+            &mut ctx,
+            &mut bufs,
+            ColumnChunkSource::Buffers(&chunks),
+            &reader,
+            &col_pairs,
+            0,
+            0,
+            10,
+        );
+        assert!(err.is_err());
+        let msg = err.unwrap_err().to_string();
+        assert!(
+            msg.contains("chunk buffer null or empty"),
+            "unexpected error: {msg}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_row_group_range_rejects_buffers_source() -> ParquetResult<()> {
+        // The range path is local-mmap only: the Buffers layout has no row-group
+        // dimension, so even a well-formed single-group chunks array is rejected
+        // rather than risk silently re-decoding one group's buffer for a range.
+        let (parquet_data, pm_bytes, parquet_meta_file_size) = build_matched_parquet_meta(10)?;
+        let reader = ParquetMetaReader::from_file_size(&pm_bytes, parquet_meta_file_size)?;
+
+        let tas = crate::allocator::TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let col_pairs = [(0i32, ColumnType::new(ColumnTypeTag::Timestamp, 0))];
+
+        let (_owned, chunks) = slice_chunks_from_parquet(&parquet_data, &reader, 0, &col_pairs)?;
+        let mut ctx = DecodeContext::new(std::ptr::null(), 0);
+        let mut bufs = RowGroupBuffers::new(allocator);
+        let err = decode_row_group_range(
+            &mut ctx,
+            &mut bufs,
+            ColumnChunkSource::Buffers(&chunks),
+            &reader,
+            &col_pairs,
+            0,
+            0,
+        );
+        assert!(err.is_err());
+        let msg = err.unwrap_err().to_string();
+        assert!(
+            msg.contains("decode_row_group_range requires a File source"),
+            "unexpected error: {msg}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_row_group_range_finishes_source_conversion() -> ParquetResult<()> {
+        // A lazy ALTER COLUMN TYPE INT->LONG that stays parquet decodes the column at
+        // its source i32 width; plan_decode_conversion classifies it DecodeAs::Source, so
+        // post_convert must widen the buffer to i64 (mapping the i32::MIN null sentinel to
+        // i64::MIN). The O3 merge decodes a run of row groups that share a boundary
+        // timestamp via decode_row_group_range. Regression for that range path skipping
+        // post_convert, which left a half-width i32 buffer that the merge then read as i64
+        // (out-of-bounds / garbled values written to the partition).
+        let values: Vec<i32> = vec![10, 20, 30, i32::MIN, 50, 60];
+        let (parquet_data, pm_bytes, parquet_meta_file_size) =
+            build_int_col_parquet_meta(&values, 3)?; // two row groups of three
+        let reader = ParquetMetaReader::from_file_size(&pm_bytes, parquet_meta_file_size)?;
+        assert_eq!(reader.row_group_count() as usize, 2);
+
+        let tas = crate::allocator::TestAllocatorState::new();
+        let allocator = tas.allocator();
+        // Decode the "v" column (parquet index 1) as LONG across both row groups.
+        let col_pairs = [(1i32, ColumnType::new(ColumnTypeTag::Long, 0))];
+
+        let mut ctx = DecodeContext::new(std::ptr::null(), 0);
+        let mut bufs = RowGroupBuffers::new(allocator);
+        let decoded = decode_row_group_range(
+            &mut ctx,
+            &mut bufs,
+            ColumnChunkSource::File(&parquet_data),
+            &reader,
+            &col_pairs,
+            0,
+            1,
+        )?;
+        assert_eq!(decoded, values.len());
+
+        let data = &bufs.column_bufs[0].data_vec;
+        // Without post_convert the buffer stays i32-width (len == rows*4) and every value
+        // is misread; the fix widens it to i64.
+        assert_eq!(data.len(), values.len() * 8, "expected widened i64 buffer");
+        for (i, &src) in values.iter().enumerate() {
+            let got = i64::from_le_bytes(data[i * 8..(i + 1) * 8].try_into().unwrap());
+            let want = if src == i32::MIN {
+                i64::MIN
+            } else {
+                src as i64
+            };
+            assert_eq!(got, want, "row {i}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn file_chunk_data_overflow_returns_error() {
+        let data = vec![0u8; 64];
+        let source = ColumnChunkSource::File(&data);
+        // col_start + col_len wraps (old unchecked add passes the guard, new checked_add catches it)
+        for (start, len) in [
+            (usize::MAX - 5, 10), // sum wraps to 4 < 64, old guard passes → panic; checked_add → Err
+            (data.len() + 1, 1),  // start alone past end
+            (1, data.len()),      // start + len = 65 > 64
+        ] {
+            let result = source.chunk_data(0, 0, start, len);
+            assert!(
+                result.is_err(),
+                "expected Err for out-of-bounds range start={start} len={len}",
+            );
+        }
+    }
+
+    /// Build a parquet + `_pm` with a designated timestamp ("ts", index 0) and a
+    /// SHORT value column ("v", index 1) carrying a `col_top`-row column top. SHORT
+    /// has no in-band null sentinel, so its only NULLs are the column-top rows,
+    /// written as def-level-0 -- exactly the case the surfaced `column_top` and
+    /// post_convert's leading-null stamping exist for. The first `col_top` rows of
+    /// "v" are absent; the remaining `values` rows hold `values`. `row_group_size`
+    /// splits the column across row groups so a range decode can span the top.
+    fn build_col_top_short_parquet_meta(
+        values: &[i16],
+        col_top: usize,
+        row_group_size: usize,
+    ) -> ParquetResult<(Vec<u8>, Vec<u8>, u64)> {
+        use crate::parquet::qdb_metadata::QdbMeta;
+        use crate::parquet::tests::ColumnTypeTagExt;
+        use crate::parquet_metadata::convert::{convert_from_parquet, NoBloomFilterSource};
+        use crate::parquet_write::file::ParquetWriter;
+        use crate::parquet_write::schema::{Column, ParquetEncodingConfig, Partition};
+        use parquet2::compression::CompressionOptions;
+        use parquet2::read::read_metadata_with_size;
+        use parquet2::write::Version;
+        use std::io::Cursor;
+
+        let row_count = values.len() + col_top;
+        let ts_values: Vec<i64> = (0..row_count as i64).collect();
+        let ts_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(ts_values.as_ptr() as *const u8, ts_values.len() * 8)
+        };
+        let ts_static: &'static [u8] = Box::leak(ts_bytes.to_vec().into_boxed_slice());
+        let short_bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * 2) };
+        let short_static: &'static [u8] = Box::leak(short_bytes.to_vec().into_boxed_slice());
+
+        let ts_col = Column {
+            name: "ts",
+            data_type: ColumnTypeTag::Timestamp.into_type(),
+            id: 0,
+            row_count,
+            primary_data: ts_static,
+            secondary_data: &[],
+            symbol_offsets: &[],
+            column_top: 0,
+            designated_timestamp: true,
+            not_null_hint: true,
+            strided_timestamp_16: false,
+            designated_timestamp_ascending: true,
+            parquet_encoding_config: ParquetEncodingConfig::from_raw(0),
+            dense_symbol_dictionary: false,
+        };
+        let short_col = Column {
+            name: "v",
+            data_type: ColumnTypeTag::Short.into_type(),
+            id: 1,
+            row_count,
+            primary_data: short_static,
+            secondary_data: &[],
+            symbol_offsets: &[],
+            column_top: col_top,
+            designated_timestamp: false,
+            not_null_hint: false,
+            strided_timestamp_16: false,
+            designated_timestamp_ascending: false,
+            parquet_encoding_config: ParquetEncodingConfig::from_raw(0),
+            dense_symbol_dictionary: false,
+        };
+
+        let partition = Partition {
+            table: "test".to_string(),
+            columns: vec![ts_col, short_col],
+        };
+
+        let mut parquet_buf = Vec::new();
+        ParquetWriter::new(&mut parquet_buf)
+            .with_statistics(true)
+            .with_compression(CompressionOptions::Uncompressed)
+            .with_version(Version::V1)
+            .with_row_group_size(Some(row_group_size))
+            .finish(partition)
+            .unwrap();
+
+        let mut cursor = Cursor::new(&parquet_buf);
+        let metadata = read_metadata_with_size(&mut cursor, parquet_buf.len() as u64).unwrap();
+        let qdb_meta = metadata
+            .key_value_metadata
+            .as_ref()
+            .and_then(|kvs| {
+                kvs.iter()
+                    .find(|kv| kv.key == "questdb")
+                    .and_then(|kv| kv.value.as_deref())
+            })
+            .map(|j| QdbMeta::deserialize(j).unwrap());
+
+        let (parquet_meta_bytes, parquet_meta_file_size) = convert_from_parquet(
+            &metadata,
+            qdb_meta.as_ref(),
+            0,
+            0,
+            &NoBloomFilterSource,
+            None,
+        )?;
+
+        Ok((parquet_buf, parquet_meta_bytes, parquet_meta_file_size))
+    }
+
+    #[test]
+    fn decode_filtered_skip_surfaces_matched_column_top_only() -> ParquetResult<()> {
+        // C1 regression. decode_row_group_filtered::<false> (FilterSkip) compacts to
+        // only the matched rows, so the leading-NULL count it surfaces must be the
+        // matched rows that fall inside the column top
+        // (filtered_rows.partition_point(< window_column_top)), NOT the whole window
+        // column top. post_convert / Java stamp exactly this many leading NULLs over the
+        // compacted buffer, so the buggy full-window count NULLs real matched data rows.
+        // "v" is a no-in-band-sentinel SHORT with a 3-row column top, then [100,200,300,400].
+        let values: [i16; 4] = [100, 200, 300, 400];
+        let (parquet_data, pm_bytes, pm_size) = build_col_top_short_parquet_meta(&values, 3, 7)?;
+        let reader = ParquetMetaReader::from_file_size(&pm_bytes, pm_size)?;
+        assert_eq!(reader.row_group_count() as usize, 1);
+
+        let tas = crate::allocator::TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let col_pairs = [(1i32, ColumnType::new(ColumnTypeTag::Short, 0))];
+        // Match rows 1,2 (inside the 3-row top) and 4,6 (real data): 2 matched leading NULLs.
+        let filtered_rows: [i64; 4] = [1, 2, 4, 6];
+
+        let mut ctx = DecodeContext::new(parquet_data.as_ptr(), parquet_data.len() as u64);
+        let mut bufs = RowGroupBuffers::new(allocator);
+        let decoded = decode_row_group_filtered::<false>(
+            &mut ctx,
+            &mut bufs,
+            ColumnChunkSource::File(&parquet_data),
+            &reader,
+            0,
+            &col_pairs,
+            0,
+            0,
+            7,
+            &filtered_rows,
+        )?;
+        assert_eq!(decoded, filtered_rows.len());
+        assert_eq!(
+            bufs.column_bufs[0].top_rows(),
+            &[[0, 2]],
+            "FilterSkip must surface only the 2 matched rows inside the column top, \
+             not the full window column top (3)"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_range_surfaces_accumulated_column_top() -> ParquetResult<()> {
+        // C2 regression. decode_row_group_range concatenates whole row groups; the
+        // column-top NULLs of a no-in-band-sentinel SHORT sit at the front of the
+        // concatenation and must be surfaced (and stamped by post_convert) as leading
+        // NULLs. The buggy hard-coded 0 drops them, so the column-top rows read back as
+        // 0 instead of NULL. "v" has a 3-row column top, then [100,200,300,400], split
+        // across two row groups (size 4) so the range spans the top.
+        let values: [i16; 4] = [100, 200, 300, 400];
+        let (parquet_data, pm_bytes, pm_size) = build_col_top_short_parquet_meta(&values, 3, 4)?;
+        let reader = ParquetMetaReader::from_file_size(&pm_bytes, pm_size)?;
+        assert_eq!(reader.row_group_count() as usize, 2);
+
+        let tas = crate::allocator::TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let col_pairs = [(1i32, ColumnType::new(ColumnTypeTag::Short, 0))];
+
+        let mut ctx = DecodeContext::new(parquet_data.as_ptr(), parquet_data.len() as u64);
+        let mut bufs = RowGroupBuffers::new(allocator);
+        let decoded = decode_row_group_range(
+            &mut ctx,
+            &mut bufs,
+            ColumnChunkSource::File(&parquet_data),
+            &reader,
+            &col_pairs,
+            0,
+            1,
+        )?;
+        assert_eq!(decoded, values.len() + 3);
+        assert_eq!(
+            bufs.column_bufs[0].top_rows(),
+            &[[0, 3]],
+            "range decode must surface the 3-row column top accumulated across groups, not 0"
+        );
+        Ok(())
+    }
+
+    /// Build a parquet + `_pm` with a designated timestamp ("ts", index 0) and a column "v"
+    /// (index 1) of type `tag`, BYTE or SHORT, laid out as CONVERT TO PARQUET writes a split
+    /// or composite partition: each row group comes from the folders of one `row_groups`
+    /// entry, in order, and each folder is a (column top, values) pair. A folder's values can
+    /// so come ahead of the next folder's top rows, which the writer stores as def-level-0
+    /// NULLs: the chunk null count then covers rows that hold values.
+    fn build_folder_rows_no_sentinel_parquet_meta(
+        tag: ColumnTypeTag,
+        row_groups: &[&[(usize, &[i16])]],
+    ) -> ParquetResult<(Vec<u8>, Vec<u8>, u64)> {
+        use crate::parquet::qdb_metadata::QdbMeta;
+        use crate::parquet::tests::ColumnTypeTagExt;
+        use crate::parquet_metadata::convert::{convert_from_parquet, NoBloomFilterSource};
+        use crate::parquet_write::file::ParquetWriter;
+        use crate::parquet_write::schema::{
+            to_encodings, to_parquet_schema, Column, ParquetEncodingConfig, Partition,
+        };
+        use parquet2::read::read_metadata_with_size;
+        use qdb_parquet_meta::SeqTxn;
+        use std::io::Cursor;
+
+        let mut ts = 0i64;
+        let mut partitions: Vec<Vec<Partition>> = Vec::new();
+        for folders in row_groups {
+            let mut row_group = Vec::new();
+            for &(column_top, values) in folders.iter() {
+                let row_count = column_top + values.len();
+                let ts_values: Vec<i64> = (ts..ts + row_count as i64).collect();
+                ts += row_count as i64;
+                let ts_bytes: Vec<u8> = ts_values.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let value_bytes: Vec<u8> = match tag {
+                    ColumnTypeTag::Byte => values.iter().map(|&v| v as i8 as u8).collect(),
+                    _ => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                };
+                let ts_col = Column {
+                    name: "ts",
+                    data_type: ColumnTypeTag::Timestamp.into_type(),
+                    id: 0,
+                    row_count,
+                    primary_data: Box::leak(ts_bytes.into_boxed_slice()),
+                    secondary_data: &[],
+                    symbol_offsets: &[],
+                    column_top: 0,
+                    designated_timestamp: true,
+                    not_null_hint: true,
+                    strided_timestamp_16: false,
+                    designated_timestamp_ascending: true,
+                    parquet_encoding_config: ParquetEncodingConfig::from_raw(0),
+                    dense_symbol_dictionary: false,
+                };
+                let value_col = Column {
+                    name: "v",
+                    data_type: tag.into_type(),
+                    id: 1,
+                    row_count,
+                    primary_data: Box::leak(value_bytes.into_boxed_slice()),
+                    secondary_data: &[],
+                    symbol_offsets: &[],
+                    column_top,
+                    designated_timestamp: false,
+                    not_null_hint: false,
+                    strided_timestamp_16: false,
+                    designated_timestamp_ascending: false,
+                    parquet_encoding_config: ParquetEncodingConfig::from_raw(0),
+                    dense_symbol_dictionary: false,
+                };
+                row_group.push(Partition {
+                    table: "test".to_string(),
+                    columns: vec![ts_col, value_col],
+                });
+            }
+            partitions.push(row_group);
+        }
+
+        let mut parquet_buf = Vec::new();
+        let (schema, additional_meta) =
+            to_parquet_schema(&partitions[0][0], false, -1, SeqTxn::UNSET)?;
+        let encodings = to_encodings(&partitions[0][0]);
+        let mut chunked = ParquetWriter::new(&mut parquet_buf)
+            .with_statistics(true)
+            .chunked(schema, encodings)?;
+        for row_group in &partitions {
+            let parts: Vec<&Partition> = row_group.iter().collect();
+            let last_end = parts[parts.len() - 1].columns[0].row_count;
+            chunked.write_row_group_from_partitions(&parts, 0, last_end)?;
+        }
+        chunked.finish(additional_meta)?;
+
+        let mut cursor = Cursor::new(&parquet_buf);
+        let metadata = read_metadata_with_size(&mut cursor, parquet_buf.len() as u64)?;
+        let qdb_meta = metadata
+            .key_value_metadata
+            .as_ref()
+            .and_then(|kvs| {
+                kvs.iter()
+                    .find(|kv| kv.key == "questdb")
+                    .and_then(|kv| kv.value.as_deref())
+            })
+            .map(|j| QdbMeta::deserialize(j).unwrap());
+        let (parquet_meta_bytes, parquet_meta_file_size) = convert_from_parquet(
+            &metadata,
+            qdb_meta.as_ref(),
+            0,
+            0,
+            &NoBloomFilterSource,
+            None,
+        )?;
+        Ok((parquet_buf, parquet_meta_bytes, parquet_meta_file_size))
+    }
+
+    /// Decodes column 0 of `bufs` as `to_type` values, an INT or LONG/TIMESTAMP layout, with
+    /// None for the NULL of the type.
+    fn decoded_values(bufs: &RowGroupBuffers, to_type: ColumnType) -> Vec<Option<i64>> {
+        let data = bufs.column_bufs[0].data_vec.as_slice();
+        if to_type.tag() == ColumnTypeTag::Int {
+            data.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| i32::from_le_bytes(*c))
+                .map(|v| (v != i32::MIN).then_some(v as i64))
+                .collect()
+        } else {
+            data.as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| i64::from_le_bytes(*c))
+                .map(|v| (v != i64::MIN).then_some(v))
+                .collect()
+        }
+    }
+
+    /// BYTE and SHORT have no NULL of their own: their only NULLs are column-top rows, and
+    /// native ALTER COLUMN TYPE INT, LONG or TIMESTAMP reads those as NULL and every stored
+    /// value, 0 included, as itself. Row group 0 holds 5, 0 and 7 of one folder ahead of the
+    /// 4 top rows of the next, row group 1 a stored 9 between top rows and a -3 after them,
+    /// so the null counts, 4 and 3, cover rows that hold values. Every `_pm` decode, of a
+    /// row group, a window of it, its filtered rows and a run of row groups, reads the
+    /// stored values and the NULLs where the folders put them.
+    #[test]
+    fn decode_keeps_values_ahead_of_a_later_folder_top() -> ParquetResult<()> {
+        use qdb_core::col_type::QDB_TIMESTAMP_NS_COLUMN_TYPE_FLAG;
+        let folders0: &[(usize, &[i16])] = &[(0, &[5, 0, 7]), (4, &[])];
+        let folders1: &[(usize, &[i16])] = &[(1, &[9]), (2, &[-3])];
+        let rg0 = [Some(5), Some(0), Some(7), None, None, None, None];
+        let rg1 = [None, Some(9), None, None, Some(-3)];
+        let ts_ns = ColumnType::new(ColumnTypeTag::Timestamp, QDB_TIMESTAMP_NS_COLUMN_TYPE_FLAG);
+        let tas = crate::allocator::TestAllocatorState::new();
+        let allocator = tas.allocator();
+        for tag in [ColumnTypeTag::Byte, ColumnTypeTag::Short] {
+            let (parquet_data, pm_bytes, pm_size) =
+                build_folder_rows_no_sentinel_parquet_meta(tag, &[folders0, folders1])?;
+            let reader = ParquetMetaReader::from_file_size(&pm_bytes, pm_size)?;
+            assert_eq!(reader.row_group_count(), 2);
+            for (rg, null_count) in [(0usize, 4u64), (1, 3)] {
+                assert_eq!(
+                    reader.row_group(rg)?.column_chunk(1)?.null_count,
+                    null_count,
+                    "{tag:?} row group {rg}"
+                );
+            }
+            for to_type in [
+                ColumnType::new(ColumnTypeTag::Int, 0),
+                ColumnType::new(ColumnTypeTag::Long, 0),
+                ColumnType::new(ColumnTypeTag::Timestamp, 0),
+                ts_ns,
+            ] {
+                let what = format!("{tag:?} -> {to_type}");
+                let col_pairs = [(1i32, to_type)];
+                let mut ctx = DecodeContext::new(parquet_data.as_ptr(), parquet_data.len() as u64);
+                let mut bufs = RowGroupBuffers::new(allocator.clone());
+                let source = || ColumnChunkSource::File(&parquet_data);
+
+                decode_row_group(&mut ctx, &mut bufs, source(), &reader, &col_pairs, 0, 0, 7)?;
+                assert_eq!(decoded_values(&bufs, to_type), rg0, "{what}, row group 0");
+                decode_row_group(&mut ctx, &mut bufs, source(), &reader, &col_pairs, 1, 0, 5)?;
+                assert_eq!(decoded_values(&bufs, to_type), rg1, "{what}, row group 1");
+                // a window that starts inside the folder ahead of the top
+                decode_row_group(&mut ctx, &mut bufs, source(), &reader, &col_pairs, 0, 1, 6)?;
+                assert_eq!(decoded_values(&bufs, to_type), rg0[1..6], "{what}, window");
+
+                // the filling filtered decode reads rows 0, 2 and 5 and fills NULL in the rest
+                let filtered_rows: [i64; 3] = [0, 2, 5];
+                decode_row_group_filtered::<true>(
+                    &mut ctx,
+                    &mut bufs,
+                    source(),
+                    &reader,
+                    0,
+                    &col_pairs,
+                    0,
+                    0,
+                    7,
+                    &filtered_rows,
+                )?;
+                assert_eq!(
+                    decoded_values(&bufs, to_type),
+                    [Some(5), None, Some(7), None, None, None, None],
+                    "{what}, filling filter"
+                );
+                // the compacting filtered decode returns rows 0, 2 and 5 only
+                decode_row_group_filtered::<false>(
+                    &mut ctx,
+                    &mut bufs,
+                    source(),
+                    &reader,
+                    0,
+                    &col_pairs,
+                    0,
+                    0,
+                    7,
+                    &filtered_rows,
+                )?;
+                assert_eq!(
+                    decoded_values(&bufs, to_type),
+                    [Some(5), Some(7), None],
+                    "{what}, compacting filter"
+                );
+
+                // the O3 merge decodes a run of row groups into one buffer
+                assert_eq!(
+                    decode_row_group_range(
+                        &mut ctx,
+                        &mut bufs,
+                        source(),
+                        &reader,
+                        &col_pairs,
+                        0,
+                        1
+                    )?,
+                    rg0.len() + rg1.len()
+                );
+                let run: Vec<Option<i64>> = rg0.iter().chain(rg1.iter()).copied().collect();
+                assert_eq!(decoded_values(&bufs, to_type), run, "{what}, range");
+            }
+        }
+        Ok(())
     }
 }

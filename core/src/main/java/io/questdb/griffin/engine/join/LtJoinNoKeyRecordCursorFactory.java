@@ -24,7 +24,9 @@
 
 package io.questdb.griffin.engine.join;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -71,7 +73,8 @@ public class LtJoinNoKeyRecordCursorFactory extends AbstractJoinRecordCursorFact
         RecordCursor slaveCursor = null;
         try {
             slaveCursor = slaveFactory.getCursor(executionContext);
-            cursor.of(masterCursor, slaveCursor);
+            slaveCursor.setParquetDecodeHint(ParquetDecodeHint.MONOTONIC);
+            cursor.of(masterCursor, slaveCursor, executionContext.getCircuitBreaker());
             return cursor;
         } catch (Throwable e) {
             Misc.free(slaveCursor);
@@ -99,9 +102,8 @@ public class LtJoinNoKeyRecordCursorFactory extends AbstractJoinRecordCursorFact
 
     @Override
     protected void _close() {
-        Misc.freeIfCloseable(getMetadata());
-        Misc.free(masterFactory);
-        Misc.free(slaveFactory);
+        final Throwable failure = closeJoinOwnersBestEffort();
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     private static class LtJoinNoKeyJoinRecordCursor extends AbstractJoinCursor {
@@ -111,6 +113,7 @@ public class LtJoinNoKeyRecordCursorFactory extends AbstractJoinRecordCursorFact
         private final int slaveTimestampIndex;
         private final long slaveTimestampScale;
         private final long toleranceInterval;
+        private SqlExecutionCircuitBreaker circuitBreaker;
         private long latestSlaveRowID = Long.MIN_VALUE;
         private Record masterRecord;
         private long slaveATimestamp = Long.MIN_VALUE;
@@ -152,6 +155,7 @@ public class LtJoinNoKeyRecordCursorFactory extends AbstractJoinRecordCursorFact
 
         @Override
         public boolean hasNext() {
+            circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
             if (masterCursor.hasNext()) {
                 // great, we have a record no matter what
                 final long masterTimestamp = scaleTimestamp(masterRecord.getTimestamp(masterTimestampIndex), masterTimestampScale);
@@ -166,6 +170,11 @@ public class LtJoinNoKeyRecordCursorFactory extends AbstractJoinRecordCursorFact
         }
 
         @Override
+        public boolean isSizeCheap() {
+            return masterCursor == null || masterCursor.isSizeCheap();
+        }
+
+        @Override
         public long preComputedStateSize() {
             return 0;
         }
@@ -173,6 +182,16 @@ public class LtJoinNoKeyRecordCursorFactory extends AbstractJoinRecordCursorFact
         @Override
         public long size() {
             return masterCursor.size();
+        }
+
+        @Override
+        public long sizeEstimate() {
+            return masterCursor != null ? masterCursor.sizeEstimate() : -1;
+        }
+
+        @Override
+        public long sizeUpperBound() {
+            return masterCursor != null ? masterCursor.sizeUpperBound() : -1;
         }
 
         @Override
@@ -218,9 +237,10 @@ public class LtJoinNoKeyRecordCursorFactory extends AbstractJoinRecordCursorFact
             assert !record.hasSlave() || slaveBTimestamp < masterTimestamp;
         }
 
-        private void of(RecordCursor masterCursor, RecordCursor slaveCursor) {
+        private void of(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionCircuitBreaker circuitBreaker) {
             this.masterCursor = masterCursor;
             this.slaveCursor = slaveCursor;
+            this.circuitBreaker = circuitBreaker;
             slaveATimestamp = Long.MIN_VALUE;
             slaveBTimestamp = Long.MIN_VALUE;
             latestSlaveRowID = Long.MIN_VALUE;

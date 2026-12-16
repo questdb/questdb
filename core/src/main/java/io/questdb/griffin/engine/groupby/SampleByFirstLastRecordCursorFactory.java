@@ -25,12 +25,14 @@
 package io.questdb.griffin.engine.groupby;
 
 import io.questdb.cairo.AbstractRecordCursorFactory;
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.IndexFrameCursor;
 import io.questdb.cairo.SymbolMapReader;
+import io.questdb.cairo.SymbolMapReaderImpl;
 import io.questdb.cairo.idx.IndexFrame;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.sql.Function;
@@ -44,34 +46,36 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SingleSymbolFilter;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlKeywords;
+import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.EmptyTableRecordCursor;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.QueryColumn;
 import io.questdb.std.BitmapIndexUtilsNative;
+import io.questdb.std.Decimals;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
+import org.jetbrains.annotations.NotNull;
 
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
 
 public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFactory {
-    private static final int FILTER_KEY_IS_NULL = 0;
     private static final int FIRST_OUT_INDEX = 0;
     private static final int ITEMS_PER_OUT_ARRAY_SHIFT = 2;
     private static final int LAST_OUT_INDEX = 1;
     private static final int TIMESTAMP_OUT_INDEX = 2;
-    private final RecordCursorFactory base;
     private final LongList crossFrameRow;
-    private final SampleByFirstLastRecordCursor cursor;
     private final int[] firstLastIndexByCol;
     private final int groupBySymbolColIndex;
     private final boolean[] isKeyColumn;
@@ -80,11 +84,18 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
     private final int[] queryToFrameColumnMapping;
     private final SingleSymbolFilter symbolFilter;
     private final int timestampIndex;
+    private RecordCursorFactory base;
+    private SampleByFirstLastRecordCursor cursor;
     private int groupByTimestampIndex = -1;
+    private Function offsetFunc;
     private DirectLongList rowIdOutAddress;
+    private Function sampleFromFunc;
     private DirectLongList samplePeriodAddress;
+    private Function sampleToFunc;
+    private Function timezoneNameFunc;
 
     public SampleByFirstLastRecordCursorFactory(
+            @NotNull CairoConfiguration configuration,
             RecordCursorFactory base,
             TimestampSampler timestampSampler,
             GenericRecordMetadata groupByMetadata,
@@ -105,6 +116,12 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
         super(groupByMetadata);
         try {
             this.base = base;
+            // adopt the temporal parameter functions first, so close() reaches them if the
+            // remainder of the construction throws
+            this.timezoneNameFunc = timezoneNameFunc;
+            this.offsetFunc = offsetFunc;
+            this.sampleFromFunc = sampleFromFunc;
+            this.sampleToFunc = sampleToFunc;
             groupBySymbolColIndex = symbolFilter.getColumnIndex();
             queryToFrameColumnMapping = new int[columns.size()];
             firstLastIndexByCol = new int[columns.size()];
@@ -116,12 +133,15 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
             int blockSize = metadata.getIndexValueBlockCapacity(groupBySymbolColIndex);
             pageSize = configPageSize < 16 ? Math.max(blockSize, 16) : configPageSize;
             maxSamplePeriodSize = pageSize * 4;
+            // Fixed-size scratch (samplePeriodAddress reset per frame), so global-counter only;
+            // the frame memory pool, which scales with the data, carries the per-query tracker.
             int outSize = pageSize << ITEMS_PER_OUT_ARRAY_SHIFT;
             rowIdOutAddress = new DirectLongList(outSize, MemoryTag.NATIVE_SAMPLE_BY_LONG_LIST);
             rowIdOutAddress.setPos(outSize);
             samplePeriodAddress = new DirectLongList(pageSize, MemoryTag.NATIVE_SAMPLE_BY_LONG_LIST);
             this.symbolFilter = symbolFilter;
             cursor = new SampleByFirstLastRecordCursor(
+                    configuration,
                     timestampSampler,
                     metadata.getColumnType(timestampIndex),
                     timezoneNameFunc,
@@ -134,7 +154,7 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
                     sampleToFuncPos
             );
         } catch (Throwable th) {
-            close();
+            Misc.free(this, th);
             throw th;
         }
     }
@@ -146,6 +166,9 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
+        // Consult the breaker at open, so even the empty paths below (no matching symbol key, or a
+        // base scan that yields no rows) still observe cancellation and stay cancellable.
+        executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedTimeThrottledOrYield();
         // pageFrameCursor must be acquired before the groupByIndexKey lookup
         final PageFrameCursor pageFrameCursor = base.getPageFrameCursor(executionContext, ORDER_ASC);
         final int groupByIndexKey = symbolFilter.getSymbolFilterKey();
@@ -186,7 +209,7 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
                 } else {
                     sink.val(", ");
                 }
-                sink.putBaseColumnName(i);
+                sink.putBaseColumnName(queryToFrameColumnMapping[i]);
             }
         }
         sink.val(']');
@@ -201,7 +224,7 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
                     sink.val(", ");
                 }
                 sink.val(firstLastIndexByCol[i] == LAST_OUT_INDEX ? "last" : "first").val('(');
-                sink.putBaseColumnName(i);
+                sink.putBaseColumnName(queryToFrameColumnMapping[i]);
                 sink.val(')');
             }
         }
@@ -254,7 +277,10 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
                 } else {
                     throw SqlException.$(ast.position, "expected first() or last() functions but got ").put(ast.token);
                 }
-                int underlyingColIndex = metadata.getColumnIndex(ast.rhs.token);
+                // Defensive uniformity, not reachable with a protected token: ast.rhs.token names a
+                // physical page-frame column here, which arrives unquoted, so getColumnIndex's
+                // protected-alias strip-retry never fires - no test drives it through this path.
+                int underlyingColIndex = SqlUtil.getColumnIndex(metadata, ast.rhs.token);
                 queryToFrameColumnMapping[i] = underlyingColIndex;
 
                 int underlyingType = metadata.getColumnType(underlyingColIndex);
@@ -267,7 +293,7 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
                             .put(" ");
                 }
             } else {
-                int underlyingColIndex = metadata.getColumnIndex(ast.token);
+                int underlyingColIndex = SqlUtil.getColumnIndex(metadata, ast.token);
                 isKeyColumn[i] = true;
                 queryToFrameColumnMapping[i] = underlyingColIndex;
                 if (underlyingColIndex == timestampIndex) {
@@ -279,10 +305,42 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
 
     @Override
     protected void _close() {
-        Misc.free(cursor);
-        Misc.free(base);
-        rowIdOutAddress = Misc.free(rowIdOutAddress);
-        samplePeriodAddress = Misc.free(samplePeriodAddress);
+        final RecordCursorFactory base = this.base;
+        this.base = null;
+        final SampleByFirstLastRecordCursor cursor = this.cursor;
+        this.cursor = null;
+        final Function offsetFunc = this.offsetFunc;
+        this.offsetFunc = null;
+        final DirectLongList rowIdOutAddress = this.rowIdOutAddress;
+        this.rowIdOutAddress = null;
+        final Function sampleFromFunc = this.sampleFromFunc;
+        this.sampleFromFunc = null;
+        final DirectLongList samplePeriodAddress = this.samplePeriodAddress;
+        this.samplePeriodAddress = null;
+        final Function sampleToFunc = this.sampleToFunc;
+        this.sampleToFunc = null;
+        final Function timezoneNameFunc = this.timezoneNameFunc;
+        this.timezoneNameFunc = null;
+
+        Throwable failure = Misc.freeBestEffort(null, cursor);
+        failure = Misc.freeBestEffort(failure, base);
+        failure = Misc.freeBestEffort(failure, rowIdOutAddress);
+        failure = Misc.freeBestEffort(failure, samplePeriodAddress);
+        // The factory is the lifetime owner of the temporal parameter functions (timezone,
+        // offset, FROM, TO); the cursor only borrows them across the executions of this cached
+        // factory. The generator accepts runtime-constant expressions here, which may own child
+        // functions, so they must be closed exactly once.
+        failure = Misc.freeBestEffort(failure, timezoneNameFunc);
+        if (offsetFunc != timezoneNameFunc) {
+            failure = Misc.freeBestEffort(failure, offsetFunc);
+        }
+        if (sampleFromFunc != timezoneNameFunc && sampleFromFunc != offsetFunc) {
+            failure = Misc.freeBestEffort(failure, sampleFromFunc);
+        }
+        if (sampleToFunc != timezoneNameFunc && sampleToFunc != offsetFunc && sampleToFunc != sampleFromFunc) {
+            failure = Misc.freeBestEffort(failure, sampleToFunc);
+        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     private class SampleByFirstLastRecordCursor extends AbstractSampleByCursor {
@@ -297,8 +355,12 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
         private final static int STATE_SEARCH = 5;
         private final static int STATE_START = 0;
         private final PageFrameAddressCache frameAddressCache;
-        private final PageFrameMemoryPool frameMemoryPool;
+        // Delta readers may have to materialize index hits. This cursor consumes one index frame
+        // at a time, so one query-scoped buffer can be reused across all scanned partitions.
+        private final DirectLongList indexFrameRows = new DirectLongList(64, MemoryTag.NATIVE_INDEX_READER, true);
         private final SampleByFirstLastRecord record = new SampleByFirstLastRecord();
+        private final ObjList<SymbolTable> symbolTables = new ObjList<>();
+        private SqlExecutionCircuitBreaker circuitBreaker;
         private int crossRowState;
         private long currentRow;
         private int frameCount = 0;
@@ -306,12 +368,14 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
         private long frameHi = -1;
         private long frameLo = -1;
         private PageFrameMemory frameMemory;
+        private PageFrameMemoryPool frameMemoryPool;
         private long frameNextRowId = -1;
         private int groupBySymbolKey;
         private IndexFrameCursor indexCursor;
         private IndexFrame indexFrame;
         private int indexFramePosition = -1;
         private boolean initialized;
+        private MemoryTracker memoryTracker;
         private long prevSamplePeriodOffset = 0;
         private int rowsFound;
         private long samplePeriodIndexOffset = 0;
@@ -319,6 +383,7 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
         private int state;
 
         public SampleByFirstLastRecordCursor(
+                @NotNull CairoConfiguration configuration,
                 TimestampSampler timestampSampler,
                 int timestampType,
                 Function timezoneNameFunc,
@@ -343,17 +408,20 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
                     sampleToFuncPos
             );
             frameAddressCache = new PageFrameAddressCache();
-            // We're using page frame memory only and do single scan
-            // with no random access, hence cache size of 1.
-            frameMemoryPool = new PageFrameMemoryPool(1);
+            frameMemoryPool = new PageFrameMemoryPool(configuration, 0L);
         }
 
         @Override
         public void close() {
+            indexFrameRows.close();
+            indexFrameRows.setMemoryTracker(null);
             Misc.free(frameMemoryPool);
             Misc.free(frameAddressCache);
+            // symbolTables keeps its views, which hold no resources: of() reuses each one while its
+            // column stays on the same reader.
             frameMemory = null;
             frameCursor = Misc.free(frameCursor);
+            memoryTracker = null;
         }
 
         public long getNextTimestamp() {
@@ -377,7 +445,8 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
 
         @Override
         public SymbolTable getSymbolTable(int columnIndex) {
-            return frameCursor.getSymbolTable(queryToFrameColumnMapping[columnIndex]);
+            final SymbolTable symbolTable = symbolTables.getQuiet(columnIndex);
+            return symbolTable != null ? symbolTable : frameCursor.getSymbolTable(queryToFrameColumnMapping[columnIndex]);
         }
 
         @Override
@@ -440,6 +509,7 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
             crossRowState = NONE;
             frameCursor.toTop();
             frameAddressCache.clear();
+            frameMemoryPool.setMemoryTracker(memoryTracker);
             frameMemoryPool.of(frameAddressCache);
             frameMemory = null;
         }
@@ -515,13 +585,25 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
                         frameMemory = frameMemoryPool.navigateTo(frameCount++);
                         record.switchFrame();
 
-                        // Switch to new page frame
-                        frameNextRowId = frameLo = frame.getPartitionLo();
-                        frameHi = frame.getPartitionHi();
+                        // Switch to new page frame. Index rows are file rows (see PageFrame#getIndexRowLo()); the frame
+                        // holds the rows it decoded, which a frame that resolves duplicates on read has fewer of than
+                        // its index span.
+                        frameNextRowId = frameLo = frame.getIndexRowLo();
+                        frameHi = frameLo + frameMemory.getRowCount();
+                        if (frameHi == frameLo) {
+                            // The frame decoded no rows: nothing to search, and its pages hold nothing to read.
+                            return STATE_FETCH_NEXT_DATA_FRAME;
+                        }
 
                         // Re-fetch index cursor to correctly position it to frameNextRowId
                         IndexReader symbolIndexReader = frame.getIndexReader(groupBySymbolColIndex, IndexReader.DIR_FORWARD);
-                        indexCursor = symbolIndexReader.getFrameCursor(groupBySymbolKey, frameLo, frameHi);
+                        indexCursor = symbolIndexReader.getFrameCursor(
+                                groupBySymbolKey,
+                                frameLo,
+                                frame.getIndexRowHi() - 1,
+                                frameMemory.getSourceRowResolver(),
+                                indexFrameRows
+                        );
 
                         // Fall through to STATE_FETCH_NEXT_INDEX_FRAME;
                     } else {
@@ -534,15 +616,16 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
 
                     long indexFrameAddress = indexFrame.getAddress();
                     if (indexFrame.getSize() == 0) {
-                        if (indexFrameAddress != 0 || groupBySymbolKey != FILTER_KEY_IS_NULL) {
-                            // No rows in index for this page frame left, go to next page frame
-                            frameNextRowId = frameHi;
-                            // Jump back to fetch next page frame
-                            return STATE_FETCH_NEXT_DATA_FRAME;
-                        }
-                        // Special case - searching with `where symbol = null` on the partition where this column has not been added
-                        // Effectively all rows in page frame are the match to the symbol filter
-                        // Fall through, search code will figure that this is special case
+                        // No rows in index for this page frame left, go to next page frame
+                        frameNextRowId = frameHi;
+                        // Jump back to fetch next page frame
+                        return STATE_FETCH_NEXT_DATA_FRAME;
+                    } else if (indexFrameAddress > 0 && Unsafe.getLong(indexFrameAddress) >= frameHi) {
+                        // The index frame does not stop at the page frame's last row: its hits are sorted, and the
+                        // first one already belongs to a later page frame. A page frame decoded from a parquet row
+                        // group holds its own rows only, so the timestamp of that hit must not be read from it.
+                        frameNextRowId = frameHi;
+                        return STATE_FETCH_NEXT_DATA_FRAME;
                     }
 
                     if (samplePeriodStart == Numbers.LONG_NULL) {
@@ -646,6 +729,9 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
             rowsFound = 0;
 
             while (state != STATE_DONE) {
+                // The state machine fetches/searches page frames here; observe the breaker on every
+                // transition so a long scan stays cancellable (a cold-open-only check would not).
+                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                 state = getNextState(state);
                 if (state < 0) {
                     state = -state;
@@ -717,7 +803,23 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
         ) throws SqlException {
             this.frameCursor = frameCursor;
             this.groupBySymbolKey = groupBySymbolKey;
-            frameAddressCache.of(metadata, frameCursor.getColumnMapping(), frameCursor.isExternal());
+            this.circuitBreaker = sqlExecutionContext.getCircuitBreaker();
+            this.memoryTracker = sqlExecutionContext.getMemoryTracker();
+            indexFrameRows.close();
+            indexFrameRows.setMemoryTracker(memoryTracker);
+            final RecordMetadata outMetadata = SampleByFirstLastRecordCursorFactory.this.getMetadata();
+            for (int i = 0, n = queryToFrameColumnMapping.length; i < n; i++) {
+                final int frameColumnIndex = queryToFrameColumnMapping[i];
+                if (ColumnType.isSymbol(outMetadata.getColumnType(i))
+                        && !SymbolMapReaderImpl.isViewOfSameReader(symbolTables.getQuiet(i), frameCursor.getSymbolTable(frameColumnIndex))) {
+                    final SymbolTable symbolTable = frameCursor.newSymbolTable(frameColumnIndex);
+                    // Only table page frames reach this factory, and their symbol tables are reader views,
+                    // so close() can keep them without freeing anything.
+                    assert SymbolMapReaderImpl.getViewedReader(symbolTable) != null;
+                    symbolTables.extendAndSet(i, symbolTable);
+                }
+            }
+            frameAddressCache.of(metadata, frameCursor);
             toTop();
             parseParams(this, sqlExecutionContext);
             initialized = false;
@@ -737,6 +839,26 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
             @Override
             public char getChar(int col) {
                 return currentRecord.getChar(col);
+            }
+
+            @Override
+            public short getDecimal16(int col) {
+                return currentRecord.getDecimal16(col);
+            }
+
+            @Override
+            public int getDecimal32(int col) {
+                return currentRecord.getDecimal32(col);
+            }
+
+            @Override
+            public long getDecimal64(int col) {
+                return currentRecord.getDecimal64(col);
+            }
+
+            @Override
+            public byte getDecimal8(int col) {
+                return currentRecord.getDecimal8(col);
             }
 
             @Override
@@ -790,6 +912,11 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
             }
 
             @Override
+            public CharSequence getSymB(int col) {
+                return currentRecord.getSymB(col);
+            }
+
+            @Override
             public long getTimestamp(int col) {
                 return currentRecord.getTimestamp(col);
             }
@@ -815,6 +942,26 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
                 @Override
                 public char getChar(int col) {
                     return (char) crossFrameRow.getQuick(col);
+                }
+
+                @Override
+                public short getDecimal16(int col) {
+                    return (short) crossFrameRow.getQuick(col);
+                }
+
+                @Override
+                public int getDecimal32(int col) {
+                    return (int) crossFrameRow.getQuick(col);
+                }
+
+                @Override
+                public long getDecimal64(int col) {
+                    return crossFrameRow.getQuick(col);
+                }
+
+                @Override
+                public byte getDecimal8(int col) {
+                    return (byte) crossFrameRow.getQuick(col);
                 }
 
                 @Override
@@ -864,8 +1011,12 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
 
                 @Override
                 public CharSequence getSymA(int col) {
-                    int symbolId = (int) crossFrameRow.getQuick(col);
-                    return frameCursor.getSymbolTable(queryToFrameColumnMapping[col]).valueBOf(symbolId);
+                    return symbolTables.getQuick(col).valueOf((int) crossFrameRow.getQuick(col));
+                }
+
+                @Override
+                public CharSequence getSymB(int col) {
+                    return symbolTables.getQuick(col).valueBOf((int) crossFrameRow.getQuick(col));
                 }
 
                 @Override
@@ -895,6 +1046,46 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
                         return Unsafe.getChar(pageAddress + (getRowId(firstLastIndexByCol[col]) << 1));
                     } else {
                         return 0;
+                    }
+                }
+
+                @Override
+                public short getDecimal16(int col) {
+                    long pageAddress = pageAddresses[col];
+                    if (pageAddress > 0) {
+                        return Unsafe.getShort(pageAddress + (getRowId(firstLastIndexByCol[col]) << 1));
+                    } else {
+                        return Decimals.DECIMAL16_NULL;
+                    }
+                }
+
+                @Override
+                public int getDecimal32(int col) {
+                    long pageAddress = pageAddresses[col];
+                    if (pageAddress > 0) {
+                        return Unsafe.getInt(pageAddress + (getRowId(firstLastIndexByCol[col]) << 2));
+                    } else {
+                        return Decimals.DECIMAL32_NULL;
+                    }
+                }
+
+                @Override
+                public long getDecimal64(int col) {
+                    long pageAddress = pageAddresses[col];
+                    if (pageAddress > 0) {
+                        return Unsafe.getLong(pageAddress + (getRowId(firstLastIndexByCol[col]) << 3));
+                    } else {
+                        return Decimals.DECIMAL64_NULL;
+                    }
+                }
+
+                @Override
+                public byte getDecimal8(int col) {
+                    long pageAddress = pageAddresses[col];
+                    if (pageAddress > 0) {
+                        return Unsafe.getByte(pageAddress + getRowId(firstLastIndexByCol[col]));
+                    } else {
+                        return Decimals.DECIMAL8_NULL;
                     }
                 }
 
@@ -982,12 +1173,15 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
                 public long getLong(int col) {
                     long pageAddress = pageAddresses[col];
                     if (pageAddress > 0) {
-                        if (col != timestampIndex) {
+                        if (col != groupByTimestampIndex) {
                             return Unsafe.getLong(pageAddress + (getRowId(firstLastIndexByCol[col]) << 3));
                         }
-                        // Special case - timestamp the sample by runs on
-                        // Take it from timestampOutBuff instead of column
-                        // It's the value of the beginning of the group, not where the first row found
+                        // Special case - the projected designated timestamp the sample by runs on.
+                        // Take it from the sample period buffer instead of the column, so it reports
+                        // the value of the beginning of the group, not where the first row was found.
+                        // groupByTimestampIndex is the projection-space index of that column (-1 when
+                        // it is not projected); comparing against the base-table timestampIndex would
+                        // alias an unrelated projected column whenever the two index spaces disagree.
                         return samplePeriodAddress.get(getRowId(TIMESTAMP_OUT_INDEX) - prevSamplePeriodOffset);
                     } else {
                         return Numbers.LONG_NULL;
@@ -1006,14 +1200,12 @@ public class SampleByFirstLastRecordCursorFactory extends AbstractRecordCursorFa
 
                 @Override
                 public CharSequence getSymA(int col) {
-                    int symbolId;
-                    long pageAddress = pageAddresses[col];
-                    if (pageAddress > 0) {
-                        symbolId = Unsafe.getInt(pageAddress + (getRowId(firstLastIndexByCol[col]) << 2));
-                    } else {
-                        symbolId = SymbolTable.VALUE_IS_NULL;
-                    }
-                    return frameCursor.getSymbolTable(queryToFrameColumnMapping[col]).valueBOf(symbolId);
+                    return symbolTables.getQuick(col).valueOf(getInt(col));
+                }
+
+                @Override
+                public CharSequence getSymB(int col) {
+                    return symbolTables.getQuick(col).valueBOf(getInt(col));
                 }
 
                 @Override

@@ -25,6 +25,7 @@
 package io.questdb.cutlass.qwp.codec;
 
 import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.cutlass.qwp.protocol.QwpVarint;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
@@ -68,16 +69,24 @@ final class QwpColumnScratch implements QuietCloseable {
     // Shrink threshold: a buffer whose capacity exceeds SHRINK_TRIGGER_FACTOR *
     // peak-seen-in-the-query is eligible for a trim at query boundary.
     private static final int SHRINK_TRIGGER_FACTOR = 4;
-    final Decimal128 decimal128Sink = new Decimal128();
-    final Decimal256 decimal256Sink = new Decimal256();
     // Dedup by native symbol-table key -> connection-scoped dict id. Persists across
     // batches on this connection for the lifetime of a single query. Reset via
     // {@link #resetConnSymbolMap} when a new query begins so that native keys from
     // a different cursor/table don't reuse stale mappings.
     final IntIntHashMap connKeyToConnId = new IntIntHashMap();
+    final Decimal128 decimal128Sink = new Decimal128();
+    final Decimal256 decimal256Sink = new Decimal256();
     long arrayHeapAddr;
     int arrayHeapCapacity;
     int arrayHeapPos;
+    long arrayOffsetsAddr;       // (nonNullCount + 1) x i32; mirror of stringOffsetsAddr.
+    int arrayOffsetsCapacity;    // bytes
+    // TIMESTAMP per-emit Gorilla probe cache. Keyed by nonNullCount so any
+    // append (which mutates valuesAddr) automatically invalidates the entry.
+    int cachedGorillaBytes = -1;
+    int cachedGorillaNonNullCount = -1;
+    int cachedGorillaNonNullsBefore = -1;
+    int cachedGorillaSliceNonNull = -1;
     QwpEgressColumnDef def;
     int nonNullCount;
     long nullBitmapAddr;
@@ -90,9 +99,11 @@ final class QwpColumnScratch implements QuietCloseable {
     // needs and should shrink at query boundary -- prevents a one-off wide
     // batch from permanently retaining megabytes of native memory.
     int peakArrayHeapBytes;
+    int peakArrayOffsetsBytes;
     int peakNullBitmapBytes;
     int peakStringHeapBytes;
     int peakStringOffsetsBytes;
+    int peakSymbolBytesCumBytes;
     int peakSymbolIdsBytes;
     int peakValuesBytes;
     int rowCount;
@@ -101,6 +112,10 @@ final class QwpColumnScratch implements QuietCloseable {
     int stringHeapPos;
     long stringOffsetsAddr;      // (nonNullCount + 1) x i32
     int stringOffsetsCapacity;   // bytes
+    // SYMBOL: prefix-sum of varint-encoded conn-id bytes. Slot 0 implicit 0;
+    // slot i = total wire bytes for the first i symbols.
+    long symbolBytesCumAddr;
+    int symbolBytesCumCapacity;  // bytes
     // SYMBOL: per-non-null-row connection dict id. With the per-batch dict gone
     // these are already the ids the wire will carry, so emit is a straight varint
     // pass over this array (no localToConn translation).
@@ -142,6 +157,16 @@ final class QwpColumnScratch implements QuietCloseable {
             arrayHeapAddr = 0;
             arrayHeapCapacity = 0;
         }
+        if (arrayOffsetsAddr != 0) {
+            Unsafe.free(arrayOffsetsAddr, arrayOffsetsCapacity, MemoryTag.NATIVE_HTTP_CONN);
+            arrayOffsetsAddr = 0;
+            arrayOffsetsCapacity = 0;
+        }
+        if (symbolBytesCumAddr != 0) {
+            Unsafe.free(symbolBytesCumAddr, symbolBytesCumCapacity, MemoryTag.NATIVE_HTTP_CONN);
+            symbolBytesCumAddr = 0;
+            symbolBytesCumCapacity = 0;
+        }
     }
 
     /**
@@ -181,6 +206,85 @@ final class QwpColumnScratch implements QuietCloseable {
             }
         }
         return pos;
+    }
+
+    /**
+     * Writes the {@code n} bytes at {@code src} to {@code dst} last byte first, a word at a
+     * time and four words per step, so the four load-reverse-store chains overlap. Load and
+     * store share the platform byte order, so reversing the bytes of each word reverses the
+     * bytes in memory on either endianness.
+     */
+    private static void reverseCopyBytes(long src, long dst, int n) {
+        int i = 0;
+        long s = src + n;
+        for (; i + 32 <= n; i += 32) {
+            s -= 32;
+            final long w3 = Unsafe.getLong(s + 24);
+            final long w2 = Unsafe.getLong(s + 16);
+            final long w1 = Unsafe.getLong(s + 8);
+            final long w0 = Unsafe.getLong(s);
+            Unsafe.putLong(dst + i, Long.reverseBytes(w3));
+            Unsafe.putLong(dst + i + 8, Long.reverseBytes(w2));
+            Unsafe.putLong(dst + i + 16, Long.reverseBytes(w1));
+            Unsafe.putLong(dst + i + 24, Long.reverseBytes(w0));
+        }
+        for (; i + 8 <= n; i += 8) {
+            s -= 8;
+            Unsafe.putLong(dst + i, Long.reverseBytes(Unsafe.getLong(s)));
+        }
+        for (; i < n; i++) {
+            Unsafe.putByte(dst + i, Unsafe.getByte(src + n - 1 - i));
+        }
+    }
+
+    /**
+     * Writes the {@code n} 2-byte values at {@code src} to {@code dst} last value first,
+     * four values per word and four words per step, like {@link #reverseCopyBytes}.
+     */
+    private static void reverseCopyShorts(long src, long dst, int n) {
+        int i = 0;
+        long s = src + 2L * n;
+        for (; i + 16 <= n; i += 16) {
+            s -= 32;
+            final long w3 = Unsafe.getLong(s + 24);
+            final long w2 = Unsafe.getLong(s + 16);
+            final long w1 = Unsafe.getLong(s + 8);
+            final long w0 = Unsafe.getLong(s);
+            final long d = dst + 2L * i;
+            Unsafe.putLong(d, reverseShorts(w3));
+            Unsafe.putLong(d + 8, reverseShorts(w2));
+            Unsafe.putLong(d + 16, reverseShorts(w1));
+            Unsafe.putLong(d + 24, reverseShorts(w0));
+        }
+        for (; i + 4 <= n; i += 4) {
+            s -= 8;
+            Unsafe.putLong(dst + 2L * i, reverseShorts(Unsafe.getLong(s)));
+        }
+        for (; i < n; i++) {
+            Unsafe.putShort(dst + 2L * i, Unsafe.getShort(src + 2L * (n - 1 - i)));
+        }
+    }
+
+    /**
+     * Reverses the order of the four 16-bit values in {@code word} and keeps each value's
+     * own bytes: swaps the two 32-bit halves, then the two 16-bit values inside each half.
+     */
+    private static long reverseShorts(long word) {
+        final long v = Long.rotateLeft(word, 32);
+        return ((v >>> 16) & 0x0000_FFFF_0000_FFFFL) | ((v & 0x0000_FFFF_0000_FFFFL) << 16);
+    }
+
+    /**
+     * Computes the shrink target for a buffer given its per-query peak usage.
+     * Never goes below {@link #INITIAL_BYTES}; rounds at
+     * {@link #SHRINK_TARGET_FACTOR} x peak for non-zero peaks.
+     */
+    private static int shrinkTarget(int peak) {
+        if (peak == 0) {
+            return INITIAL_BYTES;
+        }
+        long target = (long) peak * SHRINK_TARGET_FACTOR;
+        return (int) Math.max(INITIAL_BYTES, target);
     }
 
     private void ensureNullBitmapCapacity(int rowIdx) {
@@ -239,6 +343,26 @@ final class QwpColumnScratch implements QuietCloseable {
         long byteAddr = nullBitmapAddr + (rowIdx >>> 3);
         byte cur = Unsafe.getByte(byteAddr);
         Unsafe.putByte(byteAddr, (byte) (cur | (1 << (rowIdx & 7))));
+    }
+
+    /**
+     * Rolls the current batch's footprint into the peak counters. Called from
+     * {@link #beginBatch} (just before positions reset) and from
+     * {@link #resetForNewQuery} (to catch the final batch of a query).
+     */
+    private void updatePeakUsage() {
+        if (valuesPos > peakValuesBytes) peakValuesBytes = valuesPos;
+        if (stringHeapPos > peakStringHeapBytes) peakStringHeapBytes = stringHeapPos;
+        if (arrayHeapPos > peakArrayHeapBytes) peakArrayHeapBytes = arrayHeapPos;
+        int offsetsBytes = nonNullCount > 0 ? 4 * (nonNullCount + 1) : 0;
+        if (offsetsBytes > peakStringOffsetsBytes) peakStringOffsetsBytes = offsetsBytes;
+        if (offsetsBytes > peakArrayOffsetsBytes) peakArrayOffsetsBytes = offsetsBytes;
+        int symIdsBytes = 4 * nonNullCount;
+        if (symIdsBytes > peakSymbolIdsBytes) peakSymbolIdsBytes = symIdsBytes;
+        int symCumBytes = nonNullCount > 0 ? 4 * (nonNullCount + 1) : 0;
+        if (symCumBytes > peakSymbolBytesCumBytes) peakSymbolBytesCumBytes = symCumBytes;
+        int bitmapBytes = (rowCount + 7) >>> 3;
+        if (bitmapBytes > peakNullBitmapBytes) peakNullBitmapBytes = bitmapBytes;
     }
 
     /**
@@ -322,15 +446,62 @@ final class QwpColumnScratch implements QuietCloseable {
     }
 
     /**
-     * No-null fixed-width column bulk append: BYTE / SHORT / CHAR columns
-     * have no sentinel and never contribute to the null bitmap, so we copy
-     * the whole block into {@code valuesAddr} in one {@code memcpy}.
+     * Backward twin of {@link #appendColumnBoolean}: appends the {@code n} rows at
+     * {@code srcAddr} last row first. Every {@code *Bwd} method below mirrors the forward
+     * method above it and differs only in walking the source from its last row down.
      */
-    void appendColumnFixedNoNull(long srcAddr, int n, int typeSize) {
-        int bytes = n * typeSize;
-        ensureValuesCapacity(valuesPos + bytes);
-        Vect.memcpy(valuesAddr + valuesPos, srcAddr, bytes);
-        valuesPos += bytes;
+    void appendColumnBooleanBwd(long srcAddr, int n) {
+        int startBit = nonNullCount;
+        int bytesNeeded = (startBit + n + 7) >>> 3;
+        ensureValuesCapacity(bytesNeeded);
+        long src = srcAddr + n - 1;
+        for (int i = 0; i < n; i++, src--) {
+            int bitIdx = startBit + i;
+            long byteAddr = valuesAddr + (bitIdx >>> 3);
+            if ((bitIdx & 7) == 0) {
+                Unsafe.putByte(byteAddr, (byte) 0);
+            }
+            if (Unsafe.getByte(src) != 0) {
+                byte cur = Unsafe.getByte(byteAddr);
+                Unsafe.putByte(byteAddr, (byte) (cur | (1 << (bitIdx & 7))));
+            }
+        }
+        nonNullCount += n;
+        rowCount += n;
+    }
+
+    /**
+     * BOOLEAN column-top fill: appends {@code n} false values without
+     * touching the null bitmap. BOOLEAN has no NULL representation on the
+     * wire (egress spec sec 11.5: a wire row for BOOLEAN "has the null
+     * bitmap bit clear"), so a page-frame with no backing storage for this
+     * column ships literal false values, not nulls. Clears bits
+     * [nonNullCount, nonNullCount + n) in {@link #valuesAddr} and any
+     * trailing positions in the last byte that the next mid-byte
+     * {@link #appendBool} would OR into; preserves bits below
+     * {@code nonNullCount} that earlier appends already committed.
+     */
+    void appendColumnBooleanZero(int n) {
+        if (n <= 0) {
+            return;
+        }
+        int startBit = nonNullCount;
+        int lastBit = startBit + n - 1;
+        int firstByte = startBit >>> 3;
+        int lastByte = lastBit >>> 3;
+        int firstBitInFirstByte = startBit & 7;
+        ensureValuesCapacity(lastByte + 1);
+        if (firstBitInFirstByte != 0) {
+            int preserveMask = (1 << firstBitInFirstByte) - 1;
+            long firstAddr = valuesAddr + firstByte;
+            byte cur = Unsafe.getByte(firstAddr);
+            Unsafe.putByte(firstAddr, (byte) (cur & preserveMask));
+            if (lastByte > firstByte) {
+                Unsafe.setMemory(valuesAddr + firstByte + 1, lastByte - firstByte, (byte) 0);
+            }
+        } else {
+            Unsafe.setMemory(valuesAddr + firstByte, lastByte - firstByte + 1, (byte) 0);
+        }
         nonNullCount += n;
         rowCount += n;
     }
@@ -364,6 +535,77 @@ final class QwpColumnScratch implements QuietCloseable {
         rowCount += n;
     }
 
+    void appendColumnDouble8Bwd(long srcAddr, int n) {
+        int startRow = rowCount;
+        ensureNullBitmapCapacity(startRow + n);
+        ensureValuesCapacity(valuesPos + n * 8);
+        long dst = valuesAddr + valuesPos;
+        int nonNullWritten = 0;
+        long src = srcAddr + (n - 1) * 8L;
+        for (int i = 0; i < n; i++, src -= 8) {
+            double v = Unsafe.getDouble(src);
+            if (Double.isNaN(v)) {
+                setNullBit(startRow + i);
+                nullCount++;
+            } else {
+                Unsafe.putDouble(dst, v);
+                dst += 8;
+                nonNullWritten++;
+            }
+        }
+        valuesPos += nonNullWritten * 8;
+        nonNullCount += nonNullWritten;
+        rowCount += n;
+    }
+
+    /**
+     * No-null fixed-width column bulk append: BYTE / SHORT / CHAR columns
+     * have no sentinel and never contribute to the null bitmap, so we copy
+     * the whole block into {@code valuesAddr} in one {@code memcpy}.
+     */
+    void appendColumnFixedNoNull(long srcAddr, int n, int typeSize) {
+        int bytes = n * typeSize;
+        ensureValuesCapacity(valuesPos + bytes);
+        Vect.memcpy(valuesAddr + valuesPos, srcAddr, bytes);
+        valuesPos += bytes;
+        nonNullCount += n;
+        rowCount += n;
+    }
+
+    void appendColumnFixedNoNullBwd(long srcAddr, int n, int typeSize) {
+        int bytes = n * typeSize;
+        ensureValuesCapacity(valuesPos + bytes);
+        if (typeSize == 2) {
+            reverseCopyShorts(srcAddr, valuesAddr + valuesPos, n);
+        } else {
+            assert typeSize == 1 : "unsupported fixed width: " + typeSize;
+            reverseCopyBytes(srcAddr, valuesAddr + valuesPos, n);
+        }
+        valuesPos += bytes;
+        nonNullCount += n;
+        rowCount += n;
+    }
+
+    /**
+     * Fixed-width column-top fill: appends {@code n} zero values into
+     * {@link #valuesAddr} without touching the null bitmap. BYTE / SHORT /
+     * CHAR have no NULL representation on the wire (egress spec sec 11.5:
+     * a wire row for these types "has the null bitmap bit clear"), so a
+     * page-frame with no backing storage for one of these columns ships
+     * literal zeros, not nulls.
+     */
+    void appendColumnFixedZero(int n, int typeSize) {
+        if (n <= 0) {
+            return;
+        }
+        int bytes = n * typeSize;
+        ensureValuesCapacity(valuesPos + bytes);
+        Unsafe.setMemory(valuesAddr + valuesPos, bytes, (byte) 0);
+        valuesPos += bytes;
+        nonNullCount += n;
+        rowCount += n;
+    }
+
     /**
      * FLOAT column bulk append: reads {@code n} 4-byte floats from
      * {@code srcAddr}. QuestDB stores FLOAT NULL as NaN. NaN values go into
@@ -377,6 +619,29 @@ final class QwpColumnScratch implements QuietCloseable {
         int nonNullWritten = 0;
         for (int i = 0; i < n; i++) {
             float v = Unsafe.getFloat(srcAddr + i * 4L);
+            if (Float.isNaN(v)) {
+                setNullBit(startRow + i);
+                nullCount++;
+            } else {
+                Unsafe.putFloat(dst, v);
+                dst += 4;
+                nonNullWritten++;
+            }
+        }
+        valuesPos += nonNullWritten * 4;
+        nonNullCount += nonNullWritten;
+        rowCount += n;
+    }
+
+    void appendColumnFloat4Bwd(long srcAddr, int n) {
+        int startRow = rowCount;
+        ensureNullBitmapCapacity(startRow + n);
+        ensureValuesCapacity(valuesPos + n * 4);
+        long dst = valuesAddr + valuesPos;
+        int nonNullWritten = 0;
+        long src = srcAddr + (n - 1) * 4L;
+        for (int i = 0; i < n; i++, src -= 4) {
+            float v = Unsafe.getFloat(src);
             if (Float.isNaN(v)) {
                 setNullBit(startRow + i);
                 nullCount++;
@@ -419,6 +684,29 @@ final class QwpColumnScratch implements QuietCloseable {
         rowCount += n;
     }
 
+    void appendColumnInt4WithSentinelBwd(long srcAddr, int n, int sentinel) {
+        int startRow = rowCount;
+        ensureNullBitmapCapacity(startRow + n);
+        ensureValuesCapacity(valuesPos + n * 4);
+        long dst = valuesAddr + valuesPos;
+        int nonNullWritten = 0;
+        long src = srcAddr + (n - 1) * 4L;
+        for (int i = 0; i < n; i++, src -= 4) {
+            int v = Unsafe.getInt(src);
+            if (v == sentinel) {
+                setNullBit(startRow + i);
+                nullCount++;
+            } else {
+                Unsafe.putInt(dst, v);
+                dst += 4;
+                nonNullWritten++;
+            }
+        }
+        valuesPos += nonNullWritten * 4;
+        nonNullCount += nonNullWritten;
+        rowCount += n;
+    }
+
     /**
      * LONG-family column bulk append: LONG, DATE, TIMESTAMP, TIMESTAMP_NANOS,
      * DECIMAL64. All use {@link Numbers#LONG_NULL} (= {@link Long#MIN_VALUE})
@@ -447,6 +735,29 @@ final class QwpColumnScratch implements QuietCloseable {
         rowCount += n;
     }
 
+    void appendColumnLong8WithSentinelBwd(long srcAddr, int n) {
+        int startRow = rowCount;
+        ensureNullBitmapCapacity(startRow + n);
+        ensureValuesCapacity(valuesPos + n * 8);
+        long dst = valuesAddr + valuesPos;
+        int nonNullWritten = 0;
+        long src = srcAddr + (n - 1) * 8L;
+        for (int i = 0; i < n; i++, src -= 8) {
+            long v = Unsafe.getLong(src);
+            if (v == Numbers.LONG_NULL) {
+                setNullBit(startRow + i);
+                nullCount++;
+            } else {
+                Unsafe.putLong(dst, v);
+                dst += 8;
+                nonNullWritten++;
+            }
+        }
+        valuesPos += nonNullWritten * 8;
+        nonNullCount += nonNullWritten;
+        rowCount += n;
+    }
+
     /**
      * SYMBOL column bulk append: reads {@code n} 4-byte native symbol keys
      * from {@code srcAddr}. Each non-null key is translated into a
@@ -458,11 +769,15 @@ final class QwpColumnScratch implements QuietCloseable {
     void appendColumnSymbolKeys(long srcAddr, int n, SymbolTable st, QwpEgressConnSymbolDict dict) {
         int startRow = rowCount;
         ensureNullBitmapCapacity(startRow + n);
-        // Pre-grow symbol-ids buffer for the worst case (every input row is
-        // non-null) so the per-row hot path doesn't pay the capacity check on
-        // every iteration. Mirrors the pattern other appendColumn* bulk
-        // methods already use for valuesAddr.
         ensureSymbolIdsCapacity(4 * (nonNullCount + n));
+        // Pre-grow cum-bytes buffer too, mirroring the symbolIds pre-grow.
+        int cumNeeded = 4 * (nonNullCount + n + 1);
+        if (symbolBytesCumCapacity < cumNeeded) {
+            int newCap = Math.max(symbolBytesCumCapacity * 2, Math.max(INITIAL_BYTES, cumNeeded));
+            symbolBytesCumAddr = Unsafe.realloc(symbolBytesCumAddr, symbolBytesCumCapacity, newCap, MemoryTag.NATIVE_HTTP_CONN);
+            symbolBytesCumCapacity = newCap;
+        }
+        int cum = nonNullCount == 0 ? 0 : Unsafe.getInt(symbolBytesCumAddr + 4L * nonNullCount);
         IntIntHashMap k2c = connKeyToConnId;
         int nonNullWritten = 0;
         for (int i = 0; i < n; i++) {
@@ -481,6 +796,47 @@ final class QwpColumnScratch implements QuietCloseable {
                 }
                 int slot = nonNullCount + nonNullWritten;
                 Unsafe.putInt(symbolIdsAddr + 4L * slot, connId);
+                cum += QwpVarint.encodedLength(connId);
+                Unsafe.putInt(symbolBytesCumAddr + 4L * (slot + 1), cum);
+                nonNullWritten++;
+            }
+        }
+        nonNullCount += nonNullWritten;
+        rowCount += n;
+    }
+
+    void appendColumnSymbolKeysBwd(long srcAddr, int n, SymbolTable st, QwpEgressConnSymbolDict dict) {
+        int startRow = rowCount;
+        ensureNullBitmapCapacity(startRow + n);
+        ensureSymbolIdsCapacity(4 * (nonNullCount + n));
+        int cumNeeded = 4 * (nonNullCount + n + 1);
+        if (symbolBytesCumCapacity < cumNeeded) {
+            int newCap = Math.max(symbolBytesCumCapacity * 2, Math.max(INITIAL_BYTES, cumNeeded));
+            symbolBytesCumAddr = Unsafe.realloc(symbolBytesCumAddr, symbolBytesCumCapacity, newCap, MemoryTag.NATIVE_HTTP_CONN);
+            symbolBytesCumCapacity = newCap;
+        }
+        int cum = nonNullCount == 0 ? 0 : Unsafe.getInt(symbolBytesCumAddr + 4L * nonNullCount);
+        IntIntHashMap k2c = connKeyToConnId;
+        int nonNullWritten = 0;
+        long src = srcAddr + (n - 1) * 4L;
+        for (int i = 0; i < n; i++, src -= 4) {
+            int key = Unsafe.getInt(src);
+            if (key == SymbolTable.VALUE_IS_NULL) {
+                setNullBit(startRow + i);
+                nullCount++;
+            } else {
+                int mapIdx = k2c.keyIndex(key);
+                int connId;
+                if (mapIdx < 0) {
+                    connId = k2c.valueAt(mapIdx);
+                } else {
+                    connId = dict.addEntry(st.valueOf(key));
+                    k2c.putAt(mapIdx, key, connId);
+                }
+                int slot = nonNullCount + nonNullWritten;
+                Unsafe.putInt(symbolIdsAddr + 4L * slot, connId);
+                cum += QwpVarint.encodedLength(connId);
+                Unsafe.putInt(symbolBytesCumAddr + 4L * (slot + 1), cum);
                 nonNullWritten++;
             }
         }
@@ -688,6 +1044,7 @@ final class QwpColumnScratch implements QuietCloseable {
     void appendSymbolConnId(int connId) {
         ensureSymbolIdsCapacity(symbolIdsCapacity == 0 ? INITIAL_BYTES : 4 * (nonNullCount + 1));
         Unsafe.putInt(symbolIdsAddr + 4L * nonNullCount, connId);
+        recordSymbolBytes(connId);
         markNonNullAndAdvanceRow();
     }
 
@@ -733,6 +1090,10 @@ final class QwpColumnScratch implements QuietCloseable {
         this.valuesPos = 0;
         this.stringHeapPos = 0;
         this.arrayHeapPos = 0;
+        // Invalidate the Gorilla cache: a different batch with the same
+        // (nonNullsBefore, sliceNonNull, nonNullCount) would otherwise hit a
+        // stale entry from the previous batch's values.
+        cachedGorillaNonNullCount = -1;
         // Note: connKeyToConnId persists across batches within a single query --
         // resetting it here would force every batch to re-ship every symbol value
         // through the delta section. Only {@link #resetForNewQuery} clears it.
@@ -741,6 +1102,51 @@ final class QwpColumnScratch implements QuietCloseable {
         if (nullBitmapAddr != 0 && nullBitmapCapacity > 0) {
             Unsafe.setMemory(nullBitmapAddr, nullBitmapCapacity, (byte) 0);
         }
+    }
+
+    void clearConnKeyMap() {
+        connKeyToConnId.clear();
+    }
+
+    void ensureArrayHeapCapacity(int required) {
+        if (arrayHeapCapacity >= required) return;
+        int newCap = Math.max(arrayHeapCapacity * 2, Math.max(INITIAL_BYTES, required));
+        arrayHeapAddr = Unsafe.realloc(arrayHeapAddr, arrayHeapCapacity, newCap, MemoryTag.NATIVE_HTTP_CONN);
+        arrayHeapCapacity = newCap;
+    }
+
+    void markNonNullAndAdvanceRow() {
+        nonNullCount++;
+        rowCount++;
+    }
+
+    /**
+     * ARRAY: record the end-offset of the array bytes just written. Mirror of
+     * {@link #recordStringOffset}, sharing the slot-{@code nonNullCount + 1}
+     * convention with the implicit zero at slot 0.
+     */
+    void recordArrayOffset() {
+        int slotIdx = nonNullCount + 1;
+        int needed = 4 * (slotIdx + 1);
+        if (arrayOffsetsCapacity < needed) {
+            int newCap = Math.max(arrayOffsetsCapacity * 2, Math.max(INITIAL_BYTES, needed));
+            arrayOffsetsAddr = Unsafe.realloc(arrayOffsetsAddr, arrayOffsetsCapacity, newCap, MemoryTag.NATIVE_HTTP_CONN);
+            arrayOffsetsCapacity = newCap;
+        }
+        Unsafe.putInt(arrayOffsetsAddr + 4L * slotIdx, arrayHeapPos);
+    }
+
+    void recordSymbolBytes(int connId) {
+        int slotIdx = nonNullCount + 1;
+        int needed = 4 * (slotIdx + 1);
+        if (symbolBytesCumCapacity < needed) {
+            int newCap = Math.max(symbolBytesCumCapacity * 2, Math.max(INITIAL_BYTES, needed));
+            symbolBytesCumAddr = Unsafe.realloc(symbolBytesCumAddr, symbolBytesCumCapacity, newCap, MemoryTag.NATIVE_HTTP_CONN);
+            symbolBytesCumCapacity = newCap;
+        }
+        int prevCum = nonNullCount == 0 ? 0
+                : Unsafe.getInt(symbolBytesCumAddr + 4L * nonNullCount);
+        Unsafe.putInt(symbolBytesCumAddr + 4L * slotIdx, prevCum + QwpVarint.encodedLength(connId));
     }
 
     /**
@@ -755,7 +1161,7 @@ final class QwpColumnScratch implements QuietCloseable {
      * drops -- a DoS surface for slow clients or bursty workloads.
      */
     void resetForNewQuery() {
-        connKeyToConnId.clear();
+        clearConnKeyMap();
         // Roll the final batch of the previous query into the peak counters
         // before we use them to decide whether to shrink.
         updatePeakUsage();
@@ -812,53 +1218,52 @@ final class QwpColumnScratch implements QuietCloseable {
                 arrayHeapCapacity = target;
             }
         }
+        if (arrayOffsetsCapacity > 0 && (peakArrayOffsetsBytes == 0
+                || arrayOffsetsCapacity >= (long) peakArrayOffsetsBytes * SHRINK_TRIGGER_FACTOR)) {
+            target = shrinkTarget(peakArrayOffsetsBytes);
+            if (target < arrayOffsetsCapacity) {
+                arrayOffsetsAddr = Unsafe.realloc(arrayOffsetsAddr, arrayOffsetsCapacity, target, MemoryTag.NATIVE_HTTP_CONN);
+                arrayOffsetsCapacity = target;
+            }
+        }
+        if (symbolBytesCumCapacity > 0 && (peakSymbolBytesCumBytes == 0
+                || symbolBytesCumCapacity >= (long) peakSymbolBytesCumBytes * SHRINK_TRIGGER_FACTOR)) {
+            target = shrinkTarget(peakSymbolBytesCumBytes);
+            if (target < symbolBytesCumCapacity) {
+                symbolBytesCumAddr = Unsafe.realloc(symbolBytesCumAddr, symbolBytesCumCapacity, target, MemoryTag.NATIVE_HTTP_CONN);
+                symbolBytesCumCapacity = target;
+            }
+        }
         peakValuesBytes = 0;
         peakNullBitmapBytes = 0;
         peakStringHeapBytes = 0;
         peakStringOffsetsBytes = 0;
         peakSymbolIdsBytes = 0;
+        peakSymbolBytesCumBytes = 0;
         peakArrayHeapBytes = 0;
+        peakArrayOffsetsBytes = 0;
     }
 
     /**
-     * Computes the shrink target for a buffer given its per-query peak usage.
-     * Never goes below {@link #INITIAL_BYTES}; rounds at
-     * {@link #SHRINK_TARGET_FACTOR} x peak for non-zero peaks.
+     * Zeroes the in-batch position counters in place so the next batch reuses
+     * the existing native heap allocations from byte 0. Pre-query state shaped
+     * by {@link #beginBatch} (def, capacities, connKeyToConnId map) is left
+     * intact -- this is intentionally cheaper than {@link #beginBatch} so the
+     * happy-path batching loop pays a constant per-iteration cost identical to
+     * today's per-batch reset.
      */
-    private static int shrinkTarget(int peak) {
-        if (peak == 0) {
-            return INITIAL_BYTES;
+    void resetPositions() {
+        rowCount = 0;
+        nonNullCount = 0;
+        nullCount = 0;
+        valuesPos = 0;
+        stringHeapPos = 0;
+        arrayHeapPos = 0;
+        cachedGorillaNonNullCount = -1;
+        // Re-zero the null bitmap so appendNull's OR-in semantics still work.
+        // Matches the bitmap-zero step in beginBatch.
+        if (nullBitmapAddr != 0 && nullBitmapCapacity > 0) {
+            Unsafe.setMemory(nullBitmapAddr, nullBitmapCapacity, (byte) 0);
         }
-        long target = (long) peak * SHRINK_TARGET_FACTOR;
-        return (int) Math.max(INITIAL_BYTES, target);
-    }
-
-    /**
-     * Rolls the current batch's footprint into the peak counters. Called from
-     * {@link #beginBatch} (just before positions reset) and from
-     * {@link #resetForNewQuery} (to catch the final batch of a query).
-     */
-    private void updatePeakUsage() {
-        if (valuesPos > peakValuesBytes) peakValuesBytes = valuesPos;
-        if (stringHeapPos > peakStringHeapBytes) peakStringHeapBytes = stringHeapPos;
-        if (arrayHeapPos > peakArrayHeapBytes) peakArrayHeapBytes = arrayHeapPos;
-        int offsetsBytes = nonNullCount > 0 ? 4 * (nonNullCount + 1) : 0;
-        if (offsetsBytes > peakStringOffsetsBytes) peakStringOffsetsBytes = offsetsBytes;
-        int symIdsBytes = 4 * nonNullCount;
-        if (symIdsBytes > peakSymbolIdsBytes) peakSymbolIdsBytes = symIdsBytes;
-        int bitmapBytes = (rowCount + 7) >>> 3;
-        if (bitmapBytes > peakNullBitmapBytes) peakNullBitmapBytes = bitmapBytes;
-    }
-
-    void ensureArrayHeapCapacity(int required) {
-        if (arrayHeapCapacity >= required) return;
-        int newCap = Math.max(arrayHeapCapacity * 2, Math.max(INITIAL_BYTES, required));
-        arrayHeapAddr = Unsafe.realloc(arrayHeapAddr, arrayHeapCapacity, newCap, MemoryTag.NATIVE_HTTP_CONN);
-        arrayHeapCapacity = newCap;
-    }
-
-    void markNonNullAndAdvanceRow() {
-        nonNullCount++;
-        rowCount++;
     }
 }

@@ -34,6 +34,7 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.TxnScoreboard;
 import io.questdb.cairo.pool.PoolListener;
 import io.questdb.cairo.pool.ReaderPool;
 import io.questdb.cairo.pool.ex.EntryLockedException;
@@ -44,6 +45,7 @@ import io.questdb.std.CharSequenceObjHashMap;
 import io.questdb.std.Chars;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
+import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
@@ -59,6 +61,7 @@ import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.cairo.TableModel;
 import io.questdb.test.cairo.TestFilesFacade;
 import io.questdb.test.cairo.TestTableReaderRecordCursor;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
@@ -71,7 +74,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.fail;
@@ -338,7 +343,7 @@ public class ReaderPoolTest extends AbstractCairoTest {
                                 } else {
                                     copiedReader = pool.get(tableToken);
                                     Os.sleep(1); // wait a bit
-                                    reader = pool.getCopyOf(copiedReader);
+                                    reader = pool.getCopyOf(copiedReader, null);
                                 }
 
                                 // Just read the table contents.
@@ -363,6 +368,368 @@ public class ReaderPoolTest extends AbstractCairoTest {
             Assert.assertEquals(0, halt.getCount());
             Assert.assertEquals(0, errors.get());
         });
+    }
+
+    // Covers the refreshAt()/getCopyOf() half of the same fix as
+    // testConcurrentGetRefreshFailureDoesNotHandOutDisposedReader. PR #7251 removed the failure-path
+    // close() from BOTH R.refresh() and R.refreshAt(); this exercises the refreshAt() branch.
+    //
+    // getCopyOf(src) requires src to be a pooled R holding its own slot, and get0()'s copyOf branch
+    // only calls tenant.refreshAt(supervisor, copyOfTenant) when the CAS-acquired slot already holds a
+    // returned tenant. So this uses a 2-slot pool: src holds slot 0 (kept checked out for the whole
+    // test) while a second reader R1 - opened at a newer txn and returned to the pool - holds slot 1.
+    // getCopyOf(src) lands on slot 1, sees R1.txn > src.txn, takes goActiveAtTxn()'s downgrade branch
+    // (init() -> openSymbolMaps()), and the injected fault makes the symbol-offset (.o) open throw. If
+    // refreshAt() were to close() on that failure it would returnToPool() the half-dead reader before
+    // get0() disposes it, letting a concurrent get() acquire a reader whose _txn mapping is already
+    // gone and dereference it - the "roTxMemBase is null" NPE. A correct pool keeps the slot owned by
+    // the disposing thread until it is fully gone, so the contender only ever sees
+    // EntryUnavailableException and never an NPE.
+    @Test
+    public void testConcurrentGetCopyOfRefreshFailureDoesNotHandOutDisposedReader() throws Exception {
+        final AtomicReference<TableReader> pooledReader = new AtomicReference<>();
+        final AtomicLong disposingThreadId = new AtomicLong(-1);
+        final AtomicBoolean isSymbolFaultEnabled = new AtomicBoolean();
+        final AtomicBoolean hasGateFired = new AtomicBoolean();
+        final AtomicReference<Throwable> refreshError = new AtomicReference<>();
+        final AtomicReference<Throwable> contenderError = new AtomicReference<>();
+        final CountDownLatch readerReleased = new CountDownLatch(1);
+        final CountDownLatch contenderDone = new CountDownLatch(1);
+
+        final TestFilesFacade ff = new TestFilesFacade() {
+            boolean isCalled = false;
+
+            @Override
+            public void munmap(long address, long size, int memoryTag) {
+                final TableReader r = pooledReader.get();
+                // The disposing thread frees _txn (nulling roTxMemBase) before it stops being open.
+                // The first munmap once isOpen() is false (the _cv unmap) is past that point: park
+                // here so the contender grabs a reader whose _txn mapping is already gone.
+                if (r != null
+                        && Thread.currentThread().threadId() == disposingThreadId.get()
+                        && !r.isOpen()
+                        && hasGateFired.compareAndSet(false, true)) {
+                    readerReleased.countDown();
+                    try {
+                        contenderDone.await(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                super.munmap(address, size, memoryTag);
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                // Fault only the open of the symbol-offset (.o) file on the disposing thread, reached
+                // via init() -> openSymbolMaps() inside goActiveAtTxn()'s downgrade. exists() is left
+                // to pass so only a real file's open fails.
+                if (isSymbolFaultEnabled.get()
+                        && Thread.currentThread().threadId() == disposingThreadId.get()
+                        && Utf8s.endsWithAscii(name, ".o")) {
+                    isCalled = true;
+                    return -1;
+                }
+                return super.openRO(name);
+            }
+
+            @Override
+            public boolean wasCalled() {
+                return isCalled;
+            }
+        };
+
+        final CairoConfiguration poolConfig = new DefaultTestCairoConfiguration(root) {
+            @Override
+            public @NotNull FilesFacade getFilesFacade() {
+                return ff;
+            }
+
+            @Override
+            public int getPoolSegmentSize() {
+                return 2;
+            }
+
+            @Override
+            public int getReaderPoolMaxSegments() {
+                return 1;
+            }
+
+            @Override
+            public long getSpinLockTimeout() {
+                return 250;
+            }
+        };
+
+        assertWithPool(pool -> {
+            final String tableName = "copyOfRefreshFailure";
+            TableModel model = new TableModel(configuration, tableName, PartitionBy.DAY)
+                    .col("sym", ColumnType.SYMBOL)
+                    .timestamp("ts");
+            AbstractCairoTest.create(model);
+            final TableToken tableToken = engine.verifyTableName(tableName);
+
+            // Keep the table's scoreboard memory alive across the disposal so the contender's
+            // acquireTxn() reads a live scoreboard and fails on the null _txn, not a freed scoreboard.
+            final TxnScoreboard scoreboardHold = engine.getTxnScoreboardPool().getTxnScoreboard(tableToken);
+            TableReader src = null;
+            try {
+                // T1: one row in the first partition.
+                try (TableWriter w = newOffPoolWriter(configuration, tableName)) {
+                    TableWriter.Row r = w.newRow(1);
+                    r.putSym(0, "foo");
+                    r.append();
+                    w.commit();
+                }
+
+                // src opens at T1 and takes slot 0; keep it checked out for the whole test so the
+                // contender is forced onto slot 1 and never onto slot 0.
+                src = pool.get(tableToken);
+
+                // T2: a second row in a NEW partition, so a copyOf onto a T2 reader must downgrade.
+                try (TableWriter w = newOffPoolWriter(configuration, tableName)) {
+                    TableWriter.Row r = w.newRow(Micros.DAY_MICROS + 1);
+                    r.putSym(0, "bar");
+                    r.append();
+                    w.commit();
+                }
+
+                // R1 opens at T2 and takes slot 1, then returns to the pool (stays open, R1.txn == T2).
+                final TableReader r1 = pool.get(tableToken);
+                pooledReader.set(r1);
+                r1.close();
+
+                final Thread contender = new Thread(() -> {
+                    try {
+                        if (!readerReleased.await(10, TimeUnit.SECONDS)) {
+                            return;
+                        }
+                        final long deadline = configuration.getMillisecondClock().getTicks() + 1000;
+                        while (configuration.getMillisecondClock().getTicks() < deadline) {
+                            try (TableReader r = pool.get(tableToken)) {
+                                Assert.assertTrue(r.isOpen());
+                                break;
+                            } catch (EntryUnavailableException retry) {
+                                Os.pause();
+                            }
+                        }
+                    } catch (Throwable th) {
+                        contenderError.set(th);
+                    } finally {
+                        Path.clearThreadLocals();
+                        contenderDone.countDown();
+                    }
+                });
+                contender.start();
+
+                final TableReader srcRef = src;
+                final Thread disposer = new Thread(() -> {
+                    disposingThreadId.set(Thread.currentThread().threadId());
+                    isSymbolFaultEnabled.set(true);
+                    // getCopyOf(src) lands on slot 1's R1 (R1.txn T2 > src.txn T1), downgrades via
+                    // init() -> openSymbolMaps(), and the faulted .o open throws out of refreshAt().
+                    try (TableReader ignore = pool.getCopyOf(srcRef, null)) {
+                        Assert.fail("getCopyOf refresh should have failed");
+                    } catch (Throwable th) {
+                        refreshError.set(th);
+                    } finally {
+                        isSymbolFaultEnabled.set(false);
+                        Path.clearThreadLocals();
+                        // Safety net so the contender never blocks if the disposal misses the gate.
+                        readerReleased.countDown();
+                    }
+                });
+                disposer.start();
+
+                disposer.join();
+                contender.join();
+
+                Assert.assertTrue("injected symbol fault never fired", ff.wasCalled());
+                Assert.assertTrue("reader disposal never reached the parked munmap", hasGateFired.get());
+                Assert.assertNotNull("the getCopyOf refresh should have failed", refreshError.get());
+
+                final Throwable contenderErr = contenderError.get();
+                if (contenderErr != null) {
+                    throw new AssertionError(
+                            "ReaderPool handed a being-disposed reader to a concurrent get()", contenderErr);
+                }
+
+                // The disposing thread must leave the slot cleanly reclaimable: once it is gone,
+                // a fresh get() returns a usable, open reader rather than a leaked or stuck slot.
+                try (TableReader reclaimed = pool.get(tableToken)) {
+                    Assert.assertTrue("pool slot was not cleanly reclaimed after disposal", reclaimed.isOpen());
+                }
+            } finally {
+                // src (slot 0) is held for the whole window; close it only after both threads join.
+                Misc.free(src);
+                Misc.free(scoreboardHold);
+            }
+        }, poolConfig);
+    }
+
+    // When goActive()/reload() throws while a pooled reader is being refreshed, ReaderPool.R.refresh()
+    // catches it and calls close(), which returnToPool()'s the reader: its slot is released while the
+    // reader is still assigned and still open. get0()'s own catch then disposes the same reader via
+    // goodbye()+close(). Between the release and the dispose a concurrent get() can acquire the
+    // half-dead reader and dereference its already-freed _txn mapping, producing the
+    // "roTxMemBase is null" NPE. This drives that exact interleaving deterministically.
+    //
+    // A single-slot pool forces both threads onto the same reader. The injected fault makes the
+    // refreshing thread's metadata reload throw; the FilesFacade then parks that thread inside its
+    // disposal - at the first munmap after the reader stops reporting open, i.e. after _txn was
+    // freed - and releases the second thread to contend for the just-released slot. A correct pool
+    // keeps the slot owned by the disposing thread until it is fully gone, so the second thread only
+    // ever sees EntryUnavailableException and never an NPE.
+    @Test
+    public void testConcurrentGetRefreshFailureDoesNotHandOutDisposedReader() throws Exception {
+        final AtomicReference<TableReader> pooledReader = new AtomicReference<>();
+        final AtomicLong disposingThreadId = new AtomicLong(-1);
+        final AtomicBoolean isMetaFaultEnabled = new AtomicBoolean();
+        final AtomicBoolean hasGateFired = new AtomicBoolean();
+        final AtomicReference<Throwable> refreshError = new AtomicReference<>();
+        final AtomicReference<Throwable> contenderError = new AtomicReference<>();
+        final CountDownLatch readerReleased = new CountDownLatch(1);
+        final CountDownLatch contenderDone = new CountDownLatch(1);
+
+        final TestFilesFacade ff = new TestFilesFacade() {
+            boolean isCalled = false;
+
+            @Override
+            public void munmap(long address, long size, int memoryTag) {
+                final TableReader r = pooledReader.get();
+                // The disposing thread frees _txn (nulling roTxMemBase) before it stops being open.
+                // The first munmap once isOpen() is false (the _cv unmap) is past that point: park
+                // here so the contender grabs a reader whose _txn mapping is already gone.
+                if (r != null
+                        && Thread.currentThread().threadId() == disposingThreadId.get()
+                        && !r.isOpen()
+                        && hasGateFired.compareAndSet(false, true)) {
+                    readerReleased.countDown();
+                    try {
+                        contenderDone.await(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                super.munmap(address, size, memoryTag);
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                if (isMetaFaultEnabled.get()
+                        && Thread.currentThread().threadId() == disposingThreadId.get()
+                        && Utf8s.endsWithAscii(name, TableUtils.META_FILE_NAME)) {
+                    isCalled = true;
+                    return -1;
+                }
+                return super.openRO(name);
+            }
+
+            @Override
+            public boolean wasCalled() {
+                return isCalled;
+            }
+        };
+
+        final CairoConfiguration poolConfig = new DefaultTestCairoConfiguration(root) {
+            @Override
+            public @NotNull FilesFacade getFilesFacade() {
+                return ff;
+            }
+
+            @Override
+            public int getPoolSegmentSize() {
+                return 1;
+            }
+
+            @Override
+            public int getReaderPoolMaxSegments() {
+                return 1;
+            }
+
+            @Override
+            public long getSpinLockTimeout() {
+                return 250;
+            }
+        };
+
+        assertWithPool(pool -> {
+            // Keep the table's scoreboard memory alive across the disposal so the contender's
+            // acquireTxn() reads a live scoreboard and fails on the null _txn, not a freed scoreboard.
+            final TxnScoreboard scoreboardHold = engine.getTxnScoreboardPool().getTxnScoreboard(uTableToken);
+            try {
+                // Prime the single slot: open a reader and return it; it stays open in the pool.
+                final TableReader primed = pool.get(uTableToken);
+                pooledReader.set(primed);
+                primed.close();
+
+                // Bump the metadata version so the refresh takes the slow metadata-reload path, where
+                // the injected _meta fault makes goActive() throw. Written via the unfaulted config.
+                try (TableWriter w = newOffPoolWriter(configuration, "u")) {
+                    w.addColumn("x", ColumnType.INT, AllowAllSecurityContext.INSTANCE);
+                }
+
+                final Thread contender = new Thread(() -> {
+                    try {
+                        if (!readerReleased.await(10, TimeUnit.SECONDS)) {
+                            return;
+                        }
+                        final long deadline = configuration.getMillisecondClock().getTicks() + 1000;
+                        while (configuration.getMillisecondClock().getTicks() < deadline) {
+                            try (TableReader r = pool.get(uTableToken)) {
+                                Assert.assertTrue(r.isOpen());
+                                break;
+                            } catch (EntryUnavailableException retry) {
+                                Os.pause();
+                            }
+                        }
+                    } catch (Throwable th) {
+                        contenderError.set(th);
+                    } finally {
+                        Path.clearThreadLocals();
+                        contenderDone.countDown();
+                    }
+                });
+                contender.start();
+
+                final Thread refresher = new Thread(() -> {
+                    disposingThreadId.set(Thread.currentThread().threadId());
+                    isMetaFaultEnabled.set(true);
+                    try (TableReader ignore = pool.get(uTableToken)) {
+                        Assert.fail("refresh-get should have failed");
+                    } catch (Throwable th) {
+                        refreshError.set(th);
+                    } finally {
+                        isMetaFaultEnabled.set(false);
+                        Path.clearThreadLocals();
+                        // Safety net so the contender never blocks if the disposal misses the gate.
+                        readerReleased.countDown();
+                    }
+                });
+                refresher.start();
+
+                refresher.join();
+                contender.join();
+
+                Assert.assertTrue("injected metadata fault never fired", ff.wasCalled());
+                Assert.assertTrue("reader disposal never reached the parked munmap", hasGateFired.get());
+                Assert.assertNotNull("the refresh-get should have failed", refreshError.get());
+
+                final Throwable contenderErr = contenderError.get();
+                if (contenderErr != null) {
+                    throw new AssertionError(
+                            "ReaderPool handed a being-disposed reader to a concurrent get()", contenderErr);
+                }
+
+                // The disposing thread must leave the slot cleanly reclaimable: once it is gone,
+                // a fresh get() returns a usable, open reader rather than a leaked or stuck slot.
+                try (TableReader reclaimed = pool.get(uTableToken)) {
+                    Assert.assertTrue("pool slot was not cleanly reclaimed after disposal", reclaimed.isOpen());
+                }
+            } finally {
+                Misc.free(scoreboardHold);
+            }
+        }, poolConfig);
     }
 
     @Test
@@ -561,7 +928,7 @@ public class ReaderPoolTest extends AbstractCairoTest {
                 final String expected = sink.toString();
 
                 TableReader copyReaderRef;
-                try (TableReader copyReader = pool.getCopyOf(ogReader)) {
+                try (TableReader copyReader = pool.getCopyOf(ogReader, null)) {
                     copyReaderRef = copyReader;
                     cursor.of(copyReader);
                     println(copyReader.getMetadata(), cursor);
@@ -601,7 +968,7 @@ public class ReaderPoolTest extends AbstractCairoTest {
                 println(ogReader.getMetadata(), cursor);
                 final String expected = sink.toString();
 
-                try (TableReader copyReader = pool.getCopyOf(ogReader)) {
+                try (TableReader copyReader = pool.getCopyOf(ogReader, null)) {
                     cursor.of(copyReader);
                     println(copyReader.getMetadata(), cursor);
                     final String copyActual = sink.toString();
@@ -654,7 +1021,7 @@ public class ReaderPoolTest extends AbstractCairoTest {
                     Assert.assertNotEquals(expected, newerTxnActual);
                 }
 
-                try (TableReader copyReader = pool.getCopyOf(ogReader)) {
+                try (TableReader copyReader = pool.getCopyOf(ogReader, null)) {
                     Assert.assertSame(newerTxnReaderRef, copyReader);
                     cursor.of(copyReader);
                     println(copyReader.getMetadata(), cursor);
@@ -712,7 +1079,7 @@ public class ReaderPoolTest extends AbstractCairoTest {
                 println(ogReader.getMetadata(), cursor);
                 final String expected = sink.toString();
 
-                try (TableReader copyReader = pool.getCopyOf(ogReader)) {
+                try (TableReader copyReader = pool.getCopyOf(ogReader, null)) {
                     cursor.of(copyReader);
                     println(copyReader.getMetadata(), cursor);
                     final String copyActual = sink.toString();
@@ -759,7 +1126,7 @@ public class ReaderPoolTest extends AbstractCairoTest {
                 }
 
                 // We should get the same reader as before since getCopyOf() is no-op in this case.
-                try (TableReader copyReader = pool.getCopyOf(ogReader)) {
+                try (TableReader copyReader = pool.getCopyOf(ogReader, null)) {
                     Assert.assertSame(sameTxnReaderRef, copyReader);
                     cursor.of(copyReader);
                     println(copyReader.getMetadata(), cursor);
@@ -767,6 +1134,51 @@ public class ReaderPoolTest extends AbstractCairoTest {
 
                     Assert.assertEquals(expected, copyActual);
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testCopyOfSize() throws Exception {
+        // A copy reports the source row count, both as a new reader and as a pooled
+        // reader that the copy moves to the source txn.
+        assertWithPool(pool -> {
+            final String tableName = "test";
+            TableModel model = new TableModel(configuration, tableName, PartitionBy.DAY)
+                    .col("sym", ColumnType.SYMBOL)
+                    .timestamp("ts");
+            AbstractCairoTest.create(model);
+
+            try (TableWriter writer = newOffPoolWriter(configuration, tableName)) {
+                TableWriter.Row r = writer.newRow(1);
+                r.putSym(0, "foo");
+                r.append();
+                writer.commit();
+            }
+
+            final TableToken tableToken = engine.verifyTableName(tableName);
+            TableReader copyReaderRef;
+            try (
+                    TableReader ogReader = pool.get(tableToken);
+                    TableReader copyReader = pool.getCopyOf(ogReader, null)
+            ) {
+                copyReaderRef = copyReader;
+                Assert.assertEquals(1, copyReader.size());
+            }
+
+            try (TableWriter writer = newOffPoolWriter(configuration, tableName)) {
+                TableWriter.Row r = writer.newRow(Micros.DAY_MICROS + 1);
+                r.putSym(0, "bar");
+                r.append();
+                writer.commit();
+            }
+
+            try (
+                    TableReader ogReader = pool.get(tableToken);
+                    TableReader copyReader = pool.getCopyOf(ogReader, null)
+            ) {
+                Assert.assertSame(copyReaderRef, copyReader);
+                Assert.assertEquals(2, copyReader.size());
             }
         });
     }
@@ -820,6 +1232,192 @@ public class ReaderPoolTest extends AbstractCairoTest {
                 Assert.assertNotNull(reader);
             }
         });
+    }
+
+    @Test
+    public void testFailedCloseReleasesReader() throws Exception {
+        execute("CREATE TABLE fp AS (SELECT timestamp_sequence('2024-01-01', 3_600_000_000L) ts, x v FROM long_sequence(48)) TIMESTAMP(ts) PARTITION BY DAY");
+        final TableToken tableToken = engine.verifyTableName("fp");
+        final AtomicBoolean isArmed = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public void munmap(long address, long size, int memoryTag) {
+                if (isArmed.compareAndSet(true, false)) {
+                    throw CairoException.critical(0).put("injected munmap failure");
+                }
+                super.munmap(address, size, memoryTag);
+            }
+        };
+        assertWithPool(pool -> {
+            final ReaderPool.R reader = pool.get(tableToken);
+            Assert.assertEquals(2, reader.getPartitionCount());
+            reader.openPartition(0);
+            reader.openPartition(1);
+            isArmed.set(true);
+            try {
+                reader.close();
+                Assert.fail();
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "injected munmap failure");
+            }
+            Assert.assertFalse(reader.isOpen());
+            Assert.assertEquals(0, pool.getBusyCount());
+
+            final ReaderPool.R detached = pool.get(tableToken);
+            Assert.assertNotSame(reader, detached);
+            Assert.assertEquals(48, detached.size());
+            pool.detach(detached);
+            detached.incrementDetachedRefCount();
+            detached.openPartition(0);
+            detached.openPartition(1);
+            isArmed.set(true);
+            try {
+                detached.close();
+                Assert.fail();
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "injected munmap failure");
+            }
+            Assert.assertEquals(0, detached.getDetachedRefCount());
+            pool.attach(detached);
+            detached.close();
+            Assert.assertEquals(0, pool.getBusyCount());
+        }, new DefaultTestCairoConfiguration(root) {
+            @Override
+            public @NotNull FilesFacade getFilesFacade() {
+                return ff;
+            }
+
+            @Override
+            public int getInactiveReaderMaxOpenPartitions() {
+                return 1;
+            }
+        });
+    }
+
+    @Test
+    public void testFailedCloseRetryKeepsOtherBorrowerSlot() throws Exception {
+        execute("CREATE TABLE fp AS (SELECT timestamp_sequence('2024-01-01', 3_600_000_000L) ts, x v FROM long_sequence(48)) TIMESTAMP(ts) PARTITION BY DAY");
+        final TableToken tableToken = engine.verifyTableName("fp");
+        final AtomicBoolean isFailing = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public void munmap(long address, long size, int memoryTag) {
+                if (isFailing.get()) {
+                    throw CairoException.critical(0).put("injected munmap failure");
+                }
+                super.munmap(address, size, memoryTag);
+            }
+        };
+        assertWithPool(pool -> {
+            final ReaderPool.R failed = pool.get(tableToken);
+            failed.openPartition(0);
+            failed.openPartition(1);
+            isFailing.set(true);
+            try {
+                failed.close();
+                Assert.fail();
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "injected munmap failure");
+                Assert.assertEquals(1, e.getSuppressed().length);
+            } finally {
+                isFailing.set(false);
+            }
+            Assert.assertTrue(failed.isOpen());
+            Assert.assertEquals(0, pool.getBusyCount());
+
+            final ReaderPool.R borrowed = pool.get(tableToken);
+            Assert.assertNotSame(failed, borrowed);
+            Assert.assertEquals(failed.getIndex(), borrowed.getIndex());
+            Assert.assertEquals(1, pool.getBusyCount());
+
+            failed.close();
+            Assert.assertFalse(failed.isOpen());
+            Assert.assertEquals(1, pool.getBusyCount());
+
+            final ReaderPool.R next = pool.get(tableToken);
+            Assert.assertNotSame(borrowed, next);
+            Assert.assertNotSame(failed, next);
+            Assert.assertEquals(2, pool.getBusyCount());
+            Assert.assertEquals(48, borrowed.size());
+            Assert.assertEquals(48, next.size());
+            next.close();
+            borrowed.close();
+            Assert.assertTrue(borrowed.isOpen());
+            Assert.assertEquals(0, pool.getBusyCount());
+        }, new DefaultTestCairoConfiguration(root) {
+            @Override
+            public @NotNull FilesFacade getFilesFacade() {
+                return ff;
+            }
+
+            @Override
+            public int getInactiveReaderMaxOpenPartitions() {
+                return 1;
+            }
+        });
+    }
+
+    @Test
+    public void testFailedLockFreesSlotsForGetAndLock() throws Exception {
+        // A lock that meets a busy reader hands back the slot it took before it: get() can use every slot again, and
+        // another thread can lock once the reader is closed.
+        assertWithPool(pool -> {
+            final TableReader idle = pool.get(uTableToken);
+            final TableReader busy = pool.get(uTableToken);
+            idle.close();
+            Assert.assertFalse(lockAndUnlockInThread(pool, uTableToken));
+            Assert.assertFalse(idle.isOpen());
+            Assert.assertTrue(busy.isOpen());
+            busy.close();
+
+            // the pool holds two readers
+            try (TableReader r1 = pool.get(uTableToken); TableReader r2 = pool.get(uTableToken)) {
+                Assert.assertNotSame(r1, r2);
+                Assert.assertEquals(2, pool.getBusyCount());
+            }
+            Assert.assertTrue(lockAndUnlockInThread(pool, uTableToken));
+            Assert.assertEquals(0, pool.getBusyCount());
+        }, poolConfiguration(2, 1));
+    }
+
+    @Test
+    public void testFailedLockInSecondSegmentLeavesEntryUnlocked() throws Exception {
+        // The busy reader sits past the first segment: the failed lock must still unlock the entry, whose lock sits in
+        // the first segment, or no thread could take a reader of the table again.
+        assertWithPool(pool -> {
+            final TableReader r0 = pool.get(uTableToken);
+            final TableReader r1 = pool.get(uTableToken);
+            final TableReader busy = pool.get(uTableToken);
+            r0.close();
+            r1.close();
+            Assert.assertFalse(lockAndUnlockInThread(pool, uTableToken));
+
+            try (TableReader r = pool.get(uTableToken)) {
+                Assert.assertTrue(r.isOpen());
+                Assert.assertEquals(2, pool.getBusyCount());
+            }
+            busy.close();
+            Assert.assertTrue(lockAndUnlockInThread(pool, uTableToken));
+            Assert.assertEquals(0, pool.getBusyCount());
+        }, poolConfiguration(2, 2));
+    }
+
+    @Test
+    public void testFailedLockOnOwnBusyReaderFreesSlots() throws Exception {
+        // The thread that locks holds a busy reader itself, past an idle one
+        assertWithPool(pool -> {
+            final TableReader idle = pool.get(uTableToken);
+            final TableReader busy = pool.get(uTableToken);
+            idle.close();
+            Assert.assertFalse(pool.lock(uTableToken));
+            Assert.assertTrue(busy.isOpen());
+            busy.close();
+
+            Assert.assertTrue(lockAndUnlockInThread(pool, uTableToken));
+            try (TableReader r1 = pool.get(uTableToken); TableReader r2 = pool.get(uTableToken)) {
+                Assert.assertNotSame(r1, r2);
+            }
+        }, poolConfiguration(2, 1));
     }
 
     @Test
@@ -889,6 +1487,90 @@ public class ReaderPoolTest extends AbstractCairoTest {
                 reader.close();
             }
         });
+    }
+
+    @Test
+    public void testGetOwnerThreads() throws Exception {
+        // getOwnerThreads() lists the thread that holds each slot of a table, in every segment of the
+        // pool, and takes no slot. It lists a reader that the calling thread holds, and leaves out the
+        // slots of a lock() that the calling thread holds, which lock() on the thread passes over. A
+        // failed lock() of the calling thread keeps no slot.
+        final CairoConfiguration poolConfig = new DefaultTestCairoConfiguration(root) {
+            @Override
+            public int getPoolSegmentSize() {
+                return 2;
+            }
+        };
+        assertWithPool(pool -> {
+            final LongList owners = new LongList();
+            final long thread = Thread.currentThread().threadId();
+            // the pool has no entry for the table
+            pool.getOwnerThreads(uTableToken, owners);
+            Assert.assertEquals("[]", owners.toString());
+
+            // the first slot holds a reader that no thread holds
+            pool.get(uTableToken).close();
+            pool.getOwnerThreads(uTableToken, owners);
+            Assert.assertEquals("[]", owners.toString());
+
+            // this thread holds the reader in the first slot, and another thread the second slot
+            final TableReader firstReader = pool.get(uTableToken);
+            final CountDownLatch isHolding = new CountDownLatch(1);
+            final CountDownLatch isReleased = new CountDownLatch(1);
+            final AtomicLong otherThread = new AtomicLong();
+            final AtomicReference<Throwable> holderError = new AtomicReference<>();
+            final Thread holder = new Thread(() -> {
+                try (TableReader ignore = pool.get(uTableToken)) {
+                    otherThread.set(Thread.currentThread().threadId());
+                    isHolding.countDown();
+                    isReleased.await();
+                } catch (Throwable th) {
+                    holderError.set(th);
+                } finally {
+                    Path.clearThreadLocals();
+                }
+            });
+            holder.start();
+            try {
+                Assert.assertTrue(isHolding.await(30, TimeUnit.SECONDS));
+                pool.getOwnerThreads(uTableToken, owners);
+                Assert.assertEquals("[" + thread + "," + otherThread.get() + "]", owners.toString());
+                owners.clear();
+
+                // a lock attempt of this thread takes the first slot, fails at the second, and frees
+                // the first slot again
+                firstReader.close();
+                Assert.assertFalse(pool.lock(uTableToken));
+                pool.getOwnerThreads(uTableToken, owners);
+                Assert.assertEquals("[" + otherThread.get() + "]", owners.toString());
+                owners.clear();
+
+                // the failed lock attempt kept no slot, so this thread's next reader takes the first
+                // slot again
+                try (TableReader ignore = pool.get(uTableToken)) {
+                    pool.getOwnerThreads(uTableToken, owners);
+                    Assert.assertEquals("[" + thread + "," + otherThread.get() + "]", owners.toString());
+                    owners.clear();
+                }
+            } finally {
+                isReleased.countDown();
+                holder.join();
+            }
+            Assert.assertNull(holderError.get());
+            pool.getOwnerThreads(uTableToken, owners);
+            Assert.assertEquals("[]", owners.toString());
+
+            // the lock of this thread holds every slot with no tenant
+            Assert.assertTrue(pool.lock(uTableToken));
+            try {
+                pool.getOwnerThreads(uTableToken, owners);
+                Assert.assertEquals("[]", owners.toString());
+            } finally {
+                pool.unlock(uTableToken);
+            }
+            pool.getOwnerThreads(uTableToken, owners);
+            Assert.assertEquals("[]", owners.toString());
+        }, poolConfig);
     }
 
     @Test
@@ -1329,6 +2011,45 @@ public class ReaderPoolTest extends AbstractCairoTest {
             pool.unlock(tableToken);
             Assert.assertEquals(1, counter.get());
         });
+    }
+
+    // Locks the entry of the table on another thread, and unlocks it there when locked: the thread that locks must
+    // be the one that unlocks. Returns whether it locked.
+    private static boolean lockAndUnlockInThread(ReaderPool pool, TableToken tableToken) throws InterruptedException {
+        final AtomicBoolean isLocked = new AtomicBoolean();
+        final AtomicReference<Throwable> error = new AtomicReference<>();
+        final Thread thread = new Thread(() -> {
+            try {
+                if (pool.lock(tableToken)) {
+                    isLocked.set(true);
+                    pool.unlock(tableToken);
+                }
+            } catch (Throwable th) {
+                error.set(th);
+            } finally {
+                Path.clearThreadLocals();
+            }
+        });
+        thread.start();
+        thread.join();
+        if (error.get() != null) {
+            throw new AssertionError(error.get());
+        }
+        return isLocked.get();
+    }
+
+    private static CairoConfiguration poolConfiguration(int segmentSize, int maxSegments) {
+        return new DefaultTestCairoConfiguration(root) {
+            @Override
+            public int getPoolSegmentSize() {
+                return segmentSize;
+            }
+
+            @Override
+            public int getReaderPoolMaxSegments() {
+                return maxSegments;
+            }
+        };
     }
 
     private void assertWithPool(PoolAwareCode code) throws Exception {

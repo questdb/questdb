@@ -24,13 +24,13 @@
 
 package io.questdb.test.cutlass.qwp;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatch;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
 import io.questdb.cutlass.qwp.protocol.QwpParseException;
 import io.questdb.cutlass.qwp.server.egress.QwpEgressUpgradeProcessor;
-import io.questdb.test.AbstractBootstrapTest;
 import io.questdb.test.TestServerMain;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -63,13 +63,14 @@ import org.junit.Test;
  * streams is tracked as a Phase-2 item (dispatcher dual-registration for
  * read+write during streaming).
  */
-public class QwpEgressCancelTest extends AbstractBootstrapTest {
+public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
 
     // Status codes (copies; avoids dragging the server-side enum into the test path).
     private static final byte STATUS_CANCELLED = 0x0A;
     private static final byte STATUS_INTERNAL_ERROR = 0x06;
     private static final byte STATUS_LIMIT_EXCEEDED = 0x0B;
     private static final byte STATUS_PARSE_ERROR = 0x05;
+    private static final byte STATUS_QUERY_TIMEOUT = 0x0E;
     private static final byte STATUS_SECURITY_ERROR = 0x08;
 
     @Before
@@ -80,11 +81,88 @@ public class QwpEgressCancelTest extends AbstractBootstrapTest {
     }
 
     @Test
+    public void testCancelAfterPartialEmitDoesNotLeakRowsIntoNextQuery() throws Exception {
+        // A 256K send buffer splits each 16,384-row batch into a partial frame
+        // and a suffix frame, and a 1 KiB credit parks the stream after every
+        // frame. Cancelling at consecutive frames lands both with and without a
+        // suffix still buffered. The suffix must not ship as the next query's
+        // rows. failover=off keeps a reconnect from hiding the leak.
+        TestUtils.assertMemoryLeak(() -> {
+            try (final TestServerMain serverMain = startWithEnvVariables(
+                    PropertyKey.HTTP_SEND_BUFFER_SIZE.getEnvVarName(), "256K")) {
+                try (QwpQueryClient client = QwpQueryClient.fromConfig(
+                                "ws::addr=127.0.0.1:" + HTTP_PORT + ";failover=off;")
+                        .withInitialCredit(1024)) {
+                    client.connect();
+                    for (int cancelAt = 1; cancelAt <= 4; cancelAt++) {
+                        final int cancelAtBatch = cancelAt;
+                        final int[] batchCount = {0};
+                        final int[] firstBatchRows = {-1};
+                        final byte[] status = {-1};
+                        final boolean[] endSeen = {false};
+                        client.execute("SELECT x, x + 1, x + 2 FROM long_sequence(2_000_000)", new QwpColumnBatchHandler() {
+                            @Override
+                            public void onBatch(QwpColumnBatch batch) {
+                                if (firstBatchRows[0] == -1) {
+                                    firstBatchRows[0] = batch.getRowCount();
+                                }
+                                if (++batchCount[0] == cancelAtBatch) {
+                                    client.cancel();
+                                }
+                            }
+
+                            @Override
+                            public void onEnd(long totalRows) {
+                                endSeen[0] = true;
+                            }
+
+                            @Override
+                            public void onError(byte s, String message) {
+                                status[0] = s;
+                            }
+                        });
+                        Assert.assertTrue("first frame must be a partial emit, rows=" + firstBatchRows[0],
+                                firstBatchRows[0] > 0 && firstBatchRows[0] < QwpEgressUpgradeProcessor.MAX_ROWS_PER_BATCH);
+                        Assert.assertFalse("cancelAt=" + cancelAt, endSeen[0]);
+                        Assert.assertEquals("cancelAt=" + cancelAt, STATUS_CANCELLED, status[0]);
+
+                        final StringBuilder sink = new StringBuilder();
+                        client.execute("SELECT x, x + 1, x + 2 FROM long_sequence(3)", new QwpColumnBatchHandler() {
+                            @Override
+                            public void onBatch(QwpColumnBatch batch) {
+                                for (int r = 0, n = batch.getRowCount(); r < n; r++) {
+                                    sink.append(batch.getLongValue(0, r)).append(',')
+                                            .append(batch.getLongValue(1, r)).append(',')
+                                            .append(batch.getLongValue(2, r)).append('\n');
+                                }
+                            }
+
+                            @Override
+                            public void onEnd(long totalRows) {
+                            }
+
+                            @Override
+                            public void onError(byte s, String message) {
+                                Assert.fail("follow-up query failed: " + message);
+                            }
+                        });
+                        Assert.assertEquals("cancelAt=" + cancelAt, """
+                                1,2,3
+                                2,3,4
+                                3,4,5
+                                """, sink.toString());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testCancelAfterResultEndIsIgnored() throws Exception {
         // Cancel fired after the query has already completed must not corrupt
         // the connection: a follow-up query on the same client must run cleanly.
         TestUtils.assertMemoryLeak(() -> {
-            try (final TestServerMain serverMain = startWithEnvVariables()) {
+            try (final TestServerMain serverMain = startFragmented()) {
                 serverMain.execute("CREATE TABLE q1(id LONG, ts TIMESTAMP) "
                         + "TIMESTAMP(ts) PARTITION BY DAY WAL");
                 serverMain.execute("INSERT INTO q1 VALUES (1, 1::TIMESTAMP), (2, 2::TIMESTAMP), (3, 3::TIMESTAMP)");
@@ -145,7 +223,7 @@ public class QwpEgressCancelTest extends AbstractBootstrapTest {
         // CANCEL is consumed only after the query completes; verify that it
         // still doesn't break subsequent queries on the same connection.
         TestUtils.assertMemoryLeak(() -> {
-            try (final TestServerMain serverMain = startWithEnvVariables()) {
+            try (final TestServerMain serverMain = startFragmented()) {
                 serverMain.execute("CREATE TABLE small(id LONG, ts TIMESTAMP) "
                         + "TIMESTAMP(ts) PARTITION BY DAY WAL");
                 serverMain.execute("INSERT INTO small SELECT x, x::TIMESTAMP FROM long_sequence(1000)");
@@ -220,12 +298,79 @@ public class QwpEgressCancelTest extends AbstractBootstrapTest {
     }
 
     @Test
+    public void testCancelSymbolQueryAfterFullFrameKeepsDictInSync() throws Exception {
+        // The client keeps the SYMBOL dictionary across queries and checks that
+        // each delta section starts at its own dictionary size. A cancel after
+        // an unsplit frame must drop only unsent rows, never dictionary entries
+        // that frame already delivered. failover=off keeps a reconnect from
+        // resetting both dictionaries and hiding a desync.
+        TestUtils.assertMemoryLeak(() -> {
+            try (final TestServerMain serverMain = startWithEnvVariables()) {
+                serverMain.execute("CREATE TABLE syms AS (SELECT ('sym_' || x)::SYMBOL s, x FROM long_sequence(100_000))");
+                try (QwpQueryClient client = QwpQueryClient.fromConfig(
+                                "ws::addr=127.0.0.1:" + HTTP_PORT + ";failover=off;")
+                        .withInitialCredit(1)) {
+                    client.connect();
+                    final int[] firstBatchRows = {-1};
+                    final byte[] status = {-1};
+                    client.execute("SELECT s, x FROM syms", new QwpColumnBatchHandler() {
+                        @Override
+                        public void onBatch(QwpColumnBatch batch) {
+                            if (firstBatchRows[0] == -1) {
+                                firstBatchRows[0] = batch.getRowCount();
+                                client.cancel();
+                            }
+                        }
+
+                        @Override
+                        public void onEnd(long totalRows) {
+                        }
+
+                        @Override
+                        public void onError(byte s, String message) {
+                            status[0] = s;
+                        }
+                    });
+                    Assert.assertEquals("first frame must be unsplit",
+                            QwpEgressUpgradeProcessor.MAX_ROWS_PER_BATCH, firstBatchRows[0]);
+                    Assert.assertEquals(STATUS_CANCELLED, status[0]);
+
+                    final StringBuilder sink = new StringBuilder();
+                    client.execute("SELECT s, x FROM syms WHERE x <= 3", new QwpColumnBatchHandler() {
+                        @Override
+                        public void onBatch(QwpColumnBatch batch) {
+                            for (int r = 0, n = batch.getRowCount(); r < n; r++) {
+                                sink.append(batch.getSymbol(0, r)).append(',')
+                                        .append(batch.getLongValue(1, r)).append('\n');
+                            }
+                        }
+
+                        @Override
+                        public void onEnd(long totalRows) {
+                        }
+
+                        @Override
+                        public void onError(byte s, String message) {
+                            Assert.fail("follow-up query failed: " + message);
+                        }
+                    });
+                    Assert.assertEquals("""
+                            sym_1,1
+                            sym_2,2
+                            sym_3,3
+                            """, sink.toString());
+                }
+            }
+        });
+    }
+
+    @Test
     public void testCancelWithNoInFlightQueryIsNoOp() throws Exception {
         // cancel() must tolerate being called when no query is active. The
         // client's currentRequestId is -1 in that window, so cancel() short-circuits
         // before sending anything.
         TestUtils.assertMemoryLeak(() -> {
-            try (final TestServerMain serverMain = startWithEnvVariables()) {
+            try (final TestServerMain serverMain = startFragmented()) {
                 serverMain.execute("CREATE TABLE mini(x INT, ts TIMESTAMP) "
                         + "TIMESTAMP(ts) PARTITION BY DAY WAL");
                 serverMain.execute("INSERT INTO mini VALUES (1, 1::TIMESTAMP)");
@@ -304,6 +449,37 @@ public class QwpEgressCancelTest extends AbstractBootstrapTest {
     }
 
     @Test
+    public void testMapErrorStatusQueryTimeoutLeavesOtherFailuresAlone() {
+        // The opt-in changes how a timeout maps, nothing else: every other failure
+        // of a query that carried a timeout maps exactly as for any other query.
+        Assert.assertEquals(STATUS_CANCELLED,
+                QwpEgressUpgradeProcessor.mapErrorStatus(CairoException.queryCancelled(), true));
+        Assert.assertEquals(STATUS_LIMIT_EXCEEDED,
+                QwpEgressUpgradeProcessor.mapErrorStatus(CairoException.queryDisconnected(-1), true));
+        Assert.assertEquals(STATUS_LIMIT_EXCEEDED, QwpEgressUpgradeProcessor.mapErrorStatus(
+                CairoException.nonCritical().put("oom").setOutOfMemory(true), true));
+        Assert.assertEquals(STATUS_SECURITY_ERROR, QwpEgressUpgradeProcessor.mapErrorStatus(
+                CairoException.authorization().put("denied"), true));
+        Assert.assertEquals(STATUS_INTERNAL_ERROR, QwpEgressUpgradeProcessor.mapErrorStatus(
+                CairoException.nonCritical().put("something broke"), true));
+        Assert.assertEquals(STATUS_PARSE_ERROR, QwpEgressUpgradeProcessor.mapErrorStatus(
+                io.questdb.griffin.SqlException.$(0, "bad sql"), true));
+        Assert.assertEquals(STATUS_INTERNAL_ERROR,
+                QwpEgressUpgradeProcessor.mapErrorStatus(new RuntimeException("boom"), true));
+    }
+
+    @Test
+    public void testMapErrorStatusQueryTimeoutWhenRequested() {
+        // A query that carried its own timeout learns that it ran out of time with
+        // STATUS_QUERY_TIMEOUT; without the opt-in the same failure stays
+        // STATUS_LIMIT_EXCEEDED, the status older clients know.
+        CairoException ce = CairoException.queryTimedOut(-1, 1_500, 1_000);
+        Assert.assertEquals(STATUS_QUERY_TIMEOUT, QwpEgressUpgradeProcessor.mapErrorStatus(ce, true));
+        Assert.assertEquals(STATUS_LIMIT_EXCEEDED, QwpEgressUpgradeProcessor.mapErrorStatus(ce, false));
+        Assert.assertEquals(STATUS_LIMIT_EXCEEDED, QwpEgressUpgradeProcessor.mapErrorStatus(ce));
+    }
+
+    @Test
     public void testMapErrorStatusQwpParseException() {
         // Client-initiated protocol parse errors (bad bind type, truncated frame)
         // must surface as STATUS_PARSE_ERROR, not STATUS_INTERNAL_ERROR.
@@ -319,6 +495,17 @@ public class QwpEgressCancelTest extends AbstractBootstrapTest {
     }
 
     @Test
+    public void testMapErrorStatusSqlTimeoutException() {
+        // A statement that timed out waiting for the table writer. SqlTimeoutException
+        // extends SqlException, but a time limit is not a parse error. The server's
+        // writer limits raise it, so it stays a server limit even under a client timeout.
+        io.questdb.griffin.SqlTimeoutException e = io.questdb.griffin.SqlTimeoutException.timeout(
+                "Timeout expired on waiting for the async command execution result");
+        Assert.assertEquals(STATUS_LIMIT_EXCEEDED, QwpEgressUpgradeProcessor.mapErrorStatus(e));
+        Assert.assertEquals(STATUS_LIMIT_EXCEEDED, QwpEgressUpgradeProcessor.mapErrorStatus(e, true));
+    }
+
+    @Test
     public void testMidStreamCancelUnderCreditFlowSurfacesStatusCancelled() throws Exception {
         // Under credit-based flow control the server parks between batches waiting
         // for a CREDIT frame. That park is a cooperative yield -- the dispatcher
@@ -328,7 +515,7 @@ public class QwpEgressCancelTest extends AbstractBootstrapTest {
         // current single-op-per-fd dispatcher (the Phase-2 limitation applies to
         // default unbounded-credit streams where the server is WRITE-parked).
         TestUtils.assertMemoryLeak(() -> {
-            try (final TestServerMain serverMain = startWithEnvVariables()) {
+            try (final TestServerMain serverMain = startFragmented()) {
                 serverMain.execute("CREATE TABLE big AS (SELECT x AS id, x::TIMESTAMP AS ts "
                         + "FROM long_sequence(500_000)) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 serverMain.awaitTable("big");
@@ -382,4 +569,5 @@ public class QwpEgressCancelTest extends AbstractBootstrapTest {
             }
         });
     }
+
 }

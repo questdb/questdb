@@ -40,8 +40,8 @@ public class ArgMinTimestampUuidGroupByFunction extends TimestampFunction implem
     private final Function valueArg;
     private int valueIndex;
 
-    public ArgMinTimestampUuidGroupByFunction(@NotNull Function valueArg, @NotNull Function keyArg) {
-        super(ColumnType.TIMESTAMP);
+    public ArgMinTimestampUuidGroupByFunction(@NotNull Function valueArg, @NotNull Function keyArg, int timestampType) {
+        super(timestampType);
         this.valueArg = valueArg;
         this.keyArg = keyArg;
     }
@@ -157,5 +157,10 @@ public class ArgMinTimestampUuidGroupByFunction extends TimestampFunction implem
 
     private static boolean isNullUuid(long lo, long hi) {
         return lo == Numbers.LONG_NULL && hi == Numbers.LONG_NULL;
+    }
+
+    @Override
+    public boolean isStateSelfContained() {
+        return true;
     }
 }

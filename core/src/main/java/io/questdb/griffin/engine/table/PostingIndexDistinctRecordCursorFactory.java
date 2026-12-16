@@ -24,9 +24,11 @@
 
 package io.questdb.griffin.engine.table;
 
+import io.questdb.cairo.CompositeAwarePartitionFrameCursor;
 import io.questdb.cairo.SymbolMapReader;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.idx.IndexReader;
+import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.PartitionFrame;
 import io.questdb.cairo.sql.PartitionFrameCursor;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
@@ -41,6 +43,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.DirectBitSet;
 import io.questdb.std.IntList;
+import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -48,6 +51,7 @@ import org.jetbrains.annotations.NotNull;
 
 public class PostingIndexDistinctRecordCursorFactory implements RecordCursorFactory {
     private final IntList columnIndexes;
+    private final CompositeAwarePartitionFrameCursor compositeFrameCursor = new CompositeAwarePartitionFrameCursor();
 
     private final DistinctCursor cursor;
     private final PartitionFrameCursorFactory dfcFactory;
@@ -69,15 +73,19 @@ public class PostingIndexDistinctRecordCursorFactory implements RecordCursorFact
     @Override
     public void close() {
         Misc.free(dfcFactory);
+        Misc.free(compositeFrameCursor);
         Misc.free(cursor);
     }
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-        PartitionFrameCursor frameCursor = dfcFactory.getCursor(
-                executionContext,
-                columnIndexes,
-                PartitionFrameCursorFactory.ORDER_ASC
+        PartitionFrameCursor frameCursor = compositeFrameCursor.of(
+                dfcFactory.getCursor(
+                        executionContext,
+                        columnIndexes,
+                        PartitionFrameCursorFactory.ORDER_ASC
+                ),
+                false
         );
         try {
             cursor.of(frameCursor, executionContext.getCircuitBreaker());
@@ -107,6 +115,9 @@ public class PostingIndexDistinctRecordCursorFactory implements RecordCursorFact
     }
 
     private static class DistinctCursor implements RecordCursor {
+        private static final int DEFERRED_FRAME_STRIDE = 5;
+        private final LongList deferredDeltaFrames = new LongList();
+        private final LongList deferredParquetFrames = new LongList();
         private final DirectBitSet foundKeys = new DirectBitSet(DirectBitSet.BITS_PER_WORD, MemoryTag.NATIVE_BIT_SET, true);
         private final int queryColumnPosition;
         private final int readerColumnIndex;
@@ -143,6 +154,8 @@ public class PostingIndexDistinctRecordCursorFactory implements RecordCursorFact
         @Override
         public void close() {
             frameCursor = Misc.free(frameCursor);
+            deferredParquetFrames.clear();
+            deferredDeltaFrames.clear();
             Misc.free(foundKeys);
         }
 
@@ -216,20 +229,75 @@ public class PostingIndexDistinctRecordCursorFactory implements RecordCursorFact
             yieldedCount = 0;
             isNullReturned = false;
             isExhausted = false;
+            deferredParquetFrames.clear();
+            deferredDeltaFrames.clear();
             foundKeys.clear();
             if (frameCursor != null) {
                 frameCursor.toTop();
             }
         }
 
+        private void collectDeferredFrames(LongList frames, boolean isDelta, int totalExpected, SqlExecutionCircuitBreaker cb) {
+            for (int i = 0, n = frames.size(); i < n && foundCount < totalExpected; i += DEFERRED_FRAME_STRIDE) {
+                cb.statefulThrowExceptionIfTrippedOrYield();
+                final int partitionIndex = (int) frames.getQuick(i);
+                final long rowLo = frames.getQuick(i + 1);
+                final long rowHi = frames.getQuick(i + 2);
+                final long timestampLo = frames.getQuick(i + 3);
+                final long timestampHi = frames.getQuick(i + 4);
+                final IndexReader indexReader = tableReader.getIndexReader(
+                        partitionIndex,
+                        readerColumnIndex,
+                        IndexReader.DIR_FORWARD
+                );
+                if (!isDelta
+                        && !tableReader.getTxFile().isPartitionComposite(partitionIndex)
+                        && rowLo == 0 && rowHi == tableReader.getPartitionRowCount(partitionIndex)) {
+                    foundCount += indexReader.collectDistinctKeys(foundKeys);
+                } else {
+                    foundCount += indexReader.collectDistinctKeysInRange(
+                            foundKeys,
+                            rowLo,
+                            rowHi - 1,
+                            timestampLo,
+                            timestampHi,
+                            cb
+                    );
+                }
+            }
+        }
+
+        private void deferFrame(LongList target, PartitionFrame frame) {
+            target.add(frame.getPartitionIndex());
+            target.add(frame.getRowLo());
+            target.add(frame.getRowHi());
+            target.add(frame.getTimestampLo());
+            target.add(frame.getTimestampHi());
+        }
+
         private void scanPartitions(SqlExecutionCircuitBreaker cb) {
+            // Consult the breaker before scanning, so an empty table (whose first frame is null and
+            // returns below before the in-loop check) still observes cancellation.
+            cb.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+            deferredParquetFrames.clear();
+            deferredDeltaFrames.clear();
             int totalExpected = symbolCount + 1;
+            // Scan in cost order: hot native partitions first, then non-delta Parquet, then cold Delta.
+            // Finding all symbols in cheaper partitions skips cold/Delta work completely.
             while (foundCount < totalExpected) {
                 PartitionFrame frame = frameCursor.next();
                 if (frame == null) {
-                    return;
+                    break;
                 }
-                cb.statefulThrowExceptionIfTripped();
+                cb.statefulThrowExceptionIfTrippedOrYield();
+                if (frame.getPartitionFrameState() != 0) {
+                    deferFrame(deferredDeltaFrames, frame);
+                    continue;
+                }
+                if (frame.getPartitionFormat() == PartitionFormat.PARQUET) {
+                    deferFrame(deferredParquetFrames, frame);
+                    continue;
+                }
                 int partitionIndex = frame.getPartitionIndex();
                 IndexReader indexReader = tableReader.getIndexReader(
                         partitionIndex,
@@ -238,11 +306,28 @@ public class PostingIndexDistinctRecordCursorFactory implements RecordCursorFact
                 );
                 long rowLo = frame.getRowLo();
                 long rowHi = frame.getRowHi();
-                boolean fullPartition = rowLo == 0 && rowHi == tableReader.getPartitionRowCount(partitionIndex);
-                foundCount += fullPartition
+                // Only a flat base frame spans the complete persisted index.
+                boolean isFullPartition = !tableReader.getTxFile().isPartitionComposite(partitionIndex)
+                        && rowLo == 0 && rowHi == tableReader.getPartitionRowCount(partitionIndex);
+                foundCount += isFullPartition
                         ? indexReader.collectDistinctKeys(foundKeys)
-                        : indexReader.collectDistinctKeysInRange(foundKeys, rowLo, rowHi - 1);
+                        : indexReader.collectDistinctKeysInRange(
+                        foundKeys,
+                        rowLo,
+                        rowHi - 1,
+                        frame.getTimestampLo(),
+                        frame.getTimestampHi(),
+                        cb
+                );
             }
+            if (foundCount < totalExpected && deferredParquetFrames.size() > 0) {
+                collectDeferredFrames(deferredParquetFrames, false, totalExpected, cb);
+            }
+            if (foundCount < totalExpected && deferredDeltaFrames.size() > 0) {
+                collectDeferredFrames(deferredDeltaFrames, true, totalExpected, cb);
+            }
+            deferredParquetFrames.clear();
+            deferredDeltaFrames.clear();
         }
 
         void of(PartitionFrameCursor frameCursor, SqlExecutionCircuitBreaker circuitBreaker) {
@@ -258,6 +343,8 @@ public class PostingIndexDistinctRecordCursorFactory implements RecordCursorFact
             this.yieldedCount = 0;
             this.isNullReturned = false;
             this.isExhausted = false;
+            deferredParquetFrames.clear();
+            deferredDeltaFrames.clear();
             foundKeys.reserve(symbolCount + 1);
             foundKeys.clear();
         }

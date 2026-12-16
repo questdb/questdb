@@ -30,13 +30,12 @@ import io.questdb.std.Chars;
 import io.questdb.std.Misc;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
 public class InsertNullTest extends AbstractCairoTest {
-
     private static final int NULL_INSERTS = 3;
-
     private static final String[][] TYPES = {
             // type name, null value
             {"boolean", "false"},
@@ -74,21 +73,63 @@ public class InsertNullTest extends AbstractCairoTest {
             }
             try {
                 final String[] type = TYPES[i];
-                assertQuery(
-                        "value\n",
-                        "x",
-                        String.format("create table x (value %s)", type[0]),
-                        null,
-                        String.format("insert into x select null from long_sequence(%d)", NULL_INSERTS),
-                        expectedNullInserts("value\n", type[1], NULL_INSERTS, true),
-                        true,
-                        true,
-                        false
-                );
+                assertQuery("x")
+                        .ddl(String.format("create table x (value %s)", type[0]))
+                        .mutateWith(String.format("insert into x select null from long_sequence(%d)", NULL_INSERTS))
+                        .expectSize()
+                        .returns("value\n", expectedNullInserts("value\n", type[1], NULL_INSERTS, true));
             } finally {
                 tearDown();
             }
         }
+    }
+
+    @Test
+    public void testInsertNullFromDistinctIntoColumnList() throws Exception {
+        // the column list puts the NULL column between columns of other types in the table, and the
+        // DISTINCT map record keeps no bytes for it
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE xx (c LONG, k INT, v INT, d DOUBLE)");
+            execute("INSERT INTO xx (v, k, c, d) SELECT DISTINCT x::INT, null, count(), null FROM long_sequence(3)");
+            assertQuery("xx ORDER BY v")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            c\tk\tv\td
+                            1\tnull\t1\tnull
+                            1\tnull\t2\tnull
+                            1\tnull\t3\tnull
+                            """);
+        });
+    }
+
+    @Test
+    public void testInsertNullFromDistinctOnDesignatedColumnMustFail() throws Exception {
+        _testInsertNullFromDistinctOnDesignatedColumnMustFail("TIMESTAMP", "", "2024-01-01T00:00:00.000000Z");
+    }
+
+    @Test
+    public void testInsertNullFromDistinctOnDesignatedNSColumnMustFail() throws Exception {
+        _testInsertNullFromDistinctOnDesignatedColumnMustFail("TIMESTAMP_NS", "", "2024-01-01T00:00:00.000000000Z");
+    }
+
+    @Test
+    public void testInsertNullFromDistinctOnDesignatedWalColumnMustFail() throws Exception {
+        _testInsertNullFromDistinctOnDesignatedColumnMustFail("TIMESTAMP", " WAL", "2024-01-01T00:00:00.000000Z");
+    }
+
+    @Test
+    public void testInsertNullFromEmptyDistinctOnDesignatedColumn() throws Exception {
+        // no row reaches the writer, so the NULL designated timestamp fails nothing
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE xx (sym SYMBOL, y TIMESTAMP, c LONG) TIMESTAMP(y) PARTITION BY DAY");
+            execute("INSERT INTO xx SELECT DISTINCT x::SYMBOL, null, count() FROM long_sequence(3) WHERE x < 0");
+            assertQuery("xx")
+                    .noLeakCheck()
+                    .timestamp("y")
+                    .expectSize()
+                    .returns("sym\ty\tc\n");
+        });
     }
 
     @Test
@@ -119,17 +160,10 @@ public class InsertNullTest extends AbstractCairoTest {
             }
             try {
                 final String[] type = TYPES[i];
-                assertQuery(
-                        "value\n",
-                        "x where value = null",
-                        String.format("create table x (value %s)", type[0]),
-                        null,
-                        String.format("insert into x select null from long_sequence(%d)", NULL_INSERTS),
-                        expectedNullInserts("value\n", type[1], NULL_INSERTS, !isNotNullable(type[0])),
-                        !isNotNullable(type[0]),
-                        false,
-                        false
-                );
+                assertQuery("x where value = null")
+                        .ddl(String.format("create table x (value %s)", type[0]))
+                        .mutateWith(String.format("insert into x select null from long_sequence(%d)", NULL_INSERTS))
+                        .returns("value\n", expectedNullInserts("value\n", type[1], NULL_INSERTS, !isNotNullable(type[0])));
             } finally {
                 tearDown();
             }
@@ -144,17 +178,11 @@ public class InsertNullTest extends AbstractCairoTest {
             }
             try {
                 final String[] type = TYPES[i];
-                assertQuery(
-                        "value\n",
-                        "x where value is not null",
-                        String.format("create table x (value %s)", type[0]),
-                        null,
-                        String.format("insert into x select null from long_sequence(%d)", NULL_INSERTS),
-                        expectedNullInserts("value\n", type[1], NULL_INSERTS, isNotNullable(type[0])),
-                        true,
-                        isNotNullable(type[0]),
-                        false
-                );
+                assertQuery("x where value is not null")
+                        .ddl(String.format("create table x (value %s)", type[0]))
+                        .mutateWith(String.format("insert into x select null from long_sequence(%d)", NULL_INSERTS))
+                        .expectSize(isNotNullable(type[0]))
+                        .returns("value\n", expectedNullInserts("value\n", type[1], NULL_INSERTS, isNotNullable(type[0])));
             } finally {
                 tearDown();
             }
@@ -169,17 +197,10 @@ public class InsertNullTest extends AbstractCairoTest {
             }
             try {
                 final String[] type = TYPES[i];
-                assertQuery(
-                        "value\n",
-                        "x where value is null",
-                        String.format("create table x (value %s)", type[0]),
-                        null,
-                        String.format("insert into x select null from long_sequence(%d)", NULL_INSERTS),
-                        expectedNullInserts("value\n", type[1], NULL_INSERTS, !isNotNullable(type[0])),
-                        !isNotNullable(type[0]),
-                        false,
-                        false
-                );
+                assertQuery("x where value is null")
+                        .ddl(String.format("create table x (value %s)", type[0]))
+                        .mutateWith(String.format("insert into x select null from long_sequence(%d)", NULL_INSERTS))
+                        .returns("value\n", expectedNullInserts("value\n", type[1], NULL_INSERTS, !isNotNullable(type[0])));
             } finally {
                 tearDown();
             }
@@ -194,17 +215,11 @@ public class InsertNullTest extends AbstractCairoTest {
             }
             try {
                 final String[] type = TYPES[i];
-                assertQuery(
-                        "value\n",
-                        "x where value != null",
-                        String.format("create table x (value %s)", type[0]),
-                        null,
-                        String.format("insert into x select null from long_sequence(%d)", NULL_INSERTS),
-                        expectedNullInserts("value\n", type[1], NULL_INSERTS, isNotNullable(type[0])),
-                        true,
-                        isNotNullable(type[0]),
-                        false
-                );
+                assertQuery("x where value != null")
+                        .ddl(String.format("create table x (value %s)", type[0]))
+                        .mutateWith(String.format("insert into x select null from long_sequence(%d)", NULL_INSERTS))
+                        .expectSize(isNotNullable(type[0]))
+                        .returns("value\n", expectedNullInserts("value\n", type[1], NULL_INSERTS, isNotNullable(type[0])));
             } finally {
                 tearDown();
             }
@@ -217,20 +232,40 @@ public class InsertNullTest extends AbstractCairoTest {
                 Chars.equalsLowerCaseAscii(type, "boolean");
     }
 
+    private void _testInsertNullFromDistinctOnDesignatedColumnMustFail(
+            String timestampType,
+            String walClause,
+            String expectedTimestamp
+    ) throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE xx (sym SYMBOL, y " + timestampType + ", c LONG) TIMESTAMP(y) PARTITION BY DAY" + walClause);
+            // an aggregate keeps DISTINCT from turning into GROUP BY, so the INSERT reads the DISTINCT
+            // map record, which keeps no bytes for the NULL column
+            try {
+                execute("INSERT INTO xx SELECT DISTINCT 'AA', null, count() FROM long_sequence(3)");
+                Assert.fail();
+            } catch (CairoException expected) {
+                TestUtils.assertContains(expected.getFlyweightMessage(), "designated timestamp column cannot be NULL");
+            }
+            // the failed INSERT left the table empty and writable
+            execute("INSERT INTO xx VALUES ('BB', '2024-01-01', 1)");
+            drainWalQueue();
+            assertQuery("xx")
+                    .noLeakCheck()
+                    .timestamp("y")
+                    .expectSize()
+                    .returns("sym\ty\tc\nBB\t" + expectedTimestamp + "\t1\n");
+        });
+    }
+
     private void _testInsertNullFromSelectOnDesignatedColumnMustFail(String timestampType) throws Exception {
         assertMemoryLeak(() -> {
             try {
-                assertQuery(
-                        "sym\ty\n",
-                        "xx",
-                        "create table xx (sym symbol, y #TIMESTAMP_TYPE) timestamp(y)".replace("#TIMESTAMP_TYPE", timestampType),
-                        "y",
-                        "insert into xx select 'AA', null from long_sequence(1)",
-                        "y\n",
-                        true,
-                        false,
-                        false
-                );
+                assertQuery("xx")
+                        .ddl("create table xx (sym symbol, y #TIMESTAMP_TYPE) timestamp(y)".replace("#TIMESTAMP_TYPE", timestampType))
+                        .mutateWith("insert into xx select 'AA', null from long_sequence(1)")
+                        .timestamp("y")
+                        .returns("sym\ty\n", "y\n");
                 Assert.fail();
             } catch (CairoException expected) {
                 Assert.assertTrue(expected.getMessage().contains("designated timestamp column cannot be NULL"));
@@ -241,17 +276,11 @@ public class InsertNullTest extends AbstractCairoTest {
     private void _testInsertNullFromValuesOnDesignatedColumnMustFail(String timestamp) throws Exception {
         assertMemoryLeak(() -> {
             try {
-                assertQuery(
-                        "sym\ty\n",
-                        "xx",
-                        "create table xx (sym symbol, y #TIMESTAMP_TYPE) timestamp(y)".replace("#TIMESTAMP_TYPE", timestamp),
-                        "y",
-                        "insert into xx values('AA', null)",
-                        "y\n",
-                        true,
-                        false,
-                        false
-                );
+                assertQuery("xx")
+                        .ddl("create table xx (sym symbol, y #TIMESTAMP_TYPE) timestamp(y)".replace("#TIMESTAMP_TYPE", timestamp))
+                        .mutateWith("insert into xx values('AA', null)")
+                        .timestamp("y")
+                        .returns("sym\ty\n", "y\n");
                 Assert.fail();
             } catch (SqlException expected) {
                 Assert.assertEquals("[28] designated timestamp column cannot be NULL", expected.getMessage());

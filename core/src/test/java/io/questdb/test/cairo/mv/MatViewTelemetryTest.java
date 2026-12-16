@@ -81,26 +81,33 @@ public class MatViewTelemetryTest extends AbstractCairoTest {
                     );
                 }
 
-                assertSql(replaceExpectedTimestamp(
-                                "sym\tprice\tts\n" +
-                                        "gbpusd\t1.323\t2024-09-10T12:00:00.000000Z\n" +
-                                        "jpyusd\t103.21\t2024-09-10T12:00:00.000000Z\n" +
-                                        "gbpusd\t1.321\t2024-09-10T13:00:00.000000Z\n"),
-                        "price_1h order by ts, sym"
-                );
+                assertQuery("price_1h order by ts, sym")
+                        .noLeakCheck()
+                        .expectSize()
+                        .timestamp("ts")
+                        .returns(replaceExpectedTimestamp(
+                                """
+                                        sym\tprice\tts
+                                        gbpusd\t1.323\t2024-09-10T12:00:00.000000Z
+                                        jpyusd\t103.21\t2024-09-10T12:00:00.000000Z
+                                        gbpusd\t1.321\t2024-09-10T13:00:00.000000Z
+                                        """));
 
                 currentMicros = parseFloorPartialTimestamp("2024-10-24T17:00:33.000000Z");
                 execute("drop materialized view price_1h");
                 assertNull(engine.getTableTokenIfExists("price_1h"));
                 telemetryJob.runSerially();
 
-                assertSql(
-                        "created\tevent\tview_table_id\tbase_table_txn\tinvalidation_reason\tlatency\n" +
-                                "2024-10-24T17:00:15.000000Z\t200\t6\tnull\t\t0.0\n" +
-                                "2024-10-24T17:00:25.000000Z\t204\t6\t1\t\t10000.0\n" +
-                                "2024-10-24T17:00:33.000000Z\t201\t6\tnull\t\t0.0\n",
-                        "sys.telemetry_mat_view"
-                );
+                assertQuery("sys.telemetry_mat_view")
+                        .noLeakCheck()
+                        .expectSize()
+                        .timestamp("created")
+                        .returns("""
+                                created\tevent\tview_table_id\tbase_table_txn\tinvalidation_reason\tlatency
+                                2024-10-24T17:00:15.000000Z\t200\t6\tnull\t\t0.0
+                                2024-10-24T17:00:25.000000Z\t204\t6\t1\t\t10000.0
+                                2024-10-24T17:00:33.000000Z\t201\t6\tnull\t\t0.0
+                                """);
             }
         });
     }
@@ -121,27 +128,79 @@ public class MatViewTelemetryTest extends AbstractCairoTest {
                                     ",('gbpusd', 1.321, '2024-09-10T13:02')"
                     );
 
-                    assertSql(
-                            replaceExpectedTimestamp(
-                                    "sym\tprice\tts\n" +
-                                            "gbpusd\t1.323\t2024-09-10T12:00:00.000000Z\n" +
-                                            "jpyusd\t103.21\t2024-09-10T12:00:00.000000Z\n" +
-                                            "gbpusd\t1.321\t2024-09-10T13:00:00.000000Z\n"),
-                            "price_1h order by ts, sym"
-                    );
+                    assertQuery("price_1h order by ts, sym")
+                            .noLeakCheck()
+                            .expectSize()
+                            .timestamp("ts")
+                            .returns(replaceExpectedTimestamp(
+                                    """
+                                            sym\tprice\tts
+                                            gbpusd\t1.323\t2024-09-10T12:00:00.000000Z
+                                            jpyusd\t103.21\t2024-09-10T12:00:00.000000Z
+                                            gbpusd\t1.321\t2024-09-10T13:00:00.000000Z
+                                            """));
 
+                    // A base TRUNCATE no longer invalidates the view; a base rename still does.
                     execute("2024-10-24T17:00:41.000000Z", refreshJob, telemetryJob,
-                            "truncate table base_price"
+                            "rename table base_price to base_price2"
                     );
                 }
 
-                assertSql(
-                        "created\tevent\tview_table_id\tbase_table_txn\tinvalidation_reason\tlatency\n" +
-                                "2024-10-24T17:00:15.000000Z\t200\t6\tnull\t\t0.0\n" +
-                                "2024-10-24T17:00:25.000000Z\t204\t6\t1\t\t10000.0\n" +
-                                "2024-10-24T17:00:41.000000Z\t202\t6\tnull\ttruncate operation\t0.0\n",
-                        "sys.telemetry_mat_view"
-                );
+                assertQuery("sys.telemetry_mat_view")
+                        .noLeakCheck()
+                        .expectSize()
+                        .timestamp("created")
+                        .returns("""
+                                created\tevent\tview_table_id\tbase_table_txn\tinvalidation_reason\tlatency
+                                2024-10-24T17:00:15.000000Z\t200\t6\tnull\t\t0.0
+                                2024-10-24T17:00:25.000000Z\t204\t6\t1\t\t10000.0
+                                2024-10-24T17:00:41.000000Z\t202\t6\tnull\tbase table is dropped or renamed\t0.0
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testMatViewRangeRefreshFails() throws Exception {
+        // A user REFRESH ... RANGE that fails records a refresh failure event with its error, and no invalidation
+        // event, since it leaves the view valid.
+        final String error = "[17]: Invalid column: price";
+        assertMemoryLeak(() -> {
+            try (final TelemetryJob telemetryJob = new TelemetryJob(engine)) {
+                createBaseTable("2024-10-24T17:00:00.000000Z");
+                createMatView("2024-10-24T17:00:15.000000Z", telemetryJob);
+
+                try (MatViewRefreshJob refreshJob = new MatViewRefreshJob(0, engine, 0)) {
+                    execute(
+                            "2024-10-24T17:00:25.000000Z",
+                            refreshJob,
+                            telemetryJob,
+                            "insert into base_price values('gbpusd', 1.320, '2024-09-10T12:01')" +
+                                    ",('gbpusd', 1.323, '2024-09-10T12:02')" +
+                                    ",('jpyusd', 103.21, '2024-09-10T12:02')" +
+                                    ",('gbpusd', 1.321, '2024-09-10T13:02')"
+                    );
+                    // The base drops the column the view reads, which leaves the view valid, and the RANGE fails to
+                    // compile the view's SQL.
+                    execute("2024-10-24T17:00:33.000000Z", refreshJob, telemetryJob, "alter table base_price drop column price");
+                    execute(
+                            "2024-10-24T17:00:41.000000Z",
+                            refreshJob,
+                            telemetryJob,
+                            "refresh materialized view price_1h range from '2024-09-10' to '2024-09-11'"
+                    );
+                }
+
+                assertQuery("select view_status, invalidation_reason, last_refresh_error from materialized_views()")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("view_status\tinvalidation_reason\tlast_refresh_error\nvalid\t\t" + error + "\n");
+                // 202 is the invalidation event and 203 the refresh failure event
+                assertQuery("sys.telemetry_mat_view where event in (202, 203)")
+                        .noLeakCheck()
+                        .timestamp("created")
+                        .returns("created\tevent\tview_table_id\tbase_table_txn\tinvalidation_reason\tlatency\n"
+                                + "2024-10-24T17:00:41.000000Z\t203\t6\tnull\t" + error + "\t0.0\n");
             }
         });
     }
@@ -164,28 +223,36 @@ public class MatViewTelemetryTest extends AbstractCairoTest {
                                     ",('gbpusd', 1.321, '2024-09-10T13:02')"
                     );
 
-                    assertSql(
-                            replaceExpectedTimestamp("sym\tprice\tts\n" +
-                                    "gbpusd\t1.323\t2024-09-10T12:00:00.000000Z\n" +
-                                    "jpyusd\t103.21\t2024-09-10T12:00:00.000000Z\n" +
-                                    "gbpusd\t1.321\t2024-09-10T13:00:00.000000Z\n"),
-                            "price_1h order by ts, sym"
-                    );
+                    assertQuery("price_1h order by ts, sym")
+                            .noLeakCheck()
+                            .expectSize()
+                            .timestamp("ts")
+                            .returns(replaceExpectedTimestamp("""
+                                    sym\tprice\tts
+                                    gbpusd\t1.323\t2024-09-10T12:00:00.000000Z
+                                    jpyusd\t103.21\t2024-09-10T12:00:00.000000Z
+                                    gbpusd\t1.321\t2024-09-10T13:00:00.000000Z
+                                    """));
 
                     execute("2024-10-24T17:00:33.000000Z", refreshJob, telemetryJob,
                             "rename table base_price to base_price2",
                             "refresh materialized view 'price_1h' full;"
                     );
+                    // The FULL waits until the view's WAL applies the invalidation of the rename, and runs then.
+                    execute("2024-10-24T17:00:33.000000Z", refreshJob, telemetryJob);
                 }
 
-                assertSql(
-                        "created\tevent\tview_table_id\tbase_table_txn\tinvalidation_reason\tlatency\n" +
-                                "2024-10-24T17:00:15.000000Z\t200\t6\tnull\t\t0.0\n" +
-                                "2024-10-24T17:00:25.000000Z\t204\t6\t1\t\t10000.0\n" +
-                                "2024-10-24T17:00:33.000000Z\t202\t6\tnull\tbase table is dropped or renamed\t0.0\n" +
-                                "2024-10-24T17:00:33.000000Z\t203\t6\tnull\t[-105]: table does not exist [table=base_price]\t0.0\n",
-                        "sys.telemetry_mat_view"
-                );
+                assertQuery("sys.telemetry_mat_view")
+                        .noLeakCheck()
+                        .expectSize()
+                        .timestamp("created")
+                        .returns("""
+                                created\tevent\tview_table_id\tbase_table_txn\tinvalidation_reason\tlatency
+                                2024-10-24T17:00:15.000000Z\t200\t6\tnull\t\t0.0
+                                2024-10-24T17:00:25.000000Z\t204\t6\t1\t\t10000.0
+                                2024-10-24T17:00:33.000000Z\t202\t6\tnull\tbase table is dropped or renamed\t0.0
+                                2024-10-24T17:00:33.000000Z\t203\t6\tnull\t[-105]: table does not exist [table=base_price]\t0.0
+                                """);
             }
         });
     }
@@ -207,11 +274,15 @@ public class MatViewTelemetryTest extends AbstractCairoTest {
                                     "from long_sequence(24 * 20 * 5)"
                     );
 
-                    assertSql(
-                            "sequencerTxn\tminTimestamp\tmaxTimestamp\n" +
-                                    "1\t2024-09-10T12:00:00.000000Z\t2024-09-18T19:00:00.000000Z\n",
-                            "select sequencerTxn, minTimestamp, maxTimestamp from wal_transactions('price_1h')"
-                    );
+                    // The view state event that persists the base table id at the view's first refresh comes first.
+                    assertQuery("select sequencerTxn, minTimestamp, maxTimestamp from wal_transactions('price_1h')")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .returns("""
+                                    sequencerTxn\tminTimestamp\tmaxTimestamp
+                                    1\t\t
+                                    2\t2024-09-10T12:00:00.000000Z\t2024-09-18T19:00:00.000000Z
+                                    """);
 
                     execute("2024-10-24T17:01:30.000000Z", refreshJob, telemetryJob,
                             "insert into base_price values('gbpusd', 1.319, '2024-09-10T12:05')" +
@@ -219,23 +290,29 @@ public class MatViewTelemetryTest extends AbstractCairoTest {
                     );
                 }
 
-                assertSql(
-                        "sequencerTxn\tminTimestamp\tmaxTimestamp\n" +
-                                "1\t2024-09-10T12:00:00.000000Z\t2024-09-18T19:00:00.000000Z\n" +
-                                "2\t\t\n" +
-                                "3\t2024-09-10T12:00:00.000000Z\t2024-09-10T13:00:00.000000Z\n",
-                        "select sequencerTxn, minTimestamp, maxTimestamp from wal_transactions('price_1h')"
-                );
+                assertQuery("select sequencerTxn, minTimestamp, maxTimestamp from wal_transactions('price_1h')")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("""
+                                sequencerTxn\tminTimestamp\tmaxTimestamp
+                                1\t\t
+                                2\t2024-09-10T12:00:00.000000Z\t2024-09-18T19:00:00.000000Z
+                                3\t\t
+                                4\t2024-09-10T12:00:00.000000Z\t2024-09-10T13:00:00.000000Z
+                                """);
 
                 assertViewMatchesSqlOverBaseTable();
 
-                assertSql(
-                        "created\tevent\tview_table_id\tbase_table_txn\tinvalidation_reason\tlatency\n" +
-                                "2024-10-24T17:00:20.000000Z\t200\t6\tnull\t\t0.0\n" +
-                                "2024-10-24T17:01:00.000000Z\t204\t6\t1\t\t40000.0\n" +
-                                "2024-10-24T17:01:30.000000Z\t204\t6\t2\t\t30000.0\n",
-                        "sys.telemetry_mat_view"
-                );
+                assertQuery("sys.telemetry_mat_view")
+                        .noLeakCheck()
+                        .expectSize()
+                        .timestamp("created")
+                        .returns("""
+                                created\tevent\tview_table_id\tbase_table_txn\tinvalidation_reason\tlatency
+                                2024-10-24T17:00:20.000000Z\t200\t6\tnull\t\t0.0
+                                2024-10-24T17:01:00.000000Z\t204\t6\t1\t\t40000.0
+                                2024-10-24T17:01:30.000000Z\t204\t6\t2\t\t30000.0
+                                """);
             }
         });
     }

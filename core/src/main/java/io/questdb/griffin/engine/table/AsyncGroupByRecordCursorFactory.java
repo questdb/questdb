@@ -29,6 +29,7 @@ import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.RecordSink;
@@ -36,12 +37,10 @@ import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
-import io.questdb.cairo.sql.PageFrameAddressCache;
 import io.questdb.cairo.sql.PageFrameFilteredMemoryRecord;
 import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
-import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -56,6 +55,7 @@ import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.groupby.FlyweightPackedMapValue;
 import io.questdb.griffin.engine.groupby.GroupByFunctionsUpdater;
 import io.questdb.griffin.engine.groupby.GroupByRecordCursorFactory;
+import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.jit.CompiledFilter;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.DirectLongList;
@@ -66,6 +66,7 @@ import io.questdb.std.Rows;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_DESC;
@@ -74,11 +75,11 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
     private static final UnorderedPageFrameReducer AGGREGATE = AsyncGroupByRecordCursorFactory::aggregate;
     private static final UnorderedPageFrameReducer FILTER_AND_AGGREGATE = AsyncGroupByRecordCursorFactory::filterAndAggregate;
 
-    private final RecordCursorFactory base;
-    private final AsyncGroupByRecordCursor cursor;
-    private final UnorderedPageFrameSequence<AsyncGroupByAtom> frameSequence;
-    private final ObjList<Function> recordFunctions; // includes groupByFunctions
-    private final @Nullable ObjList<ObjList<Function>> sharedRecordFunctions;
+    private RecordCursorFactory base;
+    private AsyncGroupByRecordCursor cursor;
+    private UnorderedPageFrameSequence<AsyncGroupByAtom> frameSequence;
+    private ObjList<Function> recordFunctions; // includes groupByFunctions
+    private @Nullable ObjList<ObjList<Function>> sharedRecordFunctions;
     private final int workerCount;
     private ObjList<AsyncGroupBySharedCursor> sharedCursors;
 
@@ -141,9 +142,15 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
             this.cursor = new AsyncGroupByRecordCursor(engine, messageBus, recordFunctions);
             this.workerCount = workerCount;
         } catch (Throwable th) {
-            close();
+            Misc.free(this, th);
             throw th;
         }
+    }
+
+    @Override
+    @TestOnly
+    public AsyncGroupByAtom getAtom() {
+        return frameSequence.getAtom();
     }
 
     @Override
@@ -155,8 +162,20 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         final int order = base.getScanDirection() == SCAN_DIRECTION_BACKWARD ? ORDER_DESC : ORDER_ASC;
         frameSequence.of(base, executionContext, order);
-        cursor.of(frameSequence, executionContext);
-        return cursor;
+        try {
+            cursor.of(frameSequence, executionContext);
+            return cursor;
+        } catch (Throwable th) {
+            // On a mid-reopen breach, close() drains the partially reopened atom and resets isOpen
+            // so the cached factory stays reusable.
+            cursor.close();
+            throw th;
+        }
+    }
+
+    @TestOnly
+    public UnorderedPageFrameSequence<AsyncGroupByAtom> getFrameSequence() {
+        return frameSequence;
     }
 
     @Override
@@ -165,7 +184,7 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
     }
 
     @Override
-    public RecordCursor getSharedCursor(SqlExecutionContext executionContext, int sharedId) throws SqlException {
+    public RecordCursor getSharedCursor(SqlExecutionContext executionContext, int sharedId) {
         if (sharedCursors == null) {
             sharedCursors = new ObjList<>();
         }
@@ -230,7 +249,7 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
             @NotNull UnorderedPageFrameSequence<?> frameSequence,
             @Nullable UnorderedPageFrameSequence<?> stealingFrameSequence
     ) {
-        final long frameRowCount = frameSequence.getFrameRowCount(frameIndex);
+        long frameRowCount = frameSequence.getFrameRowCount(frameIndex);
         assert frameRowCount > 0;
         @SuppressWarnings("unchecked") final AsyncGroupByAtom atom = ((UnorderedPageFrameSequence<AsyncGroupByAtom>) frameSequence).getAtom();
 
@@ -238,13 +257,21 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
         final int slotId = atom.maybeAcquire(workerId, owner, circuitBreaker);
         final AsyncFilterContext filterCtx = atom.getFilterContext();
         final PageFrameMemoryPool frameMemoryPool = filterCtx.getMemoryPool(slotId);
-        final PageFrameMemory frameMemory = frameMemoryPool.navigateTo(frameIndex);
-        record.init(frameMemory);
 
         final GroupByFunctionsUpdater functionUpdater = atom.getFunctionUpdater(slotId);
         final GroupByMapFragment fragment = atom.getFragment(slotId);
         final RecordSink mapSink = atom.getMapSink(slotId);
+        // navigateTo() decodes the frame and can throw, so it must sit inside the try that
+        // releases the slot, see PerWorkerLocks.acquireSlot().
         try {
+            if (!frameSequence.isActive()) {
+                return;
+            }
+            final PageFrameMemory frameMemory = frameMemoryPool.navigateTo(frameIndex);
+            // A frame whose row count is inexact reports its decoded count once decoded.
+            frameRowCount = frameMemory.getRowCount();
+            record.init(frameMemory);
+
             atom.resetLocalStats(slotId);
 
             if (atom.isSharded()) {
@@ -261,9 +288,15 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
             }
 
             atom.maybeEnableSharding(fragment);
+        } catch (Throwable th) {
+            frameSequence.onReducerError(th);
+            throw th;
         } finally {
-            frameMemoryPool.releaseParquetBuffers();
-            atom.release(slotId);
+            try {
+                frameMemoryPool.releaseDecodedFrameBuffers();
+            } finally {
+                atom.release(slotId);
+            }
         }
     }
 
@@ -304,7 +337,6 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
         final ObjList<GroupByFunction> functions = atom.getGroupByFunctions(slotId);
         final DirectLongList batchList = atom.getBatchList(slotId);
         final FlyweightPackedMapValue mapValue = atom.getBatchMapValue(slotId);
-        final int functionCount = functions.size();
         final int batchSize = atom.getBatchSize();
         final long rowCount = rows.size();
         final long rowIdsAddr = rows.getAddress();
@@ -316,30 +348,8 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
 
         for (long batchStart = 0; batchStart < rowCount; batchStart += batchSize) {
             final long batchEnd = Math.min(batchStart + batchSize, rowCount);
-            final long batchRows = batchEnd - batchStart;
-
-            map.reserveCapacity(batchRows);
-
-            // Probe phase — rowIdsAddr[batchStart..batchEnd) holds the filtered frame-relative row ids.
-            final long baseValueAddress = map.probeBatchFiltered(
-                    record,
-                    mapSink,
-                    rowIdsAddr,
-                    batchStart,
-                    batchEnd,
-                    batchAddr
-            );
-
-            for (int i = 0; i < functionCount; i++) {
-                functions.getQuick(i).computeKeyedBatch(
-                        record,
-                        mapValue,
-                        baseValueAddress,
-                        batchAddr,
-                        batchRows,
-                        baseRowId
-                );
-            }
+            GroupByUtils.aggregateKeyedBatch(record, map, mapSink, functions, mapValue, batchAddr,
+                    rowIdsAddr, batchStart, batchEnd, baseRowId);
         }
     }
 
@@ -393,7 +403,6 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
         final ObjList<GroupByFunction> functions = atom.getGroupByFunctions(slotId);
         final DirectLongList batchList = atom.getBatchList(slotId);
         final FlyweightPackedMapValue mapValue = atom.getBatchMapValue(slotId);
-        final int functionCount = functions.size();
         final int batchSize = atom.getBatchSize();
 
         // Size the batch buffer once — probeBatch writes via the raw base address, never advancing pos.
@@ -403,28 +412,7 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
 
         for (long batchStart = 0; batchStart < frameRowCount; batchStart += batchSize) {
             final long batchEnd = Math.min(batchStart + batchSize, frameRowCount);
-            final long batchRows = batchEnd - batchStart;
-
-            // Must reserve capacity before probeBatch: probeBatch packs entry offsets relative to the
-            // current memStart, so a mid-batch rehash would break the offsets for unordered maps.
-            map.reserveCapacity(batchRows);
-
-            // Probe phase — delegate to the map for inlined probe loop.
-            final long baseValueAddress = map.probeBatch(record, mapSink, batchStart, batchEnd, batchAddr);
-
-            // Update phase — one call per function per sub-batch. The encoded rowIndex in each
-            // batch entry is already the frame-relative row id, so computeKeyedBatch computes
-            // the global row id as baseRowId + rowIndex.
-            for (int i = 0; i < functionCount; i++) {
-                functions.getQuick(i).computeKeyedBatch(
-                        record,
-                        mapValue,
-                        baseValueAddress,
-                        batchAddr,
-                        batchRows,
-                        baseRowId
-                );
-            }
+            GroupByUtils.aggregateKeyedBatch(record, map, mapSink, functions, mapValue, batchAddr, 0, batchStart, batchEnd, baseRowId);
         }
     }
 
@@ -473,76 +461,24 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
             @Nullable UnorderedPageFrameSequence<?> stealingFrameSequence
     ) {
         @SuppressWarnings("unchecked") final AsyncGroupByAtom atom = ((UnorderedPageFrameSequence<AsyncGroupByAtom>) frameSequence).getAtom();
-        final long frameRowCount = frameSequence.getFrameRowCount(frameIndex);
-        assert frameRowCount > 0;
-
-        final boolean owner = stealingFrameSequence == frameSequence;
-        final int slotId = atom.maybeAcquire(workerId, owner, circuitBreaker);
+        final int slotId = atom.maybeAcquire(workerId, stealingFrameSequence == frameSequence, circuitBreaker);
         final AsyncFilterContext filterCtx = atom.getFilterContext();
-        final PageFrameAddressCache addressCache = frameSequence.getPageFrameAddressCache();
-        final boolean isParquetFrame = addressCache.getFrameFormat(frameIndex) == PartitionFormat.PARQUET;
-        final boolean useLateMaterialization = filterCtx.shouldUseLateMaterialization(slotId, isParquetFrame);
-
-        final PageFrameMemoryPool frameMemoryPool = filterCtx.getMemoryPool(slotId);
-        final PageFrameMemory frameMemory;
-        if (useLateMaterialization) {
-            frameMemory = frameMemoryPool.navigateTo(frameIndex, filterCtx.getFilterUsedColumnIndexes());
-        } else {
-            frameMemory = frameMemoryPool.navigateTo(frameIndex);
-        }
-        record.init(frameMemory);
-
-        final DirectLongList rows = filterCtx.getFilteredRows(slotId);
-        rows.clear();
-
-        final GroupByFunctionsUpdater functionUpdater = atom.getFunctionUpdater(slotId);
-        final GroupByMapFragment fragment = atom.getFragment(slotId);
-        final CompiledFilter compiledFilter = filterCtx.getCompiledFilter();
-        final Function filter = filterCtx.getFilter(slotId);
-        final RecordSink mapSink = atom.getMapSink(slotId);
         try {
+            if (!frameSequence.isActive()) {
+                return;
+            }
+            record = filterCtx.filter(record, frameSequence.getPageFrameAddressCache(), slotId, frameIndex);
             atom.resetLocalStats(slotId);
-
-            if (compiledFilter == null || frameMemory.hasColumnTops()) {
-                AsyncFilterUtils.applyFilter(filter, rows, record, frameRowCount);
-            } else {
-                AsyncFilterUtils.applyCompiledFilter(
-                        compiledFilter,
-                        filterCtx.getBindVarMemory(),
-                        filterCtx.getBindVarFunctions(),
-                        frameMemory,
-                        addressCache,
-                        filterCtx.getDataAddresses(slotId),
-                        filterCtx.getAuxAddresses(slotId),
-                        rows,
-                        frameRowCount
-                );
-            }
-
-            if (isParquetFrame) {
-                filterCtx.getSelectivityStats(slotId).update(rows.size(), frameRowCount);
-            }
-            // Late materialization installs a PageFrameFilteredMemoryRecord that requires both
-            // the absolute and the compacted row index via setFilteredRowIndex. The batched
-            // probe/update path bottoms out in Map.probeBatch* and computeKeyedBatch, which call
-            // setRowIndex(long) and have no way to supply a compacted index, so fall back to the
-            // per-row path in that case.
-            boolean lateMaterialized = false;
-            if (useLateMaterialization && frameMemory.populateRemainingColumns(filterCtx.getFilterUsedColumnIndexes(), rows, false)) {
-                PageFrameFilteredMemoryRecord filteredMemoryRecord = filterCtx.getPageFrameFilteredMemoryRecord(slotId);
-                filteredMemoryRecord.of(frameMemory, record, filterCtx.getFilterUsedColumnIndexes());
-                record = filteredMemoryRecord;
-                lateMaterialized = true;
-            }
-
+            final DirectLongList rows = filterCtx.getFilteredRows(slotId);
+            final GroupByFunctionsUpdater functionUpdater = atom.getFunctionUpdater(slotId);
+            final GroupByMapFragment fragment = atom.getFragment(slotId);
+            final RecordSink mapSink = atom.getMapSink(slotId);
             if (atom.isSharded()) {
                 fragment.shard();
             }
-
-            long baseRowId = Rows.toRowID(frameIndex, 0);
-
+            final long baseRowId = Rows.toRowID(frameIndex, 0);
             if (fragment.isNotSharded()) {
-                if (lateMaterialized) {
+                if (record instanceof PageFrameFilteredMemoryRecord) {
                     aggregateFilteredNonSharded(record, rows, baseRowId, functionUpdater, fragment, mapSink);
                 } else {
                     aggregateFilteredNonShardedBatched(record, rows, baseRowId, atom, slotId, fragment, mapSink);
@@ -550,22 +486,44 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
             } else {
                 aggregateFilteredSharded(record, rows, baseRowId, functionUpdater, fragment, mapSink);
             }
-
             atom.maybeEnableSharding(fragment);
+        } catch (Throwable th) {
+            frameSequence.onReducerError(th);
+            throw th;
         } finally {
-            frameMemoryPool.releaseParquetBuffers();
-            atom.release(slotId);
+            try {
+                filterCtx.getMemoryPool(slotId).releaseDecodedFrameBuffers();
+            } finally {
+                atom.release(slotId);
+            }
         }
     }
 
     @Override
     protected void _close() {
-        Misc.free(base);
-        Misc.free(cursor);
-        Misc.free(frameSequence);
-        Misc.freeObjList(recordFunctions); // groupByFunctions are included in recordFunctions
-        GroupByRecordCursorFactory.freeSharedRecordFunctions(sharedRecordFunctions);
+        final RecordCursorFactory base = this.base;
+        this.base = null;
+        final AsyncGroupByRecordCursor cursor = this.cursor;
+        this.cursor = null;
+        final UnorderedPageFrameSequence<AsyncGroupByAtom> frameSequence = this.frameSequence;
+        this.frameSequence = null;
+        final ObjList<Function> recordFunctions = this.recordFunctions;
+        this.recordFunctions = null;
+        final ObjList<AsyncGroupBySharedCursor> sharedCursors = this.sharedCursors;
+        this.sharedCursors = null;
+        final ObjList<ObjList<Function>> sharedRecordFunctions = this.sharedRecordFunctions;
+        this.sharedRecordFunctions = null;
+
+        Throwable cleanupFailure = Misc.freeBestEffort(null, base);
+        cleanupFailure = Misc.freeBestEffort(cleanupFailure, cursor);
+        cleanupFailure = Misc.freeBestEffort(cleanupFailure, frameSequence);
+        cleanupFailure = Misc.freeObjListBestEffort(cleanupFailure, recordFunctions); // groupByFunctions are included in recordFunctions
+        cleanupFailure = GroupByRecordCursorFactory.freeSharedRecordFunctionsBestEffort(
+                cleanupFailure,
+                sharedRecordFunctions
+        );
         // Shared cursors hold no native memory; primary state freed above covers it.
         Misc.clear(sharedCursors);
+        CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 }

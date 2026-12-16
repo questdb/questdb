@@ -33,17 +33,23 @@ import io.questdb.cairo.security.PrincipalContext;
 import io.questdb.cairo.security.SecurityContextFactory;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cutlass.SelectCacheKey;
 import io.questdb.cutlass.http.ex.BufferOverflowException;
 import io.questdb.cutlass.http.ex.NotEnoughLinesException;
 import io.questdb.cutlass.http.ex.RetryFailedOperationException;
 import io.questdb.cutlass.http.ex.RetryOperationException;
 import io.questdb.cutlass.http.ex.TooFewBytesReceivedException;
 import io.questdb.cutlass.http.processors.RejectProcessor;
+import io.questdb.cutlass.qwp.server.QwpBrowserAuthorization;
+import io.questdb.cutlass.qwp.server.QwpIngressHttpProcessor;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.mp.continuation.FiberTask;
+import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.network.HeartBeatException;
 import io.questdb.network.IOContext;
+import io.questdb.network.IODispatcher;
 import io.questdb.network.IOOperation;
 import io.questdb.network.Net;
 import io.questdb.network.NetworkFacade;
@@ -64,11 +70,13 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import io.questdb.std.datetime.Clock;
 import io.questdb.std.str.DirectUtf8Sequence;
+import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.DirectUtf8String;
 import io.questdb.std.str.StdoutSink;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.cutlass.http.HttpConstants.*;
@@ -77,15 +85,32 @@ import static io.questdb.network.IODispatcher.*;
 import static java.net.HttpURLConnection.*;
 
 public class HttpConnectionContext extends IOContext<HttpConnectionContext> implements Locality, Retry {
+    private static final String CROSS_ORIGIN_REQUEST_FROM_HTTPS_ORIGIN_OF_HOST_REJECTED = "cross-origin browser request rejected: Origin is the https origin of Host, but the connection is plaintext; behind a TLS-terminating proxy, set browser.tls.termination.enabled=true";
+    private static final String CROSS_ORIGIN_REQUEST_FROM_HTTP_ORIGIN_OF_HOST_REJECTED = "cross-origin browser request rejected: Origin is the http origin of Host, but browser.tls.termination.enabled says that browsers reach the server through a TLS-terminating proxy, over https; open the page through the proxy, or set browser.tls.termination.enabled=false if browsers also reach the server directly";
+    private static final String CROSS_ORIGIN_REQUEST_FROM_NON_HTTP_ORIGIN_REJECTED = "cross-origin browser request rejected: Origin does not match Host and is not an http or https origin, like the null that file: pages and sandboxed frames send, so http.browser.allowed.origins cannot admit it; serve the page from an http or https origin and list that origin";
+    private static final String CROSS_ORIGIN_REQUEST_REJECTED = "cross-origin browser request rejected: Origin does not match Host and is not listed in http.browser.allowed.origins";
+    private static final String CROSS_SITE_REQUEST_FROM_NON_HTTP_ORIGIN_REJECTED = "cross-site browser request rejected: Sec-Fetch-Site is neither same-origin nor none, and Origin is not an http or https origin, like the null that file: pages and sandboxed frames send, so http.browser.allowed.origins cannot admit it; serve the page from an http or https origin and list that origin";
+    private static final String CROSS_SITE_REQUEST_REJECTED = "cross-site browser request rejected: Sec-Fetch-Site is neither same-origin nor none, and Origin is not listed in http.browser.allowed.origins";
+    private static final String CROSS_SITE_REQUEST_WITHOUT_ORIGIN_REJECTED = "cross-site browser request rejected: Sec-Fetch-Site is neither same-origin nor none, and the request has no Origin, like any link or embedded resource on another site, so http.browser.allowed.origins cannot admit it; open the URL directly";
     private static final String FALSE = "false";
+    private static final String HOST_NAME_REJECTED = "host name rejected: without authentication, the server serves only IP addresses, single-label names, special-use domains such as localhost, and the names listed in http.allowed.hosts";
     private static final Log LOG = LogFactory.getLog(HttpConnectionContext.class);
     private static final int NO_RESUME_PROCESSOR = Integer.MIN_VALUE;
+    private static final String QWP_CREDENTIAL_MALFORMED = "QWP browser credential rejected: the questdb.qwp.authorization subprotocol must carry exactly one unpadded base64url Authorization value";
+    private static final String QWP_CREDENTIAL_NOT_ACCEPTED = "QWP browser credential rejected: it is accepted only on a QWP WebSocket upgrade from an origin listed in qwp.browser.allowed.origins that also offers questdb.qwp.v1 (or questdb.qwp.durable-ack.v1 on ingress)";
+    private static final String QWP_CREDENTIAL_NOT_AUTHENTICATED = "QWP browser credential rejected: authentication failed";
+    private static final String QWP_CREDENTIAL_WITH_AUTHORIZATION_HEADER = "QWP browser credential rejected: the upgrade also carries an Authorization header";
+    private static final String QWP_CROSS_ORIGIN_WITHOUT_CREDENTIAL = QwpIngressHttpProcessor.ERROR_CROSS_ORIGIN_NOT_ALLOWED
+            + "; a cross-origin browser upgrade cannot authenticate with cookies or an Authorization header, only with the questdb.qwp.authorization subprotocol from an origin listed in qwp.browser.allowed.origins";
+    private static final String SEC_FETCH_SITE_NONE = "none";
+    private static final String SEC_FETCH_SITE_SAME_ORIGIN = "same-origin";
     private static final String TRUE = "true";
     private final ActiveConnectionTracker activeConnectionTracker;
     private final HttpAuthenticator authenticator;
     private final ChunkedContentParser chunkedContentParser = new ChunkedContentParser();
     private final HttpServerConfiguration configuration;
     private final HttpCookieHandler cookieHandler;
+    private final HttpCredentialFingerprint credentialFingerprint = new HttpCredentialFingerprint();
     private final ObjectPool<DirectUtf8String> csPool;
     private final boolean dumpNetworkTraffic;
     private final int forceFragmentationReceiveChunkSize;
@@ -103,8 +128,8 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
     private final HttpRequestValidator requestValidator = new HttpRequestValidator();
     private final HttpResponseSink responseSink;
     private final RetryAttemptAttributes retryAttemptAttributes = new RetryAttemptAttributes();
-    private final RescheduleContext retryRescheduleContext = retry -> {
-        LOG.info().$("Retry is requested after successful writer allocation. Retry will be re-scheduled [thread=").$(Thread.currentThread().getId()).I$();
+    private final RescheduleContext retryRescheduleContext = _ -> {
+        LOG.info().$("Retry is requested after successful writer allocation. Retry will be re-scheduled [thread=").$(Thread.currentThread().threadId()).I$();
         throw RetryOperationException.INSTANCE;
     };
     private final AssociativeCache<RecordCursorFactory> selectCache;
@@ -113,10 +138,19 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
     private long authenticationNanos = 0L;
     private boolean connectionCounted;
     private int currentHandlerId = HttpRequestProcessorSelector.REJECT_PROCESSOR_ID;
+    private volatile HttpConnectionFiberTask fiberTask;
     private boolean forceDisconnectOnComplete;
     private NetworkSqlExecutionCircuitBreaker httpCircuitBreaker;
     private SqlExecutionContextImpl httpSqlExecutionContext;
+    // true when the connection ends as soon as its socket has sent what the responses wrote to it
+    private boolean isClosingAfterSend;
+    // true when the current request asks to close the connection after its response
+    private boolean isConnectionCloseRequested;
     private boolean isProtocolSwitched = false;  // WebSocket protocol switch flag
+    // true when the authenticator has just verified the Authorization header of the request
+    private boolean isRequestCredentialVerified;
+    // true when the session of the request is to be opened, closed or extended once the request is authorized
+    private boolean isRequestSessionPending;
     private int nCompletedRequests;
     private boolean pendingRetry = false;
     private String processorName;
@@ -125,6 +159,10 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
     private int recvBufferReadSize;
     private int recvBufferSize;
     private long recvPos;
+    // the session sent with the request, null if there was none, or it expired or has been revoked
+    private HttpSessionStore.SessionInfo requestSession;
+    // the id of the session sent with the request, null if the request had no session cookie
+    private CharSequence requestSessionId;
     private int resumeHandlerId = NO_RESUME_PROCESSOR;
     private SecurityContext securityContext;
     private long totalBytesSent;
@@ -154,33 +192,86 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
                 configuration.getHttpContextConfiguration().getNetworkFacade(),
                 LOG
         );
-        this.configuration = configuration;
-        this.cookieHandler = configuration.getFactoryProvider().getHttpCookieHandler();
-        this.sessionStore = configuration.getFactoryProvider().getHttpSessionStore();
-        this.activeConnectionTracker = activeConnectionTracker;
-        final HttpContextConfiguration contextConfiguration = configuration.getHttpContextConfiguration();
-        this.nf = contextConfiguration.getNetworkFacade();
-        this.csPool = new ObjectPool<>(DirectUtf8String.FACTORY, contextConfiguration.getConnectionStringPoolCapacity());
-        this.headerParser = configuration.getFactoryProvider().getHttpHeaderParserFactory().newParser(contextConfiguration.getRequestHeaderBufferSize(), csPool);
-        this.multipartContentHeaderParser = new HttpHeaderParser(contextConfiguration.getMultipartHeaderBufferSize(), csPool);
-        this.multipartContentParser = new HttpMultipartContentParser(multipartContentHeaderParser);
-        this.responseSink = new HttpResponseSink(configuration);
-        this.recvBufferSize = configuration.getRecvBufferSize();
-        this.preAllocateBuffers = configuration.preAllocateBuffers();
-        if (preAllocateBuffers) {
-            recvBuffer = Unsafe.malloc(recvBufferSize, MemoryTag.NATIVE_HTTP_CONN);
-            this.responseSink.open(configuration.getSendBufferSize());
+        // Both header parsers, the response sink and the receive buffer allocate natively, and the
+        // cookie handler, the session store and the context configuration the try opens with are
+        // extension points that can throw before any of that. super() has already taken the socket,
+        // so the rollback scope starts here rather than at the first allocation: a throw anywhere
+        // below leaves a half-built context that the pool never sees and nothing ever closes,
+        // leaking everything taken so far. Locals mirror the owners because the catch cannot read a
+        // blank final the failing statement never assigned.
+        HttpHeaderParser parser = null;
+        HttpHeaderParser multipartParser = null;
+        HttpResponseSink sink = null;
+        HttpAuthenticator auth = null;
+        long recvBuf = 0;
+        try {
+            this.configuration = configuration;
+            this.cookieHandler = configuration.getFactoryProvider().getHttpCookieHandler();
+            this.sessionStore = configuration.getFactoryProvider().getHttpSessionStore();
+            this.activeConnectionTracker = activeConnectionTracker;
+            final HttpContextConfiguration contextConfiguration = configuration.getHttpContextConfiguration();
+            this.nf = contextConfiguration.getNetworkFacade();
+            this.csPool = new ObjectPool<>(DirectUtf8String.FACTORY, contextConfiguration.getConnectionStringPoolCapacity());
+            this.headerParser = parser = configuration.getFactoryProvider().getHttpHeaderParserFactory().newParser(contextConfiguration.getRequestHeaderBufferSize(), csPool);
+            this.multipartContentHeaderParser = multipartParser = new HttpHeaderParser(contextConfiguration.getMultipartHeaderBufferSize(), csPool);
+            this.multipartContentParser = new HttpMultipartContentParser(multipartParser);
+            this.responseSink = sink = new HttpResponseSink(configuration);
+            this.recvBufferSize = configuration.getRecvBufferSize();
+            this.preAllocateBuffers = configuration.preAllocateBuffers();
+            if (preAllocateBuffers) {
+                recvBuffer = recvBuf = Unsafe.malloc(recvBufferSize, MemoryTag.NATIVE_HTTP_CONN);
+                this.responseSink.open(configuration.getSendBufferSize());
+            }
+            this.multipartIdleSpinCount = contextConfiguration.getMultipartIdleSpinCount();
+            this.dumpNetworkTraffic = contextConfiguration.getDumpNetworkTraffic();
+            // This is default behaviour until the security context is overridden with correct principal.
+            this.securityContext = DenyAllSecurityContext.INSTANCE;
+            this.metrics = contextConfiguration.getMetrics();
+            this.authenticator = auth = contextConfiguration.getFactoryProvider().getHttpAuthenticatorFactory().getHttpAuthenticator();
+            this.rejectProcessor = contextConfiguration.getFactoryProvider().getRejectProcessorFactory().getRejectProcessor(this);
+            this.forceFragmentationReceiveChunkSize = contextConfiguration.getForceRecvFragmentationChunkSize();
+            this.recvBufferReadSize = Math.min(forceFragmentationReceiveChunkSize, recvBufferSize);
+            this.selectCache = selectCache;
+        } catch (Throwable th) {
+            // Reverse order of acquisition. multipartContentParser only delegates close() to the
+            // parser it wraps, so freeing that parser once covers both.
+            Misc.free(auth, th);
+            // The sink owns the send buffer that responseSink.open() took after the receive buffer,
+            // and its close() releases both, so it goes before the receive buffer.
+            Misc.free(sink, th);
+            if (recvBuf != 0) {
+                this.recvBuffer = Unsafe.free(recvBuf, recvBufferSize, MemoryTag.NATIVE_HTTP_CONN);
+            }
+            Misc.free(multipartParser, th);
+            Misc.free(parser, th);
+            // IOContext took the socket before this try was entered, so it is the one resource the
+            // catch has to reach past its own acquisitions for. Only close() releases it, and the
+            // half-built context never gets there. Both the socket factory and the authenticator
+            // above come from FactoryProvider, an extension point whose implementations may own
+            // native state even though the OSS defaults are lightweight.
+            Misc.free(socket, th);
+            throw th;
         }
-        this.multipartIdleSpinCount = contextConfiguration.getMultipartIdleSpinCount();
-        this.dumpNetworkTraffic = contextConfiguration.getDumpNetworkTraffic();
-        // This is default behaviour until the security context is overridden with correct principal.
-        this.securityContext = DenyAllSecurityContext.INSTANCE;
-        this.metrics = contextConfiguration.getMetrics();
-        this.authenticator = contextConfiguration.getFactoryProvider().getHttpAuthenticatorFactory().getHttpAuthenticator();
-        this.rejectProcessor = contextConfiguration.getFactoryProvider().getRejectProcessorFactory().getRejectProcessor(this);
-        this.forceFragmentationReceiveChunkSize = contextConfiguration.getForceRecvFragmentationChunkSize();
-        this.recvBufferReadSize = Math.min(forceFragmentationReceiveChunkSize, recvBufferSize);
-        this.selectCache = selectCache;
+    }
+
+    public void abandonRetry() {
+        pendingRetry = false;
+        receivedBytes = 0;
+    }
+
+    @Override
+    public boolean claimRetryClose(long taskIncarnation) {
+        if (taskIncarnation == 0) {
+            return true;
+        }
+        final HttpConnectionFiberTask task = fiberTask;
+        if (task == null) {
+            return false;
+        }
+        if (task.signalAxisA(taskIncarnation, FiberTask.SIGNAL_DISCONNECT)) {
+            return false;
+        }
+        return task.tryCancelIdle(taskIncarnation);
     }
 
     // called when returning the context back to a pool (=connection closed)
@@ -201,13 +292,19 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
             this.multipartContentHeaderParser.close();
         }
         this.forceDisconnectOnComplete = false;
+        this.isClosingAfterSend = false;
+        this.isConnectionCloseRequested = false;
         this.localValueMap.disconnect();
-        // SECURITY: these unconditional resets are the safety net for the conditional
-        // skip in reset(), which preserves securityContext while isProtocolSwitched is true.
-        // Both fields MUST be reset here to prevent security context leaks between pooled
-        // connections. Do not make these conditional.
+        // SECURITY: these unconditional resets are the safety net for the conditional skips in
+        // reset(), which preserve securityContext and the circuit breaker while isProtocolSwitched
+        // is true. securityContext MUST be reset here to prevent security context leaks between
+        // pooled connections. Do not make these conditional.
         this.isProtocolSwitched = false;
         this.securityContext = DenyAllSecurityContext.INSTANCE;
+        this.resumeHandlerId = NO_RESUME_PROCESSOR;
+        if (httpCircuitBreaker != null) {
+            httpCircuitBreaker.clear();
+        }
     }
 
     @Override
@@ -238,6 +335,15 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         LOG.debug().$("closed [fd=").$(fd).I$();
     }
 
+    public void drainRecvBuffer() {
+        try {
+            while (socket.recv(recvBuffer, recvBufferSize) > 0) {
+                // discard
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     @Override
     public void fail(HttpRequestProcessorSelector selector, HttpException e) throws PeerIsSlowToReadException, ServerDisconnectException {
         LOG.info().$("failed to retry query [fd=").$(getFd()).I$();
@@ -248,6 +354,11 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
     @Override
     public RetryAttemptAttributes getAttemptDetails() {
         return retryAttemptAttributes;
+    }
+
+    @TestOnly
+    public long getAsciiJsonWordCount() {
+        return responseSink.getAsciiJsonWordCount();
     }
 
     public long getAuthenticationNanos() {
@@ -264,6 +375,22 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
 
     public HttpCookieHandler getCookieHandler() {
         return cookieHandler;
+    }
+
+    /**
+     * Lazily creates the per-connection fiber task. The task follows this context's
+     * pooled lifecycle: recycled together, reopened by the dispatch job when a new
+     * connection incarnation finds its gate terminal.
+     */
+    public HttpConnectionFiberTask getFiberTask(
+            IODispatcher<HttpConnectionContext> dispatcher,
+            HttpServer.HttpRequestProcessorSelectorPool selectorPool,
+            WaitProcessor rescheduleContext
+    ) {
+        if (fiberTask == null) {
+            fiberTask = new HttpConnectionFiberTask(this, dispatcher, selectorPool, rescheduleContext);
+        }
+        return fiberTask;
     }
 
     public long getLastRequestBytesSent() {
@@ -287,9 +414,12 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         if (httpCircuitBreaker == null) {
             httpCircuitBreaker = new NetworkSqlExecutionCircuitBreaker(
                     engine,
-                    engine.getConfiguration().getCircuitBreakerConfiguration(),
-                    MemoryTag.NATIVE_CB3
+                    engine.getConfiguration().getCircuitBreakerConfiguration()
             );
+        }
+        if (SuspensionScope.isFiberMode()) {
+            SuspensionScope.enterTimerShards(engine.getTimerShards());
+            SuspensionScope.enterCancellationSource(httpCircuitBreaker);
         }
         return httpCircuitBreaker;
     }
@@ -344,6 +474,19 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         return selectCache;
     }
 
+    public CharSequence getSelectCacheKey(
+            SecurityContext securityContext,
+            CharSequence sqlText,
+            CharSequence variables,
+            StringSink sink
+    ) {
+        if (getSelectCache() == HttpServer.NO_OP_CACHE) {
+            // The disabled cache ignores the key but still closes the factory on put().
+            return sqlText;
+        }
+        return SelectCacheKey.of(securityContext.getSelectCacheScope(), sqlText, variables, sink);
+    }
+
     public @NotNull StringSink getSessionIdSink() {
         return sessionIdSink;
     }
@@ -376,22 +519,24 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
             default -> throw registerDispatcherDisconnect(DISCONNECT_REASON_UNKNOWN_OPERATION);
         };
 
-        boolean useful = keepGoing;
         if (keepGoing) {
-            if (keepConnectionAlive()) {
-                do {
-                    keepGoing = handleClientRecv(selector, rescheduleContext);
-                } while (keepGoing);
-            } else {
-                throw registerDispatcherDisconnect(DISCONNECT_REASON_KEEPALIVE_OFF);
-            }
+            serveNextRequests(selector, rescheduleContext);
         }
-        return useful;
+        return keepGoing;
     }
 
     @Override
     public boolean invalid() {
         return pendingRetry || receivedBytes > 0 || this.socket == null;
+    }
+
+    @Override
+    public boolean isRetryCurrent(long taskIncarnation) {
+        if (taskIncarnation == 0) {
+            return true;
+        }
+        final HttpConnectionFiberTask task = fiberTask;
+        return task != null && task.isActive(taskIncarnation);
     }
 
     // called between requests on the same connections
@@ -409,7 +554,14 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         this.multipartContentHeaderParser.clear();
         this.csPool.clear();
         this.localValueMap.clear();
-        if (httpCircuitBreaker != null) {
+        // The variables of the request that ended. Clearing the processors' state above closes
+        // its cursors, whose log lines still show them.
+        if (httpSqlExecutionContext != null) {
+            httpSqlExecutionContext.setRequestVariables(null);
+        }
+        // Preserve the breaker for protocol-switched connections (e.g., WebSocket); a parked
+        // credit-suspended egress stream still needs it. clear() resets it on pool return.
+        if (httpCircuitBreaker != null && !isProtocolSwitched) {
             httpCircuitBreaker.clear();
         }
         this.multipartParserState.multipartRetry = false;
@@ -430,6 +582,7 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
             this.securityContext = DenyAllSecurityContext.INSTANCE;
         }
         this.sessionIdSink.clear();
+        clearRequestSession();
         this.authenticator.clear();
         this.totalReceived = 0;
         this.chunkedContentParser.clear();
@@ -450,6 +603,14 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         }
     }
 
+    @TestOnly
+    public void setFiberTaskForTesting(HttpConnectionFiberTask fiberTask) {
+        if (this.fiberTask != null && this.fiberTask != fiberTask) {
+            throw new IllegalStateException("HTTP context already has a fiber task");
+        }
+        this.fiberTask = fiberTask;
+    }
+
     public HttpResponseSink.SimpleResponseImpl simpleResponse() {
         return responseSink.simpleResponse();
     }
@@ -463,6 +624,9 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
     public void switchProtocol() {
         this.isProtocolSwitched = true;
         this.resumeHandlerId = currentHandlerId;
+        // the upgrade answers the request, and the close option of HTTP does not carry over to
+        // the protocol the connection switches to
+        this.isConnectionCloseRequested = false;
     }
 
     @Override
@@ -496,11 +660,15 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
             } catch (PeerDisconnectedException ignore) {
                 throw registerDispatcherDisconnect(DISCONNECT_REASON_PEER_DISCONNECT_AT_RERUN);
             } catch (PeerIsSlowToReadException e2) {
-                LOG.info().$("peer is slow on running the rerun [fd=").$(getFd())
-                        .$(", thread=").$(Thread.currentThread().getId()).I$();
-                processor.parkRequest(this, false);
-                resumeHandlerId = (processor instanceof RejectProcessor)
-                        ? HttpRequestProcessorSelector.REJECT_PROCESSOR_ID : currentHandlerId;
+                // a connection that waits only for its socket to send the rest of the responses before
+                // it closes has no request to park
+                if (!isClosingAfterSend) {
+                    LOG.info().$("peer is slow on running the rerun [fd=").$(getFd())
+                            .$(", thread=").$(Thread.currentThread().threadId()).I$();
+                    processor.parkRequest(this, false);
+                    resumeHandlerId = (processor instanceof RejectProcessor)
+                            ? HttpRequestProcessorSelector.REJECT_PROCESSOR_ID : currentHandlerId;
+                }
                 throw registerDispatcherWrite();
             } catch (ServerDisconnectException e) {
                 LOG.info().$("kicked out [fd=").$(getFd()).I$();
@@ -510,15 +678,52 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         return true;
     }
 
-    @SuppressWarnings("StatementWithEmptyBody")
+    boolean hasPendingRetry() {
+        return pendingRetry;
+    }
+
+    private boolean authenticateQwpBrowser(HttpRequestProcessor processor) {
+        // Authentication precedes the QWP upgrade processor's Origin check.
+        // Never let a cookie, a same-origin check, or an ordinary Authorization
+        // header make the subprotocol credential usable on an unlisted origin.
+        // The routed processor, not the URL, decides where the credential is
+        // accepted, so the gate follows whatever paths the QWP handlers bind to.
+        // The processor accepts the credential only from a listed Origin (being
+        // same-origin is not enough, unlike in the handshake), and only for an
+        // offer it answers with a subprotocol in its 101 response.
+        if (headerParser.getHeader(HEADER_AUTHORIZATION) != null) {
+            return failQwpBrowserAuthentication(QWP_CREDENTIAL_WITH_AUTHORIZATION_HEADER);
+        }
+        if (!headerParser.isGetRequest()
+                || !QwpIngressHttpProcessor.isWebSocketUpgrade(headerParser.getHeader(QwpIngressHttpProcessor.HEADER_UPGRADE))
+                || !processor.isBrowserCredentialAccepted(this)) {
+            return failQwpBrowserAuthentication(QWP_CREDENTIAL_NOT_ACCEPTED);
+        }
+
+        final DirectUtf8Sequence protocols = headerParser.getHeader(QwpIngressHttpProcessor.HEADER_SEC_WEBSOCKET_PROTOCOL);
+        try (DirectUtf8Sink authorization = new DirectUtf8Sink(64)) {
+            try {
+                if (!QwpBrowserAuthorization.decode(protocols, authorization)) {
+                    return failQwpBrowserAuthentication(QWP_CREDENTIAL_MALFORMED);
+                }
+                headerParser.setAuthorizationOverride(authorization);
+                if (authenticator.authenticate(headerParser)) {
+                    return true;
+                }
+            } finally {
+                headerParser.setAuthorizationOverride(null);
+                if (authorization.size() > 0) {
+                    Vect.memset(authorization.ptr(), authorization.size(), 0);
+                }
+            }
+        }
+        return failQwpBrowserAuthentication(QWP_CREDENTIAL_NOT_AUTHENTICATED);
+    }
+
     private void busyRcvLoop(HttpRequestProcessorSelector selector, RescheduleContext rescheduleContext)
             throws PeerIsSlowToReadException, ServerDisconnectException, PeerIsSlowToWriteException {
         reset();
-        if (keepConnectionAlive()) {
-            while (handleClientRecv(selector, rescheduleContext)) ;
-        } else {
-            throw registerDispatcherDisconnect(DISCONNECT_REASON_KEEPALIVE_OFF);
-        }
+        serveNextRequests(selector, rescheduleContext);
     }
 
     private HttpRequestProcessor checkConnectionLimit(HttpRequestProcessor processor) {
@@ -560,6 +765,95 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         return processor;
     }
 
+    // A web page can make the browser of its visitor send requests to any QuestDB
+    // the browser reaches, such as one on localhost that runs without
+    // authentication. The browser names the site that sent the request in
+    // Sec-Fetch-Site, which it sends to https and localhost URLs, and in Origin,
+    // which it sends with cross-origin fetches and with any method other than GET
+    // and HEAD. Non-browser clients send neither header.
+    private HttpRequestProcessor checkCrossSiteRequest(HttpRequestProcessor processor) {
+        if (processor == rejectProcessor || processor.isCrossSiteRequestAccepted()) {
+            return processor;
+        }
+        final DirectUtf8Sequence origin = headerParser.getHeader(HEADER_ORIGIN);
+        final DirectUtf8Sequence secFetchSite = headerParser.getHeader(HEADER_SEC_FETCH_SITE);
+        if (secFetchSite != null) {
+            // Sec-Fetch-Site decides over Origin: behind a TLS-terminating proxy the
+            // browser reports same-origin, while its https Origin does not match the
+            // plaintext connection. Another site gets in only with a listed Origin,
+            // which the browser sends with every cross-origin fetch.
+            if (Utf8s.equalsAscii(SEC_FETCH_SITE_SAME_ORIGIN, secFetchSite)
+                    || Utf8s.equalsAscii(SEC_FETCH_SITE_NONE, secFetchSite)
+                    || configuration.getBrowserAllowedOrigins().isAllowed(origin)) {
+                return processor;
+            }
+            // A link or an embedded resource on another site sends no Origin, and a file:
+            // page or a sandboxed frame sends null, so no entry of http.browser.allowed.origins
+            // can admit either. The message says so, rather than send the operator to list
+            // an origin.
+            final String reason;
+            if (origin == null) {
+                reason = CROSS_SITE_REQUEST_WITHOUT_ORIGIN_REJECTED;
+            } else if (BrowserAllowedOrigins.hasHttpScheme(origin)) {
+                reason = CROSS_SITE_REQUEST_REJECTED;
+            } else {
+                reason = CROSS_SITE_REQUEST_FROM_NON_HTTP_ORIGIN_REJECTED;
+            }
+            return rejectProcessor.reject(HTTP_FORBIDDEN, reason);
+        }
+        // A cross-origin request carries an Origin. Behind a TLS-terminating proxy the
+        // connection is plaintext while the page has an https origin, which a browser
+        // that sends no Sec-Fetch-Site, or a proxy that drops it, leaves to compare.
+        final boolean isTlsSessionStarted = socket.isTlsSessionStarted();
+        final boolean isBrowserTlsTerminationEnabled = configuration.isBrowserTlsTerminationEnabled();
+        final boolean isSecureConnection = isTlsSessionStarted || isBrowserTlsTerminationEnabled;
+        if (QwpIngressHttpProcessor.isCrossOrigin(headerParser, isSecureConnection)
+                && !configuration.getBrowserAllowedOrigins().isAllowed(origin)) {
+            final DirectUtf8Sequence host = headerParser.getHeader(HEADER_HOST);
+            final String reason;
+            if (!BrowserAllowedOrigins.hasHttpScheme(origin)) {
+                reason = CROSS_ORIGIN_REQUEST_FROM_NON_HTTP_ORIGIN_REJECTED;
+            } else if (!isSecureConnection && QwpIngressHttpProcessor.isSameOrigin(origin, host, true)) {
+                // the page came through a TLS-terminating proxy that the server has not been told about
+                reason = CROSS_ORIGIN_REQUEST_FROM_HTTPS_ORIGIN_OF_HOST_REJECTED;
+            } else if (isBrowserTlsTerminationEnabled && !isTlsSessionStarted && QwpIngressHttpProcessor.isSameOrigin(origin, host, false)) {
+                // the page came over plain HTTP, past the TLS-terminating proxy that the server has been told about
+                reason = CROSS_ORIGIN_REQUEST_FROM_HTTP_ORIGIN_OF_HOST_REJECTED;
+            } else {
+                reason = CROSS_ORIGIN_REQUEST_REJECTED;
+            }
+            return rejectProcessor.reject(HTTP_FORBIDDEN, reason);
+        }
+        return processor;
+    }
+
+    // DNS rebinding: a web page whose host name its owner re-points at this
+    // server's address afterwards reads the server's responses as same-origin
+    // ones, so neither Sec-Fetch-Site nor Origin gives it away, but its requests
+    // carry that host name in Host. Authentication stops it, because the browser
+    // sends no credential of this server to another host name. Without
+    // authentication, the server serves only the host names an attacker cannot
+    // point at it in public DNS, and the ones listed in http.allowed.hosts.
+    private HttpRequestProcessor checkHostName(HttpRequestProcessor processor) {
+        if (processor == rejectProcessor || authenticator.isCredentialRequired()) {
+            return processor;
+        }
+        final DirectUtf8Sequence host = headerParser.getHeader(HEADER_HOST);
+        if (configuration.getAllowedHosts().isAllowed(host)) {
+            return processor;
+        }
+        LOG.info().$("host name rejected [fd=").$(getFd()).$(", host=").$safe(host).I$();
+        return rejectProcessor.reject(HTTP_FORBIDDEN, HOST_NAME_REJECTED);
+    }
+
+    private void clearRequestSession() {
+        isRequestSessionPending = false;
+        requestSession = null;
+        requestSessionId = null;
+        isRequestCredentialVerified = false;
+        credentialFingerprint.clear();
+    }
+
     private void completeRequest(
             HttpRequestProcessor processor,
             RescheduleContext rescheduleContext
@@ -574,54 +868,75 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         }
     }
 
-    private boolean configureSecurityContext() {
+    private boolean configureSecurityContext(
+            HttpRequestProcessor processor,
+            boolean isQwpCredentialOffered,
+            boolean isQwpCrossOriginUpgrade
+    ) {
         if (securityContext == DenyAllSecurityContext.INSTANCE) {
             final Clock clock = configuration.getHttpContextConfiguration().getNanosecondClock();
             final long authenticationStart = clock.getTicks();
 
-            final CharSequence sessionId = cookieHandler.processSessionCookie(this);
-            HttpSessionStore.SessionInfo sessionInfo = null;
-            if (sessionId != null) {
-                sessionInfo = sessionStore.verifySessionId(sessionId, this);
-            }
-
             final PrincipalContext principalContext;
-            if (authenticator.authenticate(headerParser)) {
+            if (isQwpCredentialOffered) {
+                // Credential-bearing browser upgrades never fall back to a cookie
+                // (including on failure), create a session, or rotate one.
+                if (!authenticateQwpBrowser(processor)) {
+                    return false;
+                }
                 principalContext = authenticator;
-            } else if (sessionInfo != null) {
-                principalContext = sessionInfo;
+            } else if (isQwpCrossOriginUpgrade) {
+                // A browser attaches the session cookie and cached Basic credentials
+                // to a WebSocket opened by a same-site page on another origin, so a
+                // cross-origin upgrade must use the credential subprotocol. Without
+                // one, only an authenticator that needs no Authorization header
+                // (authentication disabled) admits it. No session is read, created,
+                // rotated or destroyed.
+                if (headerParser.getHeader(HEADER_AUTHORIZATION) != null || !authenticator.authenticate(headerParser)) {
+                    return failQwpBrowserAuthentication(QWP_CROSS_ORIGIN_WITHOUT_CREDENTIAL);
+                }
+                principalContext = authenticator;
             } else {
-                // authenticationNanos stays 0, when it fails this value is irrelevant
-                return false;
+                final CharSequence sessionId = cookieHandler.processSessionCookie(this);
+                final HttpSessionStore.SessionInfo sessionInfo = sessionId != null ? sessionStore.verifySessionId(sessionId, this) : null;
+                final DirectUtf8Sequence authorization = headerParser.getHeader(HEADER_AUTHORIZATION);
+                final byte[] fingerprint = sessionInfo != null ? getCredentialFingerprint(authorization) : null;
+                boolean isAuthorizationVerified = false;
+                if (sessionInfo != null && fingerprint != null && sessionStore.isCredentialVerified(sessionInfo, fingerprint)) {
+                    // the session has verified this very credential recently, it does not need verifying again
+                    // until the revalidation interval passes; the session vouches only for a credential of its
+                    // own auth type, see updateSession(), so the request gets the auth type the credential has
+                    principalContext = sessionInfo;
+                } else if (authenticator.authenticate(headerParser)) {
+                    principalContext = authenticator;
+                    isAuthorizationVerified = authorization != null;
+                } else if (authorization == null && sessionInfo != null) {
+                    principalContext = sessionInfo;
+                } else {
+                    if (sessionInfo != null) {
+                        // The credential sent along with the session cookie has been rejected. Falling back
+                        // to the session would serve the request as if the credential was still valid, and
+                        // the client would never learn that it has been revoked. The session cannot outlive
+                        // the credential, it is closed.
+                        sessionStore.destroySession(sessionId, this);
+                    }
+                    // authenticationNanos stays 0, when it fails this value is irrelevant
+                    return false;
+                }
+                if (configuration.getHttpContextConfiguration().areCookiesEnabled()) {
+                    // The session is opened, extended or rotated only after the request has been authorized,
+                    // see updateSession(). A refused request must not keep the session alive, but it still
+                    // closes the session if it asks for that, see handleClientRecv().
+                    isRequestSessionPending = true;
+                    requestSessionId = sessionId;
+                    requestSession = sessionInfo;
+                    isRequestCredentialVerified = isAuthorizationVerified;
+                }
             }
 
             // auth successful, create security context from auth info
             final SecurityContextFactory scf = configuration.getFactoryProvider().getSecurityContextFactory();
             securityContext = scf.getInstance(principalContext, SecurityContextFactory.HTTP);
-
-            if (configuration.getHttpContextConfiguration().areCookiesEnabled()) {
-                // the client can request a session by sending 'session=true',
-                // and close the session by sending 'session=false'
-                // we do not create a session for clients by default to avoid excessive session creating
-                // for clients which do not support/care about cookies, such as apps using the REST API
-                final DirectUtf8Sequence sessionParam = getRequestHeader().getUrlParam(URL_PARAM_SESSION);
-
-                // create session if
-                // - we do not have one yet and the client requested one with 'session=true' or
-                // - the client sent an expired/evicted session id or
-                // - changed credentials without sending logout
-                if (
-                        (Utf8s.equalsNcAscii(TRUE, sessionParam) && sessionId == null)
-                                || (sessionId != null && sessionInfo == null)
-                                || (sessionInfo != null && !Chars.equals(sessionInfo.getPrincipal(), securityContext.getSessionPrincipal()))
-                ) {
-                    sessionStore.createSession(authenticator, this);
-                } else if (Utf8s.equalsNcAscii(FALSE, sessionParam) && sessionInfo != null) {
-                    // close session if client requested it
-                    // note that this request is still going to be processed
-                    sessionStore.destroySession(sessionInfo.getSessionId(), this);
-                }
-            }
             authenticationNanos = clock.getTicks() - authenticationStart;
         }
         return true;
@@ -655,14 +970,10 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
             if (read > 0) {
                 lo = chunkedContentParser.handleRecv(lo, hi, processor);
                 if (lo == Long.MAX_VALUE) {
-                    // done
+                    // done, serveNextRequests() decides whether the connection serves another request
                     processor.onRequestComplete(this);
                     reset();
-                    if (keepConnectionAlive()) {
-                        return true;
-                    } else {
-                        return disconnectHttp(processor, DISCONNECT_REASON_KEEPALIVE_OFF_RECV);
-                    }
+                    return true;
                 } else if (lo == Long.MIN_VALUE) {
                     // protocol violation
                     LOG.error().$("cannot parse chunk length, chunked protocol violation, disconnecting [fd=").$(getFd()).I$();
@@ -739,13 +1050,10 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
                         return disconnectHttp(processor, DISCONNECT_REASON_KICKED_OUT_AT_EXTRA_BYTES);
                     }
 
+                    // serveNextRequests() decides whether the connection serves another request
                     processor.onRequestComplete(this);
                     reset();
-                    if (keepConnectionAlive()) {
-                        return true;
-                    } else {
-                        return disconnectHttp(processor, DISCONNECT_REASON_KEEPALIVE_OFF_RECV);
-                    }
+                    return true;
                 }
             }
 
@@ -920,6 +1228,20 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         throw registerDispatcherDisconnect(reason);
     }
 
+    // Returns the exception that ends the connection, once its socket has sent everything the responses
+    // wrote to it. An encrypted socket reports a send complete as soon as its TLS session has taken the
+    // bytes, while the session may still hold records of them, which only a later tlsIO() on a writable
+    // socket sends. Closing the socket now would drop those records, and the client would get a response
+    // without its end. So, until the session holds none, the connection waits for the socket to become
+    // writable, and handleClientSend() sends them.
+    private ServerDisconnectException disconnectOnceSent() throws PeerIsSlowToReadException {
+        if (socket.wantsTlsWrite()) {
+            isClosingAfterSend = true;
+            throw registerDispatcherWrite();
+        }
+        return registerDispatcherDisconnect(DISCONNECT_REASON_KEEPALIVE_OFF);
+    }
+
     private void dumpBuffer(long buffer, int size) {
         if (dumpNetworkTraffic && size > 0) {
             StdoutSink.INSTANCE.put('>');
@@ -951,6 +1273,26 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
                 reset();
             }
         }
+    }
+
+    // Records why a QWP browser upgrade failed authentication and returns false.
+    // The caller rejects with 401, whose body stays generic: RejectProcessor
+    // writes the reason to the server log only. A request that is already being
+    // rejected keeps its own message.
+    private boolean failQwpBrowserAuthentication(String reason) {
+        if (!rejectProcessor.isRequestBeingRejected()) {
+            rejectProcessor.getMessageSink().putAscii(reason);
+        }
+        return false;
+    }
+
+    // The fingerprint of the Authorization header, to tell whether a request carries the credential its session
+    // verified last. Null if the request has no such header, or the session store does not reuse verified
+    // credentials, so that requests which cannot use it skip hashing the header.
+    private byte @Nullable [] getCredentialFingerprint(@Nullable DirectUtf8Sequence authorization) {
+        return authorization != null && sessionStore.getCredentialRevalidationInterval() > 0
+                ? credentialFingerprint.of(authorization)
+                : null;
     }
 
     private HttpRequestProcessor getHttpRequestProcessor(HttpRequestProcessorSelector selector) {
@@ -991,10 +1333,15 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
                         throw registerDispatcherRead();
                     }
 
-                    dumpBuffer(recvBuffer, read);
+                    // Headers may contain Authorization, cookies or a QWP browser
+                    // credential subprotocol. Never dump raw request headers.
                     headerEnd = headerParser.parse(recvBuffer, recvBuffer + read, true, false);
                 }
                 requestValidator.of(headerParser);
+                // A client that sends the close option reads the response until the connection
+                // ends, so the server closes it once the response has been sent (RFC 9112, 9.6).
+                isConnectionCloseRequested = HttpKeywords.isConnectionClose(headerParser.getHeader(HEADER_CONNECTION));
+                responseSink.setConnectionCloseRequested(isConnectionCloseRequested);
             }
 
             requestValidator.validateRequestHeader(rejectProcessor);
@@ -1010,15 +1357,37 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
 
             try {
                 if (newRequest) {
+                    final HttpRequestProcessor routedProcessor = processor;
+                    processor = checkHostName(processor);
+                    processor = checkCrossSiteRequest(processor);
+                    // When a browser check rejects a request that needs no credential, because the
+                    // endpoint serves requests without one or the server runs without authentication,
+                    // the 403 and its reason stand: authenticating the request would turn a missing
+                    // credential, or a QWP browser credential offered to the reject processor, into a
+                    // 401, which only an endpoint that needs a credential answers.
+                    final boolean isAuthenticationSkipped = processor != routedProcessor
+                            && (!routedProcessor.requiresAuthentication() || !authenticator.isCredentialRequired());
+                    final boolean isQwpCredentialOffered = QwpBrowserAuthorization.hasCredential(
+                            headerParser.getHeader(QwpIngressHttpProcessor.HEADER_SEC_WEBSOCKET_PROTOCOL));
+                    final boolean isQwpCrossOriginUpgrade = processor.isCrossOriginBrowserUpgrade(this);
+                    final boolean isCookieIgnored = isQwpCredentialOffered || isQwpCrossOriginUpgrade;
                     final boolean cookiesEnabled = configuration.getHttpContextConfiguration().areCookiesEnabled();
-                    if (cookiesEnabled) {
-                        if (!cookieHandler.parseCookies(this)) {
-                            processor = rejectProcessor;
-                        }
+                    if (isCookieIgnored) {
+                        // nothing on the credential or cross-origin QWP path reads cookies, but only
+                        // parseCookies() resets this map; clear it so cookies parsed for an earlier
+                        // request on this keep-alive or pooled context can never reach a later reader
+                        parsedCookies.clear();
+                    } else if (cookiesEnabled && !cookieHandler.parseCookies(this)) {
+                        processor = rejectProcessor;
                     }
 
+                    // a request that failed half-way could leave the session state of the previous
+                    // request on this connection behind
+                    clearRequestSession();
                     try {
-                        if (processor.requiresAuthentication() && !configureSecurityContext()) {
+                        if (!isAuthenticationSkipped
+                                && processor.requiresAuthentication()
+                                && !configureSecurityContext(processor, isQwpCredentialOffered, isQwpCrossOriginUpgrade)) {
                             final byte requiredAuthType = processor.getRequiredAuthType();
                             processor = rejectProcessor.withAuthenticationType(requiredAuthType).reject(HTTP_UNAUTHORIZED);
                         }
@@ -1026,7 +1395,7 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
                         processor = rejectProcessor.reject(HTTP_INTERNAL_ERROR, e.getFlyweightMessage());
                     }
 
-                    if (cookiesEnabled) {
+                    if (cookiesEnabled && !isCookieIgnored) {
                         if (!processor.processServiceAccountCookie(this, securityContext)) {
                             processor = rejectProcessor;
                         }
@@ -1041,6 +1410,23 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
 
                 if (!connectionCounted && !processor.ignoreConnectionLimitCheck()) {
                     processor = checkConnectionLimit(processor);
+                }
+
+                if (isRequestSessionPending) {
+                    // once per request: a request receiving its content in more than one call
+                    // gets here again, with newRequest false
+                    isRequestSessionPending = false;
+                    if (processor != rejectProcessor) {
+                        try {
+                            updateSession();
+                        } catch (CairoException e) {
+                            processor = rejectProcessor.reject(HTTP_INTERNAL_ERROR, e.getFlyweightMessage());
+                        }
+                    } else if (requestSession != null && isSessionCloseRequested()) {
+                        // Closing a session is always safe, so a logout the server refuses still ends the
+                        // session, such as the one the web console sends after its user lost HTTP access.
+                        sessionStore.destroySession(requestSession.getSessionId(), this);
+                    }
                 }
 
                 final long contentLength = headerParser.getContentLength();
@@ -1105,6 +1491,13 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
     }
 
     private boolean handleClientSend(HttpRequestProcessorSelector selector) throws PeerIsSlowToReadException, ServerDisconnectException {
+        if (isClosingAfterSend) {
+            // the socket is writable, send the TLS records the session still holds
+            if (socket.tlsIO(Socket.WRITE_FLAG) < 0) {
+                throw registerDispatcherDisconnect(DISCONNECT_REASON_PEER_DISCONNECT_AT_SEND);
+            }
+            throw disconnectOnceSent();
+        }
         if (resumeHandlerId != NO_RESUME_PROCESSOR) {
             final HttpRequestProcessor proc = resolveResumeProcessor(selector);
             try {
@@ -1117,9 +1510,21 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
                 throw registerDispatcherWrite();
                 // resumeHandlerId stays set (re-park with same ID)
             } catch (PeerDisconnectedException ignore) {
+                // Protocol-switched connections (e.g. WebSocket) rely on
+                // onConnectionClosed to undo per-connection bookkeeping the
+                // processor set up at handshake time (gauges, security state,
+                // etc.). The receive path already calls it via
+                // handleProtocolSwitchedRecv; mirror that here so a disconnect
+                // detected on the send drain doesn't leak the hook.
+                if (isProtocolSwitched) {
+                    proc.onConnectionClosed(this);
+                }
                 throw registerDispatcherDisconnect(DISCONNECT_REASON_PEER_DISCONNECT_AT_SEND);
             } catch (ServerDisconnectException ignore) {
                 LOG.info().$("kicked out [fd=").$(getFd()).I$();
+                if (isProtocolSwitched) {
+                    proc.onConnectionClosed(this);
+                }
                 throw registerDispatcherDisconnect(DISCONNECT_REASON_KICKED_OUT_AT_SEND);
             }
         } else {
@@ -1136,8 +1541,12 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         final HttpRequestProcessor processor = resolveResumeProcessor(selector);
         try {
             processor.resumeRecv(this);
-            // resumeRecv is not designed to complete normally (has a while-true loop). This line is unreachable.
-            return true;
+
+            // resumeRecv() returned normally -> the processor is ready to read from a websocket again.
+            // We don't return true, because that would make the infrastructure call us immediately again
+            // and we would monopolize the thread. Instead, we use PeerIsSlowToWriteException as a signal
+            // to be registered for reading. This gives the worker thread a chance to run other processors.
+            throw registerDispatcherRead();
         } catch (PeerIsSlowToReadException | PeerIsSlowToWriteException e) {
             // Need more data from/to peer
             throw e;
@@ -1154,8 +1563,17 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         }
     }
 
+    // true when the client asks to close its session by sending 'session=false'
+    private boolean isSessionCloseRequested() {
+        return Utf8s.equalsNcAscii(FALSE, getRequestHeader().getUrlParam(URL_PARAM_SESSION));
+    }
+
+    // A connection that switched to another protocol, such as WebSocket, belongs to that protocol, and
+    // the keep-alive setting of HTTP no longer applies to it.
     private boolean keepConnectionAlive() {
-        return !forceDisconnectOnComplete && configuration.getHttpContextConfiguration().getServerKeepAlive();
+        return !forceDisconnectOnComplete
+                && !isConnectionCloseRequested
+                && (isProtocolSwitched || configuration.getHttpContextConfiguration().getServerKeepAlive());
     }
 
     private boolean parseMultipartResult(
@@ -1192,11 +1610,71 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         return processor != null ? processor : rejectProcessor;
     }
 
+    // Serves the requests that follow on this connection until no whole request is left to read. Before
+    // each, it ends the connection when the server does not keep connections alive, or when the request
+    // just served asked to close it.
+    private void serveNextRequests(HttpRequestProcessorSelector selector, RescheduleContext rescheduleContext)
+            throws PeerIsSlowToReadException, ServerDisconnectException, PeerIsSlowToWriteException {
+        do {
+            if (!keepConnectionAlive()) {
+                throw disconnectOnceSent();
+            }
+        } while (handleClientRecv(selector, rescheduleContext));
+    }
+
     private void shiftReceiveBufferUnprocessedBytes(long start, int receivedBytes) {
         // Shift to start
         this.receivedBytes = receivedBytes;
         Vect.memmove(recvBuffer, start, receivedBytes);
         LOG.debug().$("peer is slow, waiting for bigger part to parse [multipart]").$();
+    }
+
+    // Opens, closes or extends the session of the request. Called only once the request has been
+    // authenticated and authorized: a refused request neither opens a session, nor extends or rotates one.
+    private void updateSession() {
+        final CharSequence sessionId = requestSessionId;
+        final HttpSessionStore.SessionInfo sessionInfo = requestSession;
+        // the client can request a session by sending 'session=true',
+        // and close the session by sending 'session=false'
+        // we do not create a session for clients by default to avoid excessive session creating
+        // for clients which do not support/care about cookies, such as apps using the REST API
+        final DirectUtf8Sequence sessionParam = getRequestHeader().getUrlParam(URL_PARAM_SESSION);
+
+        // Logout must not create a replacement for a revoked, expired or evicted session, or for a
+        // session whose principal differs from the authenticated principal. The request is still processed.
+        if (isSessionCloseRequested()) {
+            if (sessionInfo != null) {
+                sessionStore.destroySession(sessionInfo.getSessionId(), this);
+            }
+        } else if (
+            // create a session only when requested, replacing a stale cookie, or changing principals
+                (Utf8s.equalsNcAscii(TRUE, sessionParam) && sessionId == null)
+                        || (sessionId != null && sessionInfo == null)
+                        || (sessionInfo != null && !Chars.equals(sessionInfo.getPrincipal(), securityContext.getSessionPrincipal()))
+        ) {
+            sessionStore.createSession(
+                    authenticator,
+                    authenticator.getSessionCredential(),
+                    getCredentialFingerprint(headerParser.getHeader(HEADER_AUTHORIZATION)),
+                    this
+            );
+        } else if (sessionInfo != null) {
+            if (isRequestCredentialVerified) {
+                // The credential has just authenticated the principal of the session (again), and the session ends
+                // when it is revoked. The session vouches for it until the revalidation interval passes only if it
+                // authenticates with the auth type of the session: a request the session vouches for is served
+                // with the session's auth type. A password sent with a session opened with a REST token, for
+                // example, is verified on every request, so each of them is authenticated as a password.
+                sessionStore.setVerifiedCredential(
+                        sessionInfo,
+                        authenticator.getSessionCredential(),
+                        authenticator.getAuthType() == sessionInfo.getAuthType()
+                                ? getCredentialFingerprint(headerParser.getHeader(HEADER_AUTHORIZATION))
+                                : null
+                );
+            }
+            sessionStore.extendSession(sessionInfo, this);
+        }
     }
 
     @Override

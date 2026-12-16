@@ -55,7 +55,13 @@ public class SymbolIndexRowCursorFactory implements SymbolFunctionRowCursorFacto
     public RowCursor getCursor(PageFrame pageFrame, PageFrameMemory pageFrameMemory) {
         return pageFrame
                 .getIndexReader(columnIndex, indexDirection)
-                .getCursor(symbolKey, pageFrame.getPartitionLo(), pageFrame.getPartitionHi() - 1);
+                .getCursor(
+                        symbolKey,
+                        pageFrame.getIndexRowLo(),
+                        pageFrame.getIndexRowHi() - 1,
+                        null,
+                        pageFrameMemory.getSourceRowResolver()
+                );
     }
 
     @Override
@@ -70,6 +76,14 @@ public class SymbolIndexRowCursorFactory implements SymbolFunctionRowCursorFacto
     @Override
     public boolean isEntity() {
         return false;
+    }
+
+    // Stable within the execution iff the looked-up symbol key is: a null key function means the
+    // key was resolved to a compile-time constant (fully stable); otherwise a bind variable re-reads
+    // the same frozen snapshot (stable) while an rnd_* key is not.
+    @Override
+    public boolean isStableWithinExecution() {
+        return symbolFunction == null || symbolFunction.isStableWithinExecution();
     }
 
     @Override

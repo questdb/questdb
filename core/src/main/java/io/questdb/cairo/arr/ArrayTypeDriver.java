@@ -81,10 +81,24 @@ import org.jetbrains.annotations.Nullable;
  * <pre>
  * variable length encoding, starting at the offset specified in the `aux` entry.
  *     * START ALIGNMENT: the start of each entry in the data vector is aligned at 32 bits.
- *     * Shape: len-prefixed ints
- *         * A list of dimension sizes of the array.
- *         * Starts with a 32-bit length (number of dimensions).
- *         * Each dimension size is a 32-bit int, but uses only 27 bits.
+ *         * A double array's entry is in fact 8-byte aligned, and readers depend on it. It follows
+ *           by induction rather than by this rule: writeDataEntry() pads off the absolute offset,
+ *           the first entry starts at 0, a NULL writes no data, and every double entry's size is a
+ *           multiple of 8, so the next entry starts 8-aligned again. That is what fixes a 1D double
+ *           array's padding at exactly 4 bytes and its entry size at {@code 8 * (length + 1)} -
+ *           {@code PageFrameMemoryRecord.getArrayDouble1d2d0} reads values at a constant offset past
+ *           the shape on the strength of it, and {@code getArrayDimLen0} takes a 1D length from the
+ *           aux entry's size instead of reading the shape at all. Enabling a 4-byte element type in
+ *           {@code ColumnType.arrayTypeSet} breaks both; they guard on the element type for that
+ *           reason.
+ *     * Shape: one int per dimension, and nothing else.
+ *         * A list of dimension sizes of the array, in dimension order.
+ *         * There is NO length prefix: the dimension count comes from the column type, so the
+ *           shape of an N-dimensional array is exactly N ints starting at the entry's offset.
+ *           Readers that walk the shape by hand rely on this - see
+ *           {@code PageFrameMemoryRecord.getArrayDimLen0} and {@code getArrayDouble1d2d0}.
+ *         * Each dimension size is a 32-bit int, but uses only 28 bits: {@link ArrayView#DIM_MAX_LEN}
+ *           caps it at {@code (1 << 28) - 1}.
  *     * Padding:
  *         * enough padding to satisfy the datatype alignment requirements.
  *         * e.g. for 64-bit numeric types, the following section starts on an
@@ -159,6 +173,30 @@ public class ArrayTypeDriver implements ColumnTypeDriver {
             addr += Integer.BYTES;
         }
 
+        if (value.isVanilla()) {
+            short elemType = value.getElemType();
+            if (elemType == ColumnType.DOUBLE) {
+                value.flatView().appendPlainDoubleValue(addr, value.getFlatViewOffset(), value.getFlatViewLength());
+            } else {
+                throw new UnsupportedOperationException("Unsupported array element type: " + elemType);
+            }
+        } else {
+            appendToMemRecursive(value, 0, 0, addr);
+        }
+    }
+
+    /**
+     * Append ONLY the flat element data of {@code value} (no dataSize/shape header) at
+     * {@code addr}, exactly as {@link #appendCompactPlainValue} / {@link #appendPlainValue}
+     * write their data portion: a vanilla DOUBLE array is bulk-copied, a non-vanilla array
+     * (e.g. a slice / transpose) is copied element-by-element honouring its strides. The caller
+     * has already written the shape + any alignment padding and sized the destination for
+     * {@code getCardinality() * elemSize} bytes. No-op for a null / empty array.
+     */
+    public static void appendArrayData(long addr, ArrayView value) {
+        if (value == null || value.isNull() || value.getCardinality() == 0) {
+            return;
+        }
         if (value.isVanilla()) {
             short elemType = value.getElemType();
             if (elemType == ColumnType.DOUBLE) {
@@ -398,7 +436,9 @@ public class ArrayTypeDriver implements ColumnTypeDriver {
     }
 
     public static long getPlainValueSize(long arrayAddress) {
-        return Long.BYTES + Unsafe.getLong(arrayAddress);
+        final long totalSize = Unsafe.getLong(arrayAddress);
+        // Null arrays only write the 8-byte NULL_LEN marker, no payload follows.
+        return totalSize <= 0 ? Long.BYTES : Long.BYTES + totalSize;
     }
 
     public static long getPlainValueSize(@NotNull ArrayView value) {
@@ -545,7 +585,25 @@ public class ArrayTypeDriver implements ColumnTypeDriver {
         final long auxFileOffset = ARRAY_AUX_WIDTH_BYTES * row;
         final long offset = readLong(ff, auxFd, auxFileOffset) & OFFSET_MAX;
         final int size = readInt(ff, auxFd, auxFileOffset + Long.BYTES);
+        // Torn-write guard: data offsets are monotonic, so offset < prevEnd means a torn/un-flushed entry.
+        // Do not check offset==0: a real array's offset can be 0 when all preceding entries are null.
+        if (row > 0) {
+            final long prevDataEnd = arrayDataEndAtFromFd(ff, auxFd, row - 1);
+            if (offset < prevDataEnd) {
+                throw CairoException.critical(0)
+                        .put("Invalid data offset read from array aux file, possible torn write [auxFd=").put(auxFd)
+                        .put(", row=").put(row).put(", offset=").put(offset).put(", size=").put(size)
+                        .put(", prevDataEnd=").put(prevDataEnd)
+                        .put(", fileSize=").put(ff.length(auxFd)).put(']');
+            }
+        }
         return offset + size;
+    }
+
+    // Reads the data-vector end (offset+size) of one aux entry from the fd.
+    private static long arrayDataEndAtFromFd(FilesFacade ff, long auxFd, long row) {
+        final long auxFileOffset = ARRAY_AUX_WIDTH_BYTES * row;
+        return (readLong(ff, auxFd, auxFileOffset) & OFFSET_MAX) + readInt(ff, auxFd, auxFileOffset + Long.BYTES);
     }
 
     @Override
@@ -596,6 +654,33 @@ public class ArrayTypeDriver implements ColumnTypeDriver {
         Vect.oooMergeCopyArrayColumn(
                 timestampMergeIndexAddr,
                 timestampMergeIndexCount,
+                srcAuxAddr1,
+                srcDataAddr1,
+                srcAuxAddr2,
+                srcDataAddr2,
+                dstAuxAddr,
+                dstDataAddr,
+                dstDataOffset
+        );
+    }
+
+    @Override
+    public void o3ColumnMergeWithTop(
+            long timestampMergeIndexAddr,
+            long timestampMergeIndexCount,
+            long srcDataTop,
+            long srcAuxAddr1,
+            long srcDataAddr1,
+            long srcAuxAddr2,
+            long srcDataAddr2,
+            long dstAuxAddr,
+            long dstDataAddr,
+            long dstDataOffset
+    ) {
+        Vect.oooMergeCopyArrayColumnWithTop(
+                timestampMergeIndexAddr,
+                timestampMergeIndexCount,
+                srcDataTop,
                 srcAuxAddr1,
                 srcDataAddr1,
                 srcAuxAddr2,
@@ -661,6 +746,35 @@ public class ArrayTypeDriver implements ColumnTypeDriver {
     }
 
     @Override
+    public void rewindAppendPosition(long pos, MemoryMA auxMem, MemoryMA dataMem) {
+        // The data vector goes back to where the row starts in it, so that the bytes of the cancelled row do not
+        // stay in the file between the rows: the aux entry of the row holds that offset when the row wrote it, and
+        // the end of the entry before it does otherwise.
+        final long auxOffset = getAuxVectorOffset(pos);
+        final long dataOffset;
+        if (auxMem.getAppendOffset() > auxOffset) {
+            // a jump back, to the page that holds the entry the row wrote
+            auxMem.jumpTo(auxOffset);
+            dataOffset = readDataOffset(auxMem.getAppendAddress());
+        } else if (pos > 0) {
+            // The row wrote no aux entry, but a put that failed can still have written data. Read the entry before
+            // without jumping into auxMem: it can sit unmapped after a partition-switch cancel or at a page end.
+            assert auxMem.getAppendOffset() == auxOffset;
+            final long entryAddr = auxMem.map(auxOffset - ARRAY_AUX_WIDTH_BYTES, ARRAY_AUX_WIDTH_BYTES);
+            dataOffset = entryAddr != 0
+                    ? calcDataOffsetEnd(entryAddr)
+                    : getDataVectorSizeAtFromFd(auxMem.getFilesFacade(), auxMem.getFd(), pos - 1);
+        } else {
+            // the first row of the column
+            assert auxMem.getAppendOffset() == 0;
+            dataOffset = 0;
+        }
+        if (dataMem.getAppendOffset() != dataOffset) {
+            dataMem.jumpTo(dataOffset);
+        }
+    }
+
+    @Override
     public long setAppendAuxMemAppendPosition(MemoryMA auxMem, MemoryMA dataMem, int columnType, long rowCount) {
         if (rowCount == 0) {
             auxMem.jumpTo(0);
@@ -679,12 +793,36 @@ public class ArrayTypeDriver implements ColumnTypeDriver {
     @Override
     public long setAppendPosition(long pos, MemoryMA auxMem, MemoryMA dataMem) {
         if (pos > 0) {
+            // Crash-consistency guard, as in VarcharTypeDriver: the last row's data must start at or after
+            // the previous row's data end. A lower start means the aux tail is torn, and the open fails
+            // rather than place the cursor inside committed data.
+            // Read entry[pos-2]'s data end first, while its page is mapped: the paged aux memory
+            // (MemoryPMARImpl) would otherwise touch an unmapped page whenever (pos-1)*WIDTH lands on a
+            // page boundary.
+            long prevDataVectorSize = -1;
+            if (pos > 1) {
+                auxMem.jumpTo(getAuxVectorOffset(pos - 2));
+                prevDataVectorSize = calcDataOffsetEnd(auxMem.getAppendAddress());
+            }
+
             // first we need to calculate already used space. both data and aux vectors.
             long auxVectorOffset = getAuxVectorOffset(pos - 1); // the last entry we are NOT overwriting
             auxMem.jumpTo(auxVectorOffset);
             long auxEntryPtr = auxMem.getAppendAddress();
 
             long dataVectorSize = calcDataOffsetEnd(auxEntryPtr);
+
+            if (prevDataVectorSize != -1) {
+                long lastDataOffset = readDataOffset(auxEntryPtr);
+                if (lastDataOffset < prevDataVectorSize) {
+                    throw CairoException.critical(0)
+                            .put("array aux vector is damaged, possible torn write on the last entry [pos=").put(pos)
+                            .put(", lastDataOffset=").put(lastDataOffset)
+                            .put(", prevDataVectorSize=").put(prevDataVectorSize)
+                            .put(']');
+                }
+            }
+
             long auxVectorSize = getAuxVectorSize(pos);
             long totalDataSizeBytes = dataVectorSize + auxVectorSize;
 

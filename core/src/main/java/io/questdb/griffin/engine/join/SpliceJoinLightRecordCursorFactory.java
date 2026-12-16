@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.join;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.RecordSink;
@@ -32,10 +33,12 @@ import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapFactory;
 import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapValue;
+import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -62,9 +65,9 @@ public class SpliceJoinLightRecordCursorFactory extends AbstractJoinRecordCursor
     private static final int VAL_MASTER_PREV = 0;
     private static final int VAL_SLAVE_NEXT = 3;
     private static final int VAL_SLAVE_PREV = 2;
-    private final SpliceJoinLightRecordCursor cursor;
     private final RecordSink masterKeySink;
     private final RecordSink slaveKeySink;
+    private SpliceJoinLightRecordCursor cursor;
 
     public SpliceJoinLightRecordCursorFactory(
             CairoConfiguration cairoConfiguration,
@@ -86,7 +89,9 @@ public class SpliceJoinLightRecordCursorFactory extends AbstractJoinRecordCursor
             joinKeyMap = MapFactory.createUnorderedMap(
                     cairoConfiguration,
                     joinColumnTypes,
-                    valueTypes
+                    valueTypes,
+                    false,
+                    false
             );
             cursor = new SpliceJoinLightRecordCursor(
                     joinKeyMap,
@@ -116,11 +121,15 @@ public class SpliceJoinLightRecordCursorFactory extends AbstractJoinRecordCursor
         RecordCursor slaveCursor = null;
         try {
             slaveCursor = slaveFactory.getCursor(executionContext);
-            cursor.of(masterCursor, slaveCursor);
+            slaveCursor.setParquetDecodeHint(ParquetDecodeHint.MONOTONIC);
+            cursor.of(masterCursor, slaveCursor, executionContext);
             return cursor;
         } catch (Throwable e) {
             Misc.free(slaveCursor);
             Misc.free(masterCursor);
+            // of() binds the per-query tracker and reopens the join map before it can throw;
+            // close() frees it under that tracker and resets isOpen so the factory is reusable.
+            Misc.free(cursor);
             throw e;
         }
     }
@@ -147,10 +156,11 @@ public class SpliceJoinLightRecordCursorFactory extends AbstractJoinRecordCursor
 
     @Override
     protected void _close() {
-        Misc.freeIfCloseable(getMetadata());
-        Misc.free(masterFactory);
-        Misc.free(slaveFactory);
-        Misc.free(cursor);
+        final SpliceJoinLightRecordCursor cursor = this.cursor;
+        this.cursor = null;
+        Throwable failure = closeJoinOwnersBestEffort();
+        failure = Misc.freeBestEffort(failure, cursor);
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     private class SpliceJoinLightRecordCursor extends AbstractJoinCursor {
@@ -162,19 +172,23 @@ public class SpliceJoinLightRecordCursorFactory extends AbstractJoinRecordCursor
         private final JoinRecord record;
         private final int slaveTimestampIndex;
         private final long slaveTimestampScale;
+        private SqlExecutionCircuitBreaker circuitBreaker;
         private boolean dualRecord;
         private boolean fetchMaster = true;
         private boolean fetchSlave = true;
         private boolean hasMaster;
         private boolean hasMasterPending = true;
+        private boolean hasSameKey;
         private boolean hasSlave;
         private boolean hasSlavePending = true;
         private boolean isOpen;
-        private long masterKeyValueAddress = -1;
+        private long masterNextSlaveRowId;
+        private long masterPrevSlaveRowId;
         private Record masterRecord;
         private Record masterRecord2;
         private long masterTimestamp = -1;
-        private long slaveKeyValueAddress = -1;
+        private long slaveNextMasterRowId;
+        private long slavePrevMasterRowId;
         private Record slaveRecord;
         private Record slaveRecord2;
         private long slaveTimestamp = -1;
@@ -196,7 +210,7 @@ public class SpliceJoinLightRecordCursorFactory extends AbstractJoinRecordCursor
             this.slaveTimestampIndex = slaveTimestampIndex;
             this.nullMasterRecord = nullMasterRecord;
             this.nullSlaveRecord = nullSlaveRecord;
-            isOpen = true;
+            isOpen = false;
             if (masterTimestampType == slaveTimestampType) {
                 masterTimestampScale = slaveTimestampScale = 1L;
             } else {
@@ -221,6 +235,7 @@ public class SpliceJoinLightRecordCursorFactory extends AbstractJoinRecordCursor
 
         @Override
         public boolean hasNext() {
+            circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
             if (dualRecord) {
                 slaveRecordLeads();
                 dualRecord = false;
@@ -235,7 +250,6 @@ public class SpliceJoinLightRecordCursorFactory extends AbstractJoinRecordCursor
                     final MapKey key = joinKeyMap.withKey();
                     key.put(masterRecord, masterKeySink);
                     final MapValue value = key.createValue();
-                    masterKeyValueAddress = value.getStartAddress();
                     if (value.isNew()) {
                         value.putLong(VAL_MASTER_PREV, NULL_ROWID);
                         value.putLong(VAL_SLAVE_PREV, NULL_ROWID);
@@ -245,6 +259,14 @@ public class SpliceJoinLightRecordCursorFactory extends AbstractJoinRecordCursor
                         value.putLong(VAL_MASTER_PREV, value.getLong(VAL_MASTER_NEXT));
                     }
                     value.putLong(VAL_MASTER_NEXT, masterRecord.getRowId());
+                    // Cache row IDs because inserts can relocate map values.
+                    masterPrevSlaveRowId = value.getLong(VAL_SLAVE_PREV);
+                    masterNextSlaveRowId = value.getLong(VAL_SLAVE_NEXT);
+                    hasSameKey = hasSlave && masterNextSlaveRowId == slaveRecord.getRowId();
+                    if (hasSameKey) {
+                        slavePrevMasterRowId = value.getLong(VAL_MASTER_PREV);
+                        slaveNextMasterRowId = value.getLong(VAL_MASTER_NEXT);
+                    }
                     masterTimestamp = scaleTimestamp(masterRecord.getTimestamp(masterTimestampIndex), masterTimestampScale);
                 } else {
                     masterTimestamp = Long.MAX_VALUE;
@@ -260,7 +282,6 @@ public class SpliceJoinLightRecordCursorFactory extends AbstractJoinRecordCursor
                     final MapKey key = joinKeyMap.withKey();
                     key.put(slaveRecord, slaveKeySink);
                     final MapValue value = key.createValue();
-                    slaveKeyValueAddress = value.getStartAddress();
                     if (value.isNew()) {
                         value.putLong(VAL_MASTER_PREV, NULL_ROWID);
                         value.putLong(VAL_MASTER_NEXT, NULL_ROWID);
@@ -269,6 +290,13 @@ public class SpliceJoinLightRecordCursorFactory extends AbstractJoinRecordCursor
                         value.putLong(VAL_SLAVE_PREV, value.getLong(VAL_SLAVE_NEXT));
                     }
                     value.putLong(VAL_SLAVE_NEXT, slaveRecord.getRowId());
+                    slavePrevMasterRowId = value.getLong(VAL_MASTER_PREV);
+                    slaveNextMasterRowId = value.getLong(VAL_MASTER_NEXT);
+                    hasSameKey = hasMaster && slaveNextMasterRowId == masterRecord.getRowId();
+                    if (hasSameKey) {
+                        masterPrevSlaveRowId = value.getLong(VAL_SLAVE_PREV);
+                        masterNextSlaveRowId = value.getLong(VAL_SLAVE_NEXT);
+                    }
                     slaveTimestamp = scaleTimestamp(slaveRecord.getTimestamp(slaveTimestampIndex), slaveTimestampScale);
                 } else {
                     slaveTimestamp = Long.MAX_VALUE;
@@ -291,7 +319,7 @@ public class SpliceJoinLightRecordCursorFactory extends AbstractJoinRecordCursor
                 if (slaveTimestamp == Long.MAX_VALUE) {
                     return false;
                 }
-                if (masterKeyValueAddress == slaveKeyValueAddress) {
+                if (hasSameKey) {
                     record.of(masterRecord, slaveRecord);
                 } else {
                     masterRecordLeads();
@@ -322,7 +350,7 @@ public class SpliceJoinLightRecordCursorFactory extends AbstractJoinRecordCursor
 
         private void masterRecordLeads() {
             // lookup previous slave
-            final long rowid = joinKeyMap.valueAt(masterKeyValueAddress).getLong(hasSlave ? VAL_SLAVE_PREV : VAL_SLAVE_NEXT);
+            final long rowid = hasSlave ? masterPrevSlaveRowId : masterNextSlaveRowId;
             if (rowid == NULL_ROWID) {
                 record.of(masterRecord, nullSlaveRecord);
             } else {
@@ -333,13 +361,13 @@ public class SpliceJoinLightRecordCursorFactory extends AbstractJoinRecordCursor
 
         private void resetState() {
             joinKeyMap.clear();
-            masterKeyValueAddress = -1L;
-            slaveKeyValueAddress = -1L;
             masterTimestamp = -1L;
             slaveTimestamp = -1L;
             fetchMaster = true;
+            hasMaster = false;
             hasMasterPending = true;
             fetchSlave = true;
+            hasSlave = false;
             hasSlavePending = true;
             // wasn't there originally
             dualRecord = false;
@@ -347,7 +375,7 @@ public class SpliceJoinLightRecordCursorFactory extends AbstractJoinRecordCursor
 
         private void slaveRecordLeads() {
             // lookup previous master
-            final long rowid = joinKeyMap.valueAt(slaveKeyValueAddress).getLong(hasMaster ? VAL_MASTER_PREV : VAL_MASTER_NEXT);
+            final long rowid = hasMaster ? slavePrevMasterRowId : slaveNextMasterRowId;
             if (rowid == NULL_ROWID) {
                 record.of(nullMasterRecord, slaveRecord);
             } else {
@@ -356,9 +384,11 @@ public class SpliceJoinLightRecordCursorFactory extends AbstractJoinRecordCursor
             }
         }
 
-        void of(RecordCursor masterCursor, RecordCursor slaveCursor) {
+        void of(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionContext executionContext) {
+            this.circuitBreaker = executionContext.getCircuitBreaker();
             if (!isOpen) {
                 isOpen = true;
+                joinKeyMap.setMemoryTracker(executionContext.getMemoryTracker());
                 joinKeyMap.reopen();
             }
             // avoid resetting these

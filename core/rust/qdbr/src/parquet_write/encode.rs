@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex};
 use parquet2::encoding::Encoding;
 use parquet2::page::Page;
 use parquet2::schema::types::{ParquetType, PhysicalType, PrimitiveType};
+use parquet2::schema::Repetition;
 
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_write::array;
@@ -59,6 +60,33 @@ pub fn encode_column_chunk(
     options: WriteOptions,
     bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
 ) -> ParquetResult<Vec<Page>> {
+    encode_column_chunk_checking_ascii(
+        encoding,
+        parquet_type,
+        columns,
+        first_partition_start,
+        last_partition_end,
+        options,
+        bloom_set,
+        false,
+    )
+    .map(|(pages, _)| pages)
+}
+
+/// [`encode_column_chunk`] that, with `check_ascii`, also returns whether the chunk is VARCHAR
+/// and the bytes of every value it encoded are ASCII. Without `check_ascii` the VARCHAR encoders
+/// check no byte and the flag is `false`: only a writer that keeps the flags pays for the check.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_column_chunk_checking_ascii(
+    encoding: Encoding,
+    parquet_type: &ParquetType,
+    columns: &[Column],
+    first_partition_start: usize,
+    last_partition_end: usize,
+    options: WriteOptions,
+    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    check_ascii: bool,
+) -> ParquetResult<(Vec<Page>, bool)> {
     if columns.is_empty() {
         return Err(fmt_err!(
             InvalidLayout,
@@ -68,7 +96,22 @@ pub fn encode_column_chunk(
 
     let column_tag = columns[0].data_type.tag();
 
-    match parquet_type {
+    if let ParquetType::PrimitiveType(pt) = parquet_type {
+        if pt.physical_type == PhysicalType::ByteArray && column_tag == ColumnTypeTag::Varchar {
+            return encode_varchar_dispatch(
+                encoding,
+                pt,
+                columns,
+                first_partition_start,
+                last_partition_end,
+                options,
+                bloom_set,
+                check_ascii,
+            );
+        }
+    }
+
+    let pages = match parquet_type {
         ParquetType::PrimitiveType(pt) => match pt.physical_type {
             PhysicalType::Boolean => encode_boolean_dispatch(
                 encoding,
@@ -153,7 +196,8 @@ pub fn encode_column_chunk(
             options,
             encoding,
         ),
-    }
+    }?;
+    Ok((pages, false))
 }
 
 fn unsupported(encoding: Encoding, tag: ColumnTypeTag, physical: &str) -> ParquetResult<Vec<Page>> {
@@ -178,14 +222,31 @@ fn encode_boolean_dispatch(
     bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
 ) -> ParquetResult<Vec<Page>> {
     match (encoding, column_tag) {
-        (Encoding::Plain, ColumnTypeTag::Boolean) => plain::encode_boolean(
-            columns,
-            first_partition_start,
-            last_partition_end,
-            pt,
-            options,
-            bloom_set,
-        ),
+        // BOOLEAN is written Optional (column-top rows as def-level=0) on the current schema,
+        // but legacy files (and update mode preserving their schema) carry Required pages.
+        // Route by the schema's repetition so the page layout matches the footer; the notnull
+        // encoder writes bit-packed values with no def levels, the nullable one adds def levels.
+        (Encoding::Plain, ColumnTypeTag::Boolean) => {
+            if pt.field_info.repetition == Repetition::Required {
+                plain::encode_boolean(
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    pt,
+                    options,
+                    bloom_set,
+                )
+            } else {
+                plain::encode_boolean_nullable(
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    pt,
+                    options,
+                    bloom_set,
+                )
+            }
+        }
         _ => unsupported(encoding, column_tag, "Boolean"),
     }
 }
@@ -212,30 +273,82 @@ fn encode_int32_dispatch(
             options,
             bloom_set,
         ),
-        (Encoding::Plain, Byte) => plain::encode_int_notnull::<i8, i32>(
-            columns,
-            first_partition_start,
-            last_partition_end,
-            pt,
-            options,
-            bloom_set,
-        ),
-        (Encoding::Plain, Short) => plain::encode_int_notnull::<i16, i32>(
-            columns,
-            first_partition_start,
-            last_partition_end,
-            pt,
-            options,
-            bloom_set,
-        ),
-        (Encoding::Plain, Char) => plain::encode_int_notnull::<u16, i32>(
-            columns,
-            first_partition_start,
-            last_partition_end,
-            pt,
-            options,
-            bloom_set,
-        ),
+        // Byte/Short/Char have no in-band null sentinel but need Optional repetition
+        // so column-top rows can be marked NULL via def-level=0. The Nullable impls
+        // for i8/i16/u16 return false unconditionally, so only column-top rows take
+        // the null branch; data values are never reported null. See schema.rs for
+        // the matching is_notnull_type narrowing and parquet_write/mod.rs for the
+        // Nullable impls.
+        //
+        // Files written before commit 247cb447cd carry Required repetition for
+        // these tags. In update mode the legacy schema is preserved (see
+        // ensure_schema_matches_columns), so the encoder dispatch picks
+        // encode_int_notnull to match the schema. The matching encoder asserts
+        // Required, so the Required branch is only safe when the schema actually
+        // says Required.
+        (Encoding::Plain, Byte) => {
+            if pt.field_info.repetition == Repetition::Required {
+                plain::encode_int_notnull::<i8, i32>(
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    pt,
+                    options,
+                    bloom_set,
+                )
+            } else {
+                plain::encode_int_nullable::<i8, i32, false>(
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    pt,
+                    options,
+                    bloom_set,
+                )
+            }
+        }
+        (Encoding::Plain, Short) => {
+            if pt.field_info.repetition == Repetition::Required {
+                plain::encode_int_notnull::<i16, i32>(
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    pt,
+                    options,
+                    bloom_set,
+                )
+            } else {
+                plain::encode_int_nullable::<i16, i32, false>(
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    pt,
+                    options,
+                    bloom_set,
+                )
+            }
+        }
+        (Encoding::Plain, Char) => {
+            if pt.field_info.repetition == Repetition::Required {
+                plain::encode_int_notnull::<u16, i32>(
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    pt,
+                    options,
+                    bloom_set,
+                )
+            } else {
+                plain::encode_int_nullable::<u16, i32, true>(
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    pt,
+                    options,
+                    bloom_set,
+                )
+            }
+        }
         (Encoding::Plain, IPv4) => {
             plain::encode_int_nullable::<crate::parquet_write::IPv4, i32, true>(
                 columns,
@@ -286,32 +399,72 @@ fn encode_int32_dispatch(
             options,
             bloom_set,
         ),
-        (Encoding::DeltaBinaryPacked, Byte) => delta_binary_packed::encode_int_notnull::<i8, i32>(
-            columns,
-            first_partition_start,
-            last_partition_end,
-            pt,
-            options,
-            bloom_set,
-        ),
-        (Encoding::DeltaBinaryPacked, Short) => {
-            delta_binary_packed::encode_int_notnull::<i16, i32>(
-                columns,
-                first_partition_start,
-                last_partition_end,
-                pt,
-                options,
-                bloom_set,
-            )
+        // Byte/Short/Char need Optional repetition for column-top NULL preservation;
+        // see the Plain arm above for rationale, including the legacy Required
+        // schema fallback.
+        (Encoding::DeltaBinaryPacked, Byte) => {
+            if pt.field_info.repetition == Repetition::Required {
+                delta_binary_packed::encode_int_notnull::<i8, i32>(
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    pt,
+                    options,
+                    bloom_set,
+                )
+            } else {
+                delta_binary_packed::encode_int_nullable::<i8, i32, false>(
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    pt,
+                    options,
+                    bloom_set,
+                )
+            }
         }
-        (Encoding::DeltaBinaryPacked, Char) => delta_binary_packed::encode_int_notnull::<u16, i32>(
-            columns,
-            first_partition_start,
-            last_partition_end,
-            pt,
-            options,
-            bloom_set,
-        ),
+        (Encoding::DeltaBinaryPacked, Short) => {
+            if pt.field_info.repetition == Repetition::Required {
+                delta_binary_packed::encode_int_notnull::<i16, i32>(
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    pt,
+                    options,
+                    bloom_set,
+                )
+            } else {
+                delta_binary_packed::encode_int_nullable::<i16, i32, false>(
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    pt,
+                    options,
+                    bloom_set,
+                )
+            }
+        }
+        (Encoding::DeltaBinaryPacked, Char) => {
+            if pt.field_info.repetition == Repetition::Required {
+                delta_binary_packed::encode_int_notnull::<u16, i32>(
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    pt,
+                    options,
+                    bloom_set,
+                )
+            } else {
+                delta_binary_packed::encode_int_nullable::<u16, i32, true>(
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    pt,
+                    options,
+                    bloom_set,
+                )
+            }
+        }
         (Encoding::DeltaBinaryPacked, IPv4) => {
             delta_binary_packed::encode_int_nullable::<crate::parquet_write::IPv4, i32, true>(
                 columns,
@@ -354,7 +507,7 @@ fn encode_int32_dispatch(
         }
 
         // RleDictionary
-        (Encoding::RleDictionary, Int) => rle_dictionary::encode_simd::<i32>(
+        (Encoding::RleDictionary, Int) => rle_dictionary::encode_simd::<i32, false>(
             columns,
             first_partition_start,
             last_partition_end,
@@ -362,32 +515,74 @@ fn encode_int32_dispatch(
             options,
             bloom_set,
         ),
-        (Encoding::RleDictionary, Byte) => rle_dictionary::encode_int_notnull::<i8, i32>(
-            columns,
-            first_partition_start,
-            last_partition_end,
-            pt,
-            options,
-            bloom_set,
-        ),
-        (Encoding::RleDictionary, Short) => rle_dictionary::encode_int_notnull::<i16, i32>(
-            columns,
-            first_partition_start,
-            last_partition_end,
-            pt,
-            options,
-            bloom_set,
-        ),
-        (Encoding::RleDictionary, Char) => rle_dictionary::encode_int_notnull::<u16, i32>(
-            columns,
-            first_partition_start,
-            last_partition_end,
-            pt,
-            options,
-            bloom_set,
-        ),
+        // Byte/Short/Char need Optional repetition for column-top NULL preservation;
+        // see the Plain arm above for rationale, including the legacy Required
+        // schema fallback.
+        (Encoding::RleDictionary, Byte) => {
+            if pt.field_info.repetition == Repetition::Required {
+                rle_dictionary::encode_int_notnull::<i8, i32, false>(
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    pt,
+                    options,
+                    bloom_set,
+                )
+            } else {
+                rle_dictionary::encode_int_nullable::<i8, i32, false>(
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    pt,
+                    options,
+                    bloom_set,
+                )
+            }
+        }
+        (Encoding::RleDictionary, Short) => {
+            if pt.field_info.repetition == Repetition::Required {
+                rle_dictionary::encode_int_notnull::<i16, i32, false>(
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    pt,
+                    options,
+                    bloom_set,
+                )
+            } else {
+                rle_dictionary::encode_int_nullable::<i16, i32, false>(
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    pt,
+                    options,
+                    bloom_set,
+                )
+            }
+        }
+        (Encoding::RleDictionary, Char) => {
+            if pt.field_info.repetition == Repetition::Required {
+                rle_dictionary::encode_int_notnull::<u16, i32, false>(
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    pt,
+                    options,
+                    bloom_set,
+                )
+            } else {
+                rle_dictionary::encode_int_nullable::<u16, i32, false>(
+                    columns,
+                    first_partition_start,
+                    last_partition_end,
+                    pt,
+                    options,
+                    bloom_set,
+                )
+            }
+        }
         (Encoding::RleDictionary, IPv4) => {
-            rle_dictionary::encode_int_nullable::<crate::parquet_write::IPv4, i32>(
+            rle_dictionary::encode_int_nullable::<crate::parquet_write::IPv4, i32, true>(
                 columns,
                 first_partition_start,
                 last_partition_end,
@@ -397,7 +592,7 @@ fn encode_int32_dispatch(
             )
         }
         (Encoding::RleDictionary, GeoByte) => {
-            rle_dictionary::encode_int_nullable::<crate::parquet_write::GeoByte, i32>(
+            rle_dictionary::encode_int_nullable::<crate::parquet_write::GeoByte, i32, false>(
                 columns,
                 first_partition_start,
                 last_partition_end,
@@ -407,7 +602,7 @@ fn encode_int32_dispatch(
             )
         }
         (Encoding::RleDictionary, GeoShort) => {
-            rle_dictionary::encode_int_nullable::<crate::parquet_write::GeoShort, i32>(
+            rle_dictionary::encode_int_nullable::<crate::parquet_write::GeoShort, i32, false>(
                 columns,
                 first_partition_start,
                 last_partition_end,
@@ -417,7 +612,7 @@ fn encode_int32_dispatch(
             )
         }
         (Encoding::RleDictionary, GeoInt) => {
-            rle_dictionary::encode_int_nullable::<crate::parquet_write::GeoInt, i32>(
+            rle_dictionary::encode_int_nullable::<crate::parquet_write::GeoInt, i32, false>(
                 columns,
                 first_partition_start,
                 last_partition_end,
@@ -458,7 +653,12 @@ fn encode_int64_dispatch(
             bloom_set,
         ),
         (Encoding::Plain, Timestamp) => {
-            if is_designated_timestamp {
+            if is_designated_timestamp && columns[0].strided_timestamp_16 {
+                // Strided merge-index layout from O3 commit. The encoder
+                // monomorphizes its inner page writer per layout, so the
+                // per-row loop has no branch on data layout.
+                plain::encode_designated_timestamp_strided(columns, pt, options, bloom_set)
+            } else if is_designated_timestamp {
                 plain::encode_int_notnull::<i64, i64>(
                     columns,
                     first_partition_start,
@@ -501,7 +701,11 @@ fn encode_int64_dispatch(
             )
         }
         (Encoding::DeltaBinaryPacked, Timestamp) => {
-            if is_designated_timestamp {
+            if is_designated_timestamp && columns[0].strided_timestamp_16 {
+                delta_binary_packed::encode_designated_timestamp_strided(
+                    columns, pt, options, bloom_set,
+                )
+            } else if is_designated_timestamp {
                 delta_binary_packed::encode_int_notnull::<i64, i64>(
                     columns,
                     first_partition_start,
@@ -534,7 +738,7 @@ fn encode_int64_dispatch(
 
         // RleDictionary
         (Encoding::RleDictionary, Long) | (Encoding::RleDictionary, Date) => {
-            rle_dictionary::encode_simd::<i64>(
+            rle_dictionary::encode_simd::<i64, false>(
                 columns,
                 first_partition_start,
                 last_partition_end,
@@ -544,10 +748,12 @@ fn encode_int64_dispatch(
             )
         }
         (Encoding::RleDictionary, Timestamp) => {
-            if is_designated_timestamp {
+            if is_designated_timestamp && columns[0].strided_timestamp_16 {
+                rle_dictionary::encode_designated_timestamp_strided(columns, pt, options, bloom_set)
+            } else if is_designated_timestamp {
                 // Designated timestamps are Required: use the notnull dict path
                 // so the data page is built with Required repetition.
-                rle_dictionary::encode_int_notnull::<i64, i64>(
+                rle_dictionary::encode_int_notnull::<i64, i64, false>(
                     columns,
                     first_partition_start,
                     last_partition_end,
@@ -556,7 +762,7 @@ fn encode_int64_dispatch(
                     bloom_set,
                 )
             } else {
-                rle_dictionary::encode_simd::<i64>(
+                rle_dictionary::encode_simd::<i64, false>(
                     columns,
                     first_partition_start,
                     last_partition_end,
@@ -567,7 +773,7 @@ fn encode_int64_dispatch(
             }
         }
         (Encoding::RleDictionary, GeoLong) => {
-            rle_dictionary::encode_int_nullable::<crate::parquet_write::GeoLong, i64>(
+            rle_dictionary::encode_int_nullable::<crate::parquet_write::GeoLong, i64, false>(
                 columns,
                 first_partition_start,
                 last_partition_end,
@@ -602,7 +808,7 @@ fn encode_float_dispatch(
             options,
             bloom_set,
         ),
-        (Encoding::RleDictionary, Float) => rle_dictionary::encode_simd::<f32>(
+        (Encoding::RleDictionary, Float) => rle_dictionary::encode_simd::<f32, false>(
             columns,
             first_partition_start,
             last_partition_end,
@@ -635,7 +841,7 @@ fn encode_double_dispatch(
             options,
             bloom_set,
         ),
-        (Encoding::RleDictionary, Double) => rle_dictionary::encode_simd::<f64>(
+        (Encoding::RleDictionary, Double) => rle_dictionary::encode_simd::<f64, false>(
             columns,
             first_partition_start,
             last_partition_end,
@@ -645,6 +851,35 @@ fn encode_double_dispatch(
         ),
         _ => unsupported(encoding, column_tag, "Double"),
     }
+}
+
+/// VARCHAR pages, and with `check_ascii` whether the bytes of every value are ASCII.
+#[allow(clippy::too_many_arguments)]
+fn encode_varchar_dispatch(
+    encoding: Encoding,
+    pt: &PrimitiveType,
+    columns: &[Column],
+    first_partition_start: usize,
+    last_partition_end: usize,
+    options: WriteOptions,
+    bloom_set: Option<Arc<Mutex<HashSet<u64>>>>,
+    check_ascii: bool,
+) -> ParquetResult<(Vec<Page>, bool)> {
+    let encode = match encoding {
+        Encoding::Plain => plain::encode_varchar,
+        Encoding::DeltaLengthByteArray => delta_length_array::encode_varchar,
+        Encoding::RleDictionary => rle_dictionary::encode_varchar,
+        _ => return unsupported(encoding, ColumnTypeTag::Varchar, "ByteArray").map(|p| (p, false)),
+    };
+    encode(
+        columns,
+        first_partition_start,
+        last_partition_end,
+        pt,
+        options,
+        bloom_set,
+        check_ascii,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -677,14 +912,6 @@ fn encode_byte_array_dispatch(
             options,
             bloom_set,
         ),
-        (Encoding::Plain, Varchar) => plain::encode_varchar(
-            columns,
-            first_partition_start,
-            last_partition_end,
-            pt,
-            options,
-            bloom_set,
-        ),
 
         // DeltaLengthByteArray
         (Encoding::DeltaLengthByteArray, String) => delta_length_array::encode_string(
@@ -696,14 +923,6 @@ fn encode_byte_array_dispatch(
             bloom_set,
         ),
         (Encoding::DeltaLengthByteArray, Binary) => delta_length_array::encode_binary(
-            columns,
-            first_partition_start,
-            last_partition_end,
-            pt,
-            options,
-            bloom_set,
-        ),
-        (Encoding::DeltaLengthByteArray, Varchar) => delta_length_array::encode_varchar(
             columns,
             first_partition_start,
             last_partition_end,
@@ -730,14 +949,6 @@ fn encode_byte_array_dispatch(
             bloom_set,
         ),
         (Encoding::RleDictionary, Binary) => rle_dictionary::encode_binary(
-            columns,
-            first_partition_start,
-            last_partition_end,
-            pt,
-            options,
-            bloom_set,
-        ),
-        (Encoding::RleDictionary, Varchar) => rle_dictionary::encode_varchar(
             columns,
             first_partition_start,
             last_partition_end,
@@ -1700,5 +1911,254 @@ mod tests {
             None,
         );
         assert!(super::array_primitive_type(&group).is_none());
+    }
+
+    /// A VARCHAR column of `values` whose per-value ASCII bits all say `is_marked_ascii`, whatever
+    /// the bytes are. A value longer than 9 bytes goes to the data vector; `None` is NULL.
+    fn varchar_column_marked(
+        values: &[Option<&str>],
+        is_marked_ascii: bool,
+    ) -> (Column, Box<dyn std::any::Any>) {
+        let ascii_bit = (is_marked_ascii as u8) << 1;
+        let mut aux: Vec<[u8; 16]> = Vec::with_capacity(values.len());
+        let mut data: Vec<u8> = Vec::new();
+        for value in values {
+            let mut entry = [0u8; 16];
+            let offset = data.len();
+            match value {
+                None => entry[0] = 0b100,
+                Some(value) if value.len() <= 9 => {
+                    entry[0] = ((value.len() as u8) << 4) | 0b01 | ascii_bit;
+                    entry[1..1 + value.len()].copy_from_slice(value.as_bytes());
+                }
+                Some(value) => {
+                    let header = ((value.len() as u32) << 4) | ascii_bit as u32;
+                    entry[0..4].copy_from_slice(&header.to_le_bytes());
+                    entry[4..10].copy_from_slice(&value.as_bytes()[..6]);
+                    data.extend_from_slice(value.as_bytes());
+                }
+            }
+            entry[10..12].copy_from_slice(&(offset as u16).to_le_bytes());
+            entry[12..16].copy_from_slice(&((offset >> 16) as u32).to_le_bytes());
+            aux.push(entry);
+        }
+        let col = Column::from_raw_data(
+            0,
+            "v",
+            ColumnType::new(ColumnTypeTag::Varchar, 0).code(),
+            0,
+            aux.len(),
+            data.as_ptr(),
+            data.len(),
+            aux.as_ptr() as *const u8,
+            aux.len() * 16,
+            std::ptr::null(),
+            0,
+            false,
+            false,
+            0,
+        )
+        .unwrap();
+        (col, Box::new((data, aux)))
+    }
+
+    const VARCHAR_ENCODINGS: [Encoding; 3] = [
+        Encoding::Plain,
+        Encoding::DeltaLengthByteArray,
+        Encoding::RleDictionary,
+    ];
+
+    /// Encodes rows `[first_partition_start, last_partition_end)` of `columns` and returns the
+    /// number of data pages and the ASCII flag.
+    fn encode_varchar_flag(
+        encoding: Encoding,
+        columns: &[Column],
+        first_partition_start: usize,
+        last_partition_end: usize,
+        options: WriteOptions,
+    ) -> (usize, bool) {
+        let (pages, is_ascii) = encode_column_chunk_checking_ascii(
+            encoding,
+            &parquet_type_for(ColumnTypeTag::Varchar),
+            columns,
+            first_partition_start,
+            last_partition_end,
+            options,
+            None,
+            true,
+        )
+        .unwrap();
+        let data_pages = pages.iter().filter(|p| matches!(p, Page::Data(_))).count();
+        (data_pages, is_ascii)
+    }
+
+    #[test]
+    fn encode_column_chunk_flags_varchar_by_the_bytes_of_its_values() {
+        // (values, the per-value ASCII bit of every value, expected flag)
+        let cases: [(&[Option<&str>], bool, bool); 7] = [
+            (&[Some("a"), None, Some("abcdefghijk")], true, true),
+            // ASCII bytes behind a cleared bit
+            (&[Some("a"), None, Some("abcdefghijk")], false, true),
+            // non-ASCII bytes behind a set bit: inlined, then past the prefix a split value keeps
+            // in its aux entry
+            (
+                &[Some("a"), Some("\u{e9}"), Some("abcdefghijk")],
+                true,
+                false,
+            ),
+            (&[Some("a"), Some("abcdefghij\u{e9}")], true, false),
+            (&[Some("a"), Some("abcdefghij\u{e9}")], false, false),
+            // no value at all
+            (&[None, None], true, true),
+            // the last value of many
+            (
+                &[
+                    Some("a"),
+                    Some("b"),
+                    Some("c"),
+                    Some("d"),
+                    Some("e"),
+                    Some("\u{e9}"),
+                ],
+                true,
+                false,
+            ),
+        ];
+        // one page per row, so that a value on a later page counts too
+        let paged = WriteOptions { data_page_size: Some(1), ..write_options() };
+        for encoding in VARCHAR_ENCODINGS {
+            for (values, is_marked_ascii, expected) in cases {
+                let (col, _keep) = varchar_column_marked(values, is_marked_ascii);
+                for options in [write_options(), paged] {
+                    let (data_pages, is_ascii) =
+                        encode_varchar_flag(encoding, &[col], 0, values.len(), options);
+                    assert_eq!(
+                        is_ascii, expected,
+                        "{encoding:?}, {values:?} marked ASCII {is_marked_ascii}, page size {:?}",
+                        options.data_page_size
+                    );
+                    if options.data_page_size.is_some() && encoding != Encoding::RleDictionary {
+                        assert_eq!(data_pages, values.len(), "{encoding:?}, {values:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn encode_column_chunk_flags_varchar_by_the_rows_it_encodes() {
+        // a row group of rows 1..3 of the first partition and 0..1 of the second
+        let (first, _keep_first) =
+            varchar_column_marked(&[Some("\u{e9}"), Some("a"), Some("abcdefghijk")], true);
+        let (second, _keep_second) =
+            varchar_column_marked(&[Some("b"), Some("abcdefghij\u{e9}")], true);
+        for encoding in VARCHAR_ENCODINGS {
+            assert!(encode_varchar_flag(encoding, &[first, second], 1, 1, write_options()).1);
+            // the non-ASCII value of the second partition, then the one of the first
+            assert!(!encode_varchar_flag(encoding, &[first, second], 1, 2, write_options()).1);
+            assert!(!encode_varchar_flag(encoding, &[first, second], 0, 1, write_options()).1);
+        }
+    }
+
+    #[test]
+    fn encode_column_chunk_checks_varchar_bytes_only_when_asked() {
+        use crate::parquet_write::varchar::ARE_BYTES_ASCII_CALLS;
+        // ASCII bytes behind cleared ASCII bits: only a check of the bytes can flag them
+        let values = [Some("a"), None, Some("abcdefghijk")];
+        let (col, _keep) = varchar_column_marked(&values, false);
+        let page_bytes = |pages: &[Page]| -> Vec<Vec<u8>> {
+            pages
+                .iter()
+                .map(|page| match page {
+                    Page::Data(page) => page.buffer.clone(),
+                    Page::Dict(page) => page.buffer.clone(),
+                })
+                .collect()
+        };
+        // DeltaLengthByteArray checks its pages with are_bytes_ascii, which counts its calls
+        let calls = || ARE_BYTES_ASCII_CALLS.with(|calls| calls.get());
+        for encoding in VARCHAR_ENCODINGS {
+            let encode = |check_ascii| {
+                let before = calls();
+                let (pages, is_ascii) = encode_column_chunk_checking_ascii(
+                    encoding,
+                    &parquet_type_for(ColumnTypeTag::Varchar),
+                    &[col],
+                    0,
+                    values.len(),
+                    write_options(),
+                    None,
+                    check_ascii,
+                )
+                .unwrap();
+                (pages, is_ascii, calls() - before)
+            };
+            let (unchecked_pages, is_unchecked_ascii, unchecked_calls) = encode(false);
+            let (checked_pages, is_checked_ascii, checked_calls) = encode(true);
+            assert!(!is_unchecked_ascii, "{encoding:?}");
+            assert!(is_checked_ascii, "{encoding:?}");
+            assert_eq!(unchecked_calls, 0, "{encoding:?}");
+            assert_eq!(
+                checked_calls > 0,
+                encoding == Encoding::DeltaLengthByteArray,
+                "{encoding:?}"
+            );
+            // the check reads the pages and never changes them
+            assert_eq!(
+                page_bytes(&unchecked_pages),
+                page_bytes(&checked_pages),
+                "{encoding:?}"
+            );
+        }
+        // encode_column_chunk() returns no flag, so it checks nothing
+        let before = calls();
+        encode_column_chunk(
+            Encoding::DeltaLengthByteArray,
+            &parquet_type_for(ColumnTypeTag::Varchar),
+            &[col],
+            0,
+            values.len(),
+            write_options(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(calls(), before);
+    }
+
+    #[test]
+    fn encode_column_chunk_rejects_unsupported_varchar_encoding() {
+        let (col, _keep) = varchar_column_marked(&[Some("a")], true);
+        let err = encode_column_chunk_checking_ascii(
+            Encoding::DeltaByteArray,
+            &parquet_type_for(ColumnTypeTag::Varchar),
+            &[col],
+            0,
+            1,
+            write_options(),
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Varchar"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn encode_column_chunk_flags_no_other_type_ascii() {
+        let (col, _keep) = build_string_column();
+        let (_, is_ascii) = encode_column_chunk_checking_ascii(
+            Encoding::Plain,
+            &parquet_type_for(ColumnTypeTag::String),
+            &[col],
+            0,
+            col.row_count,
+            write_options(),
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(!is_ascii);
     }
 }

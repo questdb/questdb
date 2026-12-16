@@ -41,10 +41,13 @@ import io.questdb.griffin.engine.functions.decimal.Decimal256Function;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 
 public class CastStrToDecimalFunctionFactory implements FunctionFactory {
+
     /**
      * Create a new instance of a Function that can cast a string to a decimal.
      *
@@ -75,15 +78,22 @@ public class CastStrToDecimalFunctionFactory implements FunctionFactory {
     @Override
     public Function newInstance(
             int position,
-            ObjList<Function> args,
-            IntList argPositions,
+            @Transient ObjList<Function> args,
+            @Transient IntList argPositions,
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
         Function value = args.getQuick(0);
         int argPosition = argPositions.getQuick(0);
         int targetType = args.getQuick(1).getType();
-        return newInstance(sqlExecutionContext.getDecimal256(), argPosition, targetType, value);
+        if (value.isConstant()) {
+            final Function result = newConstantInstance(sqlExecutionContext.getDecimal256(), argPosition, targetType, value);
+            Misc.freeObjList(args);
+            return result;
+        }
+        final Function result = newInstance(sqlExecutionContext.getDecimal256(), argPosition, targetType, value);
+        Misc.free(args.getQuick(1));
+        return result;
     }
 
     private static ConstantFunction newConstantInstance(Decimal256 decimal, int position, int targetType, Function value) {
@@ -98,7 +108,11 @@ public class CastStrToDecimalFunctionFactory implements FunctionFactory {
         try {
             decimal.ofString(cs, targetPrecision, targetScale);
         } catch (NumericException e) {
-            throw ImplicitCastException.inconvertibleValue(cs, ColumnType.STRING, targetType).position(position);
+            throw ImplicitCastException.inconvertibleValue(cs, value.getType(), targetType).position(position);
+        }
+        // NaN and Infinity parse to null
+        if (decimal.isNull()) {
+            return DecimalUtil.createNullDecimalConstant(targetPrecision, targetScale);
         }
         return DecimalUtil.createDecimalConstant(decimal, targetPrecision, targetScale);
     }
@@ -132,7 +146,7 @@ public class CastStrToDecimalFunctionFactory implements FunctionFactory {
             try {
                 sink.ofString(cs, precision, scale);
             } catch (NumericException e) {
-                throw ImplicitCastException.inconvertibleValue(cs, ColumnType.STRING, type).position(position);
+                throw ImplicitCastException.inconvertibleValue(cs, arg.getType(), type).position(position);
             }
         }
 
@@ -171,7 +185,7 @@ public class CastStrToDecimalFunctionFactory implements FunctionFactory {
             try {
                 sink.ofString(cs, precision, scale);
             } catch (NumericException e) {
-                throw ImplicitCastException.inconvertibleValue(cs, ColumnType.STRING, type).position(position);
+                throw ImplicitCastException.inconvertibleValue(cs, arg.getType(), type).position(position);
             }
         }
 
@@ -182,6 +196,7 @@ public class CastStrToDecimalFunctionFactory implements FunctionFactory {
     }
 
     private static class Func64 extends AbstractCastToDecimal64Function {
+
         public Func64(Function value, int targetType, int position) {
             super(value, targetType, position);
         }
@@ -194,9 +209,10 @@ public class CastStrToDecimalFunctionFactory implements FunctionFactory {
             try {
                 decimal.ofString(cs, precision, scale);
             } catch (NumericException e) {
-                throw ImplicitCastException.inconvertibleValue(cs, ColumnType.STRING, type).position(position);
+                throw ImplicitCastException.inconvertibleValue(cs, arg.getType(), type).position(position);
             }
-            return true;
+            // NaN and Infinity parse to null
+            return !decimal.isNull();
         }
     }
 }

@@ -27,6 +27,8 @@ package io.questdb.test.cairo.mv;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.IndexType;
+import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.file.AppendableBlock;
@@ -40,13 +42,19 @@ import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.model.ExecutionModel;
 import io.questdb.std.Chars;
+import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Sinkable;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TableFunctionTestUtils;
+import io.questdb.test.tools.TableFunctionTestUtils.CloseCountingRecordCursorFactory;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
@@ -100,7 +108,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                         // Use test alloc() function to make sure that we always free the factory.
                         execute(
                                 "create materialized view if not exists price_1h as (" +
-                                        "  select sym, alloc(42), last(price) as price, ts from base_price sample by 1h" +
+                                        "  select sym, alloc(42) as alloc, last(price) as price, ts from base_price sample by 1h" +
                                         ") partition by DAY",
                                 executionContext
                         );
@@ -114,6 +122,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                     errorCounter.incrementAndGet();
                 } finally {
                     Path.clearThreadLocals();
+                    Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
                 }
             });
             creator.start();
@@ -137,6 +146,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                     errorCounter.incrementAndGet();
                 } finally {
                     Path.clearThreadLocals();
+                    Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
                 }
             });
             dropper.start();
@@ -150,7 +160,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
 
     @Test
     public void testCreateImmediateMatViewModelToSink() throws Exception {
-        final String query = "select ts, k, avg(v) from " + TABLE1 + " sample by 45s";
+        final String query = "select ts, k, avg(v) as avg from " + TABLE1 + " sample by 45s";
         final DdlSerializationTest[] tests = new DdlSerializationTest[]{
                 new DdlSerializationTest(
                         "create materialized view test as (" + query + "), index (k capacity 1024) partition by day ttl 3 days" +
@@ -174,7 +184,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
 
     @Test
     public void testCreateManualMatViewModelToSink() throws Exception {
-        final String query = "select ts, k, max(v) from " + TABLE1 + " sample by 30s";
+        final String query = "select ts, k, max(v) as max from " + TABLE1 + " sample by 30s";
         final DdlSerializationTest[] tests = new DdlSerializationTest[]{
                 new DdlSerializationTest(
                         "create materialized view test refresh manual as " + query,
@@ -195,22 +205,17 @@ public class CreateMatViewTest extends AbstractCairoTest {
     @Test
     public void testCreateMatViewAsExpectedPosition() throws Exception {
         assertMemoryLeak(() -> {
-            assertExceptionNoLeakCheck(
-                    "create materialized view test select as sym",
-                    30,
-                    "'refresh' or 'as' expected"
-            );
+            assertQuery("create materialized view test select as sym")
+                    .noLeakCheck()
+                    .fails(30, "'refresh' or 'as' expected");
             assertNull(getMatViewDefinition("test"));
         });
     }
 
     @Test
     public void testCreateMatViewBaseTableDoesNotExist() throws Exception {
-        assertException(
-                "create materialized view testView as (select ts, avg(v) from " + TABLE1 + " sample by 30s) partition by day",
-                61,
-                "table does not exist [table=" + TABLE1 + "]"
-        );
+        assertQuery("create materialized view testView as (select ts, avg(v) as avg from " + TABLE1 + " sample by 30s) partition by day")
+                .fails(68, "table does not exist [table=" + TABLE1 + "]");
         assertNull(getMatViewDefinition("testView"));
     }
 
@@ -220,11 +225,9 @@ public class CreateMatViewTest extends AbstractCairoTest {
             createTable(TABLE1);
             createTable(TABLE2);
             final String sql = "with t as (select ts, avg(v) as avgv from " + TABLE2 + ") select ts, avgv from t sample by 30s";
-            assertExceptionNoLeakCheck(
-                    "create materialized view test with base " + TABLE1 + " as (" + sql + ") partition by day",
-                    40,
-                    "base table is not referenced in materialized view query"
-            );
+            assertQuery("create materialized view test with base " + TABLE1 + " as (" + sql + ") partition by day")
+                    .noLeakCheck()
+                    .fails(40, "base table is not referenced in materialized view query");
             assertNull(getMatViewDefinition("test"));
         });
     }
@@ -236,12 +239,10 @@ public class CreateMatViewTest extends AbstractCairoTest {
         // and the subsequent .isView() call throws NPE instead of SqlException.
         assertMemoryLeak(() -> {
             createTable(TABLE1);
-            final String sql = "select ts, avg(v) from " + TABLE1 + " sample by 30s";
-            assertExceptionNoLeakCheck(
-                    "create materialized view test with base nonexistent_table as (" + sql + ") partition by day",
-                    40,
-                    "base table is not referenced in materialized view query"
-            );
+            final String sql = "select ts, avg(v) as avg from " + TABLE1 + " sample by 30s";
+            assertQuery("create materialized view test with base nonexistent_table as (" + sql + ") partition by day")
+                    .noLeakCheck()
+                    .fails(40, "base table is not referenced in materialized view query");
             assertNull(getMatViewDefinition("test"));
         });
     }
@@ -261,12 +262,10 @@ public class CreateMatViewTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
             execute("create view " + VIEW1 + " as select ts, avg(v) as v from " + TABLE1 + " sample by 1m");
-            final String sql = "select ts, max(v) from " + VIEW1 + " sample by 1h";
-            assertExceptionNoLeakCheck(
-                    "create materialized view test with base " + VIEW1 + " as (" + sql + ") partition by day",
-                    40,
-                    "base table should be a physical table, cannot be a view: view1"
-            );
+            final String sql = "select ts, max(v) as max from " + VIEW1 + " sample by 1h";
+            assertQuery("create materialized view test with base " + VIEW1 + " as (" + sql + ") partition by day")
+                    .noLeakCheck()
+                    .fails(40, "base table should be a physical table, cannot be a view: view1");
             assertNull(getMatViewDefinition("test"));
         });
     }
@@ -281,20 +280,16 @@ public class CreateMatViewTest extends AbstractCairoTest {
 
             // view references multiple physical tables, and no base table selected
             // error expected
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (select ts, min(v) from " + VIEW1 + " sample by 1h) partition by day",
-                    34,
-                    "query references multiple tables (views are expanded to their underlying physical tables), use 'WITH BASE' to explicitly select the base table"
-            );
+            assertQuery("create materialized view test as (select ts, min(v) as min from " + VIEW1 + " sample by 1h) partition by day")
+                    .noLeakCheck()
+                    .fails(34, "query references multiple tables (views are expanded to their underlying physical tables), use 'WITH BASE' to explicitly select the base table");
             assertNull(getMatViewDefinition("test"));
 
             // view references multiple physical tables, and the view selected as base table
             // error expected, base table has to be a physical table
-            assertExceptionNoLeakCheck(
-                    "create materialized view test with base " + VIEW1 + " as (select ts, min(v) from " + VIEW1 + " sample by 1h) partition by day",
-                    40,
-                    "base table should be a physical table, cannot be a view: view1"
-            );
+            assertQuery("create materialized view test with base " + VIEW1 + " as (select ts, min(v) as min from " + VIEW1 + " sample by 1h) partition by day")
+                    .noLeakCheck()
+                    .fails(40, "base table should be a physical table, cannot be a view: view1");
             assertNull(getMatViewDefinition("test"));
         });
     }
@@ -308,7 +303,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
 
             // view references a single physical table which becomes the base table for the mat view
             // no error expected
-            execute("create materialized view test as (select ts, min(v) from " + VIEW1 + " sample by 1h) partition by day");
+            execute("create materialized view test as (select ts, min(v) as min from " + VIEW1 + " sample by 1h) partition by day");
             assertNotNull(getMatViewDefinition("test"));
         });
     }
@@ -351,6 +346,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                         errorCounter.incrementAndGet();
                     } finally {
                         Path.clearThreadLocals();
+                        Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
                     }
                 });
                 threads[t].start();
@@ -370,7 +366,10 @@ public class CreateMatViewTest extends AbstractCairoTest {
             createTable(TABLE1);
             final String sql = "select ts, k, k2, min(v) as v from " + TABLE1 + " sample by 1h";
             execute("create materialized view test with base " + TABLE1 + " as (" + sql + ") partition by day");
-            assertSql("column\tsymbolCapacity\nk\t2048\nk2\t512\n", "select \"column\", symbolCapacity from (show columns from test) where type = 'SYMBOL'");
+            assertQuery("select \"column\", symbolCapacity from (show columns from test) where type = 'SYMBOL'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("column\tsymbolCapacity\nk\t2048\nk2\t512\n");
         });
     }
 
@@ -380,7 +379,10 @@ public class CreateMatViewTest extends AbstractCairoTest {
             createTable(TABLE1);
             final String sql = "select ts, k as kkk, min(v) as v from " + TABLE1 + " sample by 1h";
             execute("create materialized view test with base " + TABLE1 + " as (" + sql + ") partition by day");
-            assertSql("column\tsymbolCapacity\nkkk\t2048\n", "select \"column\", symbolCapacity from (show columns from test) where type = 'SYMBOL'");
+            assertQuery("select \"column\", symbolCapacity from (show columns from test) where type = 'SYMBOL'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("column\tsymbolCapacity\nkkk\t2048\n");
         });
     }
 
@@ -391,7 +393,10 @@ public class CreateMatViewTest extends AbstractCairoTest {
             final String sql = "select ts, cast(k || '_' as symbol) as k, min(v) as v from " + TABLE1 + " sample by 1h";
             execute("create materialized view test with base " + TABLE1 + " as (" + sql + ") partition by day");
             // assert default symbol capacity (128)
-            assertSql("column\tsymbolCapacity\nk\t128\n", "select \"column\", symbolCapacity from (show columns from test) where type = 'SYMBOL'");
+            assertQuery("select \"column\", symbolCapacity from (show columns from test) where type = 'SYMBOL'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("column\tsymbolCapacity\nk\t128\n");
         });
     }
 
@@ -400,9 +405,12 @@ public class CreateMatViewTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
             createTable(TABLE2);
-            final String sql = "select ts, k, avg(v), first(k2) as fk2 from ( select t1.ts, t1.k, t1.v, t2.k2 from " + TABLE2 + " as t2 asof join " + TABLE1 + " as t1) timestamp(ts) sample by 30s";
+            final String sql = "select ts, k, avg(v) as avg, first(k2) as fk2 from ( select t1.ts, t1.k, t1.v, t2.k2 from " + TABLE2 + " as t2 asof join " + TABLE1 + " as t1) timestamp(ts) sample by 30s";
             execute("create materialized view test with base " + TABLE1 + " as (" + sql + ") partition by day");
-            assertSql("column\tsymbolCapacity\nk\t2048\nfk2\t128\n", "select \"column\", symbolCapacity from (show columns from test) where type = 'SYMBOL'");
+            assertQuery("select \"column\", symbolCapacity from (show columns from test) where type = 'SYMBOL'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("column\tsymbolCapacity\nk\t2048\nfk2\t128\n");
         });
     }
 
@@ -412,7 +420,10 @@ public class CreateMatViewTest extends AbstractCairoTest {
             createTable(TABLE1);
             final String sql = "with t as ( select ts, k as kk, v as vv from " + TABLE1 + ") select ts, kk as kkk, avg(vv) as vvv from t sample by 1h";
             execute("create materialized view test with base " + TABLE1 + " as (" + sql + ") partition by day");
-            assertSql("column\tsymbolCapacity\nkkk\t2048\n", "select \"column\", symbolCapacity from (show columns from test) where type = 'SYMBOL'");
+            assertQuery("select \"column\", symbolCapacity from (show columns from test) where type = 'SYMBOL'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("column\tsymbolCapacity\nkkk\t2048\n");
         });
     }
 
@@ -423,7 +434,141 @@ public class CreateMatViewTest extends AbstractCairoTest {
             final String sql = "select ts, cast('aaa' as symbol) as kkk, min(v) as v from " + TABLE1 + " sample by 1h";
             execute("create materialized view test with base " + TABLE1 + " as (" + sql + ") partition by day");
             // assert default symbol capacity (128)
-            assertSql("column\tsymbolCapacity\nkkk\t128\n", "select \"column\", symbolCapacity from (show columns from test) where type = 'SYMBOL'");
+            assertQuery("select \"column\", symbolCapacity from (show columns from test) where type = 'SYMBOL'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("column\tsymbolCapacity\nkkk\t128\n");
+        });
+    }
+
+    @Test
+    public void testCreateMatViewCopySymbolCapacityProtectedAlias() throws Exception {
+        // Coverage for the mat-view operator-token-alias path, previously untested: a base SYMBOL column
+        // aliased to an operator token ("in") creates cleanly and copies the base capacity (2048),
+        // exercising CreateMatViewOperationImpl's toColumnName column-model keying. The alias surfaces
+        // here as the clean "in" (a dotted alias would fail earlier as an invalid physical column, and
+        // PIVOT is not allowed in a mat view), so that keying is identity/defensive rather than
+        // load-bearing - reverting it leaves this test green. It pins the reachability boundary the
+        // change guards, not a fail-without-fix regression.
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            final String sql = "select ts, k as \"in\", min(v) as v from " + TABLE1 + " sample by 1h";
+            execute("create materialized view test with base " + TABLE1 + " as (" + sql + ") partition by day");
+            assertQuery("select \"column\", symbolCapacity from (show columns from test) where type = 'SYMBOL'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("column\tsymbolCapacity\nin\t2048\n");
+        });
+    }
+
+    @Test
+    public void testCreateMatViewCursorFunctionClosedOnPostOptimiseRejection() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+
+            final ObjList<CloseCountingRecordCursorFactory> factories = new ObjList<>();
+            final String functionName = "ent_admin_cursor";
+            TableFunctionTestUtils.register(
+                    engine,
+                    functionName,
+                    SqlExecutionRequirements.REQUIRES_ENTERPRISE_SECURITY_CONTEXT,
+                    factories
+            );
+            try {
+                final String sql = "create materialized view test as (select t1.ts, count() as count from " + TABLE1 +
+                        " t1 cross join " + functionName + "() sample by 30s) partition by day";
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .fails(
+                                sql.indexOf(functionName + "()"),
+                                "administrative function cannot be used in materialized view: " + functionName
+                        );
+                // The optimiser instantiates a FROM/JOIN cursor function while compileMatViewQuery still
+                // allows non-deterministic functions, so FunctionParser's pre-check - which rejects before
+                // newInstance() - cannot fire here. A constructed factory therefore pins the rejection on the
+                // post-optimise backstop in SqlCompilerImpl.compileMatViewQuery, and the function name in the
+                // message can only come from SqlExecutionRequirements.getFunctionName(). That backstop throws
+                // after optimise() returned and before generation takes ownership of the factory, so the
+                // compile path itself has to close it - exactly once, since a second close would be a
+                // use-after-free.
+                assertEquals(1, factories.size());
+                assertEquals(1, factories.getQuick(0).getCloseCount());
+                assertNull(getMatViewDefinition("test"));
+
+                // The next compile borrows the same pooled compiler and clears its optimiser state. A
+                // reference left behind in that state must not close the factory a second time.
+                execute("create table t2 (ts timestamp, v long) timestamp(ts) partition by day wal");
+                assertEquals(1, factories.getQuick(0).getCloseCount());
+            } finally {
+                TableFunctionTestUtils.unregister(engine, functionName);
+            }
+        });
+    }
+
+    @Test
+    public void testCreateMatViewCursorFunctionClosedOnSuccess() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+
+            final ObjList<CloseCountingRecordCursorFactory> factories = new ObjList<>();
+            final String functionName = "plain_cursor";
+            TableFunctionTestUtils.register(engine, functionName, SqlExecutionRequirements.NONE, factories);
+            try {
+                execute("create materialized view test as (select t1.ts, count() as count from " + TABLE1 +
+                        " t1 cross join " + functionName + "() sample by 30s) partition by day");
+                assertNotNull(getMatViewDefinition("test"));
+
+                // Code generation took ownership of every instantiated cursor factory, so the compiled
+                // factory tree - and nothing else - closes each of them, exactly once.
+                assertTrue(factories.size() > 0);
+                for (int i = 0, n = factories.size(); i < n; i++) {
+                    assertEquals(1, factories.getQuick(i).getCloseCount());
+                }
+
+                // Clearing the pooled compiler's optimiser state on the next compile must not close the
+                // factories the compiled tree already owned and released.
+                execute("create table t2 (ts timestamp, v long) timestamp(ts) partition by day wal");
+                for (int i = 0, n = factories.size(); i < n; i++) {
+                    assertEquals(1, factories.getQuick(i).getCloseCount());
+                }
+            } finally {
+                TableFunctionTestUtils.unregister(engine, functionName);
+            }
+        });
+    }
+
+    @Test
+    public void testCreateMatViewCursorFunctionFromViewClosedOnPostOptimiseRejection() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+
+            final ObjList<CloseCountingRecordCursorFactory> factories = new ObjList<>();
+            final String functionName = "disclosing_cursor";
+            TableFunctionTestUtils.register(engine, functionName, SqlExecutionRequirements.DISCLOSES_OBJECTS, factories);
+            try {
+                execute("create view v as (select * from " + functionName + "())");
+                drainWalAndViewQueues();
+                final int viewFactoryCount = factories.size();
+
+                // A materialized view may use a function that discloses objects only where a SYSTEM ADMIN writes
+                // it, never through a regular view. The optimiser instantiates the function in the view's FROM
+                // clause, so the post-optimise backstop rejects it, and has to close it exactly once.
+                final String sql = "create materialized view test as (select t1.ts, count() as count from " + TABLE1 +
+                        " t1 cross join v sample by 30s) partition by day";
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .fails(
+                                sql.indexOf("v sample"),
+                                "catalogue function from view v cannot be used in materialized view: " + functionName
+                        );
+                assertEquals(viewFactoryCount + 1, factories.size());
+                for (int i = 0, n = factories.size(); i < n; i++) {
+                    assertEquals(1, factories.getQuick(i).getCloseCount());
+                }
+                assertNull(getMatViewDefinition("test"));
+            } finally {
+                TableFunctionTestUtils.unregister(engine, functionName);
+            }
         });
     }
 
@@ -432,11 +577,10 @@ public class CreateMatViewTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_MAT_VIEW_ENABLED, "false");
             createTable(TABLE1);
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (select ts, avg(v) from " + TABLE1 + " sample by 30s) partition by day",
-                    0,
-                    "materialized views are disabled"
-            );
+            // the error points at the "materialized" keyword, not at char 0
+            assertQuery("create materialized view test as (select ts, avg(v) as avg from " + TABLE1 + " sample by 30s) partition by day")
+                    .noLeakCheck()
+                    .fails(7, "materialized views are disabled");
             assertNull(getMatViewDefinition("test"));
         });
     }
@@ -487,12 +631,10 @@ public class CreateMatViewTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
 
-            final String query = "select ts, avg(v) from " + TABLE1 + " sample by 30m align to calendar with offset '00:10'";
-            assertExceptionNoLeakCheck(
-                    "create materialized view test refresh period(sample by interval) as (" + query + ") partition by day",
-                    40,
-                    "PERIOD (SAMPLE BY INTERVAL) can't be used with WITH OFFSET"
-            );
+            final String query = "select ts, avg(v) as avg from " + TABLE1 + " sample by 30m align to calendar with offset '00:10'";
+            assertQuery("create materialized view test refresh period(sample by interval) as (" + query + ") partition by day")
+                    .noLeakCheck()
+                    .fails(47, "PERIOD (SAMPLE BY INTERVAL) can't be used with WITH OFFSET");
         });
     }
 
@@ -502,21 +644,19 @@ public class CreateMatViewTest extends AbstractCairoTest {
             createTable(TABLE1);
             createTable(TABLE2);
 
-            assertExceptionNoLeakCheck(
-                    "create materialized view test with base " + TABLE1 + " as (" +
-                            "  with b as (" +
-                            "    select ts, v from " + TABLE2 +
-                            "    union all" +
-                            "    select ts, v from " + TABLE1 +
-                            "  )" +
-                            "  select a.ts, avg(a.v)" +
-                            "  from " + TABLE1 + " a " +
-                            "  left outer join b on a.ts = b.ts" +
-                            "  sample by 1d" +
-                            ") partition by day",
-                    106,
-                    "union on base table is not supported for materialized views: " + TABLE1
-            );
+            assertQuery("create materialized view test with base " + TABLE1 + " as (" +
+                    "  with b as (" +
+                    "    select ts, v from " + TABLE2 +
+                    "    union all" +
+                    "    select ts, v from " + TABLE1 +
+                    "  )" +
+                    "  select a.ts, avg(a.v) as avg" +
+                    "  from " + TABLE1 + " a " +
+                    "  left outer join b on a.ts = b.ts" +
+                    "  sample by 1d" +
+                    ") partition by day")
+                    .noLeakCheck()
+                    .fails(106, "union on base table is not supported for materialized views: " + TABLE1);
         });
     }
 
@@ -544,11 +684,24 @@ public class CreateMatViewTest extends AbstractCairoTest {
     public void testCreateMatViewGroupByNoTimestamp() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (select avg(v) from " + TABLE1 + ") partition by day",
-                    34,
-                    "TIMESTAMP column is not present in select list"
-            );
+            assertQuery("create materialized view test as (select avg(v) as avg from " + TABLE1 + ") partition by day")
+                    .noLeakCheck()
+                    .fails(34, "TIMESTAMP column is not present in select list");
+            assertNull(getMatViewDefinition("test"));
+        });
+    }
+
+    @Test
+    public void testCreateMatViewGroupByPlainTimestampNoSamplingInterval() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            // ts is the designated timestamp and is present in the select list, but there is
+            // neither a SAMPLE BY nor a GROUP BY timestamp_floor(...), so no sampling interval
+            // can be inferred. The error must not claim the timestamp column is missing.
+            assertQuery("create materialized view test as (select ts, avg(v) as avg from " + TABLE1 +
+                    ") timestamp(ts) partition by day")
+                    .noLeakCheck()
+                    .fails(34, "materialized view query requires a sampling interval, use SAMPLE BY or GROUP BY timestamp_floor() [name=ts]");
             assertNull(getMatViewDefinition("test"));
         });
     }
@@ -558,7 +711,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
 
-            final String query = "select timestamp_floor('1m', ts) as ts1, avg(v) from " + TABLE1 + " order by ts1";
+            final String query = "select timestamp_floor('1m', ts) as ts1, avg(v) as avg from " + TABLE1 + " order by ts1";
             execute("create materialized view test as (" + query + ") partition by day");
 
             assertQuery0("ts1\tavg\n", "test", "ts1");
@@ -572,7 +725,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
 
-            final String query = "select timestamp_floor('1m', ts, 0::timestamp) as ts2, avg(v) from " + TABLE1;
+            final String query = "select timestamp_floor('1m', ts, 0::timestamp) as ts2, avg(v) as avg from " + TABLE1;
             execute("create materialized view test as (" + query + ") partition by day");
 
             assertQuery0("ts2\tavg\n", "test", "ts2");
@@ -587,12 +740,38 @@ public class CreateMatViewTest extends AbstractCairoTest {
             createTable(TABLE1);
 
             final String query = "select ts as ts2, avg from (select timestamp_floor('1m', ts) as ts, avg(v) avg from " + TABLE1 + ")";
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (" + query + ") partition by day",
-                    34,
-                    "TIMESTAMP column does not exist or not present in select list [name=ts]"
-            );
+            assertQuery("create materialized view test as (" + query + ") partition by day")
+                    .noLeakCheck()
+                    .fails(34, "TIMESTAMP column does not exist or not present in select list [name=ts]");
             assertNull(getMatViewDefinition("testView"));
+        });
+    }
+
+    @Test
+    public void testCreateMatViewGroupingSetsRejected() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            final String message = "ROLLUP, CUBE and GROUPING SETS are not supported for materialized views";
+            final String[] queries = {
+                    "select ts, k, sum(v) s from " + TABLE1 + " sample by 1d rollup(k)",
+                    "select ts, k, sum(v) s from " + TABLE1 + " sample by 1d grouping sets ((k), ())",
+                    "select ts, sum(v) s from " + TABLE1 + " sample by 1d grouping sets (())",
+                    "select timestamp_floor('1d', ts) ts, k, sum(v) s from " + TABLE1 + " group by timestamp_floor('1d', ts), rollup(k)",
+                    "select ts, k, s from (select ts, k, sum(v) s from " + TABLE1 + " sample by 1d cube(k))",
+                    "with t as (select ts, k, sum(v) s from " + TABLE1 + " sample by 1d rollup(k)) select ts, k, s from t",
+            };
+            final String[] errorTokens = {"k)", "(k)", "1d", "group by", "k))", "k))"};
+            for (int i = 0; i < queries.length; i++) {
+                final String sql = "create materialized view test as (" + queries[i] + ") partition by day";
+                int position = sql.indexOf(errorTokens[i]);
+                if (errorTokens[i].startsWith("(")) {
+                    position++;
+                }
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .fails(position, message);
+                assertNull(getMatViewDefinition("test"));
+            }
         });
     }
 
@@ -600,11 +779,9 @@ public class CreateMatViewTest extends AbstractCairoTest {
     public void testCreateMatViewInvalidColumn() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (select ts, avg(no_col_like_this) from " + TABLE1 + " sample by 30s) partition by DAY",
-                    49,
-                    "Invalid column: no_col_like_this"
-            );
+            assertQuery("create materialized view test as (select ts, avg(no_col_like_this) as avg from " + TABLE1 + " sample by 30s) partition by DAY")
+                    .noLeakCheck()
+                    .fails(49, "Invalid column: no_col_like_this");
             assertNull(getMatViewDefinition("test"));
         });
     }
@@ -613,18 +790,14 @@ public class CreateMatViewTest extends AbstractCairoTest {
     public void testCreateMatViewInvalidPartitionBy() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (select ts, avg(v) from " + TABLE1 + " sample by 30s) partition by 3d",
-                    92,
-                    "'HOUR', 'DAY', 'WEEK', 'MONTH' or 'YEAR' expected"
-            );
+            assertQuery("create materialized view test as (select ts, avg(v) as avg from " + TABLE1 + " sample by 30s) partition by 3d")
+                    .noLeakCheck()
+                    .fails(99, "'HOUR', 'DAY', 'WEEK', 'MONTH', 'YEAR' or '<n> MINUTES' expected");
             assertNull(getMatViewDefinition("test"));
 
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (select ts, avg(v) from " + TABLE1 + " sample by 30s) partition by NONE",
-                    92,
-                    "materialized view has to be partitioned"
-            );
+            assertQuery("create materialized view test as (select ts, avg(v) as avg from " + TABLE1 + " sample by 30s) partition by NONE")
+                    .noLeakCheck()
+                    .fails(99, "materialized view has to be partitioned");
             assertNull(getMatViewDefinition("test"));
         });
     }
@@ -634,12 +807,10 @@ public class CreateMatViewTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
 
-            final String query = "select ts, k, avg(v) from " + TABLE1 + " sample by 30s";
-            assertExceptionNoLeakCheck(
-                    "create materialized view testView as (" + query + ") timestamp(k) partition by week",
-                    96,
-                    "TIMESTAMP column expected [actual=SYMBOL]"
-            );
+            final String query = "select ts, k, avg(v) as avg from " + TABLE1 + " sample by 30s";
+            assertQuery("create materialized view testView as (" + query + ") timestamp(k) partition by week")
+                    .noLeakCheck()
+                    .fails(103, "TIMESTAMP column expected [actual=SYMBOL]");
             assertNull(getMatViewDefinition("testView"));
         });
     }
@@ -648,11 +819,9 @@ public class CreateMatViewTest extends AbstractCairoTest {
     public void testCreateMatViewInvalidTtl() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (select ts, avg(v) from " + TABLE1 + " sample by 30s) partition by day ttl 12 hours",
-                    100,
-                    "TTL value must be an integer multiple of partition size"
-            );
+            assertQuery("create materialized view test as (select ts, avg(v) as avg from " + TABLE1 + " sample by 30s) partition by day ttl 12 hours")
+                    .noLeakCheck()
+                    .fails(107, "TTL value must be an integer multiple of the partition size (its time interval)");
             assertNull(getMatViewDefinition("test"));
         });
     }
@@ -662,7 +831,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
 
-            final String query = "select ts, k, avg(v), last(v) from " + TABLE1 + " sample by 30s";
+            final String query = "select ts, k, avg(v) as avg, last(v) as last from " + TABLE1 + " sample by 30s";
             execute("create materialized view test as (" + query + ") partition by day ttl 1 week");
 
             assertQuery0("ts\tk\tavg\tlast\n", "test", "ts");
@@ -699,35 +868,80 @@ public class CreateMatViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateMatViewLimitNotSupported() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+
+            // Non-aggregating (passthrough) view: incremental refresh would apply the limit to
+            // each refreshed timestamp slice, accumulating more rows than the defining query.
+            assertQuery("create materialized view test as (select * from " + TABLE1 + " limit 2) partition by day")
+                    .noLeakCheck()
+                    .fails(61, "LIMIT on base table is not supported for materialized views: " + TABLE1);
+            assertNull(getMatViewDefinition("test"));
+
+            // lo,hi (range) form
+            assertQuery("create materialized view test as (select * from " + TABLE1 + " limit 2, 5) partition by day")
+                    .noLeakCheck()
+                    .fails(61, "LIMIT on base table is not supported for materialized views: " + TABLE1);
+            assertNull(getMatViewDefinition("test"));
+
+            // aggregating SAMPLE BY view
+            assertQuery("create materialized view test as (select ts, avg(v) as avg from " + TABLE1 + " sample by 30s limit 5) partition by day")
+                    .noLeakCheck()
+                    .fails(91, "LIMIT on base table is not supported for materialized views: " + TABLE1);
+            assertNull(getMatViewDefinition("test"));
+
+            // limit nested in a subquery over the base table
+            assertQuery("create materialized view test as (select * from (select * from " + TABLE1 + " limit 2)) partition by day")
+                    .noLeakCheck()
+                    .fails(76, "LIMIT on base table is not supported for materialized views: " + TABLE1);
+            assertNull(getMatViewDefinition("test"));
+
+            // limit on a self-UNION over the base table
+            assertQuery("create materialized view test as (select ts, v from " + TABLE1 + " union select ts, v from " + TABLE1 + " limit 2) partition by day")
+                    .noLeakCheck()
+                    .fails(96, "LIMIT on base table is not supported for materialized views: " + TABLE1);
+            assertNull(getMatViewDefinition("test"));
+        });
+    }
+
+    @Test
+    public void testCreateMatViewLimitOnOtherTableAllowed() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            createTable(TABLE2);
+            // LIMIT is rejected only on the base table's query subtree; a limited subquery over
+            // another table is re-evaluated in full on every refresh, so it stays allowed.
+            execute("create materialized view test with base " + TABLE1 + " as (select t1.ts, avg(t1.v) as avg from " + TABLE1 + " as t1 " +
+                    "join (select v from " + TABLE2 + " limit 3) as t2 on v sample by 30s) partition by day");
+            assertNotNull(getMatViewDefinition("test"));
+        });
+    }
+
+    @Test
     public void testCreateMatViewMultipleTables() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
             createTable(TABLE2);
             createTable(TABLE3);
 
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (select t1.ts, avg(t1.v) from " + TABLE1 + " as t1 " +
-                            "join " + TABLE2 + " as t2 on v sample by 30s) partition by day",
-                    34,
-                    "query references multiple tables (views are expanded to their underlying physical tables), use 'WITH BASE' to explicitly select the base table"
-            );
+            assertQuery("create materialized view test as (select t1.ts, avg(t1.v) as avg from " + TABLE1 + " as t1 " +
+                    "join " + TABLE2 + " as t2 on v sample by 30s) partition by day")
+                    .noLeakCheck()
+                    .fails(34, "query references multiple tables (views are expanded to their underlying physical tables), use 'WITH BASE' to explicitly select the base table");
             assertNull(getMatViewDefinition("test"));
 
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (select ts, avg(v) from " + TABLE3 + " sample by 30s " +
-                            "union select ts, avg(v) from " + TABLE1 + " sample by 30s) partition by day",
-                    34,
-                    "query references multiple tables (views are expanded to their underlying physical tables), use 'WITH BASE' to explicitly select the base table"
-            );
+            assertQuery("create materialized view test as (select ts, avg(v) as avg from " + TABLE3 + " sample by 30s " +
+                    "union select ts, avg(v) as avg from " + TABLE1 + " sample by 30s) partition by day")
+                    .noLeakCheck()
+                    .fails(34, "query references multiple tables (views are expanded to their underlying physical tables), use 'WITH BASE' to explicitly select the base table");
             assertNull(getMatViewDefinition("test"));
 
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (select ts, avg(v) from " + TABLE3 + " sample by 30s " +
-                            "union select t1.ts, avg(t1.v) from " + TABLE1 + " as t1 join " + TABLE2 +
-                            " as t2 on v sample by 30s) partition by day",
-                    34,
-                    "query references multiple tables (views are expanded to their underlying physical tables), use 'WITH BASE' to explicitly select the base table"
-            );
+            assertQuery("create materialized view test as (select ts, avg(v) as avg from " + TABLE3 + " sample by 30s " +
+                    "union select t1.ts, avg(t1.v) as avg from " + TABLE1 + " as t1 join " + TABLE2 +
+                    " as t2 on v sample by 30s) partition by day")
+                    .noLeakCheck()
+                    .fails(34, "query references multiple tables (views are expanded to their underlying physical tables), use 'WITH BASE' to explicitly select the base table");
             assertNull(getMatViewDefinition("test"));
         });
     }
@@ -736,11 +950,9 @@ public class CreateMatViewTest extends AbstractCairoTest {
     public void testCreateMatViewNoAggrFunction() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (select ts from " + TABLE1 + " sample by 10s) partition by day",
-                    66,
-                    "at least one aggregation function must be present in 'select' clause"
-            );
+            assertQuery("create materialized view test as (select ts from " + TABLE1 + " sample by 10s) partition by day")
+                    .noLeakCheck()
+                    .fails(66, "at least one aggregation function must be present in 'select' clause");
             assertNull(getMatViewDefinition("test"));
         });
     }
@@ -758,16 +970,14 @@ public class CreateMatViewTest extends AbstractCairoTest {
                                 SELECT ts, ticker, greatest(close, close + 1) as close
                                 FROM stocks_d1_ohlcv
                               )
-                              SELECT ts, ticker, avg(close)
+                              SELECT ts, ticker, avg(close) as avg
                               FROM t1
                               SAMPLE BY 1d
                               ORDER BY ticker, ts
                             """;
-            assertExceptionNoLeakCheck(
-                    "create materialized view test_view as (" + query + ") partition by month",
-                    39,
-                    "materialized view query is required to have designated timestamp"
-            );
+            assertQuery("create materialized view test_view as (" + query + ") partition by month")
+                    .noLeakCheck()
+                    .fails(39, "materialized view query is required to have designated timestamp");
             assertNull(getMatViewDefinition("testView"));
         });
     }
@@ -781,11 +991,22 @@ public class CreateMatViewTest extends AbstractCairoTest {
     public void testCreateMatViewNoPartitionByInvalidTtl() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (select ts, avg(v) from " + TABLE1 + " sample by 30s) ttl 12 hours",
-                    83,
-                    "TTL value must be an integer multiple of partition size"
-            );
+            assertQuery("create materialized view test as (select ts, avg(v) as avg from " + TABLE1 + " sample by 30s) ttl 12 hours")
+                    .noLeakCheck()
+                    .fails(90, "TTL value must be an integer multiple of the partition size (its time interval)");
+            assertNull(getMatViewDefinition("test"));
+        });
+    }
+
+    @Test
+    public void testCreateMatViewNoPartitionByInvalidMonthsTtl() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            // sample by 2h derives a YEAR partition; 7 months is not a whole number of years,
+            // so the months-based (negative) TTL must be rejected at build time.
+            assertQuery("create materialized view test as (select ts, avg(v) as avg from " + TABLE1 + " sample by 2h) ttl 7 months")
+                    .noLeakCheck()
+                    .fails(89, "TTL value must be an integer multiple of the partition size (its time interval)");
             assertNull(getMatViewDefinition("test"));
         });
     }
@@ -799,23 +1020,19 @@ public class CreateMatViewTest extends AbstractCairoTest {
     public void testCreateMatViewNoSampleBy() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (select * from " + TABLE1 + " where v % 2 = 0) partition by day",
-                    34,
-                    "TIMESTAMP column is not present in select list"
-            );
-            assertNull(getMatViewDefinition("test"));
+            // A non-aggregating projection (no SAMPLE BY / timestamp_floor) is now a valid
+            // "passthrough" materialized view: it copies matching base rows 1:1.
+            execute("create materialized view test as (select * from " + TABLE1 + " where v % 2 = 0) partition by day");
+            assertNotNull(getMatViewDefinition("test"));
         });
     }
 
     @Test
     public void testCreateMatViewNoTables() throws Exception {
         assertMemoryLeak(() -> {
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (select 1 from long_sequence(1)) partition by day",
-                    34,
-                    "missing base table, materialized views have to be based on a table"
-            );
+            assertQuery("create materialized view test as (select 1 from long_sequence(1)) partition by day")
+                    .noLeakCheck()
+                    .fails(34, "missing base table, materialized views have to be based on a table");
             assertNull(getMatViewDefinition("test"));
         });
     }
@@ -824,11 +1041,9 @@ public class CreateMatViewTest extends AbstractCairoTest {
     public void testCreateMatViewNoTimestampInSelect() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (select k, max(v) as v_max from " + TABLE1 + " sample by 30s) partition by day",
-                    34,
-                    "TIMESTAMP column does not exist or not present in select list [name=ts]"
-            );
+            assertQuery("create materialized view test as (select k, max(v) as v_max from " + TABLE1 + " sample by 30s) partition by day")
+                    .noLeakCheck()
+                    .fails(34, "TIMESTAMP column does not exist or not present in select list [name=ts]");
             assertNull(getMatViewDefinition("test"));
         });
     }
@@ -840,60 +1055,46 @@ public class CreateMatViewTest extends AbstractCairoTest {
             createTable(TABLE2);
 
             // nested in SELECT
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as select coalesce(ts, now()) ts, avg(v) from " + TABLE1 + " sample by 30s",
-                    53,
-                    "non-deterministic function cannot be used in materialized view: now"
-            );
+            assertQuery("create materialized view test as select coalesce(ts, now()) ts, avg(v) as avg from " + TABLE1 + " sample by 30s")
+                    .noLeakCheck()
+                    .fails(53, "non-deterministic function cannot be used in materialized view: now");
             assertNull(getMatViewDefinition("test"));
 
             // WHERE clause
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (select ts, avg(v) from " + TABLE1 + " where ts in today() sample by 30s) partition by month",
-                    76,
-                    "non-deterministic function cannot be used in materialized view: today"
-            );
+            assertQuery("create materialized view test as (select ts, avg(v) as avg from " + TABLE1 + " where ts in today() sample by 30s) partition by month")
+                    .noLeakCheck()
+                    .fails(83, "non-deterministic function cannot be used in materialized view: today");
             assertNull(getMatViewDefinition("test"));
 
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as select ts, avg(v) from " + TABLE1 + " where k is not null and now() = '2020-01-01' sample by 30s",
-                    87,
-                    "non-deterministic function cannot be used in materialized view: now"
-            );
+            assertQuery("create materialized view test as select ts, avg(v) as avg from " + TABLE1 + " where k is not null and now() = '2020-01-01' sample by 30s")
+                    .noLeakCheck()
+                    .fails(94, "non-deterministic function cannot be used in materialized view: now");
             assertNull(getMatViewDefinition("test"));
 
             // IN (cursor)
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as select ts, avg(v) from " + TABLE1 + " where ts in (select now()) sample by 30s",
-                    83,
-                    "non-deterministic function cannot be used in materialized view: now"
-            );
+            assertQuery("create materialized view test as select ts, avg(v) as avg from " + TABLE1 + " where ts in (select now()) sample by 30s")
+                    .noLeakCheck()
+                    .fails(90, "non-deterministic function cannot be used in materialized view: now");
             assertNull(getMatViewDefinition("test"));
 
             // JOIN
-            assertExceptionNoLeakCheck(
-                    "create materialized view test with base " + TABLE1 + " as select t1.ts, max(t2.dt) from " + TABLE1 + " t1 " +
-                            "left outer join (select k, sysdate() dt from " + TABLE2 + ") t2 on (k) sample by 30s",
-                    117,
-                    "non-deterministic function cannot be used in materialized view: sysdate"
-            );
+            assertQuery("create materialized view test with base " + TABLE1 + " as select t1.ts, max(t2.dt) as max from " + TABLE1 + " t1 " +
+                    "left outer join (select k, sysdate() dt from " + TABLE2 + ") t2 on (k) sample by 30s")
+                    .noLeakCheck()
+                    .fails(124, "non-deterministic function cannot be used in materialized view: sysdate");
             assertNull(getMatViewDefinition("test"));
 
             // UNION
-            assertExceptionNoLeakCheck(
-                    "create materialized view test with base " + TABLE1 + " as select t1.ts, max(t2.ts) from " + TABLE1 + " t1 " +
-                            "left outer join (select 'a' k, '2020-01-01' ts union all select 'b' k, systimestamp() ts) t2 on (k) sample by 30s",
-                    161,
-                    "non-deterministic function cannot be used in materialized view: systimestamp"
-            );
+            assertQuery("create materialized view test with base " + TABLE1 + " as select t1.ts, max(t2.ts) as max from " + TABLE1 + " t1 " +
+                    "left outer join (select 'a' k, '2020-01-01' ts union all select 'b' k, systimestamp() ts) t2 on (k) sample by 30s")
+                    .noLeakCheck()
+                    .fails(168, "non-deterministic function cannot be used in materialized view: systimestamp");
             assertNull(getMatViewDefinition("test"));
 
             // ORDER BY
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (select ts, avg(v) from " + TABLE1 + " sample by 30s order by rnd_int(), ts)",
-                    87,
-                    "non-deterministic function cannot be used in materialized view: rnd_int"
-            );
+            assertQuery("create materialized view test as (select ts, avg(v) as avg from " + TABLE1 + " sample by 30s order by rnd_int(), ts)")
+                    .noLeakCheck()
+                    .fails(94, "non-deterministic function cannot be used in materialized view: rnd_int");
             assertNull(getMatViewDefinition("test"));
         });
     }
@@ -916,6 +1117,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                 {"rnd_date(1,4,5)", "rnd_date"},
                 {"rnd_double()", "rnd_double"},
                 {"rnd_double(5)", "rnd_double"},
+                {"rnd_double_array(2)", "rnd_double_array"},
                 {"rnd_float()", "rnd_float"},
                 {"rnd_float(5)", "rnd_float"},
                 {"rnd_int()", "rnd_int"},
@@ -953,23 +1155,22 @@ public class CreateMatViewTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
 
-            final String query = "select ts, avg(v) from (select ts, k, v+10 as v from " + TABLE1 + ") sample by 30s";
+            final String query = "select ts, avg(v) as avg from (select ts, k, v+10 as v from " + TABLE1 + ") sample by 30s";
             execute("create materialized view test as (" + query + ") partition by week");
 
             assertQuery0("ts\tavg\n", "test", "ts");
             assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test", query, TABLE1, 30, 's', null, null);
             assertMatViewDefinitionFile(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test", query, TABLE1, 30, 's', null, null);
 
-            assertQuery(
-                    """
+            assertQuery("select id,table_name,designatedTimestamp,partitionBy,maxUncommittedRows,o3MaxLag,walEnabled,directoryName,dedup,ttlValue,ttlUnit,table_type from tables()")
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("""
                             id\ttable_name\tdesignatedTimestamp\tpartitionBy\tmaxUncommittedRows\to3MaxLag\twalEnabled\tdirectoryName\tdedup\tttlValue\tttlUnit\ttable_type
                             1\ttable1\tts\tDAY\t1000\t300000000\ttrue\ttable1~1\tfalse\t0\tHOUR\tT
                             2\ttest\tts\tWEEK\t1000\t-1\ttrue\ttest~2\tfalse\t0\tHOUR\tM
-                            """,
-                    "select id,table_name,designatedTimestamp,partitionBy,maxUncommittedRows,o3MaxLag,walEnabled,directoryName,dedup,ttlValue,ttlUnit,table_type from tables()",
-                    false,
-                    true
-            );
+                            """);
         });
     }
 
@@ -978,7 +1179,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTable(TABLE1, true, "timestamp_ns");
 
-            final String query = "select ts, 1L::timestamp_ns as ts2, avg(v) from (select ts, k, v+10 as v from " + TABLE1 + ") sample by 30s";
+            final String query = "select ts, 1L::timestamp_ns as ts2, avg(v) as avg from (select ts, k, v+10 as v from " + TABLE1 + ") sample by 30s";
             execute("create materialized view test as (" + query + ") partition by week");
             assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test", query, TABLE1, 30, 's', null, null);
             assertMatViewDefinitionFile(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test", query, TABLE1, 30, 's', null, null);
@@ -998,7 +1199,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
 
-            final String query = "select ts, 1L::timestamp as ts2, avg(v) from (select ts, k, v+10 as v from " + TABLE1 + ") sample by 30s";
+            final String query = "select ts, 1L::timestamp as ts2, avg(v) as avg from (select ts, k, v+10 as v from " + TABLE1 + ") sample by 30s";
             execute("create materialized view test as (" + query + ") partition by week");
             assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test", query, TABLE1, 30, 's', null, null);
             assertMatViewDefinitionFile(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test", query, TABLE1, 30, 's', null, null);
@@ -1011,16 +1212,15 @@ public class CreateMatViewTest extends AbstractCairoTest {
                 assertEquals(0, metadata.getTtlHoursOrMonths());
             }
 
-            assertQuery(
-                    """
+            assertQuery("select id,table_name,designatedTimestamp,partitionBy,maxUncommittedRows,o3MaxLag,walEnabled,directoryName,dedup,ttlValue,ttlUnit,table_type from tables()")
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("""
                             id\ttable_name\tdesignatedTimestamp\tpartitionBy\tmaxUncommittedRows\to3MaxLag\twalEnabled\tdirectoryName\tdedup\tttlValue\tttlUnit\ttable_type
                             1\ttable1\tts\tDAY\t1000\t300000000\ttrue\ttable1~1\tfalse\t0\tHOUR\tT
                             2\ttest\tts\tWEEK\t1000\t-1\ttrue\ttest~2\tfalse\t0\tHOUR\tM
-                            """,
-                    "select id,table_name,designatedTimestamp,partitionBy,maxUncommittedRows,o3MaxLag,walEnabled,directoryName,dedup,ttlValue,ttlUnit,table_type from tables()",
-                    false,
-                    true
-            );
+                            """);
         });
     }
 
@@ -1028,12 +1228,132 @@ public class CreateMatViewTest extends AbstractCairoTest {
     public void testCreateMatViewNonWalBaseTable() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1, false, "timestamp");
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (select ts, avg(v) from " + TABLE1 + " sample by 30s) partition by day",
-                    57,
-                    "base table has to be WAL enabled"
-            );
+            assertQuery("create materialized view test as (select ts, avg(v) as avg from " + TABLE1 + " sample by 30s) partition by day")
+                    .noLeakCheck()
+                    .fails(64, "base table has to be WAL enabled");
             assertNull(getMatViewDefinition("test"));
+        });
+    }
+
+    @Test
+    public void testCreateMatViewPassthroughPreservesTimestamp() throws Exception {
+        assertPassthroughTimestampAccepted("SELECT * FROM base", "ts", false, "TIMESTAMP");
+        assertPassthroughTimestampAccepted("SELECT b.ts, v * 2 AS v FROM base b WHERE v > 0", "ts", true, "TIMESTAMP");
+        assertPassthroughTimestampAccepted("SELECT ts AS event_ts, v FROM base", "event_ts", false, "TIMESTAMP");
+        assertPassthroughTimestampAccepted("SELECT ts AS \"in\", v FROM base", "\"in\"", true, "TIMESTAMP");
+        assertPassthroughTimestampAccepted(
+                "SELECT x AS event_ts, v FROM (SELECT ts AS x, v FROM base)", "event_ts", true, "TIMESTAMP"
+        );
+        assertPassthroughTimestampAccepted(
+                "SELECT other AS ts, ts AS event_ts, v FROM base", "event_ts", true, "TIMESTAMP"
+        );
+        assertPassthroughTimestampAccepted(
+                "SELECT ts, dateadd('d', 1, ts) AS shifted, v FROM base", "ts", false, "TIMESTAMP"
+        );
+    }
+
+    @Test
+    public void testCreateMatViewPassthroughPreservesTimestampNanos() throws Exception {
+        assertPassthroughTimestampAccepted("SELECT ts AS event_ts, v FROM base", "event_ts", true, "TIMESTAMP_NS");
+    }
+
+    @Test
+    public void testCreateMatViewPassthroughRejectsConstantTimestamp() throws Exception {
+        assertPassthroughTimestampRejected("SELECT '2026-01-01'::TIMESTAMP AS ts, v FROM base", "TIMESTAMP");
+    }
+
+    @Test
+    public void testCreateMatViewPassthroughRejectsImplicitTransformedTimestamp() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String sql = "CREATE MATERIALIZED VIEW shifted AS ("
+                    + "SELECT ts, v FROM (SELECT dateadd('d', 1, ts) AS ts, v FROM base) TIMESTAMP(ts)) PARTITION BY DAY";
+            assertQuery(sql).noLeakCheck().fails(
+                    sql.indexOf("SELECT ts") + "SELECT ".length(),
+                    "passthrough materialized view timestamp must reference the base table designated timestamp without transformation"
+            );
+            assertNull(engine.getTableTokenIfExists("shifted"));
+        });
+    }
+
+    @Test
+    public void testCreateMatViewPassthroughRejectsNonDesignatedTimestamp() throws Exception {
+        assertPassthroughTimestampRejected("SELECT other AS ts, v FROM base", "TIMESTAMP");
+        assertPassthroughTimestampRejected("SELECT other AS ts, v FROM base", "TIMESTAMP_NS");
+        assertPassthroughTimestampRejected("SELECT ts AS other, other AS ts, v FROM base", "TIMESTAMP");
+    }
+
+    @Test
+    public void testCreateMatViewPassthroughRejectsNullTimestamp() throws Exception {
+        assertPassthroughTimestampRejected("SELECT null::TIMESTAMP AS ts, v FROM base", "TIMESTAMP");
+    }
+
+    @Test
+    public void testCreateMatViewPassthroughRejectsTimestampCast() throws Exception {
+        assertPassthroughTimestampRejected("SELECT ts::TIMESTAMP_NS AS ts, v FROM base", "TIMESTAMP");
+        assertPassthroughTimestampRejected("SELECT ts::TIMESTAMP AS ts, v FROM base", "TIMESTAMP_NS");
+    }
+
+    @Test
+    public void testCreateMatViewPassthroughRejectsTransformedTimestamp() throws Exception {
+        assertPassthroughTimestampRejected("SELECT dateadd('d', 1, ts) AS ts, v FROM base", "TIMESTAMP");
+        assertPassthroughTimestampRejected("SELECT dateadd('d', -1, ts) AS ts, v FROM base", "TIMESTAMP");
+        assertPassthroughTimestampRejected("SELECT dateadd('d', 1, ts) AS ts, v FROM base", "TIMESTAMP_NS");
+    }
+
+    @Test
+    public void testCreateMatViewPassthroughRejectsTransformedTimestampNested() throws Exception {
+        assertPassthroughTimestampRejected(
+                "SELECT x AS ts, v FROM (SELECT dateadd('d', 1, ts) AS x, v FROM base)", "TIMESTAMP"
+        );
+        assertPassthroughTimestampRejected(
+                "WITH shifted AS (SELECT dateadd('d', 1, ts) AS ts, v FROM base) SELECT * FROM shifted", "TIMESTAMP"
+        );
+    }
+
+    @Test
+    public void testCreateMatViewRejectsTimestampNotBucketingBaseTimestamp() throws Exception {
+        // Refresh recomputes the base table's intervals of its designated timestamp, so CREATE refuses a view whose
+        // SAMPLE BY or timestamp_floor() buckets another column or a shifted timestamp (questdb/questdb#6052): such a
+        // view would miss rows while it reports valid. The error points at the query's timestamp column, at the
+        // wildcard that carries it, or at TIMESTAMP(...) after the query when the statement names the timestamp there,
+        // and no view is left behind. The same SQL over the designated timestamp creates the view.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE y (x1 INT, s SYMBOL, ts1 TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts1) PARTITION BY DAY WAL");
+            final String[][] refused = {
+                    // the example of questdb/questdb#6052
+                    {"create materialized view y_view as (select ts2, sum(x1) as sum_x1 from y timestamp(ts2) sample by 2s)", "ts2,"},
+                    {"CREATE MATERIALIZED VIEW y_view AS (SELECT ts2 AS ts1, s, sum(x1) AS sum_x1 FROM y TIMESTAMP(ts2) SAMPLE BY 1h ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin') PARTITION BY DAY", "ts2 AS ts1"},
+                    {"CREATE MATERIALIZED VIEW y_view AS (SELECT timestamp_floor('1h', ts2) AS ts, s, sum(x1) AS sum_x1 FROM y TIMESTAMP(ts2) ORDER BY ts) PARTITION BY DAY", "timestamp_floor"},
+                    {"CREATE MATERIALIZED VIEW y_view AS (SELECT ts, s, sum(x1) AS sum_x1 FROM (SELECT dateadd('m', 5, ts1) AS ts, s, x1 FROM y) TIMESTAMP(ts) SAMPLE BY 1h) PARTITION BY DAY", "ts, s, sum"},
+                    {"CREATE MATERIALIZED VIEW y_view AS (SELECT * FROM (SELECT ts2, s, sum(x1) AS sum_x1 FROM y TIMESTAMP(ts2) SAMPLE BY 1h)) PARTITION BY DAY", "*"},
+                    {"CREATE MATERIALIZED VIEW y_view AS (SELECT ts2 AS ts, s, sum(x1) AS sum_x1 FROM y TIMESTAMP(ts2) SAMPLE BY 1h) TIMESTAMP(ts) PARTITION BY DAY", "ts) PARTITION"}
+            };
+            for (String[] shape : refused) {
+                final String sql = shape[0];
+                Assert.assertEquals("the token must be unique", sql.indexOf(shape[1]), sql.lastIndexOf(shape[1]));
+                assertQuery(sql).noLeakCheck().fails(
+                        sql.indexOf(shape[1]),
+                        "aggregating materialized view timestamp must bucket the base table designated timestamp without transformation"
+                );
+                assertNull(engine.getTableTokenIfExists("y_view"));
+                assertNull(getMatViewDefinition("y_view"));
+            }
+
+            execute("CREATE MATERIALIZED VIEW y_view AS (SELECT ts1, sum(x1) AS sum_x1 FROM y SAMPLE BY 2s) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO y VALUES
+                    (1, 'a', '2024-01-01T00:00:00.500000Z', '2024-01-01T00:00:03.000000Z'),
+                    (2, 'a', '2024-01-01T00:00:01.500000Z', '2024-01-01T00:00:01.000000Z'),
+                    (4, 'b', '2024-01-01T00:00:02.100000Z', '2024-01-01T00:00:00.000000Z')
+                    """);
+            drainQueues();
+            // bucketed by ts1; buckets of ts2 would hold 6 at 00:00 and 1 at 00:02
+            assertQuery("y_view").timestamp("ts1").expectSize().noLeakCheck().returns("""
+                    ts1\tsum_x1
+                    2024-01-01T00:00:00.000000Z\t3
+                    2024-01-01T00:00:02.000000Z\t4
+                    """);
         });
     }
 
@@ -1042,7 +1362,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
 
-            final String query = "select ts, avg(v) from " + TABLE1 + " sample by 30s";
+            final String query = "select ts, avg(v) as avg from " + TABLE1 + " sample by 30s";
             execute("create materialized view test as (" + query + ") partition by day");
 
             assertQuery0("ts\tavg\n", "test", "ts");
@@ -1056,7 +1376,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTable(TABLE3);
 
-            final String query = "select ts, 1L::timestamp as ts2, avg(v) from " + TABLE3 + " sample by 30s";
+            final String query = "select ts, 1L::timestamp as ts2, avg(v) as avg from " + TABLE3 + " sample by 30s";
             execute("create materialized view test_view as (" + query + ") partition by day");
 
             assertQuery0("ts\tts2\tavg\n", "test_view", "ts");
@@ -1069,12 +1389,10 @@ public class CreateMatViewTest extends AbstractCairoTest {
     public void testCreateMatViewSampleByAlignToFirstObservation() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
-            final String query = "select ts, avg(v) from " + TABLE1 + " sample by 1d align to first observation";
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (" + query + ") partition by day",
-                    77,
-                    "ALIGN TO FIRST OBSERVATION on base table is not supported for materialized views: " + TABLE1
-            );
+            final String query = "select ts, avg(v) as avg from " + TABLE1 + " sample by 1d align to first observation";
+            assertQuery("create materialized view test as (" + query + ") partition by day")
+                    .noLeakCheck()
+                    .fails(84, "ALIGN TO FIRST OBSERVATION on base table is not supported for materialized views: " + TABLE1);
         });
     }
 
@@ -1084,26 +1402,22 @@ public class CreateMatViewTest extends AbstractCairoTest {
             createTable(TABLE1);
             createTable(TABLE2);
 
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (" +
-                            "  select ts, avg(v) from " + TABLE1 + " where ts in '2024' sample by 1d fill(null)" +
-                            ") partition by day",
-                    103,
-                    "FILL on base table is not supported for materialized views: " + TABLE1
-            );
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (" +
-                            "  with b as (" +
-                            "    select ts, avg(v) from " + TABLE1 + " sample by 1d fill(null)" +
-                            "  )" +
-                            "  select a.ts, avg(a.v)" +
-                            "  from " + TABLE1 + " a " +
-                            "  left outer join b on a.ts = b.ts" +
-                            "  sample by 1d" +
-                            ") partition by day",
-                    99,
-                    "FILL on base table is not supported for materialized views: " + TABLE1
-            );
+            assertQuery("create materialized view test as (" +
+                    "  select ts, avg(v) as avg from " + TABLE1 + " where ts in '2024' sample by 1d fill(null)" +
+                    ") partition by day")
+                    .noLeakCheck()
+                    .fails(110, "FILL on base table is not supported for materialized views: " + TABLE1);
+            assertQuery("create materialized view test as (" +
+                    "  with b as (" +
+                    "    select ts, avg(v) as avg from " + TABLE1 + " sample by 1d fill(null)" +
+                    "  )" +
+                    "  select a.ts, avg(a.v) as avg" +
+                    "  from " + TABLE1 + " a " +
+                    "  left outer join b on a.ts = b.ts" +
+                    "  sample by 1d" +
+                    ") partition by day")
+                    .noLeakCheck()
+                    .fails(106, "FILL on base table is not supported for materialized views: " + TABLE1);
         });
     }
 
@@ -1111,32 +1425,26 @@ public class CreateMatViewTest extends AbstractCairoTest {
     public void testCreateMatViewSampleByFromTo() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE2);
-            final String from = "select ts, avg(v) from " + TABLE2 + " where ts in '2024' sample by 1d from '2024-03-01'";
-            final String to = "select ts, avg(v) from " + TABLE2 + " where ts in '2024' sample by 1d to '2024-06-30'";
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (" + from + ") partition by day",
-                    101,
-                    "FROM-TO on base table is not supported for materialized views: " + TABLE2
-            );
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (" + to + ") partition by day",
-                    99,
-                    "FROM-TO on base table is not supported for materialized views: " + TABLE2
-            );
+            final String from = "select ts, avg(v) as avg from " + TABLE2 + " where ts in '2024' sample by 1d from '2024-03-01'";
+            final String to = "select ts, avg(v) as avg from " + TABLE2 + " where ts in '2024' sample by 1d to '2024-06-30'";
+            assertQuery("create materialized view test as (" + from + ") partition by day")
+                    .noLeakCheck()
+                    .fails(108, "FROM-TO on base table is not supported for materialized views: " + TABLE2);
+            assertQuery("create materialized view test as (" + to + ") partition by day")
+                    .noLeakCheck()
+                    .fails(106, "FROM-TO on base table is not supported for materialized views: " + TABLE2);
 
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (" +
-                            "  with b as (" +
-                            "    select ts, avg(v) from " + TABLE2 + " sample by 1d from '2024-03-01' to '2024-06-30'" +
-                            "  )" +
-                            "  select a.ts, avg(a.v)" +
-                            "  from " + TABLE2 + " a " +
-                            "  left outer join b on a.ts = b.ts" +
-                            "  sample by 1d" +
-                            ") partition by day",
-                    99,
-                    "FROM-TO on base table is not supported for materialized views: " + TABLE2
-            );
+            assertQuery("create materialized view test as (" +
+                    "  with b as (" +
+                    "    select ts, avg(v) as avg from " + TABLE2 + " sample by 1d from '2024-03-01' to '2024-06-30'" +
+                    "  )" +
+                    "  select a.ts, avg(a.v) as avg" +
+                    "  from " + TABLE2 + " a " +
+                    "  left outer join b on a.ts = b.ts" +
+                    "  sample by 1d" +
+                    ") partition by day")
+                    .noLeakCheck()
+                    .fails(106, "FROM-TO on base table is not supported for materialized views: " + TABLE2);
         });
     }
 
@@ -1144,12 +1452,10 @@ public class CreateMatViewTest extends AbstractCairoTest {
     public void testCreateMatViewSampleByNestedFill() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE2);
-            final String fill = "with t as ( select ts, avg(v) from " + TABLE2 + " sample by 1d fill(null)) select ts, avg(v) from t sample by 1d";
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (" + fill + ") partition by day",
-                    94,
-                    "FILL on base table is not supported for materialized views: " + TABLE2
-            );
+            final String fill = "with t as ( select ts, avg(v) as avg from " + TABLE2 + " sample by 1d fill(null)) select ts, avg(v) as avg from t sample by 1d";
+            assertQuery("create materialized view test as (" + fill + ") partition by day")
+                    .noLeakCheck()
+                    .fails(101, "FILL on base table is not supported for materialized views: " + TABLE2);
         });
     }
 
@@ -1157,18 +1463,14 @@ public class CreateMatViewTest extends AbstractCairoTest {
     public void testCreateMatViewSampleByNestedFromTo() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE2);
-            final String from = "with t as (select ts, avg(v) from " + TABLE2 + " sample by 1d from '2024-03-01') select ts, avg(v) from t sample by 1d";
-            final String to = "with t as (select ts, avg(v) from " + TABLE2 + " sample by 1d to '2024-06-30') select ts, avg(v) from t sample by 1d";
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (" + from + ") partition by day",
-                    93,
-                    "FROM-TO on base table is not supported for materialized views: " + TABLE2
-            );
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (" + to + ") partition by day",
-                    91,
-                    "FROM-TO on base table is not supported for materialized views: " + TABLE2
-            );
+            final String from = "with t as (select ts, avg(v) as avg from " + TABLE2 + " sample by 1d from '2024-03-01') select ts, avg(v) as avg from t sample by 1d";
+            final String to = "with t as (select ts, avg(v) as avg from " + TABLE2 + " sample by 1d to '2024-06-30') select ts, avg(v) as avg from t sample by 1d";
+            assertQuery("create materialized view test as (" + from + ") partition by day")
+                    .noLeakCheck()
+                    .fails(100, "FROM-TO on base table is not supported for materialized views: " + TABLE2);
+            assertQuery("create materialized view test as (" + to + ") partition by day")
+                    .noLeakCheck()
+                    .fails(98, "FROM-TO on base table is not supported for materialized views: " + TABLE2);
         });
     }
 
@@ -1178,7 +1480,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
             createTable(TABLE1);
 
             final String tz = "Europe/Berlin";
-            final String query = "select ts, avg(v) from " + TABLE1 + " where ts in '2024' sample by 1d align to calendar time zone '" + tz + "'";
+            final String query = "select ts, avg(v) as avg from " + TABLE1 + " where ts in '2024' sample by 1d align to calendar time zone '" + tz + "'";
             execute("create materialized view test as (" + query + ") partition by day");
 
             assertQuery0("ts\tavg\n", "test", "ts");
@@ -1193,7 +1495,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
             createTable(TABLE1);
 
             final String tz = "GMT+02:00";
-            final String query = "select ts, avg(v) from " + TABLE1 + " where ts in '2024' sample by 1d align to calendar time zone '" + tz + "'";
+            final String query = "select ts, avg(v) as avg from " + TABLE1 + " where ts in '2024' sample by 1d align to calendar time zone '" + tz + "'";
             execute("create materialized view test as (" + query + ") partition by day");
 
             assertQuery0("ts\tavg\n", "test", "ts");
@@ -1209,7 +1511,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
 
             final String tz = "Europe/Berlin";
             final String offset = "00:45";
-            final String query = "select ts, avg(v) from " + TABLE1 + " where ts in '2024' sample by 1d align to calendar time zone '" + tz + "' with offset '" + offset + "'";
+            final String query = "select ts, avg(v) as avg from " + TABLE1 + " where ts in '2024' sample by 1d align to calendar time zone '" + tz + "' with offset '" + offset + "'";
             execute("create materialized view test as (" + query + ") partition by day");
 
             assertQuery0("ts\tavg\n", "test", "ts");
@@ -1224,7 +1526,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
             createTable(TABLE1);
 
             final String offset = "00:45";
-            final String query = "select ts, avg(v) from " + TABLE1 + " where ts in '2024' sample by 1d align to calendar with offset '" + offset + "'";
+            final String query = "select ts, avg(v) as avg from " + TABLE1 + " where ts in '2024' sample by 1d align to calendar with offset '" + offset + "'";
             execute("create materialized view test as (" + query + ") partition by day");
 
             assertQuery0("ts\tavg\n", "test", "ts");
@@ -1251,6 +1553,88 @@ public class CreateMatViewTest extends AbstractCairoTest {
                 assertFalse(metadata.isDedupKey(1));
                 assertFalse(metadata.isDedupKey(2));
                 assertEquals(3 * 7 * 24, metadata.getTtlHoursOrMonths());
+            }
+        });
+    }
+
+    @Test
+    public void testCreateMatViewSubsample() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            // The query carries the sampling interval a materialized view requires, so the SUBSAMPLE
+            // clause is the only thing the validator can refuse. Value-inspecting methods name the
+            // completed projection's alias: the base column is not visible above the aggregation.
+            final ObjList<String> methods = new ObjList<>(
+                    "uniform(2)",
+                    "cadence(2)",
+                    "cadence(2, 7)",
+                    "lttb(av, 2)",
+                    "lttb(av, 2, '2h')",
+                    "m4(av, 2)",
+                    "minmax(av, 2)",
+                    "sdt(av, 0.5)"
+            );
+            for (int methodIndex = 0; methodIndex < methods.size(); methodIndex++) {
+                final String method = methods.getQuick(methodIndex);
+                assertQuery("create materialized view test as (select ts, avg(v) av from " + TABLE1 + " sample by 1h subsample " + method + ") partition by day")
+                        .noLeakCheck()
+                        .fails(80, "SUBSAMPLE on base table is not supported for materialized views: " + TABLE1);
+            }
+            // SUBSAMPLE one level above the base-table aggregation: sub-query, CTE, and inside the sub-query
+            assertQuery("create materialized view test as (select ts, av from (select ts, avg(v) av from " + TABLE1 + " sample by 1h) subsample uniform(2)) partition by day")
+                    .noLeakCheck()
+                    .fails(101, "SUBSAMPLE on base table is not supported for materialized views: " + TABLE1);
+            assertQuery("create materialized view test as (with d as (select ts, avg(v) av from " + TABLE1 + " sample by 1h) select ts, av from d subsample uniform(2)) partition by day")
+                    .noLeakCheck()
+                    .fails(113, "SUBSAMPLE on base table is not supported for materialized views: " + TABLE1);
+            assertQuery("create materialized view test as (select ts, av from (select ts, avg(v) av from " + TABLE1 + " sample by 1h subsample uniform(2))) partition by day")
+                    .noLeakCheck()
+                    .fails(100, "SUBSAMPLE on base table is not supported for materialized views: " + TABLE1);
+        });
+    }
+
+    @Test
+    public void testCreateMatViewTimestampOfJoinedBaseTable() throws Exception {
+        // A view may read its base table on either side of a join, also as the last of three tables, and the timestamp
+        // rule follows the view's timestamp to the base table under its alias. A timestamp of another table of the join
+        // is refused.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE plants (ts TIMESTAMP, sym SYMBOL, weight DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE regions (sym SYMBOL, region SYMBOL)");
+            execute("INSERT INTO plants VALUES ('2023-01-01T00:00:00.000000Z', 'a', 1.0)");
+            execute("INSERT INTO regions VALUES ('a', 'eu')");
+            final String head = "CREATE MATERIALIZED VIEW mv2 WITH BASE trades AS (";
+            final String otherTimestamp = "SELECT timestamp_floor('1h', p.ts) AS ts, sum(t.price) AS price FROM plants p RIGHT JOIN trades t ON (sym) ORDER BY ts";
+            assertQuery(head + otherTimestamp + ") PARTITION BY DAY").noLeakCheck().fails(
+                    head.length() + otherTimestamp.indexOf("timestamp_floor"),
+                    "aggregating materialized view timestamp must bucket the base table designated timestamp without transformation"
+            );
+            assertNull(engine.getTableTokenIfExists("mv2"));
+
+            execute("CREATE MATERIALIZED VIEW mv WITH BASE trades AS (SELECT timestamp_floor('1h', t.ts) AS ts, sum(t.price) AS price FROM plants p RIGHT JOIN trades t ON (sym) ORDER BY ts) PARTITION BY DAY");
+            execute("CREATE MATERIALIZED VIEW mv3 WITH BASE trades AS (SELECT timestamp_floor('1h', t.ts) AS ts, sum(t.price) AS price "
+                    + "FROM plants p JOIN regions r ON (sym) RIGHT JOIN trades t ON (sym) ORDER BY ts) PARTITION BY DAY");
+            execute("INSERT INTO trades VALUES ('2024-01-01T00:10:00.000000Z', 'a', 1.0), ('2024-01-01T00:20:00.000000Z', 'b', 2.0), ('2024-01-01T01:10:00.000000Z', 'a', 4.0)");
+            drainQueues();
+            // RIGHT JOIN keeps every trade
+            final String expected = """
+                    ts\tprice
+                    2024-01-01T00:00:00.000000Z\t3.0
+                    2024-01-01T01:00:00.000000Z\t4.0
+                    """;
+            assertQuery("mv").timestamp("ts").expectSize().noLeakCheck().returns(expected);
+            assertQuery("mv3").timestamp("ts").expectSize().noLeakCheck().returns(expected);
+
+            // the base under a quoted alias, as a subquery, and under its own name
+            final String[] accepted = {
+                    "SELECT timestamp_floor('1h', \"my t\".ts) AS ts, sum(\"my t\".price) AS price FROM plants p RIGHT JOIN trades \"my t\" ON (sym) ORDER BY ts",
+                    "SELECT timestamp_floor('1h', t.ts) AS ts, sum(t.price) AS price FROM (SELECT * FROM plants) p RIGHT JOIN (SELECT * FROM trades WHERE price > 0) t ON (sym) ORDER BY ts",
+                    "SELECT trades.ts, trades.sym, sum(plants.weight) AS weight FROM trades JOIN plants ON (sym) SAMPLE BY 1h"
+            };
+            for (String query : accepted) {
+                execute(head + query + ") PARTITION BY DAY");
+                execute("DROP MATERIALIZED VIEW mv2");
             }
         });
     }
@@ -1298,28 +1682,113 @@ public class CreateMatViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateMatViewWindowFunctionInSampleBySubquery() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            // SAMPLE BY over a subquery that computes a window function on the base table.
+            // Incremental refresh runs the subquery over the refreshed time range only, so the
+            // window would see a subset of the rows. The error points at the window function
+            // inside the subquery, so each case names the window function's text and the expected
+            // position is where that text starts.
+            final String[][] cases = {
+                    // Window function nested in an expression.
+                    {
+                            """
+                            CREATE MATERIALIZED VIEW test AS (
+                                SELECT ts, sum(rn) AS rn_sum
+                                FROM (SELECT ts, row_number() OVER (ORDER BY ts) + 1 AS rn FROM table1)
+                                SAMPLE BY 1h
+                            ) PARTITION BY DAY
+                            """,
+                            "row_number() OVER"
+                    },
+                    // Bare window function.
+                    {
+                            """
+                            CREATE MATERIALIZED VIEW test AS (
+                                SELECT ts, sum(rn) AS rn_sum
+                                FROM (SELECT ts, row_number() OVER (ORDER BY ts) AS rn FROM table1)
+                                SAMPLE BY 1h
+                            ) PARTITION BY DAY
+                            """,
+                            "row_number() OVER"
+                    },
+                    // Window function with PARTITION BY.
+                    {
+                            """
+                            CREATE MATERIALIZED VIEW test AS (
+                                SELECT ts, k, max(v_max) AS v_max
+                                FROM (SELECT ts, k, max(v) OVER (PARTITION BY k ORDER BY ts) AS v_max FROM table1)
+                                SAMPLE BY 1h
+                            ) PARTITION BY DAY
+                            """,
+                            "max(v) OVER"
+                    }
+            };
+            for (String[] c : cases) {
+                final String sql = c[0];
+                final int windowFunctionPosition = sql.indexOf(c[1]);
+                Assert.assertTrue(c[1], windowFunctionPosition > 0 && windowFunctionPosition == sql.lastIndexOf(c[1]));
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .fails(windowFunctionPosition, "window function on base table is not supported for materialized views: " + TABLE1);
+                assertNull(getMatViewDefinition("test"));
+            }
+        });
+    }
+
+    @Test
+    public void testCreateMatViewWindowFunctionNestedInExpression() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            // Window function whose AST root is an arithmetic operator ('+'), so the top-level
+            // QueryColumn is a plain column, not a WindowExpression. The error points at the
+            // nested window function, not the operator.
+            assertQuery("create materialized view test as (" +
+                    "select ts, row_number() over (order by ts) + 1 as rn from " + TABLE1 +
+                    ") partition by day")
+                    .noLeakCheck()
+                    .fails(45, "window function on base table is not supported for materialized views: " + TABLE1);
+            // Window function nested under a cast.
+            assertQuery("create materialized view test as (" +
+                    "select ts, (row_number() over (order by ts))::long as rn from " + TABLE1 +
+                    ") partition by day")
+                    .noLeakCheck()
+                    .fails(46, "window function on base table is not supported for materialized views: " + TABLE1);
+            // Window function as a single-argument function operand (stored in rhs).
+            assertQuery("create materialized view test as (" +
+                    "select ts, abs(row_number() over (order by ts)) as rn from " + TABLE1 +
+                    ") partition by day")
+                    .noLeakCheck()
+                    .fails(49, "window function on base table is not supported for materialized views: " + TABLE1);
+            // Window function inside a CASE expression (stored in the args list).
+            assertQuery("create materialized view test as (" +
+                    "select ts, case when v > 0 then row_number() over (order by ts) else 0 end as rn from " + TABLE1 +
+                    ") partition by day")
+                    .noLeakCheck()
+                    .fails(66, "window function on base table is not supported for materialized views: " + TABLE1);
+        });
+    }
+
+    @Test
     public void testCreateMatViewWindowFunctions() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
             final String query = "select ts, max(v) over (order by ts) as v_max from " + TABLE1 + " sample by 30s";
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (" + query + ") partition by week",
-                    45,
-                    "window function on base table is not supported for materialized views: " + TABLE1
-            );
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (" +
-                            "  with b as (" +
-                            "    select ts, avg(v) over (order by ts) as v_max from " + TABLE1 + " sample by 30s" +
-                            "  )" +
-                            "  select a.ts, avg(a.v)" +
-                            "  from " + TABLE1 + " a " +
-                            "  left outer join b on a.ts = b.ts" +
-                            "  sample by 1d" +
-                            ") partition by day",
-                    62,
-                    "window function on base table is not supported for materialized views: " + TABLE1
-            );
+            assertQuery("create materialized view test as (" + query + ") partition by week")
+                    .noLeakCheck()
+                    .fails(45, "window function on base table is not supported for materialized views: " + TABLE1);
+            assertQuery("create materialized view test as (" +
+                    "  with b as (" +
+                    "    select ts, avg(v) over (order by ts) as v_max from " + TABLE1 + " sample by 30s" +
+                    "  )" +
+                    "  select a.ts, avg(a.v) as avg" +
+                    "  from " + TABLE1 + " a " +
+                    "  left outer join b on a.ts = b.ts" +
+                    "  sample by 1d" +
+                    ") partition by day")
+                    .noLeakCheck()
+                    .fails(62, "window function on base table is not supported for materialized views: " + TABLE1);
         });
     }
 
@@ -1329,7 +1798,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
             createTable(TABLE1);
             createTable(TABLE2);
 
-            final String query = "select t1.ts, avg(t1.v) from " + TABLE1 + " as t1 join " + TABLE2 + " as t2 on v sample by 60s";
+            final String query = "select t1.ts, avg(t1.v) as avg from " + TABLE1 + " as t1 join " + TABLE2 + " as t2 on v sample by 60s";
             execute("create materialized view test with base " + TABLE1 + " as (" + query + ") partition by day");
 
             assertQuery0("ts\tavg\n", "test", "ts");
@@ -1344,39 +1813,61 @@ public class CreateMatViewTest extends AbstractCairoTest {
             createTable(TABLE1);
             createTable(TABLE2);
 
-            assertExceptionNoLeakCheck(
-                    "create materialized view " + TABLE2 + " as (select ts, avg(v) from " + TABLE1 + " sample by 30s) partition by day",
-                    25,
-                    "table or view with the requested name already exists"
-            );
+            assertQuery("create materialized view " + TABLE2 + " as (select ts, avg(v) as avg from " + TABLE1 + " sample by 30s) partition by day")
+                    .noLeakCheck()
+                    .fails(25, "table or view with the requested name already exists");
 
-            assertExceptionNoLeakCheck(
-                    "create materialized view if not exists " + TABLE2 + " as (select ts, avg(v) from " + TABLE1 + " sample by 30s) partition by day",
-                    39,
-                    "table or view with the requested name already exists"
-            );
+            assertQuery("create materialized view if not exists " + TABLE2 + " as (select ts, avg(v) as avg from " + TABLE1 + " sample by 30s) partition by day")
+                    .noLeakCheck()
+                    .fails(39, "table or view with the requested name already exists");
 
-            final String query = "select ts, avg(v) from " + TABLE2 + " sample by 4h";
+            final String query = "select ts, avg(v) as avg from " + TABLE2 + " sample by 4h";
             execute("create materialized view test as (" + query + ") partition by day");
 
             // without IF NOT EXISTS
             // assertMatViewDefinition() fails with "definition is null" when this assertException is called!
-            assertExceptionNoLeakCheck(
-                    "create materialized view test as (select ts, avg(v) from " + TABLE1 + " sample by 30s) partition by day",
-                    25,
-                    "view already exists"
-            );
+            assertQuery("create materialized view test as (select ts, avg(v) as avg from " + TABLE1 + " sample by 30s) partition by day")
+                    .noLeakCheck()
+                    .fails(25, "view already exists");
 
             // with IF NOT EXISTS
-            execute("create materialized view if not exists test as (select ts, avg(v) from " + TABLE1 + " sample by 30s) partition by day");
+            execute("create materialized view if not exists test as (select ts, avg(v) as avg from " + TABLE1 + " sample by 30s) partition by day");
             assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test", query, TABLE2, 4, 'h', null, null);
             assertMatViewDefinitionFile(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test", query, TABLE2, 4, 'h', null, null);
 
-            assertExceptionNoLeakCheck(
-                    "create table test(ts timestamp, col varchar) timestamp(ts) partition by day wal",
-                    13,
-                    "materialized view with the requested name already exists"
-            );
+            assertQuery("create table test(ts timestamp, col varchar) timestamp(ts) partition by day wal")
+                    .noLeakCheck()
+                    .fails(13, "materialized view with the requested name already exists");
+        });
+    }
+
+    @Test
+    public void testCreateMatViewWithExistingTableNameTakenAfterItsCheck() throws Exception {
+        // IF NOT EXISTS found the name free, and another session took it before the view was made: a materialized
+        // view satisfies IF NOT EXISTS, while a table fails the CREATE, and either stays as it is
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            final String create = "create materialized view if not exists test as (select ts, avg(v) as avg from " + TABLE1 + " sample by 30s) partition by day";
+            try (SqlExecutionContext staleContext = newContextMissing("test")) {
+                execute("create table test (ts timestamp, x int) timestamp(ts) partition by day wal");
+                final TableToken tableToken = engine.verifyTableName("test");
+                try {
+                    execute(create, staleContext);
+                    Assert.fail("expected to fail: " + create);
+                } catch (SqlException e) {
+                    Assert.assertEquals(39, e.getPosition());
+                    TestUtils.assertEquals("table or view with the requested name already exists", e.getFlyweightMessage());
+                }
+                Assert.assertEquals(tableToken, engine.verifyTableName("test"));
+                Assert.assertNull(engine.getDependentViewGraph().getViewDefinition(tableToken));
+                execute("drop table test");
+
+                final String query = "select ts, avg(v) as avg from " + TABLE1 + " sample by 4h";
+                execute("create materialized view test as (" + query + ") partition by day");
+                execute(create, staleContext);
+                assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test", query, TABLE1, 4, 'h', null, null);
+                assertMatViewDefinitionFile(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, "test", query, TABLE1, 4, 'h', null, null);
+            }
         });
     }
 
@@ -1385,7 +1876,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
 
-            final String query = "select ts, k, avg(v) from " + TABLE1 + " sample by 30s";
+            final String query = "select ts, k, avg(v) as avg from " + TABLE1 + " sample by 30s";
             execute("create materialized view test as (" + query + "), index (k) partition by day");
 
             assertQuery0("ts\tk\tavg\n", "test", "ts");
@@ -1407,13 +1898,240 @@ public class CreateMatViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateMatViewWithIndexInheritedAliasCollisionDoesNotLoseIndex() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE src (
+                        k SYMBOL CAPACITY 2048 INDEX TYPE POSTING INCLUDE (payload),
+                        s LONG,
+                        payload VARCHAR,
+                        ts TIMESTAMP
+                    ) TIMESTAMP(ts) PARTITION BY DAY WAL
+                    """);
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT s AS k, k AS k2, payload AS p, ts FROM src)");
+            execute("""
+                    INSERT INTO src VALUES
+                        ('A', 10, 'first', '2026-01-01T00:00:00.000000Z'),
+                        (null, 20, 'null-key', '2026-01-02T00:00:00.000000Z')
+                    """);
+            drainWalAndMatViewQueues();
+
+            // Exercise an out-of-order incremental refresh, then verify the same index after a full rebuild.
+            execute("INSERT INTO src VALUES ('B', 30, 'backfill', '2026-01-01T12:00:00.000000Z')");
+            drainWalAndMatViewQueues();
+
+            for (int pass = 0; pass < 2; pass++) {
+                try (TableMetadata metadata = engine.getTableMetadata(engine.verifyTableName("mv"))) {
+                    final int k2 = metadata.getColumnIndex("k2");
+                    assertTrue(metadata.isColumnIndexed(k2));
+                    assertEquals(IndexType.POSTING, metadata.getIndexType(k2));
+                    final IntList coveringColumnIndices = metadata.getColumnMetadata(k2).getCoveringColumnIndices();
+                    assertNotNull(coveringColumnIndices);
+                    assertEquals(2, coveringColumnIndices.size());
+                    assertEquals(metadata.getColumnIndex("p"), coveringColumnIndices.getQuick(0));
+                    assertEquals(metadata.getColumnIndex("ts"), coveringColumnIndices.getQuick(1));
+                }
+                assertQuery("SELECT k2, p, ts FROM mv WHERE k2 = 'B'")
+                        .withPlanContaining("CoveringIndex on: k2")
+                        .timestamp("ts")
+                        .expectSize()
+                        .noRandomAccess()
+                        .noLeakCheck()
+                        .returns("""
+                                k2\tp\tts
+                                B\tbackfill\t2026-01-01T12:00:00.000000Z
+                                """);
+                // A null key can have no posting over a partition with a column top, so the factory
+                // carries the plain index scan as a backup and picks between the two per open.
+                assertQuery("SELECT k2, p, ts FROM mv WHERE k2 = null")
+                        .withPlanContaining("CoveringIndex backup: true on: k2")
+                        .timestamp("ts")
+                        .expectSize()
+                        .noRandomAccess()
+                        .noLeakCheck()
+                        .returns("""
+                                k2\tp\tts
+                                \tnull-key\t2026-01-02T00:00:00.000000Z
+                                """);
+                assertQuery("SELECT k, k2, p, ts FROM mv ORDER BY ts")
+                        .timestamp("ts")
+                        .expectSize()
+                        .noLeakCheck()
+                        .returns("""
+                                k\tk2\tp\tts
+                                10\tA\tfirst\t2026-01-01T00:00:00.000000Z
+                                30\tB\tbackfill\t2026-01-01T12:00:00.000000Z
+                                20\t\tnull-key\t2026-01-02T00:00:00.000000Z
+                                """);
+                if (pass == 0) {
+                    execute("REFRESH MATERIALIZED VIEW mv FULL");
+                    drainWalAndMatViewQueues();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testCreateMatViewWithIndexInheritedAliasSwapCollision() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE src (
+                        k SYMBOL CAPACITY 2048 INDEX CAPACITY 512,
+                        s LONG,
+                        ts TIMESTAMP
+                    ) TIMESTAMP(ts) PARTITION BY DAY WAL
+                    """);
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT k AS s, s AS k, ts FROM src)");
+            execute("""
+                    INSERT INTO src VALUES
+                        ('A', 10, '2026-01-01T00:00:00.000000Z'),
+                        (null, 20, '2026-01-02T00:00:00.000000Z')
+                    """);
+            drainWalAndMatViewQueues();
+
+            // Exercise incremental index maintenance, then verify the same index after a full rebuild.
+            execute("INSERT INTO src VALUES ('B', 30, '2026-01-03T00:00:00.000000Z')");
+            drainWalAndMatViewQueues();
+
+            for (int pass = 0; pass < 2; pass++) {
+                try (TableMetadata metadata = engine.getTableMetadata(engine.verifyTableName("mv"))) {
+                    final int s = metadata.getColumnIndex("s");
+                    assertTrue(metadata.isColumnIndexed(s));
+                    assertEquals(IndexType.BITMAP, metadata.getIndexType(s));
+                    assertEquals(512, metadata.getIndexValueBlockCapacity(s));
+                    assertFalse(metadata.isColumnIndexed(metadata.getColumnIndex("k")));
+                }
+                assertQuery("SELECT s, k, ts FROM mv WHERE s = 'B'")
+                        .withPlanContaining("Index forward scan on: s")
+                        .timestamp("ts")
+                        .noLeakCheck()
+                        .returns("""
+                                s\tk\tts
+                                B\t30\t2026-01-03T00:00:00.000000Z
+                                """);
+                assertQuery("SELECT s, k, ts FROM mv WHERE s = null")
+                        .withPlanContaining("Index forward scan on: s")
+                        .timestamp("ts")
+                        .noLeakCheck()
+                        .returns("""
+                                s\tk\tts
+                                \t20\t2026-01-02T00:00:00.000000Z
+                                """);
+                assertQuery("SELECT s, k, ts FROM mv ORDER BY ts")
+                        .timestamp("ts")
+                        .expectSize()
+                        .noLeakCheck()
+                        .returns("""
+                                s\tk\tts
+                                A\t10\t2026-01-01T00:00:00.000000Z
+                                \t20\t2026-01-02T00:00:00.000000Z
+                                B\t30\t2026-01-03T00:00:00.000000Z
+                                """);
+                if (pass == 0) {
+                    execute("REFRESH MATERIALIZED VIEW mv FULL");
+                    drainWalAndMatViewQueues();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testCreateMatViewWithIndexInheritedNestedAndQualifiedAliases() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE src (k SYMBOL INDEX CAPACITY 512, s LONG, ts TIMESTAMP)
+                    TIMESTAMP(ts) PARTITION BY DAY WAL
+                    """);
+            execute("""
+                    CREATE MATERIALIZED VIEW nested_swap AS (
+                        SELECT s AS sym, k AS num, ts
+                        FROM (SELECT k AS s, s AS k, ts FROM src)
+                    )
+                    """);
+            execute("""
+                    CREATE MATERIALIZED VIEW qualified AS (
+                        SELECT b.k AS "in", b.s, b.ts FROM src b
+                    )
+                    """);
+            execute("""
+                    CREATE MATERIALIZED VIEW top_shadow AS (
+                        SELECT s::SYMBOL AS k, ts FROM src
+                    )
+                    """);
+            execute("""
+                    CREATE MATERIALIZED VIEW nested_shadow AS (
+                        SELECT k, ts FROM (SELECT s::SYMBOL AS k, ts FROM src)
+                    )
+                    """);
+            drainWalAndMatViewQueues();
+
+            try (TableMetadata metadata = engine.getTableMetadata(engine.verifyTableName("nested_swap"))) {
+                assertTrue(metadata.isColumnIndexed(metadata.getColumnIndex("sym")));
+                assertFalse(metadata.isColumnIndexed(metadata.getColumnIndex("num")));
+            }
+            try (TableMetadata metadata = engine.getTableMetadata(engine.verifyTableName("qualified"))) {
+                assertTrue(metadata.isColumnIndexed(metadata.getColumnIndex("in")));
+                assertFalse(metadata.isColumnIndexed(metadata.getColumnIndex("s")));
+            }
+            try (TableMetadata metadata = engine.getTableMetadata(engine.verifyTableName("top_shadow"))) {
+                assertFalse(metadata.isColumnIndexed(metadata.getColumnIndex("k")));
+            }
+            try (TableMetadata metadata = engine.getTableMetadata(engine.verifyTableName("nested_shadow"))) {
+                assertFalse(metadata.isColumnIndexed(metadata.getColumnIndex("k")));
+            }
+        });
+    }
+
+    @Test
+    public void testCreateMatViewWithIndexInheritedOncePerBaseColumn() throws Exception {
+        // A passthrough view inherits an indexed base SYMBOL column's index. When the view projects that
+        // base column more than once, the index goes to the first projection and the copies stay plain.
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE src (k SYMBOL INDEX CAPACITY 512, v DOUBLE, ts TIMESTAMP)
+                    TIMESTAMP(ts) PARTITION BY DAY WAL""");
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT k, k AS k2, v, ts FROM src)");
+            drainWalAndMatViewQueues();
+
+            try (TableMetadata metadata = engine.getTableMetadata(engine.verifyTableName("mv"))) {
+                final int k = metadata.getColumnIndex("k");
+                assertTrue(metadata.isColumnIndexed(k));
+                assertEquals(512, metadata.getIndexValueBlockCapacity(k));
+                assertFalse(metadata.isColumnIndexed(metadata.getColumnIndex("k2")));
+            }
+        });
+    }
+
+    @Test
+    public void testCreateMatViewWithIndexInheritedPreservesFirstDuplicateExplicitIndex() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE src (k SYMBOL INDEX CAPACITY 512, ts TIMESTAMP)
+                    TIMESTAMP(ts) PARTITION BY DAY WAL
+                    """);
+            execute("""
+                    CREATE MATERIALIZED VIEW mv AS (SELECT k AS k1, k AS k2, ts FROM src),
+                    INDEX (k1 CAPACITY 2048)
+                    """);
+            drainWalAndMatViewQueues();
+
+            try (TableMetadata metadata = engine.getTableMetadata(engine.verifyTableName("mv"))) {
+                final int k1 = metadata.getColumnIndex("k1");
+                assertTrue(metadata.isColumnIndexed(k1));
+                assertEquals(2048, metadata.getIndexValueBlockCapacity(k1));
+                assertFalse(metadata.isColumnIndexed(metadata.getColumnIndex("k2")));
+            }
+        });
+    }
+
+    @Test
     public void testCreateMatViewWithInvalidVolume() throws Exception {
         Assume.assumeFalse(Os.isWindows());
         assertMemoryLeak(() -> {
             createTable(TABLE1);
             try {
                 execute(
-                        "CREATE MATERIALIZED VIEW testView AS (SELECT ts, avg(v) FROM " + TABLE1 +
+                        "CREATE MATERIALIZED VIEW testView AS (SELECT ts, avg(v) AS avg FROM " + TABLE1 +
                                 " SAMPLE BY 30s) PARTITION BY DAY IN VOLUME aaa"
                 );
                 fail("CREATE statement should have failed");
@@ -1423,8 +2141,32 @@ public class CreateMatViewTest extends AbstractCairoTest {
                     Assert.assertEquals(103, e.getPosition());
                 } else {
                     TestUtils.assertContains("volume alias is not allowed [alias=aaa]", e.getFlyweightMessage());
-                    Assert.assertEquals(110, e.getPosition());
+                    Assert.assertEquals(117, e.getPosition());
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testCreateMatViewUnevenNanosecondStride() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            createTable(TABLE2, true, "timestamp_ns");
+            final String message = "SAMPLE BY does not support this stride on a microsecond timestamp, use a whole number of microseconds";
+            for (String stride : new String[]{"3n", "999n", "1500n", "2001n"}) {
+                final String sampleBy = "create materialized view test as (select ts, avg(v) avg_v from " + TABLE1 + " sample by " + stride + ") partition by day";
+                assertQuery(sampleBy).noLeakCheck().fails(sampleBy.indexOf(stride), message);
+                final String floor = "create materialized view test as (select timestamp_floor('" + stride + "', ts) ts, avg(v) avg_v from " + TABLE1 + ") partition by day";
+                assertQuery(floor).noLeakCheck().fails(floor.indexOf("'" + stride), message);
+            }
+            assertNull(getMatViewDefinition("test"));
+            final String[][] accepted = {{TABLE1, "500n"}, {TABLE1, "2000n"}, {TABLE2, "1500n"}};
+            for (String[] view : accepted) {
+                final String query = "select ts, count() c, sum(v) s from " + view[0] + " sample by " + view[1];
+                execute("create materialized view test as (" + query + ") partition by day");
+                drainQueues();
+                assertSqlCursors(query, "test");
+                execute("drop materialized view test");
             }
         });
     }
@@ -1454,7 +2196,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
 
-            final String query = "select ts, v+v doubleV, avg(v) from " + TABLE1 + " sample by 30s";
+            final String query = "select ts, v+v doubleV, avg(v) as avg from " + TABLE1 + " sample by 30s";
             execute("create materialized view test as (" + query + ") partition by day");
 
             assertQuery0("ts\tdoubleV\tavg\n", "test", "ts");
@@ -1537,7 +2279,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
 
     @Test
     public void testCreatePeriodMatViewModelToSink() throws Exception {
-        final String query = "select ts, k, avg(v) from " + TABLE1 + " sample by 30s";
+        final String query = "select ts, k, avg(v) as avg from " + TABLE1 + " sample by 30s";
         final DdlSerializationTest[] tests = new DdlSerializationTest[]{
                 new DdlSerializationTest(
                         "create materialized view test1 refresh immediate period (length 12h time zone 'Europe/Sofia' delay 1h) as " + query,
@@ -1599,7 +2341,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                         // Use test alloc() function to make sure that we always free the factory.
                         execute(
                                 "create materialized view if not exists price_1h as (" +
-                                        "  select sym, alloc(42), last(price) as price, ts from base_price sample by 1h" +
+                                        "  select sym, alloc(42) as alloc, last(price) as price, ts from base_price sample by 1h" +
                                         ") partition by DAY",
                                 executionContext
                         );
@@ -1614,6 +2356,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                     errorCounter.incrementAndGet();
                 } finally {
                     Path.clearThreadLocals();
+                    Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
                 }
             });
             creator.start();
@@ -1623,7 +2366,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                     try {
                         barrier.await();
                         while (createCounter.get() < iterations && errorCounter.get() == 0) {
-                            if (!refreshJob.run(0)) {
+                            if (!refreshJob.run()) {
                                 Os.sleep(1);
                             }
                         }
@@ -1632,6 +2375,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                         errorCounter.incrementAndGet();
                     } finally {
                         Path.clearThreadLocals();
+                        Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
                     }
                 }
             });
@@ -1704,7 +2448,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
 
     @Test
     public void testCreateTimerMatViewModelToSink() throws Exception {
-        final String query = "select ts, k, avg(v) from " + TABLE1 + " sample by 30s";
+        final String query = "select ts, k, avg(v) as avg from " + TABLE1 + " sample by 30s";
         final DdlSerializationTest[] tests = new DdlSerializationTest[]{
                 new DdlSerializationTest(
                         "create materialized view test refresh every 42m start '2021-01-01T01:01:00.000000Z' time zone 'Europe/Berlin' as " + query,
@@ -1730,11 +2474,11 @@ public class CreateMatViewTest extends AbstractCairoTest {
             try (Path path = new Path()) {
                 createTable(TABLE1);
 
-                final String query = "select ts, v+v doubleV, avg(v) from " + TABLE1 + " sample by 30s";
+                final String query = "select ts, v+v doubleV, avg(v) as avg from " + TABLE1 + " sample by 30s";
                 execute("create materialized view test as (" + query + ") partition by day");
 
                 final TableToken matViewToken = engine.getTableTokenIfExists("test");
-                final MatViewDefinition matViewDefinition = engine.getMatViewGraph().getViewDefinition(matViewToken);
+                final MatViewDefinition matViewDefinition = engine.getDependentViewGraph().getViewDefinition(matViewToken);
                 assertNotNull(matViewDefinition);
 
                 try (BlockFileWriter writer = new BlockFileWriter(configuration.getFilesFacade(), configuration.getCommitMode())) {
@@ -1810,11 +2554,11 @@ public class CreateMatViewTest extends AbstractCairoTest {
             try (Path path = new Path()) {
                 createTable(TABLE1);
 
-                final String query = "select ts, v+v doubleV, avg(v) from " + TABLE1 + " sample by 30s";
+                final String query = "select ts, v+v doubleV, avg(v) as avg from " + TABLE1 + " sample by 30s";
                 execute("create materialized view test as (" + query + ") partition by day");
 
                 final TableToken matViewToken = engine.getTableTokenIfExists("test");
-                final MatViewDefinition matViewDefinition = engine.getMatViewGraph().getViewDefinition(matViewToken);
+                final MatViewDefinition matViewDefinition = engine.getDependentViewGraph().getViewDefinition(matViewToken);
                 assertNotNull(matViewDefinition);
 
                 try (BlockFileWriter writer = new BlockFileWriter(configuration.getFilesFacade(), configuration.getCommitMode())) {
@@ -1861,11 +2605,11 @@ public class CreateMatViewTest extends AbstractCairoTest {
             try (Path path = new Path()) {
                 createTable(TABLE1);
 
-                final String query = "select ts, v+v doubleV, avg(v) from " + TABLE1 + " sample by 30s";
+                final String query = "select ts, v+v doubleV, avg(v) as avg from " + TABLE1 + " sample by 30s";
                 execute("create materialized view test as (" + query + ") partition by day");
 
                 final TableToken matViewToken = engine.getTableTokenIfExists("test");
-                final MatViewDefinition matViewDefinition = engine.getMatViewGraph().getViewDefinition(matViewToken);
+                final MatViewDefinition matViewDefinition = engine.getDependentViewGraph().getViewDefinition(matViewToken);
                 assertNotNull(matViewDefinition);
                 final MatViewState matViewState = engine.getMatViewStateStore().getViewState(matViewToken);
                 assertNotNull(matViewState);
@@ -1911,7 +2655,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
     public void testMatViewDefinitionInvalidTz() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
-            final String query = "select ts, v+v doubleV, avg(v) from " + TABLE1 + " sample by 30s";
+            final String query = "select ts, v+v doubleV, avg(v) as avg from " + TABLE1 + " sample by 30s";
             execute("create materialized view test as (" + query + ") partition by day");
             final TableToken matViewToken = engine.getTableTokenIfExists("test");
             MatViewDefinition def = new MatViewDefinition();
@@ -1935,7 +2679,8 @@ public class CreateMatViewTest extends AbstractCairoTest {
                         0,
                         (char) 0,
                         0,
-                        (char) 0
+                        (char) 0,
+                        false
                 );
                 Assert.fail("exception expected");
             } catch (CairoException e) {
@@ -1962,7 +2707,8 @@ public class CreateMatViewTest extends AbstractCairoTest {
                         0,
                         (char) 0,
                         0,
-                        (char) 0
+                        (char) 0,
+                        false
                 );
                 Assert.fail("exception expected");
             } catch (CairoException e) {
@@ -1989,7 +2735,8 @@ public class CreateMatViewTest extends AbstractCairoTest {
                         0,
                         (char) 0,
                         0,
-                        (char) 0
+                        (char) 0,
+                        false
                 );
                 Assert.fail("exception expected");
             } catch (CairoException e) {
@@ -2004,12 +2751,12 @@ public class CreateMatViewTest extends AbstractCairoTest {
             try (Path path = new Path()) {
                 createTable(TABLE1);
 
-                final String query = "select ts, v+v doubleV, avg(v) from " + TABLE1 + " sample by 30s";
+                final String query = "select ts, v+v doubleV, avg(v) as avg from " + TABLE1 + " sample by 30s";
                 execute("create materialized view test as (" + query + ") partition by day");
                 drainQueues();
 
                 final TableToken matViewToken = engine.getTableTokenIfExists("test");
-                final MatViewDefinition matViewDefinition = engine.getMatViewGraph().getViewDefinition(matViewToken);
+                final MatViewDefinition matViewDefinition = engine.getDependentViewGraph().getViewDefinition(matViewToken);
                 assertNotNull(matViewDefinition);
                 final MatViewState matViewState = engine.getMatViewStateStore().getViewState(matViewToken);
                 assertNotNull(matViewState);
@@ -2097,11 +2844,11 @@ public class CreateMatViewTest extends AbstractCairoTest {
             try (Path path = new Path()) {
                 createTable(TABLE1);
 
-                final String query = "select ts, v+v doubleV, avg(v) from " + TABLE1 + " sample by 30s";
+                final String query = "select ts, v+v doubleV, avg(v) as avg from " + TABLE1 + " sample by 30s";
                 execute("create materialized view test as (" + query + ") partition by day");
 
                 final TableToken matViewToken = engine.getTableTokenIfExists("test");
-                final MatViewDefinition matViewDefinition = engine.getMatViewGraph().getViewDefinition(matViewToken);
+                final MatViewDefinition matViewDefinition = engine.getDependentViewGraph().getViewDefinition(matViewToken);
                 assertNotNull(matViewDefinition);
 
                 try (BlockFileWriter writer = new BlockFileWriter(configuration.getFilesFacade(), configuration.getCommitMode())) {
@@ -2126,7 +2873,8 @@ public class CreateMatViewTest extends AbstractCairoTest {
                             matViewDefinition.getPeriodDelay(),
                             matViewDefinition.getPeriodDelayUnit(),
                             matViewDefinition.getPeriodLength(),
-                            matViewDefinition.getPeriodLengthUnit()
+                            matViewDefinition.getPeriodLengthUnit(),
+                            false
                     );
                     AppendableBlock block = writer.append();
                     MatViewDefinition.append(unknownDefinition, block);
@@ -2158,7 +2906,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
 
     @Test
     public void testShowCreateImmediateMatView() throws Exception {
-        final String query = "select ts, v+v doubleV, avg(v) from " + TABLE1 + " sample by 30s";
+        final String query = "select ts, v+v doubleV, avg(v) as avg from " + TABLE1 + " sample by 30s";
         final DdlSerializationTest[] tests = new DdlSerializationTest[]{
                 new DdlSerializationTest(
                         "test1",
@@ -2166,7 +2914,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                         """
                                 ddl
                                 CREATE MATERIALIZED VIEW 'test1' WITH BASE 'table1' REFRESH IMMEDIATE AS (
-                                select ts, v+v doubleV, avg(v) from table1 sample by 30s
+                                select ts, v+v doubleV, avg(v) as avg from table1 sample by 30s
                                 ) PARTITION BY DAY TTL 3 WEEKS;
                                 """
                 ),
@@ -2176,7 +2924,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                         """
                                 ddl
                                 CREATE MATERIALIZED VIEW 'test2' WITH BASE 'table1' REFRESH IMMEDIATE DEFERRED AS (
-                                select ts, v+v doubleV, avg(v) from table1 sample by 30s
+                                select ts, v+v doubleV, avg(v) as avg from table1 sample by 30s
                                 ) PARTITION BY DAY TTL 3 WEEKS;
                                 """
                 ),
@@ -2186,7 +2934,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
 
     @Test
     public void testShowCreateManualMatView() throws Exception {
-        final String query = "select ts, v+v doubleV, avg(v) from " + TABLE1 + " sample by 30s";
+        final String query = "select ts, v+v doubleV, avg(v) as avg from " + TABLE1 + " sample by 30s";
         final DdlSerializationTest[] tests = new DdlSerializationTest[]{
                 new DdlSerializationTest(
                         "test1",
@@ -2194,7 +2942,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                         """
                                 ddl
                                 CREATE MATERIALIZED VIEW 'test1' WITH BASE 'table1' REFRESH MANUAL AS (
-                                select ts, v+v doubleV, avg(v) from table1 sample by 30s
+                                select ts, v+v doubleV, avg(v) as avg from table1 sample by 30s
                                 ) PARTITION BY DAY;
                                 """
                 ),
@@ -2204,7 +2952,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                         """
                                 ddl
                                 CREATE MATERIALIZED VIEW 'test2' WITH BASE 'table1' REFRESH MANUAL DEFERRED AS (
-                                select ts, v+v doubleV, avg(v) from table1 sample by 30s
+                                select ts, v+v doubleV, avg(v) as avg from table1 sample by 30s
                                 ) PARTITION BY DAY;
                                 """
                 ),
@@ -2217,14 +2965,12 @@ public class CreateMatViewTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
 
-            final String query = "select ts, v+v doubleV, avg(v) from " + TABLE1 + " sample by 30s";
+            final String query = "select ts, v+v doubleV, avg(v) as avg from " + TABLE1 + " sample by 30s";
             execute("create materialized view test as (" + query + ") partition by day");
 
-            assertExceptionNoLeakCheck(
-                    "show create materialized test",
-                    25,
-                    "'view' expected"
-            );
+            assertQuery("show create materialized test")
+                    .noLeakCheck()
+                    .fails(25, "'view' expected");
         });
     }
 
@@ -2232,33 +2978,42 @@ public class CreateMatViewTest extends AbstractCairoTest {
     public void testShowCreateMatViewFail2() throws Exception {
         assertMemoryLeak(() -> {
             createTable(TABLE1);
-            assertExceptionNoLeakCheck(
-                    "show create materialized view " + TABLE1,
-                    30,
-                    "materialized view name expected, got table name"
-            );
+            assertQuery("show create materialized view " + TABLE1)
+                    .noLeakCheck()
+                    .fails(30, "materialized view name expected, got table name");
         });
     }
 
     @Test
     public void testShowCreateMatViewFail3() throws Exception {
-        assertException(
-                "show create materialized view 'test';",
-                30,
-                "materialized view does not exist [view=test]"
-        );
+        assertQuery("show create materialized view 'test';")
+                .fails(30, "materialized view does not exist [view=test]");
+    }
+
+    @Test
+    public void testShowCreateMatViewFailView() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            execute("create view " + VIEW1 + " as (select ts, avg(v) as v from " + TABLE1 + " sample by 1m)");
+            drainWalAndViewQueues();
+            assertExceptionNoLeakCheck(
+                    "show create materialized view " + VIEW1,
+                    30,
+                    "materialized view name expected, got view name"
+            );
+        });
     }
 
     @Test
     public void testShowCreatePeriodMatView() throws Exception {
-        final String query = "select ts, v+v doubleV, avg(v) from " + TABLE1 + " sample by 30s";
+        final String query = "select ts, v+v doubleV, avg(v) as avg from " + TABLE1 + " sample by 30s";
         final DdlSerializationTest[] tests = new DdlSerializationTest[]{
                 new DdlSerializationTest(
                         "test1",
                         "create materialized view test1 refresh immediate period (length 12h time zone 'Europe/Sofia' delay 1h) as " + query,
                         "ddl\n" +
                                 "CREATE MATERIALIZED VIEW 'test1' WITH BASE '" + TABLE1 + "' REFRESH IMMEDIATE PERIOD (LENGTH 12h TIME ZONE 'Europe/Sofia' DELAY 1h) AS (\n" +
-                                "select ts, v+v doubleV, avg(v) from table1 sample by 30s\n" +
+                                "select ts, v+v doubleV, avg(v) as avg from table1 sample by 30s\n" +
                                 ") PARTITION BY DAY;\n"
                 ),
                 new DdlSerializationTest(
@@ -2266,7 +3021,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                         "create materialized view test2 refresh manual period (length 10h time zone 'Europe/Sofia' delay 2h) as " + query,
                         "ddl\n" +
                                 "CREATE MATERIALIZED VIEW 'test2' WITH BASE '" + TABLE1 + "' REFRESH MANUAL PERIOD (LENGTH 10h TIME ZONE 'Europe/Sofia' DELAY 2h) AS (\n" +
-                                "select ts, v+v doubleV, avg(v) from table1 sample by 30s\n" +
+                                "select ts, v+v doubleV, avg(v) as avg from table1 sample by 30s\n" +
                                 ") PARTITION BY DAY;\n"
                 ),
                 new DdlSerializationTest(
@@ -2274,7 +3029,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                         "create materialized view test3 refresh every 2d period(length 8h time zone 'Europe/Sofia' delay 3h) as " + query,
                         "ddl\n" +
                                 "CREATE MATERIALIZED VIEW 'test3' WITH BASE '" + TABLE1 + "' REFRESH EVERY 2d PERIOD (LENGTH 8h TIME ZONE 'Europe/Sofia' DELAY 3h) AS (\n" +
-                                "select ts, v+v doubleV, avg(v) from table1 sample by 30s\n" +
+                                "select ts, v+v doubleV, avg(v) as avg from table1 sample by 30s\n" +
                                 ") PARTITION BY DAY;\n"
                 ),
                 new DdlSerializationTest(
@@ -2282,7 +3037,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                         "CREATE MATERIALIZED VIEW 'test4' REFRESH MANUAL PERIOD (LENGTH 60m) AS (" + query + ")",
                         "ddl\n" +
                                 "CREATE MATERIALIZED VIEW 'test4' WITH BASE '" + TABLE1 + "' REFRESH MANUAL PERIOD (LENGTH 60m) AS (\n" +
-                                "select ts, v+v doubleV, avg(v) from table1 sample by 30s\n" +
+                                "select ts, v+v doubleV, avg(v) as avg from table1 sample by 30s\n" +
                                 ") PARTITION BY DAY;\n"
                 ),
                 new DdlSerializationTest(
@@ -2290,7 +3045,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                         "CREATE MATERIALIZED VIEW 'test5' REFRESH MANUAL DEFERRED PERIOD (LENGTH 60m) AS (" + query + ")",
                         "ddl\n" +
                                 "CREATE MATERIALIZED VIEW 'test5' WITH BASE '" + TABLE1 + "' REFRESH MANUAL DEFERRED PERIOD (LENGTH 60m) AS (\n" +
-                                "select ts, v+v doubleV, avg(v) from table1 sample by 30s\n" +
+                                "select ts, v+v doubleV, avg(v) as avg from table1 sample by 30s\n" +
                                 ") PARTITION BY DAY;\n"
                 ),
         };
@@ -2299,14 +3054,14 @@ public class CreateMatViewTest extends AbstractCairoTest {
 
     @Test
     public void testShowCreatePeriodMatViewWithNanoTs() throws Exception {
-        final String query = "select ts, v+v doubleV, avg(v) from " + TABLE1 + " sample by 30s";
+        final String query = "select ts, v+v doubleV, avg(v) as avg from " + TABLE1 + " sample by 30s";
         final DdlSerializationTest[] tests = new DdlSerializationTest[]{
                 new DdlSerializationTest(
                         "test1",
                         "create materialized view test1 refresh immediate period (length 12h time zone 'Europe/Sofia' delay 1h) as " + query,
                         "ddl\n" +
                                 "CREATE MATERIALIZED VIEW 'test1' WITH BASE '" + TABLE1 + "' REFRESH IMMEDIATE PERIOD (LENGTH 12h TIME ZONE 'Europe/Sofia' DELAY 1h) AS (\n" +
-                                "select ts, v+v doubleV, avg(v) from table1 sample by 30s\n" +
+                                "select ts, v+v doubleV, avg(v) as avg from table1 sample by 30s\n" +
                                 ") PARTITION BY DAY;\n"
                 ),
                 new DdlSerializationTest(
@@ -2314,7 +3069,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                         "create materialized view test2 refresh manual period (length 10h time zone 'Europe/Sofia' delay 2h) as " + query,
                         "ddl\n" +
                                 "CREATE MATERIALIZED VIEW 'test2' WITH BASE '" + TABLE1 + "' REFRESH MANUAL PERIOD (LENGTH 10h TIME ZONE 'Europe/Sofia' DELAY 2h) AS (\n" +
-                                "select ts, v+v doubleV, avg(v) from table1 sample by 30s\n" +
+                                "select ts, v+v doubleV, avg(v) as avg from table1 sample by 30s\n" +
                                 ") PARTITION BY DAY;\n"
                 ),
                 new DdlSerializationTest(
@@ -2322,7 +3077,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                         "create materialized view test3 refresh every 2d period(length 8h time zone 'Europe/Sofia' delay 3h) as " + query,
                         "ddl\n" +
                                 "CREATE MATERIALIZED VIEW 'test3' WITH BASE '" + TABLE1 + "' REFRESH EVERY 2d PERIOD (LENGTH 8h TIME ZONE 'Europe/Sofia' DELAY 3h) AS (\n" +
-                                "select ts, v+v doubleV, avg(v) from table1 sample by 30s\n" +
+                                "select ts, v+v doubleV, avg(v) as avg from table1 sample by 30s\n" +
                                 ") PARTITION BY DAY;\n"
                 ),
                 new DdlSerializationTest(
@@ -2330,7 +3085,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                         "CREATE MATERIALIZED VIEW 'test4' REFRESH MANUAL PERIOD (LENGTH 60m) AS (" + query + ")",
                         "ddl\n" +
                                 "CREATE MATERIALIZED VIEW 'test4' WITH BASE '" + TABLE1 + "' REFRESH MANUAL PERIOD (LENGTH 60m) AS (\n" +
-                                "select ts, v+v doubleV, avg(v) from table1 sample by 30s\n" +
+                                "select ts, v+v doubleV, avg(v) as avg from table1 sample by 30s\n" +
                                 ") PARTITION BY DAY;\n"
                 ),
                 new DdlSerializationTest(
@@ -2338,7 +3093,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                         "CREATE MATERIALIZED VIEW 'test5' REFRESH MANUAL DEFERRED PERIOD (LENGTH 60m) AS (" + query + ")",
                         "ddl\n" +
                                 "CREATE MATERIALIZED VIEW 'test5' WITH BASE '" + TABLE1 + "' REFRESH MANUAL DEFERRED PERIOD (LENGTH 60m) AS (\n" +
-                                "select ts, v+v doubleV, avg(v) from table1 sample by 30s\n" +
+                                "select ts, v+v doubleV, avg(v) as avg from table1 sample by 30s\n" +
                                 ") PARTITION BY DAY;\n"
                 ),
         };
@@ -2347,7 +3102,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
 
     @Test
     public void testShowCreateTimerMatView() throws Exception {
-        final String query = "select ts, v+v doubleV, avg(v) from " + TABLE1 + " sample by 30s";
+        final String query = "select ts, v+v doubleV, avg(v) as avg from " + TABLE1 + " sample by 30s";
         final DdlSerializationTest[] tests = new DdlSerializationTest[]{
                 new DdlSerializationTest(
                         "test1",
@@ -2355,7 +3110,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                         """
                                 ddl
                                 CREATE MATERIALIZED VIEW 'test1' WITH BASE 'table1' REFRESH EVERY 7d START '2020-01-01T02:23:59.900000Z' TIME ZONE 'Europe/Paris' AS (
-                                select ts, v+v doubleV, avg(v) from table1 sample by 30s
+                                select ts, v+v doubleV, avg(v) as avg from table1 sample by 30s
                                 ) PARTITION BY DAY;
                                 """
                 ),
@@ -2365,7 +3120,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                         """
                                 ddl
                                 CREATE MATERIALIZED VIEW 'test2' WITH BASE 'table1' REFRESH EVERY 7d DEFERRED START '2020-01-01T02:23:59.900000Z' TIME ZONE 'Europe/Paris' AS (
-                                select ts, v+v doubleV, avg(v) from table1 sample by 30s
+                                select ts, v+v doubleV, avg(v) as avg from table1 sample by 30s
                                 ) PARTITION BY DAY;
                                 """
                 ),
@@ -2375,7 +3130,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
 
     @Test
     public void testShowCreateTimerMatViewWithNanoTs() throws Exception {
-        final String query = "select ts, v+v doubleV, avg(v) from " + TABLE1 + " sample by 30s";
+        final String query = "select ts, v+v doubleV, avg(v) as avg from " + TABLE1 + " sample by 30s";
         final DdlSerializationTest[] tests = new DdlSerializationTest[]{
                 new DdlSerializationTest(
                         "test1",
@@ -2383,7 +3138,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                         """
                                 ddl
                                 CREATE MATERIALIZED VIEW 'test1' WITH BASE 'table1' REFRESH EVERY 7d START '2020-01-01T02:23:59.900000Z' TIME ZONE 'Europe/Paris' AS (
-                                select ts, v+v doubleV, avg(v) from table1 sample by 30s
+                                select ts, v+v doubleV, avg(v) as avg from table1 sample by 30s
                                 ) PARTITION BY DAY;
                                 """
                 ),
@@ -2393,7 +3148,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
                         """
                                 ddl
                                 CREATE MATERIALIZED VIEW 'test2' WITH BASE 'table1' REFRESH EVERY 7d DEFERRED START '2020-01-01T02:23:59.900000Z' TIME ZONE 'Europe/Paris' AS (
-                                select ts, v+v doubleV, avg(v) from table1 sample by 30s
+                                select ts, v+v doubleV, avg(v) as avg from table1 sample by 30s
                                 ) PARTITION BY DAY;
                                 """
                 ),
@@ -2407,11 +3162,11 @@ public class CreateMatViewTest extends AbstractCairoTest {
             try (Path path = new Path()) {
                 createTable(TABLE1);
 
-                final String query = "select ts, v+v doubleV, avg(v) from " + TABLE1 + " sample by 30s";
+                final String query = "select ts, v+v doubleV, avg(v) as avg from " + TABLE1 + " sample by 30s";
                 execute("create materialized view test as (" + query + ") partition by day");
 
                 final TableToken matViewToken = engine.getTableTokenIfExists("test");
-                final MatViewDefinition matViewDefinition = engine.getMatViewGraph().getViewDefinition(matViewToken);
+                final MatViewDefinition matViewDefinition = engine.getDependentViewGraph().getViewDefinition(matViewToken);
                 assertNotNull(matViewDefinition);
 
                 try (BlockFileWriter writer = new BlockFileWriter(configuration.getFilesFacade(), configuration.getCommitMode())) {
@@ -2450,11 +3205,11 @@ public class CreateMatViewTest extends AbstractCairoTest {
             try (Path path = new Path()) {
                 createTable(TABLE1);
 
-                final String query = "select ts, v+v doubleV, avg(v) from " + TABLE1 + " sample by 30s";
+                final String query = "select ts, v+v doubleV, avg(v) as avg from " + TABLE1 + " sample by 30s";
                 execute("create materialized view test as (" + query + ") partition by day");
 
                 final TableToken matViewToken = engine.getTableTokenIfExists("test");
-                final MatViewDefinition matViewDefinition = engine.getMatViewGraph().getViewDefinition(matViewToken);
+                final MatViewDefinition matViewDefinition = engine.getDependentViewGraph().getViewDefinition(matViewToken);
                 assertNotNull(matViewDefinition);
                 final MatViewState matViewState = engine.getMatViewStateStore().getViewState(matViewToken);
                 assertNotNull(matViewState);
@@ -2589,11 +3344,58 @@ public class CreateMatViewTest extends AbstractCairoTest {
         if (matViewToken == null) {
             return null;
         }
-        return engine.getMatViewGraph().getViewDefinition(matViewToken);
+        return engine.getDependentViewGraph().getViewDefinition(matViewToken);
+    }
+
+    private void assertPassthroughTimestampAccepted(String query, String timestampName, boolean hasExplicitTimestamp, String timestampType) throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts " + timestampType + ", other " + timestampType
+                    + ", v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base VALUES ('2026-01-01', '2026-02-01', 10), ('2026-01-02', null, 20)");
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW test AS (" + query + ")"
+                    + (hasExplicitTimestamp ? " TIMESTAMP(" + timestampName + ")" : "") + " PARTITION BY DAY");
+            final String select = "SELECT " + timestampName + " AS ts, v FROM ";
+            for (int i = 0; i < 3; i++) {
+                if (i == 1) {
+                    execute("INSERT INTO base VALUES ('2026-01-01T12:00', null, 30)");
+                } else if (i == 2) {
+                    execute("REFRESH MATERIALIZED VIEW test FULL");
+                }
+                drainQueues();
+                sink.clear();
+                printSql(select + "(" + query + ") ORDER BY ts", sink);
+                assertQuery(select + "test ORDER BY ts").timestamp("ts").expectSize().noLeakCheck().returns(sink.toString());
+            }
+            execute("DROP MATERIALIZED VIEW test");
+            execute("DROP TABLE base");
+        });
+    }
+
+    private void assertPassthroughTimestampRejected(String query, String timestampType) throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts " + timestampType + ", other " + timestampType
+                    + ", v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base VALUES ('2026-01-01', '2026-02-01', 10), ('2026-01-02', null, 20)");
+            drainWalQueue();
+            final String sql = "CREATE MATERIALIZED VIEW shifted AS (" + query + ") TIMESTAMP(ts) PARTITION BY DAY";
+            assertQuery(sql).noLeakCheck().fails(
+                    sql.lastIndexOf("TIMESTAMP(") + "TIMESTAMP(".length(),
+                    "passthrough materialized view timestamp must reference the base table designated timestamp without transformation"
+            );
+            assertNull(engine.getTableTokenIfExists("shifted"));
+            assertNull(getMatViewDefinition("shifted"));
+            execute("DROP TABLE base");
+        });
     }
 
     private void assertQuery0(String expected, String query, String expectedTimestamp) throws Exception {
-        assertQueryFullFatNoLeakCheck(expected, query, expectedTimestamp, true, true, false);
+        assertQuery(query)
+                .timestamp(expectedTimestamp)
+                .fullFatJoins()
+                .expectSize()
+                .noLeakCheck()
+                .returns(expected);
     }
 
     private void createTable(String tableName, boolean walEnabled, String timestampType) throws SqlException {
@@ -2632,10 +3434,10 @@ public class CreateMatViewTest extends AbstractCairoTest {
                     "from (" +
                     "  select *" +
                     "  from (" +
-                    "    select c1.ts, c1.k, c1.sum_v, c2.sum_v " +
+                    "    select c1.ts, c1.k, c1.sum_v, c2.sum_v as sum_v1 " +
                     "    from cte1 c1 left join cte2 c2 on c1.ts = c2.ts" +
                     "    union" +
-                    "    select c2.ts, c2.k, c2.sum_v, c1.sum_v " +
+                    "    select c2.ts, c2.k, c2.sum_v, c1.sum_v as sum_v1 " +
                     "    from cte2 c2 left join cte1 c1 on c2.ts = c1.ts" +
                     "  )" +
                     "  order by ts asc" +
@@ -2666,7 +3468,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
     private void testCreateMatViewNoPartitionBy(int samplingInterval, char samplingIntervalUnit, int expectedPartitionBy, boolean useParentheses) throws SqlException {
         final String sampleBy = String.valueOf(samplingInterval) + samplingIntervalUnit;
         final String matViewName = TABLE1 + '_' + sampleBy;
-        final String query = "select ts, avg(v) from " + TABLE1 + " sample by " + sampleBy;
+        final String query = "select ts, avg(v) as avg from " + TABLE1 + " sample by " + sampleBy;
         if (useParentheses) {
             execute("create materialized view " + matViewName + " as (" + query + ")");
         } else {
@@ -2683,30 +3485,26 @@ public class CreateMatViewTest extends AbstractCairoTest {
     private void testCreateMatViewNonDeterministicFunctionInSelect(String func, String columnName) throws Exception {
         createTable(TABLE1);
 
-        assertExceptionNoLeakCheck(
-                "create materialized view test as (select ts, " + func + ", avg(v) from " + TABLE1 + " sample by 30s) partition by month",
-                45,
-                "non-deterministic function cannot be used in materialized view: " + columnName
-        );
+        assertQuery("create materialized view test as (select ts, " + func + " f, avg(v) as avg from " + TABLE1 + " sample by 30s) partition by month")
+                .noLeakCheck()
+                .fails(45, "non-deterministic function cannot be used in materialized view: " + columnName);
         assertNull(getMatViewDefinition("test"));
 
-        assertExceptionNoLeakCheck(
-                "create materialized view test as (select ts, f, a from (select ts, " + func + " f, avg(v) a from " + TABLE1 + " sample by 30s)) partition by month",
-                67,
-                "non-deterministic function cannot be used in materialized view: " + columnName
-        );
+        assertQuery("create materialized view test as (select ts, f, a from (select ts, " + func + " f, avg(v) a from " + TABLE1 + " sample by 30s)) partition by month")
+                .noLeakCheck()
+                .fails(67, "non-deterministic function cannot be used in materialized view: " + columnName);
         assertNull(getMatViewDefinition("test"));
     }
 
     private void testCreateMatViewWithNonBaseTableKeys(String timestampType) throws Exception {
         final String[] queries = new String[]{
-                "create materialized view test1 with base x as (select t1.ts, t2.k1, avg(t1.v) from x as t1 join y as t2 on v sample by 1m) partition by day",
-                "create materialized view test2 with base x as (select \"t1\".\"ts\", \"t2\".\"k1\", avg(\"t1\".\"v\") from \"x\" as \"t1\" join \"y\" as \"t2\" on \"v\" sample by 1m) partition by day",
+                "create materialized view test1 with base x as (select t1.ts, t2.k1, avg(t1.v) as avg from x as t1 join y as t2 on v sample by 1m) partition by day",
+                "create materialized view test2 with base x as (select \"t1\".\"ts\", \"t2\".\"k1\", avg(\"t1\".\"v\") as avg from \"x\" as \"t1\" join \"y\" as \"t2\" on \"v\" sample by 1m) partition by day",
                 // test table alias case-insensitivity
-                "create materialized view test3 with base x as (select \"t1\".\"ts\", \"t2\".\"k1\", avg(\"t1\".\"v\") from \"x\" as \"T1\" join \"y\" as \"T2\" on \"v\" sample by 1m) partition by day",
-                "create materialized view test4 with base x as (select t1.ts, t2.k1, avg(t1.v) from x as t1 join y as t2 on v sample by 1m) partition by day",
+                "create materialized view test3 with base x as (select \"t1\".\"ts\", \"t2\".\"k1\", avg(\"t1\".\"v\") as avg from \"x\" as \"T1\" join \"y\" as \"T2\" on \"v\" sample by 1m) partition by day",
+                "create materialized view test4 with base x as (select t1.ts, t2.k1, avg(t1.v) as avg from x as t1 join y as t2 on v sample by 1m) partition by day",
                 // test table name case-insensitivity
-                "create materialized view test5 with base x as (select t1.ts, t2.k1, avg(t1.v) from x as T1 join y as T2 on v sample by 1m) partition by day",
+                "create materialized view test5 with base x as (select t1.ts, t2.k1, avg(t1.v) as avg from x as T1 join y as T2 on v sample by 1m) partition by day",
         };
 
         testCreateMatViewWithNonDedupBaseKeys(queries, timestampType);
@@ -2714,15 +3512,15 @@ public class CreateMatViewTest extends AbstractCairoTest {
 
     private void testCreateMatViewWithNonDedupBaseKeys(String timestampType) throws Exception {
         final String[] queries = new String[]{
-                "create materialized view x_hourly1 as (select ts, k2, avg(v) from x sample by 1h) partition by day;",
-                "create materialized view x_hourly2 as (select xx.ts, xx.k2, avg(xx.v) from x as xx sample by 1h) partition by day;",
-                "create materialized view x_hourly3 as (select ts, k1, k2, avg(v) from x sample by 1h) partition by day;",
-                "create materialized view x_hourly4 as (select ts, concat(k1, k2) k, avg(v) from x sample by 1h) partition by day;",
-                "create materialized view x_hourly5 as (select ts, k, avg(v) from (select concat(k1, k2) k, v, ts from x) sample by 1h) partition by day;",
-                "create materialized view x_hourly6 as (select ts, k, avg(v) from (select concat(k2, 'foobar') k, v, ts from x) sample by 1h) partition by day;",
-                "create materialized view x_hourly7 as (select ts, k, avg(v) from (select concat('foobar', k2) k, v, ts from x) sample by 1h) partition by day;",
-                "create materialized view x_hourly8 as (select ts, k, avg(v) from (select ts, k2 as k, v from x) sample by 1h) partition by day;",
-                "create materialized view test with base x as (select t1.ts, t1.k2, avg(t1.v) from x as t1 join y as t2 on v sample by 1m) partition by day"
+                "create materialized view x_hourly1 as (select ts, k2, avg(v) as avg from x sample by 1h) partition by day;",
+                "create materialized view x_hourly2 as (select xx.ts, xx.k2, avg(xx.v) as avg from x as xx sample by 1h) partition by day;",
+                "create materialized view x_hourly3 as (select ts, k1, k2, avg(v) as avg from x sample by 1h) partition by day;",
+                "create materialized view x_hourly4 as (select ts, concat(k1, k2) k, avg(v) as avg from x sample by 1h) partition by day;",
+                "create materialized view x_hourly5 as (select ts, k, avg(v) as avg from (select concat(k1, k2) k, v, ts from x) sample by 1h) partition by day;",
+                "create materialized view x_hourly6 as (select ts, k, avg(v) as avg from (select concat(k2, 'foobar') k, v, ts from x) sample by 1h) partition by day;",
+                "create materialized view x_hourly7 as (select ts, k, avg(v) as avg from (select concat('foobar', k2) k, v, ts from x) sample by 1h) partition by day;",
+                "create materialized view x_hourly8 as (select ts, k, avg(v) as avg from (select ts, k2 as k, v from x) sample by 1h) partition by day;",
+                "create materialized view test with base x as (select t1.ts, t1.k2, avg(t1.v) as avg from x as t1 join y as t2 on v sample by 1m) partition by day"
         };
 
         testCreateMatViewWithNonDedupBaseKeys(queries, timestampType);
@@ -2771,12 +3569,10 @@ public class CreateMatViewTest extends AbstractCairoTest {
             createTable(TABLE1, true, timestamp);
             for (DdlSerializationTest test : tests) {
                 execute(test.ddl);
-                assertQueryNoLeakCheck(
-                        test.expected,
-                        "show create materialized view " + test.viewName,
-                        null,
-                        false
-                );
+                assertQuery("show create materialized view " + test.viewName)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns(test.expected);
             }
         });
     }

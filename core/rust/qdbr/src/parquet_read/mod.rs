@@ -1,18 +1,21 @@
-use crate::allocator::AcVec;
+use crate::allocator::{AcVec, QdbAllocator};
 use qdb_core::col_type::ColumnType;
 
 pub mod column_sink;
 pub mod decode;
 pub mod decode_column;
 pub mod decoders;
+#[cfg(feature = "jni-exports")]
 pub mod jni;
 pub mod meta;
 pub mod page;
 pub mod parquet_meta_decode;
 pub mod row_groups;
 pub mod slicer;
+#[cfg(test)]
+mod top_rows_tests;
 
-pub use row_groups::{ParquetDecoder, RowGroupBuffers};
+pub use row_groups::{ExternalColumnView, ParquetDecoder, RowGroupBuffers};
 
 #[repr(C)]
 pub struct DecodeContext {
@@ -20,7 +23,7 @@ pub struct DecodeContext {
     pub file_size: u64,
     pub dict_decompress_buffer: Vec<u8>,
     pub decompress_buffer: Vec<u8>,
-    pub varchar_slice_buf_pool: Vec<Vec<u8>>,
+    pub varchar_slice_buf_pool: PageBufferPool,
     /// Scratch outer-vec for varchar_slice data-page buffers, hoisted out of the
     /// per-column-chunk decode loop so the heap-allocated outer storage is reused
     /// across calls. The inner `Vec<u8>` buffers are still moved into
@@ -38,10 +41,104 @@ impl DecodeContext {
             file_size,
             dict_decompress_buffer: Vec::new(),
             decompress_buffer: Vec::new(),
-            varchar_slice_buf_pool: Vec::new(),
+            varchar_slice_buf_pool: PageBufferPool::default(),
             varchar_slice_page_bufs_scratch: Vec::new(),
             varchar_slice_dict_bufs_scratch: Vec::new(),
         }
+    }
+}
+
+/// Spare VarcharSlice page buffers parked between the column chunks of one row-group
+/// decode. A parked buffer keeps the per-query charge for its capacity, so reuse cannot
+/// bypass the memory ceiling: the charge moves to the chunk that takes the buffer, and
+/// whatever is still parked is credited when the pool is released.
+#[derive(Default)]
+pub struct PageBufferPool {
+    allocator: Option<QdbAllocator>,
+    bufs: Vec<Vec<u8>>,
+    charged: usize,
+}
+
+impl PageBufferPool {
+    #[cfg(test)]
+    pub(crate) fn bufs(&self) -> &[Vec<u8>] {
+        &self.bufs
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bufs.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.bufs.len()
+    }
+
+    pub fn park(&mut self, buf: Vec<u8>) {
+        self.charged += buf.capacity();
+        self.bufs.push(buf);
+    }
+
+    pub(crate) fn pooled_capacity(&self) -> usize {
+        self.bufs.last().map_or(0, Vec::capacity)
+    }
+
+    pub(crate) fn release(&mut self) {
+        if let Some(allocator) = self.allocator.take() {
+            allocator.credit_tracked(self.charged);
+        }
+        self.charged = 0;
+        self.bufs.clear();
+    }
+
+    pub(crate) fn take(&mut self, owner: &mut ColumnChunkBuffers) -> Vec<u8> {
+        let Some(buf) = self.bufs.pop() else {
+            return Vec::new();
+        };
+        let capacity = buf.capacity();
+        debug_assert!(self.charged >= capacity);
+        self.charged -= capacity;
+        owner.page_buffers_charged += capacity;
+        buf
+    }
+
+    fn park_all(&mut self, allocator: &QdbAllocator, bufs: &mut Vec<Vec<u8>>) {
+        if self.allocator.is_none() {
+            self.allocator = Some(allocator.clone());
+        }
+        for buf in bufs.iter() {
+            self.charged += buf.capacity();
+        }
+        self.bufs.append(bufs);
+    }
+}
+
+/// Scope guard that releases the VarcharSlice reuse pool and scratch vecs when it drops, so
+/// a row-group decode returns them on success and error paths alike. On success the scratch
+/// vecs have already drained into `ColumnChunkBuffers::page_buffers` and only spares remain
+/// in the pool; on an error the parked and in-flight buffers would otherwise survive as RSS
+/// invisible to the Java cache budget, because Java only closes the `RowGroupBuffers` shell
+/// when a decode fails. Freeing scratch buffers the failed chunk's aux entries still point
+/// into is safe: no caller reads a chunk after a failed decode.
+pub struct VarcharSliceBufGuard<'a> {
+    ctx: &'a mut DecodeContext,
+}
+
+impl<'a> VarcharSliceBufGuard<'a> {
+    pub fn new(ctx: &'a mut DecodeContext) -> Self {
+        Self { ctx }
+    }
+
+    /// Reborrows the guarded context for the decode body.
+    pub fn ctx(&mut self) -> &mut DecodeContext {
+        self.ctx
+    }
+}
+
+impl Drop for VarcharSliceBufGuard<'_> {
+    fn drop(&mut self) {
+        self.ctx.varchar_slice_buf_pool.release();
+        self.ctx.varchar_slice_page_bufs_scratch.clear();
+        self.ctx.varchar_slice_dict_bufs_scratch.clear();
     }
 }
 
@@ -122,7 +219,56 @@ pub struct ColumnChunkBuffers {
     pub aux_ptr: *mut u8,
     pub aux_vec: AcVec<u8>,
 
+    /// Total `len()` of the buffers retained in `page_buffers`. For VarcharSlice
+    /// columns under the Plain / DeltaLengthByteArray / dictionary encodings the
+    /// decoded string bytes live in these retained pages (the aux entries hold
+    /// pointers into them) while `data_vec` stays empty, so this is the decode's
+    /// heap footprint beyond `data_size` + `aux_size`. Java's decode-cache byte
+    /// budget adds it so VarcharSlice frames are not undercounted. Refreshed by
+    /// `refresh_ptrs` at the end of each column-chunk decode; 0 for every other
+    /// column type (and for uncompressed pages borrowed from the mmap).
+    pub page_buffers_size: usize,
     pub page_buffers: Vec<Vec<u8>>,
+
+    /// Address and run count of `top_rows`, refreshed with the data pointers and read from
+    /// Java via the `chunkTopRowsPtrOffset` and `chunkTopRowsCountOffset` field offsets.
+    pub top_rows_ptr: *const [u64; 2],
+    pub top_rows_count: usize,
+
+    /// The column-top rows of the decoded chunk, as ascending, disjoint `[lo, hi)` runs of buffer
+    /// rows. A decode at the width of a type without a NULL sentinel (BOOLEAN, BYTE, SHORT, CHAR)
+    /// writes these rows as 0 or false, a value of the type, so a conversion to a type with a NULL
+    /// reads NULL in them only through this list. A `_pm` decode records them from the definition
+    /// levels where the chunk has them, see `row_groups::decode_records_top_rows`, and otherwise
+    /// takes the leading rows the chunk null count gives. The footer decoder records them from the
+    /// definition levels as well for a type with a NULL, see
+    /// `row_groups::footer_records_top_rows`, and otherwise takes the leading rows of the column top
+    /// that the file metadata records, see `row_groups::takes_file_column_top`.
+    top_rows: AcVec<[u64; 2]>,
+
+    /// Allocated capacity of `page_buffers` last published by `refresh_ptrs`.
+    /// This is tracked separately from the exposed logical byte size so spare
+    /// system-allocator capacity cannot escape a hard query-memory ceiling.
+    /// Not read from Java.
+    page_buffers_capacity: usize,
+
+    /// Bytes of `page_buffers` currently charged against the per-query memory
+    /// tracker. The payload is backed by the system allocator, not the
+    /// tracker-aware `AcVec`, so VarcharSlice decompression reserves it explicitly
+    /// before allowing a buffer to grow. `refresh_ptrs` reconciles the published
+    /// payload, and `reset` / `Drop` credit it back. Always equals the amount this
+    /// chunk added to the tracker; 0 when nothing is charged. Not read from Java.
+    page_buffers_charged: usize,
+
+    /// Count of `page_buffers` entries already summed into `page_buffers_size`.
+    /// `refresh_ptrs` adds only the buffers appended since the last refresh
+    /// instead of re-summing the whole vector, keeping a multi-row-group decode
+    /// (decode_row_group_range concatenates into the same buffers without
+    /// resetting between groups) linear rather than quadratic. Entries below
+    /// this index stay immutable once retained -- aux entries hold raw pointers
+    /// into them -- so the partial sum is exact; a shrink (len below this index)
+    /// falls back to a full recompute, and `reset` zeroes it. Not read from Java.
+    page_buffers_counted: usize,
 }
 
 #[cfg(test)]
@@ -142,6 +288,7 @@ mod tests {
     use parquet::file::writer::SerializedFileWriter;
     use parquet::format::KeyValue;
     use parquet::schema::types::Type;
+    use parquet2::metadata::{ColumnChunkMetaData, RowGroupMetaData};
     use qdb_core::col_type::ColumnTypeTag;
     use std::io::Cursor;
     use std::sync::Arc;
@@ -159,6 +306,7 @@ mod tests {
                 column_top: 0,
                 format: None, // It should error because this is missing.
                 ascii: None,
+                id: None,
             },
         );
 
@@ -182,6 +330,714 @@ mod tests {
         assert!(msg.contains("could not decode page for column \"sym\" in row group 0"));
         assert!(msg.contains("only special LocalKeyIsGlobal-encoded symbol columns are supported"));
 
+        Ok(())
+    }
+
+    // The values of decoded VARCHAR aux entries whose values are all inlined or NULL.
+    fn inlined_varchar_values(aux: &[u8]) -> Vec<Option<String>> {
+        const HEADER_FLAG_INLINED: u8 = 1;
+        const HEADER_FLAG_NULL: u8 = 1 << 2;
+        aux.as_chunks::<16>()
+            .0
+            .iter()
+            .map(|entry| {
+                let header = entry[0];
+                if header & HEADER_FLAG_NULL != 0 {
+                    return None;
+                }
+                assert_ne!(header & HEADER_FLAG_INLINED, 0, "expected an inlined value");
+                let len = (header >> 4) as usize;
+                Some(String::from_utf8(entry[1..1 + len].to_vec()).expect("utf8"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn are_row_groups_in_timestamp_order_reads_statistics_of_timestamp_column() -> ParquetResult<()>
+    {
+        use crate::parquet_write::file::ParquetWriter;
+        use crate::parquet_write::schema::{Column, Partition};
+
+        let timestamps: Vec<i64> = vec![1, 2, 3, 4, 5, 6];
+        let values: Vec<i64> = vec![10, 20, 30, 40, 50, 60];
+        let ts = Column::from_raw_data(
+            0,
+            "ts",
+            ColumnTypeTag::Timestamp.into_type().code(),
+            0,
+            timestamps.len(),
+            timestamps.as_ptr() as *const u8,
+            std::mem::size_of_val(timestamps.as_slice()),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            true,
+            true,
+            0,
+        )?;
+        let v = Column::from_raw_data(
+            1,
+            "v",
+            ColumnTypeTag::Long.into_type().code(),
+            0,
+            values.len(),
+            values.as_ptr() as *const u8,
+            std::mem::size_of_val(values.as_slice()),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            false,
+            false,
+            0,
+        )?;
+        let mut buf = Cursor::new(Vec::new());
+        ParquetWriter::new(&mut buf)
+            .with_statistics(true)
+            .with_row_group_size(Some(2))
+            .finish(Partition { table: "t".to_string(), columns: vec![ts, v] })?;
+        let file = buf.into_inner();
+
+        let tas = TestAllocatorState::new();
+        let decoder =
+            ParquetDecoder::read(tas.allocator(), &mut Cursor::new(&file), file.len() as u64)?;
+        assert_eq!(decoder.row_group_count, 3);
+        assert!(decoder.are_row_groups_in_timestamp_order(0)?);
+
+        let out_of_range = decoder
+            .are_row_groups_in_timestamp_order(2)
+            .expect_err("column 2 does not exist");
+        assert!(
+            out_of_range
+                .to_string()
+                .contains("timestamp column index 2 out of range [0,2)"),
+            "{out_of_range}"
+        );
+        let not_timestamp = decoder
+            .are_row_groups_in_timestamp_order(1)
+            .expect_err("column 1 is a LONG");
+        assert!(
+            not_timestamp
+                .to_string()
+                .contains("expected timestamp column"),
+            "{not_timestamp}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dense_symbol_chunk_decoded_as_symbol_fails() -> ParquetResult<()> {
+        // The dictionary indices of a dense symbol column chunk are not the table's symbol
+        // keys, so its file does not mark the column LocalKeyIsGlobal: a decode into a
+        // SYMBOL column fails instead of taking indices for keys, while a decode into
+        // VARCHAR reads the values through the dictionary.
+        use crate::parquet_write::file::ParquetWriter;
+        use crate::parquet_write::schema::{Column, Partition};
+
+        // QuestDB's symbol map layout: per symbol a 4-byte length and its UTF-16 chars, and
+        // the offset of each symbol in that buffer.
+        let mut chars: Vec<u8> = Vec::new();
+        let mut offsets: Vec<u64> = Vec::new();
+        for symbol in ["s0", "s1", "s2", "s3"] {
+            offsets.push(chars.len() as u64);
+            let utf16: Vec<u16> = symbol.encode_utf16().collect();
+            chars.extend_from_slice(&(utf16.len() as u32).to_le_bytes());
+            for unit in utf16 {
+                chars.extend_from_slice(&unit.to_le_bytes());
+            }
+        }
+        let keys: Vec<i32> = vec![3, i32::MIN, 1, 3];
+        let mut column = Column::from_raw_data(
+            0,
+            "sym",
+            ColumnTypeTag::Symbol.into_type().code(),
+            0,
+            keys.len(),
+            keys.as_ptr() as *const u8,
+            std::mem::size_of_val(keys.as_slice()),
+            chars.as_ptr(),
+            chars.len(),
+            offsets.as_ptr(),
+            offsets.len(),
+            false,
+            false,
+            0,
+        )?;
+        column.dense_symbol_dictionary = true;
+        let mut buf = Cursor::new(Vec::new());
+        ParquetWriter::new(&mut buf)
+            .finish(Partition { table: "t".to_string(), columns: vec![column] })?;
+        let file = buf.into_inner();
+        let file_len = file.len() as u64;
+
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let decoder = ParquetDecoder::read(allocator.clone(), &mut Cursor::new(&file), file_len)?;
+
+        let mut rgb = RowGroupBuffers::new(allocator.clone());
+        let mut ctx = DecodeContext::new(file.as_ptr(), file_len);
+        let err = decoder
+            .decode_row_group(
+                &mut ctx,
+                &mut rgb,
+                &[(0, ColumnTypeTag::Symbol.into_type())],
+                0,
+                0,
+                keys.len() as u32,
+            )
+            .expect_err("a dense symbol chunk must not decode into a SYMBOL column");
+        assert!(
+            err.to_string()
+                .contains("only special LocalKeyIsGlobal-encoded symbol columns are supported"),
+            "got: {err}"
+        );
+
+        let mut rgb = RowGroupBuffers::new(allocator);
+        let mut ctx = DecodeContext::new(file.as_ptr(), file_len);
+        decoder.decode_row_group(
+            &mut ctx,
+            &mut rgb,
+            &[(0, ColumnTypeTag::Varchar.into_type())],
+            0,
+            0,
+            keys.len() as u32,
+        )?;
+        let bufs = &rgb.column_buffers()[0];
+        assert_eq!(
+            inlined_varchar_values(&bufs.aux_vec),
+            vec![
+                Some("s3".to_string()),
+                None,
+                Some("s1".to_string()),
+                Some("s3".to_string())
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_row_group_error_releases_varchar_slice_bufs() -> ParquetResult<()> {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+
+        let mut qdb_meta = QdbMeta::new(1);
+        qdb_meta.schema.insert(
+            0,
+            QdbMetaCol {
+                column_type: ColumnTypeTag::Symbol.into_type(),
+                column_top: 0,
+                format: None, // Missing format makes the page decode fail mid-chunk.
+                ascii: None,
+                id: None,
+            },
+        );
+
+        let (buf, row_count) = gen_test_symbol_parquet(Some(qdb_meta.serialize()?))?;
+        let buf_len = buf.len() as u64;
+
+        let mut reader = Cursor::new(&buf);
+        let parquet_decoder = ParquetDecoder::read(allocator.clone(), &mut reader, buf_len)?;
+        let mut rgb = RowGroupBuffers::new(allocator);
+        let mut ctx = DecodeContext::new(buf.as_ptr(), buf_len);
+
+        // Simulate buffers parked or staged by an in-flight decode.
+        ctx.varchar_slice_buf_pool.park(vec![0u8; 4096]);
+        ctx.varchar_slice_page_bufs_scratch.push(vec![0u8; 1024]);
+        ctx.varchar_slice_dict_bufs_scratch.push(vec![0u8; 1024]);
+
+        let res = parquet_decoder.decode_row_group(
+            &mut ctx,
+            &mut rgb,
+            &[(0, ColumnTypeTag::Symbol.into_type())],
+            0,
+            0,
+            row_count as u32,
+        );
+        assert!(res.is_err());
+        assert!(
+            ctx.varchar_slice_buf_pool.is_empty(),
+            "a failed row-group decode must release the varchar-slice reuse pool"
+        );
+        assert!(
+            ctx.varchar_slice_page_bufs_scratch.is_empty(),
+            "a failed row-group decode must release the page-buffer scratch"
+        );
+        assert!(
+            ctx.varchar_slice_dict_bufs_scratch.is_empty(),
+            "a failed row-group decode must release the dict-buffer scratch"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn decode_row_group_filtered_error_releases_varchar_slice_bufs() -> ParquetResult<()> {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+
+        let mut qdb_meta = QdbMeta::new(1);
+        qdb_meta.schema.insert(
+            0,
+            QdbMetaCol {
+                column_type: ColumnTypeTag::Symbol.into_type(),
+                column_top: 0,
+                format: None, // Missing format makes the page decode fail mid-chunk.
+                ascii: None,
+                id: None,
+            },
+        );
+
+        let (buf, row_count) = gen_test_symbol_parquet(Some(qdb_meta.serialize()?))?;
+        let buf_len = buf.len() as u64;
+
+        let mut reader = Cursor::new(&buf);
+        let parquet_decoder = ParquetDecoder::read(allocator.clone(), &mut reader, buf_len)?;
+        let mut rgb = RowGroupBuffers::new(allocator);
+        let mut ctx = DecodeContext::new(buf.as_ptr(), buf_len);
+
+        // Simulate buffers parked or staged by an in-flight decode.
+        ctx.varchar_slice_buf_pool.park(vec![0u8; 4096]);
+        ctx.varchar_slice_page_bufs_scratch.push(vec![0u8; 1024]);
+        ctx.varchar_slice_dict_bufs_scratch.push(vec![0u8; 1024]);
+
+        let res = parquet_decoder.decode_row_group_filtered::<false>(
+            &mut ctx,
+            &mut rgb,
+            0,
+            &[(0, ColumnTypeTag::Symbol.into_type())],
+            0,
+            0,
+            row_count as u32,
+            &[0, 1],
+        );
+        assert!(res.is_err());
+        assert!(
+            ctx.varchar_slice_buf_pool.is_empty(),
+            "a failed filtered decode must release the varchar-slice reuse pool"
+        );
+        assert!(
+            ctx.varchar_slice_page_bufs_scratch.is_empty(),
+            "a failed filtered decode must release the page-buffer scratch"
+        );
+        assert!(
+            ctx.varchar_slice_dict_bufs_scratch.is_empty(),
+            "a failed filtered decode must release the dict-buffer scratch"
+        );
+
+        Ok(())
+    }
+
+    // A 9.4.x-shaped file: BYTE column `b` and SHORT column `s`, both stored Required
+    // (no def levels), added after 3 rows (QdbMeta column_top 3). Row group 0 holds 2
+    // rows, all in the top. Row group 1 holds 5 rows: 1 top row stored as 0, then a real
+    // 0, the type's smallest and largest values, and 5. The arrow writer counts no NULL in a
+    // Required chunk, where a QuestDB writer counted the top rows: `statistics` false writes
+    // none, so no null count can verify the top, true leaves a null count of 0 below it.
+    fn gen_legacy_required_byte_short_top_parquet(statistics: bool) -> ParquetResult<Vec<u8>> {
+        gen_legacy_required_byte_short_parquet(statistics, 3)
+    }
+
+    // gen_legacy_required_byte_short_top_parquet() with QdbMeta column top `column_top`.
+    fn gen_legacy_required_byte_short_parquet(
+        statistics: bool,
+        column_top: usize,
+    ) -> ParquetResult<Vec<u8>> {
+        let mut qdb_meta = QdbMeta::new(2);
+        for tag in [ColumnTypeTag::Byte, ColumnTypeTag::Short] {
+            qdb_meta.schema.push(QdbMetaCol {
+                column_type: tag.into_type(),
+                column_top,
+                format: None,
+                ascii: None,
+                id: None,
+            });
+        }
+        let mut fields = Vec::new();
+        for (id, name) in [(0, "b"), (1, "s")] {
+            fields.push(Arc::new(
+                Type::primitive_type_builder(name, PhysicalType::INT32)
+                    .with_id(Some(id))
+                    .with_repetition(parquet::basic::Repetition::REQUIRED)
+                    .build()?,
+            ));
+        }
+        let schema = Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(fields)
+                .build()?,
+        );
+        let props = Arc::new(
+            WriterProperties::builder()
+                .set_dictionary_enabled(false)
+                .set_statistics_enabled(if statistics {
+                    parquet::file::properties::EnabledStatistics::Chunk
+                } else {
+                    parquet::file::properties::EnabledStatistics::None
+                })
+                .set_key_value_metadata(Some(vec![KeyValue::new(
+                    "questdb".to_string(),
+                    qdb_meta.serialize()?,
+                )]))
+                .build(),
+        );
+        let row_groups: [[&[i32]; 2]; 2] = [
+            [&[0, 0], &[0, 0]],
+            [&[0, 0, -128, 127, 5], &[0, 0, -32768, 32767, 5]],
+        ];
+        let mut cursor = Cursor::new(Vec::new());
+        let mut fw = SerializedFileWriter::new(&mut cursor, schema, props)?;
+        for columns in row_groups {
+            let mut rg = fw.next_row_group()?;
+            for values in columns {
+                let mut cw = rg.next_column()?.expect("schema has two columns");
+                cw.typed::<parquet::data_type::Int32Type>()
+                    .write_batch(values, None, None)?;
+                cw.close()?;
+            }
+            rg.close()?;
+        }
+        fw.close()?;
+        Ok(cursor.into_inner())
+    }
+
+    fn read_i32s(rgb: &RowGroupBuffers, col: usize) -> Vec<i32> {
+        rgb.column_bufs[col]
+            .data_vec
+            .as_slice()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_ne_bytes(*c))
+            .collect()
+    }
+
+    fn read_i64s(rgb: &RowGroupBuffers, col: usize) -> Vec<i64> {
+        rgb.column_bufs[col]
+            .data_vec
+            .as_slice()
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| i64::from_ne_bytes(*c))
+            .collect()
+    }
+
+    // The footer decoder reads the column top from QdbMeta. A Required BYTE/SHORT chunk
+    // read as INT/LONG must return NULL for the top rows of a row group the top only
+    // partly covers, as native ALTER does, and keep the stored values after the top. No
+    // null count verifies the top here: it holds over the rows that decode to 0.
+    #[test]
+    fn decode_row_group_stamps_legacy_required_byte_short_top() -> ParquetResult<()> {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let buf = gen_legacy_required_byte_short_top_parquet(false)?;
+        let buf_len = buf.len() as u64;
+        let mut reader = Cursor::new(&buf);
+        let decoder = ParquetDecoder::read(allocator.clone(), &mut reader, buf_len)?;
+        let mut rgb = RowGroupBuffers::new(allocator);
+        let mut ctx = DecodeContext::new(buf.as_ptr(), buf_len);
+        let columns = [
+            (0, ColumnTypeTag::Int.into_type()),
+            (1, ColumnTypeTag::Long.into_type()),
+        ];
+        const INT_NULL: i32 = i32::MIN;
+        const LONG_NULL: i64 = i64::MIN;
+
+        assert_eq!(
+            decoder.decode_row_group(&mut ctx, &mut rgb, &columns, 1, 0, 5)?,
+            5
+        );
+        assert_eq!(read_i32s(&rgb, 0), vec![INT_NULL, 0, -128, 127, 5]);
+        assert_eq!(read_i64s(&rgb, 1), vec![LONG_NULL, 0, -32768, 32767, 5]);
+
+        // A window that starts after the top keeps every row. decode_row_group returns
+        // the row count of the pages it read, which is the whole chunk.
+        assert_eq!(
+            decoder.decode_row_group(&mut ctx, &mut rgb, &columns, 1, 1, 5)?,
+            5
+        );
+        assert_eq!(read_i32s(&rgb, 0), vec![0, -128, 127, 5]);
+        assert_eq!(read_i64s(&rgb, 1), vec![0, -32768, 32767, 5]);
+
+        // Compacting filtered decode: rows 0, 1 and 4 of the window.
+        assert_eq!(
+            decoder.decode_row_group_filtered::<false>(
+                &mut ctx,
+                &mut rgb,
+                0,
+                &columns,
+                1,
+                0,
+                5,
+                &[0, 1, 4],
+            )?,
+            3
+        );
+        assert_eq!(read_i32s(&rgb, 0), vec![INT_NULL, 0, 5]);
+        assert_eq!(read_i64s(&rgb, 1), vec![LONG_NULL, 0, 5]);
+
+        // Filling filtered decode: rows 0 and 2 decode, the others read NULL.
+        assert_eq!(
+            decoder.decode_row_group_filtered::<true>(
+                &mut ctx,
+                &mut rgb,
+                0,
+                &columns,
+                1,
+                0,
+                5,
+                &[0, 2],
+            )?,
+            5
+        );
+        assert_eq!(
+            read_i32s(&rgb, 0),
+            vec![INT_NULL, INT_NULL, -128, INT_NULL, INT_NULL]
+        );
+        assert_eq!(
+            read_i64s(&rgb, 1),
+            vec![LONG_NULL, LONG_NULL, -32768, LONG_NULL, LONG_NULL]
+        );
+        Ok(())
+    }
+
+    // A chunk below the top that counts no NULL contradicts it: the merge of QuestDB 9.3.3 or
+    // older that wrote such a row group kept the top of the old footer, and the `_pm` decoder
+    // reads the rows as stored. The footer decoder reads them as stored too: the top ends, row
+    // group 0 decodes, and nothing is stamped NULL.
+    #[test]
+    fn decode_row_group_ignores_top_contradicted_by_null_counts() -> ParquetResult<()> {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let buf = gen_legacy_required_byte_short_top_parquet(true)?;
+        let buf_len = buf.len() as u64;
+        let mut reader = Cursor::new(&buf);
+        let decoder = ParquetDecoder::read(allocator.clone(), &mut reader, buf_len)?;
+        assert_eq!(
+            decoder.qdb_meta.as_ref().map(|m| m
+                .schema
+                .iter()
+                .map(|c| c.column_top)
+                .collect::<Vec<_>>()),
+            Some(vec![0, 0])
+        );
+        let mut rgb = RowGroupBuffers::new(allocator);
+        let mut ctx = DecodeContext::new(buf.as_ptr(), buf_len);
+        let columns = [
+            (0, ColumnTypeTag::Int.into_type()),
+            (1, ColumnTypeTag::Long.into_type()),
+        ];
+        assert_eq!(
+            decoder.decode_row_group(&mut ctx, &mut rgb, &columns, 0, 0, 2)?,
+            2
+        );
+        assert_eq!(read_i32s(&rgb, 0), vec![0, 0]);
+        assert!(rgb.column_bufs[0].top_rows().is_empty());
+        assert_eq!(
+            decoder.decode_row_group(&mut ctx, &mut rgb, &columns, 1, 0, 5)?,
+            5
+        );
+        assert_eq!(read_i32s(&rgb, 0), vec![0, 0, -128, 127, 5]);
+        assert_eq!(read_i64s(&rgb, 1), vec![0, 0, -32768, 32767, 5]);
+        assert!(rgb.column_bufs[0].top_rows().is_empty());
+        Ok(())
+    }
+
+    // Without null counts, a value that decodes below the top shows it stale: the chunk has no
+    // leading NULL, and every row reads as stored.
+    #[test]
+    fn decode_row_group_ends_unverified_top_over_value() -> ParquetResult<()> {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        // the top of 5 covers rows 0, 1, 2 of row group 1, which hold 0, 0 and the minimum
+        let buf = gen_legacy_required_byte_short_parquet(false, 5)?;
+        let buf_len = buf.len() as u64;
+        let mut reader = Cursor::new(&buf);
+        let decoder = ParquetDecoder::read(allocator.clone(), &mut reader, buf_len)?;
+        let mut rgb = RowGroupBuffers::new(allocator);
+        let mut ctx = DecodeContext::new(buf.as_ptr(), buf_len);
+        let columns = [
+            (0, ColumnTypeTag::Int.into_type()),
+            (1, ColumnTypeTag::Long.into_type()),
+        ];
+        assert_eq!(
+            decoder.decode_row_group(&mut ctx, &mut rgb, &columns, 1, 0, 5)?,
+            5
+        );
+        assert_eq!(read_i32s(&rgb, 0), vec![0, 0, -128, 127, 5]);
+        assert_eq!(read_i64s(&rgb, 1), vec![0, 0, -32768, 32767, 5]);
+        assert!(rgb.column_bufs[0].top_rows().is_empty());
+        assert!(rgb.column_bufs[1].top_rows().is_empty());
+        // a window that ends past the top decides on the top rows it holds
+        assert_eq!(
+            decoder.decode_row_group(&mut ctx, &mut rgb, &columns, 1, 0, 4)?,
+            5
+        );
+        assert_eq!(read_i32s(&rgb, 0), vec![0, 0, -128, 127]);
+        assert!(rgb.column_bufs[0].top_rows().is_empty());
+        Ok(())
+    }
+
+    // A file with definition levels and a stale QdbMeta column top: BYTE column `b` and SHORT
+    // column `s`, Optional, with QdbMeta column_top 3 and no statistics, so no null count can
+    // verify the top. Its one row group of 5 rows stores 0, 0 and 0 below the top, as a merge
+    // that gave the top rows values writes them, then holds 2 def-level-0 NULLs.
+    fn gen_optional_byte_short_stale_top_parquet() -> ParquetResult<Vec<u8>> {
+        let mut qdb_meta = QdbMeta::new(2);
+        for tag in [ColumnTypeTag::Byte, ColumnTypeTag::Short] {
+            qdb_meta.schema.push(QdbMetaCol {
+                column_type: tag.into_type(),
+                column_top: 3,
+                format: None,
+                ascii: None,
+                id: None,
+            });
+        }
+        let mut fields = Vec::new();
+        for (id, name) in [(0, "b"), (1, "s")] {
+            fields.push(Arc::new(
+                Type::primitive_type_builder(name, PhysicalType::INT32)
+                    .with_id(Some(id))
+                    .with_repetition(parquet::basic::Repetition::OPTIONAL)
+                    .build()?,
+            ));
+        }
+        let schema = Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(fields)
+                .build()?,
+        );
+        let props = Arc::new(
+            WriterProperties::builder()
+                .set_dictionary_enabled(false)
+                .set_statistics_enabled(parquet::file::properties::EnabledStatistics::None)
+                .set_key_value_metadata(Some(vec![KeyValue::new(
+                    "questdb".to_string(),
+                    qdb_meta.serialize()?,
+                )]))
+                .build(),
+        );
+        let mut cursor = Cursor::new(Vec::new());
+        let mut fw = SerializedFileWriter::new(&mut cursor, schema, props)?;
+        let mut rg = fw.next_row_group()?;
+        for _ in 0..2 {
+            let mut cw = rg.next_column()?.expect("schema has two columns");
+            cw.typed::<parquet::data_type::Int32Type>().write_batch(
+                &[0, 0, 0],
+                Some(&[1, 1, 1, 0, 0]),
+                None,
+            )?;
+            cw.close()?;
+        }
+        rg.close()?;
+        fw.close()?;
+        Ok(cursor.into_inner())
+    }
+
+    // The definition levels of a chunk hold its NULLs. The footer decoder reads a BYTE/SHORT
+    // chunk with def levels as INT/LONG through them alone, as the `_pm` decoder does: the 0s
+    // stored below a stale QdbMeta top stay 0, and the def-level-0 rows read NULL, in plain,
+    // compacting and filling decodes.
+    #[test]
+    fn decode_row_group_reads_nulls_of_chunk_with_def_levels() -> ParquetResult<()> {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let buf = gen_optional_byte_short_stale_top_parquet()?;
+        let buf_len = buf.len() as u64;
+        let mut reader = Cursor::new(&buf);
+        let decoder = ParquetDecoder::read(allocator.clone(), &mut reader, buf_len)?;
+        let mut rgb = RowGroupBuffers::new(allocator);
+        let mut ctx = DecodeContext::new(buf.as_ptr(), buf_len);
+        let columns = [
+            (0, ColumnTypeTag::Int.into_type()),
+            (1, ColumnTypeTag::Long.into_type()),
+        ];
+        const INT_NULL: i32 = i32::MIN;
+        const LONG_NULL: i64 = i64::MIN;
+
+        assert_eq!(
+            decoder.decode_row_group(&mut ctx, &mut rgb, &columns, 0, 0, 5)?,
+            5
+        );
+        assert_eq!(read_i32s(&rgb, 0), vec![0, 0, 0, INT_NULL, INT_NULL]);
+        assert_eq!(read_i64s(&rgb, 1), vec![0, 0, 0, LONG_NULL, LONG_NULL]);
+
+        // Compacting filtered decode: rows 0 and 4.
+        assert_eq!(
+            decoder.decode_row_group_filtered::<false>(
+                &mut ctx,
+                &mut rgb,
+                0,
+                &columns,
+                0,
+                0,
+                5,
+                &[0, 4],
+            )?,
+            2
+        );
+        assert_eq!(read_i32s(&rgb, 0), vec![0, INT_NULL]);
+        assert_eq!(read_i64s(&rgb, 1), vec![0, LONG_NULL]);
+
+        // Filling filtered decode: rows 1 and 3 decode, the others read NULL.
+        assert_eq!(
+            decoder.decode_row_group_filtered::<true>(
+                &mut ctx,
+                &mut rgb,
+                0,
+                &columns,
+                0,
+                0,
+                5,
+                &[1, 3],
+            )?,
+            5
+        );
+        assert_eq!(
+            read_i32s(&rgb, 0),
+            vec![INT_NULL, 0, INT_NULL, INT_NULL, INT_NULL]
+        );
+        assert_eq!(
+            read_i64s(&rgb, 1),
+            vec![LONG_NULL, 0, LONG_NULL, LONG_NULL, LONG_NULL]
+        );
+        Ok(())
+    }
+
+    // A filling filtered decode decides on the rows of the top it decodes, not on the NULLs it
+    // fills in for the rows it skips.
+    #[test]
+    fn decode_row_group_filtered_checks_decoded_rows_of_unverified_top() -> ParquetResult<()> {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let buf = gen_legacy_required_byte_short_top_parquet(false)?;
+        let buf_len = buf.len() as u64;
+        let mut reader = Cursor::new(&buf);
+        let decoder = ParquetDecoder::read(allocator.clone(), &mut reader, buf_len)?;
+        let mut rgb = RowGroupBuffers::new(allocator);
+        let mut ctx = DecodeContext::new(buf.as_ptr(), buf_len);
+        let columns = [(0, ColumnTypeTag::Int.into_type())];
+        const INT_NULL: i32 = i32::MIN;
+        // the top of 3 covers row 0 of row group 1, which holds 0: it holds
+        assert_eq!(
+            decoder.decode_row_group_filtered::<true>(
+                &mut ctx,
+                &mut rgb,
+                0,
+                &columns,
+                1,
+                0,
+                5,
+                &[0, 3],
+            )?,
+            5
+        );
+        assert_eq!(
+            read_i32s(&rgb, 0),
+            vec![INT_NULL, INT_NULL, INT_NULL, 127, INT_NULL]
+        );
+        assert_eq!(rgb.column_bufs[0].top_rows(), &[[0, 1]]);
         Ok(())
     }
 
@@ -776,6 +1632,88 @@ mod tests {
     }
 
     #[test]
+    fn no_skip_row_group_is_null_char_with_stored_zero() -> ParquetResult<()> {
+        // A CHAR NULL is (char) 0, an in-domain value the writer stores at definition level 1,
+        // so null_count stays 0 while the row IS null to QuestDB. Skipping on that count drops
+        // every row native storage returns. A REQUIRED column reproduces it exactly: no row can
+        // reach definition level 0, so null_count is Some(0) whatever the values are.
+        //
+        // This covers ParquetDecoder::can_skip_row_group, the arm read_parquet() takes. Its twin in
+        // parquet_metadata::skip is what a CONVERT PARTITION TO PARQUET table reads, and the two
+        // must agree - see writer_undercounts_nulls.
+        let buf = gen_i32_parquet_with_stats(&[0, 97, 98])?;
+        let decoder = read_decoder(&buf)?;
+
+        let filters = [make_filter_with_op_and_type(
+            0,
+            0,
+            0,
+            FILTER_OP_IS_NULL,
+            ColumnTypeTag::Char as i32,
+        )];
+        assert!(
+            !decoder.can_skip_row_group(0, &buf, &filters, u64::MAX)?,
+            "IS NULL must not skip a CHAR group: null_count cannot see a stored (char) 0"
+        );
+
+        // An INT group of the same shape has no such hidden null, so it still skips - the gate is
+        // per type, not a blanket surrender of the IS NULL skip.
+        let filters = [make_filter_with_op_and_type(
+            0,
+            0,
+            0,
+            FILTER_OP_IS_NULL,
+            ColumnTypeTag::Int as i32,
+        )];
+        assert!(
+            decoder.can_skip_row_group(0, &buf, &filters, u64::MAX)?,
+            "IS NULL should still skip an INT group whose null_count is 0"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn no_skip_row_group_eq_null_double_with_infinity() -> ParquetResult<()> {
+        // Numbers.isNull(double) is an exponent-bits test, so QuestDB calls +/-Infinity NULL and
+        // Numbers.equals calls it EQUAL to a NaN bound - `d = null::double` matches that row
+        // natively. The writer counts only is_nan(), so null_count stays 0 and the EQ arm, which
+        // keeps the group only `if has_nulls`, pruned the row away.
+        //
+        // Same division as the CHAR test above: this is the read_parquet() arm.
+        let buf = gen_f64_parquet_with_stats(&[1.0, f64::INFINITY])?;
+        let decoder = read_decoder(&buf)?;
+
+        let v: Vec<f64> = vec![f64::NAN];
+        let filters = [make_filter_with_op_and_type(
+            0,
+            1,
+            v.as_ptr() as u64,
+            FILTER_OP_EQ,
+            ColumnTypeTag::Double as i32,
+        )];
+        assert!(
+            !decoder.can_skip_row_group(0, &buf, &filters, u64::MAX)?,
+            "EQ on a NULL bound must not skip a DOUBLE group: an infinity is an uncounted null"
+        );
+
+        // A finite bound outside the range still prunes, so the group did not simply become
+        // unprunable.
+        let v: Vec<f64> = vec![-5.0];
+        let filters = [make_filter_with_op_and_type(
+            0,
+            1,
+            v.as_ptr() as u64,
+            FILTER_OP_EQ,
+            ColumnTypeTag::Double as i32,
+        )];
+        assert!(
+            decoder.can_skip_row_group(0, &buf, &filters, u64::MAX)?,
+            "a finite bound outside [min, max] should still skip"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn skip_row_group_is_not_null_all_nulls() -> ParquetResult<()> {
         // All nulls: null_count == num_values → IS NOT NULL should skip
         let data: Vec<i64> = vec![];
@@ -804,6 +1742,65 @@ mod tests {
             !decoder.can_skip_row_group(0, &buf, &filters, u64::MAX)?,
             "IS NOT NULL should not skip when some non-nulls exist"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn no_skip_row_group_is_not_null_over_column_top_of_null_free_type() -> ParquetResult<()> {
+        // BOOLEAN, BYTE and SHORT carry no NULL sentinel, so `IS NOT NULL` is a constant TRUE over
+        // them: a column-top row decodes back as 0/false and native storage returns it. The writer
+        // still records that row at definition level 0, so a row group lying wholly inside a column
+        // top reports null_count == num_values, which this arm otherwise reads as "every value is
+        // null" and skips. See ParquetDecoder::is_null_free_type.
+        //
+        // This test is the guard's only coverage on this arm - ParquetDecoder::can_skip_row_group,
+        // the one read_parquet() takes. Its twin in parquet_metadata::skip, which a CONVERT
+        // PARTITION TO PARQUET table reads, carries its own guard coverage in
+        // parquet_metadata::skip::tests::no_skip_is_not_null_over_column_top_of_null_free_type.
+        // PushdownFilterExtractor.isNullOpPushable refuses a null op for these three types, so no
+        // SQL query reaches the guard - see its doc comment for why opening that gate would recover
+        // nothing.
+        let data: Vec<i64> = vec![];
+        let def_levels: Vec<i16> = vec![0, 0, 0]; // 3 rows, all column top
+        let buf = gen_nullable_i64_parquet(&data, &def_levels)?;
+        let decoder = read_decoder(&buf)?;
+
+        // The arm answers from the null count alone and returns before it reads the physical type,
+        // so an INT64 file carries these narrower QuestDB types faithfully for this branch.
+        for tag in [
+            ColumnTypeTag::Boolean,
+            ColumnTypeTag::Byte,
+            ColumnTypeTag::Short,
+        ] {
+            let filters = [make_filter_with_op_and_type(
+                0,
+                0,
+                0,
+                FILTER_OP_IS_NOT_NULL,
+                tag as i32,
+            )];
+            assert!(
+                !decoder.can_skip_row_group(0, &buf, &filters, u64::MAX)?,
+                "{tag:?}: IS NOT NULL must not skip a group lying wholly inside a column top"
+            );
+        }
+
+        // CHAR shares the zero decoding, but `(char) 0` genuinely IS its NULL, and every other type
+        // reaches definition level 0 only for a real NULL. The skip stays right for all of them, so
+        // the guard costs only the pruning that was wrong.
+        for tag in [ColumnTypeTag::Char, ColumnTypeTag::Int, ColumnTypeTag::Long] {
+            let filters = [make_filter_with_op_and_type(
+                0,
+                0,
+                0,
+                FILTER_OP_IS_NOT_NULL,
+                tag as i32,
+            )];
+            assert!(
+                decoder.can_skip_row_group(0, &buf, &filters, u64::MAX)?,
+                "{tag:?}: an all-null group should still skip for IS NOT NULL"
+            );
+        }
         Ok(())
     }
 
@@ -923,6 +1920,240 @@ mod tests {
             ptr,
             column_type: column_type as u64,
         }
+    }
+
+    /// Writes a nullable INT32 column. A `def_levels` entry of 0 is the definition level a QuestDB
+    /// column top is stored at, so the row group carries both real values and rows a BYTE, SHORT or
+    /// CHAR reader decodes back as 0.
+    fn gen_nullable_i32_parquet(
+        values: &[i32],
+        def_levels: &[i16],
+        with_bloom: bool,
+    ) -> ParquetResult<Vec<u8>> {
+        let col = Arc::new(
+            Type::primitive_type_builder("val", PhysicalType::INT32)
+                .with_id(Some(0))
+                .with_repetition(parquet::basic::Repetition::OPTIONAL)
+                .build()?,
+        );
+        let schema = Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(vec![col])
+                .build()?,
+        );
+        let mut props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_bloom_filter_enabled(with_bloom)
+            .set_statistics_enabled(parquet::file::properties::EnabledStatistics::Chunk);
+        if with_bloom {
+            props = props
+                .set_bloom_filter_ndv(values.len() as u64)
+                .set_bloom_filter_fpp(0.001)
+                .set_bloom_filter_position(BloomFilterPosition::AfterRowGroup);
+        }
+        let mut cursor = Cursor::new(Vec::new());
+        let mut fw = SerializedFileWriter::new(&mut cursor, schema, Arc::new(props.build()))?;
+        let mut rg = fw.next_row_group()?;
+        if let Some(mut cw) = rg.next_column()? {
+            let tw = cw.typed::<parquet::data_type::Int32Type>();
+            tw.write_batch(values, Some(def_levels), None)?;
+            cw.close()?;
+        }
+        rg.close()?;
+        fw.close()?;
+        Ok(cursor.into_inner())
+    }
+
+    /// The tags [`crate::parquet_read::ParquetDecoder::has_matchable_zero_nulls`] reports: their
+    /// column tops sit at definition level 0 yet decode back as 0, so 0 is a value the row group
+    /// can match even though no statistic and no bloom entry mentions it.
+    fn zero_decoding_tags() -> [(ColumnTypeTag, &'static str); 3] {
+        [
+            (ColumnTypeTag::Byte, "BYTE"),
+            (ColumnTypeTag::Short, "SHORT"),
+            (ColumnTypeTag::Char, "CHAR"),
+        ]
+    }
+
+    /// Covers the min/max half of the column-top zero guard on the `read_parquet()` arm, the one
+    /// `widen_int32_stats_to_include_zero` implements.
+    ///
+    /// A BYTE, SHORT or CHAR column top is written at definition level 0 and decodes back as 0, but
+    /// it never reaches the statistics: a row group holding `[5, 6]` plus a column top reports
+    /// min=5. `WHERE c = 0` and `WHERE c < 1` both match those rows natively, so pruning on the raw
+    /// statistics dropped rows native storage returns.
+    ///
+    /// Its twin in `parquet_metadata::skip` calls the same widening helper for the
+    /// CONVERT PARTITION TO PARQUET path, and the two must agree.
+    #[test]
+    fn no_skip_row_group_zero_matching_filter_over_column_top() -> ParquetResult<()> {
+        // 5 rows: two values, three column-top rows. Statistics report min=5, max=6, null_count=3.
+        let buf = gen_nullable_i32_parquet(&[5, 6], &[0, 1, 1, 0, 0], false)?;
+        let decoder = read_decoder(&buf)?;
+
+        for (tag, name) in zero_decoding_tags() {
+            // c = 0 matches every column-top row, so the group must survive.
+            let v: Vec<i32> = vec![0];
+            let filters = [make_filter_with_op_and_type(
+                0,
+                1,
+                v.as_ptr() as u64,
+                FILTER_OP_EQ,
+                tag as i32,
+            )];
+            assert!(
+                !decoder.can_skip_row_group(0, &buf, &filters, u64::MAX)?,
+                "{name}: EQ 0 must not skip a group whose column top decodes as 0"
+            );
+
+            // c < 1 matches them too, and a raw min of 5 says otherwise.
+            let v: Vec<i32> = vec![1];
+            let filters = [make_filter_with_op_and_type(
+                0,
+                1,
+                v.as_ptr() as u64,
+                FILTER_OP_LT,
+                tag as i32,
+            )];
+            assert!(
+                !decoder.can_skip_row_group(0, &buf, &filters, u64::MAX)?,
+                "{name}: LT 1 must not skip a group whose column top decodes as 0"
+            );
+
+            // Widening reaches 0 and stops there: a bound outside [0, 6] still prunes, so the
+            // guard costs only the pruning that was wrong.
+            let v: Vec<i32> = vec![7];
+            let filters = [make_filter_with_op_and_type(
+                0,
+                1,
+                v.as_ptr() as u64,
+                FILTER_OP_EQ,
+                tag as i32,
+            )];
+            assert!(
+                decoder.can_skip_row_group(0, &buf, &filters, u64::MAX)?,
+                "{name}: EQ 7 lies outside the widened [0, 6] and should still skip"
+            );
+
+            let v: Vec<i32> = vec![6];
+            let filters = [make_filter_with_op_and_type(
+                0,
+                1,
+                v.as_ptr() as u64,
+                FILTER_OP_GT,
+                tag as i32,
+            )];
+            assert!(
+                decoder.can_skip_row_group(0, &buf, &filters, u64::MAX)?,
+                "{name}: GT 6 lies above the widened max of 6 and should still skip"
+            );
+        }
+
+        // An INT column top decodes as i32::MIN, a genuine NULL, so nothing is widened and EQ 0
+        // still prunes. The guard is per type, not a blanket surrender of the skip.
+        let v: Vec<i32> = vec![0];
+        let filters = [make_filter_with_op_and_type(
+            0,
+            1,
+            v.as_ptr() as u64,
+            FILTER_OP_EQ,
+            ColumnTypeTag::Int as i32,
+        )];
+        assert!(
+            decoder.can_skip_row_group(0, &buf, &filters, u64::MAX)?,
+            "EQ 0 should still skip an INT group: its column top is not a zero"
+        );
+        Ok(())
+    }
+
+    /// Covers the bloom half of the same guard on the `read_parquet()` arm: the
+    /// `has_implicit_zeros` arm of `all_values_absent_from_bloom`.
+    ///
+    /// A bloom filter stores exact hashes, so widening the statistics cannot express the implicit
+    /// zero. The column-top rows were never hashed into the set, a 0 probe therefore reports
+    /// absent, and the EQ arm skips on that answer before it ever consults min/max.
+    #[test]
+    fn no_skip_row_group_bloom_zero_probe_over_column_top() -> ParquetResult<()> {
+        let values: Vec<i32> = vec![5, 6, 7, 9, 11, 13, 15, 17, 19, 21];
+        let mut def_levels: Vec<i16> = vec![1; values.len()];
+        def_levels.extend_from_slice(&[0, 0, 0]);
+        let buf = gen_nullable_i32_parquet(&values, &def_levels, true)?;
+        let decoder = read_decoder(&buf)?;
+
+        // The bloom filter is live and doing the pruning: 8 lies inside [5, 21], so min/max cannot
+        // prune it, yet the set reports it absent and the group is skipped on that alone. Without
+        // this the assertions below would pass on an empty bitset and prove nothing.
+        let v: Vec<i32> = vec![8];
+        let filters = [make_filter_with_op_and_type(
+            0,
+            1,
+            v.as_ptr() as u64,
+            FILTER_OP_EQ,
+            ColumnTypeTag::Int as i32,
+        )];
+        assert!(
+            decoder.can_skip_row_group(0, &buf, &filters, u64::MAX)?,
+            "the bloom filter must prune 8, which lies inside [5, 21]"
+        );
+
+        for (tag, name) in zero_decoding_tags() {
+            // 0 is absent from the set, yet three column-top rows decode as 0.
+            let v: Vec<i32> = vec![0];
+            let filters = [make_filter_with_op_and_type(
+                0,
+                1,
+                v.as_ptr() as u64,
+                FILTER_OP_EQ,
+                tag as i32,
+            )];
+            assert!(
+                !decoder.can_skip_row_group(0, &buf, &filters, u64::MAX)?,
+                "{name}: a 0 probe must not prune on a bloom set the column top never entered"
+            );
+
+            // Only the 0 probe is spared: any other absent value still prunes on the bloom answer.
+            let v: Vec<i32> = vec![8];
+            let filters = [make_filter_with_op_and_type(
+                0,
+                1,
+                v.as_ptr() as u64,
+                FILTER_OP_EQ,
+                tag as i32,
+            )];
+            assert!(
+                decoder.can_skip_row_group(0, &buf, &filters, u64::MAX)?,
+                "{name}: EQ 8 is absent from the set and should still skip"
+            );
+
+            // A value the set does hold keeps the group, as it always did.
+            let v: Vec<i32> = vec![13];
+            let filters = [make_filter_with_op_and_type(
+                0,
+                1,
+                v.as_ptr() as u64,
+                FILTER_OP_EQ,
+                tag as i32,
+            )];
+            assert!(
+                !decoder.can_skip_row_group(0, &buf, &filters, u64::MAX)?,
+                "{name}: EQ 13 is in the row group and must not skip"
+            );
+        }
+
+        // INT once more: its column top is a genuine NULL, so a 0 probe prunes on the bloom answer.
+        let v: Vec<i32> = vec![0];
+        let filters = [make_filter_with_op_and_type(
+            0,
+            1,
+            v.as_ptr() as u64,
+            FILTER_OP_EQ,
+            ColumnTypeTag::Int as i32,
+        )];
+        assert!(
+            decoder.can_skip_row_group(0, &buf, &filters, u64::MAX)?,
+            "EQ 0 should still skip an INT group: no column-top zero was left out of the set"
+        );
+        Ok(())
     }
 
     #[test]
@@ -1465,6 +2696,122 @@ mod tests {
             err_msg.contains("exceeds"),
             "error should mention 'exceeds': {err_msg}"
         );
+    }
+
+    /// Rewrite the `null_count` statistic of row group 0, column 0. Parquet stores the count
+    /// signed and QuestDB reads files other tools wrote, so a negative count is something the
+    /// decoder has to survive; nothing in the writer can produce one.
+    fn override_null_count(decoder: &mut ParquetDecoder, null_count: Option<i64>) {
+        let row_group = &mut decoder.metadata.row_groups[0];
+        let num_rows = row_group.num_rows();
+        let total_byte_size = row_group.total_byte_size();
+        let mut columns = row_group.take_columns();
+        let column = columns.remove(0);
+        let descriptor = column.descriptor().clone();
+        let mut column_chunk = column.into_thrift();
+        let statistics = column_chunk
+            .meta_data
+            .as_mut()
+            .expect("column chunk has metadata")
+            .statistics
+            .as_mut()
+            .expect("column chunk has statistics");
+        statistics.null_count = null_count;
+        columns.insert(0, ColumnChunkMetaData::new(column_chunk, descriptor));
+        *row_group = RowGroupMetaData::_new(columns, num_rows, total_byte_size);
+    }
+
+    #[test]
+    fn no_skip_eq_null_when_parquet_null_count_is_negative() -> ParquetResult<()> {
+        // Ten values, every other one null, so the row group genuinely holds nulls.
+        let values: Vec<i64> = (100..110).collect();
+        let def_levels: Vec<i16> = (0..10).map(|i| i % 2).collect();
+        let buf = gen_nullable_i64_parquet(&values, &def_levels)?;
+
+        let sentinel: Vec<i64> = vec![i64::MIN]; // the LONG null sentinel
+        let filters = [make_filter_with_op_and_type(
+            0,
+            1,
+            sentinel.as_ptr() as u64,
+            FILTER_OP_EQ,
+            ColumnTypeTag::Long as i32,
+        )];
+
+        // A negative count carries no information, but reading it as "no nulls" let the sentinel
+        // be pruned against min/max - the sentinel is below every real value, so the row group
+        // and its null rows disappeared.
+        for null_count in [Some(-1i64), Some(-5), Some(i64::MIN)] {
+            let mut decoder = read_decoder(&buf)?;
+            override_null_count(&mut decoder, null_count);
+            assert!(
+                !decoder.can_skip_row_group(0, &buf, &filters, u64::MAX)?,
+                "a negative null count must not read as null-free [null_count={null_count:?}]"
+            );
+        }
+
+        // An absent count was already conservative; keep it that way.
+        let mut decoder = read_decoder(&buf)?;
+        override_null_count(&mut decoder, None);
+        assert!(!decoder.can_skip_row_group(0, &buf, &filters, u64::MAX)?);
+
+        // The writer's own count says nulls are present, so this cannot prune either.
+        let decoder = read_decoder(&buf)?;
+        assert!(!decoder.can_skip_row_group(0, &buf, &filters, u64::MAX)?);
+
+        // Control: an honest zero count really is null-free, so the sentinel still prunes. Without
+        // this the assertions above would pass on a decoder that never prunes anything.
+        let mut decoder = read_decoder(&buf)?;
+        override_null_count(&mut decoder, Some(0));
+        assert!(
+            decoder.can_skip_row_group(0, &buf, &filters, u64::MAX)?,
+            "a zero null count must keep pruning the NULL sentinel"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bloom_probe_declines_structurally_invalid_bitset() -> ParquetResult<()> {
+        use crate::parquet_read::ColumnFilterValues;
+        use parquet2::schema::types::PhysicalType;
+
+        // `is_in_set` indexes a whole 32-byte block without bounds checks, so anything that is
+        // not a whole number of blocks either panics - aborting the JVM through JNI - or probes a
+        // set the writer never filled that way. Both callers are supposed to have rejected such a
+        // bitset before this point; the probe declines it as well rather than trust them.
+        let value: i64 = 42;
+        let filter_desc = ColumnFilterValues {
+            count: 1,
+            ptr: &value as *const i64 as u64,
+            buf_end: unsafe { (&value as *const i64).add(1) } as u64,
+        };
+        for len in [0usize, 1, 31, 33, 63] {
+            let bitset = vec![0u8; len];
+            assert!(
+                !ParquetDecoder::all_values_absent_from_bloom(
+                    &bitset,
+                    &PhysicalType::Int64,
+                    &filter_desc,
+                    false,
+                    false,
+                    false,
+                    ColumnTypeTag::Long as i32,
+                )?,
+                "a bitset of {len} bytes must not answer 'absent'"
+            );
+        }
+        // Control: an all-zero WHOLE block really does answer "absent", so the guard above is
+        // rejecting the invalid lengths rather than the probe having no teeth.
+        let bitset = vec![0u8; 32];
+        assert!(ParquetDecoder::all_values_absent_from_bloom(
+            &bitset,
+            &PhysicalType::Int64,
+            &filter_desc,
+            false,
+            false,
+            false,
+            ColumnTypeTag::Long as i32,
+        )?);
+        Ok(())
     }
 
     #[test]

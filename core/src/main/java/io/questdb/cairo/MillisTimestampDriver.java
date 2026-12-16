@@ -66,7 +66,7 @@ import static io.questdb.std.datetime.TimeZoneRuleFactory.RESOLUTION_MILLIS;
 public class MillisTimestampDriver implements TimestampDriver {
     public static final TimestampDriver INSTANCE = new MillisTimestampDriver();
     private final Clock clock = MillisecondClockImpl.INSTANCE;
-    private final ColumnTypeConverter.Fixed2VarConverter converterDate2Str = this::append;
+    private final ColumnTypeConverter.Fixed2VarConverter converterDate2Str = (addr, sink, unused1, unused2) -> append(addr, sink);
     private final ColumnTypeConverter.Var2FixedConverter<CharSequence> converterStr2Date = this::appendToMem;
 
     private MillisTimestampDriver() {
@@ -392,6 +392,30 @@ public class MillisTimestampDriver implements TimestampDriver {
     }
 
     @Override
+    public long getMaxDesignatedTimestamp() {
+        // millis cannot be a designated timestamp (validateBounds is unsupported); stay conservative
+        return Long.MAX_VALUE;
+    }
+
+    @Override
+    public long getMaxUnitValue(char unit) {
+        return switch (unit) {
+            // nanos and micros convert by dividing, so no count of them overflows millis
+            case 'n' -> Long.MAX_VALUE;
+            case 'u', 'U' -> Long.MAX_VALUE;
+            case 'T' -> Long.MAX_VALUE;
+            case 's' -> Long.MAX_VALUE / Dates.SECOND_MILLIS;
+            // from() narrows these four to int before scaling, so the narrowing caps them
+            // whenever it bites before the multiply does
+            case 'm' -> Math.min(Integer.MAX_VALUE, Long.MAX_VALUE / Dates.MINUTE_MILLIS);
+            case 'H', 'h' -> Math.min(Integer.MAX_VALUE, Long.MAX_VALUE / Dates.HOUR_MILLIS);
+            case 'd' -> Math.min(Integer.MAX_VALUE, Long.MAX_VALUE / Dates.DAY_MILLIS);
+            case 'w' -> Math.min(Integer.MAX_VALUE, Long.MAX_VALUE / Dates.WEEK_MILLIS);
+            default -> 0;
+        };
+    }
+
+    @Override
     public int getMicrosOfMilli(long timestamp) {
         if (timestamp == Numbers.LONG_NULL) {
             return Numbers.INT_NULL;
@@ -465,6 +489,11 @@ public class MillisTimestampDriver implements TimestampDriver {
             case YEAR -> Dates::addYears;
             case HOUR -> Dates::addHours;
             case WEEK -> Dates::addWeeks;
+            case MINUTE_5 -> (timestamp, increment) -> Dates.addMinutes(timestamp, increment * 5);
+            case MINUTE_10 -> (timestamp, increment) -> Dates.addMinutes(timestamp, increment * 10);
+            case MINUTE_15 -> (timestamp, increment) -> Dates.addMinutes(timestamp, increment * 15);
+            case MINUTE_20 -> (timestamp, increment) -> Dates.addMinutes(timestamp, increment * 20);
+            case MINUTE_30 -> (timestamp, increment) -> Dates.addMinutes(timestamp, increment * 30);
             default -> null;
         };
     }
@@ -477,6 +506,11 @@ public class MillisTimestampDriver implements TimestampDriver {
             case YEAR -> MillisTimestampDriver::partitionCeilYYYY;
             case HOUR -> MillisTimestampDriver::partitionCeilHH;
             case WEEK -> MillisTimestampDriver::partitionCeilWW;
+            case MINUTE_5 -> MillisTimestampDriver::partitionCeilMI5;
+            case MINUTE_10 -> MillisTimestampDriver::partitionCeilMI10;
+            case MINUTE_15 -> MillisTimestampDriver::partitionCeilMI15;
+            case MINUTE_20 -> MillisTimestampDriver::partitionCeilMI20;
+            case MINUTE_30 -> MillisTimestampDriver::partitionCeilMI30;
             default -> null;
         };
     }
@@ -1088,6 +1122,32 @@ public class MillisTimestampDriver implements TimestampDriver {
 
     private static long partitionCeilHH(long millis) {
         return Dates.ceilHH(Math.max(millis, 0));
+    }
+
+    private static long partitionCeilMI(long millis, int minutes) {
+        final long stride = minutes * Dates.MINUTE_MILLIS;
+        final long m = Math.max(millis, 0);
+        return m - m % stride + stride;
+    }
+
+    private static long partitionCeilMI10(long millis) {
+        return partitionCeilMI(millis, 10);
+    }
+
+    private static long partitionCeilMI15(long millis) {
+        return partitionCeilMI(millis, 15);
+    }
+
+    private static long partitionCeilMI20(long millis) {
+        return partitionCeilMI(millis, 20);
+    }
+
+    private static long partitionCeilMI30(long millis) {
+        return partitionCeilMI(millis, 30);
+    }
+
+    private static long partitionCeilMI5(long millis) {
+        return partitionCeilMI(millis, 5);
     }
 
     private static long partitionCeilMM(long millis) {

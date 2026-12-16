@@ -45,7 +45,9 @@ import io.questdb.mp.MPSequence;
 import io.questdb.mp.RingQueue;
 import io.questdb.mp.SCSequence;
 import io.questdb.mp.WorkerPool;
+import io.questdb.mp.WorkerPoolConfiguration;
 import io.questdb.network.IODispatcher;
+import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
@@ -56,20 +58,23 @@ import io.questdb.std.SimpleReadWriteLock;
 import io.questdb.std.Utf8StringObjHashMap;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.DirectUtf8Sequence;
-import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 import io.questdb.tasks.TelemetryTask;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
 import java.util.Arrays;
 import java.util.concurrent.locks.ReadWriteLock;
 
 public class LineTcpMeasurementScheduler implements Closeable {
-    private static final Log LOG = LogFactory.getLog(LineTcpMeasurementScheduler.class);
+    private static final int DEFAULT_SHARED_JOB_COUNT = 2;
+    // Tests swap this logger via reflection through LogFactory.enableGuaranteedLogging().
+    @SuppressWarnings("FieldMayBeFinal")
+    private static Log LOG = LogFactory.getLog(LineTcpMeasurementScheduler.class);
     private final ObjList<TableUpdateDetails>[] assignedTables;
     private final boolean autoCreateNewColumns;
     private final boolean autoCreateNewTables;
@@ -79,26 +84,31 @@ public class LineTcpMeasurementScheduler implements Closeable {
     private final DefaultColumnTypes defaultColumnTypes;
     private final CairoEngine engine;
     private final LowerCaseCharSequenceObjHashMap<TableUpdateDetails> idleTableUpdateDetailsUtf16;
-    private final LineWalAppender lineWalAppender;
     private final long[] loadByWriterThread;
     private final ObjList<NetworkIOJob> netIoJobs;
     private final Path path = new Path();
     private final MPSequence[] pubSeq;
     private final RingQueue<LineTcpMeasurementEvent>[] queue;
-    private final DirectUtf8Sink sink = new DirectUtf8Sink(16);
     private final long spinLockTimeoutMs;
     private final StringSink[] tableNameSinks;
     private final TableStructureAdapter tableStructureAdapter;
     private final ReadWriteLock tableUpdateDetailsLock = new SimpleReadWriteLock();
     private final LowerCaseCharSequenceObjHashMap<TableUpdateDetails> tableUpdateDetailsUtf16;
     private final Telemetry<TelemetryTask> telemetry;
+    // appenders hold mutable scratch state and must not be shared across threads,
+    // hence one appender per network IO worker, indexed by the worker id
+    private final ObjList<LineWalAppender> walAppenders;
     private final long writerIdleTimeout;
 
+    /**
+     * @param dispatchers one dispatcher per worker group of {@code sharedPoolNetwork}, or null for
+     *                    a scheduler whose network IO jobs need no dispatcher
+     */
     public LineTcpMeasurementScheduler(
             LineTcpReceiverConfiguration lineConfiguration,
             CairoEngine engine,
             WorkerPool sharedPoolNetwork,
-            IODispatcher<LineTcpConnectionContext> dispatcher,
+            @Nullable ObjList<IODispatcher<LineTcpConnectionContext>> dispatchers,
             WorkerPool sharedPoolWrite
     ) {
         try {
@@ -109,14 +119,33 @@ public class LineTcpMeasurementScheduler implements Closeable {
             this.clock = cairoConfiguration.getMillisecondClock();
             this.spinLockTimeoutMs = cairoConfiguration.getSpinLockTimeout();
             this.defaultColumnTypes = new DefaultColumnTypes(lineConfiguration);
-            final int networkSharedPoolSize = sharedPoolNetwork.getWorkerCount();
-            this.netIoJobs = new ObjList<>(networkSharedPoolSize);
-            this.tableNameSinks = new StringSink[networkSharedPoolSize];
-            for (int i = 0; i < networkSharedPoolSize; i++) {
+            // A dedicated pool runs a network IO job on every worker. A shared pool runs at most
+            // DEFAULT_SHARED_JOB_COUNT in each worker group, on the group's first workers, so that
+            // every group's dispatcher has jobs to serve its connections.
+            final int groupCount = dispatchers != null ? dispatchers.size() : 1;
+            final boolean isDedicatedPool = lineConfiguration.getNetworkWorkerPoolConfiguration().getWorkerCount() > 0;
+            final int[] groupJobCounts = new int[groupCount];
+            // network IO job j runs on worker jobWorkers[j]
+            final IntList jobWorkers = new IntList();
+            for (int w = 0, n = sharedPoolNetwork.getWorkerCount(); w < n; w++) {
+                final int g = groupCount == 1 ? 0 : sharedPoolNetwork.getGroup(w);
+                if (isDedicatedPool || groupJobCounts[g] < DEFAULT_SHARED_JOB_COUNT) {
+                    groupJobCounts[g]++;
+                    jobWorkers.add(w);
+                }
+            }
+            final int networkJobCount = jobWorkers.size();
+            this.netIoJobs = new ObjList<>(networkJobCount);
+            this.tableNameSinks = new StringSink[networkJobCount];
+            for (int i = 0; i < networkJobCount; i++) {
                 tableNameSinks[i] = new StringSink();
+                final int worker = jobWorkers.getQuick(i);
+                final IODispatcher<LineTcpConnectionContext> dispatcher = dispatchers != null
+                        ? dispatchers.getQuick(groupCount == 1 ? 0 : sharedPoolNetwork.getGroup(worker))
+                        : null;
                 NetworkIOJob netIoJob = createNetworkIOJob(dispatcher, i);
                 netIoJobs.add(netIoJob);
-                sharedPoolNetwork.assign(i, netIoJob);
+                sharedPoolNetwork.assign(worker, netIoJob);
                 sharedPoolNetwork.freeOnExit(netIoJob);
             }
 
@@ -124,13 +153,17 @@ public class LineTcpMeasurementScheduler implements Closeable {
             // in worker threads.
             tableUpdateDetailsUtf16 = new LowerCaseCharSequenceObjHashMap<>();
             idleTableUpdateDetailsUtf16 = new LowerCaseCharSequenceObjHashMap<>();
-            loadByWriterThread = new long[sharedPoolWrite.getWorkerCount()];
+            final int writerJobCount = getJobCount(
+                    lineConfiguration.getWriterWorkerPoolConfiguration(),
+                    sharedPoolWrite
+            );
+            loadByWriterThread = new long[writerJobCount];
             autoCreateNewTables = lineConfiguration.getAutoCreateNewTables();
             autoCreateNewColumns = lineConfiguration.getAutoCreateNewColumns();
             int maxMeasurementSize = lineConfiguration.getMaxMeasurementSize();
             int queueSize = lineConfiguration.getWriterQueueCapacity();
             long commitInterval = configuration.getCommitInterval();
-            int nWriterThreads = sharedPoolWrite.getWorkerCount();
+            int nWriterThreads = writerJobCount;
             pubSeq = new MPSequence[nWriterThreads];
             //noinspection unchecked
             queue = new RingQueue[nWriterThreads];
@@ -161,15 +194,15 @@ public class LineTcpMeasurementScheduler implements Closeable {
 
                 assignedTables[i] = new ObjList<>();
 
-                final LineTcpLegacyWriterJob lineTcpLegacyWriterJob = new LineTcpLegacyWriterJob(
+                final LineTcpWriterJob lineTcpWriterJob = new LineTcpWriterJob(
                         i,
                         q,
                         subSeq,
                         clock,
                         commitInterval, this, engine.getMetrics(), assignedTables[i]
                 );
-                sharedPoolWrite.assign(i, lineTcpLegacyWriterJob);
-                sharedPoolWrite.freeOnExit(lineTcpLegacyWriterJob);
+                sharedPoolWrite.assign(i, lineTcpWriterJob);
+                sharedPoolWrite.freeOnExit(lineTcpWriterJob);
             }
             this.tableStructureAdapter = new TableStructureAdapter(
                     cairoConfiguration,
@@ -178,44 +211,25 @@ public class LineTcpMeasurementScheduler implements Closeable {
                     cairoConfiguration.getWalEnabledDefault()
             );
             writerIdleTimeout = lineConfiguration.getWriterIdleTimeout();
-            lineWalAppender = new LineWalAppender(
-                    autoCreateNewColumns,
-                    configuration.isStringToCharCastAllowed(),
-                    configuration.getTimestampUnit(),
-                    sink,
-                    cairoConfiguration.getMaxFileNameLength(),
-                    cairoConfiguration.getMaxSqlRecompileAttempts()
-            );
+            walAppenders = new ObjList<>(networkJobCount);
+            for (int i = 0; i < networkJobCount; i++) {
+                walAppenders.add(new LineWalAppender(
+                        autoCreateNewColumns,
+                        configuration.isStringToCharCastAllowed(),
+                        configuration.getTimestampUnit(),
+                        cairoConfiguration.getMaxFileNameLength(),
+                        cairoConfiguration.getMaxSqlRecompileAttempts()
+                ));
+            }
         } catch (Throwable t) {
-            close();
+            closeResources(t);
             throw t;
         }
     }
 
     @Override
     public void close() {
-        tableUpdateDetailsLock.writeLock().lock();
-        try {
-            closeLocals(tableUpdateDetailsUtf16);
-            closeLocals(idleTableUpdateDetailsUtf16);
-        } finally {
-            tableUpdateDetailsLock.writeLock().unlock();
-        }
-
-        Misc.free(path);
-        Misc.free(ddlMem);
-        for (int i = 0, n = assignedTables.length; i < n; i++) {
-            if (assignedTables[i] != null) {
-                Misc.freeObjList(assignedTables[i]);
-                assignedTables[i].clear();
-            }
-        }
-        //noinspection ForLoopReplaceableByForEach
-        for (int i = 0, n = queue.length; i < n; i++) {
-            Misc.free(queue[i]);
-        }
-        Misc.freeObjList(netIoJobs);
-        Misc.free(sink);
+        CairoException.rethrowCleanupFailure(closeResources(null));
     }
 
     public boolean doMaintenance(
@@ -331,7 +345,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
 
         if (tud.isWal()) {
             try {
-                lineWalAppender.appendToWal(securityContext, parser, tud);
+                walAppenders.getQuick(netIoJob.getWorkerId()).appendToWal(securityContext, parser, tud);
             } catch (CommitFailedException ex) {
                 if (ex.isTableDropped()) {
                     // table dropped, nothing to worry about
@@ -341,11 +355,15 @@ public class LineTcpMeasurementScheduler implements Closeable {
                     // continue to next line
                     return false;
                 }
+                if (TableUpdateDetails.isCleanRowRefusal(ex.getReason())) {
+                    // The table refused the sender's rows at the max-uncommitted-rows commit and rolled them back: bad
+                    // data, not a writer fault, so the line that met the commit is refused like any other bad line.
+                    tud.setWriterInError();
+                    throw refusedLine(measurementName, ((CairoException) ex.getReason()).getFlyweightMessage());
+                }
                 handleWriterException(measurementName, tud, ex);
             } catch (LineProtocolException ex) {
-                throw CairoException.nonCritical().put("could not write ILP message [tableName=").put(measurementName)
-                        .put(", error=").put(ex.getFlyweightMessage())
-                        .put(']');
+                throw refusedLine(measurementName, ex.getFlyweightMessage());
             } catch (Throwable ex) {
                 handleWriterException(measurementName, tud, ex);
             }
@@ -354,8 +372,24 @@ public class LineTcpMeasurementScheduler implements Closeable {
         return dispatchEvent(securityContext, netIoJob, parser, tud);
     }
 
+    private static Throwable chainFailure(Throwable primary, Throwable failure) {
+        if (primary == null) {
+            return failure;
+        }
+        if (failure != primary) {
+            primary.addSuppressed(failure);
+        }
+        return primary;
+    }
+
     private static long getEventSlotSize(int maxMeasurementSize) {
         return Numbers.ceilPow2((long) (maxMeasurementSize / 4) * (Integer.BYTES + Double.BYTES + 1));
+    }
+
+    private static int getJobCount(WorkerPoolConfiguration configuration, WorkerPool pool) {
+        return configuration.getWorkerCount() > 0
+                ? pool.getWorkerCount()
+                : Math.min(DEFAULT_SHARED_JOB_COUNT, pool.getWorkerCount());
     }
 
     private static void handleWriterException(DirectUtf8Sequence measurementName, TableUpdateDetails tud, Throwable ex) {
@@ -374,12 +408,81 @@ public class LineTcpMeasurementScheduler implements Closeable {
                 .put(']');
     }
 
-    private void closeLocals(LowerCaseCharSequenceObjHashMap<TableUpdateDetails> tudUtf16) {
-        ObjList<CharSequence> tableNames = tudUtf16.keys();
-        for (int n = 0, sz = tableNames.size(); n < sz; n++) {
-            tudUtf16.get(tableNames.get(n)).closeLocals();
+    // A non-critical error, so that the connection logs the refused line as an error, not as a server fault.
+    private static CairoException refusedLine(DirectUtf8Sequence measurementName, CharSequence error) {
+        return CairoException.nonCritical().put("could not write ILP message [tableName=").put(measurementName)
+                .put(", error=").put(error)
+                .put(']');
+    }
+
+    private Throwable closeLocals(
+            Throwable failure,
+            LowerCaseCharSequenceObjHashMap<TableUpdateDetails> tudUtf16
+    ) {
+        if (tudUtf16 == null) {
+            return failure;
         }
-        tudUtf16.clear();
+        try {
+            final ObjList<CharSequence> tableNames = tudUtf16.keys();
+            for (int n = 0, sz = tableNames.size(); n < sz; n++) {
+                try {
+                    final TableUpdateDetails tud = tudUtf16.get(tableNames.get(n));
+                    if (tud != null) {
+                        tud.closeLocals();
+                    }
+                } catch (Throwable th) {
+                    failure = chainFailure(failure, th);
+                }
+            }
+        } catch (Throwable th) {
+            failure = chainFailure(failure, th);
+        }
+        try {
+            tudUtf16.clear();
+        } catch (Throwable th) {
+            failure = chainFailure(failure, th);
+        }
+        return failure;
+    }
+
+    private Throwable closeResources(Throwable failure) {
+        boolean isLocked = false;
+        try {
+            tableUpdateDetailsLock.writeLock().lock();
+            isLocked = true;
+            failure = closeLocals(failure, tableUpdateDetailsUtf16);
+            failure = closeLocals(failure, idleTableUpdateDetailsUtf16);
+        } catch (Throwable th) {
+            failure = chainFailure(failure, th);
+        } finally {
+            if (isLocked) {
+                try {
+                    tableUpdateDetailsLock.writeLock().unlock();
+                } catch (Throwable th) {
+                    failure = chainFailure(failure, th);
+                }
+            }
+        }
+
+        failure = Misc.freeBestEffort(failure, path);
+        failure = Misc.freeBestEffort(failure, ddlMem);
+        if (assignedTables != null) {
+            for (int i = 0, n = assignedTables.length; i < n; i++) {
+                final ObjList<TableUpdateDetails> tables = assignedTables[i];
+                assignedTables[i] = null;
+                failure = Misc.freeObjListBestEffort(failure, tables);
+            }
+        }
+        if (queue != null) {
+            //noinspection ForLoopReplaceableByForEach
+            for (int i = 0, n = queue.length; i < n; i++) {
+                final RingQueue<LineTcpMeasurementEvent> q = queue[i];
+                queue[i] = null;
+                failure = Misc.freeBestEffort(failure, q);
+            }
+        }
+        failure = Misc.freeObjListBestEffort(failure, netIoJobs);
+        return Misc.freeObjListBestEffort(failure, walAppenders);
     }
 
     private boolean dispatchEvent(
@@ -487,15 +590,11 @@ public class LineTcpMeasurementScheduler implements Closeable {
                             }
                             continue; // go for another spin
                         }
-                        if (tableToken.isView()) {
+                        // A mat view with a REFRESH LIMIT accepts direct backfill into its frozen
+                        // zone, so it is the one non-TABLE kind this gate lets through.
+                        if (tableToken.getType() != TableToken.Type.TABLE && !engine.isBackfillableMatView(tableToken)) {
                             throw CairoException.nonCritical()
-                                    .put("cannot modify view [view=")
-                                    .put(tableToken.getTableName())
-                                    .put(']');
-                        }
-                        if (tableToken.isMatView()) {
-                            throw CairoException.nonCritical()
-                                    .put("cannot modify materialized view [view=")
+                                    .put("cannot modify ").put(tableToken.getType().keyword()).put(" [view=")
                                     .put(tableToken.getTableName())
                                     .put(']');
                         }

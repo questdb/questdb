@@ -118,18 +118,20 @@ public interface QwpEgressExtension {
     }
 
     /**
-     * Notification that the processor has just emitted (and applied) a
-     * {@code CACHE_RESET} frame on this connection. Implementations whose
-     * outbound state references the connection-scoped schema cache or symbol
-     * dict should fail-safe: the
-     * previously allocated schema ids and symbol-dict entries are no longer
+     * Notification that the processor has just applied a cache reset to this
+     * connection's server-side caches, ahead of the next query. Implementations
+     * whose outbound state references the connection-scoped symbol dict should
+     * fail-safe: the previously allocated symbol-dict entries are no longer
      * valid, so any in-flight stream that would have referenced them must
      * terminate or rebind.
+     * <p>
+     * The processor applies the reset first and emits the {@code CACHE_RESET}
+     * frame later, ahead of the next result-producing query's first batch.
+     * Until then, the frame's mask stays staged on the state, see
+     * {@link QwpEgressProcessorState#getPendingCacheResetMask()}.
      *
-     * @param mask the reset mask: bitwise OR of
+     * @param mask the reset mask, a combination of
      *             {@link io.questdb.cutlass.qwp.codec.QwpEgressMsgKind#RESET_MASK_DICT}
-     *             and
-     *             {@link io.questdb.cutlass.qwp.codec.QwpEgressMsgKind#RESET_MASK_SCHEMAS}
      */
     void onCacheReset(HttpConnectionContext context, QwpEgressProcessorState state, byte mask);
 

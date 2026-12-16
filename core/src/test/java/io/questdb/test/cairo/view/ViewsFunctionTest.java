@@ -24,9 +24,66 @@
 
 package io.questdb.test.cairo.view;
 
+import io.questdb.PropertyKey;
+import io.questdb.cairo.MetadataCacheWriter;
 import org.junit.Test;
 
 public class ViewsFunctionTest extends AbstractViewTest {
+
+    @Test
+    public void testMaterializedViewsExpireRowsBeforeStartupHydration() throws Exception {
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (sym SYMBOL, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            drainWalAndMatViewQueues();
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) " +
+                    "EXPIRE ROWS WHEN v < 2.0 CLEANUP EVERY 30m");
+            drainWalAndMatViewQueues();
+
+            // Simulate the startup window: the registry and materialized-view graph are populated, but the
+            // asynchronous metadata-cache hydrator has not run yet.
+            try (MetadataCacheWriter w = engine.getMetadataCache().writeLock()) {
+                w.clearCache();
+            }
+
+            assertQuery("SELECT expire_clause, expire_cleanup_every FROM materialized_views() WHERE view_name = 'mv'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            expire_clause\texpire_cleanup_every
+                            v < 2.0\t30m
+                            """);
+        });
+    }
+
+    @Test
+    public void testMaterializedViewsExpireRowsColumns() throws Exception {
+        // Mat views are gated behind dev mode, exactly as MatViewTest enables them.
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("create table base (sym symbol, v double, ts timestamp) timestamp(ts) partition by day wal");
+            drainWalAndMatViewQueues();
+
+            // Mat view with a row-expiry policy: the predicate and cleanup cadence must be surfaced.
+            execute("create materialized view mv as (select * from base) EXPIRE ROWS WHEN v < 2.0 CLEANUP EVERY 30m");
+            // Mat view with no policy: both columns must be null.
+            execute("create materialized view mv_no_policy as (select * from base)");
+            drainWalAndMatViewQueues();
+
+            // A clock-free scalar predicate is monotonic, so the cleanup job frees disk for this policy.
+            assertQuery("select expire_clause, expire_cleanup_every, expire_enforcement from materialized_views() where view_name = 'mv'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("expire_clause\texpire_cleanup_every\texpire_enforcement\n" +
+                            "v < 2.0\t30m\tFILTER_AND_RECLAIM\n");
+
+            assertQuery("select expire_clause, expire_cleanup_every, expire_enforcement from materialized_views() where view_name = 'mv_no_policy'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("expire_clause\texpire_cleanup_every\texpire_enforcement\n" +
+                            "\t\t\n");
+        });
+    }
 
     @Test
     public void testShowColumnsView() throws Exception {
@@ -34,18 +91,16 @@ public class ViewsFunctionTest extends AbstractViewTest {
             createTable(TABLE1);
             final String query = "select ts, k, v+v doubleV, avg(v) from " + TABLE1 + " sample by 30s";
             createView("test", query, TABLE1);
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery("show columns from test")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
                             column\ttype\tindexed\tindexBlockCapacity\tsymbolCached\tsymbolCapacity\tsymbolTableSize\tdesignated\tupsertKey\tindexType\tindexInclude
                             ts\tTIMESTAMP\tfalse\t0\tfalse\t0\t0\ttrue\tfalse\t\t
                             k\tSYMBOL\tfalse\t0\tfalse\t0\t0\tfalse\tfalse\t\t
                             doubleV\tLONG\tfalse\t0\tfalse\t0\t0\tfalse\tfalse\t\t
                             avg\tDOUBLE\tfalse\t0\tfalse\t0\t0\tfalse\tfalse\t\t
-                            """,
-                    "show columns from test",
-                    null,
-                    false
-            );
+                            """);
         });
     }
 
@@ -55,17 +110,46 @@ public class ViewsFunctionTest extends AbstractViewTest {
             createTable(TABLE1);
             final String query = "select ts, v+v doubleV, avg(v) from " + TABLE1 + " sample by 30s";
             execute("create view test as (" + query + ")");
-            assertQueryNoLeakCheck(
-                    """
+            assertQuery("show create view test")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
                             ddl
                             CREATE VIEW 'test' AS (\s
                             select ts, v+v doubleV, avg(v) from table1 sample by 30s
                             );
-                            """,
-                    "show create view test",
-                    null,
-                    false
-            );
+                            """);
+        });
+    }
+
+    @Test
+    public void testShowCreateViewBeforeStartupHydration() throws Exception {
+        // Regression: SHOW CREATE VIEW resolves the token from the synchronously
+        // loaded table registry but reads the lazily hydrated metadata cache. Plain
+        // views have no _meta file, are skipped by the startup hydrator, and
+        // hydrateTableOnDemand() no-ops on views, so only the async ViewCompilerJob
+        // ever caches them. In the post-restart / embedded window (cache not yet
+        // (re)hydrated) the command must not report a registered view as missing.
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            final String query = "select ts, v+v doubleV, avg(v) from " + TABLE1 + " sample by 30s";
+            execute("create view test as (" + query + ")");
+            drainWalAndViewQueues();
+
+            // Simulate the window: registry knows the view, metadata cache is empty.
+            try (MetadataCacheWriter w = engine.getMetadataCache().writeLock()) {
+                w.clearCache();
+            }
+
+            assertQuery("show create view test")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            ddl
+                            CREATE VIEW 'test' AS (\s
+                            select ts, v+v doubleV, avg(v) from table1 sample by 30s
+                            );
+                            """);
         });
     }
 
@@ -107,7 +191,25 @@ public class ViewsFunctionTest extends AbstractViewTest {
     }
 
     @Test
+    public void testShowCreateViewFailMatView() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            createMatView("test_mv", "select ts, k, avg(v) as avg from " + TABLE1 + " sample by 30s");
+            assertExceptionNoLeakCheck(
+                    "show create view test_mv",
+                    17,
+                    "view name expected, got materialized view name"
+            );
+        });
+    }
+
+    @Test
     public void testViewsConsistentWithMatViewsAndTablesCommands() throws Exception {
+        // deterministic: adaptive populates durableEpochSeqTxn/localDurableSeqTxn/lastEpochTs in every
+        // wal_tables() row, and lastEpochTs is wall-clock. This test asserts that views(), tables() and
+        // wal_tables() agree with each other, which is mode-independent. Same treatment as
+        // WalTableSqlTest#testEmptyTruncate.
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
         assertMemoryLeak(() -> {
             setCurrentMicros(1750345200000000L);
 
@@ -138,27 +240,39 @@ public class ViewsFunctionTest extends AbstractViewTest {
                     false,
                     """
                             QUERY PLAN
-                            Sort
+                            Encode sort
                               keys: [view_name]
                                 views()
                             """
             );
 
+            // The refresh_avg_commit_nanos / refresh_avg_scan_sample_nanos /
+            // refresh_avg_scan_range_ts_units / refresh_gap_threshold_ts_units
+            // columns hold timing-derived EMA values populated by the
+            // immediate refresh that happens in this test setup, so they
+            // are not stable across runs. Project the deterministic columns
+            // only.
             assertQueryAndPlan(
                     """
                             view_name\trefresh_type\tbase_table_name\tlast_refresh_start_timestamp\tlast_refresh_finish_timestamp\tview_sql\tview_table_dir_name\tinvalidation_reason\tview_status\trefresh_period_hi\trefresh_base_table_txn\tbase_table_txn\trefresh_limit\trefresh_limit_unit\ttimer_time_zone\ttimer_start\ttimer_interval\ttimer_interval_unit\tperiod_length\tperiod_length_unit\tperiod_delay\tperiod_delay_unit
                             view3\timmediate\ttable1\t2025-06-19T15:00:00.000000Z\t2025-06-19T15:00:00.000000Z\tselect ts, k, max(v) as v_max from table1 sample by 1m\tview3~5\t\tvalid\t\t9\t9\t0\t\t\t\t0\t\t0\t\t0\t
                             view4\timmediate\ttable2\t2025-06-19T15:00:00.000000Z\t2025-06-19T15:00:00.000000Z\tselect ts, avg(v) as v_avg from table2 sample by 15m\tview4~6\t\tvalid\t\t9\t9\t0\t\t\t\t0\t\t0\t\t0\t
                             """,
-                    "materialized_views() order by 1",
+                    "select view_name, refresh_type, base_table_name, last_refresh_start_timestamp, " +
+                            "last_refresh_finish_timestamp, view_sql, view_table_dir_name, invalidation_reason, " +
+                            "view_status, refresh_period_hi, refresh_base_table_txn, base_table_txn, " +
+                            "refresh_limit, refresh_limit_unit, timer_time_zone, timer_start, " +
+                            "timer_interval, timer_interval_unit, period_length, period_length_unit, " +
+                            "period_delay, period_delay_unit from materialized_views() order by 1",
                     null,
                     true,
                     false,
                     """
                             QUERY PLAN
-                            Sort
+                            Encode sort
                               keys: [view_name]
-                                materialized_views()
+                                SelectedRecord
+                                    materialized_views()
                             """
             );
 
@@ -185,15 +299,17 @@ public class ViewsFunctionTest extends AbstractViewTest {
                             """
             );
 
+            // each materialized view's first refresh writes the view state event that persists its base table id
+            // and the data commit
             assertQueryAndPlan(
                     """
-                            name\tsuspended\twriterTxn\tbufferedTxnSize\tsequencerTxn\terrorTag\terrorMessage\tmemoryPressure
-                            table1\tfalse\t9\t0\t9\t\t\t0
-                            table2\tfalse\t9\t0\t9\t\t\t0
-                            view1\tfalse\t0\t0\t0\t\t\t0
-                            view2\tfalse\t0\t0\t0\t\t\t0
-                            view3\tfalse\t1\t0\t1\t\t\t0
-                            view4\tfalse\t1\t0\t1\t\t\t0
+                            name\tsuspended\twriterTxn\tbufferedTxnSize\tsequencerTxn\terrorTag\terrorMessage\tmemoryPressure\tdurableEpochSeqTxn\trecoveryIncarnation\tlocalDurableSeqTxn\tlastEpochTs
+                            table1\tfalse\t9\t0\t9\t\t\t0\t0\t0\t-1\t
+                            table2\tfalse\t9\t0\t9\t\t\t0\t0\t0\t-1\t
+                            view1\tfalse\t0\t0\t0\t\t\t0\t0\t0\t-1\t
+                            view2\tfalse\t0\t0\t0\t\t\t0\t0\t0\t-1\t
+                            view3\tfalse\t2\t0\t2\t\t\t0\t0\t0\t-1\t
+                            view4\tfalse\t2\t0\t2\t\t\t0\t0\t0\t-1\t
                             """,
                     "wal_tables() order by 1",
                     null,
@@ -201,7 +317,7 @@ public class ViewsFunctionTest extends AbstractViewTest {
                     false,
                     """
                             QUERY PLAN
-                            Sort
+                            Encode sort
                               keys: [name]
                                 wal_tables()
                             """
@@ -223,7 +339,7 @@ public class ViewsFunctionTest extends AbstractViewTest {
                     false,
                     """
                             QUERY PLAN
-                            Sort
+                            Encode sort
                               keys: [table_name]
                                 all_tables()
                             """
@@ -247,7 +363,7 @@ public class ViewsFunctionTest extends AbstractViewTest {
                     false,
                     """
                             QUERY PLAN
-                            Sort
+                            Encode sort
                               keys: [view_name]
                                 views()
                             """
@@ -279,7 +395,7 @@ public class ViewsFunctionTest extends AbstractViewTest {
                     false,
                     """
                             QUERY PLAN
-                            Sort
+                            Encode sort
                               keys: [view_name]
                                 views()
                             """
@@ -300,7 +416,7 @@ public class ViewsFunctionTest extends AbstractViewTest {
                     false,
                     """
                             QUERY PLAN
-                            Sort
+                            Encode sort
                               keys: [view_name]
                                 views()
                             """
@@ -317,7 +433,7 @@ public class ViewsFunctionTest extends AbstractViewTest {
                     false,
                     """
                             QUERY PLAN
-                            Sort
+                            Encode sort
                               keys: [view_name]
                                 views()
                             """

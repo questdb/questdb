@@ -311,14 +311,13 @@ public class CsvFileIndexer implements Closeable, Mutable {
         //  allowing for importing 256TB big files with rows up to 65kB long
         long lengthAndOffset = (length << 48 | lineStartOffset);
         long partitionKey = partitionFloorMethod.floor(timestampValue);
-        long mapKey = timestampDriver.toHours(partitionKey); //remove trailing zeros to avoid excessive collisions in hashmap
 
         final IndexOutputFile target;
-        int keyIndex = outputFileLookupMap.keyIndex(mapKey);
+        int keyIndex = outputFileLookupMap.keyIndex(partitionKey);
         if (keyIndex > -1) {
             target = prepareTargetFile(partitionKey);
             outputFileDenseList.add(target);
-            outputFileLookupMap.putAt(keyIndex, mapKey, target);
+            outputFileLookupMap.putAt(keyIndex, partitionKey, target);
         } else {
             target = outputFileLookupMap.valueAt(keyIndex);
         }
@@ -571,16 +570,43 @@ public class CsvFileIndexer implements Closeable, Mutable {
     }
 
     private void parseTimestamp() {
+        final long timestamp;
         try {
-            timestampValue = timestampAdapter.getTimestamp(timestampField);
+            timestamp = timestampAdapter.getTimestamp(timestampField);
         } catch (Exception e) {
             if (failOnTsError) {
                 throw TextException.$("could not parse timestamp [line=").put(lineNumber).put(", column=").put(timestampIndex).put(']');
-            } else {
-                LOG.error().$("could not parse timestamp [line=").$(lineNumber).$(", column=").$(timestampIndex).I$();
+            }
+            LOG.error().$("could not parse timestamp [line=").$(lineNumber).$(", column=").$(timestampIndex).I$();
+            errorCount++;
+            return;
+        }
+
+        // TableWriter.newRow() refuses a designated timestamp outside the column's bounds with a
+        // CairoException the partition import phase cannot tell from an infrastructure failure,
+        // so a single such row used to fail the whole import whatever the atomicity. A numeric
+        // timestamp bypasses the date parser's year check and is how such a value gets this far.
+        // Refuse it here, where the atomicity policy applies to the row the way it does to an
+        // unparsable one. indexLine() drops a Long.MIN_VALUE (NULL) timestamp on its own.
+        if (timestamp != Long.MIN_VALUE) {
+            try {
+                timestampDriver.validateBounds(timestamp);
+            } catch (CairoException e) {
+                if (failOnTsError) {
+                    throw TextException.$("designated timestamp out of bounds [line=").put(lineNumber)
+                            .put(", column=").put(timestampIndex)
+                            .put(", msg=").put(e.getFlyweightMessage())
+                            .put(']');
+                }
+                LOG.error().$("designated timestamp out of bounds [line=").$(lineNumber)
+                        .$(", column=").$(timestampIndex)
+                        .$(", msg=").$safe(e.getFlyweightMessage())
+                        .I$();
                 errorCount++;
+                return;
             }
         }
+        timestampValue = timestamp;
     }
 
     @NotNull

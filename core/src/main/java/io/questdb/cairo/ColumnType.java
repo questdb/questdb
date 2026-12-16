@@ -68,7 +68,7 @@ public final class ColumnType {
     public static final int GEOSHORT_MAX_BITS = 15;
     public static final int GEOSHORT_MIN_BITS = 8;
     public static final int LEGACY_VAR_SIZE_AUX_SHL = 3;
-    public static final int MIGRATION_VERSION = 428;
+    public static final int MIGRATION_VERSION = 430;
     public static final short OVERLOAD_FULL = -1; // akin to no distance
     public static final short OVERLOAD_NONE = 10000; // akin to infinite distance
     // our type system is absolutely ordered ranging
@@ -151,6 +151,38 @@ public final class ColumnType {
     public static final int VARCHAR_AUX_SHL = 4;
     // column type version as written to the metadata file
     public static final int VERSION = 426;
+    // The storage version of a table that currently holds composite partitions. The database
+    // never migrates a table to it on its own (migrations target VERSION); it is written straight
+    // into _meta at META_OFFSET_VERSION when the first composite partition appears. Folding every
+    // composite partition back to plain restores VERSION. This lets a user try composite
+    // partitions and still downgrade to a binary that only understands VERSION: that older
+    // binary rejects a table stamped COMPOSITE_STORAGE_VERSION instead of misreading it, while a
+    // table that never went composite (or was compacted back) stays readable.
+    //
+    // Fixed literal, deliberately placed above MIGRATION_VERSION (429) so it never collides
+    // with a migration-step number: a stored version in (VERSION, MAX_STORAGE_VERSION] means
+    // "composite" or "downgrade-locked", not "needs migration N". A stable on-disk marker must
+    // not float with VERSION, so it is written out as a constant rather than VERSION + 1.
+    public static final int COMPOSITE_STORAGE_VERSION = 430;
+    // The storage version of a table whose _cv carries checksum trailers (every commit mode writes
+    // them). An older binary that does not know the trailer rewrites a _cv area in place and leaves
+    // the trailer's magic next to data it never checksummed, so this binary would then read the
+    // area as torn. The marker makes the older binary refuse the table instead (its _meta version
+    // check accepts at most COMPOSITE_STORAGE_VERSION). A start with
+    // cairo.commit.mode.adaptive.downgrade=true removes the trailers and the marker
+    // (RecoveryCoordinator.unlockTablesForDowngrade) and writes neither while it runs, which is the
+    // documented way back to an older release.
+    public static final int DOWNGRADE_LOCKED_STORAGE_VERSION = 431;
+    // Both markers at once: composite partitions and _cv checksum trailers.
+    public static final int DOWNGRADE_LOCKED_COMPOSITE_STORAGE_VERSION = 432;
+    // Stored in _meta while a table holds Delta partitions. Above the composite and downgrade-lock
+    // markers, because builds that read those must refuse a Delta table instead of misreading it.
+    // A Delta table may also hold composite partitions; the Delta marker covers both.
+    public static final int DELTA_STORAGE_VERSION = 433;
+    // Delta partitions and _cv checksum trailers at once.
+    public static final int DOWNGRADE_LOCKED_DELTA_STORAGE_VERSION = 434;
+    // The highest storage version this binary can read and write.
+    public static final int MAX_STORAGE_VERSION = DOWNGRADE_LOCKED_DELTA_STORAGE_VERSION;
     static final int[] GEO_TYPE_SIZE_POW2;
     private static final boolean ALLOW_DEFAULT_STRING_CHANGE = false;
     private static final int ARRAY_ELEMTYPE_FIELD_MASK = 0x3F;
@@ -219,6 +251,17 @@ public final class ColumnType {
         }
         assert ColumnType.isArray(encodedType) : "typeTag of encodedType is not ARRAY";
         return (short) ((encodedType >> ARRAY_ELEMTYPE_FIELD_POS) & ARRAY_ELEMTYPE_FIELD_MASK);
+    }
+
+    /**
+     * Returns the number of dimensions of the given type, or -1 when it is not an array of known dimensionality: an
+     * array bind variable with weak dimensionality, or one bound to NULL.
+     */
+    public static int decodeKnownArrayDimensionality(int encodedType) {
+        if (!isArray(encodedType) || (encodedType & TYPE_FLAG_ARRAY_WEAK_DIMS) != 0) {
+            return -1;
+        }
+        return ((encodedType >> ARRAY_NDIMS_FIELD_POS) & ARRAY_NDIMS_FIELD_MASK) + 1;
     }
 
     /**
@@ -484,6 +527,13 @@ public final class ColumnType {
     }
 
     /**
+     * True when a {@code _meta} storage version says the table holds composite partitions.
+     */
+    public static boolean isCompositeStorageVersion(int storageVersion) {
+        return storageVersion == COMPOSITE_STORAGE_VERSION || storageVersion == DOWNGRADE_LOCKED_COMPOSITE_STORAGE_VERSION;
+    }
+
+    /**
      * Checks if a value of {@code fromType} can be converted to {@code toType} through any available conversion,
      * including both safe (widening) and unsafe (narrowing) conversions.
      * <p>
@@ -516,8 +566,22 @@ public final class ColumnType {
         return colType >= DECIMAL8 && colType <= DECIMAL256;
     }
 
+    public static boolean isDeltaStorageVersion(int storageVersion) {
+        return storageVersion == DELTA_STORAGE_VERSION || storageVersion == DOWNGRADE_LOCKED_DELTA_STORAGE_VERSION;
+    }
+
     public static boolean isDesignatedTimestamp(int columnType) {
         return tagOf(columnType) == TIMESTAMP && (columnType & TYPE_FLAG_DESIGNATED_TIMESTAMP) != 0;
+    }
+
+    /**
+     * True when a {@code _meta} storage version says the table's {@code _cv} carries checksum trailers,
+     * which an older binary must not write over.
+     */
+    public static boolean isDowngradeLockedStorageVersion(int storageVersion) {
+        return storageVersion == DOWNGRADE_LOCKED_STORAGE_VERSION
+                || storageVersion == DOWNGRADE_LOCKED_COMPOSITE_STORAGE_VERSION
+                || storageVersion == DOWNGRADE_LOCKED_DELTA_STORAGE_VERSION;
     }
 
     public static boolean isDouble(int columnType) {
@@ -556,6 +620,17 @@ public final class ColumnType {
 
     public static boolean isNull(int columnType) {
         return columnType == NULL;
+    }
+
+    /**
+     * Returns true for fixed-size types that have no dedicated NULL sentinel value, i.e. every
+     * bit pattern is a valid value (BOOLEAN, BYTE, SHORT, CHAR). Such columns cannot represent
+     * NULL on the data vector, so a column top over them reads as leading default values rather
+     * than NULLs.
+     */
+    public static boolean isNoNullSentinelFixedType(int columnType) {
+        final int tag = tagOf(columnType);
+        return tag == BOOLEAN || tag == BYTE || tag == SHORT || tag == CHAR;
     }
 
     public static boolean isParseableType(int colType) {
@@ -718,6 +793,20 @@ public final class ColumnType {
 
     public static int sizeOfTag(short tag) {
         return TYPE_SIZE[tag];
+    }
+
+    /**
+     * The {@code _meta} storage version for a table's shape: {@link #VERSION} plain, raised by the composite,
+     * Delta and downgrade-lock markers. The Delta marker covers composite partitions too.
+     */
+    public static int storageVersion(boolean composite, boolean delta, boolean downgradeLocked) {
+        if (delta) {
+            return downgradeLocked ? DOWNGRADE_LOCKED_DELTA_STORAGE_VERSION : DELTA_STORAGE_VERSION;
+        }
+        if (composite) {
+            return downgradeLocked ? DOWNGRADE_LOCKED_COMPOSITE_STORAGE_VERSION : COMPOSITE_STORAGE_VERSION;
+        }
+        return downgradeLocked ? DOWNGRADE_LOCKED_STORAGE_VERSION : VERSION;
     }
 
     public static short tagOf(int type) {
@@ -884,12 +973,12 @@ public final class ColumnType {
         //
         // All types must be mentioned at all times.
         //
-        /// Note that the overload rule here must align with the corresponding function implementation, or specific
-        /// rules specified by {@link io.questdb.griffin.FunctionParser}, which add explicit cast function(like uuid -> string).
-        /// For instance, in {@link io.questdb.griffin.engine.functions.SymbolFunction},
-        /// apart from getChar(), getStr(), getTimestamp(), getVarchar(), and getInt(),
-        /// all other getxxx methods throw an UnSupportException. Therefore, the Symbol datatype only supports
-        /// overloading by STRING, VARCHAR, CHAR, INT, and TIMESTAMP.
+        // Note that the overload rule here must align with the corresponding function implementation, or specific
+        // rules specified by {@link io.questdb.griffin.FunctionParser}, which add explicit cast function(like uuid -> string).
+        // For instance, in {@link io.questdb.griffin.engine.functions.SymbolFunction},
+        // apart from getChar(), getStr(), getTimestamp(), getVarchar(), and getInt(),
+        // all other getxxx methods throw an UnSupportException. Therefore, the Symbol datatype only supports
+        // overloading by STRING, VARCHAR, CHAR, INT, and TIMESTAMP.
 
         OVERLOAD_PRIORITY = new short[][]{
                 /* 0 UNDEFINED   */  {DOUBLE, FLOAT, STRING, VARCHAR, LONG, TIMESTAMP, DATE, INT, CHAR, SHORT, BYTE, BOOLEAN}
@@ -952,6 +1041,11 @@ public final class ColumnType {
         OVERLOAD_PRIORITY_MATRIX[OVERLOAD_PRIORITY_N * NULL + STRING] = OVERLOAD_FULL;
         // Do the same for symbol -> avoids weird null behaviour
         OVERLOAD_PRIORITY_MATRIX[OVERLOAD_PRIORITY_N * NULL + SYMBOL] = OVERLOAD_FULL;
+        // A NULL literal is a scalar, never a cursor (scalar sub-query). Without this a bare
+        // `null` matches a CURSOR argument at distance 0, so `col <= null` (i.e. not(col > null))
+        // binds to a `>(?C)` cursor-comparison factory and blows up calling getRecordCursorFactory()
+        // on the NULL constant. Force no overload so scalar null-comparison factories are used.
+        OVERLOAD_PRIORITY_MATRIX[OVERLOAD_PRIORITY_N * NULL + CURSOR] = OVERLOAD_NONE;
 
         GEO_TYPE_SIZE_POW2 = new int[GEOLONG_MAX_BITS + 1];
         for (int bits = 1; bits <= GEOLONG_MAX_BITS; bits++) {

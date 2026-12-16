@@ -39,11 +39,14 @@ import io.questdb.griffin.engine.functions.decimal.Decimal256Function;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 
 public class CastDoubleToDecimalFunctionFactory implements FunctionFactory {
+
     public static Function newInstance(Function arg, int targetType, int position) {
         return switch (ColumnType.tagOf(targetType)) {
             case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64 ->
@@ -61,12 +64,14 @@ public class CastDoubleToDecimalFunctionFactory implements FunctionFactory {
     @Override
     public Function newInstance(
             int position,
-            ObjList<Function> args,
-            IntList argPositions,
+            @Transient ObjList<Function> args,
+            @Transient IntList argPositions,
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        return newInstance(args.getQuick(0), args.getQuick(1).getType(), argPositions.getQuick(0));
+        final Function result = newInstance(args.getQuick(0), args.getQuick(1).getType(), argPositions.getQuick(0));
+        Misc.free(args.getQuick(1));
+        return result;
     }
 
     private static class Func128 extends Decimal128Function implements UnaryFunction {
@@ -90,7 +95,7 @@ public class CastDoubleToDecimalFunctionFactory implements FunctionFactory {
 
         @Override
         public void getDecimal128(Record rec, Decimal128 decimal) {
-            double d = this.arg.getDouble(rec);
+            double d = arg.getDouble(rec);
             if (!Numbers.isFinite(d)) {
                 decimal.ofRawNull();
                 return;
@@ -134,7 +139,7 @@ public class CastDoubleToDecimalFunctionFactory implements FunctionFactory {
 
         @Override
         public void getDecimal256(Record rec, Decimal256 decimal) {
-            double d = this.arg.getDouble(rec);
+            double d = arg.getDouble(rec);
             if (!Numbers.isFinite(d)) {
                 decimal.ofRawNull();
                 return;
@@ -164,7 +169,7 @@ public class CastDoubleToDecimalFunctionFactory implements FunctionFactory {
         }
 
         protected boolean cast(Record rec) {
-            double d = this.arg.getDouble(rec);
+            double d = arg.getDouble(rec);
             if (!Numbers.isFinite(d)) {
                 return false;
             }

@@ -73,19 +73,6 @@ public interface TernaryFunction extends Function {
     }
 
     @Override
-    default boolean isEquivalentTo(Function other) {
-        if (other == this) {
-            return true;
-        }
-        if (other instanceof TernaryFunction that) {
-            return getLeft().isEquivalentTo(that.getLeft())
-                    && getCenter().isEquivalentTo(that.getCenter())
-                    && getRight().isEquivalentTo(that.getRight());
-        }
-        return false;
-    }
-
-    @Override
     default boolean isNonDeterministic() {
         return getLeft().isNonDeterministic() || getCenter().isNonDeterministic() || getRight().isNonDeterministic();
     }
@@ -93,6 +80,16 @@ public interface TernaryFunction extends Function {
     @Override
     default boolean isRandom() {
         return getLeft().isRandom() || getCenter().isRandom() || getRight().isRandom();
+    }
+
+    // Within-execution stability composes independently of determinism: an arg may be
+    // non-deterministic yet stable (bind variable, now()), or appear deterministic through
+    // isNonDeterministic() yet be unstable (a cursor arg wrapping an rnd_* projection).
+    @Override
+    default boolean isStableWithinExecution() {
+        return getLeft().isStableWithinExecution()
+                && getCenter().isStableWithinExecution()
+                && getRight().isStableWithinExecution();
     }
 
     @Override

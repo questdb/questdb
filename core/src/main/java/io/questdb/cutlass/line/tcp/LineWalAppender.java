@@ -43,6 +43,7 @@ import io.questdb.std.Decimal256;
 import io.questdb.std.Long256Impl;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
+import io.questdb.std.QuietCloseable;
 import io.questdb.std.Uuid;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.str.DirectUtf8Sequence;
@@ -50,30 +51,36 @@ import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.Utf8s;
 
 import static io.questdb.cutlass.line.LineUtils.from;
+import static io.questdb.cutlass.line.LineUtils.fromDesignatedTimestamp;
 import static io.questdb.cutlass.line.tcp.LineProtocolException.*;
 import static io.questdb.cutlass.line.tcp.TableUpdateDetails.ThreadLocalDetails.COLUMN_NOT_FOUND;
 import static io.questdb.cutlass.line.tcp.TableUpdateDetails.ThreadLocalDetails.DUPLICATED_COLUMN;
 
-public class LineWalAppender {
+/**
+ * Appends parsed line protocol measurements to WAL tables.
+ * <p>
+ * Instances hold mutable scratch buffers and are not thread-safe: each thread
+ * of execution must use its own appender. {@link LineTcpMeasurementScheduler}
+ * keeps one appender per network IO worker and LineHttpProcessorState owns one
+ * per connection.
+ */
+public class LineWalAppender implements QuietCloseable {
     private static final Log LOG = LogFactory.getLog(LineWalAppender.class);
     private final boolean autoCreateNewColumns;
-    private final Decimal256 decimal256;
-    private final Long256Impl long256;
+    private final Decimal256 decimal256 = new Decimal256();
+    private final Long256Impl long256 = new Long256Impl();
     private final int maxFileNameLength;
     private final int maxMetadataChangeRetries;
     private final boolean stringToCharCastAllowed;
-    private final DirectUtf8Sink utf8Sink; // owned by LineHttpProcessorState or LineTcpMeasurementScheduler
+    private final DirectUtf8Sink utf8Sink = new DirectUtf8Sink(16);
     private byte timestampUnit;
 
-    public LineWalAppender(boolean autoCreateNewColumns, boolean stringToCharCastAllowed, byte timestampUnit, DirectUtf8Sink utf8Sink, int maxFileNameLength, int maxMetadataChangeRetries) {
+    public LineWalAppender(boolean autoCreateNewColumns, boolean stringToCharCastAllowed, byte timestampUnit, int maxFileNameLength, int maxMetadataChangeRetries) {
         this.autoCreateNewColumns = autoCreateNewColumns;
         this.stringToCharCastAllowed = stringToCharCastAllowed;
         this.maxFileNameLength = maxFileNameLength;
         this.maxMetadataChangeRetries = maxMetadataChangeRetries;
         this.timestampUnit = timestampUnit;
-        this.long256 = new Long256Impl();
-        this.decimal256 = new Decimal256();
-        this.utf8Sink = utf8Sink;
     }
 
     public void appendToWal(SecurityContext securityContext, LineTcpParser parser, TableUpdateDetails tud) throws CommitFailedException {
@@ -85,8 +92,18 @@ public class LineWalAppender {
                 if (retryCount == maxMetadataChangeRetries) {
                     throw CairoException.nonCritical().put("metadata changed too many times during WAL append");
                 }
+            } catch (CairoException e) {
+                if (e.isMalformedUtf8()) {
+                    throw LineProtocolException.malformedUtf8(tud.getTableNameUtf16(), e.getFlyweightMessage());
+                }
+                throw e;
             }
         }
+    }
+
+    @Override
+    public void close() {
+        utf8Sink.close();
     }
 
     public void setTimestampAdapter(byte precision) {
@@ -105,14 +122,15 @@ public class LineWalAppender {
         TableRecordMetadata metadata = writer.getMetadata();
 
         long timestamp = parser.getTimestamp();
-        if (timestamp != LineTcpParser.NULL_TIMESTAMP) {
-            if (timestamp < 0) {
-                throw LineProtocolException.designatedTimestampMustBePositive(tud.getTableNameUtf16(), timestamp);
-            }
-            timestamp = from(tud.getTimestampDriver(), timestamp, getOverloadTimestampUnit(parser.getTimestampUnit()));
-            if (timestamp > CommonUtils.MAX_TIMESTAMP) {
-                throw LineProtocolException.designatedTimestampValueOverflow(tud.getTableNameUtf16(), timestamp);
-            }
+        // a line without a timestamp takes the server's time, unless a field names the designated timestamp column
+        boolean isServerTimestamp = timestamp == LineTcpParser.NULL_TIMESTAMP;
+        if (!isServerTimestamp) {
+            timestamp = fromDesignatedTimestamp(
+                    tud.getTimestampDriver(),
+                    timestamp,
+                    getOverloadTimestampUnit(parser.getTimestampUnit()),
+                    tud.getTableNameUtf16()
+            );
         } else {
             timestamp = tud.getTimestampDriver().getTicks();
         }
@@ -127,7 +145,14 @@ public class LineWalAppender {
                     final int columnType = metadata.getColumnType(columnWriterIndex);
                     if (columnType > -1) {
                         if (columnWriterIndex == tud.getTimestampIndex()) {
-                            timestamp = from(tud.getTimestampDriver(), ent.getLongValue(), ent.getUnit());
+                            // the designated timestamp arrives as a named field, overriding the line timestamp
+                            timestamp = fromDesignatedTimestamp(
+                                    tud.getTimestampDriver(),
+                                    ent.getLongValue(),
+                                    ent.getUnit(),
+                                    tud.getTableNameUtf16()
+                            );
+                            isServerTimestamp = false;
                             ld.addColumnType(DUPLICATED_COLUMN, ColumnType.UNDEFINED);
                         } else {
                             ld.addColumnType(columnWriterIndex, metadata.getColumnType(columnWriterIndex));
@@ -143,13 +168,20 @@ public class LineWalAppender {
                     if (autoCreateNewColumns && TableUtils.isValidColumnName(columnNameUtf16, maxFileNameLength)) {
                         columnWriterIndex = metadata.getColumnIndexQuiet(columnNameUtf16);
                         if (columnWriterIndex < 0) {
+                            if (writer.getTableToken().isMatView()) {
+                                // A backfill into a materialized view writes the view's columns. The view's columns
+                                // change only through ALTER MATERIALIZED VIEW, which checks the change against the
+                                // view's SQL.
+                                throw matViewColumnNotFound(columnNameUtf16, tud.getTableNameUtf16());
+                            }
                             securityContext.authorizeAlterTableAddColumn(writer.getTableToken());
                             try {
                                 int newColumnType = ld.getColumnType(ld.getColNameUtf8(), ent);
                                 if (newColumnType == ColumnType.DECIMAL) {
+                                    // the surrogate DECIMAL carries no precision or scale, so it cannot back a column
                                     throw CairoException.nonCritical()
                                             .put("decimal columns cannot be created automatically [table=")
-                                            .put(writer.getTableToken())
+                                            .put(tud.getTableNameUtf16())
                                             .put(", columnName=")
                                             .put(columnNameUtf16)
                                             .put(']');
@@ -184,6 +216,13 @@ public class LineWalAppender {
             }
         }
 
+        if (isServerTimestamp && writer.getTableToken().isMatView()) {
+            // The server's time lies past every floor of the view's frozen zone by at least the REFRESH LIMIT, at every
+            // retry, so the view's commit would refuse the row whatever the boundary is. The line is refused here, as
+            // a client error, after what that commit runs first, the insert authorization.
+            tud.authorizeCommit();
+            throw matViewRowWithoutTimestamp(tud.getTableNameUtf16());
+        }
         TableWriter.Row r = writer.newRow(timestamp);
         try {
             for (int i = 0; i < entCount; i++) {
@@ -521,6 +560,9 @@ public class LineWalAppender {
                         }
                         break;
                     case LineTcpParser.ENTITY_TYPE_DECIMAL:
+                        if (!ColumnType.isDecimalType(ColumnType.tagOf(colType))) {
+                            throw castError(tud.getTableNameUtf16(), "DECIMAL", colType, ent.getName());
+                        }
                         Decimal256 decimal = ent.getDecimalValue();
                         if (decimal.isNull()) {
                             DecimalUtil.storeNull(r, columnIndex, colType);
@@ -555,6 +597,13 @@ public class LineWalAppender {
             LOG.error().$("could not write line protocol measurement [tableName=").$(tud.getTableNameUtf16()).$(", message=").$safe(th.getFlyweightMessage()).$(", trace: ").$((Throwable) th).I$();
             if (r != null) {
                 r.cancel();
+            }
+            if (th.isMalformedUtf8()) {
+                // Bad input, not a broken writer. As a bare CairoException this hits the
+                // scheduler's catch-all, which drops the writer -- one bad byte would churn the
+                // writer per line. LineProtocolException skips the line instead, as castError()
+                // already does. Other CairoExceptions still propagate, so real faults surface.
+                throw LineProtocolException.malformedUtf8(tud.getTableNameUtf16(), th.getFlyweightMessage());
             }
             throw th;
         } catch (Throwable th) {

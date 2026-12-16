@@ -25,6 +25,8 @@
 package io.questdb.cutlass.http.processors;
 
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -32,14 +34,20 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cutlass.http.HttpChunkedResponse;
 import io.questdb.cutlass.http.HttpConnectionContext;
+import io.questdb.cutlass.http.HttpRequestHeader;
 import io.questdb.cutlass.http.HttpResponseArrayWriteState;
 import io.questdb.cutlass.parquet.CopyExportRequestTask;
 import io.questdb.cutlass.parquet.HTTPSerialParquetExporter;
 import io.questdb.cutlass.parquet.HybridColumnMaterializer;
 import io.questdb.cutlass.parquet.ParquetExportMode;
 import io.questdb.cutlass.text.CopyExportContext;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.SqlExecutionOwner;
 import io.questdb.griffin.engine.ops.CreateTableOperation;
 import io.questdb.griffin.model.ExportModel;
+import io.questdb.log.LogRecord;
 import io.questdb.network.PeerDisconnectedException;
 import io.questdb.network.PeerIsSlowToReadException;
 import io.questdb.std.DirectLongList;
@@ -48,6 +56,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
+import org.jetbrains.annotations.TestOnly;
 
 import java.io.Closeable;
 
@@ -61,6 +70,9 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
     private final StringSink errorMessage = new StringSink();
     private final ExportModel exportModel = new ExportModel();
     private final HttpConnectionContext httpConnectionContext;
+    private final QueryVariablesParameter queryVariables = new QueryVariablesParameter();
+    private final StringSink selectCacheKeySink = new StringSink();
+    private final SqlExecutionOwner sqlExecutionOwner = new SqlExecutionOwner();
     private final ParquetWriteCallback writeCallback = new ParquetWriteCallback();
     HttpResponseArrayWriteState arrayState = new HttpResponseArrayWriteState();
     int columnIndex;
@@ -92,6 +104,7 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
     private int errorPosition;
     private String parquetExportTableName;
     private boolean queryCacheable = false;
+    private CharSequence selectCacheKey;
     private HTTPSerialParquetExporter serialParquetExporter;
 
     public ExportQueryProcessorState(HttpConnectionContext httpConnectionContext, CopyExportContext copyContext) {
@@ -100,33 +113,99 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
         clear();
     }
 
+    public void beginSqlExecutionOwner(
+            CharSequence query,
+            SqlExecutionContext executionContext,
+            short compiledQueryType
+    ) {
+        sqlExecutionOwner.begin(query, executionContext, compiledQueryType);
+    }
+
     @Override
     public void clear() {
+        release(false);
+    }
+
+    @Override
+    public void close() {
+        release(true);
+    }
+
+    /**
+     * Releases everything the state holds, in the order the resources depend on each other. The
+     * HTTP exporter closes the task's Rust writer and drops a materialized temporary table while
+     * the task identity is still intact, the task itself goes before the cursor unregisters its
+     * tracker, and the execution owner ends before the factory goes back to the shared select
+     * cache. A closing state frees the pooled task,
+     * materializer and column data instead of clearing them and never caches its factory back.
+     */
+    private void release(boolean isClosing) {
         delimiter = ',';
         fileName.clear();
         rnd = null;
         record = null;
+        Throwable cleanupFailure = null;
         if (serialParquetExporter != null) {
-            serialParquetExporter.clearExportResources();
-        }
-        cursor = Misc.free(cursor);
-        pageFrameCursor = Misc.free(pageFrameCursor);
-        // Close the Rust streaming writer before freeing materializer buffers,
-        // since the writer may still reference pinned native buffers.
-        task.clear();
-        materializer.clear();
-        materializerColumnData.clear();
-        firstParquetWriteCall = true;
-        if (recordCursorFactory != null) {
-            if (queryCacheable) {
-                httpConnectionContext.getSelectCache().put(sqlText, recordCursorFactory);
-            } else {
-                recordCursorFactory.close();
+            try {
+                serialParquetExporter.clearExportResources();
+            } catch (Throwable th) {
+                cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, th);
             }
-            recordCursorFactory = null;
+            if (isClosing) {
+                serialParquetExporter = null;
+            }
+        }
+        if (isClosing) {
+            final CopyExportRequestTask task = this.task;
+            this.task = null;
+            cleanupFailure = Misc.freeBestEffort(cleanupFailure, task);
+        } else {
+            cleanupFailure = Misc.clearBestEffort(cleanupFailure, task);
+        }
+        final RecordCursor cursor = this.cursor;
+        this.cursor = null;
+        cleanupFailure = Misc.freeBestEffort(cleanupFailure, cursor);
+        final PageFrameCursor pageFrameCursor = this.pageFrameCursor;
+        this.pageFrameCursor = null;
+        cleanupFailure = Misc.freeBestEffort(cleanupFailure, pageFrameCursor);
+        if (isClosing) {
+            cleanupFailure = Misc.freeBestEffort(cleanupFailure, materializer);
+            cleanupFailure = Misc.freeBestEffort(cleanupFailure, materializerColumnData);
+        } else {
+            cleanupFailure = Misc.clearBestEffort(cleanupFailure, materializer);
+            cleanupFailure = Misc.clearBestEffort(cleanupFailure, materializerColumnData);
+        }
+        firstParquetWriteCall = true;
+
+        // End the owner before the factory goes back to the select cache. Ending it releases the
+        // execution's resources, which include state of the factory's functions, and another
+        // connection can take the factory from the shared cache as soon as it is there.
+        boolean isOwnerEnded = false;
+        try {
+            sqlExecutionOwner.end();
+            isOwnerEnded = true;
+        } catch (Throwable th) {
+            cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, th);
+        }
+
+        final RecordCursorFactory recordCursorFactory = this.recordCursorFactory;
+        this.recordCursorFactory = null;
+        if (recordCursorFactory != null) {
+            if (queryCacheable && !isClosing && isOwnerEnded) {
+                try {
+                    assert selectCacheKey != null;
+                    httpConnectionContext.getSelectCache().put(selectCacheKey, recordCursorFactory);
+                } catch (Throwable th) {
+                    cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, th);
+                }
+            } else {
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, recordCursorFactory);
+            }
         }
         queryCacheable = false;
+        selectCacheKey = null;
         sqlText.clear();
+        queryVariables.clear();
         queryState = JsonQueryProcessorState.QUERY_SETUP_FIRST_RECORD;
         columnIndex = 0;
         skip = 0;
@@ -138,8 +217,14 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
         arrayState.clear();
         columnValueFullySent = true;
         metadata = null;
-        releaseExportEntry();
-        createParquetOp = Misc.free(createParquetOp);
+        try {
+            releaseExportEntry();
+        } catch (Throwable th) {
+            cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, th);
+        }
+        final CreateTableOperation createParquetOp = this.createParquetOp;
+        this.createParquetOp = null;
+        cleanupFailure = Misc.freeBestEffort(cleanupFailure, createParquetOp);
         parquetExportTableName = null;
         parquetExportMode = null;
         parquetFileOffset = 0;
@@ -148,23 +233,7 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
         errorPosition = 0;
         serialExporterInit = false;
         writeCallback.of(null, null);
-    }
-
-    @Override
-    public void close() {
-        if (serialParquetExporter != null) {
-            serialParquetExporter.clearExportResources();
-            serialParquetExporter = null;
-        }
-        cursor = Misc.free(cursor);
-        recordCursorFactory = Misc.free(recordCursorFactory);
-        pageFrameCursor = Misc.free(pageFrameCursor);
-        // Close the Rust streaming writer before freeing materializer buffers.
-        task = Misc.free(task);
-        Misc.free(materializer);
-        Misc.free(materializerColumnData);
-        createParquetOp = Misc.free(createParquetOp);
-        writeCallback.of(null, null);
+        CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 
     public ExportModel getExportModel() {
@@ -187,8 +256,59 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
         return createParquetOp;
     }
 
+    /**
+     * Returns the variables the client declared for the query, empty without the variables
+     * parameter, see {@link QueryVariablesParameter}.
+     */
+    public CharSequence getQueryVariables() {
+        return queryVariables.getText();
+    }
+
+    /**
+     * Prepares the lookup key. Both the query and the key sink stay intact until clear() returns the factory.
+     */
+    public CharSequence getSelectCacheKey(SecurityContext securityContext) {
+        selectCacheKey = httpConnectionContext.getSelectCacheKey(securityContext, sqlText, queryVariables.getText(), selectCacheKeySink);
+        return selectCacheKey;
+    }
+
     public boolean isQueryCacheable() {
         return queryCacheable;
+    }
+
+    public void parkSqlExecutionOwner() {
+        try {
+            suspendCursorTimer();
+        } finally {
+            sqlExecutionOwner.unmount();
+        }
+    }
+
+    public void publishSqlExecutionOwner(boolean containsSecret) {
+        sqlExecutionOwner.publish(sqlText, containsSecret);
+    }
+
+    public void resumeCursorTimer() {
+        if (cursor != null) {
+            cursor.resumeTimer();
+        } else if (pageFrameCursor != null) {
+            pageFrameCursor.resumeTimer();
+        } else if (serialParquetExporter != null) {
+            serialParquetExporter.resumeCursorTimer();
+        }
+    }
+
+    public void resumeSqlExecutionOwner() {
+        if (hasActiveSqlExecutionWork()) {
+            resumeCursorTimer();
+            sqlExecutionOwner.mount();
+        }
+    }
+
+    @TestOnly
+    public void setFactoryForTest(RecordCursorFactory factory, boolean queryCacheable) {
+        this.recordCursorFactory = factory;
+        this.queryCacheable = queryCacheable;
     }
 
     public void setParquetExportTableName(String tableName) {
@@ -199,19 +319,59 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
         this.createParquetOp = createOp;
     }
 
+    @TestOnly
+    public void setTaskAndCursorForTest(CopyExportRequestTask task, RecordCursor cursor) {
+        this.cursor = cursor;
+        this.task = Misc.free(this.task);
+        this.task = task;
+    }
+
+    public void suspendCursorTimer() {
+        if (cursor != null) {
+            cursor.suspendTimer();
+        } else if (pageFrameCursor != null) {
+            pageFrameCursor.suspendTimer();
+        } else if (serialParquetExporter != null) {
+            serialParquetExporter.suspendCursorTimer();
+        }
+    }
+
+    private boolean hasActiveSqlExecutionWork() {
+        if (!exportModel.isParquetFormat()) {
+            return (cursor != null || pageFrameCursor != null)
+                    && queryState != ExportQueryProcessor.QUERY_SEND_ERROR
+                    && queryState != ExportQueryProcessor.QUERY_DONE;
+        }
+        // TEMP_TABLE and the exporter-owned cursor modes may not expose a cursor on this state.
+        // They still execute query work through EXPORT_DATA. FILE_SEND_COMPLETE, DONE, and ERROR
+        // are response-only states and must not reacquire admission merely to flush bytes.
+        return switch (queryState) {
+            case ExportQueryProcessor.QUERY_SETUP_FIRST_RECORD,
+                 ExportQueryProcessor.QUERY_PARQUET_EXPORT_INIT,
+                 ExportQueryProcessor.QUERY_PARQUET_SEND_HEADER,
+                 ExportQueryProcessor.QUERY_PARQUET_SEND_MAGIC,
+                 ExportQueryProcessor.QUERY_PARQUET_EXPORT_DATA -> true;
+            default -> false;
+        };
+    }
+
     private void releaseExportEntry() {
+        final long copyID = this.copyID;
+        this.copyID = -1;
         if (copyID != -1) {
             CopyExportContext.ExportTaskEntry entry = copyExportContext.getEntry(copyID);
             if (entry != null) {
                 copyExportContext.releaseEntry(entry);
             }
-            copyID = -1;
         }
     }
 
-    HTTPSerialParquetExporter getOrCreateSerialParquetExporter(CairoEngine engine) {
+    HTTPSerialParquetExporter getOrCreateSerialParquetExporter(
+            CairoEngine engine,
+            SqlExecutionContextImpl sqlExecutionContext
+    ) {
         if (serialParquetExporter == null) {
-            serialParquetExporter = new HTTPSerialParquetExporter(engine);
+            serialParquetExporter = new HTTPSerialParquetExporter(engine, sqlExecutionContext);
         }
         return serialParquetExporter;
     }
@@ -224,13 +384,31 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
         this.writeCallback.of(processor, this);
     }
 
+    /**
+     * Decodes the variables parameter of the request.
+     */
+    void parseQueryVariables(HttpRequestHeader request) throws SqlException {
+        queryVariables.of(request);
+    }
+
+    /**
+     * Adds the variables the client declared and the position of an error in what the query was
+     * compiled from to a log record that shows the query's text. The position is the one the
+     * response reports, see {@link #storeError(int, CharSequence)}.
+     */
+    void putErrorLog(LogRecord log, int errorPosition) {
+        queryVariables.putLog(log);
+        queryVariables.putLogPosition(log, ", at=", errorPosition);
+    }
+
     void resumeError(HttpChunkedResponse response) throws PeerIsSlowToReadException, PeerDisconnectedException {
         response.bookmark();
         response.putAscii('{')
                 .putAsciiQuoted("query").putAscii(':').putQuote().escapeJsonStr(sqlText).putQuote().putAscii(',')
                 .putAsciiQuoted("error").putAscii(':').putQuote().escapeJsonStr(errorMessage).putQuote().putAscii(',')
-                .putAsciiQuoted("position").putAscii(':').put(errorPosition)
-                .putAscii('}');
+                .putAsciiQuoted("position").putAscii(':').put(errorPosition);
+        queryVariables.putErrorSource(response);
+        response.putAscii('}');
         queryState = ExportQueryProcessor.QUERY_DONE;
         response.sendChunk(true);
 
@@ -240,8 +418,23 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
         this.queryCacheable = queryCacheable;
     }
 
+    /**
+     * Stores an error at a position in what the query was compiled from, which can lie in the
+     * variables, see {@link QueryVariablesParameter#locateError}.
+     */
     void storeError(int errorPosition, CharSequence errorMessage) {
         this.queryState = ExportQueryProcessor.QUERY_SEND_ERROR;
+        this.errorPosition = queryVariables.locateError(errorPosition);
+        this.errorMessage.clear();
+        this.errorMessage.put(errorMessage);
+    }
+
+    /**
+     * Stores an error in the variables parameter itself, at a position in its text.
+     */
+    void storeVariablesError(int errorPosition, CharSequence errorMessage) {
+        this.queryState = ExportQueryProcessor.QUERY_SEND_ERROR;
+        queryVariables.markError();
         this.errorPosition = errorPosition;
         this.errorMessage.clear();
         this.errorMessage.put(errorMessage);

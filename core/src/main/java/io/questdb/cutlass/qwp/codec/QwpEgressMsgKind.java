@@ -28,20 +28,69 @@ import java.nio.charset.StandardCharsets;
 
 /**
  * QWP egress message-kind discriminator. The first byte of every egress payload
- * identifies which of the egress message types it carries. See
- * {@code docs/QWP_EGRESS_EXTENSION.md} sec 5 for the authoritative list.
+ * identifies which of the egress message types it carries. See the QWP egress
+ * protocol reference at
+ * {@code https://questdb.com/docs/connect/wire-protocols/qwp-egress-websocket/}
+ * for the authoritative list.
  */
 public final class QwpEgressMsgKind {
     /**
      * Server-to-client connection-cache reset. Body:
-     * {@code reset_mask:u8} with bit 0 = SYMBOL dict, bit 1 = schema cache.
+     * {@code reset_mask:u8} with bit 0 = SYMBOL dict.
      * Sent between result boundaries when a cache reaches its configured
      * soft cap. Recipient clears the indicated caches; subsequent RESULT_BATCH
-     * and schema-reference frames assume a fresh starting state. See
-     * {@code docs/QWP_EGRESS_EXTENSION.md} sec 12.
+     * frames assume a fresh starting state. See the QWP egress protocol
+     * reference at
+     * {@code https://questdb.com/docs/connect/wire-protocols/qwp-egress-websocket/}.
      */
     public static final byte CACHE_RESET = 0x17;
     public static final byte CANCEL = 0x14;
+    /**
+     * SERVER_INFO ends with compression_codec:u8, compression_level:u8.
+     */
+    public static final int CAP_COMPRESSION = 0x00000004;
+    /**
+     * {@code SERVER_INFO.capabilities} bit: the server honours the query-details
+     * flags of {@code QUERY_REQUEST.query_flags} -- {@link #QUERY_FLAG_ERROR_POSITION},
+     * {@link #QUERY_FLAG_STATS}, {@link #QUERY_FLAG_COUNT_ROWS},
+     * {@link #QUERY_FLAG_SKIP_ROWS} and {@link #QUERY_FLAG_MAX_ROWS}. Clients
+     * set those bits only when this bit is set: a server without it ignores
+     * them and answers with the baseline frames.
+     */
+    public static final int CAP_QUERY_DETAILS = 0x00000010;
+    /**
+     * {@code SERVER_INFO.capabilities} bit: the server parses the optional
+     * {@code query_flags:varint} trailer on {@code QUERY_REQUEST}. Clients append
+     * the trailer only when this bit is set.
+     */
+    public static final int CAP_QUERY_FLAGS = 0x00000002;
+    /**
+     * {@code SERVER_INFO.capabilities} bit: the server honours a per-query
+     * timeout. A client sets {@link #QUERY_FLAG_TIMEOUT} and appends
+     * {@code timeout_ms:varint} after the {@code query_flags} varint; the server
+     * runs the query under that timeout instead of {@code query.timeout} and ends
+     * an over-budget query with a {@code QUERY_ERROR} carrying
+     * {@link io.questdb.cutlass.qwp.protocol.QwpConstants#STATUS_QUERY_TIMEOUT},
+     * leaving the connection open. {@code QwpEgressUpgradeProcessor} implements
+     * the field, so it advertises this bit itself, whatever the
+     * {@link QwpServerInfoProvider} reports. Released clients (c-questdb-client
+     * 7.2.0 and later, and the Python client built on it) read the bit the same
+     * way, so no other capability may take it.
+     */
+    public static final int CAP_QUERY_TIMEOUT = 0x00000008;
+    /**
+     * {@code SERVER_INFO.capabilities} bit advertising that the frame ends with
+     * an additional {@code zone_id:u16_len+utf8} field after {@code node_id}.
+     * Servers set the bit when the operator has configured a zone; clients use
+     * the value to prefer same-zone endpoints (see
+     * {@code https://questdb.com/docs/high-availability/client-failover/concepts/}
+     * and the QWP egress protocol reference at
+     * {@code https://questdb.com/docs/connect/wire-protocols/qwp-egress-websocket/}).
+     * When the bit is
+     * unset, the trailer is absent entirely so a client built against the
+     * zone-less layout sees the byte layout it expects.
+     */
+    public static final int CAP_ZONE = 0x00000001;
     public static final byte CREDIT = 0x15;
     /**
      * Server-to-client ack for successful non-SELECT queries (DDL, INSERT,
@@ -50,7 +99,88 @@ public final class QwpEgressMsgKind {
      * the client can surface it to the user alongside the affected-row count.
      */
     public static final byte EXEC_DONE = 0x16;
+    /**
+     * {@code position} value of a {@code QUERY_ERROR} position trailer when the
+     * error does not point into the SQL text: a protocol error, a {@code CANCEL}
+     * the client sent, a result row that does not fit the send buffer. An error
+     * the SQL engine raises carries the position it attached, 0 when it attached
+     * none, as the {@code position} of /exec does. A query timeout and a
+     * cancellation on the server, such as {@code CANCEL QUERY}, are among them.
+     */
+    public static final int NO_ERROR_POSITION = -1;
     public static final byte QUERY_ERROR = 0x13;
+    /**
+     * {@code QUERY_REQUEST.query_flags} bit: return the number of rows in the
+     * whole result set, whatever {@link #QUERY_FLAG_SKIP_ROWS} and
+     * {@link #QUERY_FLAG_MAX_ROWS} leave out of the stream. {@code RESULT_END}
+     * then carries {@code row_count:varint} after {@code total_rows}. When the
+     * stream stops at {@code max_rows} before the result ends, the server counts
+     * the remaining rows without sending them. Ignored by statements that do not
+     * produce rows.
+     */
+    public static final int QUERY_FLAG_COUNT_ROWS = 0x10;
+    /**
+     * {@code QUERY_REQUEST.query_flags} bit: report the error position. A
+     * {@code QUERY_ERROR} for this request then carries the bare message,
+     * without the {@code [n]} prefix of the baseline frame, and ends with
+     * {@code position:i32}: the UTF-16 offset into the SQL text the error points
+     * at, or {@link #NO_ERROR_POSITION}. The server answers with the baseline
+     * frame when it has not read the request's flags: a request it cannot
+     * decode, or one it rejects because another query is in flight.
+     */
+    public static final int QUERY_FLAG_ERROR_POSITION = 0x04;
+    /**
+     * {@code QUERY_REQUEST.query_flags} bit: stream at most {@code max_rows}
+     * rows. The request carries {@code max_rows:varint} after {@code query_flags},
+     * behind the fields of the lower flag bits: after {@code skip_rows} when
+     * {@link #QUERY_FLAG_SKIP_ROWS} is set too. Zero streams no rows, only the
+     * schema. Ignored by statements that do not produce rows.
+     */
+    public static final int QUERY_FLAG_MAX_ROWS = 0x40;
+    /**
+     * {@code QUERY_REQUEST.query_flags} bit: reset the SYMBOL dict before this
+     * query, scoping it to the query rather than the connection. Reuses the
+     * {@link #RESET_MASK_DICT} path: the dict clears at the query boundary and
+     * the {@code CACHE_RESET} frame precedes the next {@code RESULT_BATCH}, so a
+     * non-SELECT carrying the flag clears the dict at once but defers the
+     * client-visible reset to the following result-producing query. Declared
+     * {@code int} so masking against the 64-bit {@code query_flags} varint never
+     * sign-extends a flag constant.
+     */
+    public static final int QUERY_FLAG_RESET_DICT = 0x01;
+    /**
+     * {@code QUERY_REQUEST.query_flags} bit: leave out the first
+     * {@code skip_rows} rows of the result set. The request carries
+     * {@code skip_rows:varint} after {@code query_flags}, behind the fields of
+     * the lower flag bits: after {@code timeout_ms} when
+     * {@link #QUERY_FLAG_TIMEOUT} is set too. Ignored by statements that do not
+     * produce rows.
+     */
+    public static final int QUERY_FLAG_SKIP_ROWS = 0x20;
+    /**
+     * {@code QUERY_REQUEST.query_flags} bit: report execution statistics.
+     * {@code RESULT_END} and {@code EXEC_DONE} then end with the statistics block
+     * {@code compile_ns:varint, execute_ns:varint, count_ns:varint,
+     * client_wait_ns:varint, stats_flags:u8}, following {@code row_count} when
+     * {@link #QUERY_FLAG_COUNT_ROWS} is set too. {@code execute_ns} runs from the
+     * arrival of the request to the terminator and includes the other three
+     * durations. {@code count_ns} is the time {@link #QUERY_FLAG_COUNT_ROWS}
+     * took to count the rows past the row window, 0 when the stream read every
+     * row. {@code client_wait_ns} is the time the query waited for the client to
+     * read a result or grant credit. See {@link #STATS_FLAG_JIT_COMPILED}.
+     */
+    public static final int QUERY_FLAG_STATS = 0x08;
+    /**
+     * {@code QUERY_REQUEST.query_flags} bit: a {@code timeout_ms:varint} field
+     * follows the {@code query_flags} varint. A flag that carries a field appends
+     * it after {@code query_flags} in ascending order of the flag bits, so
+     * {@code timeout_ms} goes ahead of {@code skip_rows} and {@code max_rows}.
+     * The timeout must be positive; it replaces {@code query.timeout} for this
+     * query, and may exceed it, like the {@code Statement-Timeout} header of
+     * {@code /exec}. Clients send it only when the server advertised
+     * {@link #CAP_QUERY_TIMEOUT}.
+     */
+    public static final int QUERY_FLAG_TIMEOUT = 0x02;
     public static final byte QUERY_REQUEST = 0x10;
     /**
      * Reset mask bit: clear the connection-scoped SYMBOL dict.
@@ -58,13 +188,6 @@ public final class QwpEgressMsgKind {
      * {@code RESULT_BATCH} delta section starts at {@code deltaStart=0}.
      */
     public static final byte RESET_MASK_DICT = 0x01;
-    /**
-     * Reset mask bit: clear the connection-scoped schema-id cache.
-     * After receiving, the peer discards every previously assigned schema
-     * id; the next {@code RESULT_BATCH} ships the schema in full mode
-     * (not reference mode) with a fresh id.
-     */
-    public static final byte RESET_MASK_SCHEMAS = 0x02;
     public static final byte RESULT_BATCH = 0x11;
     public static final byte RESULT_END = 0x12;
     /**
@@ -94,17 +217,23 @@ public final class QwpEgressMsgKind {
     public static final byte ROLE_STANDALONE = 0;
     /**
      * Server-to-client. Unsolicited frame delivered as the first QWP message on
-     * every v2 WebSocket connection (see {@code QwpConstants.VERSION_2}). Carries
-     * the server's replication role, monotonic role epoch, cluster and node
+     * every WebSocket connection. Carries the server's replication role,
+     * monotonic role epoch, cluster and node
      * identifiers, a capabilities bitfield, and the server's wall-clock
      * nanoseconds at send time.
      * <p>
      * Body layout (little-endian): {@code msg_kind:u8, role:u8, epoch:u64,
      * capabilities:u32, server_wall_ns:i64, cluster_id:u16_len+utf8,
-     * node_id:u16_len+utf8}. The byte-value 0x17 is claimed by
-     * {@link #CACHE_RESET}; SERVER_INFO lives at 0x18.
+     * node_id:u16_len+utf8} followed by an optional {@code zone_id:u16_len+utf8}
+     * gated by the {@link #CAP_ZONE} bit in {@code capabilities}. The byte-value
+     * 0x17 is claimed by {@link #CACHE_RESET}; SERVER_INFO lives at 0x18.
      */
     public static final byte SERVER_INFO = 0x18;
+    /**
+     * {@code stats_flags} bit of the {@link #QUERY_FLAG_STATS} block: the query
+     * filter runs as JIT-compiled native code.
+     */
+    public static final byte STATS_FLAG_JIT_COMPILED = 0x01;
     private static final byte[] ROLE_NAME_BYTES_PRIMARY = "PRIMARY".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] ROLE_NAME_BYTES_PRIMARY_CATCHUP = "PRIMARY_CATCHUP".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] ROLE_NAME_BYTES_REPLICA = "REPLICA".getBytes(StandardCharsets.US_ASCII);

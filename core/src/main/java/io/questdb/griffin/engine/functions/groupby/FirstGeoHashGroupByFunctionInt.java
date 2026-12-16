@@ -64,7 +64,9 @@ class FirstGeoHashGroupByFunctionInt extends GeoIntFunction implements GroupByFu
 
     @Override
     public void computeNext(MapValue mapValue, Record record, long rowId) {
-        // empty
+        if (rowId < mapValue.getLong(valueIndex)) {
+            computeFirst(mapValue, record, rowId);
+        }
     }
 
     @Override
@@ -145,5 +147,10 @@ class FirstGeoHashGroupByFunctionInt extends GeoIntFunction implements GroupByFu
     @Override
     public boolean supportsParallelism() {
         return UnaryFunction.super.supportsParallelism();
+    }
+
+    @Override
+    public boolean isStateSelfContained() {
+        return true;
     }
 }

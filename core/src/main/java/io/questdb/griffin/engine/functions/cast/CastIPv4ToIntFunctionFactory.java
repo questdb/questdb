@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
@@ -42,6 +43,7 @@ public class CastIPv4ToIntFunctionFactory implements FunctionFactory {
 
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
+        Misc.free(args.getQuick(1));
         return new CastIPv4ToIntFunction(args.getQuick(0));
     }
 
@@ -53,10 +55,11 @@ public class CastIPv4ToIntFunctionFactory implements FunctionFactory {
 
         @Override
         public int getInt(Record rec) {
-            if (arg.getIPv4(rec) == Numbers.IPv4_NULL) {
-                return Numbers.INT_NULL;
-            }
-            return arg.getIPv4(rec);
+            // Read once: the mirror of the int -> IPv4 direction. A non-deterministic argument
+            // returns a different value on every call, so testing one draw and returning another
+            // turned a NULL into the address 0 and an address into NULL.
+            final int value = arg.getIPv4(rec);
+            return value == Numbers.IPv4_NULL ? Numbers.INT_NULL : value;
         }
     }
 }

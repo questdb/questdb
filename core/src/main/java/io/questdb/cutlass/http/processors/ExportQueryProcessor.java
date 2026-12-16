@@ -33,6 +33,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.ReaderScanProfile;
 import io.questdb.cairo.arr.ArrayTypeDriver;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.PageFrameCursor;
@@ -49,6 +50,7 @@ import io.questdb.cutlass.http.HttpKeywords;
 import io.questdb.cutlass.http.HttpRequestHandler;
 import io.questdb.cutlass.http.HttpRequestHeader;
 import io.questdb.cutlass.http.HttpRequestProcessor;
+import io.questdb.cutlass.http.HttpResponseHeader;
 import io.questdb.cutlass.http.LocalValue;
 import io.questdb.cutlass.parquet.HTTPSerialParquetExporter;
 import io.questdb.cutlass.parquet.HybridColumnMaterializer;
@@ -59,6 +61,8 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.SqlKeywords;
+import io.questdb.griffin.engine.QueryProgress;
+import io.questdb.griffin.engine.ops.CreateTableOperation;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.griffin.engine.table.parquet.ParquetCompression;
 import io.questdb.griffin.model.ExportModel;
@@ -83,6 +87,7 @@ import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8Sink;
 import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
 
@@ -112,7 +117,9 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
     static final int QUERY_SUFFIX = 7;
     private static final String FILE_EXTENSION_CSV = ".csv";
     private static final String FILE_EXTENSION_PARQUET = ".parquet";
-    private static final Log LOG = LogFactory.getLog(ExportQueryProcessor.class);
+    // Tests swap this logger via reflection through LogFactory.enableGuaranteedLogging().
+    @SuppressWarnings("FieldMayBeFinal")
+    private static Log LOG = LogFactory.getLog(ExportQueryProcessor.class);
     // Factory cache is thread local due to possibility of factory being
     // closed by another thread. Peer disconnect is a typical example of this.
     // Being asynchronous we may need to be able to return factory to the cache
@@ -158,7 +165,6 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
             SqlExecutionContextImpl sqlExecutionContext = context.getOrCreateSqlExecutionContext(engine, sharedWorkerCount);
             circuitBreaker.setTimeout(state.timeout);
             circuitBreaker.resetTimer();
-            state.recordCursorFactory = context.getSelectCache().poll(state.sqlText);
             sqlExecutionContext.with(
                     context.getSecurityContext(),
                     null,
@@ -167,48 +173,71 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                     circuitBreaker.of(context.getFd())
             );
             sqlExecutionContext.initNow();
+            state.recordCursorFactory = context.getSelectCache().poll(state.getSelectCacheKey(sqlExecutionContext.getSecurityContext()));
             if (state.recordCursorFactory == null) {
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                    CompiledQuery cc = compiler.compile(state.sqlText, sqlExecutionContext);
+                    CompiledQuery cc = compile(compiler, state, sqlExecutionContext);
                     if (cc.getType() == CompiledQuery.SELECT || cc.getType() == CompiledQuery.EXPLAIN) {
                         state.recordCursorFactory = cc.getRecordCursorFactory();
                     } else if (isExpRequest) {
                         // Close CompiledQuery to prevent memory leak for INSERT/UPDATE/ALTER unsupported operations
                         cc.closeAllButSelect();
+                        Misc.free(cc.getOperation());
                         throw SqlException.$(0, "/exp endpoint only accepts SELECT");
                     }
                     state.setQueryCacheable(cc.isCacheable());
                     sqlExecutionContext.storeTelemetry(state.getExportModel().isParquetFormat() ?
                             QUERY_RESULT_EXPORT_PARQUET : QUERY_RESULT_EXPORT_CSV, TelemetryOrigin.HTTP);
+                    try {
+                        state.beginSqlExecutionOwner(state.sqlText, sqlExecutionContext, cc.getType());
+                    } catch (RuntimeException | Error e) {
+                        if (state.recordCursorFactory == null) {
+                            cc.freeAfterOwnerStartFailure(e);
+                        }
+                        throw e;
+                    }
                 }
             } else {
                 state.setQueryCacheable(true);
                 sqlExecutionContext.setCacheHit(true);
                 sqlExecutionContext.storeTelemetry(state.getExportModel().isParquetFormat() ?
                         QUERY_RESULT_EXPORT_PARQUET : QUERY_RESULT_EXPORT_CSV, TelemetryOrigin.HTTP);
+                state.beginSqlExecutionOwner(state.sqlText, sqlExecutionContext, CompiledQuery.SELECT);
             }
+            state.publishSqlExecutionOwner(sqlExecutionContext.containsSecret());
 
             if (state.recordCursorFactory != null) {
                 try {
                     boolean runQuery = true;
                     boolean isParquet = state.getExportModel().isParquetFormat();
-                    final int order = state.recordCursorFactory.getScanDirection() == SCAN_DIRECTION_BACKWARD ? ORDER_DESC : ORDER_ASC;
-                    state.descending = order == ORDER_DESC;
+                    state.descending = state.recordCursorFactory.getScanDirection() == SCAN_DIRECTION_BACKWARD;
                     if (isParquet) {
-                        state.parquetExportMode = ParquetExportMode.determineExportMode(state.recordCursorFactory, state.descending);
+                        state.parquetExportMode = ParquetExportMode.determineExportMode(state.recordCursorFactory, state.descending, sqlExecutionContext);
                     }
                     for (int retries = 0; runQuery; retries++) {
                         try {
                             if (isParquet) {
                                 switch (state.parquetExportMode) {
                                     case DIRECT_PAGE_FRAME ->
-                                            state.pageFrameCursor = state.recordCursorFactory.getPageFrameCursor(sqlExecutionContext, order);
+                                            state.pageFrameCursor = state.recordCursorFactory.getPageFrameCursor(
+                                                    sqlExecutionContext,
+                                                    state.descending ? ORDER_DESC : ORDER_ASC
+                                            );
                                     case PAGE_FRAME_BACKED -> {
                                         // Safe cast: determineExportMode() only returns PAGE_FRAME_BACKED
                                         // when unwrapped instanceof VirtualRecordCursorFactory.
                                         RecordCursorFactory unwrapped = ParquetExportMode.unwrapFactory(state.recordCursorFactory);
                                         VirtualRecordCursorFactory vf = (VirtualRecordCursorFactory) unwrapped;
-                                        state.pageFrameCursor = vf.getBaseFactory().getPageFrameCursor(sqlExecutionContext, ORDER_ASC);
+                                        RecordCursorFactory pageFrameCursorFactory = vf.getBaseFactory();
+                                        if (state.recordCursorFactory instanceof QueryProgress queryProgress) {
+                                            state.pageFrameCursor = queryProgress.getPageFrameCursorFrom(
+                                                    pageFrameCursorFactory,
+                                                    sqlExecutionContext,
+                                                    ORDER_ASC
+                                            );
+                                        } else {
+                                            state.pageFrameCursor = pageFrameCursorFactory.getPageFrameCursor(sqlExecutionContext, ORDER_ASC);
+                                        }
                                     }
                                     case CURSOR_BASED ->
                                             state.cursor = state.recordCursorFactory.getCursor(sqlExecutionContext);
@@ -217,6 +246,14 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                                     }
                                     default ->
                                             throw CairoException.nonCritical().put("unsupported parquet export mode: ").put(state.parquetExportMode.name());
+                                }
+                                // Custom (Delta) frames have no raw page addresses, and the streaming
+                                // writer keeps input pointers until a row group flushes. Check the
+                                // snapshot the export reads and stream such a query row by row.
+                                if (state.pageFrameCursor != null && state.pageFrameCursor.hasCustomFrames()) {
+                                    state.pageFrameCursor = Misc.free(state.pageFrameCursor);
+                                    state.parquetExportMode = ParquetExportMode.CURSOR_BASED;
+                                    state.cursor = state.recordCursorFactory.getCursor(sqlExecutionContext);
                                 }
                             } else {
                                 state.cursor = state.recordCursorFactory.getCursor(sqlExecutionContext);
@@ -230,16 +267,20 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                             state.recordCursorFactory = Misc.free(state.recordCursorFactory);
                             CompiledQuery cc;
                             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                                cc = compiler.compile(state.sqlText, sqlExecutionContext);
-                                if (cc.getType() != CompiledQuery.SELECT && isExpRequest) {
+                                cc = compile(compiler, state, sqlExecutionContext);
+                                if (cc.getType() != CompiledQuery.SELECT && cc.getType() != CompiledQuery.EXPLAIN && isExpRequest) {
                                     // Close CompiledQuery to prevent memory leak for INSERT/UPDATE/ALTER unsupported operations
                                     cc.closeAllButSelect();
+                                    Misc.free(cc.getOperation());
                                     throw SqlException.$(0, "/exp endpoint only accepts SELECT");
                                 }
                                 state.recordCursorFactory = cc.getRecordCursorFactory();
                             }
                             if (isParquet) {
-                                state.parquetExportMode = ParquetExportMode.determineExportMode(state.recordCursorFactory, state.descending);
+                                // The recompiled plan's page frames are read ascending, and a plan that scans backward
+                                // streams its cursor instead.
+                                state.parquetExportMode = ParquetExportMode.determineRecompiledExportMode(state.recordCursorFactory, sqlExecutionContext);
+                                state.descending = false;
                             }
                         }
                     }
@@ -249,14 +290,17 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                         // when unwrapped instanceof VirtualRecordCursorFactory.
                         RecordCursorFactory unwrapped = ParquetExportMode.unwrapFactory(state.recordCursorFactory);
                         VirtualRecordCursorFactory vf = (VirtualRecordCursorFactory) unwrapped;
-                        state.pageFrameCursor.setStreamingMode(true);
+                        state.pageFrameCursor.setScanProfile(ReaderScanProfile.SEQUENTIAL_EVICT);
                         state.materializer.setUpPageFrameBacked(vf, state.pageFrameCursor, sqlExecutionContext);
                     } else if (isParquet && state.parquetExportMode == ParquetExportMode.CURSOR_BASED) {
+                        // The cursor writer marks the designated timestamp in the order of the plan it streams, which
+                        // can be a recompiled one.
+                        state.descending = state.recordCursorFactory.getScanDirection() == SCAN_DIRECTION_BACKWARD;
                         RecordCursorFactory unwrapped = ParquetExportMode.unwrapFactory(state.recordCursorFactory);
                         if (unwrapped instanceof VirtualRecordCursorFactory vf) {
-                            state.materializer.setUpCursorBacked(vf);
+                            state.materializer.setUpCursorBacked(vf, state.cursor);
                         } else {
-                            state.materializer.setUp(state.recordCursorFactory.getMetadata());
+                            state.materializer.setUp(state.recordCursorFactory.getMetadata(), state.cursor);
                         }
                     }
                     state.metadata = state.recordCursorFactory.getMetadata();
@@ -323,6 +367,7 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
             state.pausedQuery = pausedQuery;
             SqlExecutionContextImpl sqlExecutionContext = context.getOrCreateSqlExecutionContext(engine, sharedWorkerCount);
             state.rnd = sqlExecutionContext.getRandom();
+            state.parkSqlExecutionOwner();
         }
     }
 
@@ -331,6 +376,23 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
             HttpConnectionContext context
     ) throws PeerDisconnectedException, PeerIsSlowToReadException, ServerDisconnectException {
         try {
+            final ExportQueryProcessorState state = LV.get(context);
+            if (state != null) {
+                // with() resets all per-execution bindings, including the query owner. It is valid
+                // only after parkRequest() has unmounted the owner. The initial execution context was
+                // already configured before beginSqlExecutionOwner(), so resetting it there would
+                // detach a live mounted owner from its context.
+                final NetworkSqlExecutionCircuitBreaker circuitBreaker = context.getOrCreateCircuitBreaker(engine);
+                final SqlExecutionContextImpl sqlExecutionContext = context.getOrCreateSqlExecutionContext(engine, sharedWorkerCount);
+                sqlExecutionContext.with(context.getSecurityContext(), null, state.rnd, context.getFd(), circuitBreaker.of(context.getFd()));
+                LOG.debug().$("resume [fd=").$(context.getFd()).I$();
+                if (!state.pausedQuery) {
+                    context.resumeResponseSend();
+                } else {
+                    state.pausedQuery = false;
+                }
+                state.resumeSqlExecutionOwner();
+            }
             doResumeSend(context);
         } catch (CairoError | CairoException e) {
             // this is something we didn't expect
@@ -341,6 +403,32 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
             }
             throw ServerDisconnectException.INSTANCE;
         }
+    }
+
+    // compiles the query with the variables the client declared, see QueryVariablesParameter
+    private static CompiledQuery compile(
+            SqlCompiler compiler,
+            ExportQueryProcessorState state,
+            SqlExecutionContextImpl sqlExecutionContext
+    ) throws SqlException {
+        sqlExecutionContext.setQueryVariables(state.getQueryVariables(), state.sqlText);
+        try {
+            return compiler.compile(state.sqlText, sqlExecutionContext);
+        } finally {
+            sqlExecutionContext.setQueryVariables(null, null);
+        }
+    }
+
+    private static boolean hasControlChar(CharSequence text) {
+        for (int i = 0, n = text.length(); i < n; i++) {
+            final char c = text.charAt(i);
+            // CTL of RFC 5234. A header field may carry none of them but HTAB,
+            // and no file name needs that.
+            if (c < 0x20 || c == 0x7F) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean isExpUrl(Utf8Sequence tok) {
@@ -355,10 +443,23 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                 && (tok.byteAt(i) | 32) == 'p';
     }
 
+    // In TEMP_TABLE mode the exporter creates the temp table from the query's text, which reads
+    // the variables only while the context carries them.
+    private static void process(
+            HTTPSerialParquetExporter exporter,
+            ExportQueryProcessorState state,
+            SqlExecutionContextImpl sqlExecutionContext
+    ) throws Exception {
+        sqlExecutionContext.setQueryVariables(state.getQueryVariables(), state.sqlText);
+        try {
+            exporter.process();
+        } finally {
+            sqlExecutionContext.setQueryVariables(null, null);
+        }
+    }
+
     private static void putDecimal128StringValue(HttpChunkedResponse response, Decimal128 decimal128, int type) {
-        if (decimal128.isNull()) {
-            response.putAscii("null");
-        } else {
+        if (!decimal128.isNull()) {
             response.putAscii('\"');
             Decimals.appendNonNull(decimal128, ColumnType.getDecimalPrecision(type), ColumnType.getDecimalScale(type), response);
             response.putAscii('\"');
@@ -366,17 +467,13 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
     }
 
     private static void putDecimal16StringValue(HttpChunkedResponse response, short value, int type) {
-        if (value == Decimals.DECIMAL16_NULL) {
-            response.putAscii("null");
-        } else {
+        if (value != Decimals.DECIMAL16_NULL) {
             putDecimalLongStringValue(response, value, type);
         }
     }
 
     private static void putDecimal256StringValue(HttpChunkedResponse response, Decimal256 decimal256, int type) {
-        if (decimal256.isNull()) {
-            response.putAscii("null");
-        } else {
+        if (!decimal256.isNull()) {
             response.putAscii('\"');
             Decimals.appendNonNull(decimal256, ColumnType.getDecimalPrecision(type), ColumnType.getDecimalScale(type), response);
             response.putAscii('\"');
@@ -384,32 +481,26 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
     }
 
     private static void putDecimal32StringValue(HttpChunkedResponse response, int value, int type) {
-        if (value == Decimals.DECIMAL32_NULL) {
-            response.putAscii("null");
-        } else {
+        if (value != Decimals.DECIMAL32_NULL) {
             putDecimalLongStringValue(response, value, type);
         }
     }
 
     private static void putDecimal64StringValue(HttpChunkedResponse response, long value, int type) {
-        if (value == Decimals.DECIMAL64_NULL) {
-            response.putAscii("null");
-        } else {
+        if (value != Decimals.DECIMAL64_NULL) {
             putDecimalLongStringValue(response, value, type);
         }
     }
 
     private static void putDecimal8StringValue(HttpChunkedResponse response, byte value, int type) {
-        if (value == Decimals.DECIMAL8_NULL) {
-            response.putAscii("null");
-        } else {
+        if (value != Decimals.DECIMAL8_NULL) {
             putDecimalLongStringValue(response, value, type);
         }
     }
 
     private static void putDecimalLongStringValue(HttpChunkedResponse response, long value, int type) {
         response.putAscii('\"');
-        Decimals.append(value, ColumnType.getDecimalPrecision(type), ColumnType.getDecimalScale(type), response);
+        Decimals.appendNonNull(value, ColumnType.getDecimalPrecision(type), ColumnType.getDecimalScale(type), response);
         response.putAscii('\"');
     }
 
@@ -440,6 +531,28 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
         if (!Interval.NULL.equals(interval)) {
             interval.toSink(response.putQuote(), intervalType);
             response.putQuote();
+        }
+    }
+
+    /**
+     * Writes the text as the content of an RFC 9110 quoted-string. A backslash escapes each double
+     * quote and backslash, so neither can end the string early and leave the rest of the text, and
+     * the file extension after it, outside the quotes. The text must not hold control characters,
+     * since CR and LF would end the header line; parseUrl() rejects file names that hold them.
+     */
+    private static void putQuotedStringContent(Utf8Sink sink, CharSequence text) {
+        final int n = text.length();
+        int i = 0;
+        while (i < n) {
+            final char c = text.charAt(i++);
+            if (c < 128) {
+                if (c == '"' || c == '\\') {
+                    sink.putAscii('\\');
+                }
+                sink.putAscii(c);
+            } else {
+                i = Utf8s.encodeUtf16Char(sink, text, n, i, c);
+            }
         }
     }
 
@@ -491,16 +604,25 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                 String tableName = getTableName(state.copyID);
                 state.setParquetExportTableName(tableName);
                 var exportModel = state.getExportModel();
-                var createOp = copyExportContext.validateAndCreateParquetExportTableOp(
-                        sqlExecutionContext,
-                        state.sqlText,
-                        exportModel.getPartitionBy(),
-                        tableName,
-                        "",
-                        0,
-                        exportModel.getBloomFilterColumns(),
-                        exportModel.getBloomFilterColumnsPosition()
-                );
+                // The temp table is CREATE TABLE AS on the query's text, which the variables reach
+                // only while the context carries them: here, and when the exporter creates the
+                // table, see copyQueryToParquetFile().
+                final CreateTableOperation createOp;
+                sqlExecutionContext.setQueryVariables(state.getQueryVariables(), state.sqlText);
+                try {
+                    createOp = copyExportContext.validateAndCreateParquetExportTableOp(
+                            sqlExecutionContext,
+                            state.sqlText,
+                            exportModel.getPartitionBy(),
+                            tableName,
+                            "",
+                            0,
+                            exportModel.getBloomFilterColumns(),
+                            exportModel.getBloomFilterColumnsPosition()
+                    );
+                } finally {
+                    sqlExecutionContext.setQueryVariables(null, null);
+                }
                 state.setParquetTempTableCreate(createOp);
             }
         } catch (Throwable th) {
@@ -672,11 +794,11 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                 SqlExecutionContextImpl sqlExecutionContext = state.getHttpConnectionContext().getOrCreateSqlExecutionContext(engine, sharedWorkerCount);
                 var copyExportContext = engine.getCopyExportContext();
                 entry = copyExportContext.getEntry(state.copyID);
-                HTTPSerialParquetExporter exporter = state.getOrCreateSerialParquetExporter(engine);
+                HTTPSerialParquetExporter exporter = state.getOrCreateSerialParquetExporter(engine, sqlExecutionContext);
                 if (state.serialExporterInit) {
                     exporter.of(state.task);
                     exporter.setExportMode(state.parquetExportMode);
-                    exporter.process();
+                    process(exporter, state, sqlExecutionContext);
                     return;
                 }
                 state.initWriteCallback(this);
@@ -708,6 +830,7 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                         state.getExportModel().getBloomFilterFpp(),
                         sqlExecutionContext.getBindVariableService()
                 );
+                state.task.setMemoryTracker(sqlExecutionContext.getMemoryTracker());
                 exporter.of(state.task);
                 exporter.setExportMode(exportMode);
                 switch (exportMode) {
@@ -737,7 +860,7 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                     }
                 }
                 state.serialExporterInit = true;
-                exporter.process();
+                process(exporter, state, sqlExecutionContext);
             } catch (PeerIsSlowToReadException e) {
                 cleanup = false;
                 throw e;
@@ -856,18 +979,6 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
         if (state == null) {
             return;
         }
-
-        NetworkSqlExecutionCircuitBreaker circuitBreaker = context.getOrCreateCircuitBreaker(engine);
-        SqlExecutionContextImpl sqlExecutionContext = context.getOrCreateSqlExecutionContext(engine, sharedWorkerCount);
-        sqlExecutionContext.with(context.getSecurityContext(), null, state.rnd, context.getFd(), circuitBreaker.of(context.getFd()));
-        LOG.debug().$("resume [fd=").$(context.getFd()).I$();
-
-        if (!state.pausedQuery) {
-            context.resumeResponseSend();
-        } else {
-            state.pausedQuery = false;
-        }
-
         final HttpChunkedResponse response = context.getChunkedResponse();
 
         if (state.getExportModel().isParquetFormat()) {
@@ -1097,10 +1208,31 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
             sendException(response, 0, "Bad UTF8 encoding in query text", state);
             return false;
         }
+        try {
+            state.parseQueryVariables(request);
+        } catch (SqlException e) {
+            info(state).$("invalid variables [msg=").$safe(e.getFlyweightMessage()).I$();
+            state.storeVariablesError(e.getPosition(), e.getFlyweightMessage());
+            sendStoredError(response, state);
+            return false;
+        }
+        // for the log lines of the statements the request runs; the connection clears them
+        context.getOrCreateSqlExecutionContext(engine, sharedWorkerCount).setRequestVariables(state.getQueryVariables());
         DirectUtf8Sequence fileName = request.getUrlParam(URL_PARAM_FILENAME);
         state.fileName.clear();
         if (fileName != null && fileName.size() > 0) {
-            state.fileName.put(fileName);
+            if (!Utf8s.utf8ToUtf16(fileName.lo(), fileName.hi(), state.fileName)) {
+                info(state).$("Bad UTF8 encoding in filename").$();
+                sendException(response, 0, "Bad UTF8 encoding in filename", state);
+                return false;
+            }
+            // header() copies the file name into the Content-Disposition header, where CR or LF
+            // would end the header line and let the URL add headers of its own to the response.
+            if (hasControlChar(state.fileName)) {
+                info(state).$("control character in filename").$();
+                sendException(response, 0, "filename must not contain control characters", state);
+                return false;
+            }
         }
 
         DirectUtf8Sequence delimiter = request.getUrlParam(URL_PARAM_DELIMITER);
@@ -1346,6 +1478,13 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
         }
 
         state.storeError(errorPosition, errorMessage);
+        sendStoredError(response, state);
+    }
+
+    private void sendStoredError(
+            HttpChunkedResponse response,
+            ExportQueryProcessorState state
+    ) throws PeerDisconnectedException, PeerIsSlowToReadException {
         response.status(400, CONTENT_TYPE_JSON);
         response.headers().setKeepAlive(configuration.getKeepAliveHeader());
         response.sendHeader();
@@ -1357,10 +1496,12 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
             ExportQueryProcessorState state,
             FlyweightMessageContainer container
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
-        info(state).$("syntax-error [q=`").$safe(state.sqlText)
-                .$("`, at=").$(container.getPosition())
-                .$(", message=`").$safe(container.getFlyweightMessage()).$('`').I$();
-        sendException(response, container.getPosition(), container.getFlyweightMessage(), state);
+        final int position = container.getPosition();
+        final LogRecord log = info(state).$("syntax-error [q=`").$safe(state.sqlText).$('`');
+        // the variables, and the position the response reports, which lies in them for an error in them
+        state.putErrorLog(log, position);
+        log.$(", message=`").$safe(container.getFlyweightMessage()).$('`').I$();
+        sendException(response, position, container.getFlyweightMessage(), state);
     }
 
     protected void header(
@@ -1372,12 +1513,15 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
         String contentType = isParquet ? CONTENT_TYPE_PARQUET : CONTENT_TYPE_CSV;
         String fileExtension = isParquet ? FILE_EXTENSION_PARQUET : FILE_EXTENSION_CSV;
         response.status(statusCode, contentType);
+        final HttpResponseHeader headers = response.headers();
         if (!state.fileName.isEmpty()) {
-            response.headers().putAscii("Content-Disposition: attachment; filename=\"").put(state.fileName).putAscii(fileExtension).putAscii("\"").putEOL();
+            headers.putAscii("Content-Disposition: attachment; filename=\"");
+            putQuotedStringContent(headers, state.fileName);
+            headers.putAscii(fileExtension).putAscii('"').putEOL();
         } else {
-            response.headers().putAscii("Content-Disposition: attachment; filename=\"questdb-query-").put(clock.getTicks()).putAscii(fileExtension).putAscii("\"").putEOL();
+            headers.putAscii("Content-Disposition: attachment; filename=\"questdb-query-").put(clock.getTicks()).putAscii(fileExtension).putAscii("\"").putEOL();
         }
-        response.headers().setKeepAlive(configuration.getKeepAliveHeader());
+        headers.setKeepAlive(configuration.getKeepAliveHeader());
         response.sendHeader();
     }
 

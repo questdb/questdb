@@ -35,6 +35,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.datetime.millitime.MillisecondClock;
@@ -56,6 +57,7 @@ public class TestSleepFunctionFactory implements FunctionFactory {
     ) {
         Function arg = args.getQuick(0);
         long sleepMillis = arg.getLong(null);
+        Misc.freeObjList(args);
         return new Func(configuration, sleepMillis);
     }
 
@@ -71,10 +73,10 @@ public class TestSleepFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
-            circuitBreaker.statefulThrowExceptionIfTripped();
+            circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
             long sleepStart = clock.getTicks();
             while ((clock.getTicks() - sleepStart) < sleepMillis) {
-                circuitBreaker.statefulThrowExceptionIfTripped();
+                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                 Os.sleep(1);
             }
             return true;

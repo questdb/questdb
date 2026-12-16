@@ -11,7 +11,7 @@ use parquet2::metadata::FileMetaData;
 use parquet2::read::read_metadata;
 use qdb_core::col_type::ColumnTypeTag;
 use questdbr::parquet_metadata::types::{
-    Codec, ColumnFlags, EncodingMask, FieldRepetition, StatFlags,
+    ChunkFlags, Codec, ColumnFlags, EncodingMask, FieldRepetition, StatFlags,
 };
 use questdbr::parquet_metadata::ParquetMetaReader;
 use std::fs::File;
@@ -127,8 +127,62 @@ fn run_dump(path: &Path, file_size: u64, reader: &ParquetMetaReader) {
     }
     println!();
 
-    // Footer
-    println!("=== Footer ===");
+    // Footer chain: walk newest -> oldest via prev_parquet_meta_file_size.
+    print_footer_chain(&bytes_for_chain(path), reader);
+
+    // Row groups (from the latest footer).
+    for rg_idx in 0..reader.row_group_count() as usize {
+        print_row_group(reader, rg_idx);
+    }
+}
+
+/// `run_dump` already mmapped / read the file via `fs::read` upstream; we
+/// re-read here from disk to walk the chain. Tiny cost for a diagnostic.
+fn bytes_for_chain(path: &Path) -> Vec<u8> {
+    fs::read(path).unwrap_or_default()
+}
+
+fn print_footer_chain(bytes: &[u8], latest_reader: &ParquetMetaReader) {
+    // Each iteration reopens the reader against a smaller "virtual" file
+    // size — the prev_parquet_meta_file_size links the latest footer back
+    // to the prior committed version. seq_txn / scratchpad are footer-local;
+    // walking gives you the snapshot-id history.
+    let mut depth = 0usize;
+    let mut file_size = latest_reader.parquet_meta_file_size();
+    loop {
+        let reader = if depth == 0 {
+            // Reuse the already-parsed latest reader instead of re-parsing.
+            None
+        } else {
+            match ParquetMetaReader::from_file_size(bytes, file_size) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    println!(
+                        "=== Footer @ depth {} (file_size={}) — parse failed: {} ===",
+                        depth, file_size, e
+                    );
+                    return;
+                }
+            }
+        };
+        let r = reader.as_ref().unwrap_or(latest_reader);
+        print_one_footer(r, depth);
+        let prev = r.prev_parquet_meta_file_size();
+        if prev == 0 {
+            return;
+        }
+        file_size = prev;
+        depth += 1;
+    }
+}
+
+fn print_one_footer(reader: &ParquetMetaReader, depth: usize) {
+    let label = if depth == 0 {
+        "=== Footer ===".to_string()
+    } else {
+        format!("=== Prior Footer @ depth {} ===", depth)
+    };
+    println!("{label}");
     println!(
         "Parquet footer: offset={}, length={}",
         reader.parquet_footer_offset(),
@@ -141,15 +195,120 @@ fn run_dump(path: &Path, file_size: u64, reader: &ParquetMetaReader) {
         reader.prev_parquet_meta_file_size()
     );
     let footer_flags = reader.footer_feature_flags();
-    if footer_flags.0 != 0 {
-        println!("Footer feature flags: 0x{:016x}", footer_flags.0);
+    print!("Footer feature flags: 0x{:016x}", footer_flags.0);
+    if footer_flags.has_seq_txn() {
+        print!(" [SEQ_TXN]");
+    }
+    if footer_flags.has_scratchpad() {
+        print!(" [SCRATCHPAD]");
+    }
+    if footer_flags.has_header_ascii_valid() {
+        print!(" [HEADER_ASCII_VALID]");
+    }
+    if footer_flags.has_index_row_map() {
+        print!(" [INDEX_ROW_MAP]");
     }
     println!();
-
-    // Row groups
-    for rg_idx in 0..reader.row_group_count() as usize {
-        print_row_group(reader, rg_idx);
+    if let Some(seq) = reader.seq_txn() {
+        println!("seqTxn: {}", seq.get());
     }
+    print_index_row_map(reader);
+    print_dedup_sort_versions(reader);
+    print_scratchpad(reader);
+    println!();
+}
+
+fn print_dedup_sort_versions(reader: &ParquetMetaReader) {
+    let footer = reader.footer();
+    if !footer.has_dedup_sort_version() {
+        return;
+    }
+    print!("Dedup sort versions: [");
+    for i in 0..reader.row_group_count() as usize {
+        if i > 0 {
+            print!(", ");
+        }
+        match footer.row_group_dedup_sort_version(i) {
+            Ok(version) => print!("{version}"),
+            _ => print!("?"),
+        }
+    }
+    println!("]");
+}
+
+fn print_index_row_map(reader: &ParquetMetaReader) {
+    let footer = reader.footer();
+    let Some(index_row_count) = footer.index_row_count() else {
+        return;
+    };
+    print!("Index row map: count={index_row_count}, lo=[");
+    for i in 0..reader.row_group_count() as usize {
+        if i > 0 {
+            print!(", ");
+        }
+        match footer.row_group_index_row_lo(i) {
+            Ok(Some(lo)) => print!("{lo}"),
+            _ => print!("?"),
+        }
+    }
+    println!("]");
+}
+
+fn print_scratchpad(reader: &ParquetMetaReader) {
+    let entries: Vec<(u32, &[u8])> = reader.footer().scratchpad_entries().collect();
+    if entries.is_empty() {
+        if reader.footer_feature_flags().has_scratchpad() {
+            println!("Scratchpad: bit set but no entries (inconsistent)");
+        } else {
+            println!("Scratchpad: none");
+        }
+        return;
+    }
+    println!("Scratchpad: {} entry(ies)", entries.len());
+    for (code, content) in entries {
+        let preview = preview_bytes(content);
+        println!(
+            "  code=0x{:08x} len={} bytes: {}",
+            code,
+            content.len(),
+            preview
+        );
+    }
+}
+
+/// Hex preview with an ascii-printable tail, capped so a 100-byte etag stays
+/// readable but pathological entries don't flood the terminal.
+fn preview_bytes(bytes: &[u8]) -> String {
+    const CAP: usize = 64;
+    let (slice, truncated) = if bytes.len() > CAP {
+        (&bytes[..CAP], true)
+    } else {
+        (bytes, false)
+    };
+    let mut out = String::new();
+    for (i, b) in slice.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(&format!("{:02x}", b));
+    }
+    // ascii tail: if the payload looks printable, append it (helps when the
+    // entry is an etag string preceded by a kind tag byte).
+    let printable = slice
+        .iter()
+        .skip(1) // skip the leading kind tag for snapshot-id entries
+        .all(|&b| (0x20..=0x7e).contains(&b));
+    if printable && slice.len() > 1 {
+        out.push_str("  \"");
+        for &b in &slice[1..] {
+            out.push(b as char);
+        }
+        out.push('"');
+    }
+    if truncated {
+        out.push_str(" ...");
+    }
+    out
 }
 
 fn print_column_descriptor(reader: &ParquetMetaReader, i: usize) {
@@ -259,8 +418,12 @@ fn print_row_group(reader: &ParquetMetaReader, rg_idx: usize) {
             println!("    Max: 0x{:016x} ({}, {})", chunk.max_stat, inline, exact);
         }
 
-        if chunk._reserved != 0 {
-            println!("    _reserved (should be 0): {}", chunk._reserved);
+        if chunk.flags != 0 {
+            print!("    flags: 0x{:08x}", chunk.flags);
+            if chunk.flags().is_ascii() {
+                print!(" (ascii)");
+            }
+            println!();
         }
     }
     println!();
@@ -521,11 +684,12 @@ fn check_row_group(reader: &ParquetMetaReader, parquet_meta: &FileMetaData, rg_i
             errors += 1;
         }
 
-        // bloom filter: column chunk _reserved must be 0 (offsets moved to footer section)
-        if pm_chunk._reserved != 0 {
+        // chunk flags: only the ascii bit is defined
+        let unknown_flags = pm_chunk.flags & !ChunkFlags::new().with_ascii().0;
+        if unknown_flags != 0 {
             println!(
-                "[FAIL] {} column chunk _reserved is {} (should be 0)",
-                prefix, pm_chunk._reserved
+                "[FAIL] {} column chunk flags carry unknown bits 0x{:08x}",
+                prefix, unknown_flags
             );
             errors += 1;
         }

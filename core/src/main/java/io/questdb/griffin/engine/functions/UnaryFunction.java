@@ -65,17 +65,6 @@ public interface UnaryFunction extends Function {
     }
 
     @Override
-    default boolean isEquivalentTo(Function other) {
-        if (other == this) {
-            return true;
-        }
-        if (other instanceof UnaryFunction that) {
-            return getArg().isEquivalentTo(that.getArg());
-        }
-        return false;
-    }
-
-    @Override
     default boolean isNonDeterministic() {
         return getArg().isNonDeterministic();
     }
@@ -83,6 +72,15 @@ public interface UnaryFunction extends Function {
     @Override
     default boolean isRandom() {
         return getArg().isRandom();
+    }
+
+    // Within-execution stability composes independently of determinism: an arg may be
+    // non-deterministic yet stable (bind variable, now()), or appear deterministic through
+    // isNonDeterministic() yet be unstable (a cursor arg wrapping an rnd_* projection).
+    // Deriving this from !isNonDeterministic() would get both cases wrong.
+    @Override
+    default boolean isStableWithinExecution() {
+        return getArg().isStableWithinExecution();
     }
 
     @Override

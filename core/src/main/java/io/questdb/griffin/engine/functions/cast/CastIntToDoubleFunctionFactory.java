@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
@@ -41,6 +42,7 @@ public class CastIntToDoubleFunctionFactory implements FunctionFactory {
 
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
+        Misc.free(args.getQuick(1));
         return new Func(args.getQuick(0));
     }
 
@@ -51,6 +53,9 @@ public class CastIntToDoubleFunctionFactory implements FunctionFactory {
 
         @Override
         public double getDouble(Record rec) {
+            // Each INT cast reads the getter its IntFunction counterpart reads, so an explicit
+            // cast never disagrees with an implicit read of the same expression. getDouble()
+            // reads getInt(), so overflowing INT arithmetic wraps here as it does in i * j + 0.0.
             final int value = arg.getInt(rec);
             return value != Numbers.INT_NULL ? value : Double.NaN;
         }

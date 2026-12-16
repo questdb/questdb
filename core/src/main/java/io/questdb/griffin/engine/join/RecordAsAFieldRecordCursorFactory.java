@@ -29,13 +29,14 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.DelegatingRecordCursor;
+import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.std.Chars;
+import io.questdb.griffin.SqlUtil;
 import io.questdb.std.Misc;
 
 public class RecordAsAFieldRecordCursorFactory extends AbstractRecordCursorFactory {
@@ -47,19 +48,25 @@ public class RecordAsAFieldRecordCursorFactory extends AbstractRecordCursorFacto
         this.base = base;
         cursor = new RecordAsAFieldRecordCursor(base.recordCursorSupportsRandomAccess());
         GenericRecordMetadata metadata = (GenericRecordMetadata) getMetadata();
-        metadata.add(new TableColumnMetadata(Chars.toString(columnAlias), ColumnType.RECORD, base.getMetadata()));
+        metadata.add(new TableColumnMetadata(SqlUtil.toColumnName(columnAlias), ColumnType.RECORD, base.getMetadata()));
     }
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         final RecordCursor baseCursor = base.getCursor(executionContext);
         try {
+            baseCursor.setParquetDecodeHint(ParquetDecodeHint.MONOTONIC);
             cursor.of(baseCursor, executionContext);
             return cursor;
         } catch (Throwable th) {
             cursor.close();
             throw th;
         }
+    }
+
+    @Override
+    public boolean isRewindRecomputing() {
+        return base.isRewindRecomputing();
     }
 
     @Override
@@ -76,6 +83,13 @@ public class RecordAsAFieldRecordCursorFactory extends AbstractRecordCursorFacto
     @Override
     public boolean usesCompiledFilter() {
         return base.usesCompiledFilter();
+    }
+
+    // Wraps the sub-query factory without exposing it through getBaseFactory(), so the
+    // external-source property is propagated explicitly.
+    @Override
+    public boolean usesExternalDataSource() {
+        return base.usesExternalDataSource();
     }
 
     @Override
@@ -150,8 +164,28 @@ public class RecordAsAFieldRecordCursorFactory extends AbstractRecordCursorFacto
         }
 
         @Override
+        public void setParquetDecodeHint(ParquetDecodeHint hint) {
+            baseCursor.setParquetDecodeHint(hint);
+        }
+
+        @Override
+        public boolean isSizeCheap() {
+            return baseCursor.isSizeCheap();
+        }
+
+        @Override
         public long size() {
             return baseCursor.size();
+        }
+
+        @Override
+        public long sizeEstimate() {
+            return baseCursor.sizeEstimate();
+        }
+
+        @Override
+        public long sizeUpperBound() {
+            return baseCursor.sizeUpperBound();
         }
 
         @Override

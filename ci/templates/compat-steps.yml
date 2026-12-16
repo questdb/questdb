@@ -1,5 +1,25 @@
 steps:
   - template: detect-local-client.yml
+  - bash: |
+      if curl -sf --connect-timeout 2 http://maven.internal:8081/ > /dev/null 2>&1; then
+        echo "Private Reposilite cache reachable, using hetzner maven settings"
+        echo "##vso[task.setvariable variable=MAVEN_SETTINGS_FILE]$(Build.SourcesDirectory)/ci/maven-settings-hetzner.xml"
+        # Allow HTTP keep-alive when routing through the private Reposilite cache.
+        # -Dhttp.keepAlive=false opens a new TCP connection per artifact; the single-IP cache
+        # reached over the Hetzner vSwitch can't absorb that connection churn under concurrent
+        # builds (intermittent "Connect to maven.internal:8081 ... Connection timed out", which
+        # the failover-less mirror turns into a build failure). Reusing connections avoids it.
+        # NOTE: this toggle only affects the default HttpClient resolver transport. Tasks that
+        # run with -Dmaven.resolver.transport=wagon ignore it and instead pool connections via
+        # -Dmaven.wagon.httpconnectionManager.ttlSeconds (already set in MAVEN_RUN_OPTS).
+        echo "##vso[task.setvariable variable=MAVEN_KEEPALIVE_OPT]"
+      else
+        echo "Private Reposilite not reachable, using default maven settings"
+        echo "##vso[task.setvariable variable=MAVEN_SETTINGS_FILE]$(Build.SourcesDirectory)/ci/maven-settings.xml"
+        # Direct-to-Central path: keep historical behaviour (no connection reuse).
+        echo "##vso[task.setvariable variable=MAVEN_KEEPALIVE_OPT]-Dhttp.keepAlive=false"
+      fi
+    displayName: "Select Maven settings (local proxy vs default)"
   - bash: sudo sysctl -w fs.file-max=500000
     displayName: "Increase file count on Linux"
     condition: eq(variables['os'], 'Linux')
@@ -30,7 +50,7 @@ steps:
       destinationFolder: '$(build.sourcesdirectory)/maven'
     condition: and(ne(variables['MAVEN_VERSION_OPTION'], 'Default'), ne(variables.MVN_CACHE_RESTORED, 'true'))
 
-  - task: Maven@3
+  - task: Maven@4
     displayName: "Compile with Maven"
     inputs:
       mavenVersionOption: "$(MAVEN_VERSION_OPTION)"
@@ -38,11 +58,11 @@ steps:
       mavenPomFile: "pom.xml"
       mavenOptions: "$(MAVEN_OPTS)"
       options:
-        "compile $(javadoc_step) -DskipTests -P build-web-console$(javadoc_profile) $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS)"
+        "-s $(MAVEN_SETTINGS_FILE) compile $(javadoc_step) -DskipTests -P build-web-console$(javadoc_profile) $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS)"
       jdkVersionOption: $(jdk)
     condition:
       eq(variables['SOURCE_CODE_CHANGED'], 'false')
-  - task: Maven@3
+  - task: Maven@4
     displayName: "Run tests"
     inputs:
       mavenVersionOption: "$(MAVEN_VERSION_OPTION)"
@@ -51,7 +71,7 @@ steps:
       mavenOptions: "$(MAVEN_OPTS)"
       goals: "clean test"
       options:
-        "--batch-mode --quiet -Dtest.include=**/compat/**,**/cliutil/**
+        "-s $(MAVEN_SETTINGS_FILE) --batch-mode --quiet -Dtest.include=**/compat/**,**/cliutil/**
         -Dout=$(Build.SourcesDirectory)/ci/qlog.conf
         -DfailIfNoTests=false
         -Dsurefire.failIfNoSpecifiedTests=false
@@ -61,21 +81,51 @@ steps:
     condition: |
       eq(variables['SOURCE_CODE_CHANGED'], 'true')
   - bash: |
-      find . -type f -name 'hs_*.log' -exec sh -c 'x="{}"; mv "$x" "$(ARCHIVED_CRASH_LOG)"' \;
+      echo "##vso[task.setvariable variable=HAS_CRASH_DUMP]false"
+      find . -type f -name 'hs_*.log' -exec sh -c 'mv "$1" "$2"' _ {} "$(ARCHIVED_CRASH_LOG)" \;
+      if [ -f "$(ARCHIVED_CRASH_LOG)" ]; then
+        echo "##vso[task.setvariable variable=HAS_CRASH_DUMP]true"
+      fi
     displayName: "Tests failed -- rename crash dump"
     workingDirectory: $(Build.SourcesDirectory)/compat/
     condition: failed()
   - task: PublishBuildArtifacts@1
     displayName: "Tests failed -- Upload crash logs"
-    condition: failed()
+    condition: and(failed(), eq(variables['HAS_CRASH_DUMP'], 'true'))
     inputs:
       pathToPublish: $(ARCHIVED_CRASH_LOG)
       artifactName: CrashDump
+  - powershell: |
+      $base = "$(QDB_LOG_W_FILE_LOCATION)"
+      $dir = Split-Path -Parent $base
+      $name = Split-Path -Leaf $base
+      $stage = Join-Path "$(Build.BinariesDirectory)" "staged-logs"
+      New-Item -ItemType Directory -Force -Path $stage | Out-Null
+      Get-ChildItem -Path $dir -Filter "$name*" -File -ErrorAction SilentlyContinue |
+        ForEach-Object { Copy-Item $_.FullName (Join-Path $stage $_.Name) -Force }
+      Write-Host "Staged log files:"; Get-ChildItem $stage | ForEach-Object { Write-Host "  $($_.Name)" }
+    displayName: "Stage log files (Windows)"
+    condition: and(not(succeeded()), eq(variables['os'], 'Windows'))
+    continueOnError: true
+  - bash: |
+      set -u
+      base="$(QDB_LOG_W_FILE_LOCATION)"
+      stage="$(Build.BinariesDirectory)/staged-logs"
+      mkdir -p "$stage"
+      # Glob the per-fork files plus any bare base file.
+      shopt -s nullglob
+      for f in "$base" "$base".fork-* "$base".*; do
+        [ -f "$f" ] && cp -f "$f" "$stage/" || true
+      done
+      echo "Staged log files:"; ls -la "$stage" || true
+    displayName: "Stage log files (non-Windows)"
+    condition: and(not(succeeded()), ne(variables['os'], 'Windows'))
+    continueOnError: true
   - task: ArchiveFiles@2
     displayName: "Tests failed -- Compress logs"
     condition: not(succeeded())
     inputs:
-      rootFolderOrFile: $(QDB_LOG_W_FILE_LOCATION)
+      rootFolderOrFile: $(Build.BinariesDirectory)/staged-logs
       includeRootFolder: false
       archiveFile: $(ARCHIVED_LOGS)
       quiet: true

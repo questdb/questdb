@@ -15,12 +15,20 @@ jobs:
     if: ${{ github.event.pull_request.head.repo.full_name == github.repository }} # Only run on non-forked PRs
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '25'
           cache: 'maven'
+      - name: Read the pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' core/rust/qdbr/rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@4d1965c9142484e48d40c19de54b5cba84953a06
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
       - name: Detect local client profile
         id: client
         uses: ./.github/actions/detect-local-client
@@ -38,7 +46,7 @@ jobs:
           toolchain: 1.90.0
           cache-workspaces: compat/src/test/rust/scenarios
       - name: Setup Python version
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: 3
       - name: Run all scenarios

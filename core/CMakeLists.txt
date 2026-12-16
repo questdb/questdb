@@ -26,6 +26,8 @@ endif ()
 
 if (APPLE)
     set(OS_DARWIN 1)
+    # Apple clang outlines repeated instructions out of hot loops, which made keyed aggregates 2.2x slower.
+    add_compile_options(-mno-outline)
 elseif (UNIX)
     if (CMAKE_SYSTEM_NAME MATCHES "FreeBSD")
         set(OS_FREEBSD 1)
@@ -167,7 +169,7 @@ include(FetchContent)
 FetchContent_Declare(
         asmjit
         GIT_REPOSITORY https://github.com/questdb/asmjit.git
-        GIT_TAG f64c90818ff2ef87ec4f73f44d0a7e73fbff3229 # Improved overhead benchmarks
+        GIT_TAG 0054ff4bede1acb92aa0192c7ce0fa5715a5f469 # fix(jit_allocator): bound BitVectorRangeIterator range_start to _end
 )
 
 FetchContent_MakeAvailable(asmjit)
@@ -186,6 +188,12 @@ if (JIT_TEST)
     include_directories(${asmjit_SOURCE_DIR}/asmjit-testing/commons SYSTEM)
     add_executable(jittests src/test/c/jittests/test_app.cpp)
     target_link_libraries(jittests questdb)
+
+    # The dedup merge, compiled with the alignment sanitizer in trap mode: a read that assumes more alignment
+    # than its address has traps whatever instructions the compiler emits for it. Trap mode links no sanitizer
+    # runtime.
+    add_executable(dedup_tests src/test/c/dedup/dedup_test.cpp src/main/c/share/dedup.cpp)
+    target_compile_options(dedup_tests PRIVATE -fsanitize=alignment -fsanitize-undefined-trap-on-error)
 endif ()
 
 #liburing
@@ -194,8 +202,11 @@ if (OS_LINUX)
     MESSAGE("Downloading io_uring")
     ExternalProject_Add(
             liburing_git
-            GIT_REPOSITORY http://github.com/axboe/liburing.git
+            GIT_REPOSITORY https://github.com/axboe/liburing.git
             GIT_TAG liburing-2.2
+            # The tag pin allows a shallow clone (asmjit above pins a raw SHA, which
+            # CMake cannot clone shallowly); CI never needs liburing's history.
+            GIT_SHALLOW TRUE
             BUILD_IN_SOURCE 1
             BUILD_BYPRODUCTS "<SOURCE_DIR>/src/liburing.a"
             BUILD_COMMAND make "CC=${CMAKE_C_COMPILER}" "CXX=${CMAKE_CXX_COMPILER}" "AR=${CMAKE_AR}" "RANLIB=${CMAKE_RANLIB}"

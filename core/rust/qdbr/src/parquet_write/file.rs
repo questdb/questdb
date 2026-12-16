@@ -3,7 +3,7 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use crate::parquet::error::fmt_err;
-use parquet2::compression::CompressionOptions;
+use parquet2::compression::{BrotliLevel, CompressionOptions, GzipLevel, ZstdLevel};
 use parquet2::encoding::Encoding;
 use parquet2::metadata::{KeyValue, SchemaDescriptor, SortingColumn};
 use parquet2::schema::types::ParquetType;
@@ -11,8 +11,9 @@ use parquet2::write::{
     Compressor, DynIter, DynStreamingIterator, FileWriter, RowGroupIter, Version,
     WriteOptions as FileWriteOptions,
 };
+use qdb_parquet_meta::SeqTxn;
 
-use crate::parquet_write::encode::encode_column_chunk;
+use crate::parquet_write::encode::encode_column_chunk_checking_ascii;
 use crate::parquet_write::schema::{
     to_compressions, to_encodings, to_parquet_schema, Column, Partition,
 };
@@ -58,6 +59,43 @@ pub struct WriteOptions {
     pub min_compression_ratio: f64,
 }
 
+pub fn version_from_i32(value: i32) -> Result<Version, ParquetError> {
+    match value {
+        1 => Ok(Version::V1),
+        2 => Ok(Version::V2),
+        _ => Err(fmt_err!(Unsupported, "unsupported parquet version {value}")),
+    }
+}
+
+/// The `i64` value is expected to encode two `i32` values:
+/// - The higher 32 bits represent the `level_id`.
+/// - The lower 32 bits represent the optional `codec_id`.
+///   `let value: i64 = (3 << 32) | 2;` Gzip with level 3.
+pub fn compression_from_i64(value: i64) -> Result<CompressionOptions, ParquetError> {
+    let codec_id = value as i32;
+    let level_id = (value >> 32) as i32;
+    match codec_id {
+        0 => Ok(CompressionOptions::Uncompressed),
+        1 => Ok(CompressionOptions::Snappy),
+        2 => Ok(CompressionOptions::Gzip(Some(GzipLevel::try_new(
+            level_id as u8,
+        )?))),
+        3 => Ok(CompressionOptions::Lzo),
+        4 => Ok(CompressionOptions::Brotli(Some(BrotliLevel::try_new(
+            level_id as u32,
+        )?))),
+        5 => Ok(CompressionOptions::Lz4),
+        6 => Ok(CompressionOptions::Zstd(Some(ZstdLevel::try_new(
+            level_id,
+        )?))),
+        7 => Ok(CompressionOptions::Lz4Raw),
+        _ => Err(fmt_err!(
+            Unsupported,
+            "unsupported compression codec id: {codec_id}"
+        )),
+    }
+}
+
 pub struct ParquetWriter<W: Write> {
     writer: W,
     /// Data page compression
@@ -83,6 +121,9 @@ pub struct ParquetWriter<W: Write> {
     min_compression_ratio: f64,
     /// Partition squash tracker value to embed in QdbMeta footer (-1 = not set)
     squash_tracker: i64,
+    /// Apply-time `seqTxn` embedded in the `questdb` parquet footer KV's
+    /// QdbMeta blob (-1 = not set). There is no separate `questdb.seqtxn` KV.
+    seq_txn: SeqTxn,
 }
 
 impl<W: Write> ParquetWriter<W> {
@@ -105,6 +146,7 @@ impl<W: Write> ParquetWriter<W> {
             bloom_filter_fpp: DEFAULT_BLOOM_FILTER_FPP,
             min_compression_ratio: 0.0,
             squash_tracker: -1,
+            seq_txn: SeqTxn::UNSET,
         }
     }
 
@@ -185,6 +227,11 @@ impl<W: Write> ParquetWriter<W> {
         self
     }
 
+    pub fn with_seq_txn(mut self, seq_txn: SeqTxn) -> Self {
+        self.seq_txn = seq_txn;
+        self
+    }
+
     fn write_options(&self) -> WriteOptions {
         WriteOptions {
             write_statistics: self.statistics,
@@ -237,13 +284,18 @@ impl<W: Write> ParquetWriter<W> {
             per_column_compressions,
             bloom_filter_columns: self.bloom_filter_columns,
             parallel,
+            chunk_ascii: None,
         })
     }
 
     /// Write the given `Partition` with the writer `W`. Returns the total size of the file.
     pub fn finish(self, partition: Partition) -> ParquetResult<u64> {
-        let (schema, additional_meta) =
-            to_parquet_schema(&partition, self.raw_array_encoding, self.squash_tracker)?;
+        let (schema, additional_meta) = to_parquet_schema(
+            &partition,
+            self.raw_array_encoding,
+            self.squash_tracker,
+            self.seq_txn,
+        )?;
         let encodings = to_encodings(&partition);
         let compressions = to_compressions(&partition);
         let mut chunked = self.chunked_with_compressions(schema, encodings, compressions)?;
@@ -260,9 +312,25 @@ pub struct ChunkedWriter<W: Write> {
     per_column_compressions: Vec<Option<CompressionOptions>>,
     bloom_filter_columns: HashSet<usize>,
     parallel: bool,
+    // By row group written, then by column: whether every value of the column chunk is ASCII.
+    // None unless track_chunk_ascii() asked for it.
+    chunk_ascii: Option<Vec<Vec<bool>>>,
 }
 
 impl<W: Write> ChunkedWriter<W> {
+    /// Makes the writer record, for each row group it writes from now on, which VARCHAR column
+    /// chunks hold only ASCII values, by the bytes the encoder wrote. A writer that generates
+    /// `_pm` passes them on, see [`Self::chunk_ascii`].
+    pub fn track_chunk_ascii(&mut self) {
+        self.chunk_ascii = Some(Vec::new());
+    }
+
+    /// By row group written since [`Self::track_chunk_ascii`], then by column: whether every
+    /// value of the column chunk is ASCII. Empty when the writer does not track them.
+    pub fn chunk_ascii(&self) -> &[Vec<bool>] {
+        self.chunk_ascii.as_deref().unwrap_or(&[])
+    }
+
     /// Write a chunk to the parquet writer.
     pub fn write_chunk(&mut self, partition: &Partition) -> ParquetResult<()> {
         let row_group_size = self
@@ -282,7 +350,7 @@ impl<W: Write> ChunkedWriter<W> {
             });
         let schema = &self.parquet_schema;
         for (offset, length) in row_group_range {
-            let (row_group, bloom_hashes) = create_row_group(
+            let (row_group, bloom_hashes, is_chunk_ascii) = create_row_group(
                 partition,
                 offset,
                 length,
@@ -292,8 +360,12 @@ impl<W: Write> ChunkedWriter<W> {
                 &self.per_column_compressions,
                 &self.bloom_filter_columns,
                 self.parallel,
+                self.chunk_ascii.is_some(),
             )?;
             self.writer.write(row_group, &bloom_hashes)?;
+            if let Some(chunk_ascii) = self.chunk_ascii.as_mut() {
+                chunk_ascii.push(is_chunk_ascii);
+            }
         }
         Ok(())
     }
@@ -305,7 +377,7 @@ impl<W: Write> ChunkedWriter<W> {
         last_partition_end: usize,
     ) -> ParquetResult<()> {
         let schema = &self.parquet_schema;
-        let (row_group, bloom_hashes) = create_row_group_from_partitions(
+        let (row_group, bloom_hashes, is_chunk_ascii) = create_row_group_from_partitions(
             partitions,
             first_partition_start,
             last_partition_end,
@@ -315,8 +387,12 @@ impl<W: Write> ChunkedWriter<W> {
             &self.per_column_compressions,
             &self.bloom_filter_columns,
             self.parallel,
+            self.chunk_ascii.is_some(),
         )?;
         self.writer.write(row_group, &bloom_hashes)?;
+        if let Some(chunk_ascii) = self.chunk_ascii.as_mut() {
+            chunk_ascii.push(is_chunk_ascii);
+        }
         Ok(())
     }
 
@@ -333,7 +409,7 @@ impl<W: Write> ChunkedWriter<W> {
     }
 
     /// Returns the thrift row groups accumulated during writing.
-    /// Only valid after `finish()` has been called.
+    /// Page-index offsets are finalized by `finish()`.
     pub fn row_groups(&self) -> &[parquet2::thrift_format::RowGroup] {
         self.writer.row_groups()
     }
@@ -346,6 +422,11 @@ impl<W: Write> ChunkedWriter<W> {
     /// Returns bloom filter bitsets captured during write, per row group per column.
     pub fn bloom_bitsets(&self) -> &[Vec<Option<Vec<u8>>>] {
         self.writer.bloom_bitsets()
+    }
+
+    /// Takes the bloom bitsets captured since the previous call.
+    pub fn take_bloom_bitsets(&mut self) -> Vec<Vec<Option<Vec<u8>>>> {
+        self.writer.take_bloom_bitsets()
     }
 }
 
@@ -362,7 +443,8 @@ pub fn create_row_group(
     per_column_compressions: &[Option<CompressionOptions>],
     bloom_filter_columns: &HashSet<usize>,
     parallel: bool,
-) -> ParquetResult<(RowGroupIter<'static, ParquetError>, BloomHashes)> {
+    check_ascii: bool,
+) -> ParquetResult<(RowGroupIter<'static, ParquetError>, BloomHashes, Vec<bool>)> {
     // A single-partition row group is a degenerate multi-partition write with
     // one partition; the bounds collapse to (offset, offset + length).
     let partitions = [partition];
@@ -376,6 +458,7 @@ pub fn create_row_group(
         per_column_compressions,
         bloom_filter_columns,
         parallel,
+        check_ascii,
     )
 }
 
@@ -393,6 +476,10 @@ pub fn create_row_group(
 /// * `encoding` - Encoding for each column
 /// * `options` - Write options
 /// * `parallel` - Whether to process columns in parallel
+///
+/// With `check_ascii`, also returns, by column, whether the column is VARCHAR and the bytes of
+/// every value the row group holds are ASCII. Without it every flag is `false` and no byte is
+/// checked.
 #[allow(clippy::too_many_arguments)]
 pub fn create_row_group_from_partitions(
     partitions: &[&Partition],
@@ -404,7 +491,8 @@ pub fn create_row_group_from_partitions(
     per_column_compressions: &[Option<CompressionOptions>],
     bloom_filter_columns: &HashSet<usize>,
     parallel: bool,
-) -> ParquetResult<(RowGroupIter<'static, ParquetError>, BloomHashes)> {
+    check_ascii: bool,
+) -> ParquetResult<(RowGroupIter<'static, ParquetError>, BloomHashes, Vec<bool>)> {
     if partitions.is_empty() {
         return Err(fmt_err!(
             InvalidLayout,
@@ -432,9 +520,10 @@ pub fn create_row_group_from_partitions(
     let col_to_iter = |col_idx: usize,
                        options: WriteOptions,
                        bloom_set: Option<Arc<Mutex<HashSet<u64>>>>|
-     -> ParquetResult<
+     -> ParquetResult<(
         DynStreamingIterator<'static, parquet2::page::CompressedPage, ParquetError>,
-    > {
+        bool,
+    )> {
         let column_type = &column_types[col_idx];
         let col_encoding = encoding[col_idx];
         let first_partition_column = partitions[0].columns[col_idx];
@@ -450,12 +539,21 @@ pub fn create_row_group_from_partitions(
         };
 
         // Build the per-partition Column slice for this column index.
-        let columns: Vec<Column> = partitions
+        let mut columns: Vec<Column> = partitions
             .iter()
             .map(|partition| partition.columns[col_idx])
             .collect();
 
-        let pages = encode_column_chunk(
+        // The strided designated-timestamp encoder iterates the whole merge
+        // index (it takes no row-group bounds). When write_chunk splits a
+        // partition into multiple row groups, narrow that single column to this
+        // row group's window so it isn't re-emitted in full for every group.
+        if columns.len() == 1 && columns[0].strided_timestamp_16 {
+            columns[0] =
+                columns[0].strided_row_group_slice(first_partition_start, last_partition_end)?;
+        }
+
+        let (pages, is_ascii) = encode_column_chunk_checking_ascii(
             col_encoding,
             column_type,
             &columns,
@@ -463,6 +561,7 @@ pub fn create_row_group_from_partitions(
             last_partition_end,
             col_options,
             bloom_set,
+            check_ascii,
         )?;
 
         let compressor = Compressor::new(
@@ -471,7 +570,7 @@ pub fn create_row_group_from_partitions(
             vec![],
             col_options.min_compression_ratio,
         );
-        Ok(DynStreamingIterator::new(compressor))
+        Ok((DynStreamingIterator::new(compressor), is_ascii))
     };
 
     let columns: Vec<_> = if parallel {
@@ -489,5 +588,10 @@ pub fn create_row_group_from_partitions(
             .collect::<ParquetResult<Vec<_>>>()?
     };
 
-    Ok((DynIter::new(columns.into_iter().map(Ok)), bloom_hashes))
+    let (columns, is_chunk_ascii): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
+    Ok((
+        DynIter::new(columns.into_iter().map(Ok)),
+        bloom_hashes,
+        is_chunk_ascii,
+    ))
 }

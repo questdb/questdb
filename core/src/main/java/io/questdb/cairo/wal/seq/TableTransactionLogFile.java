@@ -27,6 +27,7 @@ package io.questdb.cairo.wal.seq;
 import io.questdb.cairo.MemorySerializer;
 import io.questdb.std.Transient;
 import io.questdb.std.str.Path;
+import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
 
@@ -123,7 +124,33 @@ public interface TableTransactionLogFile extends Closeable {
     long endMetadataChangeEntry();
 
     /**
-     * Syncs/flushes the log files to the disk unconditionally.
+     * Flushes the sequencer log files to the device with {@code fdatasync}, parts before the header, so the
+     * header's {@code maxTxn} never reaches the device before the record it points to. The adaptive group commit
+     * calls this as the last step of its batched flush: with a group window above zero, the per-commit
+     * {@code sync0()} only syncs the page cache with {@code msync}. A no-op when the log is closed.
+     */
+    void fdatasyncTxnLog();
+
+    /**
+     * Flushes like {@link #fdatasyncTxnLog()}, and first, in a log kept in parts, every older part file the log
+     * still keeps that holds txns from {@code fromTxn} on (a part the WAL purge deleted is skipped, not a stop): a
+     * run in a mode that does not flush the log may have left any of them in the page cache only. A single-file log
+     * has nothing more to flush.
+     */
+    default void fdatasyncTxnLog(long fromTxn) {
+        fdatasyncTxnLog();
+    }
+
+    /**
+     * Called before a clean close of the sequencer: flushes the records that no completed flush has covered, so that
+     * the next open checks none of them. Not called after a failed append or flush, as a flush then can return
+     * success without the pages the failure lost. Throws when the flush fails, and then leaves the log as it was.
+     */
+    void flushOnCleanClose();
+
+    /**
+     * Syncs the log to the disk with {@code MS_SYNC}, in every commit mode. Under SYNC and ADAPTIVE that covers
+     * every log file; under NOSYNC and ASYNC a V2 log syncs its header alone.
      */
     void fullSync();
 
@@ -135,6 +162,22 @@ public interface TableTransactionLogFile extends Closeable {
      * @return cursor
      */
     TransactionLogCursor getCursor(long txnLo, @Transient Path path);
+
+    /**
+     * Returns the cursor to read transactions from the log
+     *
+     * @param txnLo        transaction id to start reading from
+     * @param path         to the log
+     * @param cursorHolder optional caller-owned cursor pool
+     * @return cursor
+     */
+    default TransactionLogCursor getCursor(
+            long txnLo,
+            @Transient Path path,
+            @Nullable TableSequencerCursorHolder cursorHolder
+    ) {
+        return getCursor(txnLo, path);
+    }
 
     /**
      * @return Returns true if the table is marked as dropped in the sequencer log files

@@ -15,11 +15,24 @@ Log statements may span multiple lines:
             .$("`, fd=").$(executionContext.getRequestFd())
             .I$();                                 // OK
 
-Usage:
-    python3 find_unterminated_logs.py [directory] [--no-tests]
+A chain may also start with a level method that takes the logger, as the
+methods of LiveViewEvent do:
 
-    directory   -- root to scan (default: current directory)
-    --no-tests  -- skip test source trees
+    LiveViewEvent.TIMELINE_RESTORED.info(LOG).$("restored").$();   // OK
+    LiveViewEvent.TIMELINE_RESTORED.info(LOG).$("restored");        // BAD
+
+Tests that deliberately leave a chain unterminated (e.g. to exercise
+abandoned-record detection) can suppress the check for one statement by
+putting the SUPPRESS_MARKER comment on any line of that statement:
+
+    LOG.info().$("abandoned"); // unterminated-log-ok
+
+Usage:
+    python3 find_unterminated_logs.py [directory] [--no-tests] [--exclude=<substr>]...
+
+    directory          -- root to scan (default: current directory)
+    --no-tests         -- skip test source trees
+    --exclude=<substr> -- skip files whose path contains <substr>
 """
 
 import os
@@ -39,11 +52,25 @@ LOG_LEVELS = (
 
 _levels_alt = "|".join(LOG_LEVELS)
 
+# Names a logger goes by. A LiveViewEvent level method takes the logger as its
+# only argument, so a chain also starts with LiveViewEvent.TIMELINE_RESTORED.info(LOG)
+# or event.error(log.log).
+LOGGER_NAMES = ("LOG", "log", "logger")
+
+_loggers_alt = "|".join(LOGGER_NAMES)
+
 # Matches any call to a log-level method:  .info()  .errorW()  .advisory()  etc.
-# This catches LOG.info(), log.info(), bootstrap.getLog().info(), and similar.
+# This catches LOG.info(), log.info(), bootstrap.getLog().info(), and similar,
+# and a level method that takes the logger, optionally qualified:
+# LiveViewEvent.TIMELINE_RESTORED.info(LOG), event.error(log.log). Only a
+# logger's name counts as the argument, so that CairoException.critical(errno)
+# and other methods of the same names do not start a chain.
 LOG_START_RE = re.compile(
-    rf"\.(?:{_levels_alt})\(\)"
+    rf"\.(?:{_levels_alt})\((?:\s*(?:\w+\s*\.\s*)*(?:{_loggers_alt})\s*)?\)"
 )
+
+# Comment marker that exempts a single log statement from the check.
+SUPPRESS_MARKER = "unterminated-log-ok"
 
 # Detects LogRecord variable captures (these terminate separately).
 LOG_RECORD_CAPTURE_RE = re.compile(
@@ -382,6 +409,11 @@ def scan_file(filepath):
         # Skip if the LOG.level() is nested inside a method call
         # (e.g. passed as argument to another function).
         if _is_nested_in_call(stmt):
+            i = end_line + 1
+            continue
+
+        # Skip statements explicitly marked as intentionally unterminated.
+        if any(SUPPRESS_MARKER in lines[k] for k in range(i, end_line + 1)):
             i = end_line + 1
             continue
 

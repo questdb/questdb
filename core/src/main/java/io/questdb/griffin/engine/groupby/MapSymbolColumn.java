@@ -48,6 +48,10 @@ public class MapSymbolColumn extends SymbolFunction {
         this.symbolTableStatic = symbolTableStatic;
     }
 
+    public MapSymbolColumn(MapSymbolColumn source, int cursorColumnIndex) {
+        this(source.mapColumnIndex, cursorColumnIndex, source.symbolTableStatic);
+    }
+
     @Override
     public void close() {
         if (ownSymbolTable) {
@@ -58,6 +62,14 @@ public class MapSymbolColumn extends SymbolFunction {
     @Override
     public int getInt(Record rec) {
         return rec.getInt(mapColumnIndex);
+    }
+
+    /**
+     * The symbol table that {@link #init} took from its source for the key column, which resolves the keys
+     * {@link #getInt} returns, or null before init().
+     */
+    public @Nullable SymbolTable getSourceSymbolTable() {
+        return symbolTable;
     }
 
     @Override
@@ -71,6 +83,12 @@ public class MapSymbolColumn extends SymbolFunction {
         return null;
     }
 
+    // Unlike SymbolColumn, this does NOT short-circuit to rec.getSymA() for a dynamic table.
+    // SymbolColumn does so to avoid minting a key for a caller that only wants text, but here the
+    // key already sits in the map: getInt() reads it from mapColumnIndex, so resolving it costs a
+    // lookup and nothing more. The record is a map record keyed by mapColumnIndex while the symbol
+    // table belongs to cursorColumnIndex, so rec.getSymA() is not an equivalent read in the first
+    // place. The two classes differ deliberately; do not unify them.
     @Override
     public CharSequence getSymbol(Record rec) {
         return symbolTable.valueOf(getInt(rec));
@@ -109,6 +127,11 @@ public class MapSymbolColumn extends SymbolFunction {
     @Override
     public @Nullable SymbolTable newSymbolTable() {
         return symbolTableSource.newSymbolTable(cursorColumnIndex);
+    }
+
+    @Override
+    public boolean supportsKeyValueAccess() {
+        return symbolTable != null && symbolTable.supportsKeyValueAccess();
     }
 
     @Override

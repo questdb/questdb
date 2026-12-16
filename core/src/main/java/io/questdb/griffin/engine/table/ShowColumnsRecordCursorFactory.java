@@ -39,6 +39,7 @@ import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
@@ -67,16 +68,19 @@ public class ShowColumnsRecordCursorFactory extends AbstractRecordCursorFactory 
     private final ShowColumnsCursor cursor = new ShowColumnsCursor();
     private final TableToken tableToken;
     private final int tokenPosition;
+    private final SqlExecutionContext.TableFunctionView view;
 
-    public ShowColumnsRecordCursorFactory(TableToken tableToken, int tokenPosition) {
+    public ShowColumnsRecordCursorFactory(TableToken tableToken, int tokenPosition, SqlExecutionContext.TableFunctionView view) {
         super(METADATA);
         this.tableToken = tableToken;
         this.tokenPosition = tokenPosition;
+        this.view = view;
     }
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) {
-        return cursor.of(executionContext, tableToken, tokenPosition);
+        executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+        return cursor.of(executionContext, tableToken, tokenPosition, view);
     }
 
     @Override
@@ -97,6 +101,7 @@ public class ShowColumnsRecordCursorFactory extends AbstractRecordCursorFactory 
         private final IntList staticSymbolTableSizes = new IntList();
         private CairoColumn cairoColumn = new CairoColumn();
         private CairoTable cairoTable;
+        private SqlExecutionCircuitBreaker circuitBreaker;
         private int columnIndex;
 
         @Override
@@ -112,6 +117,7 @@ public class ShowColumnsRecordCursorFactory extends AbstractRecordCursorFactory 
 
         @Override
         public boolean hasNext() {
+            circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
             if (columnIndex < cairoTable.getColumnCount() - 1) {
                 cairoColumn = cairoTable.getColumnQuiet(++columnIndex);
                 return true;
@@ -143,11 +149,25 @@ public class ShowColumnsRecordCursorFactory extends AbstractRecordCursorFactory 
             return this;
         }
 
-        public ShowColumnsCursor of(SqlExecutionContext executionContext, TableToken tableToken, int tokenPosition) {
+        public ShowColumnsCursor of(SqlExecutionContext executionContext, TableToken tableToken, int tokenPosition, SqlExecutionContext.TableFunctionView view) {
+            // Compilation already checked visibility, but the factory can be cached across a revoke.
+            if (!executionContext.isTableFunctionVisible(tableToken, view)) {
+                throw CairoException.tableDoesNotExist(tableToken.getTableName()).position(tokenPosition);
+            }
+            this.circuitBreaker = executionContext.getCircuitBreaker();
             final CairoEngine engine = executionContext.getCairoEngine();
+            // The token is resolved from the synchronously loaded registry, but the
+            // metadata cache is hydrated lazily; hydrate this table on demand so we do
+            // not report a registered-but-not-yet-cached table as non-existent during
+            // the startup hydration window (or before any catalogue query has warmed an
+            // embedded engine).
+            engine.getMetadataCache().hydrateTableOnDemand(tableToken);
             try (MetadataCacheReader metadataRO = engine.getMetadataCache().readLock()) {
                 final CairoTable cairoTable = metadataRO.getTable(tableToken);
                 if (cairoTable != null) {
+                    // Plain VIEWs read through their base table and own no symbol maps, so they have
+                    // no reader to open. Live views are physical WAL-backed tables that do own their
+                    // symbol maps, so they take the reader path and report real symbol table sizes.
                     if (tableToken.isView()) {
                         return of(cairoTable, null);
                     }
@@ -189,7 +209,9 @@ public class ShowColumnsRecordCursorFactory extends AbstractRecordCursorFactory 
                     return cairoColumn.isDesignated();
                 }
                 if (col == N_UPSERT_KEY_COL) {
-                    return cairoColumn.isDedupKey();
+                    // A live view's dedup keys serve only its repair publications; its forward
+                    // commits do not deduplicate, so no live view column reports as an upsert key.
+                    return cairoColumn.isDedupKey() && !cairoTable.getTableToken().isLiveView();
                 }
                 throw new UnsupportedOperationException();
             }

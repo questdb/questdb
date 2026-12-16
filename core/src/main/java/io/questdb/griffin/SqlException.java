@@ -25,8 +25,8 @@
 package io.questdb.griffin;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.std.FiberLocal;
 import io.questdb.std.FlyweightMessageContainer;
-import io.questdb.std.ThreadLocal;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.Sinkable;
 import io.questdb.std.str.StringSink;
@@ -40,9 +40,14 @@ public class SqlException extends Exception implements Sinkable, FlyweightMessag
     private static final int EXCEPTION_VIEW_DOES_NOT_EXIST = EXCEPTION_TABLE_DOES_NOT_EXIST - 1;
     private static final int EXCEPTION_MAT_VIEW_DOES_NOT_EXIST = EXCEPTION_VIEW_DOES_NOT_EXIST - 1;
     private static final int EXCEPTION_WAL_RECOVERABLE = EXCEPTION_MAT_VIEW_DOES_NOT_EXIST - 1;
-    private static final ThreadLocal<SqlException> tlException = new ThreadLocal<>(SqlException::new);
+    private static final int EXCEPTION_FUNCTION_NOT_ALLOWED = EXCEPTION_WAL_RECOVERABLE - 1;
+    private static final int EXCEPTION_MATERIALIZATION_EXPIRY_CONFLICT = EXCEPTION_FUNCTION_NOT_ALLOWED - 1;
+    private static final FiberLocal<SqlException> tlException = new FiberLocal<>(SqlException::new);
     private final StringSink message = new StringSink();
+    private final StringSink tableName = new StringSink();
     private int error;
+    private boolean isTableBusy;
+    private boolean isTableLocked;
     private int position;
 
     public static SqlException $(int position, CharSequence message) {
@@ -71,6 +76,14 @@ public class SqlException extends Exception implements Sinkable, FlyweightMessag
 
     public static SqlException emptyWindowContext(int position) {
         return SqlException.$(position, "window function called in non-window context, make sure to add OVER clause");
+    }
+
+    /**
+     * The function exists, but the compile may not use it where it stands, e.g. in a materialized
+     * view, see {@link SqlExecutionRequirements#checkStoredView}.
+     */
+    public static SqlException functionNotAllowed(int position) {
+        return position(position).errorCode(EXCEPTION_FUNCTION_NOT_ALLOWED);
     }
 
     public static SqlException inconvertibleTypes(
@@ -119,8 +132,20 @@ public class SqlException extends Exception implements Sinkable, FlyweightMessag
         return position(position).errorCode(EXCEPTION_MAT_VIEW_DOES_NOT_EXIST).put("materialized view does not exist [view=").put(tableName).put(']');
     }
 
-    public static SqlException nonDeterministicColumn(int position, CharSequence column) {
-        return position(position).put("non-deterministic function cannot be used in materialized view: ").put(column);
+    public static SqlException materializationExpiryConflict(
+            int position,
+            CharSequence dependentName,
+            CharSequence sourceName
+    ) {
+        return position(position)
+                .errorCode(EXCEPTION_MATERIALIZATION_EXPIRY_CONFLICT)
+                .put("cannot materialize view '").put(dependentName)
+                .put("': source materialized view '").put(sourceName)
+                .put("' has an active EXPIRE ROWS policy");
+    }
+
+    public static SqlException nonDeterministicColumn(int position, CharSequence column, CharSequence objectKind) {
+        return position(position).put("non-deterministic function cannot be used in ").put(objectKind).put(": ").put(column);
     }
 
     public static SqlException parserErr(int position, @Nullable CharSequence tok, @NotNull CharSequence msg) {
@@ -128,25 +153,29 @@ public class SqlException extends Exception implements Sinkable, FlyweightMessag
                 SqlException.$(position, msg)
                 :
                 SqlException.$(position, "found [tok='")
-                .put(tok)
-                .put("', len=")
-                .put(tok.length())
-                .put("] ")
-                .put(msg);
+                        .put(tok)
+                        .put("', len=")
+                        .put(tok.length())
+                        .put("] ")
+                        .put(msg);
     }
 
     public static SqlException position(int position) {
         SqlException ex = tlException.get();
         // This is to have correct stack trace in local debugging with -ea option
         assert (ex = new SqlException()) != null;
-        ex.message.clear();
-        ex.position = position;
-        ex.error = 0;
-        return ex;
+        return ex.reset(position);
     }
 
     public static SqlException tableDoesNotExist(int position, CharSequence tableName) {
-        return position(position).errorCode(EXCEPTION_TABLE_DOES_NOT_EXIST).put("table does not exist [table=").put(tableName).put(']');
+        final SqlException ex = position(position).errorCode(EXCEPTION_TABLE_DOES_NOT_EXIST);
+        // Cleared at the write, not remotely in position(): the sink is written in exactly one
+        // place, so clearing it here is what makes it impossible for a name left by an earlier
+        // throw on this carrier to be appended to. Copied, not referenced, because callers hand
+        // over a lexer flyweight that parsing goes on reusing.
+        ex.tableName.clear();
+        ex.tableName.put(tableName);
+        return ex.put("table does not exist [table=").put(tableName).put(']');
     }
 
     public static SqlException unexpectedToken(int position, CharSequence token) {
@@ -198,8 +227,48 @@ public class SqlException extends Exception implements Sinkable, FlyweightMessag
         return result;
     }
 
+    /**
+     * Returns the name of the table this exception says does not exist, or an empty sequence when
+     * the exception names no table. WAL apply reads it to tell the statement's own target apart
+     * from another table the statement references: only the former can be recovered by refreshing
+     * the target's token.
+     * <p>
+     * The sequence is a flyweight over this exception, which is itself a per-carrier flyweight, so
+     * read it before the carrier throws again - same contract as {@link #getFlyweightMessage()}.
+     */
+    public CharSequence getTableName() {
+        // Gated on the error code rather than trusting the sink to have been reset: with assertions
+        // off the instance is reused across throws, and only tableDoesNotExist ever writes the
+        // sink, so an exception that names no table must not be able to hand back the name the
+        // previous one left there.
+        return isTableDoesNotExist() ? tableName : "";
+    }
+
+    public boolean isFunctionNotAllowed() {
+        return error == EXCEPTION_FUNCTION_NOT_ALLOWED;
+    }
+
+    /**
+     * Identifies a wrapped pool acquisition failure without changing the SQL error code.
+     */
+    public boolean isTableBusy() {
+        return isTableBusy;
+    }
+
     public boolean isTableDoesNotExist() {
         return error == EXCEPTION_TABLE_DOES_NOT_EXIST;
+    }
+
+    /**
+     * Identifies a wrapped failure on the lock of a table that another thread holds, or is taking,
+     * without changing the SQL error code.
+     */
+    public boolean isTableLocked() {
+        return isTableLocked;
+    }
+
+    public boolean isMaterializationExpiryConflict() {
+        return error == EXCEPTION_MATERIALIZATION_EXPIRY_CONFLICT;
     }
 
     public boolean isWalRecoverable() {
@@ -261,9 +330,28 @@ public class SqlException extends Exception implements Sinkable, FlyweightMessag
         this.position = position;
     }
 
+    public SqlException setTableBusy(boolean isTableBusy) {
+        this.isTableBusy = isTableBusy;
+        return this;
+    }
+
+    public SqlException setTableLocked(boolean isTableLocked) {
+        this.isTableLocked = isTableLocked;
+        return this;
+    }
+
     @Override
     public void toSink(@NotNull CharSink<?> sink) {
         sink.putAscii('[').put(position).putAscii("]: ").put(message);
+    }
+
+    SqlException reset(int position) {
+        message.clear();
+        this.position = position;
+        error = 0;
+        isTableBusy = false;
+        isTableLocked = false;
+        return this;
     }
 
     private SqlException errorCode(int errorCode) {

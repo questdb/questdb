@@ -45,9 +45,11 @@ public interface LineHttpProcessorConfiguration {
 
     int getQwpMaxRowsPerTable();
 
-    int getQwpMaxSchemasPerConnection();
-
     int getQwpMaxTablesPerConnection();
+
+    long getQwpMaxUncommittedRows();
+
+    long getQwpMinIdleMsBeforeWriterRelease();
 
     CharSequence getInfluxPingVersion();
 

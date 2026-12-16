@@ -89,7 +89,11 @@ public class VarcharTypeDriver implements ColumnTypeDriver {
         if (eraseAsciiFlag) {
             Unsafe.putInt(dataMemAddr, hi);
         } else {
-            final boolean ascii = value.isAscii();
+            // An empty varchar is ASCII by definition; force the flag so that an empty value
+            // writes a non-zero header (size 0 | high bit) instead of 0. getPlainValue treats a
+            // 0 header as absent/uninitialized memory (assert header != 0), so a 0 header for an
+            // empty non-ASCII value would trip that assertion on read.
+            final boolean ascii = value.isAscii() || hi == 0;
             // ASCII flag is signaled with the highest bit
             Unsafe.putInt(dataMemAddr, ascii ? hi | Integer.MIN_VALUE : hi);
         }
@@ -108,7 +112,12 @@ public class VarcharTypeDriver implements ColumnTypeDriver {
             return;
         }
         final int size = value.size();
-        dataMem.putInt(value.isAscii() ? size | Integer.MIN_VALUE : size);
+        // An empty varchar is ASCII by definition; force the flag so that an empty value writes
+        // a non-zero header (size 0 | high bit) instead of 0. getPlainValue treats a 0 header as
+        // absent/uninitialized memory (assert header != 0), so a 0 header for an empty non-ASCII
+        // value would trip that assertion on read.
+        final boolean ascii = value.isAscii() || size == 0;
+        dataMem.putInt(ascii ? size | Integer.MIN_VALUE : size);
         dataMem.putVarchar(value, 0, size);
     }
 
@@ -145,13 +154,20 @@ public class VarcharTypeDriver implements ColumnTypeDriver {
                 if (value.isAscii()) {
                     flags |= HEADER_FLAG_ASCII;
                 }
-                auxMem.putInt((size << HEADER_FLAGS_WIDTH) | flags);
-                auxMem.putVarchar(value, 0, VARCHAR_INLINED_PREFIX_BYTES);
+                // Write the data vector before the aux entry that references it: the
+                // 48-bit data offset (written last, below) is the pointer, the data its
+                // target. StringTypeDriver.appendValue and the data-before-aux msync in
+                // TableWriter.syncColumns0 use the same order. Program order becomes
+                // durability order only where an msync enforces it (the sync and async
+                // commit modes). putVarchar returns the pre-write append offset, so the
+                // stored offset is unchanged.
                 offset = dataMem.putVarchar(value, 0, size);
                 if (offset >= VARCHAR_MAX_COLUMN_SIZE) {
                     throw CairoException.critical(0).put("varchar data column is too large [offset=")
                             .put(offset).put(", max=").put(VARCHAR_MAX_COLUMN_SIZE).put(']');
                 }
+                auxMem.putInt((size << HEADER_FLAGS_WIDTH) | flags);
+                auxMem.putVarchar(value, 0, VARCHAR_INLINED_PREFIX_BYTES);
             }
         } else {
             auxMem.putInt(VARCHAR_HEADER_FLAG_NULL);
@@ -181,6 +197,26 @@ public class VarcharTypeDriver implements ColumnTypeDriver {
         // size of the string at this offset
         final int size = (raw >> HEADER_FLAGS_WIDTH) & DATA_LENGTH_MASK;
         return dataOffset + size;
+    }
+
+    /**
+     * VARCHAR value size from a native aux header (inlined or split). The caller
+     * must have already excluded NULL via {@link #hasNullFlag(int)}.
+     */
+    public static int getInlinedOrSplitSize(int auxHeader) {
+        return hasInlinedFlag(auxHeader)
+                ? (auxHeader >> HEADER_FLAGS_WIDTH) & INLINED_LENGTH_MASK
+                : (auxHeader >> HEADER_FLAGS_WIDTH) & DATA_LENGTH_MASK;
+    }
+
+    /**
+     * The first {@value #VARCHAR_INLINED_PREFIX_BYTES} value bytes of a split (non-inlined,
+     * non-Parquet) VARCHAR, read straight from the aux entry into the low bytes of a
+     * little-endian word with the high two bytes zeroed - no data-vector access. The caller
+     * must have already excluded NULL and the inlined and Parquet representations.
+     */
+    public static long getInlinedPrefixWord(long auxEntry) {
+        return Unsafe.getLong(auxEntry + INLINED_PREFIX_OFFSET) & VARCHAR_INLINED_PREFIX_MASK;
     }
 
     /**
@@ -239,6 +275,27 @@ public class VarcharTypeDriver implements ColumnTypeDriver {
         return size(header);
     }
 
+    public static int getSingleMemValueByteCount(@Nullable Utf8Sequence value) {
+        return value != null ? Integer.BYTES + value.size() : Integer.BYTES;
+    }
+
+    /**
+     * Address of a non-null {@code VARCHAR_SLICE} (Parquet) value's UTF-8 bytes: a
+     * direct pointer into the decompressed page/dict buffer. {@code auxEntry} is
+     * {@code auxAddr + VARCHAR_AUX_WIDTH_BYTES * rowNum}.
+     */
+    public static long getSliceByteAddress(long auxEntry) {
+        return Unsafe.getLong(auxEntry + Long.BYTES);
+    }
+
+    /**
+     * VARCHAR value size from a {@code VARCHAR_SLICE} (Parquet) aux header. The
+     * caller must have already excluded NULL via {@link #hasNullFlag(int)}.
+     */
+    public static int getSliceSize(int auxHeader) {
+        return auxHeader >>> HEADER_FLAGS_WIDTH;
+    }
+
     /**
      * Reads a VarcharSlice value from the aux vector.
      * VarcharSlice aux format: [length(i32), reserved(u32), pointer(u64)]
@@ -268,10 +325,6 @@ public class VarcharTypeDriver implements ColumnTypeDriver {
             return TableUtils.NULL_LEN;
         }
         return header >>> 4;
-    }
-
-    public static int getSingleMemValueByteCount(@Nullable Utf8Sequence value) {
-        return value != null ? Integer.BYTES + value.size() : Integer.BYTES;
     }
 
     /**
@@ -341,6 +394,17 @@ public class VarcharTypeDriver implements ColumnTypeDriver {
     }
 
     /**
+     * Address of a non-null native VARCHAR value's UTF-8 bytes: the inline bytes in
+     * the aux entry for a fully-inlined value, otherwise the full value in the data
+     * vector. {@code auxEntry} is {@code auxAddr + VARCHAR_AUX_WIDTH_BYTES * rowNum}.
+     */
+    public static long getValueByteAddress(int auxHeader, long auxEntry, long dataAddr) {
+        return hasInlinedFlag(auxHeader)
+                ? auxEntry + FULLY_INLINED_STRING_OFFSET
+                : dataAddr + getDataOffset(auxEntry);
+    }
+
+    /**
      * Reads a UTF-8 value size from a VARCHAR column.
      *
      * @param auxAddr base pointer of the auxiliary vector
@@ -384,6 +448,14 @@ public class VarcharTypeDriver implements ColumnTypeDriver {
             return (raw >> HEADER_FLAGS_WIDTH) & INLINED_LENGTH_MASK;
         }
         return (raw >> HEADER_FLAGS_WIDTH) & DATA_LENGTH_MASK;
+    }
+
+    public static boolean hasInlinedFlag(int auxHeader) {
+        return (auxHeader & HEADER_FLAG_INLINED) == HEADER_FLAG_INLINED;
+    }
+
+    public static boolean hasNullFlag(int auxHeader) {
+        return (auxHeader & VARCHAR_HEADER_FLAG_NULL) == VARCHAR_HEADER_FLAG_NULL;
     }
 
     @Override
@@ -479,6 +551,7 @@ public class VarcharTypeDriver implements ColumnTypeDriver {
         return 0;
     }
 
+    @Override
     public long getDataVectorOffset(long auxMemAddr, long row) {
         long auxEntry = auxMemAddr + VARCHAR_AUX_WIDTH_BYTES * row;
         assert Unsafe.getInt(auxEntry) != 0;
@@ -503,22 +576,46 @@ public class VarcharTypeDriver implements ColumnTypeDriver {
 
     @Override
     public long getDataVectorSizeAtFromFd(FilesFacade ff, long auxFd, long row) {
-        long auxFileOffset = VARCHAR_AUX_WIDTH_BYTES * row;
         if (row < 0) {
             return 0;
         }
+        final long auxFileOffset = VARCHAR_AUX_WIDTH_BYTES * row;
         final int raw = readInt(ff, auxFd, auxFileOffset);
-
         final int offsetLo = readInt(ff, auxFd, auxFileOffset + 8L);
         final int offsetHi = readInt(ff, auxFd, auxFileOffset + 12L);
         final long dataOffset = Numbers.encodeLowHighInts(offsetLo, offsetHi) >>> 16;
-
         if (hasNullOrInlinedFlag(raw)) {
             return dataOffset;
         }
-        // size of the string at this offset
-        final int size = (raw >> HEADER_FLAGS_WIDTH) & DATA_LENGTH_MASK;
-        return dataOffset + size;
+        // Torn-write guard: a split entry's data offset must be >= the previous row's data end
+        // (data offsets are monotonic). A torn/un-flushed aux entry leaves offset 0 while the
+        // previous row's data end is non-zero. Computed from a single direct read of the previous
+        // entry (no recursion).
+        if (row > 0) {
+            final long prevDataVectorSize = dataVectorEndAtFromFd(ff, auxFd, row - 1);
+            if (dataOffset < prevDataVectorSize) {
+                throw CairoException.critical(0)
+                        .put("Invalid data offset read from varchar aux file, possible torn write [auxFd=").put(auxFd)
+                        .put(", row=").put(row).put(", dataOffset=").put(dataOffset)
+                        .put(", prevDataVectorSize=").put(prevDataVectorSize)
+                        .put(", fileSize=").put(ff.length(auxFd)).put(']');
+            }
+        }
+        return dataOffset + ((raw >> HEADER_FLAGS_WIDTH) & DATA_LENGTH_MASK);
+    }
+
+    // Reads the data-vector end (offset+size, or offset for null/inlined) of one aux entry from the fd.
+    // Non-recursive; one entry only.
+    private static long dataVectorEndAtFromFd(FilesFacade ff, long auxFd, long row) {
+        final long auxFileOffset = VARCHAR_AUX_WIDTH_BYTES * row;
+        final int raw = readInt(ff, auxFd, auxFileOffset);
+        final int offsetLo = readInt(ff, auxFd, auxFileOffset + 8L);
+        final int offsetHi = readInt(ff, auxFd, auxFileOffset + 12L);
+        final long dataOffset = Numbers.encodeLowHighInts(offsetLo, offsetHi) >>> 16;
+        if (hasNullOrInlinedFlag(raw)) {
+            return dataOffset;
+        }
+        return dataOffset + ((raw >> HEADER_FLAGS_WIDTH) & DATA_LENGTH_MASK);
     }
 
     @Override
@@ -589,6 +686,33 @@ public class VarcharTypeDriver implements ColumnTypeDriver {
     }
 
     @Override
+    public void o3ColumnMergeWithTop(
+            long timestampMergeIndexAddr,
+            long timestampMergeIndexCount,
+            long srcDataTop,
+            long srcAuxAddr1,
+            long srcDataAddr1,
+            long srcAuxAddr2,
+            long srcDataAddr2,
+            long dstAuxAddr,
+            long dstDataAddr,
+            long dstDataOffset
+    ) {
+        Vect.oooMergeCopyVarcharColumnWithTop(
+                timestampMergeIndexAddr,
+                timestampMergeIndexCount,
+                srcDataTop,
+                srcAuxAddr1,
+                srcDataAddr1,
+                srcAuxAddr2,
+                srcDataAddr2,
+                dstAuxAddr,
+                dstDataAddr,
+                dstDataOffset
+        );
+    }
+
+    @Override
     public void o3copyAuxVector(FilesFacade ff, long srcAddr, long srcLo, long srcHi, long dstAddr, long dstFileOffset, long dstFd, boolean mixedIOFlag) {
         O3CopyJob.copyFixedSizeCol(ff, srcAddr, srcLo, srcHi, dstAddr, dstFileOffset, dstFd, VARCHAR_AUX_SHL, mixedIOFlag);
     }
@@ -626,6 +750,35 @@ public class VarcharTypeDriver implements ColumnTypeDriver {
     }
 
     @Override
+    public void rewindAppendPosition(long pos, MemoryMA auxMem, MemoryMA dataMem) {
+        // The data vector goes back to where the row starts in it, so that the bytes of the cancelled row do not
+        // stay in the file between the rows: the aux entry of the row holds that offset when the row wrote it, and
+        // the end of the entry before it does otherwise.
+        final long auxOffset = getAuxVectorOffset(pos);
+        final long dataOffset;
+        if (auxMem.getAppendOffset() > auxOffset) {
+            // a jump back, to the page that holds the entry the row wrote
+            auxMem.jumpTo(auxOffset);
+            dataOffset = getDataOffset(auxMem.getAppendAddress());
+        } else if (pos > 0) {
+            // The row wrote no aux entry, but a put that failed can still have written data. Read the entry before
+            // without jumping into auxMem: it can sit unmapped after a partition-switch cancel or at a page end.
+            assert auxMem.getAppendOffset() == auxOffset;
+            final long entryAddr = auxMem.map(auxOffset - VARCHAR_AUX_WIDTH_BYTES, VARCHAR_AUX_WIDTH_BYTES);
+            dataOffset = entryAddr != 0
+                    ? getDataVectorSize(entryAddr)
+                    : getDataVectorSizeAtFromFd(auxMem.getFilesFacade(), auxMem.getFd(), pos - 1);
+        } else {
+            // the first row of the column
+            assert auxMem.getAppendOffset() == 0;
+            dataOffset = 0;
+        }
+        if (dataMem.getAppendOffset() != dataOffset) {
+            dataMem.jumpTo(dataOffset);
+        }
+    }
+
+    @Override
     public long setAppendAuxMemAppendPosition(MemoryMA auxMem, MemoryMA dataMem, int columnType, long rowCount) {
         if (rowCount > 0) {
             auxMem.jumpTo(VARCHAR_AUX_WIDTH_BYTES * (rowCount - HEADER_FLAG_INLINED));
@@ -641,12 +794,41 @@ public class VarcharTypeDriver implements ColumnTypeDriver {
     @Override
     public long setAppendPosition(long pos, MemoryMA auxMem, MemoryMA dataMem) {
         if (pos > 0) {
+            // Crash-consistency guard. Reopen places the append cursor from the data
+            // offset in bytes 8-15 of the last aux entry, written after the row's data. A
+            // torn entry can leave that offset zeroed under a valid-looking header, and
+            // the next append would overwrite committed rows. Data offsets are monotonic,
+            // so a last row that starts before the previous row's data end proves the aux
+            // vector is damaged, and the open fails. This O(1) check catches one torn
+            // entry, not a whole unflushed aux page (zeroed entries compare 0 < 0), which
+            // nosync may lose on power loss by design.
+            // Read entry[pos-2]'s data end first, while its page is mapped: the paged aux
+            // memory (MemoryPMARImpl) would otherwise touch an unmapped page whenever
+            // (pos-1)*WIDTH lands on a page boundary.
+            long prevDataVectorSize = -1;
+            if (pos > 1) {
+                auxMem.jumpTo(getAuxVectorOffset(pos - 2));
+                prevDataVectorSize = getDataVectorSize(auxMem.getAppendAddress());
+            }
+
             // first we need to calculate already used space. both data and aux vectors.
             long auxVectorOffset = getAuxVectorOffset(pos - 1); // the last entry we are NOT overwriting
             auxMem.jumpTo(auxVectorOffset);
             long auxEntryPtr = auxMem.getAppendAddress();
 
             long dataVectorSize = getDataVectorSize(auxEntryPtr);
+
+            if (prevDataVectorSize != -1) {
+                long lastDataOffset = getDataOffset(auxEntryPtr);
+                if (lastDataOffset < prevDataVectorSize) {
+                    throw CairoException.critical(0)
+                            .put("varchar aux vector is damaged, possible torn write on the last entry [pos=").put(pos)
+                            .put(", lastDataOffset=").put(lastDataOffset)
+                            .put(", prevDataVectorSize=").put(prevDataVectorSize)
+                            .put(']');
+                }
+            }
+
             long auxVectorSize = getAuxVectorSize(pos);
             long totalDataSizeBytes = dataVectorSize + auxVectorSize;
 
@@ -710,14 +892,6 @@ public class VarcharTypeDriver implements ColumnTypeDriver {
 
     private static boolean hasAsciiFlag(int auxHeader) {
         return (auxHeader & HEADER_FLAG_ASCII) == HEADER_FLAG_ASCII;
-    }
-
-    private static boolean hasInlinedFlag(int auxHeader) {
-        return (auxHeader & HEADER_FLAG_INLINED) == HEADER_FLAG_INLINED;
-    }
-
-    private static boolean hasNullFlag(int auxHeader) {
-        return (auxHeader & VARCHAR_HEADER_FLAG_NULL) == VARCHAR_HEADER_FLAG_NULL;
     }
 
     private static boolean hasNullOrInlinedFlag(int auxHeader) {

@@ -118,6 +118,20 @@ namespace questdb::x86 {
         return {Mem(vars_ptr, 16 * idx, type_size), type, data_kind_t::kMemory};
     }
 
+    jit_value_t
+    read_vars_mem(Compiler &c, data_type_t type, int32_t idx, const Gp &vars_ptr, const ColumnValueCache &var_cache) {
+        Gp cached_gp;
+        Vec cached_xmm;
+        if (type == data_type_t::f32 || type == data_type_t::f64 || type == data_type_t::i128) {
+            if (var_cache.findXmm(idx, type, cached_xmm)) {
+                return {cached_xmm, type, data_kind_t::kMemory};
+            }
+        } else if (var_cache.find(idx, type, cached_gp)) {
+            return {cached_gp, type, data_kind_t::kMemory};
+        }
+        return read_vars_mem(c, type, idx, vars_ptr);
+    }
+
     // Reads length of variable size column with header stored in data vector (string, binary).
     jit_value_t read_mem_varsize(Compiler &c,
                                  uint32_t header_size,
@@ -151,11 +165,18 @@ namespace questdb::x86 {
         // If it's zero, we have to load the actual header value, which can be 0 or -1.
         Gp column_address = c.new_gp64("column_address");
         c.mov(column_address, ptr(data_ptr, 8 * column_idx, 8));
-        c.mov(length, ptr(column_address, offset, 0, 0, header_size));
-        c.bind(l_nonzero);
         if (header_size == 4) {
-            return {length.r32(), data_type_t::i32, data_kind_t::kMemory};
+            // A plain mov into the 64-bit length register would read 8 bytes.
+            c.movsxd(length, ptr(column_address, offset, 0, 0, header_size));
+        } else {
+            c.mov(length, ptr(column_address, offset, 0, 0, header_size));
         }
+        c.bind(l_nonzero);
+        // Report i64 for a four-byte STRING header as well as for an eight-byte BINARY one. Both
+        // arms leave a sign-correct 64-bit value in `length`: the fast path subtracts two 64-bit
+        // offsets, and the slow path sign-extends the header with movsxd. Typing the result i64
+        // matches serializeNull(), which spells every var-size header NULL sentinel as an I8
+        // immediate, so convert() harmonises nothing and the loop pays no per-row int32_to_int64.
         return {length, data_type_t::i64, data_kind_t::kMemory};
     }
 
@@ -211,7 +232,11 @@ namespace questdb::x86 {
         // Check if value is already cached
         Gp cached_gp;
         Vec cached_xmm;
-        if (type == data_type_t::f32 || type == data_type_t::f64) {
+        // i128 belongs with the floating-point types here, not in the else branch: read_mem
+        // stores it through addXmm below, and find() answers only for a general-purpose register,
+        // so an i128 column was cached and then never found. Every UUID and LONG128 read reloaded
+        // the column even where the predicate had already read it in the same row.
+        if (type == data_type_t::f32 || type == data_type_t::f64 || type == data_type_t::i128) {
             if (value_cache.findXmm(column_idx, type, cached_xmm)) {
                 return {cached_xmm, type, data_kind_t::kMemory};
             }
@@ -336,6 +361,44 @@ namespace questdb::x86 {
         }
     }
 
+    void preload_vars(Compiler &c,
+                      const instruction_t *istream,
+                      size_t size,
+                      const Gp &vars_ptr,
+                      ColumnValueCache &cache) {
+        for (size_t i = 0; i < size && cache.size() < ColumnValueCache::MAX_VALUES; ++i) {
+            auto &instr = istream[i];
+            if (instr.opcode != opcodes::Var) {
+                continue;
+            }
+            auto type = static_cast<data_type_t>(instr.options);
+            auto idx = static_cast<int32_t>(instr.ipayload.lo);
+            switch (type) {
+                case data_type_t::i8:
+                case data_type_t::i16:
+                case data_type_t::i32:
+                case data_type_t::i64: {
+                    Gp dummy;
+                    if (!cache.find(idx, type, dummy)) {
+                        cache.add(idx, type, mem2reg(c, read_vars_mem(c, type, idx, vars_ptr)).gp());
+                    }
+                    break;
+                }
+                case data_type_t::i128:
+                case data_type_t::f32:
+                case data_type_t::f64: {
+                    Vec dummy;
+                    if (!cache.findXmm(idx, type, dummy)) {
+                        cache.addXmm(idx, type, mem2reg(c, read_vars_mem(c, type, idx, vars_ptr)).vec());
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+    }
+
     jit_value_t read_imm(Compiler &c, const instruction_t &instr, const ConstantCache &cache) {
         auto type = static_cast<data_type_t>(instr.options);
         switch (type) {
@@ -456,12 +519,33 @@ namespace questdb::x86 {
         return {l, r};
     }
 
+    // Negates a BYTE or SHORT column or bind variable within its own width, as the Java filter does:
+    // NegByteFunctionFactory returns (byte) -b and NegShortFunctionFactory (short) -s, so -(-128) is
+    // -128 and -(-32768) is -32768. read_mem and mem2reg hand an i8 / i16 value over sign-extended
+    // into a 32-bit register, and every consumer reads that register whole - the comparisons,
+    // convert(), the arithmetic helpers and SX_I64 alike - so int32_neg's +128 / +32768 reached them
+    // all. The movsx restores the sign extension and costs one instruction per narrow negation.
+    //
+    // An immediate keeps int32_neg's 32-bit result. It is a literal the serializer typed at the
+    // predicate's width (kConst), and the Java filter negates it as the INT it is: `s < -(-32768)`
+    // compares against 32768. So does narrow arithmetic, which is a Java INT and carries the i32 tag
+    // (see add()).
     jit_value_t neg(Compiler &c, const jit_value_t &lhs, bool null_check) {
         auto dt = lhs.dtype();
         auto dk = lhs.dkind();
         switch (dt) {
             case data_type_t::i8:
-            case data_type_t::i16:
+            case data_type_t::i16: {
+                Gp r = int32_neg(c, lhs.gp().r32(), null_check);
+                if (dk == data_kind_t::kMemory) {
+                    if (dt == data_type_t::i8) {
+                        c.movsx(r, r.r8());
+                    } else {
+                        c.movsx(r, r.r16());
+                    }
+                }
+                return {r, dt, dk};
+            }
             case data_type_t::i32:
                 return {int32_neg(c, lhs.gp().r32(), null_check), dt, dk};
             case data_type_t::i64:
@@ -711,6 +795,13 @@ namespace questdb::x86 {
         }
     }
 
+    // Narrow int arithmetic always runs at i32 width via int32_*, and its result is a Java INT:
+    // AddIntFunctionFactory and its siblings take BYTE and SHORT operands widened to INT. So the
+    // result is tagged i32 whether or not null checks are on. With null_check on, it can carry
+    // INT_NULL (an INT operand was INT_NULL, or division by zero), and a downstream f32 / f64
+    // conversion substitutes NaN for it only on an i32 operand - cvt_null_check(i8) and
+    // cvt_null_check(i16) skip the check. neg() narrows an i8 / i16 operand to its own width, so
+    // a narrow tag here would make it wrap an INT result.
     jit_value_t add(Compiler &c, const jit_value_t &lhs, const jit_value_t &rhs, bool null_check) {
         auto dt = lhs.dtype();
         auto dk = dst_kind(lhs, rhs);
@@ -718,7 +809,8 @@ namespace questdb::x86 {
             case data_type_t::i8:
             case data_type_t::i16:
             case data_type_t::i32:
-                return {int32_add(c, lhs.gp().r32(), rhs.gp().r32(), null_check), dt, dk};
+                return {int32_add(c, lhs.gp().r32(), rhs.gp().r32(), null_check),
+                        data_type_t::i32, dk};
             case data_type_t::i64:
                 return {int64_add(c, lhs.gp(), rhs.gp(), null_check), dt, dk};
             case data_type_t::f32:
@@ -737,7 +829,8 @@ namespace questdb::x86 {
             case data_type_t::i8:
             case data_type_t::i16:
             case data_type_t::i32:
-                return {int32_sub(c, lhs.gp().r32(), rhs.gp().r32(), null_check), dt, dk};
+                return {int32_sub(c, lhs.gp().r32(), rhs.gp().r32(), null_check),
+                        data_type_t::i32, dk};
             case data_type_t::i64:
                 return {int64_sub(c, lhs.gp(), rhs.gp(), null_check), dt, dk};
             case data_type_t::f32:
@@ -756,7 +849,8 @@ namespace questdb::x86 {
             case data_type_t::i8:
             case data_type_t::i16:
             case data_type_t::i32:
-                return {int32_mul(c, lhs.gp().r32(), rhs.gp().r32(), null_check), dt, dk};
+                return {int32_mul(c, lhs.gp().r32(), rhs.gp().r32(), null_check),
+                        data_type_t::i32, dk};
             case data_type_t::i64:
                 return {int64_mul(c, lhs.gp(), rhs.gp(), null_check), dt, dk};
             case data_type_t::f32:
@@ -775,7 +869,8 @@ namespace questdb::x86 {
             case data_type_t::i8:
             case data_type_t::i16:
             case data_type_t::i32:
-                return {int32_div(c, lhs.gp().r32(), rhs.gp().r32(), null_check), dt, dk};
+                return {int32_div(c, lhs.gp().r32(), rhs.gp().r32(), null_check),
+                        data_type_t::i32, dk};
             case data_type_t::i64:
                 return {int64_div(c, lhs.gp(), rhs.gp(), null_check), dt, dk};
             case data_type_t::f32:
@@ -967,6 +1062,17 @@ namespace questdb::x86 {
         }
     };
 
+    // Declines the filter. Compiler::report_error records the reason on the JitErrorHandler that
+    // compileFunction() installed, and compileFunction() reads that error BEFORE c.finalize() and
+    // before gGlobalContext.rt.add(), so a declined function is never register-allocated, never
+    // assembled and never registered - nothing emitted after this call can run. SqlCodeGenerator
+    // then falls back to the Java filter, the same graceful decline any other unsupported shape
+    // takes. Mirrors questdb::avx2::decline_filter(); the scalar backends cannot reach that one
+    // because avx2.h is x86-only and is included after this header.
+    inline void decline_filter(Compiler &c, const char *reason) {
+        c.report_error(asmjit::Error::kInvalidState, reason);
+    }
+
     void emit_bin_op(Compiler &c, Arena &arena, const instruction_t &instr, ArenaVector<jit_value_t> &values, bool null_check,
                      bool has_short_circuit_label, opcodes next_opcode) {
         // Special case: comparison with immediate zero can use TEST instead of CMP
@@ -1012,14 +1118,16 @@ namespace questdb::x86 {
                     case data_type_t::i64:
                         c.cmp(lhs.gp(), rhs.gp());
                         break;
-                    case data_type_t::i128: {
-                        // For i128, use pcmpeqb + pmovmskb + cmp (same as int128_cmp)
-                        Gp mask = c.new_gp16();
-                        c.pcmpeqb(lhs.vec(), rhs.vec());
-                        c.pmovmskb(mask, lhs.vec());
-                        c.cmp(mask, 0xffff);
+                    case data_type_t::i128:
+                        // Call int128_cmp rather than repeating it. The copy of this block that
+                        // stood here folded pcmpeqb - the two-operand SSE form - into lhs, which is
+                        // the register read_mem hands back for every later read of the same column
+                        // in the same row: "u = 'A' OR u = 'B'" over a UUID column compared the
+                        // second constant against the first comparison's mask and dropped every row
+                        // only the second one matched. int128_cmp leaves the same flags this block
+                        // wants, and having one copy is what keeps the two from drifting again.
+                        int128_cmp(c, lhs.vec(), rhs.vec());
                         break;
-                    }
                     default:
                         break;
                 }
@@ -1073,7 +1181,21 @@ namespace questdb::x86 {
                 values.append(arena, div(c, lhs, rhs, null_check));
                 break;
             default:
-                __builtin_unreachable();
+                // Fail closed, for the same reason avx2::emit_bin_op does. emit_code() routes EVERY
+                // opcode it does not handle itself into this function, so this arm sees whatever a
+                // corrupt or future-extended IR stream carries. __builtin_unreachable() made that
+                // undefined behaviour: the compiler drops the range check on the jump table and an
+                // out-of-enum opcode indexes past its end, inside the JVM and with no recovery.
+                //
+                // get_arguments() already popped both operands, so push a placeholder mask back -
+                // the same balancing the flag-optimization path above does with its flags_marker.
+                // scalar_tail() reads the top of the stack as a Gp (test/jz), and lhs is an XMM for
+                // a float operand, so the placeholder is a fresh i32 register rather than lhs. It
+                // is never read: compileFunction() sees the error before c.finalize(), so the
+                // function is never register-allocated, assembled or registered.
+                decline_filter(c, "unsupported opcode in the scalar path");
+                values.append(arena, {c.new_gp32("declined_mask"), data_type_t::i32, data_kind_t::kConst});
+                break;
         }
     }
 
@@ -1087,19 +1209,40 @@ namespace questdb::x86 {
               LabelArray &labels,
               const ColumnAddressCache &addr_cache,
               const ConstantCache &const_cache,
+              const ColumnValueCache &var_cache,
               ColumnValueCache &value_cache) {
+
+        // Snapshot of value_cache.size() taken at BEGIN_SC. Restored at
+        // END_SC so column reads emitted between BEGIN_SC and END_SC do not
+        // leak cached registers past END_SC: an OR_SC forward jump can skip
+        // the load that populated such an entry, and a later MEM read for
+        // the same column would otherwise return a register that was never
+        // written on the jumped-to path. Multi-value IN() is the source of
+        // these blocks today and they never nest, so a single counter is
+        // sufficient.
+        size_t sc_value_cache_snapshot = 0;
 
         for (size_t i = 0; i < size; ++i) {
             auto &instr = istream[i];
             switch (instr.opcode) {
                 case opcodes::Inv:
-                    return; // todo: throw exception
+                    // Fail closed. Inv is the placeholder the serializer writes for a symbol bind
+                    // variable and a constant stub; backfillNode() either overwrites those 24 bytes
+                    // or throws, so a finished IR stream never carries one. Should one ever survive,
+                    // returning here abandons code generation with NOTHING on the value stack, and
+                    // scalar_tail()'s !values.is_empty() guard - which exists for the legitimate
+                    // case where every predicate resolved through a short-circuit jump - then skips
+                    // the final test/jz and falls straight into the unconditional row store. That
+                    // filter selects every row, silently. Decline first so it falls back to the
+                    // Java filter and the log names the reason.
+                    decline_filter(c, "invalid opcode in the scalar path");
+                    return;
                 case opcodes::Ret:
                     return;
                 case opcodes::Var: {
                     auto type = static_cast<data_type_t>(instr.options);
                     auto idx  = static_cast<int32_t>(instr.ipayload.lo);
-                    values.append(arena, read_vars_mem(c, type, idx, vars_ptr));
+                    values.append(arena, read_vars_mem(c, type, idx, vars_ptr, var_cache));
                 }
                     break;
                 case opcodes::Mem: {
@@ -1117,6 +1260,25 @@ namespace questdb::x86 {
                 case opcodes::Not:
                     values.append(arena, bin_not(c, get_argument(c, values)));
                     break;
+                case opcodes::Sx_I64: {
+                    // Sign-extend the top of stack to i64. Used to widen narrow
+                    // integer operands (BYTE/SHORT/INT) before arithmetic so the
+                    // op dispatches to int64_*, matching the Java filter's
+                    // MulInt.getLong / AddInt.getLong (which compute via
+                    // ((long) l) OP r at long width). For i64 / f32 / f64 inputs
+                    // this is a no-op (left untouched).
+                    auto arg = get_argument(c, values);
+                    auto dt = arg.dtype();
+                    if (dt == data_type_t::i8 || dt == data_type_t::i16 || dt == data_type_t::i32) {
+                        values.append(arena, jit_value_t(
+                                int32_to_int64(c, arg.gp().r32(), null_check),
+                                data_type_t::i64,
+                                arg.dkind()));
+                    } else {
+                        values.append(arena, arg);
+                    }
+                    break;
+                }
                 case opcodes::And_Sc: {
                     // Short-circuit AND: if false, jump to label[index]
                     auto label_idx = static_cast<size_t>(instr.ipayload.lo);
@@ -1164,6 +1326,7 @@ namespace questdb::x86 {
                     auto label_idx = static_cast<size_t>(instr.ipayload.lo);
                     Label label = c.new_label();
                     labels.set(label_idx, label);
+                    sc_value_cache_snapshot = value_cache.size();
                     break;
                 }
                 case opcodes::End_Sc: {
@@ -1172,6 +1335,7 @@ namespace questdb::x86 {
                     if (labels.has(label_idx)) {
                         c.bind(labels.get(label_idx));
                     }
+                    value_cache.truncate(sc_value_cache_snapshot);
                     break;
                 }
                 default: {

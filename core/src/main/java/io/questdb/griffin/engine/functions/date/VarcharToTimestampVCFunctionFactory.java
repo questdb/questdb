@@ -34,6 +34,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -64,21 +65,25 @@ public final class VarcharToTimestampVCFunctionFactory extends ToTimestampVCFunc
         }
         DateLocale defaultDateLocale = configuration.getDefaultDateLocale();
         if (arg.isConstant()) {
-            return evaluateConstant(arg, pattern, defaultDateLocale, ColumnType.TIMESTAMP_MICRO);
+            final Function result = evaluateConstant(arg, pattern, defaultDateLocale, ColumnType.TIMESTAMP_MICRO);
+            Misc.freeObjList(args);
+            return result;
         } else {
-            if ("en".equals(defaultDateLocale.getName()) || (defaultDateLocale.getName() != null && defaultDateLocale.getName().startsWith("en-"))) {
+            if (VarcharDateFunctionUtils.isAsciiOnlyPattern(pattern)) {
+                Misc.free(args.getQuick(1));
                 return new ToAsciiTimestampFunc(arg, pattern, defaultDateLocale, ColumnType.TIMESTAMP_MICRO, NAME);
             }
-            return new Func(arg, pattern, defaultDateLocale, ColumnType.TIMESTAMP_MICRO, NAME);
+            Misc.free(args.getQuick(1));
+            return new ToUtf8TimestampFunc(arg, pattern, defaultDateLocale, ColumnType.TIMESTAMP_MICRO, NAME);
         }
     }
 
-    protected static final class ToAsciiTimestampFunc extends TimestampFunction implements UnaryFunction {
+    protected static class ToAsciiTimestampFunc extends TimestampFunction implements UnaryFunction {
 
-        private final Function arg;
-        private final DateLocale locale;
-        private final String name;
-        private final DateFormat timestampFormat;
+        protected final Function arg;
+        protected final DateLocale locale;
+        protected final String name;
+        protected final DateFormat timestampFormat;
 
         public ToAsciiTimestampFunc(Function arg, CharSequence pattern, DateLocale locale, int timestampType, String name) {
             super(timestampType);
@@ -97,7 +102,7 @@ public final class VarcharToTimestampVCFunctionFactory extends ToTimestampVCFunc
         public long getTimestamp(Record rec) {
             Utf8Sequence value = arg.getVarcharA(rec);
             try {
-                if (value != null && value.isAscii()) {
+                if (value != null) {
                     return timestampFormat.parse(value.asAsciiCharSequence(), locale);
                 }
             } catch (NumericException ignore) {
@@ -106,8 +111,24 @@ public final class VarcharToTimestampVCFunctionFactory extends ToTimestampVCFunc
         }
 
         @Override
+        public boolean isThreadSafe() {
+            return VarcharDateFunctionUtils.isVarcharGetterThreadSafe(arg);
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val(name).val("(").val(arg).val(')');
+        }
+    }
+
+    protected static final class ToUtf8TimestampFunc extends ToAsciiTimestampFunc {
+        public ToUtf8TimestampFunc(Function arg, CharSequence pattern, DateLocale locale, int timestampType, String name) {
+            super(arg, pattern, locale, timestampType, name);
+        }
+
+        @Override
+        public long getTimestamp(Record rec) {
+            return VarcharDateFunctionUtils.parse(arg.getVarcharA(rec), timestampFormat, locale);
         }
     }
 }

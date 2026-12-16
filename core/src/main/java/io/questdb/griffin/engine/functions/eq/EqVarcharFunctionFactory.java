@@ -35,6 +35,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
@@ -80,6 +81,7 @@ public class EqVarcharFunctionFactory implements FunctionFactory {
 
     private Function createHalfConstantFunc(Function constFunc, Function varFunc) {
         Utf8Sequence constValue = constFunc.getVarcharA(null);
+        Misc.free(constFunc);
         if (constValue == null) {
             return new NullCheckFunc(varFunc);
         }

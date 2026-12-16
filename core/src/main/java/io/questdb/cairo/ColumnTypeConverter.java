@@ -36,20 +36,23 @@ import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.SymbolMapWriterLite;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
+import io.questdb.std.Decimals;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
-import io.questdb.std.ThreadLocal;
+import io.questdb.std.CarrierLocal;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Uuid;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8StringSink;
+import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.Nullable;
 
 public class ColumnTypeConverter {
@@ -57,6 +60,12 @@ public class ColumnTypeConverter {
     private static final Fixed2VarConverter converterFromBoolean2String = ColumnTypeConverter::stringFromBoolean;
     private static final Fixed2VarConverter converterFromByte2String = ColumnTypeConverter::stringFromByte;
     private static final Fixed2VarConverter converterFromChar2String = ColumnTypeConverter::stringFromChar;
+    private static final Fixed2VarConverter converterFromDecimal1282String = ColumnTypeConverter::stringFromDecimal128;
+    private static final Fixed2VarConverter converterFromDecimal162String = ColumnTypeConverter::stringFromDecimal16;
+    private static final Fixed2VarConverter converterFromDecimal2562String = ColumnTypeConverter::stringFromDecimal256;
+    private static final Fixed2VarConverter converterFromDecimal322String = ColumnTypeConverter::stringFromDecimal32;
+    private static final Fixed2VarConverter converterFromDecimal642String = ColumnTypeConverter::stringFromDecimal64;
+    private static final Fixed2VarConverter converterFromDecimal82String = ColumnTypeConverter::stringFromDecimal8;
     private static final Fixed2VarConverter converterFromDouble2String = ColumnTypeConverter::stringFromDouble;
     private static final Fixed2VarConverter converterFromFloat2String = ColumnTypeConverter::stringFromFloat;
     private static final Fixed2VarConverter converterFromIPv42String = ColumnTypeConverter::stringFromIPv4;
@@ -74,13 +83,13 @@ public class ColumnTypeConverter {
     private static final Var2FixedConverter<CharSequence> converterStr2Long = ColumnTypeConverter::str2Long;
     private static final Var2FixedConverter<CharSequence> converterStr2Short = ColumnTypeConverter::str2Short;
     private static final Var2FixedConverter<CharSequence> converterStr2Uuid = ColumnTypeConverter::str2Uuid;
-    private static final ThreadLocal<MemoryCMARW> dstFixMemTL = new ThreadLocal<>(io.questdb.cairo.vm.MemoryCMARWImpl::new);
-    private static final ThreadLocal<MemoryCMARW> dstVarMemTL = new ThreadLocal<>(io.questdb.cairo.vm.MemoryCMARWImpl::new);
+    private static final CarrierLocal<MemoryCMARW> dstFixMemTL = new CarrierLocal<>(io.questdb.cairo.vm.MemoryCMARWImpl::new);
+    private static final CarrierLocal<MemoryCMARW> dstVarMemTL = new CarrierLocal<>(io.questdb.cairo.vm.MemoryCMARWImpl::new);
     private static final int memoryTag = MemoryTag.MMAP_TABLE_WRITER;
-    private static final ThreadLocal<StringSink> sinkUtf16TL = new ThreadLocal<>(StringSink::new);
-    private static final ThreadLocal<Utf8StringSink> sinkUtf8TL = new ThreadLocal<>(Utf8StringSink::new);
-    private static final ThreadLocal<MemoryCMORImpl> srcFixMemTL = new ThreadLocal<>(MemoryCMORImpl::new);
-    private static final ThreadLocal<MemoryCMORImpl> srcVarMemTL = new ThreadLocal<>(MemoryCMORImpl::new);
+    private static final CarrierLocal<StringSink> sinkUtf16TL = new CarrierLocal<>(StringSink::new);
+    private static final CarrierLocal<Utf8StringSink> sinkUtf8TL = new CarrierLocal<>(Utf8StringSink::new);
+    private static final CarrierLocal<MemoryCMORImpl> srcFixMemTL = new CarrierLocal<>(MemoryCMORImpl::new);
+    private static final CarrierLocal<MemoryCMORImpl> srcVarMemTL = new CarrierLocal<>(MemoryCMORImpl::new);
 
     public static boolean convertColumn(
             long skipRows,
@@ -104,6 +113,8 @@ public class ColumnTypeConverter {
             return true;
         } else if (ColumnType.isFixedSize(ColumnType.tagOf(srcColumnType)) && ColumnType.isDecimal(dstColumnType)) {
             return convertToDecimal(skipRows, rowCount, srcFixFd, srcColumnType, dstFixFd, dstColumnType, ff, columnSizesSink);
+        } else if (ColumnType.isDecimal(srcColumnType) && (dstColumnType == ColumnType.DOUBLE || dstColumnType == ColumnType.FLOAT)) {
+            return convertDecimalToBinaryFloat(skipRows, rowCount, srcFixFd, srcColumnType, dstFixFd, dstColumnType, ff, columnSizesSink);
         } else if (ColumnType.isDecimal(srcColumnType) && ColumnType.isVarSize(dstColumnType)) {
             return switch (dstColumnType) {
                 case ColumnType.STRING ->
@@ -113,7 +124,7 @@ public class ColumnTypeConverter {
                 default -> throw unsupportedConversion(srcColumnType, dstColumnType);
             };
         } else if (ColumnType.isFixedSize(srcColumnType) && ColumnType.isFixedSize(dstColumnType)) {
-            return convertFixedToFixed(rowCount, skipRows, srcFixFd, dstFixFd, srcColumnType, dstColumnType, ff, columnSizesSink);
+            return convertFixedToFixed(rowCount, skipRows, 0, srcFixFd, dstFixFd, srcColumnType, dstColumnType, ff, columnSizesSink);
         } else if (ColumnType.isVarSize(srcColumnType)) {
             return switch (srcColumnType) {
                 case ColumnType.STRING ->
@@ -156,9 +167,10 @@ public class ColumnTypeConverter {
         };
     }
 
-    private static boolean convertFixedToFixed(
+    public static boolean convertFixedToFixed(
             long rowCount,
             long skipRows,
+            long dstRowOffset,
             long srcFixFd,
             long dstFixFd,
             int srcColumnType,
@@ -173,17 +185,16 @@ public class ColumnTypeConverter {
 
         long skipBytes = skipRows * srcColumnTypeSize;
         long mapBytes = rowCount * srcColumnTypeSize;
+        long dstByteOffset = dstRowOffset * dstColumnTypeSize;
         long dstMapBytes = rowCount * dstColumnTypeSize;
 
         try {
             srcMapAddress = TableUtils.mapAppendColumnBuffer(ff, srcFixFd, skipBytes, mapBytes, false, memoryTag);
             columnSizesSink.setSrcOffsets(skipBytes, -1);
 
-            if (!ff.truncate(dstFixFd, dstMapBytes)) {
-                throw CairoException.critical(ff.errno()).put("Cannot allocate fd: ").put(dstFixFd).put(", size: ").put(dstMapBytes);
-            }
-            dstMapAddress = TableUtils.mapAppendColumnBuffer(ff, dstFixFd, 0, dstMapBytes, true, memoryTag);
-            columnSizesSink.setDestSizes(dstMapBytes, -1);
+            TableUtils.allocateDiskSpaceAligned(ff, dstFixFd, dstByteOffset + dstMapBytes);
+            dstMapAddress = TableUtils.mapAppendColumnBuffer(ff, dstFixFd, dstByteOffset, dstMapBytes, true, memoryTag);
+            columnSizesSink.setDestSizes(dstByteOffset + dstMapBytes, -1);
 
             long succeeded = ConvertersNative.fixedToFixed(srcMapAddress, srcColumnType, dstMapAddress, dstColumnType, rowCount);
             return switch ((int) succeeded) {
@@ -198,8 +209,411 @@ public class ColumnTypeConverter {
                 TableUtils.mapAppendColumnBufferRelease(ff, srcMapAddress, skipBytes, mapBytes, memoryTag);
             }
             if (dstMapAddress != 0) {
-                TableUtils.mapAppendColumnBufferRelease(ff, dstMapAddress, 0, dstMapBytes, memoryTag);
+                TableUtils.mapAppendColumnBufferRelease(ff, dstMapAddress, dstByteOffset, dstMapBytes, memoryTag);
             }
+        }
+    }
+
+    public static void padFixedGap(long dstRowOffset, long gapRowCount, int dstColumnType, long dstFixFd, FilesFacade ff) {
+        if (gapRowCount <= 0) {
+            return;
+        }
+        final long dstColumnTypeSize = ColumnType.sizeOf(dstColumnType);
+        final long dstByteOffset = dstRowOffset * dstColumnTypeSize;
+        final long padBytes = gapRowCount * dstColumnTypeSize;
+        TableUtils.allocateDiskSpaceAligned(ff, dstFixFd, dstByteOffset + padBytes);
+        long addr = TableUtils.mapAppendColumnBuffer(ff, dstFixFd, dstByteOffset, padBytes, true, memoryTag);
+        try {
+            TableUtils.setNull(dstColumnType, addr, gapRowCount);
+        } finally {
+            TableUtils.mapAppendColumnBufferRelease(ff, addr, dstByteOffset, padBytes, memoryTag);
+        }
+    }
+
+    /**
+     * Converts one live STRING piece to VARCHAR at the same absolute row range, reading and writing
+     * only that piece - the source aux/data offsets come from the on-disk aux vector at
+     * {@code segmentOffset}, not from any state carried over from a previous piece.
+     */
+    public static void convertStringToVarcharPiece(
+            long segmentOffset,
+            long rowCount,
+            long srcFixFd,
+            long srcVarFd,
+            long dstFixFd,
+            long dstVarFd,
+            FilesFacade ff,
+            long appendPageSize
+    ) {
+        StringTypeDriver typeDriver = StringTypeDriver.INSTANCE;
+        long skipDataSize;
+        long dataSize;
+        try {
+            skipDataSize = segmentOffset > 0 ? typeDriver.getDataVectorSizeAtFromFd(ff, srcFixFd, segmentOffset - 1) : 0;
+            dataSize = typeDriver.getDataVectorSizeAtFromFd(ff, srcFixFd, segmentOffset + rowCount - 1);
+        } catch (CairoException ex) {
+            LOG.error().$("cannot read STRING column data vector size, column data is corrupt [srcFixFd=").$(srcFixFd).I$();
+            throw ex;
+        }
+
+        MemoryCMORImpl srcVarMem = srcVarMemTL.get();
+        try {
+            srcVarMem.ofOffset(ff, srcVarFd, true, null, skipDataSize, dataSize, memoryTag, CairoConfiguration.O_NONE);
+
+            long dstDataOffset = segmentOffset > 0
+                    ? VarcharTypeDriver.INSTANCE.getDataVectorSizeAtFromFd(ff, dstFixFd, segmentOffset - 1)
+                    : 0;
+            long dstAuxOffset = VarcharTypeDriver.INSTANCE.getAuxVectorSize(segmentOffset);
+
+            MemoryCMARW dstVarMem = dstVarMemTL.get();
+            MemoryCMARW dstFixMem = dstFixMemTL.get();
+            Utf8StringSink sink = sinkUtf8TL.get();
+            try {
+                dstVarMem.of(ff, dstVarFd, true, null, appendPageSize, appendPageSize, memoryTag);
+                dstVarMem.jumpTo(dstDataOffset);
+                dstFixMem.of(ff, dstFixFd, true, null, appendPageSize, appendPageSize, memoryTag);
+                dstFixMem.jumpTo(dstAuxOffset);
+
+                long offset = skipDataSize;
+                for (long i = 0; i < rowCount; i++) {
+                    CharSequence str = srcVarMem.getStrA(offset);
+                    offset += Vm.getStorageLength(str);
+
+                    if (str != null) {
+                        sink.clear();
+                        sink.put(str);
+                        VarcharTypeDriver.appendValue(dstFixMem, dstVarMem, sink);
+                    } else {
+                        VarcharTypeDriver.appendValue(dstFixMem, dstVarMem, null);
+                    }
+                }
+            } finally {
+                sink.clear();
+                sink.resetCapacity();
+                dstVarMem.detachFdClose();
+                dstFixMem.detachFdClose();
+            }
+        } finally {
+            srcVarMem.detachFdClose();
+        }
+    }
+
+    /**
+     * Converts one live VARCHAR piece to STRING at the same absolute row range - the counterpart of
+     * {@link #convertStringToVarcharPiece}.
+     */
+    public static void convertVarcharToStringPiece(
+            long segmentOffset,
+            long rowCount,
+            long srcFixFd,
+            long srcVarFd,
+            long dstFixFd,
+            long dstVarFd,
+            FilesFacade ff,
+            long appendPageSize
+    ) {
+        final VarcharTypeDriver driverInstance = VarcharTypeDriver.INSTANCE;
+        long skipDataSize;
+        long dataHi;
+        try {
+            skipDataSize = segmentOffset > 0 ? driverInstance.getDataVectorSizeAtFromFd(ff, srcFixFd, segmentOffset - 1) : 0;
+            dataHi = driverInstance.getDataVectorSizeAtFromFd(ff, srcFixFd, segmentOffset + rowCount - 1);
+        } catch (CairoException ex) {
+            LOG.error().$("cannot read VARCHAR column data vector size, column data is corrupt [srcFixFd=").$(srcFixFd).I$();
+            throw ex;
+        }
+
+        MemoryCMORImpl srcVarMem = null;
+        MemoryCMORImpl srcFixMem = srcFixMemTL.get();
+        long skipAuxOffset = driverInstance.getAuxVectorSize(segmentOffset);
+        try {
+            if (dataHi > skipDataSize) {
+                srcVarMem = srcVarMemTL.get();
+                srcVarMem.ofOffset(ff, srcVarFd, true, null, skipDataSize, dataHi, memoryTag, CairoConfiguration.O_NONE);
+            }
+            srcFixMem.ofOffset(ff, srcFixFd, true, null, skipAuxOffset, skipAuxOffset + driverInstance.getAuxVectorSize(rowCount), memoryTag, CairoConfiguration.O_NONE);
+
+            long dstDataOffset = segmentOffset > 0
+                    ? StringTypeDriver.INSTANCE.getDataVectorSizeAtFromFd(ff, dstFixFd, segmentOffset - 1)
+                    : 0;
+            long dstAuxOffset = StringTypeDriver.INSTANCE.getAuxVectorSize(segmentOffset);
+
+            MemoryCMARW dstFixMem = dstFixMemTL.get();
+            MemoryCMARW dstVarMem = dstVarMemTL.get();
+            StringSink sink = sinkUtf16TL.get();
+            try {
+                dstVarMem.of(ff, dstVarFd, true, null, appendPageSize, appendPageSize, memoryTag);
+                dstVarMem.jumpTo(dstDataOffset);
+                dstFixMem.of(ff, dstFixFd, true, null, appendPageSize, appendPageSize, memoryTag);
+                dstFixMem.jumpTo(dstAuxOffset);
+
+                for (long i = segmentOffset; i < segmentOffset + rowCount; i++) {
+                    Utf8Sequence utf8 = VarcharTypeDriver.getSplitValue(srcFixMem, srcVarMem, i, 1);
+
+                    if (utf8 != null) {
+                        sink.clear();
+                        sink.put(utf8);
+                        StringTypeDriver.appendValue(dstFixMem, dstVarMem, sink);
+                    } else {
+                        StringTypeDriver.INSTANCE.appendNull(dstFixMem, dstVarMem);
+                    }
+                }
+            } finally {
+                dstVarMem.detachFdClose();
+                dstFixMem.detachFdClose();
+            }
+        } finally {
+            if (srcVarMem != null) {
+                srcVarMem.detachFdClose();
+            }
+            srcFixMem.detachFdClose();
+        }
+    }
+
+    /**
+     * Pads a dead gap in a var-size destination column with proper nulls, at the row's real absolute position - the aux
+     * (index) vector grows by one entry per gap row, like a live write would, but the data vector grows only by the
+     * type's minimum null entry size (zero for VARCHAR), never by {@code gapRowCount}.
+     */
+    public static void padVarGap(long dstRowOffset, long gapRowCount, int dstColumnType, long dstFixFd, long dstVarFd, FilesFacade ff) {
+        if (gapRowCount <= 0) {
+            return;
+        }
+        final ColumnTypeDriver driver = ColumnType.getDriver(dstColumnType);
+        final long targetDataOffset = dstRowOffset > 0 ? driver.getDataVectorSizeAtFromFd(ff, dstFixFd, dstRowOffset - 1) : 0;
+        final long dataSize = gapRowCount * driver.getDataVectorMinEntrySize();
+        if (dataSize > 0) {
+            TableUtils.allocateDiskSpaceAligned(ff, dstVarFd, targetDataOffset + dataSize);
+            long dataAddr = TableUtils.mapAppendColumnBuffer(ff, dstVarFd, targetDataOffset, dataSize, true, memoryTag);
+            try {
+                driver.setDataVectorEntriesToNull(dataAddr, gapRowCount);
+            } finally {
+                TableUtils.mapAppendColumnBufferRelease(ff, dataAddr, targetDataOffset, dataSize, memoryTag);
+            }
+        }
+
+        final long dstAuxOffset = driver.getAuxVectorSize(dstRowOffset);
+        final long auxSize = driver.getAuxVectorSize(gapRowCount);
+        TableUtils.allocateDiskSpaceAligned(ff, dstFixFd, dstAuxOffset + auxSize);
+        long auxAddr = TableUtils.mapAppendColumnBuffer(ff, dstFixFd, dstAuxOffset, auxSize, true, memoryTag);
+        try {
+            driver.setPartAuxVectorNull(auxAddr, targetDataOffset + driver.getDataVectorMinEntrySize(), gapRowCount);
+        } finally {
+            TableUtils.mapAppendColumnBufferRelease(ff, auxAddr, dstAuxOffset, auxSize, memoryTag);
+        }
+    }
+
+    /**
+     * Seeds a brand-new STRING aux file with its mandatory entry 0 (offset 0) - the N+1-offset scheme a live write
+     * always assumes is already there.
+     */
+    public static void seedStringAuxVector(long dstFixFd, FilesFacade ff) {
+        TableUtils.allocateDiskSpaceAligned(ff, dstFixFd, Long.BYTES);
+        long addr = TableUtils.mapAppendColumnBuffer(ff, dstFixFd, 0, Long.BYTES, true, memoryTag);
+        try {
+            Unsafe.putLong(addr, 0L);
+        } finally {
+            TableUtils.mapAppendColumnBufferRelease(ff, addr, 0, Long.BYTES, memoryTag);
+        }
+    }
+
+    /**
+     * Converts one live FIXED piece to VARCHAR at the same absolute row range - the mixed-direction counterpart of
+     * {@link #convertStringToVarcharPiece}.
+     */
+    public static void convertFixedToVarcharPiece(
+            long segmentOffset,
+            long rowCount,
+            long srcFixFd,
+            int srcColumnType,
+            long dstFixFd,
+            long dstVarFd,
+            FilesFacade ff,
+            long appendPageSize
+    ) {
+        final long srcColumnTypeSize = ColumnType.sizeOf(srcColumnType);
+        final long skipBytes = segmentOffset * srcColumnTypeSize;
+        final long mapBytes = rowCount * srcColumnTypeSize;
+        final long srcMapAddress = TableUtils.mapAppendColumnBuffer(ff, srcFixFd, skipBytes, mapBytes, false, memoryTag);
+        try {
+            final long dstDataOffset = segmentOffset > 0
+                    ? VarcharTypeDriver.INSTANCE.getDataVectorSizeAtFromFd(ff, dstFixFd, segmentOffset - 1)
+                    : 0;
+            final long dstAuxOffset = VarcharTypeDriver.INSTANCE.getAuxVectorSize(segmentOffset);
+
+            MemoryCMARW dstVarMem = dstVarMemTL.get();
+            MemoryCMARW dstFixMem = dstFixMemTL.get();
+            Utf8StringSink sink = sinkUtf8TL.get();
+            try {
+                dstVarMem.of(ff, dstVarFd, true, null, appendPageSize, appendPageSize, memoryTag);
+                dstVarMem.jumpTo(dstDataOffset);
+                dstFixMem.of(ff, dstFixFd, true, null, appendPageSize, appendPageSize, memoryTag);
+                dstFixMem.jumpTo(dstAuxOffset);
+
+                Fixed2VarConverter converter = getFixedToVarConverter(srcColumnType, ColumnType.VARCHAR);
+                convertFixedToVarchar0(rowCount, srcMapAddress, dstFixMem, dstVarMem, sink, srcColumnType, converter);
+            } finally {
+                sink.clear();
+                sink.resetCapacity();
+                dstVarMem.detachFdClose();
+                dstFixMem.detachFdClose();
+            }
+        } finally {
+            TableUtils.mapAppendColumnBufferRelease(ff, srcMapAddress, skipBytes, mapBytes, memoryTag);
+        }
+    }
+
+    /**
+     * Converts one live FIXED piece to STRING at the same absolute row range - the mixed-direction counterpart of
+     * {@link #convertVarcharToStringPiece}.
+     */
+    public static void convertFixedToStringPiece(
+            long segmentOffset,
+            long rowCount,
+            long srcFixFd,
+            int srcColumnType,
+            long dstFixFd,
+            long dstVarFd,
+            FilesFacade ff,
+            long appendPageSize
+    ) {
+        final long srcColumnTypeSize = ColumnType.sizeOf(srcColumnType);
+        final long skipBytes = segmentOffset * srcColumnTypeSize;
+        final long mapBytes = rowCount * srcColumnTypeSize;
+        final long srcMapAddress = TableUtils.mapAppendColumnBuffer(ff, srcFixFd, skipBytes, mapBytes, false, memoryTag);
+        try {
+            final long dstDataOffset = segmentOffset > 0
+                    ? StringTypeDriver.INSTANCE.getDataVectorSizeAtFromFd(ff, dstFixFd, segmentOffset - 1)
+                    : 0;
+            final long dstAuxOffset = StringTypeDriver.INSTANCE.getAuxVectorSize(segmentOffset);
+
+            MemoryCMARW dstVarMem = dstVarMemTL.get();
+            MemoryCMARW dstFixMem = dstFixMemTL.get();
+            StringSink sink = sinkUtf16TL.get();
+            try {
+                dstVarMem.of(ff, dstVarFd, true, null, appendPageSize, appendPageSize, memoryTag);
+                dstVarMem.jumpTo(dstDataOffset);
+                dstFixMem.of(ff, dstFixFd, true, null, appendPageSize, appendPageSize, memoryTag);
+                dstFixMem.jumpTo(dstAuxOffset);
+
+                Fixed2VarConverter converter = getFixedToVarConverter(srcColumnType, ColumnType.STRING);
+                convertFixedToString0(rowCount, srcMapAddress, dstFixMem, dstVarMem, sink, srcColumnType, converter);
+            } finally {
+                dstVarMem.detachFdClose();
+                dstFixMem.detachFdClose();
+            }
+        } finally {
+            TableUtils.mapAppendColumnBufferRelease(ff, srcMapAddress, skipBytes, mapBytes, memoryTag);
+        }
+    }
+
+    /**
+     * Converts one live STRING piece to a FIXED destination at the same absolute row range - the mixed-direction
+     * counterpart of {@link #convertFixedToVarcharPiece}.
+     */
+    public static void convertStringToFixedPiece(
+            long segmentOffset,
+            long rowCount,
+            long srcFixFd,
+            long srcVarFd,
+            long dstFixFd,
+            int dstColumnType,
+            FilesFacade ff
+    ) {
+        StringTypeDriver typeDriver = StringTypeDriver.INSTANCE;
+        long skipDataSize;
+        long dataSize;
+        try {
+            skipDataSize = segmentOffset > 0 ? typeDriver.getDataVectorSizeAtFromFd(ff, srcFixFd, segmentOffset - 1) : 0;
+            dataSize = typeDriver.getDataVectorSizeAtFromFd(ff, srcFixFd, segmentOffset + rowCount - 1);
+        } catch (CairoException ex) {
+            LOG.error().$("cannot read STRING column data vector size, column data is corrupt [srcFixFd=").$(srcFixFd).I$();
+            throw ex;
+        }
+
+        MemoryCMORImpl srcVarMem = srcVarMemTL.get();
+        try {
+            srcVarMem.ofOffset(ff, srcVarFd, true, null, skipDataSize, dataSize, memoryTag, CairoConfiguration.O_NONE);
+
+            final int dstTypeSize = ColumnType.sizeOf(dstColumnType);
+            final long dstByteOffset = segmentOffset * dstTypeSize;
+            Var2FixedConverter<CharSequence> converter = getConverterFromVarToFixed(ColumnType.STRING, dstColumnType);
+
+            MemoryCMARW dstFixMem = dstFixMemTL.get();
+            try {
+                dstFixMem.of(ff, dstFixFd, true, null, Files.PAGE_SIZE, dstByteOffset + rowCount * dstTypeSize, memoryTag);
+                dstFixMem.jumpTo(dstByteOffset);
+
+                long offset = skipDataSize;
+                for (long i = 0; i < rowCount; i++) {
+                    CharSequence str = srcVarMem.getStrA(offset);
+                    offset += Vm.getStorageLength(str);
+                    converter.convert(str, dstFixMem);
+                }
+            } finally {
+                dstFixMem.detachFdClose();
+            }
+        } finally {
+            srcVarMem.detachFdClose();
+        }
+    }
+
+    /**
+     * Converts one live VARCHAR piece to a FIXED destination at the same absolute row range - the
+     * mixed-direction counterpart of {@link #convertFixedToStringPiece}.
+     */
+    public static void convertVarcharToFixedPiece(
+            long segmentOffset,
+            long rowCount,
+            long srcFixFd,
+            long srcVarFd,
+            long dstFixFd,
+            int dstColumnType,
+            FilesFacade ff
+    ) {
+        final VarcharTypeDriver driverInstance = VarcharTypeDriver.INSTANCE;
+        long skipDataSize;
+        long dataHi;
+        try {
+            skipDataSize = segmentOffset > 0 ? driverInstance.getDataVectorSizeAtFromFd(ff, srcFixFd, segmentOffset - 1) : 0;
+            dataHi = driverInstance.getDataVectorSizeAtFromFd(ff, srcFixFd, segmentOffset + rowCount - 1);
+        } catch (CairoException ex) {
+            LOG.error().$("cannot read VARCHAR column data vector size, column data is corrupt [srcFixFd=").$(srcFixFd).I$();
+            throw ex;
+        }
+
+        MemoryCMORImpl srcVarMem = null;
+        MemoryCMORImpl srcFixMem = srcFixMemTL.get();
+        long skipAuxOffset = driverInstance.getAuxVectorSize(segmentOffset);
+        try {
+            if (dataHi > skipDataSize) {
+                srcVarMem = srcVarMemTL.get();
+                srcVarMem.ofOffset(ff, srcVarFd, true, null, skipDataSize, dataHi, memoryTag, CairoConfiguration.O_NONE);
+            }
+            srcFixMem.ofOffset(ff, srcFixFd, true, null, skipAuxOffset, skipAuxOffset + driverInstance.getAuxVectorSize(rowCount), memoryTag, CairoConfiguration.O_NONE);
+
+            final int dstTypeSize = ColumnType.sizeOf(dstColumnType);
+            final long dstByteOffset = segmentOffset * dstTypeSize;
+            Var2FixedConverter<CharSequence> converter = getConverterFromVarToFixed(ColumnType.VARCHAR, dstColumnType);
+            StringSink sink = sinkUtf16TL.get();
+
+            MemoryCMARW dstFixMem = dstFixMemTL.get();
+            try {
+                dstFixMem.of(ff, dstFixFd, true, null, Files.PAGE_SIZE, dstByteOffset + rowCount * dstTypeSize, memoryTag);
+                dstFixMem.jumpTo(dstByteOffset);
+
+                for (long i = segmentOffset; i < segmentOffset + rowCount; i++) {
+                    Utf8Sequence utf8 = VarcharTypeDriver.getSplitValue(srcFixMem, srcVarMem, i, 1);
+                    converter.convert(utf8 != null ? Utf8s.utf8ToUtf16OrView(utf8, sink) : null, dstFixMem);
+                }
+            } finally {
+                dstFixMem.detachFdClose();
+            }
+        } finally {
+            if (srcVarMem != null) {
+                srcVarMem.detachFdClose();
+            }
+            srcFixMem.detachFdClose();
         }
     }
 
@@ -257,7 +671,7 @@ public class ColumnTypeConverter {
         long hi = srcMapAddress + srcColumnTypeSize * rowCount;
         sink.clear();
         for (long addr = srcMapAddress; addr < hi; addr += srcColumnTypeSize) {
-            if (converterInt2String.convert(addr, sink)) {
+            if (converterInt2String.convert(addr, sink, 0, 0)) {
                 StringTypeDriver.appendValue(dstFixMem, dstVarMem, sink);
                 sink.clear();
             } else {
@@ -315,7 +729,7 @@ public class ColumnTypeConverter {
         long hi = srcMapAddress + srcColumnTypeSize * rowCount;
         sink.clear();
         for (long addr = srcMapAddress; addr < hi; addr += srcColumnTypeSize) {
-            if (converterInt2String.convert(addr, sink)) {
+            if (converterInt2String.convert(addr, sink, 0, 0)) {
                 int value = symbolMapWriter.resolveSymbol(sink);
                 dstFixMem.putInt(value);
                 sink.clear();
@@ -379,7 +793,7 @@ public class ColumnTypeConverter {
         long hi = srcMapAddress + srcColumnTypeSize * rowCount;
         sink.clear();
         for (long addr = srcMapAddress; addr < hi; addr += srcColumnTypeSize) {
-            if (converterInt2String.convert(addr, sink)) {
+            if (converterInt2String.convert(addr, sink, 0, 0)) {
                 VarcharTypeDriver.appendValue(dstFixMem, dstVarMem, sink);
                 sink.clear();
             } else {
@@ -456,7 +870,9 @@ public class ColumnTypeConverter {
             ColumnConversionOffsetSink columnSizesSink
     ) {
         columnSizesSink.setSrcOffsets(skipRows * Integer.BYTES, -1);
-        long symbolMapAddress = TableUtils.mapAppendColumnBuffer(ff, srcFixFd, skipRows * Integer.BYTES, rowCount * Integer.BYTES, false, memoryTag);
+        final long skipBytes = skipRows * Integer.BYTES;
+        final long mapBytes = rowCount * Integer.BYTES;
+        long symbolMapAddress = TableUtils.mapAppendColumnBuffer(ff, srcFixFd, skipBytes, mapBytes, false, memoryTag);
 
         try {
             switch (ColumnType.tagOf(dstColumnType)) {
@@ -554,6 +970,7 @@ public class ColumnTypeConverter {
             Var2FixedConverter<CharSequence> converter
     ) {
         MemoryCMARW dstFixMem = dstFixMemTL.get();
+        StringSink sink = sinkUtf16TL.get();
         int dstTypeSize = ColumnType.sizeOf(dstColumnType);
 
         try {
@@ -561,7 +978,12 @@ public class ColumnTypeConverter {
             dstFixMem.jumpTo(0);
             for (long i = rowLo; i < rowHi; i++) {
                 Utf8Sequence utf8 = VarcharTypeDriver.getSplitValue(srcFixMem, srcVarMem, i, 1);
-                converter.convert(utf8 != null ? utf8.asAsciiCharSequence() : null, dstFixMem);
+                // utf8ToUtf16OrView gives a zero-alloc view on the ASCII fast path and
+                // falls back to decoding into sink for non-ASCII values. The previous
+                // unconditional asAsciiCharSequence() exposed raw bytes as chars,
+                // corrupting non-ASCII (UTF-8 'e-acute' 0xC3 0xA9 became two Latin-1
+                // chars instead of U+00E9).
+                converter.convert(utf8 != null ? Utf8s.utf8ToUtf16OrView(utf8, sink) : null, dstFixMem);
             }
             assert dstFixMem.getAppendOffset() == (rowHi - rowLo) * dstTypeSize;
             columnSizesSink.setDestSizes(dstFixMem.getAppendOffset(), -1);
@@ -594,11 +1016,9 @@ public class ColumnTypeConverter {
 
             for (long i = rowLo; i < rowHi; i++) {
                 Utf8Sequence utf8 = VarcharTypeDriver.getSplitValue(srcFixMem, srcVarMem, i, 1);
-
-                if (utf8 != null) {
-                    sink.clear();
-                    sink.put(utf8);
-                    StringTypeDriver.appendValue(dstFixMem, dstVarMem, sink);
+                CharSequence value = utf8 != null ? Utf8s.utf8ToUtf16OrView(utf8, sink) : null;
+                if (value != null) {
+                    StringTypeDriver.appendValue(dstFixMem, dstVarMem, value);
                 } else {
                     StringTypeDriver.INSTANCE.appendNull(dstFixMem, dstVarMem);
                 }
@@ -628,16 +1048,8 @@ public class ColumnTypeConverter {
             dstFixMem.jumpTo(0);
             for (long i = rowLo; i < rowHi; i++) {
                 Utf8Sequence utf8 = VarcharTypeDriver.getSplitValue(srcFixMem, srcVarMem, i, 1);
-
-                if (utf8 != null) {
-                    sink.clear();
-                    sink.put(utf8);
-                    int symbol = symbolMapWriterLite.resolveSymbol(sink);
-                    dstFixMem.putInt(symbol);
-                } else {
-                    int symbol = symbolMapWriterLite.resolveSymbol(null);
-                    dstFixMem.putInt(symbol);
-                }
+                CharSequence value = utf8 != null ? Utf8s.utf8ToUtf16OrView(utf8, sink) : null;
+                dstFixMem.putInt(symbolMapWriterLite.resolveSymbol(value));
             }
             columnSizesSink.setDestSizes(dstFixMem.getAppendOffset(), -1);
         } finally {
@@ -898,7 +1310,25 @@ public class ColumnTypeConverter {
         }
     }
 
-    private static Fixed2VarConverter getFixedToVarConverter(int srcColumnType, int dstColumnType) {
+    /**
+     * Returns a per-source-type {@link Fixed2VarConverter} that reads a single fixed-size
+     * value from a raw native address and appends its text representation to the given
+     * sink, returning {@code true} when a value was written and {@code false} for a null
+     * sentinel.
+     * <p>
+     * Callers should resolve the converter once per column and reuse it in a tight
+     * per-row loop so that the type dispatch is paid once rather than once per row.
+     * <p>
+     * For DECIMAL source types the caller must pass {@code arg1 = precision},
+     * {@code arg2 = scale} (extracted once per column from the column type via
+     * {@link ColumnType#getDecimalPrecision} / {@link ColumnType#getDecimalScale}).
+     * Non-decimal converters ignore the trailing arguments; callers can pass {@code 0, 0}.
+     *
+     * @param srcColumnType source ColumnType (any fixed-size type including DECIMAL widths)
+     * @param dstColumnType destination ColumnType (STRING, VARCHAR, or SYMBOL); used only
+     *                      for diagnostics when the source type is unsupported
+     */
+    public static Fixed2VarConverter getFixedToVarConverter(int srcColumnType, int dstColumnType) {
         return switch (ColumnType.tagOf(srcColumnType)) {
             case ColumnType.INT -> converterFromInt2String;
             case ColumnType.UUID -> converterFromUuid2String;
@@ -912,6 +1342,12 @@ public class ColumnTypeConverter {
             case ColumnType.DATE -> MillisTimestampDriver.INSTANCE.getConverterTimestamp2Str();
             case ColumnType.TIMESTAMP -> ColumnType.getTimestampDriver(srcColumnType).getConverterTimestamp2Str();
             case ColumnType.BOOLEAN -> converterFromBoolean2String;
+            case ColumnType.DECIMAL8 -> converterFromDecimal82String;
+            case ColumnType.DECIMAL16 -> converterFromDecimal162String;
+            case ColumnType.DECIMAL32 -> converterFromDecimal322String;
+            case ColumnType.DECIMAL64 -> converterFromDecimal642String;
+            case ColumnType.DECIMAL128 -> converterFromDecimal1282String;
+            case ColumnType.DECIMAL256 -> converterFromDecimal2562String;
             default -> throw unsupportedConversion(srcColumnType, dstColumnType);
         };
     }
@@ -1014,19 +1450,19 @@ public class ColumnTypeConverter {
         mem.putLong(Numbers.LONG_NULL);
     }
 
-    private static boolean stringFromBoolean(long srcAddr, CharSink<?> sink) {
+    private static boolean stringFromBoolean(long srcAddr, CharSink<?> sink, int unused1, int unused2) {
         byte value = Unsafe.getByte(srcAddr);
         sink.put(value != 0);
         return true;
     }
 
-    private static boolean stringFromByte(long srcAddr, CharSink<?> sink) {
+    private static boolean stringFromByte(long srcAddr, CharSink<?> sink, int unused1, int unused2) {
         byte value = Unsafe.getByte(srcAddr);
         sink.put(value);
         return true;
     }
 
-    private static boolean stringFromChar(long srcAddr, CharSink<?> sink) {
+    private static boolean stringFromChar(long srcAddr, CharSink<?> sink, int unused1, int unused2) {
         char value = Unsafe.getChar(srcAddr);
         if (value != 0) {
             sink.put(value);
@@ -1035,7 +1471,65 @@ public class ColumnTypeConverter {
         return false;
     }
 
-    private static boolean stringFromDouble(long srcAddr, CharSink<?> sink) {
+    private static boolean stringFromDecimal128(long srcAddr, CharSink<?> sink, int precision, int scale) {
+        long hi = Unsafe.getLong(srcAddr);
+        long lo = Unsafe.getLong(srcAddr + Long.BYTES);
+        if (Decimal128.isNull(hi, lo)) {
+            return false;
+        }
+        Decimals.appendNonNull(hi, lo, precision, scale, sink);
+        return true;
+    }
+
+    private static boolean stringFromDecimal16(long srcAddr, CharSink<?> sink, int precision, int scale) {
+        short value = Unsafe.getShort(srcAddr);
+        if (value == Decimals.DECIMAL16_NULL) {
+            return false;
+        }
+        Decimals.appendNonNull(value, precision, scale, sink);
+        return true;
+    }
+
+    private static boolean stringFromDecimal256(long srcAddr, CharSink<?> sink, int precision, int scale) {
+        long hh = Unsafe.getLong(srcAddr);
+        long hl = Unsafe.getLong(srcAddr + 8L);
+        long lh = Unsafe.getLong(srcAddr + 16L);
+        long ll = Unsafe.getLong(srcAddr + 24L);
+        if (Decimal256.isNull(hh, hl, lh, ll)) {
+            return false;
+        }
+        Decimals.appendNonNull(hh, hl, lh, ll, precision, scale, sink);
+        return true;
+    }
+
+    private static boolean stringFromDecimal32(long srcAddr, CharSink<?> sink, int precision, int scale) {
+        int value = Unsafe.getInt(srcAddr);
+        if (value == Decimals.DECIMAL32_NULL) {
+            return false;
+        }
+        Decimals.appendNonNull(value, precision, scale, sink);
+        return true;
+    }
+
+    private static boolean stringFromDecimal64(long srcAddr, CharSink<?> sink, int precision, int scale) {
+        long value = Unsafe.getLong(srcAddr);
+        if (value == Decimals.DECIMAL64_NULL) {
+            return false;
+        }
+        Decimals.appendNonNull(value, precision, scale, sink);
+        return true;
+    }
+
+    private static boolean stringFromDecimal8(long srcAddr, CharSink<?> sink, int precision, int scale) {
+        byte value = Unsafe.getByte(srcAddr);
+        if (value == Decimals.DECIMAL8_NULL) {
+            return false;
+        }
+        Decimals.appendNonNull(value, precision, scale, sink);
+        return true;
+    }
+
+    private static boolean stringFromDouble(long srcAddr, CharSink<?> sink, int unused1, int unused2) {
         double value = Unsafe.getDouble(srcAddr);
         if (!Numbers.isNull(value)) {
             sink.put(value);
@@ -1044,7 +1538,7 @@ public class ColumnTypeConverter {
         return false;
     }
 
-    private static boolean stringFromFloat(long srcAddr, CharSink<?> sink) {
+    private static boolean stringFromFloat(long srcAddr, CharSink<?> sink, int unused1, int unused2) {
         float value = Unsafe.getFloat(srcAddr);
         if (!Numbers.isNull(value)) {
             sink.put(value);
@@ -1053,7 +1547,7 @@ public class ColumnTypeConverter {
         return false;
     }
 
-    private static boolean stringFromIPv4(long srcAddr, CharSink<?> sink) {
+    private static boolean stringFromIPv4(long srcAddr, CharSink<?> sink, int unused1, int unused2) {
         int value = Unsafe.getInt(srcAddr);
         if (value != Numbers.IPv4_NULL) {
             Numbers.intToIPv4Sink(sink, value);
@@ -1062,7 +1556,7 @@ public class ColumnTypeConverter {
         return false;
     }
 
-    private static boolean stringFromInt(long srcAddr, CharSink<?> sink) {
+    private static boolean stringFromInt(long srcAddr, CharSink<?> sink, int unused1, int unused2) {
         int value = Unsafe.getInt(srcAddr);
         if (value != Numbers.INT_NULL) {
             sink.put(value);
@@ -1071,7 +1565,7 @@ public class ColumnTypeConverter {
         return false;
     }
 
-    private static boolean stringFromLong(long srcAddr, CharSink<?> sink) {
+    private static boolean stringFromLong(long srcAddr, CharSink<?> sink, int unused1, int unused2) {
         long value = Unsafe.getLong(srcAddr);
         if (value != Numbers.LONG_NULL) {
             sink.put(value);
@@ -1080,13 +1574,13 @@ public class ColumnTypeConverter {
         return false;
     }
 
-    private static boolean stringFromShort(long srcAddr, CharSink<?> sink) {
+    private static boolean stringFromShort(long srcAddr, CharSink<?> sink, int unused1, int unused2) {
         short value = Unsafe.getShort(srcAddr);
         sink.put(value);
         return true;
     }
 
-    private static boolean stringFromUuid(long srcAddr, CharSink<?> sink) {
+    private static boolean stringFromUuid(long srcAddr, CharSink<?> sink, int unused1, int unused2) {
         long lo = Unsafe.getLong(srcAddr);
         long hi = Unsafe.getLong(srcAddr + 8L);
         if (lo != Numbers.LONG_NULL || hi != Numbers.LONG_NULL) {
@@ -1094,6 +1588,63 @@ public class ColumnTypeConverter {
             return true;
         }
         return false;
+    }
+
+    private static boolean convertDecimalToBinaryFloat(
+            long skipRows,
+            long rowCount,
+            long srcFixFd,
+            int srcColumnType,
+            long dstFixFd,
+            int dstColumnType,
+            FilesFacade ff,
+            ColumnConversionOffsetSink columnSizesSink
+    ) {
+        final long srcColumnTypeSize = ColumnType.sizeOf(srcColumnType);
+        final long skipBytes = skipRows * srcColumnTypeSize;
+        final long mapBytes = rowCount * srcColumnTypeSize;
+        final boolean isDstDouble = dstColumnType == ColumnType.DOUBLE;
+        final long dstMapBytes = rowCount * (isDstDouble ? Double.BYTES : Float.BYTES);
+        long srcMapAddress = 0;
+
+        final MemoryCMARW dstFixMem = dstFixMemTL.get();
+        final StringSink sink = sinkUtf16TL.get();
+        try {
+            final DecimalColumnTypeConverter.Loader loader = DecimalColumnTypeConverter.getLoader(srcColumnType);
+            if (loader == null) {
+                return false;
+            }
+            srcMapAddress = TableUtils.mapAppendColumnBuffer(ff, srcFixFd, skipBytes, mapBytes, false, memoryTag);
+            columnSizesSink.setSrcOffsets(skipBytes, -1);
+
+            if (!ff.truncate(dstFixFd, dstMapBytes)) {
+                throw CairoException.critical(ff.errno()).put("Cannot allocate fd: ").put(dstFixFd).put(", size: ").put(dstMapBytes);
+            }
+
+            columnSizesSink.setDestSizes(dstMapBytes, -1);
+            dstFixMem.of(ff, dstFixFd, true, null, Files.PAGE_SIZE, dstMapBytes, memoryTag);
+            dstFixMem.jumpTo(0);
+
+            final int scale = ColumnType.getDecimalScale(srcColumnType);
+            final int precision = ColumnType.getDecimalPrecision(srcColumnType);
+            final Decimal256 decimal = Misc.getThreadLocalDecimal256();
+            final long hi = srcMapAddress + srcColumnTypeSize * rowCount;
+            for (long addr = srcMapAddress; addr < hi; addr += srcColumnTypeSize) {
+                loader.load(decimal, addr);
+                if (isDstDouble) {
+                    dstFixMem.putDouble(decimal.isNull() ? Double.NaN : DecimalUtil.toDouble(sink, decimal, scale, precision));
+                } else {
+                    dstFixMem.putFloat(decimal.isNull() ? Float.NaN : DecimalUtil.toFloat(sink, decimal, scale, precision));
+                }
+            }
+        } finally {
+            sink.clear();
+            if (srcMapAddress != 0) {
+                TableUtils.mapAppendColumnBufferRelease(ff, srcMapAddress, skipBytes, mapBytes, memoryTag);
+            }
+            dstFixMem.detachFdClose();
+        }
+        return true;
     }
 
     private static boolean convertDecimalToString(
@@ -1253,6 +1804,7 @@ public class ColumnTypeConverter {
             ColumnConversionOffsetSink columnSizesSink
     ) {
         MemoryCMARW dstFixMem = dstFixMemTL.get();
+        StringSink sink = sinkUtf16TL.get();
         int dstTypeSize = ColumnType.sizeOf(dstColumnType);
         int scale = ColumnType.getDecimalScale(dstColumnType);
         int precision = ColumnType.getDecimalPrecision(dstColumnType);
@@ -1264,7 +1816,11 @@ public class ColumnTypeConverter {
 
             for (long i = rowLo; i < rowHi; i++) {
                 Utf8Sequence utf8 = VarcharTypeDriver.getSplitValue(srcFixMem, srcVarMem, i, 1);
-                CharSequence str = utf8 != null ? utf8.asAsciiCharSequence() : null;
+                // utf8ToUtf16OrView gives a zero-alloc view on the ASCII fast path and
+                // decodes into sink for non-ASCII. Matches the sibling
+                // convertFromVarcharToFixed path; asAsciiCharSequence would corrupt
+                // non-ASCII digits like Arabic-Indic numerals.
+                CharSequence str = utf8 != null ? Utf8s.utf8ToUtf16OrView(utf8, sink) : null;
                 strToDecimal(str, decimal, precision, scale, dstFixMem, dstColumnType);
             }
             columnSizesSink.setDestSizes(dstFixMem.getAppendOffset(), -1);
@@ -1294,9 +1850,20 @@ public class ColumnTypeConverter {
                 .put(" to ").put(ColumnType.nameOf(dstColumnType));
     }
 
+    /**
+     * Reads a single fixed-size value from {@code fixedAddr} and appends its text representation
+     * to {@code sink}. Returns {@code true} when a value was written, {@code false} for a null
+     * sentinel.
+     * <p>
+     * The two trailing int arguments are converter-specific. Decimal converters consume them as
+     * {@code arg1 = precision}, {@code arg2 = scale}; non-decimal converters ignore them and
+     * callers should pass {@code 0, 0}. Keeping the converter stateless (rather than baking
+     * precision/scale into a per-column instance) preserves the global static-singleton design:
+     * one shared instance per source type, no per-column allocation.
+     */
     @FunctionalInterface
     public interface Fixed2VarConverter {
-        boolean convert(long fixedAddr, CharSink<?> stringSink);
+        boolean convert(long fixedAddr, CharSink<?> sink, int arg1, int arg2);
     }
 
     @FunctionalInterface

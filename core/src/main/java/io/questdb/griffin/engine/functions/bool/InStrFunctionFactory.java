@@ -41,6 +41,7 @@ import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 
@@ -61,20 +62,10 @@ public class InStrFunctionFactory implements FunctionFactory {
     ) throws SqlException {
         final int n = args.size();
         if (n == 1) {
+            Misc.freeObjList(args);
             return BooleanConstant.FALSE;
         }
 
-        // try to append cast to STR for first argument
-        args.setQuick(
-                0,
-                CaseCommon.getCastFunction(
-                        args.getQuick(0),
-                        argPositions.getQuick(0),
-                        ColumnType.STRING,
-                        configuration,
-                        sqlExecutionContext
-                )
-        );
         boolean allConst = true;
         for (int i = 1; i < n; i++) {
             Function func = args.getQuick(i);
@@ -101,13 +92,31 @@ public class InStrFunctionFactory implements FunctionFactory {
             }
         }
 
+        // try to append cast to STR for first argument, after the checks above: the cast can replace
+        // the argument with a constant and close it
+        args.setQuick(
+                0,
+                CaseCommon.getCastFunction(
+                        args.getQuick(0),
+                        argPositions.getQuick(0),
+                        ColumnType.STRING,
+                        configuration,
+                        sqlExecutionContext
+                )
+        );
+
         if (allConst) {
             final CharSequenceHashSet set = new CharSequenceHashSet();
             parseToString(args, argPositions, set);
 
             final Function arg = args.getQuick(0);
             if (arg.isConstant()) {
-                return BooleanConstant.of(set.contains(arg.getStrA(null)));
+                final boolean isContained = set.contains(arg.getStrA(null));
+                Misc.freeObjList(args);
+                return BooleanConstant.of(isContained);
+            }
+            for (int i = 1; i < n; i++) {
+                Misc.free(args.getQuick(i));
             }
             return new ConstFunc(arg, set);
         }
@@ -134,7 +143,8 @@ public class InStrFunctionFactory implements FunctionFactory {
                     set.add(Chars.toString(func.getStrA(null)));
                     break;
                 case ColumnType.CHAR:
-                    set.add(String.valueOf(func.getChar(null)));
+                    char c = func.getChar(null);
+                    set.add(c != 0 ? String.valueOf(c) : null);
                     break;
                 default:
                     throw SqlException.position(argPositions.getQuick(i)).put("cannot compare STRING with type ").put(ColumnType.nameOf(func.getType()));

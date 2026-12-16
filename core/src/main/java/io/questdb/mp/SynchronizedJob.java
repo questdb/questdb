@@ -24,31 +24,45 @@
 
 package io.questdb.mp;
 
+import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.NotNull;
 
 public abstract class SynchronizedJob implements Job {
     private static final long LOCKED_OFFSET = Unsafe.getFieldOffset(SynchronizedJob.class, "locked");
 
-    @SuppressWarnings({"unused", "FieldCanBeLocal"})
+    @SuppressWarnings("FieldCanBeLocal")
     private volatile int locked = 0;
 
     @Override
-    public boolean run(int workerId, @NotNull RunStatus runStatus) {
-        if (Unsafe.cas(this, LOCKED_OFFSET, 0, 1)) {
+    public boolean run(@NotNull WorkerContext workerContext) {
+        if (tryAcquireRunLock()) {
             try {
                 return runSerially();
             } finally {
-                locked = 0;
+                releaseRunLock();
             }
         }
         return false;
     }
 
-    @Override
-    public boolean run(int workerId) {
-        return run(workerId, Job.RUNNING_STATUS);
+    protected final void acquireRunLock() {
+        while (!tryAcquireRunLock()) {
+            Os.pause();
+        }
+    }
+
+    protected final void releaseRunLock() {
+        locked = 0;
     }
 
     protected abstract boolean runSerially();
+
+    private boolean tryAcquireRunLock() {
+        // Read first, then attempt CAS: the CAS takes exclusive ownership of the
+        // locked's cache line, whether or not it succeeds. So without the read, every
+        // failed lock attempt would steal the cache line from the owner thread, as
+        // well as from any previous thread that failed to acquire it.
+        return locked == 0 && Unsafe.cas(this, LOCKED_OFFSET, 0, 1);
+    }
 }

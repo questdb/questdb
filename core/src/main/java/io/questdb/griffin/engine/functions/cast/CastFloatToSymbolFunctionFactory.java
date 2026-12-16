@@ -31,23 +31,37 @@ import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.SymbolConstant;
-import io.questdb.std.*;
+import io.questdb.std.IntList;
+import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 import io.questdb.std.str.StringSink;
 
 public class CastFloatToSymbolFunctionFactory implements FunctionFactory {
+
     @Override
     public String getSignature() {
         return "cast(Fk)";
     }
 
     @Override
-    public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
+    public Function newInstance(
+            int position,
+            @Transient ObjList<Function> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            SqlExecutionContext sqlExecutionContext
+    ) {
         final Function arg = args.getQuick(0);
         if (arg.isConstant()) {
             final StringSink sink = Misc.getThreadLocalSink();
             sink.put(arg.getFloat(null));
-            return SymbolConstant.newInstance(sink);
+            final Function result = SymbolConstant.newInstance(sink);
+            Misc.freeObjList(args);
+            return result;
         }
+        Misc.free(args.getQuick(1));
         return new Func(arg);
     }
 
@@ -63,34 +77,13 @@ public class CastFloatToSymbolFunctionFactory implements FunctionFactory {
             if (Numbers.isNull(value)) {
                 return SymbolTable.VALUE_IS_NULL;
             }
-            final int key = Float.floatToIntBits(value);
-            return getInt0(key);
+            return getInt0(Float.floatToIntBits(value));
         }
 
         @Override
-        public CharSequence getSymbol(Record rec) {
-            final float value = arg.getFloat(rec);
-            if (Numbers.isNull(value)) {
-                return null;
-            }
-
-            final int key = Float.floatToIntBits(value);
-            final int keyIndex = symbolTableShortcut.keyIndex(key);
-            if (keyIndex < 0) {
-                return symbols.getQuick(symbolTableShortcut.valueAt(keyIndex));
-            }
-
-            symbolTableShortcut.putAt(keyIndex, key, next++);
-            sink.clear();
-            sink.put(value);
-            final String str = Chars.toString(sink);
-            symbols.add(Chars.toString(sink));
-            return str;
-        }
-
-        @Override
-        protected AbstractCastToSymbolFunction newFunc() {
-            return new Func(arg);
+        protected void symbolOf(int value, StringSink sink) {
+            // The value is the raw bits, so render the float they encode.
+            sink.put(Float.intBitsToFloat(value));
         }
     }
 }

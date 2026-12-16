@@ -24,6 +24,7 @@
 
 package io.questdb.cairo.sql;
 
+import io.questdb.cairo.idx.IndexReader;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntHashSet;
 
@@ -33,6 +34,10 @@ import io.questdb.std.IntHashSet;
  * For Parquet partitions, it's a deserialized in-memory native format.
  */
 public interface PageFrameMemory {
+    /**
+     * Longs per column in {@link #getColumnTopRows()}.
+     */
+    int COLUMN_TOP_ROWS_STRIDE = 3;
 
     /**
      * Populates remaining columns (those not in filterColumnIndexes) for filtered rows.
@@ -70,6 +75,18 @@ public interface PageFrameMemory {
     int getColumnOffset();
 
     /**
+     * Returns the column-top rows of each column of this frame, or {@code null} when the frame
+     * has none (e.g. native frames): {@link #COLUMN_TOP_ROWS_STRIDE} longs per column, the
+     * address and count of its runs ({@code RowGroupBuffers.getChunkTopRowsPtr}) and the frame
+     * row of their buffer row 0. Used by {@link PageFrameMemoryRecord} to surface NULL for
+     * column-top rows during a lazy fixed-&gt;var conversion, where the decoded source value is an
+     * in-band 0 indistinguishable from a real 0.
+     */
+    default DirectLongList getColumnTopRows() {
+        return null;
+    }
+
+    /**
      * Returns frame format: {@link PartitionFormat#NATIVE} or {@link PartitionFormat#PARQUET}.
      */
     byte getFrameFormat();
@@ -98,12 +115,52 @@ public interface PageFrameMemory {
     DirectLongList getPageSizes();
 
     /**
+     * Returns the pool that owns this frame memory's parquet decode buffers, or
+     * {@code null} when the memory is not owned by a {@link PageFrameMemoryPool}.
+     * A {@link PageFrameMemoryRecord} stamps this on bind so that
+     * {@link PageFrameMemoryPool#navigateTo(int, PageFrameMemoryRecord)} can tell
+     * "still bound to this pool's live buffers" from "bound to another (possibly
+     * freed) pool's buffers" and rebind only when necessary.
+     */
+    PageFrameMemoryPool getPool();
+
+    /**
+     * Returns the exact number of rows this frame holds once materialized, including
+     * zero. Every loop over the frame's column buffers must bound itself by this value.
+     * <p>
+     * It equals the declared span ({@link PageFrame#getRowCountHi()}) when the frame's
+     * count is exact ({@link PageFrame#isExactRowCount()}); otherwise it is whatever the
+     * decoder actually produced, which is only known after decode.
+     */
+    long getRowCount();
+
+    /**
      * Returns row ID offset used to compute real row IDs.
      */
     long getRowIdOffset();
 
     /**
+     * Returns the source-row resolver for the current decoded frame.
+     */
+    default IndexReader.SourceRowResolver getSourceRowResolver() {
+        return IndexReader.SourceRowResolver.NONE;
+    }
+
+    /**
+     * Returns the source column type tag for a type-cast column, or -1 if
+     * the column does not require a type cast. Used by
+     * {@link PageFrameMemoryRecord} to perform lazy fixed→var conversion.
+     */
+    int getSourceColumnType(int columnIndex);
+
+    /**
      * Returns true if any column has a column top (zero address).
      */
     boolean hasColumnTops();
+
+    /**
+     * Returns true if any column requires a lazy type cast (e.g. fixed→varchar
+     * conversion for parquet partitions with ALTER COLUMN TYPE).
+     */
+    boolean hasColumnTypeCasts();
 }

@@ -56,22 +56,27 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
     private final ObjList<CharSequence> columnNames = new ObjList<>();
     private long batchO3MaxLag = -1;
     private long batchSize = -1;
+    private int dedupMode = TableUtils.DEDUP_MODE_UPSERT;
     private int defaultSymbolCapacity;
+    private long expiryCleanupIntervalMicros;
+    private String expiryPredicate;
     private boolean ignoreIfExists = false;
     private ExpressionNode likeTableNameExpr;
     private int maxUncommittedRows;
     private long o3MaxLag = -1;
     private ExpressionNode partitionByExpr;
-    private Sinkable ttlToSinkOverride;
     // transient field, unoptimized AS SELECT model, used in toSink()
     private IQueryModel selectModel;
     private CharSequence selectText;
     private int selectTextPosition;
+    private int tableFormat = TableUtils.TABLE_FORMAT_NATIVE;
+    private int tableFormatPosition;
     private int tableKind = TableUtils.TABLE_KIND_REGULAR_TABLE;
     private ExpressionNode tableNameExpr;
     private ExpressionNode timestampExpr;
     private int ttlHoursOrMonths;
     private int ttlPosition;
+    private Sinkable ttlToSinkOverride;
     private CharSequence volumeAlias;
     private int volumePosition;
     private boolean walEnabled;
@@ -93,7 +98,7 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
     ) throws SqlException {
         boolean autoIncludeTs = compiler.getEngine().getConfiguration().isPostingIndexAutoIncludeTimestamp();
         if (selectText != null) {
-            return new CreateTableOperationImpl(
+            CreateTableOperationImpl op = new CreateTableOperationImpl(
                     Chars.toString(sqlText),
                     Chars.toString(tableNameExpr.token),
                     tableNameExpr.position,
@@ -108,6 +113,10 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
                     volumePosition,
                     ttlHoursOrMonths,
                     ttlPosition,
+                    expiryPredicate,
+                    expiryCleanupIntervalMicros,
+                    tableFormat,
+                    dedupMode,
                     walEnabled,
                     defaultSymbolCapacity,
                     maxUncommittedRows,
@@ -118,14 +127,17 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
                     tableKind,
                     autoIncludeTs
             );
+            return op;
         }
 
         if (likeTableNameExpr != null) {
-            TableToken likeTableNameToken = compiler.getEngine().getTableTokenIfExists(likeTableNameExpr.token);
+            // LIKE copies the schema of the table, so a table the principal may not see fails exactly
+            // like a missing one
+            final TableToken likeTableNameToken = sqlExecutionContext.getVisibleTableTokenIfExists(likeTableNameExpr.token);
             if (likeTableNameToken == null) {
                 throw SqlException.tableDoesNotExist(likeTableNameExpr.position, likeTableNameExpr.token);
             }
-            return new CreateTableOperationImpl(
+            final CreateTableOperationImpl op = new CreateTableOperationImpl(
                     Chars.toString(sqlText),
                     Chars.toString(tableNameExpr.token),
                     tableNameExpr.position,
@@ -137,9 +149,10 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
                     likeTableNameExpr.position,
                     ignoreIfExists
             );
+            return op;
         }
 
-        return new CreateTableOperationImpl(
+        CreateTableOperationImpl op = new CreateTableOperationImpl(
                 Chars.toString(sqlText),
                 Chars.toString(tableNameExpr.token),
                 tableNameExpr.position,
@@ -155,9 +168,14 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
                 maxUncommittedRows,
                 ttlHoursOrMonths,
                 ttlPosition,
+                expiryPredicate,
+                expiryCleanupIntervalMicros,
+                tableFormat,
+                dedupMode,
                 walEnabled,
                 autoIncludeTs
         );
+        return op;
     }
 
     @Override
@@ -167,6 +185,9 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
         columnModels.clear();
         batchO3MaxLag = -1;
         batchSize = -1;
+        dedupMode = TableUtils.DEDUP_MODE_UPSERT;
+        tableFormat = TableUtils.TABLE_FORMAT_NATIVE;
+        tableFormatPosition = 0;
         defaultSymbolCapacity = 0;
         ignoreIfExists = false;
         likeTableNameExpr = null;
@@ -183,6 +204,8 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
         volumePosition = 0;
         ttlHoursOrMonths = 0;
         ttlPosition = 0;
+        expiryPredicate = null;
+        expiryCleanupIntervalMicros = 0;
         walEnabled = false;
         tableKind = TableUtils.TABLE_KIND_REGULAR_TABLE;
     }
@@ -214,6 +237,14 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
 
     public CharSequence getSelectText() {
         return selectText;
+    }
+
+    public int getTableFormat() {
+        return tableFormat;
+    }
+
+    public int getTableFormatPosition() {
+        return tableFormatPosition;
     }
 
     @Override
@@ -250,6 +281,24 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
         return walEnabled;
     }
 
+    // Prints the column definitions, as CREATE TABLE and the column list of CREATE MATERIALIZED VIEW write them.
+    void columnsToSink(CharSink<?> sink) {
+        for (int i = 0, n = columnNames.size(); i < n; i++) {
+            if (i > 0) {
+                sink.putAscii(", ");
+            }
+            final CharSequence columnName = columnNames.getQuick(i);
+            final CreateTableColumnModel model = columnModels.get(columnName);
+            sink.put(columnName);
+            sink.putAscii(' ');
+            sink.put(ColumnType.nameOf(model.getColumnType()));
+            if (ColumnType.isSymbol(model.getColumnType())) {
+                symbolClauseToSink(sink, model);
+            }
+            parquetClauseToSink(sink, model);
+        }
+    }
+
     void ttlToSink(CharSink<?> sink) {
         if (ttlToSinkOverride != null) {
             ttlToSinkOverride.toSink(sink);
@@ -264,6 +313,10 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
 
     public void setBatchSize(long batchSize) {
         this.batchSize = batchSize;
+    }
+
+    public void setDedupMode(int dedupMode) {
+        this.dedupMode = dedupMode;
     }
 
     public void setDefaultSymbolCapacity(int defaultSymbolCapacity) {
@@ -290,10 +343,6 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
         this.partitionByExpr = partitionByExpr;
     }
 
-    public void setTtlToSinkOverride(Sinkable ttlToSinkOverride) {
-        this.ttlToSinkOverride = ttlToSinkOverride;
-    }
-
     @Override
     public void setSelectModel(IQueryModel selectModel) {
         this.selectModel = selectModel;
@@ -302,6 +351,14 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
     public void setSelectText(CharSequence selectText, int selectTextPosition) {
         this.selectText = selectText;
         this.selectTextPosition = selectTextPosition;
+    }
+
+    public void setTableFormat(int tableFormat) {
+        this.tableFormat = tableFormat;
+    }
+
+    public void setTableFormatPosition(int tableFormatPosition) {
+        this.tableFormatPosition = tableFormatPosition;
     }
 
     public void setTableNameExpr(ExpressionNode expr) {
@@ -318,6 +375,18 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
 
     public void setTtlPosition(int ttlPosition) {
         this.ttlPosition = ttlPosition;
+    }
+
+    public void setExpiryPredicate(String expiryPredicate) {
+        this.expiryPredicate = expiryPredicate;
+    }
+
+    public void setExpiryCleanupIntervalMicros(long expiryCleanupIntervalMicros) {
+        this.expiryCleanupIntervalMicros = expiryCleanupIntervalMicros;
+    }
+
+    public void setTtlToSinkOverride(Sinkable ttlToSinkOverride) {
+        this.ttlToSinkOverride = ttlToSinkOverride;
     }
 
     public void setVolumeAlias(CharSequence volumeAlias, int volumePosition) {
@@ -378,21 +447,7 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
                 sink.putAscii("like ");
                 sink.put(likeTableNameExpr.token);
             } else {
-                int count = columnNames.size();
-                for (int i = 0; i < count; i++) {
-                    if (i > 0) {
-                        sink.putAscii(", ");
-                    }
-                    CharSequence columnName = columnNames.getQuick(i);
-                    CreateTableColumnModel model = columnModels.get(columnName);
-                    sink.put(columnName);
-                    sink.putAscii(' ');
-                    sink.put(ColumnType.nameOf(model.getColumnType()));
-                    if (ColumnType.isSymbol(model.getColumnType())) {
-                        symbolClauseToSink(sink, model);
-                    }
-                    parquetClauseToSink(sink, model);
-                }
+                columnsToSink(sink);
             }
             sink.putAscii(')');
         }
@@ -404,6 +459,7 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
         if (partitionByExpr != null) {
             sink.putAscii(" partition by ").put(partitionByExpr.token);
             ttlToSink(sink);
+            ShowCreateTableRecordCursorFactory.tableFormatToSink(tableFormat, sink);
             if (walEnabled) {
                 sink.putAscii(" wal");
             }
@@ -411,6 +467,10 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
         if (volumeAlias != null) {
             sink.putAscii(" in volume '").put(volumeAlias).putAscii('\'');
         }
+    }
+
+    private static boolean hasCastGroup(int columnType) {
+        return ColumnType.tagOf(columnType) < castGroups.size();
     }
 
     private static boolean isIPv4Cast(int from, int to) {
@@ -466,6 +526,13 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
     static boolean isCompatibleCast(int from, int to) {
         if (from == to || isIPv4Cast(from, to)) {
             return true;
+        }
+        if (!hasCastGroup(from) || !hasCastGroup(to)) {
+            // The group table stops at VARCHAR, so the decimal, array and NULL tags have no entry,
+            // and no single group could express a decimal's precision and scale or an array's
+            // dimensionality. Defer to isConvertibleFrom, the rule INSERT ... SELECT applies before it
+            // runs the same record copier.
+            return ColumnType.isConvertibleFrom(from, to);
         }
         return castGroups.getQuick(ColumnType.tagOf(from)) == castGroups.getQuick(ColumnType.tagOf(to));
     }

@@ -27,10 +27,13 @@ package io.questdb.test.cutlass.text;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableReader;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.security.AllowAllSecurityContext;
@@ -42,7 +45,6 @@ import io.questdb.cutlass.text.TextConfiguration;
 import io.questdb.cutlass.text.TextException;
 import io.questdb.cutlass.text.TextLoadWarning;
 import io.questdb.cutlass.text.TextLoader;
-import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
@@ -52,10 +54,13 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.DateLocale;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8String;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.AllocateFailingFacade;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.cairo.TestFilesFacade;
 import io.questdb.test.cairo.TestTableReaderRecordCursor;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.After;
@@ -64,21 +69,34 @@ import org.junit.Assert;
 import org.junit.Ignore;
 import org.junit.Test;
 
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.questdb.std.datetime.DateLocaleFactory.EN_LOCALE;
 
 public class TextLoaderTest extends AbstractCairoTest {
 
+    // the middle timestamp is 2262-01-01T00:00:00.000000000Z, one nanosecond above CommonUtils.MAX_TIMESTAMP
+    private static final String NANO_TS_BEYOND_CEILING_CSV = """
+            v,ts
+            1,0
+            2,9214646400000000000
+            3,1
+            """;
     private static final ByteArrayTransformer NOOP_TRANSFORMER = (_) -> {
     };
     private static final String PATH_SEP_REGEX = Os.isWindows() ?
             String.format("[%c%c]", Files.SEPARATOR, Files.SEPARATOR) : String.valueOf(Files.SEPARATOR);
     private static final Utf8String TEST_TABLE_NAME = new Utf8String("test");
     private static final Utf8String TEST_TS_COL_NAME = new Utf8String("ts");
+    private static final DateTimeFormatter TIMESTAMP_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'").withZone(ZoneOffset.UTC);
     private static final JsonLexer jsonLexer = new JsonLexer(1024, 1024);
 
     private final String sqlStringTypeName = ColumnType.nameOf(ColumnType.typeOf("STRING"));
@@ -1237,6 +1255,332 @@ public class TextLoaderTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testImportBadFieldSkipAllPartitioned() throws Exception {
+        // a bad non-timestamp field must abort the import into a partitioned table as well
+        assertNoLeak(textLoader -> {
+            execute("CREATE TABLE test (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            String csv = """
+                    v,ts
+                    1,1970-01-01T00:00:00.000000Z
+                    x,1970-01-01T00:00:01.000000Z
+                    3,1970-01-01T00:00:02.000000Z
+                    """;
+            configureLoaderDefaults(textLoader, Atomicity.SKIP_ALL, false, PartitionBy.DAY);
+            textLoader.setForceHeaders(true);
+            try {
+                playText0(textLoader, csv, 1024, NOOP_TRANSFORMER);
+                Assert.fail("import must abort on a bad field");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "bad syntax [line=1, col=0]");
+            }
+            assertQuery("test")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("v\tts\n");
+        });
+    }
+
+    @Test
+    public void testImportBadTimestampSkipAllPartitioned() throws Exception {
+        // an unparseable designated timestamp must abort the import into a partitioned table
+        assertNoLeak(textLoader -> {
+            execute("CREATE TABLE test (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            String csv = """
+                    v,ts
+                    1,1970-01-01T00:00:00.000000Z
+                    2,1970-01-01T00:00:01.000000Z
+                    3,not-a-timestamp
+                    """;
+            configureLoaderDefaults(textLoader, Atomicity.SKIP_ALL, false, PartitionBy.DAY);
+            textLoader.setForceHeaders(true);
+            try {
+                // analyse the structure on the first two rows only, so that the bad
+                // timestamp reaches the writer instead of the type detector
+                playText0(textLoader, csv, csv.indexOf("3,not-a-timestamp"), NOOP_TRANSFORMER);
+                Assert.fail("import must abort on an unparseable designated timestamp");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "bad syntax [line=2, col=1]");
+            }
+            assertQuery("test")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("v\tts\n");
+        });
+    }
+
+    @Test
+    public void testImportFailedTimestampPageSkipAll() throws Exception {
+        // The designated timestamp of a row cannot be written: its column file needs a new page and the disk is full.
+        // SKIP_ALL rolls the import back, and the rollback must not take the failed row for a row in progress: the
+        // import fails with the error of the row, not with a distressed writer, and the committed rows stay.
+        setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, Files.PAGE_SIZE);
+        final AllocateFailingFacade ff = new AllocateFailingFacade("test", "ts.d");
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE test (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO test SELECT x::TIMESTAMP, x FROM long_sequence(3)");
+            // the rows from v = 4 fill the first page of ts.d, and the last row needs the second page
+            final long rowsPerPage = Files.PAGE_SIZE / Long.BYTES;
+            final StringBuilder csv = new StringBuilder("ts,v\n");
+            for (long v = 4; v <= rowsPerPage + 1; v++) {
+                csv.append(timestampOf(v)).append(',').append(v).append('\n');
+            }
+            try (TextLoader textLoader = new TextLoader(engine)) {
+                configureLoaderDefaults(textLoader, Atomicity.SKIP_ALL, false, PartitionBy.DAY);
+                textLoader.setForceHeaders(true);
+                // no commit before the failed row
+                textLoader.setMaxUncommittedRows((int) rowsPerPage * 2);
+                ff.isArmed.set(true);
+                try {
+                    playText0(textLoader, csv.toString(), csv.length(), NOOP_TRANSFORMER);
+                    Assert.fail();
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "No space left");
+                }
+                Assert.assertFalse(ff.isArmed.get());
+            }
+            final String committed = "ts\tv\n"
+                    + timestampOf(1) + "\t1\n"
+                    + timestampOf(2) + "\t2\n"
+                    + timestampOf(3) + "\t3\n";
+            assertQuery("test")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns(committed);
+            execute("INSERT INTO test VALUES (4::TIMESTAMP, 4)");
+            assertQuery("test")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns(committed + timestampOf(4) + "\t4\n");
+        });
+    }
+
+    @Test
+    public void testImportIntoMatViewFailsAtBatchCommitAfterRefreshLimitRemoved() throws Exception {
+        // Every maxUncommittedRows rows an import commits through the writer it took when the backfill gate let it in.
+        // Once ALTER MATERIALIZED VIEW ... SET REFRESH LIMIT 0 has applied, the first of these commits is refused with
+        // the gate's message, and the refusal fails the import in every atomicity mode: no row lands and the view
+        // gains no WAL transaction. Once the limit is back, the same rows go through.
+        for (int atomicity : new int[]{Atomicity.SKIP_COL, Atomicity.SKIP_ROW, Atomicity.SKIP_ALL}) {
+            assertNoLeak(textLoader -> {
+                createBackfillableMatView();
+                final TableToken viewToken = engine.verifyTableName("test");
+                configureLoaderDefaults(textLoader, (byte) ',', atomicity, false);
+                textLoader.setForceHeaders(true);
+                textLoader.setMaxUncommittedRows(2);
+                // the structure analysis of the first chunk takes the writer through the gate
+                parseChunk(textLoader, "ts,cnt\n1970-01-01T00:01:40.000000Z,1\n");
+                execute("ALTER MATERIALIZED VIEW test SET REFRESH LIMIT 0 HOUR");
+                drainWalAndMatViewQueues();
+                final long txnBeforeBatchCommit = engine.getTableSequencerAPI().lastTxn(viewToken);
+                try {
+                    // frozen-zone rows; the first completes the import's first batch
+                    parseChunk(textLoader, """
+                            1970-01-01T00:01:41.000000Z,2
+                            1970-01-01T00:01:42.000000Z,3
+                            1970-01-01T00:01:43.000000Z,4
+                            """);
+                    Assert.fail("the import's batch commit must be refused once the view has no REFRESH LIMIT");
+                } catch (CairoException e) {
+                    TestUtils.assertEquals("cannot modify materialized view [view=test]", e.getFlyweightMessage());
+                }
+                textLoader.clear();
+                drainWalAndMatViewQueues();
+                Assert.assertEquals(txnBeforeBatchCommit, engine.getTableSequencerAPI().lastTxn(viewToken));
+                assertQuery("SELECT count() FROM test").noLeakCheck().noRandomAccess().expectSize().returns("count\n1\n");
+
+                execute("ALTER MATERIALIZED VIEW test SET REFRESH LIMIT 1 HOUR");
+                drainWalAndMatViewQueues();
+                configureLoaderDefaults(textLoader, (byte) ',', atomicity, false);
+                textLoader.setForceHeaders(true);
+                textLoader.setMaxUncommittedRows(2);
+                playText0(
+                        textLoader,
+                        """
+                                ts,cnt
+                                1970-01-01T00:01:40.000000Z,1
+                                1970-01-01T00:01:41.000000Z,2
+                                1970-01-01T00:01:42.000000Z,3
+                                1970-01-01T00:01:43.000000Z,4
+                                """,
+                        1024,
+                        NOOP_TRANSFORMER
+                );
+                textLoader.clear();
+                drainWalAndMatViewQueues();
+                assertQuery("SELECT count() FROM test").noLeakCheck().noRandomAccess().expectSize().returns("count\n5\n");
+
+                execute("DROP MATERIALIZED VIEW test");
+                execute("DROP TABLE base_price");
+                drainWalAndMatViewQueues();
+            });
+        }
+    }
+
+    @Test
+    public void testImportIntoMatViewFailsAtRejectedBatchInLaterChunk() throws Exception {
+        // A thousand frozen-zone rows with a managed-zone row in place of the 550th, imported 100 rows per batch and
+        // delivered a byte at a time after the first 1KB. The import commits five batches, then fails with the
+        // frozen-zone check's message when row 600 completes the sixth, and parses no row after it. The view keeps the
+        // five batches, one WAL transaction each.
+        node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 10); // wal_transactions() reports row counts
+        assertNoLeak(textLoader -> {
+            createBackfillableMatView();
+            final long txnBeforeImport = engine.getTableSequencerAPI().lastTxn(engine.verifyTableName("test"));
+            final StringBuilder csv = new StringBuilder("ts,cnt\n");
+            final StringBuilder expectedRows = new StringBuilder("ts\tcnt\n");
+            final StringBuilder expectedTxns = new StringBuilder("minTimestamp\tmaxTimestamp\trowCount\n");
+            for (int row = 1; row <= 1_000; row++) {
+                // row N at N milliseconds
+                final String timestamp = String.format("1970-01-01T00:00:%02d.%03d000Z", row / 1_000, row % 1_000);
+                if (row == 550) {
+                    csv.append("1970-01-01T01:30:00.000000Z,7\n");
+                } else {
+                    csv.append(timestamp).append(',').append(row).append('\n');
+                }
+                if (row <= 500) {
+                    expectedRows.append(timestamp).append('\t').append(row).append('\n');
+                }
+            }
+            expectedRows.append("1970-01-01T02:00:00.000000Z\t1\n");
+            for (int batch = 0; batch < 5; batch++) {
+                expectedTxns.append(String.format("1970-01-01T00:00:00.%03d000Z\t1970-01-01T00:00:00.%03d000Z\t100\n", batch * 100 + 1, batch * 100 + 100));
+            }
+            configureLoaderDefaults(textLoader, (byte) ',', Atomicity.SKIP_COL, false);
+            textLoader.setForceHeaders(true);
+            textLoader.setMaxUncommittedRows(100);
+            try {
+                playText0(textLoader, csv.toString(), 1024, NOOP_TRANSFORMER);
+                Assert.fail("the import must fail at the rejected batch");
+            } catch (CairoException e) {
+                TestUtils.assertEquals(
+                        "backfill row falls in or past the managed zone of materialized view [view=test, " +
+                                "maxRowTs=1970-01-01T01:30:00.000000Z, " +
+                                "rowBucket=[1970-01-01T01:00:00.000000Z, 1970-01-01T02:00:00.000000Z), " +
+                                "boundaryBucketFloor=1970-01-01T01:00:00.000000Z]; " +
+                                "backfill bucket end must be at-or-before the boundary bucket floor",
+                        e.getFlyweightMessage()
+                );
+            }
+            Assert.assertEquals(600, textLoader.getParsedLineCount());
+            textLoader.clear();
+            drainWalAndMatViewQueues();
+            assertQuery("test")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns(expectedRows);
+            assertQuery("SELECT minTimestamp, maxTimestamp, rowCount FROM wal_transactions('test') WHERE sequencerTxn > " + txnBeforeImport)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns(expectedTxns);
+        });
+    }
+
+    @Test
+    public void testImportIntoMatViewRejectedAfterRefreshLimitRemoved() throws Exception {
+        // An import keeps the writer it took when the backfill gate let it in. Once ALTER MATERIALIZED VIEW ... SET
+        // REFRESH LIMIT 0 has applied, the import's commit is refused with the gate's message and its row does not
+        // land; once the limit is back, the same import goes through.
+        assertNoLeak(textLoader -> {
+            createBackfillableMatView();
+            final String csv = "ts,cnt\n1970-01-01T00:01:40.000000Z,99\n";
+            configureLoaderDefaults(textLoader, (byte) ',', Atomicity.SKIP_ROW, false);
+            textLoader.setForceHeaders(true);
+            parseChunk(textLoader, csv);
+            execute("ALTER MATERIALIZED VIEW test SET REFRESH LIMIT 0 HOUR");
+            drainWalAndMatViewQueues();
+            try {
+                textLoader.wrapUp();
+                Assert.fail("the import's commit must be refused once the view has no REFRESH LIMIT");
+            } catch (CairoException e) {
+                TestUtils.assertEquals("cannot modify materialized view [view=test]", e.getFlyweightMessage());
+            }
+            textLoader.clear();
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT count() FROM test").noLeakCheck().noRandomAccess().expectSize().returns("count\n1\n");
+
+            execute("ALTER MATERIALIZED VIEW test SET REFRESH LIMIT 1 HOUR");
+            drainWalAndMatViewQueues();
+            configureLoaderDefaults(textLoader, (byte) ',', Atomicity.SKIP_ROW, false);
+            textLoader.setForceHeaders(true);
+            playText0(textLoader, csv, 1024, NOOP_TRANSFORMER);
+            textLoader.clear();
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT count() FROM test").noLeakCheck().noRandomAccess().expectSize().returns("count\n2\n");
+        });
+    }
+
+    @Test
+    public void testImportIntoWalTableFailsAtBatchCommitAfterDrop() throws Exception {
+        // A WAL table dropped under a running import: the import's next batch commit fails with the sequencer's error,
+        // and the failure ends the import in every atomicity mode, instead of passing for a row error and leaving every
+        // later row to a distressed writer. A table created again under the name takes the same rows.
+        for (int atomicity : new int[]{Atomicity.SKIP_COL, Atomicity.SKIP_ROW, Atomicity.SKIP_ALL}) {
+            assertNoLeak(textLoader -> {
+                execute("CREATE TABLE test (ts TIMESTAMP, cnt LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final TableToken droppedToken = engine.verifyTableName("test");
+                configureLoaderDefaults(textLoader, (byte) ',', atomicity, false);
+                textLoader.setForceHeaders(true);
+                textLoader.setMaxUncommittedRows(2);
+                parseChunk(textLoader, "ts,cnt\n1970-01-01T00:01:40.000000Z,1\n");
+                execute("DROP TABLE test");
+                try {
+                    // the first row of the chunk completes the import's first batch
+                    parseChunk(textLoader, """
+                            1970-01-01T00:01:41.000000Z,2
+                            1970-01-01T00:01:42.000000Z,3
+                            1970-01-01T00:01:43.000000Z,4
+                            """);
+                    Assert.fail("the import's batch commit must fail once its table is dropped");
+                } catch (CairoException e) {
+                    TestUtils.assertEquals(
+                            "table is dropped [dirName=" + droppedToken.getDirName() + ", tableName=test]",
+                            e.getFlyweightMessage()
+                    );
+                }
+                textLoader.clear();
+                drainWalQueue();
+
+                execute("CREATE TABLE test (ts TIMESTAMP, cnt LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                configureLoaderDefaults(textLoader, (byte) ',', atomicity, false);
+                textLoader.setForceHeaders(true);
+                textLoader.setMaxUncommittedRows(2);
+                playText0(
+                        textLoader,
+                        """
+                                ts,cnt
+                                1970-01-01T00:01:40.000000Z,1
+                                1970-01-01T00:01:41.000000Z,2
+                                1970-01-01T00:01:42.000000Z,3
+                                1970-01-01T00:01:43.000000Z,4
+                                """,
+                        1024,
+                        NOOP_TRANSFORMER
+                );
+                textLoader.clear();
+                drainWalQueue();
+                assertQuery("test")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                ts\tcnt
+                                1970-01-01T00:01:40.000000Z\t1
+                                1970-01-01T00:01:41.000000Z\t2
+                                1970-01-01T00:01:42.000000Z\t3
+                                1970-01-01T00:01:43.000000Z\t4
+                                """);
+                execute("DROP TABLE test");
+                drainWalQueue();
+            });
+        }
+    }
+
+    @Test
     public void testImportNullForAllTypesWithDesignatedColumnWhenTableExists() throws Exception {
         assertNoLeak(
                 engine,
@@ -1482,6 +1826,64 @@ public class TextLoaderTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testImportPartitionSwitchFailureKeepsCommittedRows() throws Exception {
+        // The first row of 1970-01-02 cannot create the directory of its partition, which distresses the writer.
+        // SKIP_ROW skips the row and appends the next one with the writer, and the commit at the end of the import
+        // fails. The rows committed to 1970-01-01 must stay as they are.
+        final AtomicBoolean isArmed = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public int mkdirs(Path path, int mode) {
+                if (Utf8s.containsAscii(path, Files.SEPARATOR + "test~") && Utf8s.containsAscii(path, "1970-01-02") && isArmed.compareAndSet(true, false)) {
+                    return -1;
+                }
+                return super.mkdirs(path, mode);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE test (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO test SELECT x::TIMESTAMP, x FROM long_sequence(3)");
+            final String csv = """
+                    ts,v
+                    1970-01-01T00:00:00.000004Z,4
+                    1970-01-02T00:00:00.000001Z,21
+                    1970-01-02T00:00:00.000002Z,22
+                    """;
+            try (TextLoader textLoader = new TextLoader(engine)) {
+                configureLoaderDefaults(textLoader, Atomicity.SKIP_ROW, false, PartitionBy.DAY);
+                textLoader.setForceHeaders(true);
+                isArmed.set(true);
+                try {
+                    playText0(textLoader, csv, 1024, NOOP_TRANSFORMER);
+                    Assert.fail();
+                } catch (CairoError e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "Table 'test' is distressed");
+                }
+                Assert.assertFalse(isArmed.get());
+            }
+            final String committed = "ts\tv\n"
+                    + timestampOf(1) + "\t1\n"
+                    + timestampOf(2) + "\t2\n"
+                    + timestampOf(3) + "\t3\n";
+            assertQuery("test")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns(committed);
+
+            // the next writer appends to both days
+            execute("INSERT INTO test VALUES (4::TIMESTAMP, 4), ('1970-01-02T00:00:00.000003Z', 23)");
+            assertQuery("test")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns(committed
+                            + timestampOf(4) + "\t4\n"
+                            + "1970-01-02T00:00:00.000003Z\t23\n");
+        });
+    }
+
+    @Test
     public void testImportSettingO3MaxLagAndMaxUncommittedRows1() throws Exception {
         importWithO3MaxLagAndMaxUncommittedRowsTableNotExists(
                 240_000_000, // 4 minutes, precision is micro
@@ -1694,6 +2096,93 @@ public class TextLoaderTest extends AbstractCairoTest {
                     }
             );
         }
+    }
+
+    @Test
+    public void testImportTimestampNSBeyondCeilingSkipAll() throws Exception {
+        assertNoLeak(textLoader -> {
+            execute("CREATE TABLE test (v LONG, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            configureLoaderDefaults(textLoader, Atomicity.SKIP_ALL, false, PartitionBy.DAY);
+            textLoader.setForceHeaders(true);
+            try {
+                playText0(textLoader, NANO_TS_BEYOND_CEILING_CSV, 1024, NOOP_TRANSFORMER);
+                Assert.fail("import must abort on an out-of-bounds designated timestamp");
+            } catch (CairoException e) {
+                TestUtils.assertContains(
+                        e.getFlyweightMessage(),
+                        "designated timestamp_ns before 1970-01-01 and beyond 2261-12-31 23:59:59.999999999 is not allowed"
+                );
+            }
+            // abort rolls back the valid neighbours as well
+            assertQuery("test")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("v\tts\n");
+        });
+    }
+
+    @Test
+    public void testImportTimestampNSBeyondCeilingSkipCol() throws Exception {
+        assertImportTimestampNSBeyondCeilingSkipsRow(Atomicity.SKIP_COL);
+    }
+
+    @Test
+    public void testImportTimestampNSBeyondCeilingSkipRow() throws Exception {
+        assertImportTimestampNSBeyondCeilingSkipsRow(Atomicity.SKIP_ROW);
+    }
+
+    @Test
+    public void testImportTimestampBeforeEpochSkipAllNewTable() throws Exception {
+        // the import creates the table: the abort must leave it empty
+        assertNoLeak(textLoader -> {
+            String csv = """
+                    v,ts
+                    1,1970-01-01T00:00:00.000000Z
+                    2,1969-12-31T23:59:59.000000Z
+                    3,1970-01-01T00:00:01.000000Z
+                    """;
+            configureLoaderDefaults(textLoader, Atomicity.SKIP_ALL, false, PartitionBy.DAY);
+            textLoader.setForceHeaders(true);
+            try {
+                playText0(textLoader, csv, 1024, NOOP_TRANSFORMER);
+                Assert.fail("import must abort on an out-of-bounds designated timestamp");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "designated timestamp before 1970-01-01 is not allowed");
+            }
+            assertQuery("test")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("v\tts\n");
+        });
+    }
+
+    @Test
+    public void testImportTimestampBeyondYear9999SkipAllNonPartitioned() throws Exception {
+        assertNoLeak(textLoader -> {
+            execute("CREATE TABLE test (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY NONE");
+            // the middle value is 10000-01-01T00:00:00.000000Z, one microsecond above the ceiling
+            String csv = """
+                    v,ts
+                    1,0
+                    2,253402300800000000
+                    3,1
+                    """;
+            configureLoaderDefaults(textLoader, Atomicity.SKIP_ALL, false, PartitionBy.NONE);
+            textLoader.setForceHeaders(true);
+            try {
+                playText0(textLoader, csv, 1024, NOOP_TRANSFORMER);
+                Assert.fail("import must abort on an out-of-bounds designated timestamp");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "designated timestamp beyond 9999-12-31 is not allowed");
+            }
+            assertQuery("test")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("v\tts\n");
+        });
     }
 
     @Test
@@ -2064,6 +2553,86 @@ public class TextLoaderTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNoTimestampFailedEmptyRow() throws Exception {
+        // A non-partitioned import into a table without a designated timestamp: a row of empty fields only, after a row
+        // that is not committed yet. append() writes the NULL of x, and the NULL of s needs the next page of s.d, which
+        // cannot be allocated. append() throws and the import fails; the rollback of the writer, which holds the row
+        // in progress, distresses it. The committed rows stay, and the next INSERT lands with a new writer.
+        setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, Files.PAGE_SIZE);
+        final AllocateFailingFacade ff = new AllocateFailingFacade("test", "s.d");
+        assertMemoryLeak(ff, () -> {
+            // 'abcdef' takes 16 bytes of s.d: the committed rows and the first row of the import end its first page
+            final long n = Files.PAGE_SIZE / 16 - 1;
+            execute("CREATE TABLE test (x LONG, s STRING)");
+            execute("INSERT INTO test SELECT x, 'abcdef' FROM long_sequence(" + n + ")");
+            final String csv = "s,x\nabcdef," + (n + 1) + "\n,\n";
+            try (TextLoader textLoader = new TextLoader(engine)) {
+                configureLoaderDefaults(textLoader, (byte) ',', Atomicity.SKIP_ROW);
+                textLoader.setForceHeaders(true);
+                ff.isArmed.set(true);
+                try {
+                    playText0(textLoader, csv, 1024, NOOP_TRANSFORMER);
+                    Assert.fail();
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "No space left");
+                }
+                Assert.assertFalse(ff.isArmed.get());
+            }
+            assertQuery("SELECT count(), sum(x) FROM test")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("count\tsum\n" + n + '\t' + n * (n + 1) / 2 + '\n');
+            execute("INSERT INTO test VALUES (" + (n + 2) + ", 'abcdef'), (" + (n + 3) + ", NULL)");
+            assertQuery("SELECT x, s FROM test WHERE x >= " + (n - 1) + " OR x IS NULL")
+                    .noLeakCheck()
+                    .returns("x\ts\n" + (n - 1) + "\tabcdef\n" + n + "\tabcdef\n" + (n + 2) + "\tabcdef\n" + (n + 3) + "\t\n");
+        });
+    }
+
+    @Test
+    public void testNoTimestampFailedStringRowSkipRow() throws Exception {
+        // A non-partitioned import into a table without a designated timestamp: the STRING value of a row, its first
+        // field, crosses the end of the page of s.d, which cannot be allocated. The row marks no column; SKIP_ROW
+        // cancels it, and the rows after it land as they are.
+        setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, Files.PAGE_SIZE);
+        final AllocateFailingFacade ff = new AllocateFailingFacade("test", "s.d");
+        assertMemoryLeak(ff, () -> {
+            // 'abcdef' takes 16 bytes of s.d: the committed rows and the first row of the import end s.d 32 bytes
+            // before the end of its first page, and the value of 30 chars takes 64
+            final long n = Files.PAGE_SIZE / 16 - 3;
+            execute("CREATE TABLE test (x LONG, s STRING)");
+            execute("INSERT INTO test SELECT x, 'abcdef' FROM long_sequence(" + n + ")");
+            final String csv = "s,x\n"
+                    + "abcdef," + (n + 1) + '\n'
+                    + "z".repeat(30) + ',' + (n + 2) + '\n'
+                    + "next," + (n + 3) + '\n'
+                    + ',' + (n + 4) + '\n';
+            try (TextLoader textLoader = new TextLoader(engine)) {
+                configureLoaderDefaults(textLoader, (byte) ',', Atomicity.SKIP_ROW);
+                textLoader.setForceHeaders(true);
+                ff.isArmed.set(true);
+                playText0(textLoader, csv, 1024, NOOP_TRANSFORMER);
+                Assert.assertFalse(ff.isArmed.get());
+                Assert.assertEquals(3, textLoader.getWrittenLineCount());
+            }
+            assertQuery("SELECT x, s FROM test WHERE x >= " + (n - 1) + " OR x IS NULL")
+                    .noLeakCheck()
+                    .returns("x\ts\n"
+                            + (n - 1) + "\tabcdef\n"
+                            + n + "\tabcdef\n"
+                            + (n + 1) + "\tabcdef\n"
+                            + (n + 3) + "\tnext\n"
+                            + (n + 4) + "\t\n");
+            assertQuery("SELECT count(), sum(x) FROM test")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("count\tsum\n" + (n + 3) + '\t' + (n * (n + 1) / 2 + n + 1 + n + 3 + n + 4) + '\n');
+        });
+    }
+
+    @Test
     public void testNonTabularText() throws Exception {
         assertNoLeak(textLoader -> {
             String text = """
@@ -2393,6 +2962,37 @@ public class TextLoaderTest extends AbstractCairoTest {
                     12,
                     12
             );
+        });
+    }
+
+    @Test
+    public void testOverwriteBackfillableMatViewRejected() throws Exception {
+        assertNoLeak(textLoader -> {
+            execute("CREATE TABLE base_price (ts TIMESTAMP, val INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base_price VALUES ('1970-01-01T02:00:00.000000Z', 1)");
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW test AS (SELECT ts, count() cnt FROM base_price SAMPLE BY 1h)");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW test SET REFRESH LIMIT 1 HOUR");
+            drainWalAndMatViewQueues();
+            Assert.assertTrue(engine.isBackfillableMatView(engine.verifyTableName("test")));
+
+            configureLoaderDefaults(textLoader, (byte) ',', Atomicity.SKIP_ROW, true);
+            textLoader.setForceHeaders(true);
+            try {
+                playText0(
+                        textLoader,
+                        "ts,cnt\n1970-01-01T00:01:40.000000Z,99\n",
+                        1024,
+                        NOOP_TRANSFORMER
+                );
+                Assert.fail("overwrite import must reject materialized views");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "cannot modify materialized view [view=test]");
+            }
+
+            Assert.assertTrue(engine.verifyTableName("test").isMatView());
+            assertQuery("SELECT count() FROM test").noRandomAccess().expectSize().returns("count\n1\n");
         });
     }
 
@@ -3425,6 +4025,33 @@ public class TextLoaderTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWriteToExistingTableAuthorizesInsertBeforeMatchingColumns() throws Exception {
+        assertNoLeak(textLoader -> {
+            // The text has more columns than the table. Matching them would fail with an error that names the
+            // table's column count, so a principal who may not insert must be refused before the match.
+            final SecurityContext insertDenied = new AllowAllSecurityContext() {
+                @Override
+                public void authorizeInsert(TableToken tableToken) {
+                    throw CairoException.authorization().put("insert denied");
+                }
+
+                @Override
+                protected SecurityContext newPrincipalContext(CharSequence principal) {
+                    return this;
+                }
+            };
+            execute("create table test(a int, b int)");
+            configureLoaderDefaults(textLoader);
+            try {
+                playText0(textLoader, "1,2,3\n4,5,6\n", 1024, NOOP_TRANSFORMER, insertDenied);
+                Assert.fail();
+            } catch (CairoException e) {
+                TestUtils.assertEquals("insert denied", e.getFlyweightMessage());
+            }
+        });
+    }
+
+    @Test
     public void testWriteToExistingTableBadDateColumn() throws Exception {
         assertNoLeak(textLoader -> {
             String expected = """
@@ -3684,6 +4311,821 @@ public class TextLoaderTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testExistingTableTimestampResolutionAfterDropColumn() throws Exception {
+        assertNoLeak(textLoader -> {
+            // 1. Mat view (sym, ts, cnt) + DROP COLUMN sym -> headerless CSV + case-mismatched TS,cnt + ADD COLUMN extra
+            execute("CREATE TABLE base1 (sym SYMBOL, ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base1 VALUES ('a', '1970-01-01T02:00:00.000000Z', 1)");
+            execute("CREATE MATERIALIZED VIEW mv1 WITH BASE base1 REFRESH IMMEDIATE AS (SELECT sym, ts, count() AS cnt FROM base1 SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW mv1 SET REFRESH LIMIT 1 HOUR");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW mv1 DROP COLUMN sym");
+            drainWalAndMatViewQueues();
+
+            importCsv(textLoader, "mv1", null, null, Atomicity.SKIP_COL, false, (byte) ',', """
+                    1970-01-01T00:01:40.000000Z,10
+                    1970-01-01T00:01:41.000000Z,20
+                    """);
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT ts, cnt FROM mv1")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tcnt
+                            1970-01-01T00:01:40.000000Z\t10
+                            1970-01-01T00:01:41.000000Z\t20
+                            1970-01-01T02:00:00.000000Z\t1
+                            """);
+
+            // Consecutive import with case-mismatched header TS,cnt
+            importCsv(textLoader, "mv1", null, null, Atomicity.SKIP_COL, false, (byte) ',', """
+                    TS,cnt
+                    1970-01-01T00:02:40.000000Z,30
+                    1970-01-01T00:02:41.000000Z,31
+                    """);
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT ts, cnt FROM mv1")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tcnt
+                            1970-01-01T00:01:40.000000Z\t10
+                            1970-01-01T00:01:41.000000Z\t20
+                            1970-01-01T00:02:40.000000Z\t30
+                            1970-01-01T00:02:41.000000Z\t31
+                            1970-01-01T02:00:00.000000Z\t1
+                            """);
+
+            // ADD COLUMN after DROP COLUMN (column at higher sparse slot), headerless + case-mismatched
+            execute("ALTER MATERIALIZED VIEW mv1 ADD COLUMN extra DOUBLE");
+            drainWalAndMatViewQueues();
+            importCsv(textLoader, "mv1", null, null, Atomicity.SKIP_COL, false, (byte) ',', """
+                    1970-01-01T00:03:00.000000Z,40,1.5
+                    """);
+            importCsv(textLoader, "mv1", null, null, Atomicity.SKIP_COL, false, (byte) ',', """
+                    EXTRA,TS,CNT
+                    2.5,1970-01-01T00:03:01.000000Z,41
+                    """);
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT ts, cnt, extra FROM mv1")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tcnt\textra
+                            1970-01-01T00:01:40.000000Z\t10\tnull
+                            1970-01-01T00:01:41.000000Z\t20\tnull
+                            1970-01-01T00:02:40.000000Z\t30\tnull
+                            1970-01-01T00:02:41.000000Z\t31\tnull
+                            1970-01-01T00:03:00.000000Z\t40\t1.5
+                            1970-01-01T00:03:01.000000Z\t41\t2.5
+                            1970-01-01T02:00:00.000000Z\t1\tnull
+                            """);
+
+            // 2. Mat view (a, ts, ts2) + DROP COLUMN a: second TIMESTAMP at old sparse slot + backfill fence check
+            execute("CREATE TABLE base2 (a INT, ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base2 VALUES (1, '1970-01-01T02:00:00.000000Z', '1970-01-01T02:00:00.000000Z')");
+            execute("CREATE MATERIALIZED VIEW mv2 WITH BASE base2 REFRESH IMMEDIATE AS (SELECT a, ts, max(ts2) AS ts2 FROM base2 SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW mv2 SET REFRESH LIMIT 1 HOUR");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW mv2 DROP COLUMN a");
+            drainWalAndMatViewQueues();
+
+            // Frozen ts with managed ts2 commits exact (ts, ts2)
+            importCsv(textLoader, "mv2", null, null, Atomicity.SKIP_COL, false, (byte) ',', """
+                    1970-01-01T00:01:40.000000Z,1970-01-01T01:30:00.000000Z
+                    1970-01-01T00:01:41.000000Z,1970-01-01T01:31:00.000000Z
+                    """);
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT ts, ts2 FROM mv2")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tts2
+                            1970-01-01T00:01:40.000000Z\t1970-01-01T01:30:00.000000Z
+                            1970-01-01T00:01:41.000000Z\t1970-01-01T01:31:00.000000Z
+                            1970-01-01T02:00:00.000000Z\t1970-01-01T02:00:00.000000Z
+                            """);
+
+            // Managed ts with frozen ts2 must be refused by MatViewBackfillValidator
+            try {
+                importCsv(textLoader, "mv2", null, null, Atomicity.SKIP_COL, false, (byte) ',', """
+                        1970-01-01T01:30:00.000000Z,1970-01-01T00:01:40.000000Z
+                        """);
+                Assert.fail("managed-zone ts must be refused");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "backfill row falls in or past the managed zone of materialized view [view=mv2");
+            }
+            drainWalAndMatViewQueues();
+            // Follow-up frozen upload still succeeds
+            importCsv(textLoader, "mv2", null, null, Atomicity.SKIP_COL, false, (byte) ',', """
+                    1970-01-01T00:01:42.000000Z,1970-01-01T01:32:00.000000Z
+                    """);
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT ts, ts2 FROM mv2")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tts2
+                            1970-01-01T00:01:40.000000Z\t1970-01-01T01:30:00.000000Z
+                            1970-01-01T00:01:41.000000Z\t1970-01-01T01:31:00.000000Z
+                            1970-01-01T00:01:42.000000Z\t1970-01-01T01:32:00.000000Z
+                            1970-01-01T02:00:00.000000Z\t1970-01-01T02:00:00.000000Z
+                            """);
+
+            // 3. Dropping 2 columns before ts (sparse index 2 >= dense column count 1)
+            execute("CREATE TABLE base4 (a INT, b INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base4 VALUES (1, 2, '1970-01-01T02:00:00.000000Z')");
+            execute("CREATE MATERIALIZED VIEW mv4 WITH BASE base4 REFRESH IMMEDIATE AS (SELECT a, max(b) AS b, ts FROM base4 SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW mv4 SET REFRESH LIMIT 1 HOUR");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW mv4 DROP COLUMN a");
+            execute("ALTER MATERIALIZED VIEW mv4 DROP COLUMN b");
+            drainWalAndMatViewQueues();
+
+            importCsv(textLoader, "mv4", null, null, Atomicity.SKIP_COL, false, (byte) ',', """
+                    1970-01-01T00:01:40.000000Z
+                    1970-01-01T00:01:41.000000Z
+                    """);
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT ts FROM mv4")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts
+                            1970-01-01T00:01:40.000000Z
+                            1970-01-01T00:01:41.000000Z
+                            1970-01-01T02:00:00.000000Z
+                            """);
+
+            // 4. Reordered case-mismatched header cnt,TS without DROP COLUMN
+            execute("CREATE TABLE base10 (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base10 VALUES ('1970-01-01T02:00:00.000000Z', 1)");
+            execute("CREATE MATERIALIZED VIEW mv10 WITH BASE base10 REFRESH IMMEDIATE AS (SELECT ts, count() AS cnt FROM base10 SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW mv10 SET REFRESH LIMIT 1 HOUR");
+            drainWalAndMatViewQueues();
+
+            importCsv(textLoader, "mv10", null, null, Atomicity.SKIP_COL, false, (byte) ',', """
+                    cnt,TS
+                    10,1970-01-01T00:01:40.000000Z
+                    20,1970-01-01T00:01:41.000000Z
+                    """);
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT ts, cnt FROM mv10")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tcnt
+                            1970-01-01T00:01:40.000000Z\t10
+                            1970-01-01T00:01:41.000000Z\t20
+                            1970-01-01T02:00:00.000000Z\t1
+                            """);
+
+            // 5. Mat view with TIMESTAMP_NS after DROP COLUMN before ts
+            execute("CREATE TABLE base_ns (a INT, ts TIMESTAMP_NS, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base_ns VALUES (1, '1970-01-01T02:00:00.000000000Z', 1)");
+            execute("CREATE MATERIALIZED VIEW mv_ns WITH BASE base_ns REFRESH IMMEDIATE AS (SELECT a, ts, count() AS cnt FROM base_ns SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW mv_ns SET REFRESH LIMIT 1 HOUR");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW mv_ns DROP COLUMN a");
+            drainWalAndMatViewQueues();
+
+            importCsv(textLoader, "mv_ns", null, null, Atomicity.SKIP_COL, false, (byte) ',', """
+                    1970-01-01T00:01:40.123456789Z,10
+                    1970-01-01T00:01:41.987654321Z,20
+                    """);
+            importCsv(textLoader, "mv_ns", null, null, Atomicity.SKIP_COL, false, (byte) ',', """
+                    TS,cnt
+                    1970-01-01T00:01:42.000000005Z,30
+                    """);
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT ts, cnt FROM mv_ns")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tcnt
+                            1970-01-01T00:01:40.123456789Z\t10
+                            1970-01-01T00:01:41.987654321Z\t20
+                            1970-01-01T00:01:42.000000005Z\t30
+                            1970-01-01T02:00:00.000000000Z\t1
+                            """);
+
+            // 6. Regular WAL table (with SYMBOL at sparse slot) and regular non-WAL table after DROP COLUMN before ts
+            execute("CREATE TABLE reg_wal (a INT, ts TIMESTAMP, sym SYMBOL, d DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("ALTER TABLE reg_wal DROP COLUMN a");
+            drainWalQueue();
+            importCsv(textLoader, "reg_wal", null, null, Atomicity.SKIP_COL, false, (byte) ',', """
+                    1970-01-01T00:01:40.000000Z,alpha,1.25
+                    1970-01-01T00:01:41.000000Z,beta,2.5
+                    """);
+            drainWalQueue();
+            assertQuery("SELECT ts, sym, d FROM reg_wal")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tsym\td
+                            1970-01-01T00:01:40.000000Z\talpha\t1.25
+                            1970-01-01T00:01:41.000000Z\tbeta\t2.5
+                            """);
+
+            execute("CREATE TABLE reg_nonwal (a INT, ts TIMESTAMP, cnt LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("ALTER TABLE reg_nonwal DROP COLUMN a");
+            importCsv(textLoader, "reg_nonwal", null, null, Atomicity.SKIP_COL, false, (byte) ',', """
+                    1970-01-01T00:01:40.000000Z,10
+                    1970-01-01T00:01:41.000000Z,20
+                    """);
+            importCsv(textLoader, "reg_nonwal", null, null, Atomicity.SKIP_COL, false, (byte) ',', """
+                    TS,CNT
+                    1970-01-01T00:01:42.000000Z,30
+                    """);
+            assertQuery("SELECT ts, cnt FROM reg_nonwal")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tcnt
+                            1970-01-01T00:01:40.000000Z\t10
+                            1970-01-01T00:01:41.000000Z\t20
+                            1970-01-01T00:01:42.000000Z\t30
+                            """);
+        });
+    }
+
+    @Test
+    public void testExistingTableTimestampResolutionErrorsAndWarnings() throws Exception {
+        assertNoLeak(textLoader -> {
+            // 1. Partial CSV with fewer columns than designatedTimestampIndex + 1
+            execute("CREATE TABLE base5 (sym SYMBOL, ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base5 VALUES ('a', '1970-01-01T02:00:00.000000Z', 1)");
+            execute("CREATE MATERIALIZED VIEW mv5 WITH BASE base5 REFRESH IMMEDIATE AS (SELECT sym, ts, count() AS cnt FROM base5 SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW mv5 SET REFRESH LIMIT 1 HOUR");
+            drainWalAndMatViewQueues();
+
+            try {
+                importCsv(textLoader, "mv5", null, null, Atomicity.SKIP_COL, false, (byte) ',', "foo\nbar\n");
+                Assert.fail("partial CSV missing designated timestamp must fail");
+            } catch (TextException e) {
+                Assert.assertEquals("invalid timestamp column 'ts'", e.getMessage());
+            }
+            // No writer leak: follow-up clean import succeeds
+            importCsv(textLoader, "mv5", null, null, Atomicity.SKIP_COL, false, (byte) ',', """
+                    x,1970-01-01T00:01:40.000000Z,7
+                    """);
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT sym, ts, cnt FROM mv5")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            sym\tts\tcnt
+                            x\t1970-01-01T00:01:40.000000Z\t7
+                            a\t1970-01-01T02:00:00.000000Z\t1
+                            """);
+
+            // 2. Headed CSV omitting ts into (ts, cnt) and into (ts, ts2)
+            execute("CREATE TABLE base6 (ts TIMESTAMP, ts2 TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base6 VALUES ('1970-01-01T02:00:00.000000Z', '1970-01-01T02:00:00.000000Z')");
+            execute("CREATE MATERIALIZED VIEW mv6 WITH BASE base6 REFRESH IMMEDIATE AS (SELECT ts, max(ts2) AS ts2, count() AS cnt FROM base6 SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW mv6 SET REFRESH LIMIT 1 HOUR");
+            drainWalAndMatViewQueues();
+
+            try {
+                importCsv(textLoader, "mv6", null, null, Atomicity.SKIP_COL, false, (byte) ',', """
+                        cnt
+                        42
+                        """);
+                Assert.fail("headed CSV omitting ts (LONG at slot 0) must fail");
+            } catch (TextException e) {
+                Assert.assertEquals("invalid timestamp column 'ts'", e.getMessage());
+            }
+            try {
+                importCsv(textLoader, "mv6", null, null, Atomicity.SKIP_COL, false, (byte) ',', """
+                        ts2
+                        1970-01-01T00:01:40.000000Z
+                        """);
+                Assert.fail("headed CSV omitting ts (TIMESTAMP at slot 0) must fail");
+            } catch (TextException e) {
+                Assert.assertEquals("invalid timestamp column 'ts'", e.getMessage());
+            }
+
+            // 3. Mismatched timestamp=ts2 / timestamp=cnt on existing mat view (ts, ts2, cnt)
+            int warnings = importCsv(textLoader, "mv6", "ts2", null, Atomicity.SKIP_COL, false, (byte) ',', """
+                    ts,ts2,cnt
+                    1970-01-01T00:01:40.000000Z,1970-01-01T01:30:00.000000Z,5
+                    """);
+            Assert.assertEquals(TextLoadWarning.TIMESTAMP_MISMATCH, warnings);
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT ts, ts2, cnt FROM mv6")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tts2\tcnt
+                            1970-01-01T00:01:40.000000Z\t1970-01-01T01:30:00.000000Z\t5
+                            1970-01-01T02:00:00.000000Z\t1970-01-01T02:00:00.000000Z\t1
+                            """);
+
+            // Managed ts with frozen ts2 and timestamp=ts2 must still be refused by MatViewBackfillValidator
+            try {
+                importCsv(textLoader, "mv6", "ts2", null, Atomicity.SKIP_COL, false, (byte) ',', """
+                        ts,ts2,cnt
+                        1970-01-01T01:30:00.000000Z,1970-01-01T00:01:40.000000Z,6
+                        """);
+                Assert.fail("managed ts must be refused even with timestamp=ts2");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "backfill row falls in or past the managed zone of materialized view [view=mv6");
+            }
+
+            // Mismatched timestamp=ts2 with timestampFormat for ts2: uses ts's detected adapter (not ts2's format)
+            warnings = importCsv(textLoader, "mv6", "ts2", "dd/MM/yyyy HH:mm:ss", Atomicity.SKIP_COL, false, (byte) ',', """
+                    ts,ts2,cnt
+                    1970-01-01T00:01:41.000000Z,01/01/1970 01:31:00,7
+                    """);
+            Assert.assertEquals(TextLoadWarning.TIMESTAMP_MISMATCH, warnings);
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT ts, ts2, cnt FROM mv6")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tts2\tcnt
+                            1970-01-01T00:01:40.000000Z\t1970-01-01T01:30:00.000000Z\t5
+                            1970-01-01T00:01:41.000000Z\t1970-01-01T01:31:00.000000Z\t7
+                            1970-01-01T02:00:00.000000Z\t1970-01-01T02:00:00.000000Z\t1
+                            """);
+
+            // Mismatched timestamp=ts2 with unparseable ts must blame 'ts', not 'ts2'
+            try {
+                importCsv(textLoader, "mv6", "ts2", null, Atomicity.SKIP_COL, false, (byte) ',', """
+                        ts,ts2,cnt
+                        not_a_ts,1970-01-01T00:01:40.000000Z,8
+                        """);
+                Assert.fail("unparseable ts must fail with not a timestamp 'ts'");
+            } catch (TextException e) {
+                Assert.assertEquals("not a timestamp 'ts'", e.getMessage());
+            }
+
+            // Omitted timestamp= with unparseable ts preserves "not a timestamp ''"
+            try {
+                importCsv(textLoader, "mv6", null, null, Atomicity.SKIP_COL, false, (byte) ',', """
+                        ts,ts2,cnt
+                        not_a_ts,1970-01-01T00:01:40.000000Z,8
+                        """);
+                Assert.fail("unparseable ts without timestamp param must fail with not a timestamp ''");
+            } catch (TextException e) {
+                Assert.assertEquals("not a timestamp ''", e.getMessage());
+            }
+
+            // Mismatched timestamp=cnt uses designated ts and raises TIMESTAMP_MISMATCH
+            warnings = importCsv(textLoader, "mv6", "cnt", null, Atomicity.SKIP_COL, false, (byte) ',', """
+                    ts,ts2,cnt
+                    1970-01-01T00:01:42.000000Z,1970-01-01T00:01:42.000000Z,9
+                    """);
+            Assert.assertEquals(TextLoadWarning.TIMESTAMP_MISMATCH, warnings);
+
+            // 4. Case-mismatched timestamp=TS on existing table with designated ts must NOT raise TIMESTAMP_MISMATCH
+            warnings = importCsv(textLoader, "mv6", "TS", null, Atomicity.SKIP_COL, false, (byte) ',', """
+                    ts,ts2,cnt
+                    1970-01-01T00:01:43.000000Z,1970-01-01T00:01:43.000000Z,10
+                    """);
+            Assert.assertEquals(TextLoadWarning.NONE, warnings);
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT ts, ts2, cnt FROM mv6")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tts2\tcnt
+                            1970-01-01T00:01:40.000000Z\t1970-01-01T01:30:00.000000Z\t5
+                            1970-01-01T00:01:41.000000Z\t1970-01-01T01:31:00.000000Z\t7
+                            1970-01-01T00:01:42.000000Z\t1970-01-01T00:01:42.000000Z\t9
+                            1970-01-01T00:01:43.000000Z\t1970-01-01T00:01:43.000000Z\t10
+                            1970-01-01T02:00:00.000000Z\t1970-01-01T02:00:00.000000Z\t1
+                            """);
+
+            // 5. Duplicate positional + named mapping (bogus,ts and non-timestamp bogus,a)
+            try {
+                importCsv(textLoader, "mv6", null, null, Atomicity.SKIP_COL, false, (byte) ',', """
+                        bogus,ts
+                        1970-01-01T01:30:00.000000Z,1970-01-01T00:01:40.000000Z
+                        """);
+                Assert.fail("duplicate mapping bogus,ts must fail");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "duplicate column mapping [column=ts, table=mv6]");
+            }
+
+            execute("CREATE TABLE nondesig (a INT, b INT, c INT)");
+            execute("ALTER TABLE nondesig DROP COLUMN c");
+            try {
+                importCsv(textLoader, "nondesig", null, null, Atomicity.SKIP_COL, false, (byte) ',', """
+                        bogus,a
+                        1,2
+                        """);
+                Assert.fail("duplicate mapping bogus,a must fail");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "duplicate column mapping [column=a, table=nondesig]");
+            }
+            // Existing non-designated table after DROP COLUMN still imports cleanly after the error
+            importCsv(textLoader, "nondesig", null, null, Atomicity.SKIP_COL, false, (byte) ',', """
+                    10,20
+                    """);
+            assertQuery("SELECT a, b FROM nondesig")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tb
+                            10\t20
+                            """);
+
+            // 6. Unmatched positional header my_time,cnt after DROP COLUMN before ts succeeds via positional fallback
+            execute("CREATE TABLE pos_hdr (a INT, ts TIMESTAMP, cnt LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("ALTER TABLE pos_hdr DROP COLUMN a");
+            drainWalQueue();
+            importCsv(textLoader, "pos_hdr", null, null, Atomicity.SKIP_COL, false, (byte) ',', """
+                    my_time,cnt
+                    1970-01-01T00:01:40.000000Z,11
+                    1970-01-01T00:01:41.000000Z,12
+                    """);
+            drainWalQueue();
+            assertQuery("SELECT ts, cnt FROM pos_hdr")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tcnt
+                            1970-01-01T00:01:40.000000Z\t11
+                            1970-01-01T00:01:41.000000Z\t12
+                            """);
+        });
+    }
+
+    @Test
+    public void testTimestampFormatPrecisionAndCaseInsensitiveSchema() throws Exception {
+        assertNoLeak(textLoader -> {
+            // 1. Existing TIMESTAMP_NS table: micros pattern & custom pattern with headerless, case-mismatched TS,
+            // unmatched positional header, and post-DROP COLUMN
+            execute("CREATE TABLE t_ns (a INT, ts TIMESTAMP_NS, cnt LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("ALTER TABLE t_ns DROP COLUMN a");
+            drainWalQueue();
+
+            // Headerless + timestamp=null + micros pattern -> recompiled to TIMESTAMP_NS
+            importCsv(textLoader, "t_ns", null, "yyyy-MM-dd HH:mm:ss", Atomicity.SKIP_COL, false, (byte) ',', """
+                    2024-01-01 01:02:03,10
+                    """);
+            // Headerless + custom non-default pattern (BadTimestampAdapter overridden by useCallerTimestampAdapter)
+            importCsv(textLoader, "t_ns", null, "dd/MM/yyyy HH:mm:ss", Atomicity.SKIP_COL, false, (byte) ',', """
+                    01/02/2024 03:04:05,20
+                    """);
+            // Case-mismatched header TS + timestamp=ts + custom pattern
+            importCsv(textLoader, "t_ns", "ts", "dd/MM/yyyy HH:mm:ss", Atomicity.SKIP_COL, false, (byte) ',', """
+                    TS,cnt
+                    02/02/2024 03:04:05,30
+                    """);
+            // Unmatched positional header my_time + custom pattern
+            importCsv(textLoader, "t_ns", null, "dd/MM/yyyy HH:mm:ss", Atomicity.SKIP_COL, false, (byte) ',', """
+                    my_time,cnt
+                    03/02/2024 03:04:05,40
+                    """);
+            // Nanos pattern on TIMESTAMP_NS (no recompilation needed)
+            importCsv(textLoader, "t_ns", null, "dd/MM/yyyy HH:mm:ss.SSSUUUNNN", Atomicity.SKIP_COL, false, (byte) ',', """
+                    04/02/2024 03:04:05.123456789,50
+                    """);
+            drainWalQueue();
+            assertQuery("SELECT ts, cnt FROM t_ns")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tcnt
+                            2024-01-01T01:02:03.000000000Z\t10
+                            2024-02-01T03:04:05.000000000Z\t20
+                            2024-02-02T03:04:05.000000000Z\t30
+                            2024-02-03T03:04:05.000000000Z\t40
+                            2024-02-04T03:04:05.123456789Z\t50
+                            """);
+
+            // 2. Existing TIMESTAMP (micros) table: nanos pattern & custom nanos pattern, numeric yyyyMMdd vs epoch OtherToTimestampAdapter
+            execute("CREATE TABLE t_us (a INT, ts TIMESTAMP, cnt LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("ALTER TABLE t_us DROP COLUMN a");
+            drainWalQueue();
+
+            // Headerless + timestamp=null + nanos pattern -> recompiled to TIMESTAMP_MICRO
+            importCsv(textLoader, "t_us", null, "yyyy-MM-dd HH:mm:ss.SSSUUUNNN", Atomicity.SKIP_COL, false, (byte) ',', """
+                    2024-01-01 01:02:03.123456789,10
+                    """);
+            // Case-mismatched TS + custom nanos pattern
+            importCsv(textLoader, "t_us", "ts", "dd/MM/yyyy HH:mm:ss.SSSUUUNNN", Atomicity.SKIP_COL, false, (byte) ',', """
+                    TS,cnt
+                    01/02/2024 03:04:05.123456789,20
+                    """);
+            // Numeric yyyyMMdd with timestampFormat
+            importCsv(textLoader, "t_us", null, "yyyyMMdd", Atomicity.SKIP_COL, false, (byte) ',', """
+                    20240202,30
+                    """);
+            // Epoch microseconds via OtherToTimestampAdapter (no timestampFormat)
+            importCsv(textLoader, "t_us", null, null, Atomicity.SKIP_COL, false, (byte) ',', """
+                    1706918400000000,40
+                    """);
+            // Bad syntax with custom timestampFormat under SKIP_ROW skips bad row and imports valid row
+            importCsv(textLoader, "t_us", null, "dd/MM/yyyy HH:mm:ss", Atomicity.SKIP_ROW, false, (byte) ',', """
+                    not_a_date,99
+                    04/02/2024 00:00:00,50
+                    """);
+            // Bad syntax with custom timestampFormat under SKIP_ALL throws CairoException and rolls back
+            try {
+                importCsv(textLoader, "t_us", null, "dd/MM/yyyy HH:mm:ss", Atomicity.SKIP_ALL, false, (byte) ',', """
+                        05/02/2024 00:00:00,60
+                        not_a_date,61
+                        """);
+                Assert.fail("SKIP_ALL with bad custom timestamp must fail");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "bad syntax [line=1, col=0]");
+            }
+            drainWalQueue();
+            assertQuery("SELECT ts, cnt FROM t_us")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tcnt
+                            2024-01-01T01:02:03.123456Z\t10
+                            2024-02-01T03:04:05.123456Z\t20
+                            2024-02-02T00:00:00.000000Z\t30
+                            2024-02-03T00:00:00.000000Z\t40
+                            2024-02-04T00:00:00.000000Z\t50
+                            """);
+
+            // 3. New table (createTable): case-mismatched TS header with timestamp=ts + nanos timestampFormat
+            importCsv(textLoader, "new_ns", "ts", "dd/MM/yyyy HH:mm:ss.SSSUUUNNN", Atomicity.SKIP_COL, false, (byte) ',', """
+                    TS,v
+                    01/02/2024 03:04:05.123456789,1
+                    02/02/2024 03:04:05.987654321,2
+                    """);
+            drainWalQueue();
+            assertQuery("SELECT \"column\", type, designated FROM table_columns('new_ns')")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            column\ttype\tdesignated
+                            TS\tTIMESTAMP_NS\ttrue
+                            v\tINT\tfalse
+                            """);
+            assertQuery("SELECT TS, v FROM new_ns")
+                    .noLeakCheck()
+                    .timestamp("TS")
+                    .expectSize()
+                    .returns("""
+                            TS\tv
+                            2024-02-01T03:04:05.123456789Z\t1
+                            2024-02-02T03:04:05.987654321Z\t2
+                            """);
+
+            // Overwrite existing table with case-mismatched TS header + nanos pattern on microsecond-parseable rows
+            importCsv(textLoader, "new_ns", "ts", "yyyy-MM-dd HH:mm:ss.SSSUUUNNN", Atomicity.SKIP_COL, true, (byte) ',', """
+                    TS,v
+                    2024-03-01 00:00:00.123456000,30
+                    2024-03-02 00:00:00.654321000,40
+                    """);
+            drainWalQueue();
+            assertQuery("SELECT \"column\", type, designated FROM table_columns('new_ns')")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            column\ttype\tdesignated
+                            TS\tTIMESTAMP_NS\ttrue
+                            v\tINT\tfalse
+                            """);
+            assertQuery("SELECT TS, v FROM new_ns")
+                    .noLeakCheck()
+                    .timestamp("TS")
+                    .expectSize()
+                    .returns("""
+                            TS\tv
+                            2024-03-01T00:00:00.123456000Z\t30
+                            2024-03-02T00:00:00.654321000Z\t40
+                            """);
+
+            // createTable with case-mismatched TS header and no timestampFormat
+            importCsv(textLoader, "new_case", "ts", null, Atomicity.SKIP_COL, false, (byte) ',', """
+                    TS,val
+                    2024-01-01T00:00:00.000000Z,10
+                    """);
+            drainWalQueue();
+            assertQuery("SELECT TS, val FROM new_case")
+                    .noLeakCheck()
+                    .timestamp("TS")
+                    .expectSize()
+                    .returns("""
+                            TS\tval
+                            2024-01-01T00:00:00.000000Z\t10
+                            """);
+
+            // createTable without designated timestamp (importedTimestampColumnName == null)
+            textLoader.clear();
+            textLoader.configureDestination(new Utf8String("new_no_ts"), false, Atomicity.SKIP_COL, PartitionBy.NONE, null, null);
+            textLoader.configureColumnDelimiter((byte) ',');
+            textLoader.setState(TextLoader.ANALYZE_STRUCTURE);
+            playText0(textLoader, """
+                    name,val
+                    alpha,10
+                    beta,20
+                    """, 1024, NOOP_TRANSFORMER);
+            textLoader.clear();
+            assertQuery("SELECT \"column\", type, designated FROM table_columns('new_no_ts')")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns(
+                            "column\ttype\tdesignated\n" +
+                                    "name\t" + stringTypeName + "\tfalse\n" +
+                                    "val\tINT\tfalse\n"
+                    );
+            assertQuery("SELECT name, val FROM new_no_ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            name\tval
+                            alpha\t10
+                            beta\t20
+                            """);
+
+            // createTable rejects missing timestamp column and LONG designated timestamp column cleanly
+            try {
+                importCsv(textLoader, "new_missing_ts", "missing", null, Atomicity.SKIP_COL, false, (byte) ',', """
+                        ts,v
+                        2024-01-01T00:00:00.000000Z,1
+                        """);
+                Assert.fail("missing timestamp column on createTable must fail");
+            } catch (TextException e) {
+                Assert.assertEquals("invalid timestamp column 'missing'", e.getMessage());
+            }
+            try {
+                importCsv(textLoader, "new_long_ts", "cnt", null, Atomicity.SKIP_COL, false, (byte) ',', """
+                        ts,cnt
+                        2024-01-01T00:00:00.000000Z,10000000000
+                        """);
+                Assert.fail("LONG column as designated timestamp on createTable must fail");
+            } catch (TextException e) {
+                Assert.assertEquals("not a timestamp 'cnt'", e.getMessage());
+            }
+
+            // 4. JSON schema override with case-mismatched CSV header TS
+            textLoader.clear();
+            textLoader.configureDestination(new Utf8String("new_json_schema"), false, Atomicity.SKIP_COL, PartitionBy.DAY, new Utf8String("ts"), null);
+            textLoader.configureColumnDelimiter((byte) ',');
+            playJson(textLoader, "[{\"name\":\"ts\",\"type\":\"TIMESTAMP\",\"pattern\":\"dd/MM/yyyy HH:mm:ss\"}]");
+            textLoader.setState(TextLoader.ANALYZE_STRUCTURE);
+            playText0(textLoader, """
+                    TS,val
+                    01/02/2024 03:04:05,70
+                    """, 1024, NOOP_TRANSFORMER);
+            textLoader.clear();
+            drainWalQueue();
+            assertQuery("SELECT TS, val FROM new_json_schema")
+                    .noLeakCheck()
+                    .timestamp("TS")
+                    .expectSize()
+                    .returns("""
+                            TS\tval
+                            2024-02-01T03:04:05.000000Z\t70
+                            """);
+        });
+    }
+
+    @Test
+    public void testNonNullTimestampParamOnNonDesignatedTable() throws Exception {
+        assertNoLeak(textLoader -> {
+            execute("CREATE TABLE nondesig (a INT, b INT, c INT)");
+            execute("ALTER TABLE nondesig DROP COLUMN c");
+
+            // Non-null timestamp parameter against an existing table without a designated timestamp
+            // (designatedTimestampColumnName == null) raises TIMESTAMP_MISMATCH without NPE and imports cleanly.
+            int warnings = importCsv(textLoader, "nondesig", "a", null, Atomicity.SKIP_COL, PartitionBy.NONE, false, (byte) ',', """
+                    10,20
+                    30,40
+                    """);
+            Assert.assertEquals(TextLoadWarning.TIMESTAMP_MISMATCH, warnings);
+
+            // Also verify with a caller timestampFormat and headed CSV: still warns TIMESTAMP_MISMATCH and imports cleanly.
+            warnings = importCsv(textLoader, "nondesig", "a", "dd/MM/yyyy HH:mm:ss", Atomicity.SKIP_COL, PartitionBy.NONE, false, (byte) ',', """
+                    a,b
+                    50,60
+                    70,80
+                    """);
+            Assert.assertEquals(TextLoadWarning.TIMESTAMP_MISMATCH, warnings);
+
+            assertQuery("SELECT a, b FROM nondesig")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tb
+                            10\t20
+                            30\t40
+                            50\t60
+                            70\t80
+                            """);
+        });
+    }
+
+    @Test
+    public void testImmediateWriterReleaseOnTimestampResolutionTextException() throws Exception {
+        assertNoLeak(textLoader -> {
+            execute("CREATE TABLE nonwal_ts (ts TIMESTAMP, cnt LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("CREATE TABLE wal_ts (ts TIMESTAMP, cnt LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+
+            // 1. Non-WAL table, missing designated timestamp: prepareTable() releases the writer before textLoader.clear().
+            textLoader.clear();
+            textLoader.configureDestination(new Utf8String("nonwal_ts"), false, Atomicity.SKIP_COL, PartitionBy.DAY, null, null);
+            textLoader.configureColumnDelimiter((byte) ',');
+            textLoader.setState(TextLoader.ANALYZE_STRUCTURE);
+            try {
+                playText0(textLoader, """
+                        cnt
+                        42
+                        """, 1024, NOOP_TRANSFORMER);
+                Assert.fail("missing designated timestamp must fail");
+            } catch (TextException e) {
+                Assert.assertEquals("invalid timestamp column 'ts'", e.getMessage());
+            }
+            Assert.assertEquals(0, engine.getBusyWriterCount());
+            textLoader.clear();
+
+            // 2. Non-WAL table, unparseable designated timestamp: prepareTable() releases the writer before textLoader.clear().
+            textLoader.configureDestination(new Utf8String("nonwal_ts"), false, Atomicity.SKIP_COL, PartitionBy.DAY, new Utf8String("ts"), null);
+            textLoader.configureColumnDelimiter((byte) ',');
+            textLoader.setState(TextLoader.ANALYZE_STRUCTURE);
+            try {
+                playText0(textLoader, """
+                        ts,cnt
+                        not_a_ts,42
+                        """, 1024, NOOP_TRANSFORMER);
+                Assert.fail("unparseable designated timestamp must fail");
+            } catch (TextException e) {
+                Assert.assertEquals("not a timestamp 'ts'", e.getMessage());
+            }
+            Assert.assertEquals(0, engine.getBusyWriterCount());
+            textLoader.clear();
+
+            // 3. WAL table, missing designated timestamp: prepareTable() releases the WAL writer before textLoader.clear().
+            textLoader.configureDestination(new Utf8String("wal_ts"), false, Atomicity.SKIP_COL, PartitionBy.DAY, null, null);
+            textLoader.configureColumnDelimiter((byte) ',');
+            textLoader.setState(TextLoader.ANALYZE_STRUCTURE);
+            try {
+                playText0(textLoader, """
+                        cnt
+                        42
+                        """, 1024, NOOP_TRANSFORMER);
+                Assert.fail("missing designated timestamp on WAL table must fail");
+            } catch (TextException e) {
+                Assert.assertEquals("invalid timestamp column 'ts'", e.getMessage());
+            }
+            Assert.assertEquals(0, engine.getBusyWalWriterCount());
+            textLoader.clear();
+
+            // Follow-up clean imports succeed on both tables.
+            importCsv(textLoader, "nonwal_ts", null, null, Atomicity.SKIP_COL, false, (byte) ',', """
+                    ts,cnt
+                    1970-01-01T00:01:40.000000Z,10
+                    """);
+            importCsv(textLoader, "wal_ts", null, null, Atomicity.SKIP_COL, false, (byte) ',', """
+                    ts,cnt
+                    1970-01-01T00:01:40.000000Z,20
+                    """);
+            drainWalQueue();
+            assertQuery("SELECT ts, cnt FROM nonwal_ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tcnt
+                            1970-01-01T00:01:40.000000Z\t10
+                            """);
+            assertQuery("SELECT ts, cnt FROM wal_ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tcnt
+                            1970-01-01T00:01:40.000000Z\t20
+                            """);
+        });
+    }
+
+    @Test
     public void testWriteToTableWithBlob() throws Exception {
         assertNoLeak(textLoader -> {
             String csv = """
@@ -3710,13 +5152,80 @@ public class TextLoaderTest extends AbstractCairoTest {
         });
     }
 
+    // A view `test` with REFRESH LIMIT 1 HOUR over a base row at 1970-01-01T02:00: its frozen zone ends at 01:00.
+    private static void createBackfillableMatView() throws Exception {
+        execute("CREATE TABLE base_price (ts TIMESTAMP, val INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("INSERT INTO base_price VALUES ('1970-01-01T02:00:00.000000Z', 1)");
+        drainWalQueue();
+        execute("CREATE MATERIALIZED VIEW test AS (SELECT ts, count() cnt FROM base_price SAMPLE BY 1h)");
+        drainWalAndMatViewQueues();
+        execute("ALTER MATERIALIZED VIEW test SET REFRESH LIMIT 1 HOUR");
+        drainWalAndMatViewQueues();
+        Assert.assertTrue(engine.isBackfillableMatView(engine.verifyTableName("test")));
+    }
+
     private static String extractLast(Path path) {
         String nameStr = path.toString();
         String[] pathElements = nameStr.split(PATH_SEP_REGEX);
         return pathElements[pathElements.length - 1];
     }
 
+    private static int importCsv(
+            TextLoader loader,
+            String table,
+            String timestampCol,
+            String timestampFormat,
+            int atomicity,
+            boolean overwrite,
+            byte delimiter,
+            String csv
+    ) throws TextException {
+        return importCsv(loader, table, timestampCol, timestampFormat, atomicity, PartitionBy.DAY, overwrite, delimiter, csv);
+    }
+
+    private static int importCsv(
+            TextLoader loader,
+            String table,
+            String timestampCol,
+            String timestampFormat,
+            int atomicity,
+            int partitionBy,
+            boolean overwrite,
+            byte delimiter,
+            String csv
+    ) throws TextException {
+        loader.clear();
+        loader.configureDestination(
+                new Utf8String(table),
+                overwrite,
+                atomicity,
+                partitionBy,
+                timestampCol != null ? new Utf8String(timestampCol) : null,
+                timestampFormat != null ? new Utf8String(timestampFormat) : null
+        );
+        if (delimiter > 0) {
+            loader.configureColumnDelimiter(delimiter);
+        }
+        loader.setState(TextLoader.ANALYZE_STRUCTURE);
+        try {
+            playText0(loader, csv, 1024, NOOP_TRANSFORMER);
+            return loader.getWarnings();
+        } finally {
+            loader.clear();
+        }
+    }
+
     private static void playText0(TextLoader textLoader, String text, int firstBufSize, ByteArrayTransformer transformer) throws TextException {
+        playText0(textLoader, text, firstBufSize, transformer, AllowAllSecurityContext.INSTANCE);
+    }
+
+    private static void playText0(
+            TextLoader textLoader,
+            String text,
+            int firstBufSize,
+            ByteArrayTransformer transformer,
+            SecurityContext securityContext
+    ) throws TextException {
         byte[] bytes = text.getBytes(Files.UTF_8);
         transformer.transform(bytes);
         int len = bytes.length;
@@ -3728,15 +5237,15 @@ public class TextLoaderTest extends AbstractCairoTest {
             }
 
             if (firstBufSize < len) {
-                textLoader.parse(buf, buf + firstBufSize, AllowAllSecurityContext.INSTANCE);
+                textLoader.parse(buf, buf + firstBufSize, securityContext);
                 textLoader.setState(TextLoader.LOAD_DATA);
 
                 for (int i = firstBufSize; i < len; i++) {
                     Unsafe.putByte(smallBuf, Unsafe.getByte(buf + i));
-                    textLoader.parse(smallBuf, smallBuf + 1, AllowAllSecurityContext.INSTANCE);
+                    textLoader.parse(smallBuf, smallBuf + 1, securityContext);
                 }
             } else {
-                textLoader.parse(buf, buf + len, AllowAllSecurityContext.INSTANCE);
+                textLoader.parse(buf, buf + len, securityContext);
             }
             textLoader.wrapUp();
         } finally {
@@ -3745,9 +5254,27 @@ public class TextLoaderTest extends AbstractCairoTest {
         }
     }
 
+    // Parses one chunk of the text as an upload delivers it, without wrapping up the import.
+    private static void parseChunk(TextLoader textLoader, String chunk) throws TextException {
+        final byte[] bytes = chunk.getBytes(Files.UTF_8);
+        final long buf = Unsafe.malloc(bytes.length, MemoryTag.NATIVE_TEXT_PARSER_RSS);
+        try {
+            for (int i = 0; i < bytes.length; i++) {
+                Unsafe.putByte(buf + i, bytes[i]);
+            }
+            textLoader.parse(buf, buf + bytes.length, AllowAllSecurityContext.INSTANCE);
+        } finally {
+            Unsafe.free(buf, bytes.length, MemoryTag.NATIVE_TEXT_PARSER_RSS);
+        }
+    }
+
     @SafeVarargs
     private static <T> Set<T> setOf(T... elements) {
         return new HashSet<>(Arrays.asList(elements));
+    }
+
+    private static String timestampOf(long micros) {
+        return TIMESTAMP_FORMAT.format(Instant.EPOCH.plus(micros, ChronoUnit.MICROS));
     }
 
     private void assertDuplicateColumnError(boolean forceHeader) throws Exception {
@@ -3803,6 +5330,31 @@ public class TextLoaderTest extends AbstractCairoTest {
             } catch (TextException e) {
                 TestUtils.assertContains(e.getFlyweightMessage(), "duplicate column name found");
             }
+        });
+    }
+
+    private void assertImportTimestampNSBeyondCeilingSkipsRow(int atomicity) throws Exception {
+        assertNoLeak(textLoader -> {
+            execute("CREATE TABLE test (v LONG, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            configureLoaderDefaults(textLoader, atomicity, false, PartitionBy.DAY);
+            textLoader.setForceHeaders(true);
+            playText0(textLoader, NANO_TS_BEYOND_CEILING_CSV, 1024, NOOP_TRANSFORMER);
+            Assert.assertEquals(3, textLoader.getParsedLineCount());
+            Assert.assertEquals(2, textLoader.getWrittenLineCount());
+            // the rejected timestamp counts as an error against the timestamp column
+            Assert.assertEquals(0, textLoader.getColumnErrorCounts().get(0));
+            Assert.assertEquals(1, textLoader.getColumnErrorCounts().get(1));
+            // a row without a valid designated timestamp cannot be stored, so both
+            // skip policies drop the row and keep the valid neighbours
+            assertQuery("test")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            v\tts
+                            1\t1970-01-01T00:00:00.000000000Z
+                            3\t1970-01-01T00:00:00.000000001Z
+                            """);
         });
     }
 
@@ -4249,9 +5801,11 @@ public class TextLoaderTest extends AbstractCairoTest {
         );
     }
 
-    protected void assertTable(String expected) throws SqlException {
+    protected void assertTable(String expected) throws Exception {
         refreshTablesInBaseEngine();
-        assertSql(expected, "test");
+        assertQuery("test")
+                .noLeakCheck()
+                .returnsOnce(expected);
     }
 
     @FunctionalInterface

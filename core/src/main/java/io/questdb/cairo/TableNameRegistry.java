@@ -67,6 +67,18 @@ public interface TableNameRegistry extends Closeable {
     boolean dropTable(TableToken token);
 
     /**
+     * Returns the reverse-map entry for a directory name: the token plus whether the table it names
+     * has been dropped. {@link #getTokenByDirName(CharSequence)} and
+     * {@link #getTableTokenByDirName(CharSequence)} are both projections of this entry, so a caller
+     * that needs the token AND the dropped flag resolves them here in ONE map read rather than
+     * hashing the same key twice.
+     *
+     * @param dirName directory name
+     * @return the entry, or null when the registry has no record of the directory
+     */
+    @Nullable ReverseTableMapItem getReverseMapItemByDirName(CharSequence dirName);
+
+    /**
      * Returns table token by table name. If table does not exist, returns null.
      *
      * @param tableName table name
@@ -136,6 +148,8 @@ public interface TableNameRegistry extends Closeable {
      */
     TableToken lockTableName(String tableName, String dirName, int tableId, boolean isView, boolean isMatView, boolean isWal);
 
+    TableToken lockTableName(String tableName, String dirName, int tableId, boolean isView, boolean isMatView, boolean isLiveView, boolean isWal);
+
     /**
      * Purges token from registry after table, and it's WAL segments have been removed on disk. This method is
      * part of async directory purging job.
@@ -155,6 +169,21 @@ public interface TableNameRegistry extends Closeable {
      * @param tableToken table token returned by {@link #lockTableName(String, String, int, boolean, boolean, boolean)}
      */
     void registerName(TableToken tableToken);
+
+    /**
+     * Replaces {@code oldToken} with a new token for the same name that points at
+     * {@code newDirName}/{@code newTableId}, persisting the drop and the registration in one durable step
+     * (see {@link GrowOnlyTableNameRegistryStore#logSwapTable}), so a crash cannot leave the old table dropped
+     * and the new one unregistered. REBASE WAL uses it: the old and new tables share a name but live in
+     * different directories. Reserves the name for the swap, like {@link #lockTableName}/{@link #registerName}.
+     * <p>
+     * {@code type} carries the table kind across the swap; pass {@code oldToken.getType()}. A swap repoints a
+     * table at a new directory and never changes what the table is.
+     *
+     * @return the new live token, or {@code null} if the name is no longer bound to {@code oldToken}
+     * (lost a concurrent race); the caller must abort the swap.
+     */
+    TableToken swapTable(TableToken oldToken, String tableName, String newDirName, int newTableId, TableToken.Type type, boolean isWal);
 
     /**
      * Reloads table name registry from storage.

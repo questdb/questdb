@@ -24,12 +24,18 @@
 
 package io.questdb.griffin.engine.groupby.vect;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.ExecutionCircuitBreaker;
 import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.async.AsyncQueryErrorState;
+import io.questdb.cairo.sql.async.AsyncQueryProgressState;
+import io.questdb.cairo.sql.async.QueryParallelFiberDispatcher;
 import io.questdb.griffin.engine.PerWorkerLocks;
 import io.questdb.mp.CountDownLatchSPI;
 import io.questdb.mp.Sequence;
+import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rosti;
@@ -40,7 +46,8 @@ import org.jetbrains.annotations.Nullable;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class VectorAggregateEntry implements Mutable {
-    private ExecutionCircuitBreaker circuitBreaker;
+    private AsyncQueryErrorState aggregateError;
+    private SqlExecutionCircuitBreaker circuitBreaker;
     private CountDownLatchSPI doneLatch;
     private int frameIndex;
     private ObjList<PageFrameMemoryPool> frameMemoryPools;
@@ -50,6 +57,7 @@ public class VectorAggregateEntry implements Mutable {
     private AtomicInteger oomCounter;
     private long[] pRosti;
     private PerWorkerLocks perWorkerLocks;
+    private AsyncQueryProgressState progressState;
     private RostiAllocFacade raf;
     private AtomicInteger startedCounter;
     private int valueColIndex;
@@ -72,6 +80,13 @@ public class VectorAggregateEntry implements Mutable {
         try {
             final PageFrameMemoryPool frameMemoryPool = frameMemoryPools.getQuick(slot);
             final PageFrameMemory frameMemory = frameMemoryPool.navigateTo(frameIndex);
+            // A frame whose row count is inexact reports its decoded count once decoded.
+            frameRowCount = frameMemory.getRowCount();
+            if (frameRowCount == 0) {
+                // An inexact frame can decode to no rows. It has nothing to aggregate, and min(ts) and
+                // max(ts) of the designated timestamp would read its first and last row.
+                return;
+            }
             // for functions like `count()`, that do not have arguments we are required to provide
             // count of rows in table in a form of "pageSize >> shr". Since `vaf` doesn't provide column
             // this code used column 0. Assumption here that column 0 is fixed size.
@@ -83,20 +98,25 @@ public class VectorAggregateEntry implements Mutable {
             // 0 and working out size differently or finding any fixed-size column and using that.
             final long valueAddress = valueColIndex > -1 ? frameMemory.getPageAddress(valueColIndex) : 0;
 
-            // Zero keyAddress means non-keyed aggregation or column top.
-            final long keyAddress = keyColIndex > -1 ? frameMemory.getPageAddress(keyColIndex) : 0;
-            if (pRosti != null && keyAddress != 0) {
-                final long oldSize = Rosti.getAllocMemory(pRosti[slot]);
-                if (!func.aggregate(pRosti[slot], keyAddress, valueAddress, frameRowCount)) {
-                    if (oomCounter != null) {
-                        oomCounter.incrementAndGet();
-                    }
-                }
-                if (raf != null) {
-                    raf.updateMemoryUsage(pRosti[slot], oldSize);
-                }
-            } else {
+            if (pRosti == null) {
                 func.aggregate(valueAddress, frameRowCount, slot);
+                return;
+            }
+            final long keyAddress = frameMemory.getPageAddress(keyColIndex);
+            final long oldSize = Rosti.getAllocMemory(pRosti[slot]);
+            final boolean isAggregated;
+            if (keyAddress != 0) {
+                isAggregated = func.aggregate(pRosti[slot], keyAddress, valueAddress, frameRowCount);
+            } else {
+                // A column top reads as the NULL key, which must exist even when wrapUp() has no value to add to it.
+                isAggregated = Rosti.keyedIntDistinct(pRosti[slot], Rosti.getInitialValuesSlot(pRosti[slot]), 1);
+                func.aggregate(valueAddress, frameRowCount, slot);
+            }
+            if (!isAggregated && oomCounter != null) {
+                oomCounter.incrementAndGet();
+            }
+            if (raf != null) {
+                raf.updateMemoryUsage(pRosti[slot], oldSize);
             }
         } finally {
             perWorkerLocks.releaseSlot(slot);
@@ -105,6 +125,7 @@ public class VectorAggregateEntry implements Mutable {
 
     @Override
     public void clear() {
+        this.aggregateError = null;
         this.frameMemoryPools = null;
         this.func = null;
         this.pRosti = null;
@@ -114,12 +135,63 @@ public class VectorAggregateEntry implements Mutable {
         this.raf = null;
         this.perWorkerLocks = null;
         this.circuitBreaker = null;
+        this.progressState = null;
         this.frameRowCount = 0;
         this.keyColIndex = -1;
         this.valueColIndex = -1;
     }
 
+    public void abort(boolean started) {
+        if (!started) {
+            startedCounter.incrementAndGet();
+        }
+        try {
+            circuitBreaker.cancel();
+        } finally {
+            doneLatch.countDown();
+        }
+    }
+
+    public SqlExecutionCircuitBreaker getCircuitBreaker() {
+        return circuitBreaker;
+    }
+
+    public long getFrameRowCount() {
+        return frameRowCount;
+    }
+
+    public AsyncQueryProgressState getProgressState() {
+        return progressState;
+    }
+
     public void run(int workerId, Sequence seq, long cursor) {
+        seq.done(cursor);
+        runDetached(workerId);
+    }
+
+    public void run(int workerId, Sequence seq, long cursor, @NotNull QueryParallelFiberDispatcher dispatcher) {
+        final AsyncQueryProgressState ownerProgress = getProgressState();
+        Throwable failure = null;
+        try {
+            seq.done(cursor);
+        } catch (Throwable th) {
+            failure = th;
+        }
+        try {
+            runDetached(workerId);
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailure(failure, th);
+        }
+        try {
+            dispatcher.signalOwnerProgress(ownerProgress);
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailure(failure, th);
+        }
+        CairoException.rethrowCleanupFailure(failure);
+    }
+
+    public void runDetached(int workerId) {
+        AsyncQueryErrorState aggregateError = this.aggregateError;
         AtomicInteger oomCounter = this.oomCounter;
         int frameIndex = this.frameIndex;
         long frameRowCount = this.frameRowCount;
@@ -129,15 +201,15 @@ public class VectorAggregateEntry implements Mutable {
         ObjList<PageFrameMemoryPool> frameMemoryPools = this.frameMemoryPools;
         RostiAllocFacade raf = this.raf;
         VectorAggregateFunction func = this.func;
-        ExecutionCircuitBreaker circuitBreaker = this.circuitBreaker;
+        SqlExecutionCircuitBreaker circuitBreaker = this.circuitBreaker;
         AtomicInteger startedCounter = this.startedCounter;
         CountDownLatchSPI doneLatch = this.doneLatch;
         PerWorkerLocks perWorkerLocks = this.perWorkerLocks;
 
-        seq.done(cursor);
         aggregate(
                 workerId,
                 oomCounter,
+                aggregateError,
                 frameIndex,
                 frameRowCount,
                 keyColIndex,
@@ -156,6 +228,7 @@ public class VectorAggregateEntry implements Mutable {
     private static void aggregate(
             int workerId,
             AtomicInteger oomCounter,
+            @NotNull AsyncQueryErrorState aggregateError,
             int frameIndex,
             long frameRowCount,
             int keyColIndex,
@@ -165,35 +238,52 @@ public class VectorAggregateEntry implements Mutable {
             RostiAllocFacade raf,
             VectorAggregateFunction func,
             PerWorkerLocks perWorkerLocks,
-            ExecutionCircuitBreaker circuitBreaker,
+            SqlExecutionCircuitBreaker circuitBreaker,
             AtomicInteger startedCounter,
             CountDownLatchSPI doneLatch
     ) {
         startedCounter.incrementAndGet();
 
-        if (circuitBreaker.checkIfTripped() || (oomCounter != null && oomCounter.get() > 0)) {
-            doneLatch.countDown();
+        try {
+            // The initial poll can throw cancellation after yielding. Complete the entry on
+            // that path too, but keep the normal countdown outside this error-handling scope.
+            if (!circuitBreaker.checkIfTrippedOrYield() && (oomCounter == null || oomCounter.get() <= 0)) {
+                aggregateUnsafe(
+                        workerId,
+                        oomCounter,
+                        frameIndex,
+                        frameRowCount,
+                        keyColIndex,
+                        valueColIndex,
+                        pRosti,
+                        frameMemoryPools,
+                        raf,
+                        func,
+                        perWorkerLocks,
+                        circuitBreaker
+                );
+            }
+        } catch (Throwable th) {
+            Throwable failure = th;
+            try {
+                aggregateError.setError(th);
+            } catch (Throwable cleanupFailure) {
+                failure = Misc.foldCleanupFailure(failure, cleanupFailure);
+            }
+            try {
+                circuitBreaker.cancel();
+            } catch (Throwable cleanupFailure) {
+                failure = Misc.foldCleanupFailure(failure, cleanupFailure);
+            }
+            try {
+                doneLatch.detachResourceMemoryAndCountDown();
+            } catch (Throwable cleanupFailure) {
+                failure = Misc.foldCleanupFailure(failure, cleanupFailure);
+            }
+            CairoException.rethrowCleanupFailure(failure);
             return;
         }
-
-        try {
-            aggregateUnsafe(
-                    workerId,
-                    oomCounter,
-                    frameIndex,
-                    frameRowCount,
-                    keyColIndex,
-                    valueColIndex,
-                    pRosti,
-                    frameMemoryPools,
-                    raf,
-                    func,
-                    perWorkerLocks,
-                    circuitBreaker
-            );
-        } finally {
-            doneLatch.countDown();
-        }
+        doneLatch.detachResourceMemoryAndCountDown();
     }
 
     void of(
@@ -208,9 +298,11 @@ public class VectorAggregateEntry implements Mutable {
             @NotNull CountDownLatchSPI doneLatch,
             // OOM is not possible when aggregation is not keyed
             @Nullable AtomicInteger oomCounter,
+            @NotNull AsyncQueryErrorState aggregateError,
             @Nullable RostiAllocFacade raf,
             @NotNull PerWorkerLocks perWorkerLocks,
-            @NotNull ExecutionCircuitBreaker circuitBreaker
+            @NotNull SqlExecutionCircuitBreaker circuitBreaker,
+            @NotNull AsyncQueryProgressState progressState
     ) {
         this.frameIndex = frameIndex;
         this.frameRowCount = frameRowCount;
@@ -222,8 +314,10 @@ public class VectorAggregateEntry implements Mutable {
         this.startedCounter = startedCounter;
         this.doneLatch = doneLatch;
         this.oomCounter = oomCounter;
+        this.aggregateError = aggregateError;
         this.raf = raf;
         this.perWorkerLocks = perWorkerLocks;
         this.circuitBreaker = circuitBreaker;
+        this.progressState = progressState;
     }
 }
