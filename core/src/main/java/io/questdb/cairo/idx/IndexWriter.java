@@ -324,6 +324,14 @@ public interface IndexWriter extends Closeable, Mutable {
      */
     void rollbackValues(long maxValue);
 
+    /**
+     * Returns true if this writer currently holds more sparse generations than {@code threshold}
+     * and {@link #sealIfMultiGen(int)} would seal them.
+     */
+    default boolean needsSeal(int threshold) {
+        return false;
+    }
+
     default void seal() {
     }
 

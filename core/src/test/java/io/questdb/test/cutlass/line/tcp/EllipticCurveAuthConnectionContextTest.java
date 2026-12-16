@@ -144,7 +144,7 @@ public class EllipticCurveAuthConnectionContextTest extends BaseLineTcpContextTe
                 // an authenticator blowing up is a server fault, unlike the client sending
                 // something malformed, so this one keeps both the severity and the error counter
                 // that the health check reads
-                capture.drain(LogCapture.STOP_DRAIN_TIMEOUT_MS);
+                capture.drain();
                 capture.assertLoggedRE("C i\\.q\\.c\\.l\\.t\\.LineTcpConnectionContext \\[\\d+] unhandled error while authenticating \\[error=");
                 Assert.assertEquals(unhandledErrorsBefore + 1, healthMetrics.unhandledErrorsCount());
             });
@@ -507,7 +507,7 @@ public class EllipticCurveAuthConnectionContextTest extends BaseLineTcpContextTe
                 // the authenticator must reject the key id itself. Letting Utf8s.toString() throw
                 // instead disconnects the client just the same, so the log line is the only
                 // observable that tells the two apart
-                capture.drain(LogCapture.STOP_DRAIN_TIMEOUT_MS);
+                capture.drain();
                 capture.assertLogged("authentication failed, key id is not valid UTF-8 [keyId=");
                 capture.assertNotLogged("cannot convert invalid UTF-8 sequence to UTF-16");
                 // a client that speaks the wrong protocol is not a server fault. The counter this
@@ -540,7 +540,7 @@ public class EllipticCurveAuthConnectionContextTest extends BaseLineTcpContextTe
                 Assert.assertNull(sentBytes);
                 // malformed client input is not a server fault, so the context logs the failure
                 // at ERROR and never at CRITICAL
-                capture.drain(LogCapture.STOP_DRAIN_TIMEOUT_MS);
+                capture.drain();
                 capture.assertLoggedRE("E i\\.q\\.c\\.l\\.t\\.LineTcpConnectionContext \\[\\d+] authentication failed \\[error=invalid base64 encoding \\[string=abcde], errno=-1]");
                 capture.assertNotLogged("C i.q.c.l.t.LineTcpConnectionContext");
                 // ...and for the same reason it must not move the health counter either, which the
@@ -598,7 +598,7 @@ public class EllipticCurveAuthConnectionContextTest extends BaseLineTcpContextTe
                 recvBuffer = "anything\n";
                 handleContextIO0();
                 Assert.assertTrue(disconnected);
-                capture.drain(LogCapture.STOP_DRAIN_TIMEOUT_MS);
+                capture.drain();
                 capture.assertLoggedRE("C i\\.q\\.c\\.l\\.t\\.LineTcpConnectionContext \\[\\d+] unhandled error while authenticating \\[error=");
                 Assert.assertEquals(unhandledErrorsBefore + 1, healthMetrics.unhandledErrorsCount());
             });

@@ -3663,6 +3663,9 @@ public class CheckpointTest extends AbstractCairoTest {
             setProperty(PropertyKey.CAIRO_LEGACY_SNAPSHOT_INSTANCE_ID, snapshotId);
             setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 512);
             setProperty(PropertyKey.CAIRO_O3_MID_PARTITION_MAX_SPLITS, 50);
+            // createCompositeIndexedDay writes 3 generations to s.pv.0; threshold 3 keeps s.pv.1 absent
+            // before the checkpoint and triggers an in-place seal into s.pv.1 on the post-checkpoint commit.
+            setProperty(PropertyKey.CAIRO_POSTING_SEAL_GEN_THRESHOLD, 3);
 
             createCompositeIndexedDay("ci_indexed", ", INDEX(s TYPE POSTING)", true);
             createCompositeIndexedDay("ci_plain", "", true);
@@ -5785,11 +5788,12 @@ public class CheckpointTest extends AbstractCairoTest {
 
                 @Override
                 public long openRW(LPSZ name, int opts) {
-                    final long fd = super.openRW(name, opts);
-                    if (fd > -1 && Utf8s.containsAscii(name, tableToken.getDirName()) && Utf8s.endsWithAscii(name, WalUtils.TXNLOG_FILE_NAME)) {
-                        fds.add(fd);
-                    }
-                    return fd;
+                    return track(name, super.openRW(name, opts));
+                }
+
+                @Override
+                public long openRWExisting(LPSZ name) {
+                    return track(name, super.openRWExisting(name));
                 }
 
                 private void onFlush(long fd) {
@@ -5800,6 +5804,13 @@ public class CheckpointTest extends AbstractCairoTest {
                             throw new RuntimeException(e);
                         }
                     }
+                }
+
+                private long track(LPSZ name, long fd) {
+                    if (fd > -1 && Utf8s.containsAscii(name, tableToken.getDirName()) && Utf8s.endsWithAscii(name, WalUtils.TXNLOG_FILE_NAME)) {
+                        fds.add(fd);
+                    }
+                    return fd;
                 }
             };
             final byte[] image;
