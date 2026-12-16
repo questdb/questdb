@@ -66,7 +66,7 @@ final class NullRowEvaluator implements Mutable {
         default -> TreeWalk.STOP;
     };
     private static final ExpressionVisitor INFALLIBLE_OVER_COLUMNS = expression ->
-            !(expression instanceof FunctionExpression call) || areArgumentsInfallible(call) || !LogicalPlans.readsColumn(call)
+            !(expression instanceof FunctionExpression call) || isCallInfallible(call) || !LogicalPlans.readsColumn(call)
                     ? TreeWalk.CONTINUE : TreeWalk.STOP;
     private final ObjList<ArgumentValues> argumentValues = new ObjList<>();
     private final OptimiserContext context;
@@ -185,7 +185,8 @@ final class NullRowEvaluator implements Mutable {
     }
 
     /**
-     * Whether a call of the expression may fail on a value of a column it reads, see {@link #isArgumentInfallible}.
+     * Whether a call of the expression may fail on a value of a column it reads: on the conversion of an argument, see
+     * {@link #isArgumentInfallible}, or on a value its factory declares fallible, see {@link FunctionFactory#isFallible}.
      */
     static boolean mayFailOnColumnValue(BoundExpression expression) {
         return !expression.walk(INFALLIBLE_OVER_COLUMNS);
@@ -219,6 +220,14 @@ final class NullRowEvaluator implements Mutable {
             }
         }
         return true;
+    }
+
+    /**
+     * Whether the call fails on no value of its arguments, see {@link #isArgumentInfallible} and
+     * {@link FunctionFactory#isFallible}.
+     */
+    private static boolean isCallInfallible(FunctionExpression call) {
+        return areArgumentsInfallible(call) && !call.getOverload().getFactory().isFallible(call.getArguments());
     }
 
     private static boolean isCoarseTime(int type) {

@@ -140,6 +140,9 @@ final class NullExtendedFilterCopy implements OptimiserPass {
                 || call.getOverload().getFactory() instanceof CoalesceFunctionFactory
                 || call.getOverload().getFactory() instanceof BetweenTimestampFunctionFactory;
         int result = isCheap || isFixedSizeArithmetic(call) ? INFALLIBLE : NOT_COPIED;
+        if (result == INFALLIBLE && call.getOverload().getFactory().isFallible(call.getArguments())) {
+            result = LogicalPlans.readsColumn(call) ? NOT_COPIED : FAILS_PER_EXECUTION;
+        }
         for (int i = 0, n = call.getArgumentCount(); i < n && result != NOT_COPIED; i++) {
             final BoundExpression argument = call.argumentAt(i);
             int argumentResult = classify(argument);

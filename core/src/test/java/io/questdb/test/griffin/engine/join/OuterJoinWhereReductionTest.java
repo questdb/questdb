@@ -121,6 +121,203 @@ public class OuterJoinWhereReductionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFallibleConjunctOfFullJoinReadsEveryRow() throws Exception {
+        // a FULL JOIN keeps the l row 'bad' that no r row matches, so WHERE reads its s and fails, whether it reduces
+        // the join to LEFT or, with r.v > 0, to INNER
+        assertMemoryLeak(() -> {
+            createFallibleTables();
+            for (String where : new String[]{"l.s > 0", "l.s > 0 AND r.v > 0"}) {
+                assertQuery("SELECT l.k, r.k FROM l FULL JOIN r ON l.k = r.k WHERE " + where)
+                        .noLeakCheck()
+                        .failsWith("inconvertible value: `bad` [VARCHAR -> INT]");
+            }
+        });
+    }
+
+    @Test
+    public void testFallibleConjunctOverSubqueryOfReducedJoin() throws Exception {
+        // the WHERE of the sub-query reduces the join to INNER as it binds, and the outer WHERE, which may fail on a
+        // value of s, still reads only the rows the outer join kept, not the l row 'bad' that no r row matches
+        assertMemoryLeak(() -> {
+            createFallibleTables();
+            final String expected = """
+                    ls\trk
+                    7\t2
+                    """;
+            for (String join : new String[]{"l RIGHT JOIN r ON l.k = r.k", "r LEFT JOIN l ON l.k = r.k"}) {
+                assertQuery("SELECT * FROM (SELECT l.s ls, r.k rk FROM " + join + " WHERE l.x > 1) WHERE ls > 0")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanNotContaining("Outer Join")
+                        .returns(expected);
+                assertQuery("WITH j AS (SELECT l.s ls, r.k rk FROM " + join + " WHERE l.x > 1) SELECT * FROM j WHERE ls > 0")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns(expected);
+                assertQuery("SELECT ls, rk FROM (SELECT l.s ls, l.x lx, r.k rk FROM " + join + ") WHERE lx > 1 AND ls > 0")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns(expected);
+            }
+            assertQuery("SELECT * FROM (SELECT l.s ls, r.k rk FROM l JOIN r ON l.k = r.k WHERE l.x > 1) WHERE ls > 0")
+                    .noLeakCheck()
+                    .failsWith("inconvertible value: `bad` [VARCHAR -> INT]");
+        });
+    }
+
+    @Test
+    public void testFallibleOnConjunctOfReducedJoinFiltersJoinedRows() throws Exception {
+        // an outer join evaluates its ON clause on the rows its keys match, so once WHERE reduces it, the conjuncts of
+        // the ON clause that may fail on a column value still read those rows alone, whichever input they read: r.s
+        // holds 'zz' and l.s 'bad' on rows no key matches
+        assertMemoryLeak(() -> {
+            createFallibleTables();
+            final String expected = """
+                    lk\trk
+                    2\t2
+                    """;
+            for (String query : new String[]{
+                    "SELECT l.k lk, r.k rk FROM l RIGHT JOIN r ON l.k = r.k AND r.s > 0 WHERE l.x > 1",
+                    "SELECT l.k lk, r.k rk FROM r LEFT JOIN l ON l.k = r.k AND r.s > 0 WHERE l.x > 1",
+                    "SELECT l.k lk, r.k rk FROM l RIGHT JOIN r ON l.k = r.k AND l.s > 0 WHERE l.x > 1",
+                    "SELECT l.k lk, r.k rk FROM l FULL JOIN r ON l.k = r.k AND l.s > 0 WHERE r.v > 0 AND l.x > 1",
+                    "SELECT l.k lk, r.k rk FROM l FULL JOIN r ON l.k = r.k AND r.s > 0 AND l.s > 0 WHERE r.v > 0 AND l.x > 1",
+                    "SELECT lk, rk FROM (SELECT l.k lk, r.k rk, l.x lx FROM l RIGHT JOIN r ON l.k = r.k AND r.s > 0) WHERE lx > 1",
+                    "SELECT lk, rk FROM (SELECT l.k lk, r.k rk, l.x lx FROM r LEFT JOIN l ON l.k = r.k AND r.s > 0) WHERE lx > 1",
+            }) {
+                assertQuery(query)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanNotContaining("Outer Join")
+                        .returns(expected);
+            }
+            assertQuery("SELECT l.k lk, r.k rk FROM l FULL JOIN r ON l.k = r.k AND r.s > 0 WHERE l.x > 1 ORDER BY lk")
+                    .noLeakCheck()
+                    .returns("""
+                            lk\trk
+                            2\t2
+                            3\tnull
+                            """);
+            // WHERE reads every r row the RIGHT JOIN keeps, and the INNER JOIN spelling reads r.s on every r row
+            assertQuery("SELECT l.k lk, r.k rk FROM l RIGHT JOIN r ON l.k = r.k WHERE l.x > 1 AND r.s > 0")
+                    .noLeakCheck()
+                    .failsWith("inconvertible value: `zz` [VARCHAR -> INT]");
+            assertQuery("SELECT l.k lk, r.k rk FROM l JOIN r ON l.k = r.k AND r.s > 0 WHERE l.x > 1")
+                    .noLeakCheck()
+                    .failsWith("inconvertible value: `zz` [VARCHAR -> INT]");
+        });
+    }
+
+    @Test
+    public void testFallibleConjunctStaysAboveReducedLeftJoin() throws Exception {
+        // l.s > 0 drops the rows LEFT JOIN l NULL-extends, so it joins INNER, yet the LEFT JOIN drops the l row 'bad'
+        // that no r row matches before WHERE reads it, so l.s > 0 filters the rows the join keeps, not the scan of l
+        assertMemoryLeak(() -> {
+            createFallibleTables();
+            assertQuery("SELECT l.k lk, r.k rk FROM r LEFT JOIN l ON l.k = r.k WHERE l.s > 0 ORDER BY rk")
+                    .noLeakCheck()
+                    .withPlan("""
+                            Encode sort
+                              keys: [rk]
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: l.k=r.k
+                                      filter: 0<l.s
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: r
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: l
+                            """)
+                    .returns("""
+                            lk	rk
+                            2	2
+                            5	5
+                            """);
+            // the ON clause filters the rows the reduced join keeps, as the LEFT JOIN read it on matched rows only
+            assertQuery("SELECT l.k lk, r.k rk FROM r LEFT JOIN l ON l.k = r.k AND l.s > 0 WHERE l.x > 1 ORDER BY rk")
+                    .noLeakCheck()
+                    .withPlanNotContaining("Outer Join")
+                    .returns("""
+                            lk	rk
+                            2	2
+                            """);
+        });
+    }
+
+    @Test
+    public void testFallibleConjunctStaysAboveReducedRightJoin() throws Exception {
+        // l.x > 1 drops the rows RIGHT JOIN r NULL-extends on its master side, so it joins INNER, yet the RIGHT JOIN
+        // drops the l row 'bad' that no r row matches before WHERE reads it: l.x > 1 and l.y < 5 filter the scan of l,
+        // and l.s > 0, which may fail on a value of s, the rows the join keeps
+        assertMemoryLeak(() -> {
+            createFallibleTables();
+            final String expected = """
+                    k	x	y	s	k1	v
+                    2	5	1	7	2	1
+                    """;
+            assertQuery("SELECT l.k, l.x, l.y, l.s, r.k, r.v FROM l RIGHT JOIN r ON l.k = r.k WHERE l.x > 1 AND l.y < 5 AND l.s > 0")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Filter filter: 0<l.s\n", "filter: (1<x and y<5)\n")
+                    .withPlanNotContaining("Outer Join")
+                    .returns(expected);
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            bindVariableService.setInt(1, 5);
+            bindVariableService.setInt(2, 0);
+            assertQuery("SELECT l.k, l.x, l.y, l.s, r.k, r.v FROM l RIGHT JOIN r ON l.k = r.k WHERE l.x > $1 AND l.y < $2 AND l.s > $3")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Filter filter: $2::int<l.s\n")
+                    .returns(expected);
+            bindVariableService.clear();
+            // the INNER JOIN spelling reads every l row, as it does on the legacy planner
+            assertQuery("SELECT l.k, r.k FROM l JOIN r ON l.k = r.k WHERE l.x > 1 AND l.y < 5 AND l.s > 0")
+                    .noLeakCheck()
+                    .failsWith("inconvertible value: `bad` [VARCHAR -> INT]");
+        });
+    }
+
+    @Test
+    public void testFallibleConjunctStaysAtReducedRightJoin() throws Exception {
+        // l JOIN m keeps the l row 'bad', which RIGHT JOIN r drops, so l.s > m.v, which reads l and m and may fail on a
+        // value of s, filters the rows RIGHT JOIN r keeps once l.x > 1 reduces it to INNER, not those of l JOIN m
+        assertMemoryLeak(() -> {
+            createFallibleTables();
+            execute("CREATE TABLE m (k INT, v INT)");
+            execute("INSERT INTO m VALUES (2, 6), (3, 0), (5, 1)");
+            assertQuery("SELECT l.k lk, m.v, r.k rk FROM l JOIN m ON l.k = m.k RIGHT JOIN r ON l.k = r.k WHERE l.x > 1 AND l.s > m.v ORDER BY rk")
+                    .noLeakCheck()
+                    .withPlanNotContaining("Outer Join")
+                    .returns("""
+                            lk	v	rk
+                            2	6	2
+                            """);
+            // the ON clause of a LEFT JOIN reads the rows of l JOIN m that r matches as well, so once r.v > 0 reduces
+            // it, l.s > m.v stays at the join with r rather than at l JOIN m, which keeps the l row 'bad' of id 3
+            assertQuery("SELECT l.k lk, m.v, r.k rk FROM l JOIN m ON l.k = m.k LEFT JOIN r ON r.k = l.k AND l.s > m.v WHERE r.v > 0 ORDER BY rk")
+                    .noLeakCheck()
+                    .withPlanNotContaining("Outer Join")
+                    .returns("""
+                            lk	v	rk
+                            2	6	2
+                            5	1	5
+                            """);
+            // in the ON clause, l.s > m.v reads the rows of l JOIN m that r matches, not the l row 'bad' of id 3
+            assertQuery("SELECT l.k lk, m.v, r.k rk FROM l JOIN m ON l.k = m.k RIGHT JOIN r ON l.k = r.k AND l.s > m.v WHERE l.x > 1 ORDER BY rk")
+                    .noLeakCheck()
+                    .withPlanNotContaining("Outer Join")
+                    .returns("""
+                            lk	v	rk
+                            2	6	2
+                            """);
+        });
+    }
+
+    @Test
     public void testForwardReferenceOfReducedJoinFails() throws Exception {
         // the ON clause of the written FULL JOIN reads c, which joins later, so the query fails although WHERE reduces
         // the FULL JOIN to INNER, whose ON clause may read c
@@ -243,6 +440,14 @@ public class OuterJoinWhereReductionTest extends AbstractCairoTest {
             }
         }
         return columns.toString();
+    }
+
+    // the l row 'bad' matches no r row
+    private static void createFallibleTables() throws SqlException {
+        execute("CREATE TABLE l (k INT, x INT, y INT, s VARCHAR)");
+        execute("INSERT INTO l VALUES (2, 5, 1, '7'), (3, 5, 1, 'bad'), (5, 0, 1, '9')");
+        execute("CREATE TABLE r (k INT, v INT, s VARCHAR)");
+        execute("INSERT INTO r VALUES (2, 1, '1'), (5, 2, '2'), (6, 3, 'zz')");
     }
 
     private static void createTables() throws SqlException {

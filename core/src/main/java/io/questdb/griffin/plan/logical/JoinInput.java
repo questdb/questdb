@@ -82,6 +82,7 @@ public final class JoinInput implements PlanFactSource {
     private BoundExpression onResidual;
     private int position = -1;
     private BoundExpression postJoinFilter;
+    private JoinKind reducedJoinType;
     private BoundExpression slaveFilter;
     private BoundExpression slaveNullKeyCheck;
     private SymbolKey timeFrameKey;
@@ -97,6 +98,7 @@ public final class JoinInput implements PlanFactSource {
     public void dropMasterNullExtension() {
         assert joinType == JoinKind.RIGHT_OUTER || joinType == JoinKind.FULL_OUTER : joinType;
         isMasterNullingReduced = true;
+        recordReducedJoinType();
         if (joinType == JoinKind.FULL_OUTER) {
             joinType = JoinKind.LEFT_OUTER;
         } else {
@@ -110,11 +112,23 @@ public final class JoinInput implements PlanFactSource {
      */
     public void dropSlaveNullExtension() {
         assert joinType == JoinKind.LEFT_OUTER || joinType == JoinKind.FULL_OUTER : joinType;
+        recordReducedJoinType();
         if (joinType == JoinKind.FULL_OUTER) {
             joinType = JoinKind.RIGHT_OUTER;
         } else {
             dropNullExtension();
         }
+    }
+
+    /**
+     * Joins the step with the type that a filter after it reduces the type it was written with to, recording the outer
+     * type it reduces, see {@link #getReducedJoinType}.
+     */
+    public void reduceJoinType(JoinKind type) {
+        if (type != joinType && joinType.isOuter()) {
+            recordReducedJoinType();
+        }
+        joinType = type;
     }
 
     /**
@@ -169,6 +183,7 @@ public final class JoinInput implements PlanFactSource {
         onResidual = null;
         position = -1;
         postJoinFilter = null;
+        reducedJoinType = null;
         slaveFilter = null;
         slaveNullKeyCheck = null;
         timeFrameKey = null;
@@ -382,6 +397,17 @@ public final class JoinInput implements PlanFactSource {
 
     public BoundExpression getPostJoinFilter() {
         return postJoinFilter;
+    }
+
+    /**
+     * The outer type the step was written with when a filter first reduced it, at binding, see {@link #reduceJoinType},
+     * or in the optimiser, see {@link #dropMasterNullExtension} and {@link #dropSlaveNullExtension}; or null. A RIGHT
+     * step dropped the rows of its master that it matched no row with, and a LEFT step those of its own input, so the
+     * query never evaluated a filter after the step on them, while a FULL step dropped no row. The step evaluated its ON
+     * residual on the rows it joined, whatever its type.
+     */
+    public JoinKind getReducedJoinType() {
+        return reducedJoinType;
     }
 
     /**
@@ -725,6 +751,10 @@ public final class JoinInput implements PlanFactSource {
         this.postJoinFilter = postJoinFilter;
     }
 
+    public void setReducedJoinType(JoinKind reducedJoinType) {
+        this.reducedJoinType = reducedJoinType;
+    }
+
     public void setSlaveFilter(BoundExpression slaveFilter) {
         this.slaveFilter = slaveFilter;
     }
@@ -768,6 +798,7 @@ public final class JoinInput implements PlanFactSource {
         visitor.fact("joinType", joinType);
         visitor.fact("masterCopy", masterCopy);
         visitor.fact("nullExtension", nullExtension);
+        visitor.fact("reducedJoinType", reducedJoinType);
         visitor.fact("position", position);
         visitor.fact("timeFrameKey", timeFrameKey);
         visitor.fact("timeFrameScan", timeFrameScan);
@@ -812,6 +843,12 @@ public final class JoinInput implements PlanFactSource {
             final long pair = Numbers.encodeLowHighInts(key.getMasterColumnId(), key.getSlaveColumnId());
             final int index = keyPairCounts.keyIndex(pair);
             keyPairCounts.putAt(index, pair, index < 0 ? keyPairCounts.valueAt(index) + 1 : 1);
+        }
+    }
+
+    private void recordReducedJoinType() {
+        if (reducedJoinType == null) {
+            reducedJoinType = joinType;
         }
     }
 

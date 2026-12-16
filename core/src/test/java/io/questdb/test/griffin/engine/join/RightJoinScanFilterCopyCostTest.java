@@ -1013,7 +1013,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                             + " WHERE a.id > 0 AND md5(a.s) IS NOT NULL"
             );
             final String equiFullBelow = planFrom(equiFull, "Hash Left Outer Join Light");
-            Assert.assertTrue(equiFullBelow, equiFullBelow.contains("Async Filter") && equiFullBelow.contains("filter: (0<id and md5(s) is not null)"));
+            Assert.assertTrue(equiFullBelow, equiFullBelow.contains(EXPECTED_ASYNC_FILTER) && equiFullBelow.contains("filter: (0<id and md5(s) is not null)"));
             Assert.assertEquals(equiFullBelow, 1, countOccurrences(equiFullBelow, "md5("));
 
             final String nonEquiFullMixed = "SELECT a.id, b.k FROM a FULL JOIN b ON a.v > b.v WHERE a.id > 0 AND md5(a.s) IS NOT NULL";
@@ -1281,7 +1281,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                             + " WHERE id > 0 AND md5(s) IS NOT NULL"
             );
             final String outerWhereBelow = planFrom(outerWhereSubq, "Hash Join Light");
-            Assert.assertTrue(outerWhereBelow, outerWhereBelow.contains("Async Filter") && outerWhereBelow.contains("filter: (0<id and md5(s) is not null)"));
+            Assert.assertTrue(outerWhereBelow, outerWhereBelow.contains(EXPECTED_ASYNC_FILTER) && outerWhereBelow.contains("filter: (0<id and md5(s) is not null)"));
             Assert.assertEquals(outerWhereBelow, 1, countOccurrences(outerWhereBelow, "md5("));
 
             // CTE wrapping RIGHT JOIN
@@ -2421,8 +2421,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Cross Join")
                     .returns(expectedChained);
-            final String skipCloneBelowOuter = planFrom(skipCloneSql, "Hash Join Light");
-            assertEvaluatedInOrder(skipCloneBelowOuter, "to_lowercase(status)='filled'", "notional/qty");
+            assertEvaluatedAboveJoin(skipCloneSql, "a.notional/a.qty", "notional/qty", "to_lowercase(status)='filled'");
 
             final String skipClonePreservesLaterTableSql = """
                     SELECT a.id, b.id bid, c.id cid, d.id did
@@ -2444,7 +2443,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                             """);
             final String skipCloneLaterBelowOuter = planFrom(skipClonePreservesLaterTableSql, "Hash Join Light");
             Assert.assertTrue(skipCloneLaterBelowOuter, skipCloneLaterBelowOuter.contains("filter: 0<val"));
-            assertEvaluatedInOrder(skipCloneLaterBelowOuter, "to_lowercase(status)='filled'", "notional/qty");
+            assertEvaluatedAboveJoin(skipClonePreservesLaterTableSql, "a.notional/a.qty", "notional/qty", "to_lowercase(status)='filled'");
 
             final String[][] nonThrowingBareCases = {
                     {"a.s ~ '^[0-9]+$' AND a.k > 0 AND a.k < 30", "0<a.k"},
@@ -2543,8 +2542,8 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     ) WHERE (s ~ '^[0-9]+$' OR val = 999) AND k > 0 AND s > 100
                     ORDER BY id
                     """;
-            assertFailsAsInnerJoin(multiTablePushdownSql, "inconvertible value: `bad` [STRING -> INT]");
-            assertEvaluatedInOrder(planFrom(multiTablePushdownSql, "Hash Join Light"), "0<k", "100<s");
+            assertReturnsWhereOuterJoinReduces(multiTablePushdownSql, "id\tval\n1\t10\n", "inconvertible value: `bad` [STRING -> INT]");
+            assertEvaluatedAboveJoin(multiTablePushdownSql, "100<a.s", "100<s", "0<k");
             for (String innerWhere : new String[]{
                     "a.s ~ '^[0-9]+$' OR a.s IS NULL",
                     "b.val = 10",
@@ -2556,15 +2555,14 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                         + " WHERE " + innerWhere
                         + ") WHERE s > 100 ORDER BY id";
                 if (innerWhere.contains("b.val")) {
-                    assertFailsAsInnerJoin(innerGuardedSql, "inconvertible value: `bad` [STRING -> INT]");
-                    continue;
-                }
-                assertQuery(innerGuardedSql).noLeakCheck().returns("id\ts\n1\t200\n");
-                if (innerWhere.contains("rnd_int")) {
-                    final String below = planFrom(innerGuardedSql, "Hash Join Light");
-                    Assert.assertFalse(innerGuardedSql + '\n' + below, below.contains("100<s"));
+                    assertReturnsWhereOuterJoinReduces(innerGuardedSql, "id\ts\n1\t200\n", "inconvertible value: `bad` [STRING -> INT]");
+                    assertEvaluatedAboveJoin(innerGuardedSql, "100<a.s", "100<s");
+                } else if (innerWhere.contains("rnd_int")) {
+                    assertQuery(innerGuardedSql).noLeakCheck().returns("id\ts\n1\t200\n");
+                    assertEvaluatedAboveJoin(innerGuardedSql, "100<a.s", "100<s");
                 } else {
-                    assertEvaluatedInOrder(planFrom(innerGuardedSql, "Hash Join Light"), "s ~ ^[0-9]+$", "100<s");
+                    assertQuery(innerGuardedSql).noLeakCheck().returns("id\ts\n1\t200\n");
+                    assertEvaluatedAboveJoin(innerGuardedSql, "100<a.s", "100<s", "s ~ ^[0-9]+$");
                 }
             }
             bindVariableService.clear();
@@ -2587,7 +2585,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     ORDER BY a.id
                     """;
             assertQuery(innerOnBehindRightSql).noLeakCheck().returns("id\tval\tcid\teid\n1\t10\t1\t1\n");
-            assertEvaluatedInOrder(planFrom(innerOnBehindRightSql, "Hash Join Light"), "s ~ ^[0-9]+$", "100<s");
+            assertEvaluatedAboveJoin(innerOnBehindRightSql, "100<a.s", "100<s", "s ~ ^[0-9]+$");
             bindVariableService.clear();
             bindVariableService.setStr(0, "bad");
             assertFailsAsInnerJoin("""
@@ -2742,8 +2740,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                             id\tval\tcid\teid
                             1\t10\t1\t1
                             """);
-            final String cachedRejectingBelow = planFrom(cachedRejectingThrowingSql, "condition: c.id=a.id");
-            assertEvaluatedInOrder(cachedRejectingBelow, "to_lowercase(status)='filled'", "notional/qty");
+            assertEvaluatedAbove(cachedRejectingThrowingSql, "condition: c.id=a.id", "a.notional/a.qty", "notional/qty", "to_lowercase(status)='filled'");
 
             bindVariableService.clear();
             bindVariableService.setInt(0, 5);
@@ -2828,8 +2825,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining("Cross Join")
                     .returns(expectedChained);
-            final String compoundBelow = planFrom(compoundNullOnNullRowSql, "Hash Join Light");
-            assertEvaluatedInOrder(compoundBelow, "s ~ ^[0-9]+$", "k+id", "100<s");
+            assertEvaluatedAboveJoin(compoundNullOnNullRowSql, "100<a.s", "100<s", "s ~ ^[0-9]+$", "k+id");
             bindVariableService.clear();
 
             assertQuery("""
@@ -2865,21 +2861,14 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     "SELECT a.id, b.val FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id WHERE b.val = 10 AND a.lg = 100L AND a.s > 100 ORDER BY a.id",
             }) {
                 if (sql.contains("b.val = 10 AND a.lg > 0")) {
-                    assertFailsAsInnerJoin(sql, "inconvertible value: `bad` [STRING -> INT]");
-                    assertEvaluatedInOrder(planFrom(sql, "Hash Join Light"), "0<lg", "100<s");
-                    continue;
-                }
-                assertQuery(sql)
-                        .noLeakCheck()
-                        .withPlanContaining(EXPECTED_ASYNC_FILTER)
-                        .returns(expectedSingle);
-                final String below = planFrom(sql, "Hash Join Light");
-                if (sql.contains("a.lg = 100L")) {
-                    assertEvaluatedInOrder(below, "lg=100", "100<s");
+                    assertReturnsWhereOuterJoinReduces(sql, expectedSingle, "inconvertible value: `bad` [STRING -> INT]");
                 } else {
-                    Assert.assertTrue(sql + '\n' + below, below.contains("0<lg"));
-                    Assert.assertFalse(sql + '\n' + below, below.contains("100<s"));
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .withPlanContaining(EXPECTED_ASYNC_FILTER)
+                            .returns(expectedSingle);
                 }
+                assertEvaluatedAboveJoin(sql, "100<a.s", "100<s", sql.contains("a.lg = 100L") ? "lg=100" : "0<lg");
             }
 
             final String innerJoinRightSql = """
@@ -2948,7 +2937,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .withPlanContaining("AdaptiveSymbolPattern")
                         .returns(expectedSingle);
-                Assert.assertTrue(planFrom(symPatRightJoinSql, "Hash Join Light").contains("id!=2 and 100<s"));
+                assertEvaluatedAboveJoin(symPatRightJoinSql, "100<a.s", "100<s", "id!=2");
 
                 final String symPatSingleSql = "SELECT a.id FROM a_sc a"
                         + " WHERE a.idx_sym ~ '^s1' AND a.id != 2 AND a.s > 100 ORDER BY a.id";
@@ -3165,7 +3154,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             final String strGtBindSql = "SELECT a.id, b.val FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id"
                     + " WHERE a.s ~ '^[0-9]+$' AND a.s > $1 ORDER BY a.id";
             assertQuery(strGtBindSql).noLeakCheck().returns(expectedHit);
-            Assert.assertTrue(planFrom(strGtBindSql, "Hash Join Light").contains("filter: (s ~ ^[0-9]+$ and "));
+            assertEvaluatedAboveJoin(strGtBindSql, "$0::int<a.s", "::int<", "s ~ ^[0-9]+$");
 
             bindVariableService.clear();
             bindVariableService.define(0, ColumnType.encodeArrayType(ColumnType.DOUBLE, 1), 0);
@@ -3244,7 +3233,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     "SELECT sub.id, b.val FROM (SELECT a.id, a.s, d.k FROM a_sc a INNER JOIN d_sc d ON a.id = d.id) sub RIGHT JOIN b_sc b ON sub.id = b.id WHERE (sub.k = 1 OR sub.id = 999) AND sub.s > 100 ORDER BY sub.id",
                     "SELECT sub.id, b.val FROM (SELECT a.id, a.s FROM a_sc a INNER JOIN d_sc d ON a.id = d.id WHERE d.k = 1) sub RIGHT JOIN b_sc b ON sub.id = b.id WHERE sub.s > 100 ORDER BY sub.id",
             }) {
-                assertFailsAsInnerJoin(sql, sql.contains("notional") ? "Division by zero" : "inconvertible value: `bad` [STRING -> INT]");
+                assertReturnsWhereOuterJoinReduces(sql, expectedHit, sql.contains("notional") ? "Division by zero" : "inconvertible value: `bad` [STRING -> INT]");
             }
             final String subMixedSql = """
                     SELECT sub.id, b.val
@@ -3253,8 +3242,8 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     WHERE sub.st = 'filled' AND sub.k > 0 AND sub.s > 100
                     ORDER BY sub.id
                     """;
-            assertFailsAsInnerJoin(subMixedSql, "inconvertible value: `bad` [STRING -> INT]");
-            assertEvaluatedInOrder(planFrom(subMixedSql, "Hash Join Light"), "0<k", "100<s");
+            assertReturnsWhereOuterJoinReduces(subMixedSql, expectedHit, "inconvertible value: `bad` [STRING -> INT]");
+            assertEvaluatedAboveJoin(subMixedSql, "100<sub.s", "100<s", "st='filled'", "0<k");
 
             final String subOffsetSql = """
                     SELECT sub.id, b.val
@@ -3263,10 +3252,8 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     WHERE sub.st = 'filled' AND sub.ts_plus >= '2024-01-05T02:00:00.000000Z' AND sub.s > 100
                     ORDER BY sub.id
                     """;
-            assertFailsAsInnerJoin(subOffsetSql, "inconvertible value: `bad` [STRING -> INT]");
-            final String subOffsetBelow = planFrom(subOffsetSql, "Hash Join Light");
-            Assert.assertTrue(subOffsetBelow, subOffsetBelow.contains("Interval forward scan"));
-            Assert.assertEquals(subOffsetBelow, 1, countOccurrences(subOffsetBelow, "100<s"));
+            assertReturnsWhereOuterJoinReduces(subOffsetSql, expectedHit, "inconvertible value: `bad` [STRING -> INT]");
+            assertEvaluatedAboveJoin(subOffsetSql, "100<sub.s", "100<s", "st='filled'", "Interval forward scan");
 
             assertFailsAsInnerJoin("""
                     SELECT sub.id, b.val
@@ -3304,13 +3291,13 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     WHERE b.val = b.id AND a.s > 100
                     ORDER BY a.id
                     """, "inconvertible value: `bad` [STRING -> INT]");
-            assertFailsAsInnerJoin("""
+            assertReturnsWhereOuterJoinReduces("""
                     SELECT a.id, b.val
                     FROM a_sc a
                     RIGHT JOIN b_eq b ON a.id = b.id
                     WHERE b.val = b.id AND a.s > 100
                     ORDER BY a.id
-                    """, "inconvertible value: `bad` [STRING -> INT]");
+                    """, "id\tval\n1\t1\n", "inconvertible value: `bad` [STRING -> INT]");
             for (String emptySql : new String[]{
                     "SELECT a.id, b.val FROM a_sc a INNER JOIN d_sc d ON a.id = d.id AND now() < '1970-01-01' RIGHT JOIN b_sc b ON a.id = b.id WHERE a.s > 100 ORDER BY a.id",
                     "SELECT id, val FROM (SELECT a.id, a.s, b.val FROM a_sc a INNER JOIN d_sc d ON a.id = d.id AND now() < '1970-01-01' RIGHT JOIN b_sc b ON a.id = b.id) WHERE s > 100 ORDER BY id",
@@ -3318,7 +3305,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             }) {
                 assertQuery(emptySql).noLeakCheck().returns("id\tval\n");
             }
-            assertFailsAsInnerJoin("""
+            assertReturnsWhereOuterJoinReduces("""
                     SELECT id, val
                     FROM (
                         SELECT a.id, a.s, b.val
@@ -3329,7 +3316,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     )
                     WHERE s > 100
                     ORDER BY id
-                    """, "inconvertible value: `bad` [STRING -> INT]");
+                    """, "id\tval\n1\t10\n", "inconvertible value: `bad` [STRING -> INT]");
 
             final String innerOnSameTableSql = """
                     SELECT a.id, b.val
@@ -3340,16 +3327,15 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     ORDER BY a.id
                     """;
             assertQuery(innerOnSameTableSql).noLeakCheck().returns(expectedHit);
-            final String innerOnSameBelow = planFrom(innerOnSameTableSql, "Hash Join Light");
-            assertEvaluatedInOrder(innerOnSameBelow, "s ~ ^[0-9]+$", "100<s");
-            assertFailsAsInnerJoin("""
+            assertEvaluatedAboveJoin(innerOnSameTableSql, "100<a.s", "100<s", "s ~ ^[0-9]+$");
+            assertQuery("""
                     SELECT a.id, b.val
                     FROM a_sc a
                     INNER JOIN d_sc d ON a.id = d.id AND d.id = 1
                     RIGHT JOIN b_sc b ON a.id = b.id
                     WHERE a.s > 100
                     ORDER BY a.id
-                    """, "inconvertible value: `bad` [STRING -> INT]");
+                    """).noLeakCheck().returns(expectedHit);
             final String innerOnKeepNonThrowSql = """
                     SELECT a.id, b.val
                     FROM a_sc a
@@ -3358,8 +3344,8 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     WHERE a.k > 0 AND a.s > 100
                     ORDER BY a.id
                     """;
-            assertFailsAsInnerJoin(innerOnKeepNonThrowSql, "inconvertible value: `bad` [STRING -> INT]");
-            assertEvaluatedInOrder(planFrom(innerOnKeepNonThrowSql, "Hash Join Light"), "0<k", "100<s");
+            assertQuery(innerOnKeepNonThrowSql).noLeakCheck().returns(expectedHit);
+            assertEvaluatedAboveJoin(innerOnKeepNonThrowSql, "100<a.s", "100<s", "0<k");
 
             for (String outerOnSql : new String[]{
                     "SELECT a.id, b.val FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id AND a.s ~ '^[0-9]+$' WHERE a.s > 100 ORDER BY a.id",
@@ -3367,7 +3353,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     "SELECT id, val FROM (SELECT a.id, a.s, b.val FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id AND a.s ~ '^[0-9]+$') WHERE s > 100 ORDER BY id",
             }) {
                 if (outerOnSql.contains("LEFT JOIN")) {
-                    assertFailsAsInnerJoin(outerOnSql, "inconvertible value: `bad` [STRING -> INT]");
+                    assertReturnsWhereOuterJoinReduces(outerOnSql, expectedHit, "inconvertible value: `bad` [STRING -> INT]");
                 } else {
                     assertQuery(outerOnSql).noLeakCheck().returns(expectedHit);
                 }
@@ -3380,9 +3366,8 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     ORDER BY a.id
                     """;
             assertQuery(outerOnKeepNonThrowSql).noLeakCheck().returns(expectedHit);
-            final String outerOnKeepBelow = planFrom(outerOnKeepNonThrowSql, "Hash Join Light");
-            Assert.assertTrue(outerOnKeepBelow, outerOnKeepBelow.contains("0<k"));
-            assertEvaluatedInOrder(outerOnKeepBelow, "s ~ ^[0-9]+$", "100<s");
+            Assert.assertTrue(planFrom(outerOnKeepNonThrowSql, "Hash Join Light").contains("0<k"));
+            assertEvaluatedAboveJoin(outerOnKeepNonThrowSql, "100<a.s", "100<s", "s ~ ^[0-9]+$");
 
             for (String transSql : new String[]{
                     "SELECT sub.id, b.val FROM (SELECT a.id, a.s FROM a_sc a INNER JOIN c_str c ON a.s = c.s) sub RIGHT JOIN b_sc b ON sub.id = b.id WHERE sub.id = 1 AND sub.s = 200 ORDER BY sub.id",
@@ -3420,9 +3405,8 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     ORDER BY a.id
                     """;
             assertQuery(balancedTreeSql).noLeakCheck().returns(expectedHit);
-            final String balancedBelow = planFrom(balancedTreeSql, "Hash Join Light");
-            Assert.assertTrue(balancedBelow, balancedBelow.contains("0<id"));
-            assertEvaluatedInOrder(balancedBelow, "s ~ ^[0-9]+$", "100<s");
+            Assert.assertTrue(planFrom(balancedTreeSql, "Hash Join Light").contains("0<id"));
+            assertEvaluatedAboveJoin(balancedTreeSql, "100<a.s", "100<s", "s ~ ^[0-9]+$");
 
             bindVariableService.clear();
             bindVariableService.setStr(0, "not_a_decimal");
@@ -3445,11 +3429,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     "SELECT sub.id, b.val FROM (SELECT a.id, a.s, d.dval FROM a_sc a RIGHT JOIN d_bad d ON a.id = d.id) sub RIGHT JOIN b_sc b ON sub.id = b.id WHERE sub.dval ~ '^[0-9]+$' AND sub.s > 100 ORDER BY sub.id",
                     "SELECT sub.id, b.val FROM (SELECT a.id, a.s, d.dval FROM a_sc a INNER JOIN d_bad d ON a.s = d.dval) sub RIGHT JOIN b_sc b ON sub.id = b.id WHERE b.val = 10 AND (sub.s > 100 OR sub.dval > 100) ORDER BY sub.id",
             }) {
-                if (subPostJoinSql.contains("d_bad")) {
-                    assertFailsAsInnerJoin(subPostJoinSql, "inconvertible value: `bad` [STRING -> INT]");
-                } else {
-                    assertQuery(subPostJoinSql).noLeakCheck().returns(expectedHit);
-                }
+                assertQuery(subPostJoinSql).noLeakCheck().returns(expectedHit);
             }
             assertQuery("""
                     SELECT sub.id, sub.uval, b.val
@@ -3582,7 +3562,8 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     WHERE b.val = 10 AND sub.id > 0 AND sub.uval::DECIMAL(6, 2) > 0m
                     ORDER BY sub.id, sub.uval
                     """;
-            assertFailsAsInnerJoin(unnestPrunedToNullSql, "inconvertible value: 1.0E30 [DOUBLE -> DECIMAL(6,2)]");
+            assertReturnsWhereOuterJoinReduces(unnestPrunedToNullSql, "id\tuval\tval\n1\t1.0\t10\n1\t2.0\t10\n", "inconvertible value: 1.0E30 [DOUBLE -> DECIMAL(6,2)]");
+            assertEvaluatedAboveJoin(unnestPrunedToNullSql, "sub.uval::DECIMAL(6,2)", "DECIMAL(6,2)", "0<id");
 
             final String unnestMixedSql = """
                     SELECT sub.id, sub.uval, b.val
@@ -3595,8 +3576,8 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     WHERE b.val = 10 AND sub.id > 0 AND sub.uval > 0.0 AND sub.uval::DECIMAL(6, 2) > 0m
                     ORDER BY sub.id, sub.uval
                     """;
-            assertFailsAsInnerJoin(unnestMixedSql, "inconvertible value: 1.0E30 [DOUBLE -> DECIMAL(6,2)]");
-            assertEvaluatedInOrder(planFrom(unnestMixedSql, "Hash Join Light"), "0.0<u.val", "DECIMAL(6,2)");
+            assertReturnsWhereOuterJoinReduces(unnestMixedSql, "id\tuval\tval\n1\t1.0\t10\n1\t2.0\t10\n", "inconvertible value: 1.0E30 [DOUBLE -> DECIMAL(6,2)]");
+            assertEvaluatedAboveJoin(unnestMixedSql, "sub.uval::DECIMAL(6,2)", "DECIMAL(6,2)", "0.0<u.val");
 
             assertQuery("""
                     SELECT a.id, u.val
@@ -3620,7 +3601,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                 final String sql = "SELECT a.id, b.val FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id"
                         + " WHERE a.s ~ '^[0-9]+$' AND (" + sibling + ") AND a.s > 100 ORDER BY a.id";
                 assertQuery(sql).noLeakCheck().returns(expectedHit);
-                assertEvaluatedInOrder(planFrom(sql, "Hash Join Light"), "s ~ ^[0-9]+$", "100<s");
+                assertEvaluatedAboveJoin(sql, "100<a.s", "100<s", "s ~ ^[0-9]+$");
             }
 
             assertQuery("""
@@ -3649,7 +3630,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .returns("id\tval\n");
-            assertFailsAsInnerJoin("""
+            assertReturnsWhereOuterJoinReduces("""
                     SELECT id, val
                     FROM (
                         SELECT a.id, a.s, b.val
@@ -3660,7 +3641,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     )
                     WHERE s > 100
                     ORDER BY id
-                    """, "inconvertible value: `bad` [STRING -> INT]");
+                    """, "id\tval\n1\t10\n", "inconvertible value: `bad` [STRING -> INT]");
             assertReturnsWhereInnerJoinFails("""
                     SELECT o.id, lat.lk, lat.cid
                     FROM b_sc o
@@ -3919,12 +3900,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                 final String sql = "SELECT a.id, b.val FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id"
                         + " WHERE a.s ~ '^[0-9]+$' AND (" + c[0] + ") AND a.s > 100 ORDER BY a.id";
                 assertQuery(sql).noLeakCheck().returns(expectedSingle);
-                final String below = planFrom(sql, "Hash Join Light");
-                if (c[1].startsWith("Interval")) {
-                    assertEvaluatedInOrder(below, "s ~ ^[0-9]+$", "100<s", c[1]);
-                } else {
-                    assertEvaluatedInOrder(below, "s ~ ^[0-9]+$", c[1], "100<s");
-                }
+                assertEvaluatedAboveJoin(sql, "100<a.s", "100<s", "s ~ ^[0-9]+$", c[1]);
             }
 
             final String[] prunedCheapSiblings = {
@@ -3944,8 +3920,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                 final String sql = "SELECT a.id, b.val FROM a_sc a RIGHT JOIN b_sc b ON a.id = b.id"
                         + " WHERE a.s ~ '^[0-9]+$' AND (" + sibling + ") AND a.s > 100 ORDER BY a.id";
                 assertQuery(sql).noLeakCheck().returns(expectedSingle);
-                final String below = planFrom(sql, "Hash Join Light");
-                assertEvaluatedInOrder(below, "s ~ ^[0-9]+$", "100<s");
+                assertEvaluatedAboveJoin(sql, "100<a.s", "100<s", "s ~ ^[0-9]+$");
             }
             final String nullImplicitConvSql = """
                     SELECT a.id, b.val
@@ -4010,6 +3985,29 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
     /**
      * Asserts that the scan evaluates the conjuncts, which no operator above repeats, in this order.
      */
+    /**
+     * The plan evaluates a conjunct that may fail on a column value on the rows of the join whose plan starts at
+     * {@code join}, where it reads {@code above}, and no input below the join evaluates it, where it would read
+     * {@code below}; the inputs evaluate the conjuncts below the join in their order, see
+     * {@link #assertEvaluatedInOrder}.
+     */
+    private static void assertEvaluatedAbove(String sql, String join, String above, String below, String... inputConjuncts) throws SqlException {
+        final String plan = explainPlan(sql);
+        final int at = plan.indexOf(join);
+        Assert.assertTrue(sql + '\n' + plan, at >= 0);
+        Assert.assertTrue(sql + '\n' + plan, plan.lastIndexOf(above, at) >= 0);
+        final String inputs = plan.substring(at);
+        Assert.assertFalse(sql + '\n' + plan, inputs.contains(below));
+        assertEvaluatedInOrder(inputs, inputConjuncts);
+    }
+
+    /**
+     * See {@link #assertEvaluatedAbove}, over the topmost hash join.
+     */
+    private static void assertEvaluatedAboveJoin(String sql, String above, String below, String... inputConjuncts) throws SqlException {
+        assertEvaluatedAbove(sql, "Hash Join Light", above, below, inputConjuncts);
+    }
+
     private static void assertEvaluatedInOrder(String plan, String... conjuncts) {
         int from = 0;
         for (String conjunct : conjuncts) {
@@ -4345,6 +4343,19 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
         final String innerSql = sql.replaceAll("(RIGHT|FULL OUTER|FULL) JOIN", "INNER JOIN");
         Assert.assertNotEquals(innerSql, sql);
         assertQuery(sql).noLeakCheck().expectSize().returns(expected);
+        assertQuery(innerSql).noLeakCheck().failsWith(innerJoinMessage);
+    }
+
+    /**
+     * The WHERE clause reduces the outer join, and a conjunct that may fail and reads the input whose rows the join drops
+     * stays at the join, which evaluates it on the rows it keeps alone, so the query returns them, as the outer join
+     * does. The INNER JOIN spelling, whose inputs each take the conjuncts that read them, fails on a value that an
+     * earlier conjunct drops over the join or over another input.
+     */
+    private void assertReturnsWhereOuterJoinReduces(String sql, String expected, String innerJoinMessage) throws Exception {
+        final String innerSql = sql.replaceAll("(RIGHT|FULL OUTER|FULL) JOIN", "INNER JOIN");
+        Assert.assertNotEquals(innerSql, sql);
+        assertQuery(sql).noLeakCheck().returns(expected);
         assertQuery(innerSql).noLeakCheck().failsWith(innerJoinMessage);
     }
 

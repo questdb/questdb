@@ -439,6 +439,20 @@ public interface FunctionFactory {
     }
 
     /**
+     * Whether the function the factory builds for the arguments may fail on some value of an argument, past the
+     * conversion of the argument to the type its parameter reads, which {@link NullValue#ofArgument} models: decimal
+     * arithmetic fails on an overflow and on a division by zero. The optimiser evaluates such a call over the columns of
+     * a join input on no row that the query does not evaluate it on. The answer holds for arguments {@link #newInstance}
+     * accepts. The default answers false.
+     *
+     * @param args the bound arguments of the call
+     * @return true when a value of an argument may fail the call
+     */
+    default boolean isFallible(@Transient ObjList<BoundExpression> args) {
+        return false;
+    }
+
+    /**
      * Returns true if the function is a group by function.
      *
      * @return true if the function is a group by function

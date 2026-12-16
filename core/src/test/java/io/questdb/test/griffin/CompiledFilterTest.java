@@ -2386,10 +2386,11 @@ public class CompiledFilterTest extends AbstractCairoTest {
             sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
 
             // Non-equality comparisons against NULL with a var-size column on
-            // either side must not JIT.
+            // either side must not JIT. Next to a conjunct the JIT accepts, the
+            // JIT compiles that conjunct alone and the Java filter evaluates the
+            // whole predicate on the rows it keeps, so the rows match the Java
+            // filter's.
             String[] nonJitQueries = {
-                    "SELECT count(*) FROM x WHERE null >= v AND d <= 0.7",
-                    "SELECT count(*) FROM x WHERE v >= null AND d <= 0.7",
                     "SELECT count(*) FROM x WHERE v < null",
                     "SELECT count(*) FROM x WHERE null > s",
             };
@@ -2398,6 +2399,29 @@ public class CompiledFilterTest extends AbstractCairoTest {
                     Assert.assertFalse("must not JIT: " + q, factory.usesCompiledFilter());
                 }
             }
+            String[] partialJitQueries = {
+                    "SELECT count(*) FROM x WHERE null >= v AND d <= 0.7",
+                    "SELECT count(*) FROM x WHERE v >= null AND d <= 0.7",
+                    "SELECT count(*) FROM x WHERE v >= null AND d <= 0.3",
+                    "SELECT count(*) FROM x WHERE d <= 0.3 AND null < s",
+            };
+            for (String q : partialJitQueries) {
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+                try (RecordCursorFactory factory = select(q)) {
+                    Assert.assertFalse(factory.usesCompiledFilter());
+                }
+                printSql(q);
+                final String expected = sink.toString();
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_FORCE_SCALAR, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    try (RecordCursorFactory factory = select(q)) {
+                        Assert.assertTrue("must JIT the conjunct over d: " + q, factory.usesCompiledFilter());
+                    }
+                    printSql(q);
+                    TestUtils.assertEquals(q, expected, sink);
+                }
+            }
+            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
 
             // var-size IS NULL / IS NOT NULL must continue to JIT (these lower
             // to EQ/NE against the NULL header IMM, which is the only legitimate

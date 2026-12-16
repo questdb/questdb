@@ -559,7 +559,7 @@ final class JoinBinder implements Mutable {
                             if (input.getJoinType().isMasterNulling() && !reducedType.isMasterNulling()) {
                                 input.setMasterNullingReduced(true);
                             }
-                            input.setJoinType(reducedType);
+                            input.reduceJoinType(reducedType);
                         }
                         reducedTypes.setPos(typeBase);
                         graph = bindJoinGraph(join, source, where, conjuncts, latestConjunctBase, latestOnInputBase, dependencyBase, modelBase, executionContext);

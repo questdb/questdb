@@ -31,6 +31,7 @@ import io.questdb.griffin.DecimalUtil;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.IntList;
@@ -47,6 +48,14 @@ public class SubDecimalFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "-(ΞΞ)";
+    }
+
+    /**
+     * The difference fails when it overflows the precision of its type.
+     */
+    @Override
+    public boolean isFallible(@Transient ObjList<BoundExpression> args) {
+        return true;
     }
 
     @Override
