@@ -114,11 +114,11 @@ public class TableSequencerAPI implements QuietCloseable {
         final Lock roleLock = engine.getRoleSwitchReadLock();
         roleLock.lock();
         try {
-            engine.verifyTableToken(tableToken);
+            tableToken = engine.verifyTableToken(tableToken);
             if (engine.isReadOnlyMode()) {
                 throw CairoException.readOnlyAccess();
             }
-            if (!tableToken.isWal() || tableToken.isMatView() || tableToken.isLiveView()
+            if (!tableToken.isWal() || tableToken.isView() || tableToken.isMatView() || tableToken.isLiveView()
                     || tableToken.isSystem() || tableToken.isProtected()) {
                 throw CairoException.nonCritical().put("Delta conversion requires an ordinary WAL table");
             }
@@ -215,12 +215,13 @@ public class TableSequencerAPI implements QuietCloseable {
                     }
                     if (!waitForDeltaPublication) {
                         // notifyDropped must not reacquire this non-reentrant sequencer lock.
-                        if (!engine.notifyDropped(tableToken, sequencer.lastTxn())) {
+                        final TableToken authoritative = sequencer.getTableToken();
+                        if (!engine.notifyDropped(authoritative, sequencer.lastTxn())) {
                             return false;
                         }
                         engine.fireRoleSwitchMintObserver();
                         sequencer.dropTable();
-                        getSeqTxnTracker(tableToken).notifyOnDrop();
+                        getSeqTxnTracker(authoritative).notifyOnDrop();
                         return true;
                     }
                 } finally {
@@ -638,7 +639,7 @@ public class TableSequencerAPI implements QuietCloseable {
                     throw TableReferenceOutOfDateException.of(tableToken);
                 }
                 if (tableSequencer.getTableToken().isDelta()) {
-                    throw CairoException.nonCritical().put("WAL writes are not supported for Delta tables");
+                    throw CairoException.tableModeTransition().put("WAL writes are not supported for Delta tables");
                 }
                 txn = tableSequencer.nextTxn(expectedSchemaVersion, walId, segmentId, segmentTxn, txnMinTimestamp, txnMaxTimestamp, txnRowCount);
             } finally {
@@ -661,6 +662,9 @@ public class TableSequencerAPI implements QuietCloseable {
             try {
                 if (!tableSequencer.getTableToken().equals(tableToken)) {
                     throw TableReferenceOutOfDateException.of(tableToken);
+                }
+                if (tableSequencer.getTableToken().isDelta()) {
+                    throw CairoException.tableModeTransition().put("WAL writes are not supported for Delta tables");
                 }
                 txn = tableSequencer.nextTxnIfLastTxn(expectedLastTxn, expectedSchemaVersion, walId, segmentId, segmentTxn, txnMinTimestamp, txnMaxTimestamp, txnRowCount);
             } finally {
@@ -1104,8 +1108,8 @@ public class TableSequencerAPI implements QuietCloseable {
 
     private TableSequencerImpl openSequencerInstance(CharSequence tableDir, Object tableToken) {
         TableToken token = (TableToken) tableToken;
-        TableToken current = engine.getTableTokenIfExists(token.getTableName());
-        if (current != null && current.equals(token)) {
+        TableToken current = engine.getUpdatedTableToken(token);
+        if (current != null && current.getTableId() == token.getTableId()) {
             token = current;
         }
         return new TableSequencerImpl(

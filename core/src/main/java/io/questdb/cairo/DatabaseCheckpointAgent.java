@@ -1009,7 +1009,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
 
     private boolean isMatViewBaseOutOfOrder(MatViewDefinition matViewDefinition, ObjHashSet<TableToken> remainingTables) {
         final TableToken baseTableToken = engine.getTableTokenIfExists(matViewDefinition.getBaseTableName());
-        if (baseTableToken == null || engine.isTableDropped(baseTableToken) || !baseTableToken.isWal() || baseTableToken.isView()) {
+        if (baseTableToken == null || engine.isTableDropped(baseTableToken) || !baseTableToken.isWal() || baseTableToken.isDelta() || baseTableToken.isView()) {
             return false;
         }
         if (remainingTables.contains(baseTableToken)) {

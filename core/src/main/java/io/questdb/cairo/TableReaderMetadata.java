@@ -459,6 +459,9 @@ public class TableReaderMetadata extends AbstractRecordMetadata implements Table
 
     public void updateTableToken(TableToken tableToken) {
         this.tableToken = tableToken;
+        if (tableToken.isDelta()) {
+            this.writeMode = TableWriteMode.DELTA_RUNS;
+        }
     }
 
     private TableReaderMetadataTransitionIndex applyTransition0(MemoryR newMetaMem, int existingColumnCount) {

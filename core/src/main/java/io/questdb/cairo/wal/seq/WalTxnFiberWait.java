@@ -53,21 +53,6 @@ public final class WalTxnFiberWait {
     }
 
     /**
-     * Waits until the pending Delta table switch for {@code tableToken} completes on {@code transitionToken}.
-     */
-    public static void awaitDeltaSwitchComplete(
-            CairoEngine engine,
-            TableToken tableToken,
-            TableToken transitionToken,
-            long switchTxn
-    ) {
-        final long deadline = System.nanoTime() + engine.getConfiguration().getWriterAsyncCommandMaxTimeout() * 1_000_000L;
-        while (!engine.isDeltaTableSwitchComplete(transitionToken, switchTxn)) {
-            awaitDeltaSwitchStep(engine, tableToken, switchTxn, deadline);
-        }
-    }
-
-    /**
      * Waits for any pending Delta table switch before admitting a sequenced writer, or throws
      * {@link EntryUnavailableException} immediately when {@code waitOnDeltaSwitch} is {@code false}.
      */

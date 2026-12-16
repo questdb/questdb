@@ -91,10 +91,6 @@ public class WalColumnarRowAppender extends AbstractColumnarRowAppender {
     protected long beginWrite(int rowCount) {
         walWriter.throwIfCommitPrepared("begin a columnar write");
         walWriter.checkDistressed();
-        if (walWriter.getTableToken().isDelta()) {
-            throw CairoException.schemaMismatch().put("table switched to Delta; reacquire the columnar appender [table=")
-                    .put(walWriter.getTableToken()).put(']');
-        }
         // Column files for a deferred schema change open when the segment rolls.
         // The roll opens an empty segment without copying rows, so it must never
         // find uncommitted rows. QWP commit batching relies on this invariant.

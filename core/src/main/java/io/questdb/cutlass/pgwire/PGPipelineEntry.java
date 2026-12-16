@@ -31,6 +31,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriterAPI;
+import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.arr.ArrayTypeDriver;
 import io.questdb.cairo.arr.ArrayView;
@@ -45,7 +46,6 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
-import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cutlass.SelectCacheKey;
 import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.CharacterStoreEntry;
@@ -96,6 +96,7 @@ import io.questdb.std.Transient;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Uuid;
 import io.questdb.std.Vect;
+import io.questdb.std.Os;
 import io.questdb.std.WeakSelfReturningObjectPool;
 import io.questdb.std.datetime.millitime.Dates;
 import io.questdb.std.str.DirectUtf8String;
@@ -473,6 +474,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         // awaiting a WAL -> DELTA conversion handoff or contended Delta writer waits outside the
         // lock so demotion is never blocked by a parked handoff.
         final var roleLock = engine.getRoleSwitchReadLock();
+        final long deadline = System.nanoTime() + engine.getConfiguration().getWriterAsyncCommandMaxTimeout() * 1_000_000L;
         while (true) {
             // Cheap early-out: if the node is already read-only before we attempt to acquire the lock,
             // skip the lock entirely. This is NOT the authoritative refusal -- the in-lock re-check below is.
@@ -518,8 +520,12 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                 pendingWriters.clear();
                 return;
             } catch (Throwable th) {
-                if (WalWriter.isDeltaSwitchRetry(th)) {
-                    // A switch raced the precheck. Release the fence before waiting and transferring the tail.
+                if (CairoEngine.isDeltaPublicationRetry(th)) {
+                    if (System.nanoTime() - deadline >= 0) {
+                        rollback(pendingWriters);
+                        throw kaput().put((Throwable) EntryUnavailableException.instance("Delta publication"));
+                    }
+                    // Release the fence before waiting on Delta publication or Run pressure.
                     continue;
                 }
                 rollback(pendingWriters);
@@ -838,9 +844,15 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                         // demote fence so the gate set and the fence set cannot drift apart -- the routing
                         // decision consults the shared ReadOnlyStatementGate predicate, not a second
                         // hand-built case list.
-                        if (ReadOnlyStatementGate.isRefusedOnReadOnly(this.sqlType, operation, engine.getConfiguration())) {
+                        // TRUNCATE fences each table individually inside SqlCompilerImpl.compileTruncate
+                        // so a multi-table TRUNCATE can retry table B without re-truncating table A.
+                        if (this.sqlType != CompiledQuery.TRUNCATE
+                                && ReadOnlyStatementGate.isRefusedOnReadOnly(this.sqlType, operation, engine.getConfiguration())) {
                             executeFenced(sqlExecutionContext);
                         } else {
+                            if (this.sqlType == CompiledQuery.TRUNCATE && engine.isReadOnlyMode()) {
+                                throw CairoException.readOnlyAccess();
+                            }
                             engine.getMetrics().pgWireMetrics().markStart();
                             try {
                                 engine.execute(sqlText, sqlExecutionContext);
@@ -1621,27 +1633,34 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         engine.getMetrics().pgWireMetrics().markStart();
         try {
             // WAL CTAS fences its metadata creation and individual commits, so F1 waits can release the role fence.
-            final Lock lock = operation instanceof CreateTableOperation create && create.isWalEnabled() && create.getSelectText() != null
-                    ? null : engine.getRoleSwitchReadLock();
+            final boolean fenced = !(operation instanceof CreateTableOperation create
+                    && create.isWalEnabled() && create.getSelectText() != null);
             final OperationFuture future;
-            if (lock != null) {
-                lock.lock();
-            }
-            try {
+            if (fenced) {
+                future = engine.runUnderRoleFence(
+                        () -> {
+                            if (engine.isReadOnlyMode()
+                                    && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration())) {
+                                throw CairoException.readOnlyAccess();
+                            }
+                            return operation.execute(sqlExecutionContext, tempSequence);
+                        },
+                        () -> {
+                            engine.flushDeltaWriteBuffersForDdl();
+                            Os.sleep(10);
+                        }
+                );
+            } else {
                 if (engine.isReadOnlyMode()
                         && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration())) {
                     throw CairoException.readOnlyAccess();
                 }
                 future = operation.execute(sqlExecutionContext, tempSequence);
-            } finally {
-                if (lock != null) {
-                    lock.unlock();
-                }
             }
-            try (future) {
-                future.await();
+            try (OperationFuture f = future) {
+                f.await();
                 if (reportAffectedRows) {
-                    affectedRowCount = future.getAffectedRowsCount();
+                    affectedRowCount = f.getAffectedRowsCount();
                 }
             }
         } finally {
@@ -1667,16 +1686,22 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
      */
     private void executeFenced(SqlExecutionContext sqlExecutionContext) throws SqlException {
         engine.getMetrics().pgWireMetrics().markStart();
-        final Lock lock = engine.getRoleSwitchReadLock();
-        lock.lock();
         try {
-            if (engine.isReadOnlyMode()
-                    && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration())) {
-                throw CairoException.readOnlyAccess();
-            }
-            engine.execute(sqlText, sqlExecutionContext);
+            engine.runUnderRoleFence(
+                    () -> {
+                        if (engine.isReadOnlyMode()
+                                && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration())) {
+                            throw CairoException.readOnlyAccess();
+                        }
+                        engine.execute(sqlText, sqlExecutionContext);
+                        return null;
+                    },
+                    () -> {
+                        engine.flushDeltaWriteBuffersForDdl();
+                        Os.sleep(10);
+                    }
+            );
         } finally {
-            lock.unlock();
             engine.getMetrics().pgWireMetrics().markComplete();
         }
     }

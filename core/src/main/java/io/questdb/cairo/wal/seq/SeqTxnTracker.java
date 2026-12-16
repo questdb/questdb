@@ -92,7 +92,7 @@ public class SeqTxnTracker {
     private volatile long lastEpochTs = 0;
     // Rows applied to this table since its last save point, for the adaptive backlog gate.
     // ApplyWal2TableJob.advance() resets it when a save point publishes. Same single-thread access as lastEpochTs.
-    private long rowsSinceEpoch = 0;
+    private volatile long rowsSinceEpoch = 0;
     // The pin of the other save point generation, held in the slot pinnedEpochTxn does not use, or -1 if none.
     // Recovery falls back to that generation when the current one is damaged, so its partition versions stay
     // until the next save point overwrites it.

@@ -377,11 +377,26 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
 
     @Override
     public TableWriterAPI getTableWriterAPI(TableToken tableToken, @NotNull String lockReason) {
-        final int index = pendingWriters.keyIndex(tableToken);
+        final TableToken updated = engine.getUpdatedTableToken(tableToken);
+        final TableToken current = updated != null ? updated : tableToken;
+        final int index = pendingWriters.keyIndex(current);
         if (index < 0) {
-            return pendingWriters.valueAt(index);
+            final TableWriterAPI parked = pendingWriters.valueAt(index);
+            final boolean parkedIsDelta = parked.getTableToken().isDelta();
+            final boolean modeChanged = parkedIsDelta != current.isDelta()
+                    || (!parkedIsDelta && engine.getTableSequencerAPI().isDeltaTableSwitchPendingIfOpen(current));
+            if (modeChanged) {
+                if (parked.getUncommittedRowCount() == 0) {
+                    pendingWriters.remove(current);
+                    Misc.free(parked);
+                } else {
+                    throw CairoException.tableModeTransition().put("table switched to Delta [table=").put(current).put(']');
+                }
+            } else {
+                return parked;
+            }
         }
-        return engine.getTableWriterAPI(tableToken, lockReason);
+        return engine.getTableWriterAPI(current, lockReason);
     }
 
     @Override

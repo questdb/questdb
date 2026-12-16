@@ -139,6 +139,14 @@ public interface TableWriterAPI extends Closeable {
     }
 
     /**
+     * Returns true when this writer encountered an unrecoverable error and must be discarded
+     * rather than reused.
+     */
+    default boolean isDistressed() {
+        return false;
+    }
+
+    /**
      * Returns true when committing this writer would currently block on exclusive table writer
      * contention (for example, a Delta table with an active DDL/index build).
      */

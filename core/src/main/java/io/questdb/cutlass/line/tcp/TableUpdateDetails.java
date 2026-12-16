@@ -291,7 +291,7 @@ public class TableUpdateDetails implements Closeable {
         assert writerAPI.getUncommittedRowCount() > 0 : "a fenced commit has no rows to commit";
         try {
             authorizeCommit();
-            writerAPI.commit();
+            writerAPI.commitUnderRoleFence(false);
         } catch (CairoException ex) {
             if (!ex.isTableDropped()) {
                 handleCommitException(ex);

@@ -1134,12 +1134,13 @@ public class TableSequencerImpl implements TableSequencer {
 
     void checkNoTableModeTransition() {
         if (isDeltaTableSwitchPending) {
-            throw CairoException.nonCritical().put("Delta table switch is pending [table=").put(tableToken).put(']');
+            throw CairoException.tableModeTransition().put("Delta table switch is pending [table=").put(tableToken).put(']');
         }
     }
 
     void completeDeltaTableSwitch(TableToken token) {
-        notifyRename(token);
+        final TableToken updated = this.tableToken.isDelta() ? this.tableToken : this.tableToken.withDelta();
+        notifyRename(updated);
         setDeltaTableSwitchState(SeqTxnTracker.DELTA_SWITCH_COMPLETED);
     }
 

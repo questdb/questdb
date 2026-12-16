@@ -1187,11 +1187,11 @@ public class CairoEngine implements Closeable, WriterSource {
                                             .$(", view=").$(tableToken)
                                             .I$();
                                     instance.markInvalid("base table does not exist", nowUs);
-                                } else if (!baseTableToken.isWal()) {
+                                } else if (!baseTableToken.isWal() || baseTableToken.isDelta()) {
                                     LiveViewEvent.BASE_TABLE_NOT_WAL.info(LOG).$("base table for live view is not WAL table [table=").$safe(definition.getBaseTableName())
                                             .$(", view=").$(tableToken)
                                             .I$();
-                                    instance.markInvalid("base table is not WAL table", nowUs);
+                                    instance.markInvalid(baseTableToken.isDelta() ? "live views are not supported on Delta tables" : "base table is not WAL table", nowUs);
                                 }
                             }
                             if (tornStateRecovered) {
@@ -2437,25 +2437,33 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     public void finishDeltaTableSwitch(TableToken tableToken) {
-        TableToken current = verifyTableToken(tableToken);
-        TableToken delta = current.isDelta() ? current : current.withDelta();
+        final TableToken current = getUpdatedTableToken(tableToken);
+        if (current == null || isTableDropped(current)) {
+            return;
+        }
+        final TableToken delta = current.isDelta() ? current : current.withDelta();
         if (!isDeltaTableSupported()) {
             throw CairoException.nonCritical().put("Delta table writer is not available");
         }
-        // Old borrowers keep their snapshots/buffers; returned pool entries must be rebuilt.
-        // Use fullDropped=false so concurrent lookups do not see a spurious "table is dropped" error.
-        tableMetadataPool.notifyDropped(current, false);
+        // Old borrowers keep their snapshots/buffers; close idle metadata tenants without marking dropped,
+        // so converted Delta tables continue pooling metadata normally.
+        tableMetadataPool.releaseIdle(current);
+        readerPool.releaseIdle(current);
         walWriterPool.notifyDropped(current, false);
         try (TableWriterAPI ignored = createDeltaTableWriter(delta, "Delta table switch")) {
             // Initialize the real provider while legacy admission remains closed.
         }
+        final TableToken liveDelta = tableNameRegistry.replaceTableToken(delta);
+        if (liveDelta == null || isTableDropped(liveDelta)) {
+            return;
+        }
         try (MetadataCacheWriter metadata = metadataCache.writeLock()) {
-            metadata.hydrateTable(delta);
+            final TableToken authoritative = getUpdatedTableToken(liveDelta);
+            if (authoritative != null && !isTableDropped(authoritative)) {
+                metadata.hydrateTable(authoritative);
+            }
         }
-        if (!current.isDelta()) {
-            tableNameRegistry.replaceTableToken(delta);
-        }
-        tableSequencerAPI.completeDeltaTableSwitch(delta);
+        tableSequencerAPI.completeDeltaTableSwitch(liveDelta);
     }
 
     /**
@@ -2881,7 +2889,7 @@ public class CairoEngine implements Closeable, WriterSource {
      * @return pooled metadata instance
      */
     public TableMetadata getTableMetadata(TableToken tableToken, long desiredVersion) {
-        verifyTableToken(tableToken);
+        tableToken = verifyTableToken(tableToken);
         if (tableToken.isView()) {
             return getViewMetadata(tableToken);
         }
@@ -3573,10 +3581,79 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     /**
+     * Flushes any pending Delta write buffers before a DDL barrier. Overridden by Enterprise.
+     */
+    public void flushDeltaWriteBuffersForDdl() {
+    }
+
+    /**
+     * Signal thrown when a Delta publication or DDL barrier must wait for contention or Run
+     * pressure while the caller currently holds {@link #getRoleSwitchReadLock()}. Caught by the
+     * outermost {@link #runUnderRoleFence} holder so the read lock is never held across waits.
+     */
+    public static RuntimeException deltaPublicationRetry() {
+        return DeltaPublicationRetry.INSTANCE;
+    }
+
+    public static boolean isDeltaPublicationRetry(Throwable th) {
+        return th == DeltaPublicationRetry.INSTANCE;
+    }
+
+    @FunctionalInterface
+    public interface RoleFenceAction<T, E extends Throwable> {
+        T run() throws E;
+    }
+
+    /**
+     * Executes {@code action} under {@link #getRoleSwitchReadLock()}. When this is the outermost
+     * role-switch read-lock holder and {@code action} signals {@link #deltaPublicationRetry()},
+     * unlocks the fence, runs {@code onRetry} outside the lock, and retries until
+     * {@code cairo.writer.async.command.max.timeout}. Nested callers let the signal propagate to
+     * the outermost holder so waits never run with any role-switch read lock held.
+     */
+    public <T, E extends Throwable> T runUnderRoleFence(
+            RoleFenceAction<T, E> action,
+            Runnable onRetry
+    ) throws E {
+        final boolean outerRoleLockHeld = io.questdb.mp.continuation.SuspensionScope.hasAnyRoleSwitchLock();
+        final Lock lock = getRoleSwitchReadLock();
+        final long deadline = System.nanoTime() + configuration.getWriterAsyncCommandMaxTimeout() * 1_000_000L;
+        while (true) {
+            lock.lock();
+            boolean retry = false;
+            try {
+                return action.run();
+            } catch (Throwable th) {
+                if (!outerRoleLockHeld && isDeltaPublicationRetry(th)) {
+                    retry = true;
+                } else {
+                    throw th;
+                }
+            } finally {
+                lock.unlock();
+            }
+            if (retry) {
+                if (System.nanoTime() - deadline >= 0) {
+                    throw EntryUnavailableException.instance("Delta publication");
+                }
+                onRetry.run();
+            }
+        }
+    }
+
+    /**
      * True only when a direct Delta writer provider is installed.
      */
     public boolean isDeltaTableSupported() {
         return false;
+    }
+
+    private static final class DeltaPublicationRetry extends RuntimeException {
+        private static final DeltaPublicationRetry INSTANCE = new DeltaPublicationRetry();
+
+        private DeltaPublicationRetry() {
+            super(null, null, false, false);
+        }
     }
 
     /**
@@ -4762,7 +4839,7 @@ public class CairoEngine implements Closeable, WriterSource {
     public void validateDeltaTableSwitchDependencies(TableToken tableToken) {
         final ObjList<TableToken> dependents = new ObjList<>();
         dependentViewGraph.getDependentViews(tableToken, dependents);
-        if (dependents.size() > 0) {
+        if (dependents.size() > 0 || dependentViewGraph.hasPendingDependentView(tableToken)) {
             throw CairoException.nonCritical().put("Delta conversion of a view base table is not supported");
         }
     }
@@ -5807,7 +5884,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 return;
             }
 
-            if (!baseTableToken.isWal()) {
+            if (!baseTableToken.isWal() || baseTableToken.isDelta()) {
                 if (hasPendingDefinition || isBaseTableMismatch) {
                     if (!state.isInvalid() && viewDefinition.getRefreshType() == MatViewDefinition.REFRESH_TYPE_IMMEDIATE) {
                         target.enqueueIncrementalRefresh(tableToken);
@@ -5819,7 +5896,7 @@ public class CairoEngine implements Closeable, WriterSource {
                         .$(", view=").$(tableToken)
                         .I$();
                 if (!state.isInvalid()) {
-                    target.enqueueInvalidate(tableToken, "base table is not WAL table");
+                    target.enqueueInvalidate(tableToken, baseTableToken.isDelta() ? "materialized views are not supported on Delta tables" : "base table is not WAL table");
                 }
                 return;
             }

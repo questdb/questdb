@@ -5180,6 +5180,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     public void prepareDeltaTableBases() {
+        evictCompositeFrames(true);
         syncColumns(CommitMode.SYNC);
         // A fast-lag commit drops the covered-column maps that a full seal rebuilds the sidecars from.
         configureCoveringForLastPartitionFastLag();
@@ -7142,7 +7143,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         if (replaceColumnIndex < 0) {
             if (ColumnType.isSymbol(columnType)) {
                 try {
-                    boolean existingRowsHaveNull = getRowCount() > 0;
+                    boolean existingRowsHaveNull = getRowCount() > 0 || hasAnyDeltaPartition();
                     createSymbolMapWriter(columnName, columnNameTxn, symbolCapacity, symbolCacheFlag, existingRowsHaveNull, metadata.getColumnCount() - 1);
                 } catch (CairoException e) {
                     try {
@@ -17447,16 +17448,17 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 }
                 setPathForNativePartition(other, timestampType, partitionBy, timestamp, txn);
                 other.$();
-                if (deltaWriter != null) {
-                    deltaWriter.cancel(engine, tableToken, other);
-                }
                 // txn >= lastCommittedTxn means there are some versions found in the table directory
                 // that are not attached to the table most likely as a result of a rollback.
                 // Rollback orphans (txn >= lastCommittedTxn) are not in any txn snapshot,
-                // so no checkpoint or reader can reference them - safe to remove immediately.
-                if ((!anyReadersBeforeCommittedTxn && !checkpointInProgress) || txn >= lastCommittedTxn) {
+                // so no checkpoint, reader, or uploader can reference them - safe to remove immediately.
+                final boolean isRollbackOrphan = txn >= lastCommittedTxn;
+                if (deltaWriter != null) {
+                    deltaWriter.cancel(engine, tableToken, other, isRollbackOrphan);
+                }
+                if ((!anyReadersBeforeCommittedTxn && !checkpointInProgress) || isRollbackOrphan) {
                     engine.getPartitionOverwriteControl().notifyPartitionMutates(tableToken, timestampType, timestamp, txn, 0);
-                    if (deltaWriter != null && !deltaWriter.purge(engine, tableToken, other)) {
+                    if (deltaWriter != null && !deltaWriter.purge(engine, tableToken, other, isRollbackOrphan)) {
                         // Delta files of this version remain; the async purge retries both.
                         scheduleAsyncPurge = true;
                     } else if (!ff.unlinkOrRemove(other, LOG)) {
@@ -18781,7 +18783,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         if (o3Hi > o3Lo || isCommitReplaceMode()) {
             // Now that everything from WAL lag is in memory or in WAL columns,
             // we can remove artificial 0-length partition created to store lag when table did not have any partitions
-            if (txWriter.getRowCount() == 0 && txWriter.getPartitionCount() == 1 && txWriter.getPartitionSize(0) == 0) {
+            if (txWriter.getRowCount() == 0 && txWriter.getPartitionCount() == 1 && txWriter.getPartitionSize(0) == 0
+                    && !txWriter.getPartitionHasDelta(0) && !txWriter.isPartitionDeltaActive(0)) {
                 txWriter.setMaxTimestamp(Long.MIN_VALUE);
                 lastPartitionTimestamp = Long.MIN_VALUE;
                 closeActivePartition(false);
@@ -25063,6 +25066,15 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         // object here, after updating the definition file.
         engine.getDependentViewGraph().updateViewDefinition(tableToken, newDefinition);
         engine.getMatViewStateStore().updateViewDefinition(tableToken, newDefinition);
+    }
+
+    private boolean hasAnyDeltaPartition() {
+        for (int i = 0, n = txWriter.getPartitionCount(); i < n; i++) {
+            if (txWriter.getPartitionHasDelta(i)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void updateMaxTimestamp(long timestamp) {

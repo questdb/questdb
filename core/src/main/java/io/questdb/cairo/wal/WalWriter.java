@@ -174,11 +174,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     private long pendingDurableSeqTxn = -1L;
     // Wall-clock micros of the oldest pending commit. The flush fires once now - pendingSinceMicros >= W.
     private long pendingSinceMicros = -1L;
-    private TableWriterAPI deltaWriter;
-    private boolean awaitBufferedCommit;
-    private boolean deltaHandoffAllowed = true;
-    private boolean writeBuffered;
-    private boolean isCommitRoleFenced;
     // The uncommitted row count the prepared record covers, see prepareCommit().
     private long preparedRowCount;
     // prepareCommit() appended a DATA record for the uncommitted rows and flushed this writer's private files,
@@ -300,12 +295,8 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             SecurityContext securityContext
     ) {
         throwIfCommitPrepared("add a column");
-        // A retained ingress writer may add a missing column before appending
-        // its first row after SWITCH. Use the same handoff as data commits.
-        if (switchToDeltaIfNeeded()) {
-            deltaWriter.addColumn(columnName, columnType, symbolCapacity, symbolCacheFlag,
-                    indexType, indexValueBlockCapacity, isDedupKey, securityContext);
-            return;
+        if (needsDeltaSwitch()) {
+            throw CairoException.tableModeTransition().put("WAL schema changes are not supported for Delta tables [table=").put(tableToken).put(']');
         }
         alterOp.clear();
         alterOp.ofAddColumn(
@@ -449,10 +440,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     public void commit() {
         if (isCommitPrepared) {
             commitPrepared();
-            return;
-        }
-        if (switchToDeltaIfNeeded()) {
-            deltaWriter.commit();
             return;
         }
         // plain old commit
@@ -607,78 +594,9 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         );
     }
 
-    public static RuntimeException deltaSwitchRetry() {
-        return DeltaSwitchRetry.INSTANCE;
-    }
-
-    public static boolean isDeltaSwitchRetry(Throwable th) {
-        return th == DeltaSwitchRetry.INSTANCE;
-    }
-
-    @Override
-    public void awaitDeltaSwitchIfNeeded() {
-        switchToDeltaIfNeeded();
-    }
-
-    @Override
-    public boolean isCommitContended(CairoEngine engine) {
-        return deltaWriter != null && deltaWriter.isCommitContended(engine);
-    }
-
-    @Override
-    public boolean tryCommitWithRoleFence(CairoEngine engine, boolean withLag) {
-        if (deltaWriter != null) {
-            return deltaWriter.tryCommitWithRoleFence(engine, withLag);
-        }
-        commitWithRoleFence(engine, withLag);
-        return true;
-    }
-
-    @Override
-    public void commitUnderRoleFence(boolean withLag) {
-        if (deltaWriter != null) {
-            deltaWriter.commitUnderRoleFence(withLag);
-            return;
-        }
-        isCommitRoleFenced = true;
-        try {
-            commit();
-        } finally {
-            isCommitRoleFenced = false;
-        }
-    }
-
-    @Override
-    public void commitWithRoleFence(CairoEngine engine, boolean withLag) {
-        while (true) {
-            if (engine.isReadOnlyMode()) {
-                throw CairoException.readOnlyAccess();
-            }
-            if (switchToDeltaIfNeeded()) {
-                deltaWriter.commitWithRoleFence(engine, withLag);
-                return;
-            }
-            final var lock = engine.getRoleSwitchReadLock();
-            lock.lock();
-            try {
-                isCommitRoleFenced = true;
-                if (engine.isReadOnlyMode()) {
-                    throw CairoException.readOnlyAccess();
-                }
-                commit();
-                return;
-            } catch (DeltaSwitchRetry ignored) {
-                // A switch raced the precheck. Release the fence before waiting and transferring the tail.
-            } finally {
-                isCommitRoleFenced = false;
-                lock.unlock();
-            }
-        }
-    }
-
     @Override
     public long getLastSeqTxn() {
-        return deltaWriter != null ? Math.max(lastSeqTxn, deltaWriter.getLastSeqTxn()) : lastSeqTxn;
+        return lastSeqTxn;
     }
 
     /**
@@ -736,9 +654,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
      */
     @Override
     public ColumnarRowAppender getColumnarRowAppender() {
-        if (!isInColumnarWrite() && switchToDeltaIfNeeded()) {
-            return deltaWriter.getColumnarRowAppender();
-        }
         if (columnarAppender == null) {
             columnarAppender = new WalColumnarRowAppender(this);
         }
@@ -755,12 +670,12 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
 
     @Override
     public TableRecordMetadata getMetadata() {
-        return deltaWriter != null ? deltaWriter.getMetadata() : metadata;
+        return metadata;
     }
 
     @Override
     public long getMetadataVersion() {
-        return deltaWriter != null ? deltaWriter.getMetadataVersion() : metadata.getMetadataVersion();
+        return metadata.getMetadataVersion();
     }
 
     /**
@@ -772,9 +687,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
 
     @Override
     public int getSymbolCountWatermark(int columnIndex) {
-        if (deltaWriter != null) {
-            return deltaWriter.getSymbolCountWatermark(columnIndex);
-        }
         // It could be the case that ILP I/O thread has newer metadata version than
         // the writer, so it may be requesting a watermark for a recently added column.
         if (columnIndex > initialSymbolCounts.size() - 1) {
@@ -789,7 +701,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
 
     @Override
     public long getUncommittedRowCount() {
-        return deltaWriter != null ? deltaWriter.getUncommittedRowCount() : segmentRowCount - currentTxnStartRowNum;
+        return segmentRowCount - currentTxnStartRowNum;
     }
 
     public void goActive() {
@@ -801,9 +713,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         // segment's closure with the record still counted. A prepared commit's own NO_TXN replay does not
         // come through here: getSequencerTxn() calls applyMetadataChangeLog() directly.
         throwIfCommitPrepared("apply structure changes");
-        if (switchToDeltaIfNeeded()) {
-            return;
-        }
         try {
             applyMetadataChangeLog(maxStructureVersion);
         } catch (CairoException e) {
@@ -883,9 +792,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     @Override
     public TableWriter.Row newRow(long timestamp) {
         checkDistressed();
-        if (deltaWriter != null) {
-            return deltaWriter.newRow(timestamp);
-        }
         if (isInColumnarWrite()) {
             throw CairoException.nonCritical().put("cannot use row-oriented newRow() during columnar write");
         }
@@ -927,10 +833,8 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         throwIfCommitPrepared("prepare a commit");
         checkDistressed();
         throwIfInColumnarWrite("prepare a commit");
-        if (switchToDeltaIfNeeded()) {
-            // A Delta writer commits in one step: commit() hands it the rows. Switching here waits for the
-            // conversion outside the caller's role-switch lock.
-            return;
+        if (needsDeltaSwitch()) {
+            throw CairoException.tableModeTransition().put("Delta table switch is pending or complete [table=").put(tableToken).put(']');
         }
         if (!inTransaction()) {
             throw CairoException.critical(0).put("cannot prepare a WAL commit without rows [table=").put(tableToken.getTableName())
@@ -1147,12 +1051,8 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             abandonPreparedCommit();
             return;
         }
-        if (deltaWriter != null) {
-            deltaWriter.rollback();
-        } else {
-            throwIfInColumnarWrite("rollback");
-            rollback0();
-        }
+        throwIfInColumnarWrite("rollback");
+        rollback0();
     }
 
     /**
@@ -1232,10 +1132,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         if (isCommitPrepared) {
             abandonPreparedCommit();
         }
-        deltaWriter = Misc.free(deltaWriter);
-        awaitBufferedCommit = false;
-        deltaHandoffAllowed = true;
-        writeBuffered = false;
         // If distressed, no need to rollback, WalWriter will not be used any more.
         if (isDistressed()) {
             // A distressed writer is discarded, but the batch it already sequenced still needs its flush, or
@@ -1317,33 +1213,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             dataMem.putLong128(timestamp, startRowId + row);
         }
         setRowValueNotNullColumnar(timestampIndex, startRowId + rowCount - 1);
-    }
-
-    @Override
-    public void setBatchOrdered(boolean isOrdered) {
-        if (!isInColumnarWrite() && switchToDeltaIfNeeded()) {
-            deltaWriter.setBatchOrdered(isOrdered);
-        }
-    }
-
-    @Override
-    public void setAwaitBufferedCommit(boolean await) {
-        awaitBufferedCommit = await;
-        if (deltaWriter != null) {
-            deltaWriter.setAwaitBufferedCommit(await);
-        }
-    }
-
-    public void setDeltaHandoffAllowed(boolean allowed) {
-        deltaHandoffAllowed = allowed;
-    }
-
-    @Override
-    public void setWriteBuffered(boolean buffered) {
-        writeBuffered = buffered;
-        if (deltaWriter != null) {
-            deltaWriter.setWriteBuffered(buffered);
-        }
     }
 
     @TestOnly
@@ -1883,8 +1752,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         checkDistressed();
         throwIfInColumnarWrite("commit");
         validatePreCommit(txnType, dedupMode);
-        boolean eventAppended = false;
-        final long acceptedPrefixSeqTxn = lastSeqTxn;
         try {
             if (inTransaction() || dedupMode == WAL_DEDUP_MODE_REPLACE_RANGE) {
                 // Flush before asking the sequencer. A conditional cleanup commit does not hold the sequencer lock
@@ -1906,26 +1773,10 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                         dedupMode,
                         commitMode
                 );
-                eventAppended = true;
                 return sequenceCommit(txnRowCount, expectedSeqTxn, commitMode, commitInterceptor, false);
             }
             return true;
         } catch (CairoException | TableReferenceOutOfDateException ex) {
-            final boolean canTransfer;
-            try {
-                canTransfer = eventAppended && needsDeltaSwitch() && !isCurrentWalEventAccepted(acceptedPrefixSeqTxn);
-            } catch (Throwable probeFailure) {
-                // Unknown acceptance must not allow pool rollback to truncate a possibly committed WAL payload.
-                distressed = true;
-                throw probeFailure;
-            }
-            if (canTransfer) {
-                events.rollback();
-                lastSegmentTxn--;
-                switchToDeltaIfNeeded();
-                deltaWriter.commit();
-                return true;
-            }
             distressed = true;
             if (sequencer.isDataSyncFailureFatal(ex)) {
                 dropPendingDurable();
@@ -2388,11 +2239,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             } catch (Throwable th) {
                 closeError = th;
             }
-            try {
-                deltaWriter = Misc.free(deltaWriter);
-            } catch (Throwable th) {
-                closeError = closeError != null ? closeError : th;
-            }
             if (metadata != null) {
                 try {
                     metadata.close(truncate, Vm.TRUNCATE_TO_POINTER);
@@ -2613,17 +2459,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
 
     private boolean inTransaction() {
         return segmentRowCount > currentTxnStartRowNum;
-    }
-
-    private boolean isCurrentWalEventAccepted(long acceptedPrefixSeqTxn) {
-        try (TransactionLogCursor cursor = sequencer.getCursor(tableToken, Math.max(0, acceptedPrefixSeqTxn))) {
-            while (cursor.hasNext()) {
-                if (cursor.getWalId() == walId && cursor.getSegmentId() == segmentId && cursor.getSegmentTxn() == lastSegmentTxn) {
-                    return true;
-                }
-            }
-            return false;
-        }
     }
 
     private boolean isTruncateFilesOnClose() {
@@ -3403,67 +3238,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         }
     }
 
-    private boolean switchToDeltaIfNeeded() {
-        checkDistressed();
-        if (deltaWriter != null) {
-            return true;
-        }
-        if (!needsDeltaSwitch()) {
-            return false;
-        }
-        if (!deltaHandoffAllowed) {
-            throw CairoException.schemaMismatch().put("local durable acknowledgements are not supported for Delta tables [table=")
-                    .put(tableToken).put(']');
-        }
-        if (isCommitRoleFenced) {
-            throw DeltaSwitchRetry.INSTANCE;
-        }
-        final CairoEngine engine = sequencer.getEngine();
-        if (!engine.isDeltaTableSupported()) {
-            // An OSS engine cannot apply this transition or provide the destination writer.
-            sequencer.checkNoTableModeTransition(tableToken);
-            throw CairoException.nonCritical().put("Delta table writer is not available [table=").put(tableToken).put(']');
-        }
-        final long switchTxn = sequencer.getPendingDeltaTableSwitch(tableToken);
-        final TableToken transitionToken = engine.getUpdatedTableToken(tableToken);
-        if (transitionToken == null || transitionToken.getTableId() != tableToken.getTableId()) {
-            throw TableReferenceOutOfDateException.of(tableToken);
-        }
-        if (switchTxn <= 0 && !transitionToken.isDelta()) {
-            return false;
-        }
-        WalTxnFiberWait.awaitDeltaSwitchComplete(engine, tableToken, transitionToken, switchTxn);
-        applyMetadataChangeLog(Long.MAX_VALUE);
-        TableWriterAPI destination = engine.getTableWriterAPI(engine.getUpdatedTableToken(tableToken), "WAL to Delta handoff");
-        try {
-            if (writeBuffered) {
-                destination.setWriteBuffered(true);
-            }
-            if (awaitBufferedCommit) {
-                destination.setAwaitBufferedCommit(true);
-            }
-            if (inTransaction()) {
-                final GenericRecordMetadata sourceMetadata = GenericRecordMetadata.copyDense(metadata);
-                try (WalFrameMemory frame = new WalFrameMemory(); NativeFrameBatchAppender appender = new NativeFrameBatchAppender()) {
-                    for (long rowLo = currentTxnStartRowNum; rowLo < segmentRowCount; ) {
-                        final int rows = (int) Math.min(65_536, segmentRowCount - rowLo);
-                        frame.of(rowLo, rows);
-                        appender.append(frame, sourceMetadata, frame, frame.writerIndexes, rows, destination.getMetadata(), destination.getColumnarRowAppender());
-                        rowLo += rows;
-                    }
-                }
-            }
-            // Only the unaccepted tail was copied. A failed transfer leaves all WAL source buffers intact.
-            rollback0();
-            deltaWriter = destination;
-            destination = null;
-            tableToken = deltaWriter.getTableToken();
-            return true;
-        } finally {
-            Misc.free(destination);
-        }
-    }
-
     private void syncIfRequired0(int commitMode) {
         if (commitMode != CommitMode.NOSYNC) {
             // ADAPTIVE flushes these writer-private files before sequencing, at every window, with flushFile()
@@ -3943,190 +3717,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             this.symbolMapReader = writer.getSymbolMapReader(columnIndex);
             this.symbolHashMap = writer.symbolMaps.getQuick(columnIndex);
             this.localSymbolIds = writer.localSymbolIds;
-        }
-    }
-
-
-    private static final class DeltaSwitchRetry extends RuntimeException {
-        private static final DeltaSwitchRetry INSTANCE = new DeltaSwitchRetry();
-
-        private DeltaSwitchRetry() {
-            super(null, null, false, false);
-        }
-    }
-
-    private final class WalFrameMemory implements PageFrameMemory, SymbolTableSource, QuietCloseable {
-        private DirectLongList auxAddresses;
-        private DirectLongList auxSizes;
-        private DirectLongList dataAddresses;
-        private DirectLongList dataSizes;
-        private long rowCount;
-        private final IntList sourceIndexes = new IntList(columnCount);
-        private final MemoryCARWImpl timestamps = new MemoryCARWImpl(4096, 128, MemoryTag.NATIVE_TABLE_WRITER);
-        private final IntList writerIndexes = new IntList(columnCount);
-
-        private WalFrameMemory() {
-            try {
-                auxAddresses = new DirectLongList(columnCount, MemoryTag.NATIVE_TABLE_WRITER);
-                auxSizes = new DirectLongList(columnCount, MemoryTag.NATIVE_TABLE_WRITER);
-                dataAddresses = new DirectLongList(columnCount, MemoryTag.NATIVE_TABLE_WRITER);
-                dataSizes = new DirectLongList(columnCount, MemoryTag.NATIVE_TABLE_WRITER);
-                for (int i = 0, n = columnCount; i < n; i++) {
-                    if (metadata.hasColumn(i)) {
-                        sourceIndexes.add(i);
-                        writerIndexes.add(metadata.getColumnMetadata(i).getOriginalWriterIndex());
-                    }
-                }
-            } catch (Throwable th) {
-                close();
-                throw th;
-            }
-        }
-
-        @Override
-        public void close() {
-            auxAddresses = Misc.free(auxAddresses);
-            auxSizes = Misc.free(auxSizes);
-            dataAddresses = Misc.free(dataAddresses);
-            dataSizes = Misc.free(dataSizes);
-            timestamps.close();
-        }
-
-        @Override
-        public long getAuxPageAddress(int columnIndex) {
-            return auxAddresses.get(columnIndex);
-        }
-
-        @Override
-        public DirectLongList getAuxPageAddresses() {
-            return auxAddresses;
-        }
-
-        @Override
-        public DirectLongList getAuxPageSizes() {
-            return auxSizes;
-        }
-
-        @Override
-        public int getColumnCount() {
-            return sourceIndexes.size();
-        }
-
-        @Override
-        public int getColumnOffset() {
-            return 0;
-        }
-
-        @Override
-        public byte getFrameFormat() {
-            return PartitionFormat.NATIVE;
-        }
-
-        @Override
-        public int getFrameIndex() {
-            return 0;
-        }
-
-        @Override
-        public long getPageAddress(int columnIndex) {
-            return dataAddresses.get(columnIndex);
-        }
-
-        @Override
-        public DirectLongList getPageAddresses() {
-            return dataAddresses;
-        }
-
-        @Override
-        public long getPageSize(int columnIndex) {
-            return dataSizes.get(columnIndex);
-        }
-
-        @Override
-        public DirectLongList getPageSizes() {
-            return dataSizes;
-        }
-
-        @Override
-        public PageFrameMemoryPool getPool() {
-            return null;
-        }
-
-        @Override
-        public long getRowCount() {
-            return rowCount;
-        }
-
-        @Override
-        public long getRowIdOffset() {
-            return 0;
-        }
-
-        @Override
-        public int getSourceColumnType(int columnIndex) {
-            return -1;
-        }
-
-        @Override
-        public SymbolTable getSymbolTable(int columnIndex) {
-            return getConversionSymbolMapReader(sourceIndexes.getQuick(columnIndex));
-        }
-
-        @Override
-        public boolean hasColumnTops() {
-            return false;
-        }
-
-        @Override
-        public boolean hasColumnTypeCasts() {
-            return false;
-        }
-
-        @Override
-        public SymbolTable newSymbolTable(int columnIndex) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public boolean populateRemainingColumns(IntHashSet columns, DirectLongList rows, boolean fillWithNulls) {
-            return false;
-        }
-
-        private void of(long rowLo, int rows) {
-            rowCount = rows;
-            auxAddresses.clear();
-            auxSizes.clear();
-            dataAddresses.clear();
-            dataSizes.clear();
-            timestamps.jumpTo(0);
-            for (int i = 0, n = sourceIndexes.size(); i < n; i++) {
-                final int sourceIndex = sourceIndexes.getQuick(i);
-                final int type = metadata.getColumnType(sourceIndex);
-                final MemoryMA data = getDataColumn(sourceIndex);
-                if (sourceIndex == timestampIndex) {
-                    for (int row = 0; row < rows; row++) {
-                        timestamps.putLong(Unsafe.getLong(data.addressOf((rowLo + row) * 16)));
-                    }
-                    dataAddresses.add(timestamps.addressOf(0));
-                    dataSizes.add((long) rows * Long.BYTES);
-                    auxAddresses.add(0);
-                    auxSizes.add(0);
-                } else if (ColumnType.isVarSize(type)) {
-                    final ColumnTypeDriver driver = ColumnType.getDriver(type);
-                    final MemoryMA aux = getAuxColumn(sourceIndex);
-                    final long offset = driver.getAuxVectorOffset(rowLo);
-                    dataAddresses.add(data.getAppendOffset() == 0 ? 0 : data.addressOf(0));
-                    dataSizes.add(data.getAppendOffset());
-                    auxAddresses.add(aux.addressOf(offset));
-                    auxSizes.add(driver.getAuxVectorSize(rowLo + rows) - offset);
-                } else {
-                    final int size = ColumnType.sizeOf(type);
-                    dataAddresses.add(data.addressOf(rowLo * size));
-                    dataSizes.add((long) rows * size);
-                    auxAddresses.add(0);
-                    auxSizes.add(0);
-                }
-            }
         }
     }
 

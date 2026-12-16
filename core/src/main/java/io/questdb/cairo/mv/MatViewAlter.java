@@ -39,6 +39,8 @@ import io.questdb.std.ObjHashSet;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.concurrent.locks.Lock;
+
 /**
  * {@code ALTER MATERIALIZED VIEW v [WITH BASE b] AS (<select>)}, once the statement has validated the new SQL: it
  * writes the {@code MAT_VIEW_DEFINITION} event to the view's WAL, under the role-switch commit fence, and every node
@@ -299,30 +301,50 @@ public final class MatViewAlter {
             if (viewState.isDropped()) {
                 throw SqlException.matViewDoesNotExist(viewNamePosition, viewToken.getTableName());
             }
+            final TableToken preCheckBaseToken = engine.getTableTokenIfExists(baseTableName);
+            if (preCheckBaseToken != null
+                    && (preCheckBaseToken.isDelta() || engine.getTableSequencerAPI().getPendingDeltaTableSwitch(preCheckBaseToken) > 0)) {
+                throw SqlException.$(viewNamePosition, "Delta tables are not allowed as base tables [name=").put(baseTableName).put(']');
+            }
             try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
                 // The view's backlog belongs to the old base table, so a view that has completed a refresh needs RESUME
                 // SKIP BACKLOG, also when the new base is the old one renamed, with the same table id. A view that never
                 // completed a refresh has no backlog, and its next refresh does the initial build.
                 final boolean hasRefreshed = viewState.getLastRefreshBaseTxn() != -1;
                 final String backlogLostReason = hasRefreshed ? MatViewBacklog.LOST_BASE_TABLE_CHANGED : viewState.getBacklogLostReason();
-                MatViewCommitFence.resetMatViewState(
-                        engine,
-                        walWriter,
-                        viewState.getLastRefreshBaseTxn(),
-                        viewState.getLastRefreshFinishTimestampUs(),
-                        true,
-                        MatViewBacklog.LOST_BASE_TABLE_CHANGED,
-                        viewState.getLastPeriodHi(),
-                        viewState.getRefreshIntervals(),
-                        viewState.getRefreshIntervalsBaseTxn(),
-                        viewState.getBaseTableId(),
-                        backlogLostReason
-                );
-                viewState.markAsInvalid(MatViewBacklog.LOST_BASE_TABLE_CHANGED);
-                if (hasRefreshed) {
-                    viewState.markBacklogLost(MatViewBacklog.LOST_BASE_TABLE_CHANGED);
+                final long seqTxn;
+                final Lock roleLock = MatViewCommitFence.acquire(engine);
+                try {
+                    // Re-check against concurrent SET TYPE DELTA under role -> graph order,
+                    // matching TableSequencerAPI.beginDeltaTableSwitch, BEFORE resetting view state
+                    // so a refused ALTER leaves the view valid and its backlog intact.
+                    synchronized (engine.getDependentViewGraph()) {
+                        final TableToken currentBaseToken = engine.getTableTokenIfExists(baseTableName);
+                        if (currentBaseToken != null
+                                && (currentBaseToken.isDelta() || engine.getTableSequencerAPI().getPendingDeltaTableSwitch(currentBaseToken) > 0)) {
+                            throw SqlException.$(viewNamePosition, "Delta tables are not allowed as base tables [name=").put(baseTableName).put(']');
+                        }
+                        walWriter.resetMatViewState(
+                                viewState.getLastRefreshBaseTxn(),
+                                viewState.getLastRefreshFinishTimestampUs(),
+                                true,
+                                MatViewBacklog.LOST_BASE_TABLE_CHANGED,
+                                viewState.getLastPeriodHi(),
+                                viewState.getRefreshIntervals(),
+                                viewState.getRefreshIntervalsBaseTxn(),
+                                viewState.getBaseTableId(),
+                                backlogLostReason
+                        );
+                        viewState.markAsInvalid(MatViewBacklog.LOST_BASE_TABLE_CHANGED);
+                        if (hasRefreshed) {
+                            viewState.markBacklogLost(MatViewBacklog.LOST_BASE_TABLE_CHANGED);
+                        }
+                        seqTxn = walWriter.appendMatViewDefinition(baseTableName, matViewSql, true, baseTableId, baseStructureVersion);
+                        engine.getDependentViewGraph().recordPendingBaseTable(viewToken, baseTableName);
+                    }
+                } finally {
+                    roleLock.unlock();
                 }
-                final long seqTxn = MatViewCommitFence.appendMatViewDefinition(engine, walWriter, baseTableName, matViewSql, true, baseTableId, baseStructureVersion);
                 final MatViewColumnMapping.Summary publishedSummary = publishAlterColumnMapping(
                         engine,
                         viewState,

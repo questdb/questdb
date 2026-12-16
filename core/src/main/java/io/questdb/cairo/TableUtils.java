@@ -313,6 +313,7 @@ public final class TableUtils {
     public static final long CV_CHECKSUM_MAGIC = 0x4D534B4843564320L;
     public static final int CV_CHECKSUM_TRAILER_SIZE = 2 * Long.BYTES;
     public static final String UPGRADE_FILE_NAME = "_upgrade.d";
+    public static final String DELTA_PUBLICATION_WRITE_REASON = "Delta publication";
     public static final String WAL_2_TABLE_RESUME_REASON = "Resume WAL Data Application";
     public static final String WAL_2_TABLE_WRITE_REASON = "WAL Data Application";
     static final int COLUMN_VERSION_FILE_HEADER_SIZE = 40;
@@ -2026,6 +2027,7 @@ public final class TableUtils {
     public static boolean isUnsolicitedTableLock(String lockReason) {
         return !WAL_2_TABLE_WRITE_REASON.equals(lockReason)
                 && !WAL_2_TABLE_RESUME_REASON.equals(lockReason)
+                && !DELTA_PUBLICATION_WRITE_REASON.equals(lockReason)
                 && !getCommandName(CMD_STORAGE_POLICY).equals(lockReason)
                 // The compaction sweep holds the writer to land its swap the same way STORAGE POLICY does.
                 && !getCommandName(CMD_COMPOSITE_PARTITION_SWAP).equals(lockReason)

@@ -157,7 +157,21 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
             throw CairoException.critical(0).put("cannot replace mode in inconsistent table registry");
         }
         TableToken current = names.get(tableToken.getTableName());
-        if (current == null || !current.equals(tableToken)) {
+        if (current == null) {
+            // A legacy WAL table may exist on disk without an entry in tables.d. Verify only this
+            // table's on-disk identity rather than scanning all of dbRoot (which would persist
+            // non-WAL tables and concurrent half-created tables into tables.d).
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                final long tableIdAndFlags = readTableIdAndFlags(path, tableToken.getDirName(), ff);
+                final int tableId = (int) tableIdAndFlags;
+                if (!tableToken.isWal()
+                        || tableId <= 0
+                        || tableId != tableToken.getTableId()
+                        || (tableIdAndFlags & TABLE_ID_FLAG_WAL) == 0) {
+                    throw CairoException.tableDoesNotExist(tableToken.getTableName());
+                }
+            }
+        } else if (!current.equals(tableToken)) {
             throw CairoException.tableDoesNotExist(tableToken.getTableName());
         }
         names.put(tableToken.getTableName(), tableToken);

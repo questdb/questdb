@@ -134,7 +134,8 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
     ) {
         final RecordMetadata metadata = factory.getMetadata();
         final boolean ordered = timestampIndex >= 0 && metadata.getTimestampIndex() == timestampIndex
-                && factory.getScanDirection() == RecordCursorFactory.SCAN_DIRECTION_FORWARD;
+                && factory.getScanDirection() == RecordCursorFactory.SCAN_DIRECTION_FORWARD
+                && factory.hasTableScanTimestamp();
         final boolean isAdaptive = isAdaptiveBatching && batchSize > 0;
         // A source ordering guarantee applies only when this starts a fresh transaction.
         if (writer.getUncommittedRowCount() == 0) {
@@ -156,11 +157,14 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
             int frameIndex = 0;
             while ((frame = cursor.next()) != null) {
                 cache.add(frameIndex, frame);
-                final long frameRows = frame.getPartitionHi() - frame.getPartitionLo();
+                final PageFrameMemory memory = pool.navigateTo(frameIndex++);
+                final long frameRows = frame.isExactRowCount() ? frame.getPartitionHi() - frame.getPartitionLo() : memory.getRowCount();
+                if (frameRows == 0) {
+                    continue;
+                }
                 if (frameRows > Integer.MAX_VALUE) {
                     throw CairoException.nonCritical().put("SQL batch frame exceeds row limit [rows=").put(frameRows).put(']');
                 }
-                final PageFrameMemory memory = pool.navigateTo(frameIndex++);
                 for (int lo = 0, hi = (int) frameRows; lo < hi; ) {
                     context.getCircuitBreaker().statefulThrowExceptionIfTrippedOrYield();
                     int count = (int) Math.min(hi - lo, target - pending);
@@ -262,6 +266,7 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                             // remains valid). We should not allow user to insert into new table name because they
                             // used "old" table name in SQL text
                             || !Chars.equals(tableToken.getTableName(), writer.getTableToken().getTableName())
+                            || tableToken.isDelta() != writer.getTableToken().isDelta()
             ) {
                 LOG.error().$("insert-as-select table reference out of date [table=").$(tableToken.getTableName())
                         .$(", compileTableId=").$(tableToken.getTableId())
@@ -319,7 +324,6 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
             // and the rows an earlier statement of the transaction left in the writer must survive its retry.
             try {
                 if (writer.getColumnarRowAppender() != null
-                        // Evaluated after the appender lookup: a pooled WAL writer switches its token to Delta there.
                         && writer.getTableToken().isDelta()
                         && canCopyPageFrames(executionContext, factory)
                         && haveMatchingBatchTypes(factory.getMetadata(), writer.getMetadata(), destinationWriterIndexes)) {

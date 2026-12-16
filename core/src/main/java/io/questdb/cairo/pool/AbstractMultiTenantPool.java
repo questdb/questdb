@@ -292,6 +292,45 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
     }
 
     /**
+     * Closes every currently idle (unallocated) tenant for {@code token} without marking the
+     * entry as dropped, so future lookups still pool normally.
+     */
+    public void releaseIdle(TableToken token) {
+        final Entry<T> firstEntry = entries.get(token.getDirName());
+        if (firstEntry == null) {
+            return;
+        }
+        final long thread = Thread.currentThread().threadId();
+        CairoError closeFailure = null;
+        Entry<T> e = firstEntry;
+        while (e != null) {
+            for (int i = 0; i < segmentSize; i++) {
+                if (Unsafe.cas(e.allocations, i, UNALLOCATED, thread)) {
+                    try {
+                        closeTenant(thread, e, i, PoolListener.EV_EXPIRE, PoolConstants.CR_IDLE);
+                    } catch (Throwable th) {
+                        LOG.critical().$("error on closing idle pool item [table=").$(token)
+                                .$(", error=").$(th).I$();
+                        if (closeFailure == null && th instanceof CairoError error && CairoException.isDataSyncFailure(error)) {
+                            closeFailure = error;
+                        }
+                    }
+                    Unsafe.arrayPutOrdered(e.allocations, i, UNALLOCATED);
+                }
+            }
+            if (e.next == null && e.nextStatus == NEXT_ALLOCATED) {
+                while (e.next == null) {
+                    Os.pause();
+                }
+            }
+            e = e.next;
+        }
+        if (closeFailure != null) {
+            throw closeFailure;
+        }
+    }
+
+    /**
      * Closes every pooled tenant that no thread holds, however recently a thread returned it, and leaves the
      * tenants in use with their holders. Unlike {@link #releaseAll()}, which shuts the pool down and detaches
      * the tenants in use, this method suits a live pool.

@@ -134,9 +134,17 @@ impl ParquetError {
         err
     }
 
+    pub fn is_out_of_memory(&self) -> bool {
+        matches!(
+            self.reason,
+            ParquetErrorReason::OutOfMemory(_)
+                | ParquetErrorReason::Parquet2(parquet2::error::Error::WouldOverAllocate)
+        )
+    }
+
     pub fn into_cairo_exception(self) -> CairoException {
         CairoException::new(self.to_string())
-            .out_of_memory(matches!(self.reason, ParquetErrorReason::OutOfMemory(_)))
+            .out_of_memory(self.is_out_of_memory())
             .backtrace(self.backtrace.clone())
     }
 }

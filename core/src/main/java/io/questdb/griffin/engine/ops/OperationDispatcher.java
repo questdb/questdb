@@ -32,6 +32,7 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
+import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cairo.wal.seq.TableSequencerAPI;
@@ -231,8 +232,11 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
                 lock.unlock();
             }
         } finally {
-            if (closeOnDone && !isHandedToFuture) {
-                operation.close();
+            if (!isHandedToFuture) {
+                operation.clearSecurityContext();
+                if (closeOnDone) {
+                    operation.close();
+                }
             }
         }
     }
@@ -297,26 +301,28 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
         if (isWriteRefused(forceWalBypass)) {
             throw CairoException.readOnlyAccess();
         }
-        final Lock lock = engine.getRoleSwitchReadLock();
-        lock.lock();
-        try {
-            // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
-            // lock around the REPLICA flag publish. apply() runs inside the read hold so the flip cannot
-            // interleave (its write acquire waits), while other commits share the read side.
-            if (isWriteRefused(forceWalBypass)) {
-                throw CairoException.readOnlyAccess();
-            }
-            firePreApplyObserver();
-            if (forceWalBypass && writer instanceof TableWriter tableWriter
-                    && tableWriter.getTableToken().isWal()
-                    && (tableWriter.getMetadata().getWriteMode() == TableWriteMode.DELTA_RUNS
-                    || engine.getTableSequencerAPI().isDeltaTableSwitchPending(tableWriter.getTableToken()))) {
-                throw CairoException.nonCritical().put("force WAL bypass is not supported during or after Delta conversion");
-            }
-            return apply(operation, writer);
-        } finally {
-            lock.unlock();
+        if (!io.questdb.mp.continuation.SuspensionScope.hasAnyRoleSwitchLock()) {
+            writer.awaitDeltaSwitchIfNeeded();
         }
+        return engine.runUnderRoleFence(
+                () -> {
+                    // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
+                    // lock around the REPLICA flag publish. apply() runs inside the read hold so the flip cannot
+                    // interleave (its write acquire waits), while other commits share the read side.
+                    if (isWriteRefused(forceWalBypass)) {
+                        throw CairoException.readOnlyAccess();
+                    }
+                    firePreApplyObserver();
+                    if (forceWalBypass && writer instanceof TableWriter tableWriter
+                            && tableWriter.getTableToken().isWal()
+                            && (tableWriter.getMetadata().getWriteMode() == TableWriteMode.DELTA_RUNS
+                            || engine.getTableSequencerAPI().isDeltaTableSwitchPending(tableWriter.getTableToken()))) {
+                        throw CairoException.nonCritical().put("force WAL bypass is not supported during or after Delta conversion");
+                    }
+                    return apply(operation, writer);
+                },
+                writer::awaitDeltaSwitchIfNeeded
+        );
     }
 
     private void awaitSchemaChangesApplied(TableToken tableToken, long deadline) {

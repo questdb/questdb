@@ -782,8 +782,9 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                         if (blockRows >= tud.getMetaMaxUncommittedRows()) {
                             return leaveCommitBatch(seq);
                         }
-                        // A Delta table's writer keeps no savepoints: its frames take the normal path.
-                        if (!(tud.getWriter() instanceof WalWriter walWriter)) {
+                        // A Delta table's writer (or a table switching to Delta) keeps no savepoints: its frames take the normal path.
+                        if (!(tud.getWriter() instanceof WalWriter walWriter)
+                                || engine.getTableSequencerAPI().getTxnTracker(tud.getTableToken()).isDeltaOrSwitchPending()) {
                             return leaveCommitBatch(seq);
                         }
                         // A refusal that lands while the table waits in the batch fails its
@@ -1885,10 +1886,6 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                     if (current != null && current.isDelta()) {
                         throw CairoException.schemaMismatch().put("local durable acknowledgements are not supported for Delta tables [table=")
                                 .put(current).put(']');
-                    }
-                    if (tud.getWriter() instanceof WalWriter walWriter) {
-                        // A concurrent mode switch can land between this check and sequencer acceptance.
-                        walWriter.setDeltaHandoffAllowed(false);
                     }
                 }
 

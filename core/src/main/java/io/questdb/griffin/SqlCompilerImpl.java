@@ -88,6 +88,7 @@ import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.cairo.wal.WalUtils;
+import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cutlass.parquet.CopyExportRequestTask;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.StaleViewCheckFactory;
@@ -2541,6 +2542,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
         if (!baseTableToken.isWal()) {
             throw SqlException.$(position, "base table has to be WAL enabled");
+        }
+        if (baseTableToken.isDelta() || engine.getTableSequencerAPI().getPendingDeltaTableSwitch(baseTableToken) > 0) {
+            throw SqlException.$(position, "Delta tables are not allowed as base tables [name=").put(baseTableToken.getTableName()).put(']');
         }
         if (Chars.equalsIgnoreCase(baseTableToken.getTableName(), matViewToken.getTableName())) {
             throw SqlException.$(position, "circular dependency detected for materialized view [view=")
@@ -6494,17 +6498,17 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             if (engine.isReadOnlyMode()) {
                                 throw CairoException.readOnlyAccess();
                             }
-                            final Lock lock = engine.getRoleSwitchReadLock();
-                            lock.lock();
-                            try {
-                                if (engine.isReadOnlyMode()) {
-                                    throw CairoException.readOnlyAccess();
-                                }
-                                engine.fireRoleSwitchMintObserver();
-                                writer.truncateSoft();
-                            } finally {
-                                lock.unlock();
-                            }
+                            engine.runUnderRoleFence(
+                                    () -> {
+                                        if (engine.isReadOnlyMode()) {
+                                            throw CairoException.readOnlyAccess();
+                                        }
+                                        engine.fireRoleSwitchMintObserver();
+                                        writer.truncateSoft();
+                                        return null;
+                                    },
+                                    writer::awaitDeltaSwitchIfNeeded
+                            );
                         } else {
                             // TRUNCATE queues no compile of the views over the table: a compile over the
                             // emptied table fails a view whose compile reads the rows, such as a PIVOT IN
@@ -7399,7 +7403,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         final SuspensionScope.CarrierScope suspensionScope = keepLock ? SuspensionScope.scope() : null;
                         final SuspensionScope.Mode previousMode = keepLock ? SuspensionScope.enterBlocking(suspensionScope) : null;
                         try {
-                            // todo: test create table if exists with select
                             // Only a sequenced table replicates. A non-WAL one, such as a parquet export's
                             // temporary table, is local to the node and is created on a read-only replica too.
                             final boolean fenced = createTableOp.isWalEnabled();

@@ -117,7 +117,7 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
             final TableUpdateDetails tud = tableUpdateDetailsUtf8.get(tableNameUtf8);
             if (millis - tud.getLastMeasurementMillis() >= idleTimeout) {
                 if (tud.isWal() && tud.getWriter() != null && !tud.isWriterInError()
-                        && (scheduler.isDeltaTableSwitchPendingOrSuspended(tud.getTableToken())
+                        && (scheduler.isDoomedWalWriter(tud)
                         || (tud.getWriter().hasPendingDataToCommit() && scheduler.isCommitContended(tud)))) {
                     continue;
                 }
@@ -143,17 +143,20 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
             final TableUpdateDetails tud = tableUpdateDetailsUtf8.get(tableNameUtf8);
             if (tud.isWal()
                     && tud.getWriter() != null
-                    && !tud.isWriterInError()
-                    && (scheduler.isDeltaTableSwitchPendingOrSuspended(tud.getTableToken())
-                    || (tud.getWriter().hasPendingDataToCommit() && scheduler.isCommitContended(tud)))) {
-                if (tud.getWriter().hasPendingDataToCommit() && scheduler.deferClosingWalTableUpdateDetails(tud)) {
-                    // Defer commit + close until the Delta switch or exclusive DDL completes so we neither
-                    // block the IODispatcher thread nor silently discard uncommitted rows.
-                    tableUpdateDetailsUtf8.remove(tableNameUtf8);
-                    continue;
+                    && !tud.isWriterInError()) {
+                if (scheduler.isDoomedWalWriter(tud)) {
+                    tud.setWriterInError();
+                    tud.releaseWriter(false);
+                } else if (tud.getWriter().hasPendingDataToCommit() && scheduler.isCommitContended(tud)) {
+                    if (scheduler.deferClosingWalTableUpdateDetails(tud)) {
+                        // Defer commit + close until exclusive DDL completes so we neither
+                        // block the IODispatcher thread nor silently discard uncommitted rows.
+                        tableUpdateDetailsUtf8.remove(tableNameUtf8);
+                        continue;
+                    }
+                    // Scheduler is shutting down: release without blocking.
+                    tud.releaseWriter(false);
                 }
-                // Nothing uncommitted (or scheduler is shutting down): release without blocking.
-                tud.releaseWriter(false);
             }
             tud.close();
             tableUpdateDetailsUtf8.remove(tableNameUtf8);
@@ -174,13 +177,10 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
             final TableUpdateDetails tud = tableUpdateDetailsUtf8.get(tableNameUtf8);
 
             if (tud.isWal()) {
-                if (tud.getWriter() != null && !tud.isWriterInError() && scheduler.isDeltaTableSwitchPendingOrSuspended(tud.getTableToken())) {
-                    // Defer commit until the Delta switch completes so this I/O worker does not block
-                    // and a suspended switch does not discard uncommitted rows.
-                    long retryAt = wallClockMillis + checkIdleInterval;
-                    if (retryAt < minTableNextCommitTime) {
-                        minTableNextCommitTime = retryAt;
-                    }
+                if (tud.getWriter() != null && !tud.isWriterInError() && scheduler.isDoomedWalWriter(tud)) {
+                    LOG.info().$("closing WAL writer because table is switching to Delta [table=").$(tud.getTableToken()).I$();
+                    tud.setWriterInError();
+                    tud.releaseWriter(false);
                     continue;
                 }
                 final MillisecondClock millisecondClock = tud.getMillisecondClock();
@@ -196,6 +196,10 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
                     if (ex.isTableDropped()) {
                         // table dropped, nothing to worry about
                         LOG.info().$("closing writer because table has been dropped (2) [table=").$(tud.getTableToken()).I$();
+                        tud.setWriterInError();
+                        tud.releaseWriter(false);
+                    } else if (LineTcpMeasurementScheduler.isTableModeTransition(ex)) {
+                        LOG.info().$("closing WAL writer because table switched to Delta [table=").$(tud.getTableToken()).I$();
                         tud.setWriterInError();
                         tud.releaseWriter(false);
                     } else if (TableUpdateDetails.isCleanRowRefusal(ex.getReason())) {

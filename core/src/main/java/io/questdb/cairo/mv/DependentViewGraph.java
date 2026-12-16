@@ -27,6 +27,7 @@ package io.questdb.cairo.mv;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.view.ViewDependencyList;
+import io.questdb.std.CharSequenceObjHashMap;
 import io.questdb.std.Chars;
 import io.questdb.std.ConcurrentHashMap;
 import io.questdb.std.FiberLocal;
@@ -60,6 +61,8 @@ public class DependentViewGraph implements Mutable {
     private final ConcurrentHashMap<MatViewDefinition> definitionsByTableDirName = new ConcurrentHashMap<>();
     // Note: this map is grow-only, i.e. keys are never removed.
     private final ConcurrentHashMap<ViewDependencyList> dependentViewsByTableName = new ConcurrentHashMap<>(false);
+    // Views whose ALTER MATERIALIZED VIEW ... WITH BASE has sequenced its WAL event but not yet applied.
+    private final CharSequenceObjHashMap<String> pendingBaseByViewDir = new CharSequenceObjHashMap<>();
 
     public DependentViewGraph() {
         this.createDependencyList = name -> new ViewDependencyList();
@@ -155,6 +158,26 @@ public class DependentViewGraph implements Mutable {
         synchronized (this) {
             definitionsByTableDirName.clear();
             dependentViewsByTableName.clear();
+            pendingBaseByViewDir.clear();
+        }
+    }
+
+    public boolean hasPendingDependentView(@NotNull TableToken baseTableToken) {
+        synchronized (this) {
+            final ObjList<CharSequence> keys = pendingBaseByViewDir.keys();
+            for (int i = 0, n = keys.size(); i < n; i++) {
+                final String targetBase = pendingBaseByViewDir.get(keys.getQuick(i));
+                if (targetBase != null && Chars.equalsIgnoreCase(targetBase, baseTableToken.getTableName())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    public void recordPendingBaseTable(@NotNull TableToken viewToken, @NotNull String baseTableName) {
+        synchronized (this) {
+            pendingBaseByViewDir.put(viewToken.getDirName(), baseTableName);
         }
     }
 
@@ -246,6 +269,7 @@ public class DependentViewGraph implements Mutable {
 
     public void removeView(TableToken viewToken) {
         synchronized (this) {
+            pendingBaseByViewDir.remove(viewToken.getDirName());
             final MatViewDefinition viewDefinition = definitionsByTableDirName.remove(viewToken.getDirName());
             if (viewDefinition != null) {
                 final CharSequence baseTableName = viewDefinition.getBaseTableName();
@@ -327,6 +351,7 @@ public class DependentViewGraph implements Mutable {
      */
     public void updateViewDefinition(@NotNull TableToken viewToken, @NotNull MatViewDefinition newDefinition) {
         synchronized (this) {
+            pendingBaseByViewDir.remove(viewToken.getDirName());
             final MatViewDefinition oldDefinition = definitionsByTableDirName.replace(viewToken.getDirName(), newDefinition);
             if (oldDefinition == null) {
                 throw CairoException.nonCritical().put("previous view definition was not found: ").put(viewToken.getTableName());

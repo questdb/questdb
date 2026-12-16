@@ -237,16 +237,29 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
     }
 
     @Override
-    public synchronized void replaceTableToken(TableToken tableToken) {
-        final TableToken current = tableNameToTableTokenMap.get(tableToken.getTableName());
-        if (current == null || !current.equals(tableToken)) {
-            throw CairoException.tableDoesNotExist(tableToken.getTableName());
+    public synchronized @Nullable TableToken replaceTableToken(TableToken tableToken) {
+        final ReverseTableMapItem reverse = dirNameToTableTokenMap.get(tableToken.getDirName());
+        if (reverse == null || reverse.isDropped()) {
+            return null;
         }
-        nameStore.replaceTableToken(tableToken);
-        if (!tableNameToTableTokenMap.replace(tableToken.getTableName(), current, tableToken)) {
-            throw CairoException.tableDoesNotExist(tableToken.getTableName());
+        final TableToken live = reverse.getToken();
+        if (live.getTableId() != tableToken.getTableId()) {
+            return null;
         }
-        dirNameToTableTokenMap.put(tableToken.getDirName(), ReverseTableMapItem.of(tableToken));
+        final TableToken replacement = tableToken.isDelta() && !live.isDelta() ? live.withDelta() : live;
+        if (replacement == live) {
+            return live;
+        }
+        final TableToken current = tableNameToTableTokenMap.get(live.getTableName());
+        if (current == null || current.getTableId() != live.getTableId()) {
+            return null;
+        }
+        nameStore.replaceTableToken(replacement);
+        if (!tableNameToTableTokenMap.replace(live.getTableName(), current, replacement)) {
+            return null;
+        }
+        dirNameToTableTokenMap.put(replacement.getDirName(), ReverseTableMapItem.of(replacement));
+        return replacement;
     }
 
     @Override
@@ -311,6 +324,12 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
         }
         if (renamed) {
             try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
+                // Re-read the live token under the cache write lock so a concurrent Delta switch
+                // that already replaced this table token is never overwritten with a stale non-Delta one.
+                final TableToken latest = tableNameToTableTokenMap.get(effectiveNew.getTableName());
+                if (latest != null && latest.equals(effectiveNew) && latest.isDelta() && !effectiveNew.isDelta()) {
+                    effectiveNew = latest;
+                }
                 // Save the new name in the table dir.
                 metadataRW.renameTable(effectiveOld, effectiveNew);
             }

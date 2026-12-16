@@ -363,6 +363,9 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
                 // client retries
                 errorRec = LOG.error();
                 status = Status.MANAGED_ZONE_REFUSAL;
+            } else if (exception.isTableModeTransition()) {
+                errorRec = LOG.info();
+                status = Status.TABLE_SCHEMA_CHANGED;
             } else {
                 errorRec = LOG.critical();
                 status = Status.INTERNAL_ERROR;
@@ -459,6 +462,9 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
             // the backfill gate's refusal of a view whose REFRESH LIMIT waits in its WAL, which the WAL apply lifts
             // without user action: the client retries
             return Status.MANAGED_ZONE_REFUSAL;
+        }
+        if (ex.isTableModeTransition()) {
+            return Status.TABLE_SCHEMA_CHANGED;
         }
         return ex.isAuthorizationError() ? Status.SECURITY_ERROR : Status.INTERNAL_ERROR;
     }

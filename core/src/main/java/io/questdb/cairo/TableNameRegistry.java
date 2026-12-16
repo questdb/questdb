@@ -170,7 +170,7 @@ public interface TableNameRegistry extends Closeable {
      */
     void registerName(TableToken tableToken);
 
-    default void replaceTableToken(TableToken tableToken) {
+    default @Nullable TableToken replaceTableToken(TableToken tableToken) {
         throw CairoException.readOnlyAccess();
     }
 
