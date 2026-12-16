@@ -38,6 +38,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointRepairPlan;
 import io.questdb.cairo.lv.LiveViewCheckpointRingStateSink;
 import io.questdb.cairo.lv.LiveViewCheckpointRingStateSource;
 import io.questdb.cairo.lv.LiveViewCheckpointSegmentDirectoryReader;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewStatePageReader;
@@ -636,7 +637,11 @@ public class LiveViewCheckpointBivarRangeTest extends AbstractLiveViewTest {
             // restoreCheckpointRingState, so a following refresh that matches a fresh recompute
             // proves the ring and the carried sums round-tripped.
             restartCycle();
-            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+            try (
+                    LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1);
+                    LiveViewEventRecorder events = new LiveViewEventRecorder()
+            ) {
+                events.start();
                 for (int commit = COMMITS + 1; commit <= COMMITS + 3; commit++) {
                     commitDense(job, commit);
                 }
@@ -644,6 +649,10 @@ public class LiveViewCheckpointBivarRangeTest extends AbstractLiveViewTest {
                 for (String view : VIEWS) {
                     assertRestoredFromTimeline(view);
                 }
+                // Nor may a root have refused its ring. Neither the route above nor the rows
+                // below would show it: the restart falls back to the root beneath that one and
+                // replays the rows in between.
+                events.assertNotLogged(LiveViewEvent.CORRUPT_ROOTS_RESTORE_FALLBACK);
                 assertViewsMatchRecompute(VIEWS);
 
                 // Out-of-order rows deep in history at fresh sub-second timestamps (no

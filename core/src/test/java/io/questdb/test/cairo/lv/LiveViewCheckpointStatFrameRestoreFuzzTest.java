@@ -84,8 +84,8 @@ import java.util.Arrays;
  * one of two forms at random:
  * <ul>
  *     <li>the durable form: the production ring seal and ring reader for a RANGE function,
- *     sharing chunks with the previous seal the way a cadence seal does, or one state page per
- *     partition for a ROWS function;</li>
+ *     sharing chunks with the previous seal the way a cadence seal does once a ring is long
+ *     enough, or one state page per partition for a ROWS function;</li>
  *     <li>the in-RAM form a repair's scratch overlay uses, {@link LiveViewFunctionSnapshot}.</li>
  * </ul>
  * Sometimes a second restore follows the first at the same point, and sometimes the target is
@@ -98,7 +98,10 @@ import java.util.Arrays;
  * <p>
  * RANGE cases run with an initial ring capacity of 1, 2, 4 and 32 rows, so restore points land
  * on wrapped rings, on rings that just grew and left a slab on the free list, on empty rings,
- * and on lagged frames whose ring holds rows the frame has not reached yet.
+ * and on lagged frames whose ring holds rows the frame has not reached yet. Their rings are too
+ * short for a seal to share their chunks, so every RANGE case is followed by a dense one: one or
+ * two partitions with hundreds of rows per frame. Their rings share chunks with the previous
+ * seal, two partitions at a time where there are two, span several chunks and start inside one.
  * <p>
  * Every class carries its running sums verbatim, so every case uses values of mixed magnitude,
  * whose incremental sums carry rounding a re-summation would not reproduce. Integer values
@@ -115,6 +118,11 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
     // Where the ROWS classes' state pages hold the ring index, in 8-byte words: after five sums
     // and the row count here, after two sums and the count in STDDEV_RING_INDEX_WORD.
     private static final int BIVARIATE_RING_INDEX_WORD = 6;
+    // Rows per partition a dense case's frame holds on average. A seal shares the chunks of a ring
+    // of twice LiveViewCheckpointRingSeal.MIN_SHARED_CHUNK_ROWS rows or more, and a ring stores
+    // neither NULL nor infinite values: with the most NULLs a case draws, a bivariate ring still
+    // keeps 185 of these.
+    private static final int DENSE_FRAME_ROWS = 400;
     private static final int FRAME_CURRENT = 0;
     private static final int FRAME_EXCLUDED = 2;
     private static final int FRAME_LAGGED = 1;
@@ -371,11 +379,16 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
         final Rnd rnd = TestUtils.generateRandom(LOG);
         assertMemoryLeak(() -> {
             final RestoreStats stats = new RestoreStats();
-            for (int bufferSize : INITIAL_RANGE_BUFFER_SIZES) {
+            for (int i = 0; i < INITIAL_RANGE_BUFFER_SIZES.length; i++) {
+                final int bufferSize = INITIAL_RANGE_BUFFER_SIZES[i];
                 setProperty(PropertyKey.CAIRO_SQL_ANALYTIC_INITIAL_RANGE_BUFFER_SIZE, bufferSize);
                 Assert.assertEquals(bufferSize, configuration.getSqlWindowInitialRangeBufferSize());
                 for (int spelling = 0; spelling < FRAME_SPELLINGS; spelling++) {
-                    runCase(rnd, className, family, names, isBivariate, true, spelling, ringSlots, stats);
+                    runCase(rnd, className, family, names, isBivariate, true, 0, spelling, ringSlots, stats);
+                    // Every other dense case has two partitions, which makes two per frame
+                    // spelling. With one per spelling, one run in 50,000 would never seal two
+                    // partitions that both share chunks, and fail.
+                    runCase(rnd, className, family, names, isBivariate, true, 1 + (i + spelling) % 2, spelling, ringSlots, stats);
                 }
             }
             stats.assertExercised();
@@ -385,6 +398,12 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
             Assert.assertTrue("no restore point met a full ring", stats.fullRings > 0);
             Assert.assertTrue("no restore point met a ring holding rows the frame has not reached", stats.laggedRings > 0);
             Assert.assertTrue("no restore point met an empty ring", stats.emptyRings > 0);
+            // And the chunk layouts a durable restore has to read, or the seal's sharing and the
+            // reader's walk over the shared chunks went untested.
+            Assert.assertTrue("no durable restore read a chunk an earlier seal wrote", stats.sharedRings > 0);
+            Assert.assertTrue("no durable restore read a ring of several chunks", stats.multiChunkRings > 0);
+            Assert.assertTrue("no durable restore read a ring that starts inside a chunk", stats.headOffsetRings > 0);
+            Assert.assertTrue("no durable restore read two partitions that share chunks", stats.sharedPartitionRestores > 0);
             for (RingDamage damage : RingDamage.values()) {
                 if (damage != RingDamage.SECOND_VALUE || isBivariate) {
                     Assert.assertTrue("no ring damage of kind " + damage + " was refused", stats.refusedRingDamage[damage.ordinal()] > 0);
@@ -399,7 +418,7 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
             final RestoreStats stats = new RestoreStats();
             for (int round = 0; round < ROWS_ROUNDS; round++) {
                 for (int spelling = 0; spelling < FRAME_SPELLINGS; spelling++) {
-                    runCase(rnd, className, null, names, isBivariate, false, spelling, null, stats);
+                    runCase(rnd, className, null, names, isBivariate, false, 0, spelling, null, stats);
                 }
             }
             stats.assertExercised();
@@ -416,6 +435,9 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
         }
     }
 
+    /**
+     * Runs one case, a dense one of {@code densePartitions} partitions unless that is 0.
+     */
     private void runCase(
             Rnd rnd,
             String className,
@@ -423,6 +445,7 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
             String[] names,
             boolean isBivariate,
             boolean isRange,
+            int densePartitions,
             int spelling,
             int[] ringSlots,
             RestoreStats stats
@@ -432,16 +455,22 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
         final String name = names[rnd.nextInt(names.length)];
         final String sql = "SELECT ts, sym, " + name + (isBivariate ? "(x, y)" : "(x)")
                 + " OVER (" + frame(isRange, spelling, n, m) + ") AS v FROM t";
-        final int rowCount = 200 + rnd.nextInt(400);
-        final int symCount = 1 + rnd.nextInt(SYMBOLS.length);
-        final boolean hasNullKey = rnd.nextInt(3) == 0;
+        final boolean isDense = densePartitions > 0;
+        // A dense case runs past its first full frame, so that rows expire from the rings it seals.
+        final int rowCount = isDense
+                ? densePartitions * (DENSE_FRAME_ROWS + 200 + rnd.nextInt(400))
+                : 200 + rnd.nextInt(400);
+        final int symCount = isDense ? densePartitions : 1 + rnd.nextInt(SYMBOLS.length);
+        final boolean hasNullKey = !isDense && rnd.nextInt(3) == 0;
         final int nullPct = 10 + rnd.nextInt(21);
-        // Gaps are drawn against the frame's width: dense (many rows per frame, so the rings
+        // Gaps are drawn against the frame's width: narrow (many rows per frame, so the rings
         // grow and wrap), about one frame (rows enter and leave constantly) or wider than the
-        // frame (rings empty out between rows).
+        // frame (rings empty out between rows). One gap in wideGapOdds is four frames wide.
         final long frameMicros = n * 1_000_000L;
         final int gapMode = rnd.nextInt(3);
-        final long gapMax = gapMode == 0 ? Math.max(1, frameMicros / 50) : gapMode == 1 ? frameMicros : 3 * frameMicros;
+        final long gapMax = isDense ? 2 * frameMicros / (densePartitions * DENSE_FRAME_ROWS)
+                : gapMode == 0 ? Math.max(1, frameMicros / 50) : gapMode == 1 ? frameMicros : 3 * frameMicros;
+        final int wideGapOdds = isDense ? 2 * densePartitions * DENSE_FRAME_ROWS : 20;
         final String label = sql + " [initialRangeBuffer=" + configuration.getSqlWindowInitialRangeBufferSize()
                 + ", rows=" + rowCount + ", symCount=" + symCount + ", nullKey=" + hasNullKey
                 + ", gapMax=" + gapMax + ']';
@@ -452,7 +481,7 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
         try (TableWriter writer = getWriter("t")) {
             long ts = 1_767_225_600_000_000L; // 2026-01-01T00:00:00Z
             for (int k = 0; k < rowCount; k++) {
-                ts += rnd.nextInt(20) == 0 ? 4 * frameMicros : 1 + rnd.nextLong(gapMax);
+                ts += rnd.nextInt(wideGapOdds) == 0 ? 4 * frameMicros : 1 + rnd.nextLong(gapMax);
                 final TableWriter.Row row = writer.newRow(ts);
                 final boolean isNullKey = hasNullKey && rnd.nextInt(8) == 0;
                 if (!isNullKey) {
@@ -541,7 +570,7 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
                             if (rnd.nextInt(4) != 0) {
                                 ringStore.restoreDamagedRing(rnd, reference, restored, isBivariate, family, label, stats);
                             }
-                            ringStore.restore(reference, restored, rowTimestamp);
+                            ringStore.restore(reference, restored, rowTimestamp, stats);
                         } else {
                             restoreStatePages(reference, restored, snapshot, label);
                         }
@@ -670,12 +699,17 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
         private long emptyRings;
         private long freshTargets;
         private long fullRings;
+        private long headOffsetRings;
         private long inRamRestores;
         private long laggedRings;
+        private long multiChunkRings;
         private long refusedRestores;
         // By the ordinal of the RingDamage.
         private final long[] refusedRingDamage = new long[RingDamage.values().length];
         private long restorePoints;
+        // Durable restores that read at least two partitions' rings sharing chunks.
+        private long sharedPartitionRestores;
+        private long sharedRings;
         private long wrappedRings;
 
         private void assertExercised() {
@@ -690,10 +724,36 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
                     .$(", wrappedRings=").$(wrappedRings)
                     .$(", fullRings=").$(fullRings)
                     .$(", laggedRings=").$(laggedRings)
-                    .$(", emptyRings=").$(emptyRings).$();
+                    .$(", emptyRings=").$(emptyRings)
+                    .$(", sharedRings=").$(sharedRings)
+                    .$(", multiChunkRings=").$(multiChunkRings)
+                    .$(", headOffsetRings=").$(headOffsetRings)
+                    .$(", sharedPartitionRestores=").$(sharedPartitionRestores).$();
             Assert.assertTrue("no durable restore ran", durableRestores > 0);
             Assert.assertTrue("no in-RAM restore ran", inRamRestores > 0);
             Assert.assertTrue("no finite value was compared after a restore", comparedFiniteRows > 0);
+        }
+
+        /**
+         * Classifies the chunks of a ring a durable restore read, which the seal that wrote
+         * {@code sealSegmentId} froze. A seal writes one segment, so a chunk in another one is a
+         * chunk it shares with the seal before it, and the oldest chunk is the first it shares.
+         *
+         * @return whether the ring shares a chunk
+         */
+        private boolean countRingChunks(LiveViewCheckpointPartitionMapEntry ring, int headOffset, long sealSegmentId) {
+            final boolean isShared = ring.getStatePageCount() > 0 && ring.getStatePageRef(0).getSegmentId() != sealSegmentId;
+            if (isShared) {
+                sharedRings++;
+            }
+            // A chunk is a timestamp page and a value page.
+            if (ring.getStatePageCount() > 2) {
+                multiChunkRings++;
+            }
+            if (headOffset > 0) {
+                headOffsetRings++;
+            }
+            return isShared;
         }
 
         /**
@@ -751,7 +811,8 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
      * ring seal into one data segment per restore point, then read back through the production
      * ring reader. Each seal passes the partition's entry from the previous seal as the
      * boundary to share chunks with, the way a cadence seal does; that is sound here because
-     * the stream is strictly ascending, so every row above the previous boundary is new.
+     * the stream is strictly ascending, so every row above the previous boundary is new. The
+     * seal shares them only when that entry's ring is long enough, which a dense case's is.
      */
     private static final class RingStore implements Closeable {
         private final SegmentCatalogue catalogue = new SegmentCatalogue();
@@ -763,6 +824,7 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
         private final LiveViewCheckpointRangeRingStateReader ringReader = new LiveViewCheckpointRangeRingStateReader(configuration);
         private final LiveViewCheckpointRingSeal ringSeal = new LiveViewCheckpointRingSeal(configuration, null);
         private long previousBoundaryTimestamp = Long.MIN_VALUE;
+        private long sealSegmentId;
 
         private RingStore() {
             for (int i = 0; i <= NULL_KEY_ID; i++) {
@@ -786,18 +848,25 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
          * Reads the rings {@link #seal} just wrote back into {@code restored}, and makes them the
          * boundary the next seal shares chunks with.
          */
-        private void restore(WindowFunction reference, WindowFunction restored, long boundaryTimestamp) {
+        private void restore(WindowFunction reference, WindowFunction restored, long boundaryTimestamp, RestoreStats stats) {
             restored.onCheckpointRestoreBegin();
             final Map restoredMap = restored.getPartitionMap();
             final MapRecordCursor cursor = reference.getPartitionMap().getCursor();
             final MapRecord record = reference.getPartitionMap().getRecord();
             final int keyIndex = reference.getCheckpointKeyStartIndex();
+            int sharedPartitions = 0;
             while (cursor.hasNext()) {
                 final CharSequence partitionKey = record.getStrA(keyIndex);
                 final int id = partitionId(partitionKey);
                 ringReader.of(checkpointsDir(dir), catalogue.reader, currentEntries.getQuick(id));
                 restored.restoreCheckpointRingState(ringReader, createValue(restoredMap, partitionKey));
+                if (stats.countRingChunks(currentEntries.getQuick(id), ringReader.getHeadOffset(), sealSegmentId)) {
+                    sharedPartitions++;
+                }
                 hasPrevious[id] = true;
+            }
+            if (sharedPartitions > 1) {
+                stats.sharedPartitionRestores++;
             }
 
             // The entries just written are the next seal's previous boundary.
@@ -865,17 +934,17 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
         }
 
         /**
-         * Writes every ring of {@code reference} into a data segment of its own, next to the
-         * chunks it shares with the previous seal.
+         * Seals every ring of {@code reference}, writing the chunks it doesn't share with the
+         * previous seal into a data segment of this seal's own.
          */
         private void seal(WindowFunction reference) {
             final Map map = reference.getPartitionMap();
             final MapRecordCursor cursor = map.getCursor();
             final MapRecord record = map.getRecord();
             final int keyIndex = reference.getCheckpointKeyStartIndex();
-            final long segmentId = nextDataSegmentId++;
+            sealSegmentId = nextDataSegmentId++;
             try (LiveViewCheckpointDataSegmentWriter segmentWriter = new LiveViewCheckpointDataSegmentWriter(configuration)) {
-                segmentWriter.of(checkpointsDir(dir), segmentId);
+                segmentWriter.of(checkpointsDir(dir), sealSegmentId);
                 try {
                     while (cursor.hasNext()) {
                         final int id = partitionId(record.getStrA(keyIndex));
@@ -895,7 +964,7 @@ public class LiveViewCheckpointStatFrameRestoreFuzzTest extends AbstractCairoTes
                     if (segmentWriter.isEmpty()) {
                         segmentWriter.discard();
                     } else {
-                        catalogue.addSegment(segmentId, segmentWriter.commit());
+                        catalogue.addSegment(sealSegmentId, segmentWriter.commit());
                     }
                 } catch (Throwable th) {
                     segmentWriter.discard();
