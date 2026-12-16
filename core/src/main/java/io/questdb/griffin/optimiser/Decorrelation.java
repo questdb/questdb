@@ -395,6 +395,7 @@ final class Decorrelation implements OptimiserPass {
                     keys.keyOuterConditions(join, join.getInputs().getQuick(tmpColumnIds.getQuick(i)));
                 }
                 tmpColumnIds.setPos(keyedBase);
+                domains.keyCrossedDomain(join);
             }
             final JoinInput step = ctx.master().getInputs().getQuick(ctx.stepIndex());
             final boolean isUncompensated = isBodyTop && !isBodyReadLater(ctx.master(), step) && !compensation.isRestoredUnstably(step);

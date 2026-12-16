@@ -814,8 +814,10 @@ final class FilterPushdown implements OptimiserPass {
 
     /**
      * Collects one transitive fact per column from the join's WHERE and INNER ON conjuncts. A later
-     * conjunct replaces an earlier fact on the same column, except that an ON conjunct never replaces
-     * a WHERE fact.
+     * conjunct replaces an earlier fact on the same column. No ON fact follows a WHERE fact: the binder
+     * records the ON conjuncts of the join before its WHERE conjuncts, and after them only the equalities
+     * it derives between two columns, which are no facts, see {@link #isTransitiveFact}. The rewrites
+     * that nest or copy the join keep that order, so no ON fact replaces a WHERE fact.
      */
     private void collectTransitiveFacts(JoinPlan join, boolean isInnerRegion) {
         transitiveFacts.clear();
@@ -841,10 +843,9 @@ final class FilterPushdown implements OptimiserPass {
                 transitiveFactOrigins.add(origin);
             } else {
                 final int index = transitiveFactIndexes.valueAt(keyIndex);
-                if (origin < 0 || transitiveFactOrigins.getQuick(index) >= 0) {
-                    transitiveFacts.setQuick(index, conjunct);
-                    transitiveFactOrigins.setQuick(index, origin);
-                }
+                assert origin < 0 || transitiveFactOrigins.getQuick(index) >= 0;
+                transitiveFacts.setQuick(index, conjunct);
+                transitiveFactOrigins.setQuick(index, origin);
             }
         }
         transitiveFactNullRejections.setAll(transitiveFacts.size(), NULL_REJECTION_UNDECIDED);

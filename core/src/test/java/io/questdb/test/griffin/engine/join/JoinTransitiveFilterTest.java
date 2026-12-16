@@ -1225,6 +1225,17 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
             final String onScan = scanFilter(onSql, "d");
             Assert.assertTrue(onScan, onScan.contains("filter: k=1"));
             Assert.assertFalse(onScan, onScan.contains("k=2"));
+
+            // the binder derives a.k = a.n from the ON keys after the WHERE conjuncts; with a NULL column it is no fact
+            final String derivedSql = "SELECT a.k ak, d.k dk FROM (SELECT k, NULL n FROM a) a JOIN c ON c.k = a.k AND a.n = c.k"
+                    + " JOIN d ON d.k = a.k WHERE a.k = 1";
+            assertQuery(derivedSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("ak\tdk\n");
+            final String derivedScan = scanFilter(derivedSql, "d");
+            Assert.assertTrue(derivedScan, derivedScan.contains("filter: k=1"));
+            Assert.assertFalse(derivedScan, derivedScan.contains("null"));
         });
     }
 

@@ -29,7 +29,9 @@ import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter.ConjunctTest;
 import io.questdb.griffin.plan.logical.DomainReadPlan;
+import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
+import io.questdb.griffin.plan.logical.JoinKey;
 import io.questdb.griffin.plan.logical.JoinKind;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
@@ -42,6 +44,7 @@ import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.UnnestSpec;
+import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
@@ -57,6 +60,8 @@ import io.questdb.std.ObjList;
 final class DecorrelationDomains implements Mutable {
     private static final int MAX_RETAINED_PRODUCERS = 64;
     private final OptimiserContext context;
+    // the joins crossDomain() crosses sources with domains in, see keyCrossedDomain()
+    private final ObjList<JoinPlan> crossedJoins = new ObjList<>();
     private final DecorrelationContext ctx;
     private final ObjList<JoinInput> decorrelatedSteps;
     private final IntList domainOuterIds = new IntList();
@@ -65,6 +70,8 @@ final class DecorrelationDomains implements Mutable {
     private final PlanNodePools planNodes;
     private final ObjList<Producer> producers = new ObjList<>();
     private final ObjList<JoinInput> readInputs = new ObjList<>();
+    // the slave column of each key of a step on a column of a crossed domain to that column, see keyCrossedDomain()
+    private final IntIntHashMap slaveDomainColumns = new IntIntHashMap();
     private final PlanVisitor nestedLaterals = plan -> plan instanceof JoinPlan join && holdsDecorrelatedStep(join) ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private JoinInput domainStep;
     private int operationOuterBase;
@@ -90,11 +97,13 @@ final class DecorrelationDomains implements Mutable {
 
     @Override
     public void clear() {
+        crossedJoins.clear();
         domainOuterIds.clear();
         operationOuterIds.clear();
         readInputs.clear();
         operationOuterBase = 0;
         domainStep = null;
+        slaveDomainColumns.clear();
         beginStep();
     }
 
@@ -399,6 +408,7 @@ final class DecorrelationDomains implements Mutable {
         join.getOutput().copyFrom(source.getOutput());
         join.getOutput().addMissingColumnsFrom(domain.getOutput());
         join.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, 2));
+        crossedJoins.add(join);
         return join;
     }
 
@@ -492,6 +502,59 @@ final class DecorrelationDomains implements Mutable {
                     domainOutput.getColumnName(domainOutput.getColumnIndexById(domainId)), position);
         }
         return join;
+    }
+
+    /**
+     * Keys the domain step that the first input of the join crosses with its source, see {@link #crossDomain}, on the
+     * equalities the INNER steps after the input imply between a column of the domain and a column of the source, as
+     * the binder keys a CROSS input on the equalities a later INNER input implies. A step that keys one of its columns
+     * on both joins only the rows whose two columns hold equal keys, so the domain pairs each row of the source with
+     * only the outer values the row can join. Only the steps before the first that NULL-extends its master count, as
+     * that step and the ones after it join rows of the input the step NULL-extended.
+     */
+    void keyCrossedDomain(JoinPlan join) {
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        LogicalPlan plan = ordered.getQuick(0).getInput();
+        while (plan instanceof FilterPlan) {
+            plan = plan.inputAt(0);
+        }
+        if (crossedJoins.indexOf(plan) < 0) {
+            return;
+        }
+        final JoinPlan crossed = (JoinPlan) plan;
+        final JoinInput crossedStep = crossed.getInputs().getQuick(1);
+        final OutputSchema domainOutput = crossedStep.getSourceOutput();
+        final OutputSchema sourceOutput = crossed.getInputs().getQuick(0).getSourceOutput();
+        for (int i = 1, n = ordered.size(); i < n; i++) {
+            final JoinInput step = ordered.getQuick(i);
+            if (step.getJoinType().isMasterNulling()) {
+                break;
+            }
+            if (step.getJoinType() != JoinKind.INNER) {
+                continue;
+            }
+            final ObjList<JoinKey> keys = step.getKeys();
+            slaveDomainColumns.clear();
+            for (int k = 0, m = keys.size(); k < m; k++) {
+                final JoinKey key = keys.getQuick(k);
+                if (domainOutput.getColumnIndexById(key.getMasterColumnId()) > -1) {
+                    slaveDomainColumns.put(key.getSlaveColumnId(), key.getMasterColumnId());
+                }
+            }
+            for (int k = 0, m = keys.size(); k < m; k++) {
+                final JoinKey key = keys.getQuick(k);
+                final int masterId = key.getMasterColumnId();
+                final int domainId = slaveDomainColumns.get(key.getSlaveColumnId());
+                if (domainId > -1 && sourceOutput.getColumnIndexById(masterId) > -1) {
+                    // the step keys its column on both, and the types that join keys pair form classes: text,
+                    // timestamps and each other type alone, so the two columns key each other
+                    assert LogicalPlans.isJoinKeyable(sourceOutput, masterId, domainOutput, domainId);
+                    crossedStep.addKey(masterId, domainId, context.joinedName(sourceOutput, masterId),
+                            domainOutput.getColumnName(domainOutput.getColumnIndexById(domainId)), crossedStep.getPosition());
+                }
+            }
+        }
+        slaveDomainColumns.clear();
     }
 
     /**

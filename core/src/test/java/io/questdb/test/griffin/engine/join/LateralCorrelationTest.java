@@ -2111,6 +2111,58 @@ public class LateralCorrelationTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDomainKeyedOnEqualityOfLaterInnerStep() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE lo (id INT, k INT, d DOUBLE)");
+            execute("INSERT INTO lo VALUES (1, 1, 1.5), (2, 2, 2.5), (3, NULL, 2.5), (4, 5, 9.5), (5, 1, 1.5)");
+            execute("CREATE TABLE lt (id INT, x INT, dx DOUBLE)");
+            execute("INSERT INTO lt VALUES (1, 1, 1.5), (2, 2, 2.5), (3, NULL, NULL), (4, 1, 1.5), (5, 5, 9.5), (6, NULL, NULL), (7, 3, 3.5)");
+            execute("CREATE TABLE lr (id INT, k INT, dk DOUBLE)");
+            execute("INSERT INTO lr VALUES (1, 1, 1.5), (2, NULL, NULL), (3, 2, 2.5), (4, 5, 9.5), (5, 1, 1.5), (6, NULL, NULL), (7, 9, 3.5)");
+            final String[][] outerRows = {{"1", "1", "1.5"}, {"2", "2", "2.5"}, {"3", "NULL::INT", "2.5"}, {"4", "5", "9.5"}, {"5", "1", "1.5"}};
+            // the domain joins lt on the key that lr implies, t.x = r.k = o.k, unless a step between NULL-extends lt, the
+            // keys compare other than = does, or lr keys on o.k alone; with no correlated filter on lt, no domain joins it
+            final String[] bodies = {
+                    "SELECT t.id tid, r.id rid FROM lt t JOIN lr r ON t.x = r.k AND r.k = o.k WHERE t.id > o.k",
+                    "SELECT t.id tid, r.id rid FROM lt t JOIN lr r ON t.x = r.k AND r.k = o.k WHERE t.id <> o.k",
+                    "SELECT t.id tid, r.id rid FROM lt t RIGHT JOIN lr r ON t.x = r.k AND r.k = o.k WHERE t.id > o.k",
+                    "SELECT t.id tid, r.id rid FROM lt t RIGHT JOIN lr r ON t.x = r.k AND r.k = o.k WHERE t.id >= o.k",
+                    "SELECT t.id tid, r.id rid FROM lt t JOIN lr r ON t.dx = r.dk AND r.dk = o.d WHERE t.id > o.k",
+                    "SELECT t.id tid, r.id rid FROM lt t JOIN lr r ON r.k = o.k WHERE t.id > o.k",
+                    "SELECT t.id tid, r.id rid FROM lt t LEFT JOIN lr r0 ON r0.id = t.id JOIN lr r ON t.x = r.k AND r.k = o.k WHERE t.id > o.k",
+                    "SELECT t.id tid, r.id rid FROM lt t JOIN lr r ON t.x = r.k AND r.k = o.k AND r.id = t.id WHERE t.id > o.k",
+                    "SELECT t.id tid, r.id rid FROM lt t JOIN lr r1 ON r1.id = t.id AND t.id > o.k RIGHT JOIN lr r0 ON r0.id = t.id"
+                            + " JOIN lr r ON t.x = r.k AND r.k = o.k",
+                    "SELECT t.id tid, r.id rid FROM lt t JOIN lr r ON t.x = r.k AND r.k = o.k",
+            };
+            final int keyed = 0, crossed = 1, undomained = 2;
+            final int[] domainJoins = {keyed, keyed, keyed, crossed, crossed, crossed, keyed, keyed, crossed, undomained};
+            for (int b = 0; b < bodies.length; b++) {
+                final StringBuilder reference = new StringBuilder("SELECT * FROM (");
+                for (int i = 0; i < outerRows.length; i++) {
+                    reference.append(i > 0 ? " UNION ALL " : "").append("SELECT o.oid, l.tid, l.rid FROM (SELECT ").append(outerRows[i][0])
+                            .append(" oid FROM long_sequence(1)) o JOIN (").append(bodies[b].replace("o.k", outerRows[i][1]).replace("o.d", outerRows[i][2]))
+                            .append(") l ON true");
+                }
+                final String sql = "SELECT o.id oid, l.tid, l.rid FROM lo o JOIN LATERAL (" + bodies[b] + ") l ORDER BY oid, tid, rid";
+                assertSqlCursors(reference.append(") ORDER BY oid, tid, rid").toString(), sql);
+                final String plan = getPlanSink(sql).getSink().toString();
+                Assert.assertEquals(plan, domainJoins[b] == crossed, plan.contains("Cross Join"));
+                Assert.assertEquals(plan, domainJoins[b] == keyed, plan.contains("condition: __qdb_outer_ref__0_k=x"));
+                Assert.assertEquals(plan, domainJoins[b] != undomained, plan.contains("keys: [k]"));
+            }
+
+            final String plainSql = "SELECT t.id tid, r.id rid FROM lt t CROSS JOIN (SELECT DISTINCT k FROM lo) dom"
+                    + " JOIN lr r ON t.x = r.k AND r.k = dom.k ORDER BY tid, rid";
+            assertSqlCursors("SELECT tid, rid FROM (SELECT t.id tid, r.id rid, t.x, r.k rk, dom.k dk FROM lt t CROSS JOIN"
+                    + " (SELECT DISTINCT k FROM lo) dom CROSS JOIN lr r LIMIT 1_000_000_000) WHERE x = rk AND rk = dk ORDER BY tid, rid", plainSql);
+            final String plainPlan = getPlanSink(plainSql).getSink().toString();
+            Assert.assertFalse(plainPlan, plainPlan.contains("Cross Join"));
+            Assert.assertTrue(plainPlan, plainPlan.contains("condition: dom.k=t.x"));
+        });
+    }
+
+    @Test
     public void testDomainOfAsofJoinedOuterColumnHoldsNull() throws Exception {
         // #7803 section 11
         assertMemoryLeak(() -> {
