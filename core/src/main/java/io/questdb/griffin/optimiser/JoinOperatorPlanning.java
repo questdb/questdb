@@ -732,6 +732,8 @@ final class JoinOperatorPlanning implements Mutable {
             }
             step.setMatchFilter(PlanToFactoryRules.isOnResidualFiltered(step) ? null : step.getOnResidual());
             step.setMatchFilterScope(PlanToFactoryRules.matchFilterScope(join, i));
+            step.setMemoKeys(PlanToFactoryRules.isMatchMemoized(join, i, context.isParallelGroupByEnabled()) ? step.getMatchFilter() : null,
+                    masterOutput);
             planJoinedRowFilter(step, masterOutput);
             step.setFilterAlgorithm(joinFilterAlgorithm(step));
             step.setDeferredNullKeyBatchRows(PlanToFactoryRules.deferredNullKeyBatchRows(join, i));

@@ -9761,6 +9761,7 @@ public class JoinTest extends AbstractCairoTest {
                             SelectedRecord
                                 Nested Loop Left Join
                                   filter: a.v<d.k
+                                  memoKeys: [a.v]
                                     Nested Loop Right Join
                                       filter: (a.k!=c.x and c.v<a.x)
                                         Empty table
@@ -10174,6 +10175,7 @@ public class JoinTest extends AbstractCairoTest {
                                       condition: f.k=b.k
                                         Nested Loop Left Join
                                           filter: a.x>=cn.y
+                                          memoKeys: [a.x]
                                           outerJoinCheck: true
                                             Filter filter: :flag::boolean
                                                 Hash Join Light
@@ -13281,6 +13283,7 @@ public class JoinTest extends AbstractCairoTest {
                             SelectedRecord
                                 Nested Loop Left Join
                                   filter: c.y*4<a.x
+                                  memoKeys: [a.x]
                                   outerJoinCheck: true
                                     Hash Join Light
                                       condition: b2.k=a.k
@@ -13413,6 +13416,7 @@ public class JoinTest extends AbstractCairoTest {
                             SelectedRecord
                                 Nested Loop Left Join
                                   filter: a.x>=cn.y
+                                  memoKeys: [a.x]
                                   outerJoinCheck: true
                                     Hash Right Outer Join Light
                                       condition: l.k=b.k
@@ -13734,6 +13738,7 @@ public class JoinTest extends AbstractCairoTest {
                                     SelectedRecord
                                         Nested Loop Left Join
                                           filter: a.x>=b.y
+                                          memoKeys: [a.x]
                                           outerJoinCheck: true
                                             Hash Right Outer Join%1$s
                                               condition: c3.k=c2.k
@@ -13875,6 +13880,7 @@ public class JoinTest extends AbstractCairoTest {
                                     Filter filter: now()<2000-01-01T00:00:00.000000Z
                                         Nested Loop Left Join
                                           filter: a.x>=b.y
+                                          memoKeys: [a.x]
                                           outerJoinCheck: true
                                             Hash Right Outer Join%s
                                               condition: c.k=a.k
@@ -13983,6 +13989,7 @@ public class JoinTest extends AbstractCairoTest {
                                 Filter filter: now()<2000-01-01T00:00:00.000000Z
                                     Nested Loop Left Join
                                       filter: a.x>=cn.y
+                                      memoKeys: [a.x]
                                       outerJoinCheck: true
                                         Hash Right Outer Join%1$s
                                           condition: l.k=b.k
@@ -14011,6 +14018,7 @@ public class JoinTest extends AbstractCairoTest {
                                       filter: 2<l.k
                                         Nested Loop Left Join
                                           filter: a.x>=cn.y
+                                          memoKeys: [a.x]
                                             Hash Join%1$s
                                               condition: b.k=a.k
                                                 PageFrame
@@ -14167,6 +14175,7 @@ public class JoinTest extends AbstractCairoTest {
                             SelectedRecord
                                 Nested Loop Left Join
                                   filter: c.y*4<a.x
+                                  memoKeys: [a.x]
                                   outerJoinCheck: true
                                     Hash Right Outer Join Light
                                       condition: l.k=b.k
@@ -14197,6 +14206,7 @@ public class JoinTest extends AbstractCairoTest {
                                   condition: l.k=b.k
                                     Nested Loop Left Join
                                       filter: c.y*4<a.x
+                                      memoKeys: [a.x]
                                         Hash Join Light
                                           condition: b.k=a.k
                                             PageFrame
@@ -14232,6 +14242,7 @@ public class JoinTest extends AbstractCairoTest {
                             SelectedRecord
                                 Nested Loop Left Join
                                   filter: (a.x=null or c.y*4<a.x)
+                                  memoKeys: [a.x]
                                   outerJoinCheck: true
                                     Hash Right Outer Join Light
                                       condition: l.k=b.k
@@ -14260,6 +14271,7 @@ public class JoinTest extends AbstractCairoTest {
                             SelectedRecord
                                 Nested Loop Left Join
                                   filter: a.x>=c.y*4
+                                  memoKeys: [a.x]
                                   outerJoinCheck: true
                                     Hash Right Outer Join Light
                                       condition: l.k=b.k
@@ -14296,6 +14308,7 @@ public class JoinTest extends AbstractCairoTest {
                             SelectedRecord
                                 Nested Loop Left Join
                                   filter: c.y*4<ab.x
+                                  memoKeys: [ab.x]
                                   outerJoinCheck: true
                                     Hash Right Outer Join Light
                                       condition: l.k=b.k
@@ -16096,6 +16109,7 @@ public class JoinTest extends AbstractCairoTest {
                                       condition: t3.k=t2.k
                                         Nested Loop Left Join
                                           filter: t1.k=t2.k
+                                          memoKeys: [t2.k]
                                             Hash Join Light
                                               condition: t2.k=t0.k
                                                 PageFrame
@@ -16142,6 +16156,7 @@ public class JoinTest extends AbstractCairoTest {
                                   condition: t3.k=t2.k
                                     Nested Loop Left Join
                                       filter: t1.k=t2.k
+                                      memoKeys: [t2.k]
                                         Hash Join Light
                                           condition: t2.k=t0.k
                                             Hash Join Light
@@ -16683,6 +16698,7 @@ public class JoinTest extends AbstractCairoTest {
                             SelectedRecord
                                 Nested Loop Left Join
                                   filter: a.k<e.k
+                                  memoKeys: [a.k]
                                   outerJoinCheck: true
                                     Nested Loop Right Join
                                       filter: a.x>=d.k

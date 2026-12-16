@@ -24,8 +24,17 @@
 
 package io.questdb.griffin.engine.join;
 
+import io.questdb.cairo.ArrayColumnTypes;
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ColumnTypes;
+import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.map.Map;
+import io.questdb.cairo.map.MapFactory;
+import io.questdb.cairo.map.MapKey;
+import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
@@ -36,7 +45,10 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.std.IntList;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
+import io.questdb.std.Transient;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -48,9 +60,29 @@ import org.jetbrains.annotations.Nullable;
  * {@link RightOuterJoinRecordSource}, whose master side holds the master of this join: each row that the RIGHT or FULL
  * join NULL-extended on its master side returns once, with no slave row and without the filter evaluating. The joins
  * between the two read their masters row by row, so the record describes the master row this join reads.
+ * <p>
+ * With a memo, the join keys the slave rows that pass the filter with a master row by the values of the master columns
+ * the filter reads, see {@link MemoizedNestedLoopLeftRecordCursor}: a later master row with the same values reads them
+ * again by row id, without the filter evaluating.
  */
 public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory {
+    /**
+     * The most memory the row ids a cursor keeps in its memo take, unless the budget of the light hash join's chain is
+     * smaller. The join without a memo holds no rows, while the memo holds a row id per slave row each key it stores
+     * matched, which grows with the product of the inputs: this keeps the memo of a large join within a bounded share of
+     * memory. 64 MiB hold over five million row ids.
+     */
+    public static final long MEMO_MAX_HEAP_SIZE = 64L * 1_024 * 1_024;
+    /**
+     * The fewest slave rows over which a cursor keeps its memo. A master row the memo holds costs a lookup of its key
+     * and a read by row id per slave row that matched, one it misses costs the scan, the lookup and the insert of the
+     * key. Below 16 slave rows, a scan that evaluates a simple comparison on each row costs about as much as the lookup
+     * alone, so the memo saves little on its hits and adds to each miss, and the cursor scans the slave for every row.
+     */
+    public static final int MEMO_MIN_SLAVE_ROWS = 16;
+    private static final ArrayColumnTypes MEMO_VALUE_TYPES = new ArrayColumnTypes();
     private final boolean isOuterJoinChecked;
+    private final @Nullable IntList memoKeyIndexes;
     private NestedLoopLeftRecordCursor cursor;
     private Function filter;
 
@@ -63,11 +95,38 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
             @NotNull Record nullRecord,
             @Nullable RightOuterJoinRecordSource outerJoin
     ) {
+        this(null, metadata, masterFactory, slaveFactory, columnSplit, filter, nullRecord, outerJoin, null, null, null);
+    }
+
+    /**
+     * {@code memoKeySink} writes the values of the master columns at {@code memoKeyIndexes}, which the filter reads, as
+     * a key of {@code memoKeyTypes}; all three are null for a join without a memo, and {@code configuration} sizes the
+     * memo. A join with a memo reads its slave back by row id, so the slave supports random access.
+     */
+    public NestedLoopLeftJoinRecordCursorFactory(
+            @Nullable CairoConfiguration configuration,
+            RecordMetadata metadata,
+            RecordCursorFactory masterFactory,
+            RecordCursorFactory slaveFactory,
+            int columnSplit,
+            @NotNull Function filter,
+            @NotNull Record nullRecord,
+            @Nullable RightOuterJoinRecordSource outerJoin,
+            @Nullable RecordSink memoKeySink,
+            @Transient @Nullable ColumnTypes memoKeyTypes,
+            @Nullable IntList memoKeyIndexes
+    ) {
         super(metadata, null, masterFactory, slaveFactory);
+        assert (memoKeySink == null) == (memoKeyIndexes == null) && (memoKeySink == null) == (memoKeyTypes == null)
+                && (memoKeySink == null || configuration != null) : "memo is partially given";
+        assert memoKeySink == null || slaveFactory.recordCursorSupportsRandomAccess() : "memoized slave lacks random access";
         this.filter = filter;
         this.isOuterJoinChecked = outerJoin != null;
+        this.memoKeyIndexes = memoKeyIndexes;
         try {
-            this.cursor = new NestedLoopLeftRecordCursor(columnSplit, filter, nullRecord, outerJoin);
+            this.cursor = memoKeySink == null
+                    ? new NestedLoopLeftRecordCursor(columnSplit, filter, nullRecord, outerJoin)
+                    : new MemoizedNestedLoopLeftRecordCursor(configuration, columnSplit, filter, nullRecord, outerJoin, memoKeySink, memoKeyTypes);
         } catch (Throwable th) {
             Misc.free(this, th);
             throw th;
@@ -114,6 +173,16 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
     public void toPlan(PlanSink sink) {
         sink.type("Nested Loop Left Join");
         sink.attr("filter").val(filter);
+        if (memoKeyIndexes != null) {
+            sink.attr("memoKeys").val('[');
+            for (int i = 0, n = memoKeyIndexes.size(); i < n; i++) {
+                if (i > 0) {
+                    sink.val(", ");
+                }
+                sink.putColumnName(memoKeyIndexes.getQuick(i));
+            }
+            sink.val(']');
+        }
         if (isOuterJoinChecked) {
             sink.attr("outerJoinCheck").val(true);
         }
@@ -134,16 +203,264 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
         CairoException.rethrowCleanupFailure(failure);
     }
 
+    /**
+     * Keeps a memo of the slave rows that pass the filter with a master row, keyed by the values of the master columns
+     * the filter reads: the slave yields the same rows at the same row ids on every rewind and the filter gives a pair
+     * of rows the same answer on every evaluation, so a master row with the values of an earlier one matches the slave
+     * rows that row matched. The cursor reads those again by row id, in the order the scan found them, and returns a
+     * master row that matched none once with no slave row, without evaluating the filter. It scans the slave for a
+     * master row the memo misses, as the join without a memo does, appends the row id of each slave row that passes to
+     * {@link #memoRows}, and stores the key with the run of row ids once the scan ends.
+     * <p>
+     * The memo holds the rows of one execution: it stays across a rewind and empties when the cursor opens. Over a slave
+     * of fewer than {@link #MEMO_MIN_SLAVE_ROWS} rows the cursor keeps no memo; when the slave cursor does not know its
+     * size, the first full scan counts the rows and stores nothing. The cursor allocates the memo for the first master
+     * row it looks up. The memo never fails the query: once the row ids pass the budget of the chain, at most
+     * {@link #MEMO_MAX_HEAP_SIZE}, the cursor stores no more keys and goes on reading the ones it stored; when the map
+     * cannot grow, the cursor frees the memo and scans the slave for every row.
+     */
+    private static class MemoizedNestedLoopLeftRecordCursor extends NestedLoopLeftRecordCursor {
+        // The cursor counts the slave rows while it scans the slave for the first time, and stores no key.
+        private static final int MEMO_COUNTING = 0;
+        // The cursor scans the slave for every master row: the slave holds too few rows, or the memo failed to grow.
+        private static final int MEMO_OFF = 2;
+        // The cursor looks up the key of every master row in the memo, and stores the key of a row it misses.
+        private static final int MEMO_ON = 1;
+        // The slave holds enough rows, and the cursor opens the memo for the first master row.
+        private static final int MEMO_UNOPENED = 3;
+        // The key of a master row: the first index of its run of row ids in memoRows and their count.
+        private final Map memo;
+        private final RecordSink memoKeySink;
+        // The row ids of the slave rows that matched, the run of each key in the order the scan found them.
+        private final LongChain memoRows;
+        private boolean isMemoFull;
+        private boolean isRecording;
+        private boolean isReplaying;
+        private boolean isScanning;
+        private Record masterRecord;
+        private int memoState;
+        private @Nullable MemoryTracker memoryTracker;
+        private long recordLo;
+        private long replayHi;
+        private long replayIndex;
+        private long scannedRowCount;
+        private Record slaveRecord;
+        private Record slaveRecordB;
+
+        private MemoizedNestedLoopLeftRecordCursor(
+                CairoConfiguration configuration,
+                int columnSplit,
+                Function filter,
+                Record nullRecord,
+                @Nullable RightOuterJoinRecordSource outerJoin,
+                RecordSink memoKeySink,
+                @Transient ColumnTypes memoKeyTypes
+        ) {
+            super(columnSplit, filter, nullRecord, outerJoin);
+            this.memoKeySink = memoKeySink;
+            // Lazy: the memo allocates nothing until the cursor opens it, see openMemo().
+            this.memo = MapFactory.createUnorderedMap(configuration, memoKeyTypes, MEMO_VALUE_TYPES, false, false);
+            final long pageSize = configuration.getSqlHashJoinLightValuePageSize();
+            final int maxPages = (int) Math.min(configuration.getSqlHashJoinLightValueMaxPages(), Math.max(1, MEMO_MAX_HEAP_SIZE / pageSize));
+            this.memoRows = new LongChain(pageSize, maxPages, true);
+        }
+
+        @Override
+        public void close() {
+            try {
+                super.close();
+            } finally {
+                freeMemo();
+            }
+        }
+
+        @Override
+        public boolean hasNext() {
+            while (true) {
+                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                if (isMasterHasNextPending) {
+                    masterHasNext = masterCursor.hasNext();
+                    assert !masterHasNext || outerJoin == null || outerJoinRecord != null : "master row of an unopened RIGHT or FULL join";
+                    if (masterHasNext && outerJoinRecord != null) {
+                        final boolean hasMaster = outerJoinRecord.hasMaster();
+                        record.hasSlave(hasMaster);
+                        if (!hasMaster) {
+                            return true;
+                        }
+                    }
+                    isMasterHasNextPending = false;
+                    if (masterHasNext) {
+                        openMasterRow();
+                    }
+                }
+
+                if (!masterHasNext) {
+                    return false;
+                }
+
+                if (isReplaying) {
+                    if (replayIndex < replayHi) {
+                        slaveCursor.recordAt(slaveRecordB, memoRows.valueAt(replayIndex++));
+                        isMatch = true;
+                        return true;
+                    }
+                } else if (isScanning) {
+                    while (slaveCursor.hasNext()) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                        scannedRowCount++;
+                        if (filter.getBool(record)) {
+                            if (isRecording) {
+                                recordMatch();
+                            }
+                            isMatch = true;
+                            return true;
+                        }
+                    }
+                    closeScan();
+                }
+
+                if (!isMatch) {
+                    isMatch = true;
+                    record.hasSlave(false);
+                    return true;
+                }
+
+                isMatch = false;
+                isReplaying = false;
+                isMasterHasNextPending = true;
+            }
+        }
+
+        @Override
+        public void toTop() {
+            super.toTop();
+            isReplaying = false;
+            isScanning = false;
+            isRecording = false;
+            if (memoState == MEMO_COUNTING) {
+                scannedRowCount = 0;
+            }
+        }
+
+        // Frees the memo after the map failed to grow: the map may hold the key it was adding without its value.
+        private void abandonMemo() {
+            memoState = MEMO_OFF;
+            freeMemo();
+            MemoryTracker.publishResourceMemoryCurrentThread();
+        }
+
+        // Ends the scan of the slave for the current master row, and stores the key of a row the memo missed.
+        private void closeScan() {
+            isScanning = false;
+            slaveCursor.toTop();
+            if (memoState == MEMO_COUNTING) {
+                if (scannedRowCount < MEMO_MIN_SLAVE_ROWS) {
+                    memoState = MEMO_OFF;
+                } else {
+                    openMemo();
+                }
+            } else if (isRecording) {
+                isRecording = false;
+                storeKey();
+            }
+        }
+
+        // Looks up the key of the master row: reads the slave rows the key matched again, or scans the slave.
+        private void openMasterRow() {
+            if (memoState == MEMO_UNOPENED) {
+                openMemo();
+            }
+            if (memoState == MEMO_ON) {
+                final MapKey key = memo.withKey();
+                key.put(masterRecord, memoKeySink);
+                final MapValue value = key.findValue();
+                if (value != null) {
+                    replayIndex = value.getLong(0);
+                    replayHi = replayIndex + value.getLong(1);
+                    isReplaying = true;
+                    record.of(masterRecord, slaveRecordB);
+                    return;
+                }
+                isRecording = !isMemoFull;
+                recordLo = memoRows.valueCount();
+            }
+            isScanning = true;
+            record.of(masterRecord, slaveRecord);
+        }
+
+        // The memo of a closed cursor allocates nothing, and freeing it again frees nothing.
+        private void freeMemo() {
+            Misc.free(memo);
+            Misc.free(memoRows);
+        }
+
+        private void openMemo() {
+            try {
+                memo.setMemoryTracker(memoryTracker);
+                memoRows.setMemoryTracker(memoryTracker);
+                memo.reopen();
+                memoRows.reopen();
+                memoState = MEMO_ON;
+            } catch (CairoException e) {
+                abandonMemo();
+            }
+        }
+
+        // Appends the row id of the slave row that passed, unless the chain is at its budget: the cursor then stores
+        // no more keys.
+        private void recordMatch() {
+            try {
+                memoRows.put(slaveRecord.getRowId(), -1);
+            } catch (CairoException e) {
+                isRecording = false;
+                isMemoFull = true;
+            }
+        }
+
+        private void storeKey() {
+            final long count = memoRows.valueCount() - recordLo;
+            try {
+                final MapKey key = memo.withKey();
+                key.put(masterRecord, memoKeySink);
+                final MapValue value = key.createValue();
+                // the lookup missed the key when the scan began, and only the end of a scan stores one
+                assert value.isNew() : "memo key stored twice";
+                value.putLong(0, recordLo);
+                value.putLong(1, count);
+            } catch (CairoException e) {
+                abandonMemo();
+            }
+        }
+
+        @Override
+        void of(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionContext executionContext) throws SqlException {
+            // the memo of an earlier execution, held under the tracker of that execution
+            freeMemo();
+            final long slaveSize = slaveCursor.size();
+            memoState = slaveSize < 0 ? MEMO_COUNTING : slaveSize < MEMO_MIN_SLAVE_ROWS ? MEMO_OFF : MEMO_UNOPENED;
+            memoryTracker = executionContext.getMemoryTracker();
+            isMemoFull = false;
+            isRecording = false;
+            isReplaying = false;
+            isScanning = false;
+            scannedRowCount = 0;
+            masterRecord = masterCursor.getRecord();
+            slaveRecord = slaveCursor.getRecord();
+            slaveRecordB = slaveCursor.getRecordB();
+            super.of(masterCursor, slaveCursor, executionContext);
+        }
+    }
+
     private static class NestedLoopLeftRecordCursor extends AbstractJoinCursor {
-        private final Function filter;
+        final Function filter;
+        final @Nullable RightOuterJoinRecordSource outerJoin;
+        final OuterJoinRecord record;
         private final JoinSymbolTableSource filterSymbolTableSource;
-        private final @Nullable RightOuterJoinRecordSource outerJoin;
-        private final OuterJoinRecord record;
-        private SqlExecutionCircuitBreaker circuitBreaker;
-        private boolean isMasterHasNextPending;
-        private boolean isMatch;
-        private boolean masterHasNext;
-        private @Nullable RightOuterJoinRecord outerJoinRecord;
+        SqlExecutionCircuitBreaker circuitBreaker;
+        boolean isMasterHasNextPending;
+        boolean isMatch;
+        boolean masterHasNext;
+        @Nullable RightOuterJoinRecord outerJoinRecord;
 
         public NestedLoopLeftRecordCursor(int columnSplit, Function filter, Record nullRecord, @Nullable RightOuterJoinRecordSource outerJoin) {
             super(columnSplit);
@@ -256,5 +573,10 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
             this.masterCursor = masterCursor;
             this.slaveCursor = slaveCursor;
         }
+    }
+
+    static {
+        MEMO_VALUE_TYPES.add(ColumnType.LONG);
+        MEMO_VALUE_TYPES.add(ColumnType.LONG);
     }
 }

@@ -1850,6 +1850,7 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             Filter filter: a.k=b.k
                                         Nested Loop Left Join
                                           filter: b.x<a.x
+                                          memoKeys: [a.x]
                                           outerJoinCheck: true
                             """)
                     .returns("""

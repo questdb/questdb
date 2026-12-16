@@ -1043,6 +1043,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                                 Cross Join
                                     Nested Loop Left Join
                                       filter: d.id<c.id
+                                      memoKeys: [c.id]
                             """ + keyed.indent(12) + scanD.indent(12) + scanA.indent(8))
                     .returns("count\tsum\tsum1\n2000\t1001000\t1000\n");
             assertQuery("SELECT count(), sum(a.id), sum(c.id), sum(d.id) FROM " + join + "RIGHT JOIN lp_outer_d d ON c.id = d.id")
@@ -1664,6 +1665,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                 assertKeylessLeftJoin("RIGHT JOIN lp_kl_d d ON a.k = d.k", isFullFat, """
                         Nested Loop Left Join
                           filter: a.x>=c.y
+                          memoKeys: [a.x]
                           outerJoinCheck: true
                             Hash Right Outer Join%s
                               condition: d.k=a.k
@@ -1683,6 +1685,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                 assertKeylessLeftJoin("RIGHT JOIN lp_kl_d d ON a.k = d.k AND a.x > d.v + 5", isFullFat, """
                         Nested Loop Left Join
                           filter: a.x>=c.y
+                          memoKeys: [a.x]
                           outerJoinCheck: true
                             Hash Right Outer Join%s
                               condition: d.k=a.k
@@ -1699,6 +1702,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                 assertKeylessLeftJoin("RIGHT JOIN lp_kl_d d ON a.x < d.v * 10", isFullFat, """
                         Nested Loop Left Join
                           filter: a.x>=c.y
+                          memoKeys: [a.x]
                           outerJoinCheck: true
                             Nested Loop Right Join
                               filter: a.x<d.v*10
@@ -1718,6 +1722,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                 assertKeylessLeftJoin("RIGHT JOIN lp_kl_d d ON a.k = d.k JOIN lp_kl_b b2 ON b2.k = d.v", isFullFat, """
                         Nested Loop Left Join
                           filter: a.x>=c.y
+                          memoKeys: [a.x]
                           outerJoinCheck: true
                             Hash Join%s
                               condition: b2.k=d.v
@@ -1734,6 +1739,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                 assertKeylessLeftJoin("RIGHT JOIN lp_kl_d d ON a.k = d.k AND a.x > d.v + 5 JOIN lp_kl_b b2 ON b2.k = d.v", isFullFat, """
                         Nested Loop Left Join
                           filter: a.x>=c.y
+                          memoKeys: [a.x]
                           outerJoinCheck: true
                             Hash Join%s
                               condition: b2.k=d.v
@@ -1751,6 +1757,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                 assertKeylessLeftJoin("RIGHT JOIN lp_kl_d d ON a.x < d.v * 10 JOIN lp_kl_b b2 ON b2.k = d.k", isFullFat, """
                         Nested Loop Left Join
                           filter: a.x>=c.y
+                          memoKeys: [a.x]
                           outerJoinCheck: true
                             Hash Join%s
                               condition: b2.k=d.k
@@ -1764,6 +1771,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                 assertKeylessLeftJoin("FULL JOIN lp_kl_d d ON a.x < d.v * 10 JOIN lp_kl_b b2 ON b2.k = d.k", isFullFat, """
                         Nested Loop Left Join
                           filter: a.x>=c.y
+                          memoKeys: [a.x]
                           outerJoinCheck: true
                             Hash Join%s
                               condition: b2.k=d.k
@@ -1777,6 +1785,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                 assertKeylessLeftJoin("FULL JOIN lp_kl_d d ON a.x < d.v * 10", isFullFat, """
                         Nested Loop Left Join
                           filter: a.x>=c.y
+                          memoKeys: [a.x]
                           outerJoinCheck: true
                             Nested Loop Full Join
                               filter: a.x<d.v*10
@@ -1857,6 +1866,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                 {" JOIN lp_kl_b b2 ON b2.k = d.v JOIN lp_kl_b b3 ON b3.k = d.k", """
                         Nested Loop Left Join
                           filter: a.x>=c.y
+                          memoKeys: [a.x]
                           outerJoinCheck: true
                             Hash Join%s
                               condition: b3.k=d.k
@@ -1870,6 +1880,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                           condition: b2.k=c.id
                             Nested Loop Left Join
                               filter: a.x>=c.y
+                              memoKeys: [a.x]
                               outerJoinCheck: true
                                 Hash Right Outer Join%s
                         """},
@@ -1878,6 +1889,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                           condition: b2.k=c.id
                             Nested Loop Left Join
                               filter: a.x>=c.y
+                              memoKeys: [a.x]
                               outerJoinCheck: true
                                 Hash Right Outer Join%s
                         """},
@@ -1886,6 +1898,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                         Cross Join
                             Nested Loop Left Join
                               filter: a.x>=c.y
+                              memoKeys: [a.x]
                               outerJoinCheck: true
                                 Hash Right Outer Join%s
                         """},
@@ -1895,6 +1908,7 @@ public class JoinPlanningTest extends AbstractCairoTest {
                           condition: b3.k=d.k
                             Nested Loop Left Join
                               filter: a.x>=c.y
+                              memoKeys: [a.x]
                               outerJoinCheck: true
                                 Hash Join%s
                                   condition: b2.k=d.v

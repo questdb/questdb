@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.plan.logical;
 
+import io.questdb.std.IntList;
 import io.questdb.std.LongIntHashMap;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -51,6 +52,7 @@ public final class JoinInput implements PlanFactSource {
     private final LongIntHashMap keyPairCounts = new LongIntHashMap();
     private final ObjectPool<JoinKey> keyPool = new ObjectPool<>(JoinKey.FACTORY, 1, 1);
     private final ObjList<JoinKey> keys = new ObjList<>();
+    private final IntList memoKeyColumnIds = new IntList();
     private final OutputSchema output = new OutputSchema();
     private Algorithm algorithm;
     private CharSequence bindingAlias;
@@ -153,6 +155,7 @@ public final class JoinInput implements PlanFactSource {
         keyPairCounts.clear();
         keys.clear();
         keyPool.clear();
+        memoKeyColumnIds.clear();
         output.clearAndTrim();
         algorithm = null;
         bindingAlias = null;
@@ -335,6 +338,18 @@ public final class JoinInput implements PlanFactSource {
     public MatchFilterScope getMatchFilterScope() {
         PlanFacts.checkDecided(isAlgorithmDecided(), "JoinInput.matchFilterScope");
         return matchFilterScope;
+    }
+
+    /**
+     * The ids of the master columns a nested loop LEFT or OUTER LEFT step keys the memo of its match filter by, see
+     * {@link #getMatchFilter}, which operator planning records, see {@link PlanToFactoryRules#isMatchMemoized}: the
+     * factory keeps the row ids of the slave rows that pass the filter with a master row under the values the row holds
+     * in those columns, and replays them for a later master row that holds the same values instead of evaluating the
+     * filter over the slave again. Empty for a step without a memo.
+     */
+    public IntList getMemoKeyColumnIds() {
+        PlanFacts.checkDecided(isAlgorithmDecided(), "JoinInput.memoKeyColumnIds");
+        return memoKeyColumnIds;
     }
 
     /**
@@ -656,6 +671,7 @@ public final class JoinInput implements PlanFactSource {
         buildSideRule = null;
         deferredNullKeyBatchRows = 0;
         matchFilterScope = MatchFilterScope.PER_PAIR;
+        memoKeyColumnIds.clear();
     }
 
     public void setBuildSide(BuildSide buildSide) {
@@ -740,6 +756,17 @@ public final class JoinInput implements PlanFactSource {
         this.matchFilterScope = Objects.requireNonNull(matchFilterScope);
     }
 
+    /**
+     * Records the memo keys of the step, see {@link #getMemoKeyColumnIds}: the columns of {@code master} that
+     * {@code filter} reads, see {@link PlanToFactoryRules#memoKeyColumnIds}; none when {@code filter} is null.
+     */
+    public void setMemoKeys(BoundExpression filter, OutputSchema master) {
+        memoKeyColumnIds.clear();
+        if (filter != null) {
+            PlanToFactoryRules.memoKeyColumnIds(filter, master, memoKeyColumnIds);
+        }
+    }
+
     public void setNullExtension(JoinNullExtension nullExtension) {
         this.nullExtension = Objects.requireNonNull(nullExtension);
     }
@@ -820,6 +847,7 @@ public final class JoinInput implements PlanFactSource {
         visitor.reference("keyTableStep", keyTableStep);
         visitor.fact("masterCopy", masterCopy);
         visitor.fact("matchFilterScope", matchFilterScope);
+        visitor.fact("memoKeyCount", memoKeyColumnIds.size());
         visitor.fact("nullExtension", nullExtension);
         visitor.fact("nullKeyGateAlgorithm", nullKeyGateAlgorithm);
         visitor.reference("nullKeyGateStep", nullKeyGateStep);
@@ -854,6 +882,7 @@ public final class JoinInput implements PlanFactSource {
         slaveNullKeyCheck = PlanReads.expression(slaveNullKeyCheck, visitor);
         markoutTimestampColumnId = PlanReads.columnId(markoutTimestampColumnId, -1, visitor);
         markoutSequenceColumnId = PlanReads.columnId(markoutSequenceColumnId, -1, visitor);
+        PlanReads.columnIds(memoKeyColumnIds, null, visitor);
     }
 
     private void dropNullExtension() {

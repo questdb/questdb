@@ -1456,6 +1456,7 @@ public class MultiJoinTest extends AbstractCairoTest {
                                     SelectedRecord
                                         Nested Loop Left Join
                                           filter: (b.k=c.k and 11<b.v)
+                                          memoKeys: [c.k]
                                             Hash Join Light
                                               condition: c.k=a.k
                                                 PageFrame
@@ -1518,6 +1519,7 @@ public class MultiJoinTest extends AbstractCairoTest {
                                     SelectedRecord
                                         Nested Loop Left Join
                                           filter: (b.k=c.k and 11<b.v)
+                                          memoKeys: [c.k]
                                             Hash Join
                                               condition: c.k=a.k
                                                 PageFrame

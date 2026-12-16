@@ -7604,6 +7604,7 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                                 Filter filter: null=T4.created
                                     Nested Loop Left Join
                                       filter: T3.created<T4.created
+                                      memoKeys: [T3.created]
                                         Hash Left Outer Join Light
                                           condition: T3.created=T2.created
                                             Nested Loop Left Join

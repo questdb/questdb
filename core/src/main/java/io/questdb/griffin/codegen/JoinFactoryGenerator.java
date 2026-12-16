@@ -38,6 +38,7 @@ import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.RecordSink;
+import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.map.RecordValueSink;
@@ -129,6 +130,7 @@ import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.UnnestSpec;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
+import io.questdb.std.BitSet;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.CharSequenceIntHashMap;
 import io.questdb.std.Chars;
@@ -157,6 +159,9 @@ final class JoinFactoryGenerator implements Mutable {
     private final FilterFactoryGenerator filterGenerator;
     private final FunctionInstantiator functionInstantiator;
     private final IntHashSet intHashSet;
+    private final ListColumnFilter memoKeyColumns = new ListColumnFilter();
+    private final BitSet memoKeySymbolAsString = new BitSet();
+    private final ArrayColumnTypes memoKeyTypes = new ArrayColumnTypes();
     private final PageFrameReduceTaskFactory reduceTaskFactory;
     private final ArrayColumnTypes slaveTypes = new ArrayColumnTypes();
     private final IntList slaveValueIndexes;
@@ -984,7 +989,9 @@ final class JoinFactoryGenerator implements Mutable {
      * Consumes metadata, both inputs and the optional outer ON filter on entry, including failure. An OUTER CROSS join
      * publishes whether its slave has rows through {@code slaveRows}, the filter of the gate over the master side of
      * the RIGHT or FULL join under it. An OUTER LEFT join reads the rows that RIGHT or FULL join, {@code outerJoin},
-     * NULL-extends on its master side.
+     * NULL-extends on its master side. A LEFT or OUTER LEFT join with {@code memoKeyIndexes} memoizes its filter by the
+     * master columns at those indexes, see {@link JoinInput#getMemoKeyColumnIds}, keying a SYMBOL column of a table that
+     * is not static, as {@code masterOutput} describes the master, by its string.
      */
     RecordCursorFactory createNestedLoopJoin(
             GenerationFrame frame,
@@ -994,7 +1001,9 @@ final class JoinFactoryGenerator implements Mutable {
             JoinKind joinType,
             @Nullable Function filter,
             @Nullable OuterCrossJoinRecordCursorFactory.SlaveRows slaveRows,
-            @Nullable RightOuterJoinRecordSource outerJoin
+            @Nullable RightOuterJoinRecordSource outerJoin,
+            @Nullable OutputSchema masterOutput,
+            @Nullable IntList memoKeyIndexes
     ) {
         final int mark = frame.markResources();
         if (slave != master) {
@@ -1019,8 +1028,15 @@ final class JoinFactoryGenerator implements Mutable {
                     assert (joinType == JoinKind.OUTER_LEFT) == (outerJoin != null) : joinType;
                     filter = filter != null ? filter : BooleanConstant.TRUE;
                     final Record slaveNull = NullRecordFactory.getInstance(slave.getMetadata());
+                    if (memoKeyIndexes == null) {
+                        frame.commitResources(mark);
+                        return new NestedLoopLeftJoinRecordCursorFactory(metadata, master, slave, columnSplit, filter, slaveNull, outerJoin);
+                    }
+                    assert masterOutput != null : "memoized join without its master output";
+                    final RecordSink memoKeySink = memoKeySink(master.getMetadata(), masterOutput, memoKeyIndexes);
                     frame.commitResources(mark);
-                    return new NestedLoopLeftJoinRecordCursorFactory(metadata, master, slave, columnSplit, filter, slaveNull, outerJoin);
+                    return new NestedLoopLeftJoinRecordCursorFactory(configuration, metadata, master, slave, columnSplit, filter, slaveNull,
+                            outerJoin, memoKeySink, memoKeyTypes, memoKeyIndexes);
                 }
                 case RIGHT_OUTER -> {
                     filter = filter != null ? filter : BooleanConstant.TRUE;
@@ -1048,6 +1064,30 @@ final class JoinFactoryGenerator implements Mutable {
             frame.releaseResources(mark, th);
             throw th;
         }
+    }
+
+    /**
+     * The sink that writes the values of the master columns at {@code memoKeyIndexes} as the key of a nested loop join's
+     * memo, and lays out {@link #memoKeyTypes}: a SYMBOL column keys by its symbol key when its table is static, see
+     * {@link OutputSchema#isSymbolTableStatic}, else by its string, and every other column by its own type.
+     */
+    private RecordSink memoKeySink(RecordMetadata masterMetadata, OutputSchema masterOutput, IntList memoKeyIndexes) {
+        memoKeyColumns.clear();
+        memoKeyTypes.clear();
+        memoKeySymbolAsString.clear();
+        for (int i = 0, n = memoKeyIndexes.size(); i < n; i++) {
+            final int index = memoKeyIndexes.getQuick(i);
+            final int type = masterMetadata.getColumnType(index);
+            assert PlanToFactoryRules.isMemoKeyType(type) : "memo key of an unsupported type";
+            memoKeyColumns.add(index + 1);
+            if (ColumnType.isSymbol(type) && !masterOutput.isSymbolTableStatic(index)) {
+                memoKeyTypes.add(STRING);
+                memoKeySymbolAsString.set(index);
+            } else {
+                memoKeyTypes.add(type);
+            }
+        }
+        return RecordSinkFactory.getInstance(configuration, asm, masterMetadata, memoKeyColumns, memoKeySymbolAsString);
     }
 
     /**
@@ -1103,8 +1143,19 @@ final class JoinFactoryGenerator implements Mutable {
                 frame.commitResources(mark);
                 joined = createMarkoutHorizonJoin(metadata, master, slave, markoutTimestampIndex, markoutSequenceIndex);
             } else if (keyCount == 0) {
+                final IntList memoKeyColumnIds = step.getMemoKeyColumnIds();
+                IntList memoKeyIndexes = null;
+                if (memoKeyColumnIds.size() > 0) {
+                    memoKeyIndexes = new IntList(memoKeyColumnIds.size());
+                    for (int i = 0, n = memoKeyColumnIds.size(); i < n; i++) {
+                        final int index = masterOutput.getColumnIndexById(memoKeyColumnIds.getQuick(i));
+                        assert index >= 0 : "memo key is not a master column";
+                        memoKeyIndexes.add(index);
+                    }
+                }
                 frame.commitResources(mark);
-                joined = createNestedLoopJoin(frame, metadata, master, slave, joinType, joinFilter, slaveRows, outerJoin);
+                joined = createNestedLoopJoin(frame, metadata, master, slave, joinType, joinFilter, slaveRows, outerJoin, masterOutput,
+                        memoKeyIndexes);
             } else {
                 final JoinKeyLayout joinKeys = frame.joinKeys;
                 resolveKeys(masterOutput, step.getInput().getOutput(), step.getKeys(), joinKeys);

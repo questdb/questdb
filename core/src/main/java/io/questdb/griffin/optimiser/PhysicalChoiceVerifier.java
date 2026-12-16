@@ -29,6 +29,7 @@ import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BuildSide;
+import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.DomainReadPlan;
 import io.questdb.griffin.plan.logical.FillPlan;
@@ -789,6 +790,42 @@ final class PhysicalChoiceVerifier {
     }
 
     /**
+     * Whether the step records the memo keys of its match filter that {@link PlanToFactoryRules#isMatchMemoized} gives
+     * it, see {@link JoinInput#getMemoKeyColumnIds}, under the parallel GROUP BY setting operator planning ran under,
+     * which the verifier does not know: a step memoized with parallel GROUP BY enabled, the stricter setting, is
+     * memoized with it disabled too.
+     */
+    private static boolean isMemoPlanned(JoinPlan join, int position, JoinInput step) {
+        final IntList keys = step.getMemoKeyColumnIds();
+        if (keys.size() == 0) {
+            return !PlanToFactoryRules.isMatchMemoized(join, position, true);
+        }
+        return PlanToFactoryRules.isMatchMemoized(join, position, false)
+                && memoKeyOrder(step.getMatchFilter(), join.getOrderedInputs().getQuick(position - 1).getOutput(), keys, 0) == keys.size();
+    }
+
+    /**
+     * How many of the memo keys {@code keys} the master columns {@code expression} reads, each once, in the order the
+     * expression first reads them, see {@link PlanToFactoryRules#memoKeyColumnIds}, account for, from {@code matched}
+     * that earlier expressions account for; -1 when the expression reads a master column out of that order.
+     */
+    private static int memoKeyOrder(BoundExpression expression, OutputSchema master, IntList keys, int matched) {
+        if (expression instanceof ColumnExpression column) {
+            final int columnId = column.getColumnId();
+            if (master.getColumnIndexById(columnId) < 0 || keys.indexOf(columnId, 0, matched) >= 0) {
+                return matched;
+            }
+            return matched < keys.size() && keys.getQuick(matched) == columnId ? matched + 1 : -1;
+        }
+        if (expression instanceof FunctionExpression call) {
+            for (int i = 0, n = call.getArgumentCount(); i < n && matched >= 0; i++) {
+                matched = memoKeyOrder(call.argumentAt(i), master, keys, matched);
+            }
+        }
+        return matched;
+    }
+
+    /**
      * Whether the step records the NULL key gate {@link PlanToFactoryRules#nullKeyGateStep} finds, see
      * {@link JoinInput#getNullKeyGate}, over a gate step whose input is a filtered scan, see
      * {@link io.questdb.griffin.plan.logical.LogicalPlans#isScanShaped}, under the parallel GROUP BY setting operator
@@ -898,6 +935,9 @@ final class PhysicalChoiceVerifier {
                 && (step.getDeferredNullKeyBatchRows() < 0 || step.getDeferredNullKeyBatchRows() > PlanToFactoryRules.MAX_DEFERRED_NULL_KEY_BATCH_ROWS
                 || !PlanToFactoryRules.isNullKeyMatchDeferrable(join, position))) {
             return PlanVerifier.JOIN_NULL_KEY_DEFERRAL;
+        }
+        if (step.isAlgorithmDecided() && !isMemoPlanned(join, position, step)) {
+            return PlanVerifier.JOIN_MEMO_KEYS;
         }
         // The first step reads the first input, an input of the join, see PlanToFactoryRules.inputAccess.
         return position > 1 && PlanToFactoryRules.isMasterReadByRowId(step)

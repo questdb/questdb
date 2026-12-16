@@ -1589,6 +1589,54 @@ public class PlanVerifierTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJoinMemoKeys() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE mk_a (id INT, w INT, y INT)");
+            execute("CREATE TABLE mk_b (id INT)");
+            execute("CREATE TABLE mk_c (x INT)");
+            final String query = "SELECT a.id, c.x FROM mk_a a JOIN mk_b b ON a.id = b.id LEFT JOIN mk_c c ON a.w > c.x AND a.y < c.x";
+            // The LEFT step memoizes its filter by the master columns it reads, in the order it reads them.
+            assertAlgorithmContradicts(query, JoinPlan.class, join -> {
+                final IntList keys = join.getOrderedInputs().getLast().getMemoKeyColumnIds();
+                Assert.assertEquals(2, keys.size());
+                keys.clear();
+            }, PlanVerifier.JOIN_MEMO_KEYS);
+            assertAlgorithmContradicts(query, JoinPlan.class, join -> {
+                final IntList keys = join.getOrderedInputs().getLast().getMemoKeyColumnIds();
+                final int first = keys.getQuick(0);
+                keys.setQuick(0, keys.getQuick(1));
+                keys.setQuick(1, first);
+            }, PlanVerifier.JOIN_MEMO_KEYS);
+            assertAlgorithmContradicts(query, JoinPlan.class, join -> {
+                final IntList keys = join.getOrderedInputs().getLast().getMemoKeyColumnIds();
+                keys.add(keys.getQuick(0));
+            }, PlanVerifier.JOIN_MEMO_KEYS);
+            assertAlgorithmContradicts(query, JoinPlan.class, join -> {
+                final IntList keys = join.getOrderedInputs().getLast().getMemoKeyColumnIds();
+                keys.setPos(1);
+            }, PlanVerifier.JOIN_MEMO_KEYS);
+            // A master column the filter does not read.
+            assertAlgorithmContradicts(query, JoinPlan.class, join -> {
+                final IntList keys = join.getOrderedInputs().getLast().getMemoKeyColumnIds();
+                final OutputSchema master = join.getOrderedInputs().getQuick(join.getOrderedInputs().size() - 2).getOutput();
+                for (int i = 0, n = master.getColumnCount(); i < n; i++) {
+                    if (keys.indexOf(master.getColumnId(i), 0, keys.size()) < 0) {
+                        keys.setQuick(0, master.getColumnId(i));
+                        return;
+                    }
+                }
+                Assert.fail("the master holds no column the filter does not read");
+            }, PlanVerifier.JOIN_MEMO_KEYS);
+            // A master of one input gives each value of the filter's master columns once for each row of that input.
+            assertAlgorithmContradicts("SELECT a.id, c.x FROM mk_a a LEFT JOIN mk_c c ON a.w > c.x", JoinPlan.class, join -> {
+                final JoinInput step = join.getOrderedInputs().getLast();
+                Assert.assertEquals(0, step.getMemoKeyColumnIds().size());
+                step.getMemoKeyColumnIds().add(join.getOrderedInputs().getQuick(0).getOutput().getColumnId(1));
+            }, PlanVerifier.JOIN_MEMO_KEYS);
+        });
+    }
+
+    @Test
     public void testJoinNullExtensionByOnResidual() {
         final JoinPlan join = join(source(), source(5, 6));
         final JoinInput step = join.getInputs().getQuick(1);

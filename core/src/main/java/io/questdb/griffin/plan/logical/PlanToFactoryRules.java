@@ -31,8 +31,9 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.map.RecordValueSinkFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.SqlKeywords;
-import io.questdb.std.IntHashSet;
 import io.questdb.std.Chars;
+import io.questdb.std.IntHashSet;
+import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.NumericException;
 import io.questdb.std.Numbers;
@@ -74,6 +75,12 @@ public final class PlanToFactoryRules {
      * random access runs in parallel, see {@link #isHorizonWithinSlotCap}.
      */
     public static final int MAX_HORIZON_SLOTS_PER_MASTER_ROW = 100;
+    // The match filter of a step reads a master column, see memoReads().
+    private static final int MEMO_READS_MASTER = 1;
+    // The match filter of a step reads something no memo keys, see memoReads().
+    private static final int MEMO_READS_REJECTED = 2;
+    // The match filter of a step reads a slave column, see memoReads().
+    private static final int MEMO_READS_SLAVE = 4;
 
     private PlanToFactoryRules() {
     }
@@ -687,6 +694,24 @@ public final class PlanToFactoryRules {
     }
 
     /**
+     * Adds to {@code sink} the ids of the columns of {@code master} that the match filter {@code filter} of a memoized
+     * join step reads, see {@link #isMatchMemoized}, each once, in the order the filter first reads them: the key of
+     * its memo.
+     */
+    public static void memoKeyColumnIds(BoundExpression filter, OutputSchema master, IntList sink) {
+        if (filter instanceof ColumnExpression column) {
+            final int columnId = column.getColumnId();
+            if (master.getColumnIndexById(columnId) >= 0 && sink.indexOf(columnId, 0, sink.size()) < 0) {
+                sink.add(columnId);
+            }
+        } else if (filter instanceof FunctionExpression call) {
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                memoKeyColumnIds(call.argumentAt(i), master, sink);
+            }
+        }
+    }
+
+    /**
      * Whether the light hash factory of the outer join step can hash its master and stream its slave: that of a FULL
      * step, and that of a RIGHT one NULL-extended by its ON residual, see {@link JoinNullExtension#BY_ON_RESIDUAL},
      * which then tells as it reads a slave row whose keys are all NULL whether it NULL-extends the row, so that a LIMIT
@@ -706,6 +731,59 @@ public final class PlanToFactoryRules {
     public static boolean isSlaveNullKeyChecked(JoinInput step) {
         return step.getNullExtension() == JoinNullExtension.BY_ON_RESIDUAL && step.getJoinType().isMasterNulling()
                 && step.getAlgorithm() == JoinInput.Algorithm.LIGHT_HASH && step.getBuildSide() == BuildSide.SMALLER;
+    }
+
+    /**
+     * Whether the factory of the nested loop LEFT or OUTER LEFT join step at {@code position} of the join's ordered
+     * inputs memoizes its match filter, see {@link JoinInput#getMemoKeyColumnIds}: it keeps the row ids of the slave
+     * rows that pass the filter with a master row under the values of the master columns the filter reads, and replays
+     * them for each later master row with the same values instead of evaluating the filter over the slave again. The
+     * filter gives a pair of rows the same answer on every evaluation within an execution, see
+     * {@link LogicalPlans#isOrderIndependent}, and reads at least one master column, each of a type a map key holds,
+     * see {@link #isMemoKeyType}, at least one slave column, and no column but those of the master and the slave: a
+     * filter that reads no slave column passes every slave row or none, and a memo would hold every slave row id for
+     * each key that passes, to save no evaluation the scan does not stop at. The slave yields the rows it yielded
+     * before at the same row ids after every rewind: it reads no column of the inputs before it, as no step does once
+     * decorrelation ran, see {@link JoinInput#isDependent}, yields the same rows on every evaluation, see
+     * {@link LogicalPlans#isResultStable}, where {@code isParallelGroupByEnabled} says whether a GROUP BY may run in
+     * parallel, and supports random access as operator planning built it, see
+     * {@link PhysicalProperties#supportsRandomAccess}, since the step takes no copy for the memo. The master rows may repeat those values, see {@link #isMemoKeyRepeated}; a master of the first input
+     * alone, whose columns the filter reads, gives each value once per row of that input, so the memo would only cost
+     * a lookup per master row.
+     */
+    public static boolean isMatchMemoized(JoinPlan join, int position, boolean isParallelGroupByEnabled) {
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        final JoinInput step = ordered.getQuick(position);
+        final JoinKind joinType = step.getJoinType();
+        if (step.getAlgorithm() != JoinInput.Algorithm.NESTED_LOOP || joinType != JoinKind.LEFT_OUTER && joinType != JoinKind.OUTER_LEFT) {
+            return false;
+        }
+        final BoundExpression filter = step.getMatchFilter();
+        if (filter == null || !LogicalPlans.isOrderIndependent(filter)) {
+            return false;
+        }
+        final LogicalPlan slave = step.getInput();
+        return memoReads(filter, ordered.getQuick(position - 1).getOutput()) == (MEMO_READS_MASTER | MEMO_READS_SLAVE)
+                && isMemoKeyRepeated(ordered, position, filter)
+                && PhysicalProperties.supportsRandomAccess(slave) == PhysicalProperties.Capability.YES
+                && LogicalPlans.isResultStable(slave, isParallelGroupByEnabled, null);
+    }
+
+    /**
+     * Whether a memo keys the master column of the type by its value, see {@link #isMatchMemoized}: equal values of
+     * the key are equal values of the column, as a map key holds them. An ARRAY, BINARY or INTERVAL column keys no
+     * memo.
+     */
+    public static boolean isMemoKeyType(int type) {
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT,
+                 ColumnType.IPv4, ColumnType.SYMBOL, ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP,
+                 ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.STRING, ColumnType.VARCHAR, ColumnType.LONG128,
+                 ColumnType.LONG256, ColumnType.UUID, ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT,
+                 ColumnType.GEOLONG, ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32,
+                 ColumnType.DECIMAL64, ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> true;
+            default -> false;
+        };
     }
 
     /**
@@ -1452,6 +1530,24 @@ public final class PlanToFactoryRules {
     }
 
     /**
+     * Whether master rows of the join step at {@code position} of the ordered inputs may repeat the values of the master
+     * columns its match filter {@code filter} reads: the master holds an input whose columns the filter reads none of,
+     * which is the first input, whose rows the later inputs pair with, or the input of a step that may pair a row of its
+     * master with several rows of its own, as every step does but an ASOF or LT join.
+     */
+    private static boolean isMemoKeyRepeated(ObjList<JoinInput> ordered, int position, BoundExpression filter) {
+        for (int i = 0; i < position; i++) {
+            final JoinInput input = ordered.getQuick(i);
+            final JoinKind type = input.getJoinType();
+            if ((i == 0 || type != JoinKind.ASOF && type != JoinKind.LT)
+                    && (LogicalPlans.columnReads(filter, input.getSourceOutput()) & LogicalPlans.READS_OUTPUT_COLUMN) == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Whether {@code reads}, see {@link #keyTableReads}, tell that every row the step NULL-extends by its ON residual
      * has the key of a NULL record in the table of the later step.
      */
@@ -1471,6 +1567,39 @@ public final class PlanToFactoryRules {
      */
     private static boolean isReReadStable(LogicalPlan input) {
         return input.getOutputCopy() != null || LogicalPlans.isResultStable(input, false, null);
+    }
+
+    /**
+     * What the match filter of a join step reads for a memo, see {@link #isMatchMemoized}: {@link #MEMO_READS_REJECTED}
+     * when it reads a column of {@code master} of a type no memo keys by, see {@link #isMemoKeyType}; otherwise
+     * {@link #MEMO_READS_MASTER} when it reads a column of {@code master}, together with {@link #MEMO_READS_SLAVE} when
+     * it reads another column, which is one of the slave: the plan verifier holds a match filter to the columns of the
+     * master and the slave. The binder refuses a sub-query in an ON clause, and decorrelation leaves no column of an
+     * outer query in a join step.
+     */
+    private static int memoReads(BoundExpression expression, OutputSchema master) {
+        return switch (expression) {
+            case ColumnExpression column -> {
+                final int index = master.getColumnIndexById(column.getColumnId());
+                if (index < 0) {
+                    yield MEMO_READS_SLAVE;
+                }
+                yield isMemoKeyType(master.getColumnType(index)) ? MEMO_READS_MASTER : MEMO_READS_REJECTED;
+            }
+            case FunctionExpression call -> {
+                int reads = 0;
+                for (int i = 0, n = call.getArgumentCount(); i < n && reads != MEMO_READS_REJECTED; i++) {
+                    final int argumentReads = memoReads(call.argumentAt(i), master);
+                    reads = argumentReads == MEMO_READS_REJECTED ? MEMO_READS_REJECTED : reads | argumentReads;
+                }
+                yield reads;
+            }
+            case BindVariableExpression _, ConstantExpression _, TypeExpression _ -> 0;
+            case CursorExpression _, OuterColumnExpression _ -> {
+                assert false : "match filter reads a sub-query or a column of an outer query";
+                yield MEMO_READS_REJECTED;
+            }
+        };
     }
 
     /**

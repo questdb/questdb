@@ -140,6 +140,7 @@ public final class PlanVerifier {
     public static final String JOIN_KEY_TRANSLATION = "join key symbol translation contradicts the key types, static symbol tables or shared columns";
     public static final String JOIN_MATCH_FILTER = "join step match filter is not the ON residual of a step that NULL-extends an input";
     public static final String JOIN_MATCH_FILTER_SCOPE = "join step evaluates its match filter per row of an input the filter does not allow";
+    public static final String JOIN_MEMO_KEYS = "join step memo keys are not the master columns its match filter reads, or the step may not memoize its match filter";
     public static final String JOIN_NULL_EXTENSION = "join step NULL-extended by its ON residual is not a LEFT, RIGHT or FULL hash join with an ON residual";
     public static final String JOIN_NULL_KEY_CHECK = "join step NULL key check contradicts whether it NULL-extends master rows by its ON residual";
     public static final String JOIN_NULL_KEY_DEFERRAL = "join step defers matching its NULL key chain where it may not, or by other batches than the LIMIT over it bounds";
@@ -1004,6 +1005,10 @@ public final class PlanVerifier {
             predicate(joinScope, step.getKeyCheck());
             site = "NULL key check";
             predicate(joinScope, step.getNullKeyCheck());
+            if (step.isAlgorithmDecided()) {
+                site = "memo keys";
+                resolveAll(joinScope, step.getMemoKeyColumnIds());
+            }
         }
         if (step.getMarkoutTimestampColumnId() >= 0) {
             site = "markout timestamp";
