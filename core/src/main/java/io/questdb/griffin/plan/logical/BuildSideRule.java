@@ -40,7 +40,7 @@ import org.jetbrains.annotations.Nullable;
  * the master's floor, else the master when its bound is no larger than the slave's floor, provided that every LIMIT
  * whose count only execution knows that bounds the other input bounds the hashed one too, see
  * {@link PhysicalProperties#hasRuntimeLimitsOf}. Otherwise it leaves the choice to the sizes the cursors report,
- * {@link BuildSide#SMALLER}.
+ * {@link BuildSide#SMALLER}, and to the row bounds of the inputs whose cursors cannot tell, see {@link #chooseBySize}.
  */
 public final class BuildSideRule {
     private final boolean isMasterCounted;
@@ -113,5 +113,37 @@ public final class BuildSideRule {
             return BuildSide.SMALLER;
         }
         return choose(masterTableRows, slaveTableRows);
+    }
+
+    /**
+     * The input to hash where {@link #chooseAtExecution} leaves the choice to the sizes the cursors report,
+     * {@code masterRows} and {@code slaveRows}, -1 for a cursor that cannot tell, such as that of a filter: the input
+     * whose rows have the lower midpoint, the slave on a tie. The rows of an input whose cursor cannot tell lie between
+     * none and its row bound, the row count of its table when its scan opened capped by the LIMITs of constant bounds,
+     * or that cap alone where its scan has not opened. Hashing a row costs more than probing with one, and a large
+     * hash that the probe walks in no order misses the cache, so the join hashes the input that can hash the fewest
+     * rows beyond those of the input that turns out to hold fewer. Where both cursors tell, that is the input whose
+     * cursor reports fewer rows. The rule takes the bound of a slave whose cursor cannot tell only when every LIMIT
+     * whose count only execution knows that bounds the slave bounds the master too, else it hashes the slave.
+     */
+    public BuildSide chooseBySize(long masterRows, long slaveRows) {
+        if (slaveRows < 0 && !isMasterLimitedLikeSlave) {
+            return BuildSide.SLAVE;
+        }
+        final long masterSpan = rowSpan(masterRows, masterRowCount, masterLimit);
+        final long slaveSpan = rowSpan(slaveRows, slaveRowCount, slaveLimit);
+        return masterSpan < slaveSpan ? BuildSide.MASTER : BuildSide.SLAVE;
+    }
+
+    /**
+     * The fewest plus the most rows of an input whose cursor reports {@code cursorRows}, -1 when it cannot tell, see
+     * {@link #chooseBySize}.
+     */
+    private static long rowSpan(long cursorRows, @Nullable TableRowCountProbe rowCount, long limit) {
+        if (cursorRows > -1) {
+            return 2 * Math.min(cursorRows, Long.MAX_VALUE / 2);
+        }
+        final long tableRows = rowCount != null ? rowCount.getRowCount() : -1;
+        return tableRows > -1 ? Math.min(tableRows, limit) : limit;
     }
 }

@@ -236,15 +236,22 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
      * Whether the cursor the factory opens hashes its master: the input the compile chose, see {@link BuildSide}, or,
      * where the row counts of the tables that bound the two inputs decide, the input the rule picks from the row
      * counts the scans opened with, see {@link BuildSideRule#chooseAtExecution}, so that the factory hashes the input a
-     * new compile would. Where neither input is proven never to hold more rows than the other, the input whose cursor
-     * reports fewer rows, and the slave when either cursor cannot tell or both report as many.
+     * new compile would. Where neither input is proven never to hold more rows than the other, the input the rule
+     * picks from the sizes the cursors report and the row bounds of the inputs whose cursors cannot tell, see
+     * {@link BuildSideRule#chooseBySize}. Without a rule, the input whose cursor reports fewer rows, and the slave when
+     * either cursor cannot tell or both report as many.
      */
     private boolean isMasterHashedAtOpen(RecordCursor masterCursor, RecordCursor slaveCursor) {
         return switch (buildSideRule != null ? buildSideRule.chooseAtExecution() : buildSide) {
             case MASTER -> true;
             case FIXED_MASTER, SLAVE -> false;
-            case SMALLER ->
-                    BuildSide.smaller(masterCursor.sizeEstimate(), slaveCursor.sizeEstimate(), BuildSide.SLAVE) == BuildSide.MASTER;
+            case SMALLER -> {
+                final long masterRows = masterCursor.sizeEstimate();
+                final long slaveRows = slaveCursor.sizeEstimate();
+                yield (buildSideRule != null
+                        ? buildSideRule.chooseBySize(masterRows, slaveRows)
+                        : BuildSide.smaller(masterRows, slaveRows, BuildSide.SLAVE)) == BuildSide.MASTER;
+            }
         };
     }
 

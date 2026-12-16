@@ -172,15 +172,17 @@ public class RightFullJoinLimitTest extends AbstractCairoTest {
     @Test
     public void testInnerJoinBeforeRightJoin() throws Exception {
         // The ON conjunct t.x > 1 of the INNER join filters the scan of t. Every t row matches a u row,
-        // and the RIGHT join returns w row 13 NULL-extended, as no WHERE drops it.
+        // and the RIGHT join returns w row 13 NULL-extended, as no WHERE drops it. The INNER join hashes the
+        // filtered t, whose 10 rows are fewer than twice the 7 rows of u, and reads u in its order, so the
+        // rows of t with k = 10 come from its hash chain, last row first.
         assertMemoryLeak(() -> {
             createTables();
             execute("CREATE TABLE u (k INT)");
             execute("INSERT INTO u VALUES (1), (2), (3), (10), (11), (12), (99)");
             final String sql = "SELECT t.id, w.k FROM t JOIN u ON t.k = u.k AND t.x > 1 RIGHT JOIN w ON t.k = w.k";
-            assertRows(sql + " LIMIT 2", rows(0, 2));
+            assertRows(sql + " LIMIT 2", "7\t10\n4\t10\n");
             assertRows(sql + " LIMIT -2", "8\t12\nnull\t13\n");
-            assertRows(sql + " LIMIT 10", rows(0, 4) + "null\t13\n");
+            assertRows(sql + " LIMIT 10", "7\t10\n4\t10\n6\t11\n8\t12\nnull\t13\n");
             assertNoScanLimit(sql + " LIMIT 2", "filter: 1<x");
         });
     }
