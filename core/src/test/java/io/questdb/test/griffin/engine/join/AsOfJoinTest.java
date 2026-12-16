@@ -3254,18 +3254,21 @@ public class AsOfJoinTest extends AbstractCairoTest {
         // keeps both key pairs. WHERE b.l > 0 drops the unmatched master rows, so m.n and m.c filter m as the
         // keys compare them, as = would fail on a TIMESTAMP past the TIMESTAMP_NS range, and the join keeps
         // one key pair. m 107 holds such a timestamp, which must not fail the query, and no row of s can
-        // match it. The join rejects the designated timestamp itself next to another key.
+        // match it. The designated timestamp itself keys s.t as its copy does.
         assertMemoryLeak(() -> {
             createSharedTimestampKeyMaster("TIMESTAMP_NS", "TIMESTAMP", "2024-01-01T00:00:03.000000001Z", "2024-01-01T00:00:03.000000Z");
             execute("INSERT INTO m VALUES (107, '2262-01-01T00:00:00.000000000Z', '2300-01-01T00:00:00.000000Z', '2300-01-01T00:00:00.000000Z')");
             createSharedTimestampKeySlave("TIMESTAMP_NS", "TIMESTAMP");
             final String asOfRows = SHARED_TS_KEY_ASOF_ROWS + "107\tnull\n";
             final String ltRows = SHARED_TS_KEY_LT_ROWS + "107\tnull\n";
-            for (String on : new String[]{"a.n = b.t AND b.t = a.c", "b.t = a.c AND a.n = b.t", "a.c = b.t AND b.t = a.n"}) {
+            for (String on : new String[]{
+                    "a.n = b.t AND b.t = a.c", "b.t = a.c AND a.n = b.t", "a.c = b.t AND b.t = a.n",
+                    "a.n = b.t AND b.t = a.ts", "b.t = a.ts AND a.n = b.t", "a.ts = b.t AND b.t = a.n"
+            }) {
                 assertSharedTimestampKeyJoins(on, "", null, asOfRows, ltRows);
                 assertSharedTimestampKeyJoins(on, " WHERE b.l > 0", "filter: __timestamp_key_eq(", SHARED_TS_KEY_ASOF_WHERE_ROWS, SHARED_TS_KEY_LT_WHERE_ROWS);
-                assertSharedTimestampKeyRejected(on.replace("a.c", "a.ts"));
             }
+            assertSharedTimestampKeyRejected();
             // a subquery as the master side
             assertQuery("SELECT a.id, b.id FROM (SELECT * FROM m WHERE id > 0) a ASOF JOIN s b ON a.n = b.t AND b.t = a.c")
                     .noLeakCheck()
@@ -3279,15 +3282,15 @@ public class AsOfJoinTest extends AbstractCairoTest {
     public void testAsOfJoinOnKeysSharingSlaveColumnWithMasterTimestampNanos() throws Exception {
         // The TIMESTAMP_NS m.c, a copy of the designated timestamp, and the TIMESTAMP m.n share s.t, so the keys
         // compare nanoseconds, and the copiers convert m.n and s.t. m.c of m 103 is 1 nanosecond past its n.
-        // The join rejects the designated timestamp itself next to another key.
+        // The designated timestamp itself keys s.t as its copy does.
         assertMemoryLeak(() -> {
             createSharedTimestampKeyMaster("TIMESTAMP", "TIMESTAMP_NS", "2024-01-01T00:00:03.000000Z", "2024-01-01T00:00:03.000000001Z");
             createSharedTimestampKeySlave("TIMESTAMP", "TIMESTAMP_NS");
-            for (String on : new String[]{"a.n = b.t AND b.t = a.c", "b.t = a.c AND a.n = b.t"}) {
+            for (String on : new String[]{"a.n = b.t AND b.t = a.c", "b.t = a.c AND a.n = b.t", "a.n = b.t AND b.t = a.ts", "b.t = a.ts AND a.n = b.t"}) {
                 assertSharedTimestampKeyJoins(on, "", null, SHARED_TS_KEY_ASOF_ROWS, SHARED_TS_KEY_LT_ROWS);
                 assertSharedTimestampKeyJoins(on, " WHERE b.l > 0", "filter: __timestamp_key_eq(", SHARED_TS_KEY_ASOF_WHERE_ROWS, SHARED_TS_KEY_LT_WHERE_ROWS);
-                assertSharedTimestampKeyRejected(on.replace("a.c", "a.ts"));
             }
+            assertSharedTimestampKeyRejected();
         });
     }
 
@@ -3296,8 +3299,8 @@ public class AsOfJoinTest extends AbstractCairoTest {
         // s.t pairs with mc.c, a copy of the designated timestamp of mc, and with y.n, a column of another
         // master table, so the keys imply mc.c = y.n across the two tables. Without a WHERE clause the join
         // keeps both key pairs. WHERE b.l > 0 drops the unmatched master rows, so mc.c = y.n filters the rows
-        // of the INNER join of y, and the ASOF or LT join keeps one key pair. The join rejects the designated
-        // timestamp itself next to another key.
+        // of the INNER join of y, and the ASOF or LT join keeps one key pair. The designated timestamp itself
+        // keys s.t as its copy does.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE mc (id INT, c TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts)");
             execute("""
@@ -3321,18 +3324,14 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     """);
             createSharedTimestampKeySlave("TIMESTAMP", "TIMESTAMP");
             final String select = "SELECT a.id, b.id FROM mc a JOIN y ON y.id = a.id ";
-            for (String on : new String[]{"b.t = a.c AND b.t = y.n", "b.t = y.n AND b.t = a.c"}) {
-                for (String join : new String[]{"ASOF", "LT"}) {
-                    assertQuery(select + join + " JOIN s b ON " + on.replace("a.c", "a.ts"))
-                            .noLeakCheck()
-                            .fails(50, "ASOF/LT JOIN cannot use designated timestamp as a join key");
-                }
+            for (String on : new String[]{"b.t = a.c AND b.t = y.n", "b.t = y.n AND b.t = a.c", "b.t = a.ts AND b.t = y.n", "b.t = y.n AND b.t = a.ts"}) {
+                final String masterKey = on.contains("a.ts") ? "ts" : "c";
                 for (String where : new String[]{"", " WHERE b.l > 0"}) {
                     final boolean isUnfiltered = where.isEmpty();
                     final String asOfRows = isUnfiltered ? SHARED_TS_KEY_ASOF_ROWS : SHARED_TS_KEY_ASOF_WHERE_ROWS;
                     final String ltRows = isUnfiltered ? SHARED_TS_KEY_LT_ROWS : SHARED_TS_KEY_LT_WHERE_ROWS;
                     final String innerJoin = "condition: y.id=a.id";
-                    assertRepeatedKeyPlan(select + "ASOF JOIN s b ON " + on + where, "(a\\.c=y\\.n|y\\.n=a\\.c)", !isUnfiltered, isUnfiltered ? 1 : 0);
+                    assertRepeatedKeyPlan(select + "ASOF JOIN s b ON " + on + where, "(a\\." + masterKey + "=y\\.n|y\\.n=a\\." + masterKey + ")", !isUnfiltered, isUnfiltered ? 1 : 0);
                     assertQuery(select + "ASOF JOIN s b ON " + on + where)
                             .noLeakCheck()
                             .noRandomAccess()
@@ -3371,7 +3370,7 @@ public class AsOfJoinTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createSharedTimestampKeyMaster("TIMESTAMP", "TIMESTAMP", "2024-01-01T00:00:03.000001Z", "2024-01-01T00:00:03.000000Z");
             createSharedTimestampKeySlave("TIMESTAMP", "TIMESTAMP");
-            assertSharedTimestampKeyRejected("a.n = b.t AND b.t = a.ts");
+            assertSharedTimestampKeyJoins("a.n = b.t AND b.t = a.ts", "", null, SHARED_TS_KEY_ASOF_ROWS, SHARED_TS_KEY_LT_ROWS);
             assertSharedTimestampKeyJoins("a.n = b.t AND b.t = a.c", "", null, SHARED_TS_KEY_ASOF_ROWS, SHARED_TS_KEY_LT_ROWS);
             assertQuery("SELECT a.id, b.id FROM m a ASOF JOIN s b ON a.n = b.t AND b.t = a.c WHERE b.l > 0")
                     .noLeakCheck()
@@ -10836,12 +10835,16 @@ public class AsOfJoinTest extends AbstractCairoTest {
         }
     }
 
-    private void assertSharedTimestampKeyRejected(String on) throws Exception {
-        for (String join : new String[]{"ASOF", "LT"}) {
-            for (String where : new String[]{"", " WHERE b.l > 0"}) {
-                assertQuery("SELECT a.id, b.id FROM m a " + join + " JOIN s b ON " + on + where)
-                        .noLeakCheck()
-                        .fails(27, "ASOF/LT JOIN cannot use designated timestamp as a join key");
+    // The designated timestamp of m keys a column of s that no other column of m keys, or the designated timestamp
+    // of s is a key.
+    private void assertSharedTimestampKeyRejected() throws Exception {
+        for (String on : new String[]{"a.ts = b.t AND a.id = b.id", "a.ts = b.t AND b.t = a.ts AND a.id = b.id", "a.n = b.t AND b.t = a.c AND a.c = b.ts"}) {
+            for (String join : new String[]{"ASOF", "LT"}) {
+                for (String where : new String[]{"", " WHERE b.l > 0"}) {
+                    assertQuery("SELECT a.id, b.id FROM m a " + join + " JOIN s b ON " + on + where)
+                            .noLeakCheck()
+                            .fails(27, "ASOF/LT JOIN cannot use designated timestamp as a join key");
+                }
             }
         }
     }

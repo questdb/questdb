@@ -108,7 +108,7 @@ public class AsOfJoinFuzzTest extends AbstractCairoTest {
     }
 
     private static boolean isDesignatedTimestampKey(JoinKeyType joinKeyType) {
-        return joinKeyType == JoinKeyType.SYMBOL_AND_TIMESTAMP || joinKeyType == JoinKeyType.TIMESTAMP_SHARING_SLAVE_COLUMN;
+        return joinKeyType == JoinKeyType.SYMBOL_AND_TIMESTAMP;
     }
 
     /**
@@ -134,7 +134,8 @@ public class AsOfJoinFuzzTest extends AbstractCairoTest {
         // Keyed joins can't remove symbol column since it is used as a JOIN key
         if (projectionType == ProjectionType.REMOVE_SYMBOL_COLUMN &&
                 (joinType == JoinType.ASOF || joinType == JoinType.LT) &&
-                joinKeyType != JoinKeyType.TIMESTAMP_COPY_SHARING_SLAVE_COLUMN) {
+                joinKeyType != JoinKeyType.TIMESTAMP_COPY_SHARING_SLAVE_COLUMN &&
+                joinKeyType != JoinKeyType.TIMESTAMP_SHARING_SLAVE_COLUMN) {
             return false;
         }
 

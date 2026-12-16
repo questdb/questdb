@@ -287,8 +287,20 @@ final class JoinBinder implements Mutable {
         return true;
     }
 
-    private static boolean isTimestampKey(JoinInput step, int masterId, int slaveId, int masterTimestampId) {
-        return masterId == masterTimestampId || slaveId == step.getSourceOutput().getTimestampColumnId();
+    /**
+     * Whether a key of {@code keys} keys the slave column {@code slaveId} of the slave {@code source} on a master
+     * column other than {@code masterId}.
+     */
+    private static boolean isKeyedByOtherMasterColumn(ObjList<JoinEquality> keys, int source, int slaveId, int masterId) {
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final JoinEquality key = keys.getQuick(i);
+            final boolean isLeftSlave = key.getLeftSource() == source;
+            if ((isLeftSlave ? key.getLeftColumnId() : key.getRightColumnId()) == slaveId
+                    && (isLeftSlave ? key.getRightColumnId() : key.getLeftColumnId()) != masterId) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static JoinKind joinKind(int modelJoinType) {
@@ -393,20 +405,24 @@ final class JoinBinder implements Mutable {
     }
 
     /**
-     * Rejects an ASOF or LT step with several keys that keys the designated timestamp of its master
-     * ({@code masterTimestampId}) or its own.
+     * Rejects an ASOF or LT step with several keys that keys its own designated timestamp, or the designated timestamp
+     * of its master ({@code masterTimestampId}) on a column of its own that no other master column keys. A slave
+     * column that two master columns key matches a row only where both hold its value, so the join compares the
+     * master columns with one another, and the timestamp is a key like any other column there.
      */
     private static void validateTemporalKeys(JoinInput step, JoinDependency dependency, int masterTimestampId) throws SqlException {
         if (step.getJoinType() != JoinKind.ASOF && step.getJoinType() != JoinKind.LT || dependency == null || dependency.getKeys().size() < 2) {
             return;
         }
         final int source = dependency.getSlave();
+        final int slaveTimestampId = step.getSourceOutput().getTimestampColumnId();
         final ObjList<JoinEquality> keys = dependency.getKeys();
         for (int i = 0, n = keys.size(); i < n; i++) {
             final JoinEquality key = keys.getQuick(i);
             final boolean isLeftSlave = key.getLeftSource() == source;
-            if (isTimestampKey(step, isLeftSlave ? key.getRightColumnId() : key.getLeftColumnId(),
-                    isLeftSlave ? key.getLeftColumnId() : key.getRightColumnId(), masterTimestampId)) {
+            final int masterId = isLeftSlave ? key.getRightColumnId() : key.getLeftColumnId();
+            final int slaveId = isLeftSlave ? key.getLeftColumnId() : key.getRightColumnId();
+            if (slaveId == slaveTimestampId || masterId == masterTimestampId && !isKeyedByOtherMasterColumn(keys, source, slaveId, masterId)) {
                 throw SqlException.$(step.getPosition(), "ASOF/LT JOIN cannot use designated timestamp as a join key");
             }
         }
