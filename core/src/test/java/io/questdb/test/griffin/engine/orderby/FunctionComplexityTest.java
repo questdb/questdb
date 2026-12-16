@@ -470,6 +470,8 @@ public class FunctionComplexityTest extends AbstractCairoTest {
                 "io.questdb.griffin.engine.functions.bind.CompiledFilterSymbolBindVariable",
                 "io.questdb.griffin.engine.functions.bind.IndexedParameterLinkFunction",
                 "io.questdb.griffin.engine.functions.bind.NamedParameterLinkFunction",
+                // the filter owns the conjuncts this residual of its partial JIT reads
+                "io.questdb.griffin.engine.functions.bool.BorrowedConjunctsFunction",
                 // the switch owns the memoizer these read
                 "io.questdb.griffin.engine.functions.conditional.SwitchFunctionFactory$KeyView",
                 "io.questdb.griffin.engine.functions.conditional.SwitchFunctionFactory$SymbolKeyView",
