@@ -392,7 +392,9 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             @Override
             public boolean nextChainRow() {
                 if (chain.hasNext()) {
-                    slaveCursor.recordAt(slaveRecord, chain.next());
+                    // a recordAt() that throws leaves the chain on the row, for a resumed pass
+                    slaveCursor.recordAt(slaveRecord, slaveChain.valueAt(chain.nextIndex()));
+                    chain.next();
                     return true;
                 }
                 return false;
