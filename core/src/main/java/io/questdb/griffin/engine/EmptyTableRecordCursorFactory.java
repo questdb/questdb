@@ -80,6 +80,11 @@ public class EmptyTableRecordCursorFactory extends AbstractRecordCursorFactory {
     }
 
     @Override
+    public boolean isNonDeterministic() {
+        return false;
+    }
+
+    @Override
     public boolean isStableAcrossRewinds() {
         return true;
     }

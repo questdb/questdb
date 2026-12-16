@@ -115,15 +115,14 @@ public class TableFunctionSourceTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testDecorrelatedCopyOfShowSourceListsTheSameTables() throws Exception {
+    public void testDecorrelatedShowSourceListsTablesOnce() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE lp_a (id INT)");
             execute("INSERT INTO lp_a VALUES (1), (2), (3), (4), (5)");
             execute("CREATE TABLE lp_bb (id INT)");
             execute("CREATE TABLE z (k INT)");
             execute("INSERT INTO z VALUES (1)");
-            // the LATERAL join reads columns of both inputs, so decorrelation copies the SHOW source for its domain, and
-            // the copy lists the tables itself
+            // SHOW TABLES may list other tables when it runs again, so the domain reads the rows the master listed
             final String sql = """
                     SELECT s.table_name, l.c FROM (SHOW TABLES) s CROSS JOIN z
                     JOIN LATERAL (SELECT count() c FROM lp_a WHERE length(s.table_name) > id AND id >= z.k) l
@@ -139,9 +138,9 @@ public class TableFunctionSourceTest extends AbstractCairoTest {
                     }
                     return TreeWalk.CONTINUE;
                 });
-                Assert.assertEquals(2, sources.size());
+                Assert.assertEquals(1, sources.size());
             }
-            assertQuery(sql).noLeakCheck().returns("""
+            assertQuery(sql).noLeakCheck().withPlanContaining("(Shared)").returns("""
                     table_name\tc
                     lp_a\t3
                     lp_bb\t4
