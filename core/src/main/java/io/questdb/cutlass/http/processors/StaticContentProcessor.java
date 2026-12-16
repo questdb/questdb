@@ -37,6 +37,7 @@ import io.questdb.cutlass.http.HttpRequestHandler;
 import io.questdb.cutlass.http.HttpRequestHeader;
 import io.questdb.cutlass.http.HttpRequestProcessor;
 import io.questdb.cutlass.http.HttpResponseHeader;
+import io.questdb.cutlass.http.HttpSemantics;
 import io.questdb.cutlass.http.LocalValue;
 import io.questdb.cutlass.http.MimeTypesCache;
 import io.questdb.log.Log;
@@ -63,6 +64,7 @@ import io.questdb.tasks.TelemetryTask;
 import java.io.Closeable;
 
 import static io.questdb.cutlass.http.HttpConstants.*;
+import static java.net.HttpURLConnection.HTTP_BAD_REQUEST;
 import static java.net.HttpURLConnection.HTTP_MOVED_PERM;
 import static java.net.HttpURLConnection.HTTP_NOT_FOUND;
 
@@ -145,10 +147,16 @@ public class StaticContentProcessor implements HttpRequestProcessor, HttpRequest
         final Utf8SequenceObjHashMap<Utf8Sequence> redirectMap = configuration.getRedirectMap();
         int index = redirectMap.keyIndex(url);
         if (index < 0) {
+            final DirectUtf8Sequence query = headers.getQuery();
+            if (query != null && HttpSemantics.hasControlChar(query)) {
+                logInfoWithFd(context).$("control character in redirect query").$();
+                sendStatusTextContent(context, HTTP_BAD_REQUEST);
+                return;
+            }
             utf8Sink.clear();
             utf8Sink.putAscii("Location: ").put(redirectMap.valueAt(index));
-            if (headers.getQuery() != null) {
-                utf8Sink.putAscii('?').put(headers.getQuery());
+            if (query != null) {
+                utf8Sink.putAscii('?').put(query);
             }
             context.simpleResponse().sendStatusNoContent(HTTP_MOVED_PERM, utf8Sink);
             return;
@@ -231,6 +239,12 @@ public class StaticContentProcessor implements HttpRequestProcessor, HttpRequest
             return;
         }
 
+        if (asAttachment && HttpSemantics.hasControlChar(FileNameExtractorUtf8Sequence.get(path))) {
+            logInfoWithFd(context).$("control character in attachment filename").$();
+            sendStatusTextContent(context, HTTP_BAD_REQUEST);
+            return;
+        }
+
         HttpRequestHeader headers = context.getRequestHeader();
         CharSequence contentType = mimeTypes.valueAt(mimeTypes.keyIndex(path, n + 1, path.size()));
         DirectUtf8Sequence val;
@@ -310,7 +324,7 @@ public class StaticContentProcessor implements HttpRequestProcessor, HttpRequest
                 final HttpResponseHeader header = context.getResponseHeader();
                 header.status(httpProtocolVersion, 206, contentType, state.sendMax - lo);
                 if (asAttachment) {
-                    header.put("Content-Disposition: attachment; filename=\"").put(FileNameExtractorUtf8Sequence.get(path)).put('\"').putEOL();
+                    header.putContentDispositionAttachment(FileNameExtractorUtf8Sequence.get(path));
                 }
                 header.put("Accept-Ranges: bytes").putEOL();
                 header.put("Content-Range: bytes ").put(lo).put('-').put(state.sendMax - 1).put('/').put(length).putEOL();
@@ -350,7 +364,7 @@ public class StaticContentProcessor implements HttpRequestProcessor, HttpRequest
             final HttpResponseHeader header = context.getResponseHeader();
             header.status(httpProtocolVersion, 200, contentType, length);
             if (asAttachment) {
-                header.put("Content-Disposition: attachment; filename=\"").put(FileNameExtractorUtf8Sequence.get(path)).put("\"").putEOL();
+                header.putContentDispositionAttachment(FileNameExtractorUtf8Sequence.get(path));
             }
             header.put("ETag: ").put('"').put(ff.getLastModified(path)).put('"').putEOL();
             header.setKeepAlive(keepAliveHeader);
