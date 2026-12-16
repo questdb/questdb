@@ -2558,7 +2558,9 @@ impl ParquetDecoder {
                         }
                         page_row_start = page_end;
                     } else {
-                        if page_row_start >= row_group_hi {
+                        if page_row_start >= row_group_hi
+                            || (!FILL_NULLS && filter_idx >= filter_count)
+                        {
                             break;
                         }
 
@@ -2648,6 +2650,9 @@ impl ParquetDecoder {
                             })?;
                         }
                         page_row_start = page_end;
+                        if !FILL_NULLS && filter_idx >= filter_count {
+                            break;
+                        }
                     }
                 }
             };
@@ -7301,6 +7306,182 @@ mod range_bounds_tests {
                 &dec_pair,
                 name,
             );
+        }
+    }
+
+    #[test]
+    fn decode_row_group_filtered_v1_multipage_list_early_exit() {
+        use crate::allocator::TestAllocatorState;
+        use crate::parquet::tests::ColumnTypeTagExt;
+        use crate::parquet_read::{DecodeContext, ParquetDecoder, RowGroupBuffers};
+        use crate::parquet_write::file::ParquetWriter;
+        use crate::parquet_write::schema::{Column, Partition};
+        use parquet2::write::Version;
+        use qdb_core::col_type::{encode_array_type, ColumnTypeTag};
+        use std::io::Cursor;
+
+        let tas = TestAllocatorState::new();
+        let arr_type = encode_array_type(ColumnTypeTag::Double, 1).unwrap();
+        let row_count = 64usize;
+        let ts: Vec<i64> = (0..row_count as i64).map(|i| i * 1_000).collect();
+        let mut arr_data = Vec::new();
+        let mut arr_aux = Vec::new();
+        for i in 0..row_count {
+            let off = arr_data.len();
+            arr_data.extend_from_slice(&2u32.to_le_bytes()); // shape [2]
+            arr_data.extend_from_slice(&0u32.to_le_bytes()); // pad
+            arr_data.extend_from_slice(&(i as f64).to_le_bytes());
+            arr_data.extend_from_slice(&((i * 10) as f64).to_le_bytes());
+            let len = arr_data.len() - off;
+            arr_aux.extend_from_slice(&(off as u64).to_le_bytes());
+            arr_aux.extend_from_slice(&(len as u64).to_le_bytes());
+        }
+
+        let partition = Partition {
+            table: "t".to_string(),
+            columns: vec![
+                Column::from_raw_data(
+                    0,
+                    "ts",
+                    ColumnTypeTag::Timestamp.into_type().code(),
+                    0,
+                    row_count,
+                    ts.as_ptr() as *const u8,
+                    ts.len() * std::mem::size_of::<i64>(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    true,
+                    false,
+                    0,
+                )
+                .unwrap(),
+                Column::from_raw_data(
+                    1,
+                    "arr",
+                    arr_type.code(),
+                    0,
+                    row_count,
+                    arr_data.as_ptr(),
+                    arr_data.len(),
+                    arr_aux.as_ptr(),
+                    arr_aux.len(),
+                    std::ptr::null(),
+                    0,
+                    false,
+                    false,
+                    0,
+                )
+                .unwrap(),
+            ],
+        };
+
+        let mut bytes = Vec::new();
+        ParquetWriter::new(Cursor::new(&mut bytes))
+            .with_version(Version::V1)
+            .with_data_page_size(Some(64))
+            .with_raw_array_encoding(false)
+            .finish(partition)
+            .unwrap();
+
+        let mut cursor = Cursor::new(bytes.as_slice());
+        let decoder =
+            ParquetDecoder::read(tas.allocator(), &mut cursor, bytes.len() as u64).unwrap();
+
+        let read_arr = |bufs: &RowGroupBuffers, idx: usize| -> Option<[f64; 2]> {
+            let base = idx * 16;
+            let off = u64::from_le_bytes(
+                bufs.column_bufs[0].aux_vec[base..base + 8]
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            let len = u64::from_le_bytes(
+                bufs.column_bufs[0].aux_vec[base + 8..base + 16]
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            if len == 0 {
+                return None;
+            }
+            assert_eq!(len, 24);
+            let v0 = f64::from_le_bytes(
+                bufs.column_bufs[0].data_vec[off + 8..off + 16]
+                    .try_into()
+                    .unwrap(),
+            );
+            let v1 = f64::from_le_bytes(
+                bufs.column_bufs[0].data_vec[off + 16..off + 24]
+                    .try_into()
+                    .unwrap(),
+            );
+            Some([v0, v1])
+        };
+
+        // FILL_NULLS = false: filter matching page 0 only (exercises early-exit break).
+        {
+            let mut ctx = DecodeContext::new(bytes.as_ptr(), bytes.len() as u64);
+            let mut bufs = RowGroupBuffers::new(tas.allocator());
+            let decoded = decoder
+                .decode_row_group_filtered::<false>(
+                    &mut ctx,
+                    &mut bufs,
+                    0,
+                    &[(1, arr_type)],
+                    0,
+                    0,
+                    row_count as u32,
+                    &[0, 1],
+                )
+                .unwrap();
+            assert_eq!(decoded, 2);
+            assert_eq!(read_arr(&bufs, 0), Some([0.0, 0.0]));
+            assert_eq!(read_arr(&bufs, 1), Some([1.0, 10.0]));
+        }
+
+        // FILL_NULLS = false: filter spanning page 0 and later pages.
+        {
+            let mut ctx = DecodeContext::new(bytes.as_ptr(), bytes.len() as u64);
+            let mut bufs = RowGroupBuffers::new(tas.allocator());
+            let decoded = decoder
+                .decode_row_group_filtered::<false>(
+                    &mut ctx,
+                    &mut bufs,
+                    0,
+                    &[(1, arr_type)],
+                    0,
+                    0,
+                    row_count as u32,
+                    &[0, 31, 63],
+                )
+                .unwrap();
+            assert_eq!(decoded, 3);
+            assert_eq!(read_arr(&bufs, 0), Some([0.0, 0.0]));
+            assert_eq!(read_arr(&bufs, 1), Some([31.0, 310.0]));
+            assert_eq!(read_arr(&bufs, 2), Some([63.0, 630.0]));
+        }
+
+        // FILL_NULLS = true: filter matching page 0 only still fills trailing rows with NULL.
+        {
+            let mut ctx = DecodeContext::new(bytes.as_ptr(), bytes.len() as u64);
+            let mut bufs = RowGroupBuffers::new(tas.allocator());
+            let decoded = decoder
+                .decode_row_group_filtered::<true>(
+                    &mut ctx,
+                    &mut bufs,
+                    0,
+                    &[(1, arr_type)],
+                    0,
+                    0,
+                    row_count as u32,
+                    &[0, 1],
+                )
+                .unwrap();
+            assert_eq!(decoded, row_count);
+            assert_eq!(read_arr(&bufs, 0), Some([0.0, 0.0]));
+            assert_eq!(read_arr(&bufs, 1), Some([1.0, 10.0]));
+            assert_eq!(read_arr(&bufs, 2), None);
+            assert_eq!(read_arr(&bufs, row_count - 1), None);
         }
     }
 }

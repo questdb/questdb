@@ -402,6 +402,7 @@ public enum PropertyKey implements ConfigPropertyKey {
     HTTP_NET_CONNECTION_RCVBUF("http.net.connection.rcvbuf"),
     HTTP_RECEIVE_BUFFER_SIZE("http.receive.buffer.size"), // deprecated
     HTTP_RECV_BUFFER_SIZE("http.recv.buffer.size"),
+    HTTP_RECV_TIME_SLICE("http.recv.time.slice"),
     HTTP_SEND_BUFFER_SIZE("http.send.buffer.size"),
     HTTP_TEXT_JSON_CACHE_LIMIT("http.text.json.cache.limit"),
     HTTP_TEXT_JSON_CACHE_SIZE("http.text.json.cache.size"),
