@@ -1046,7 +1046,7 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
             value.putDouble(3, sumYY);
             value.putDouble(4, sumXY);
             value.putLong(5, count);
-            value.putLong(6, nextRingIndex(loIdx, bufferSize));
+            value.putLong(6, advanceRingIndex(loIdx, bufferSize));
             value.putLong(7, startOffset);
             memory.putDouble(startOffset + loIdx * SLOT_SIZE, x);
             memory.putDouble(startOffset + loIdx * SLOT_SIZE + Double.BYTES, y);
@@ -1515,7 +1515,7 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
 
             buffer.putDouble((long) loIdx * SLOT_SIZE, x);
             buffer.putDouble((long) loIdx * SLOT_SIZE + Double.BYTES, y);
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override

@@ -1294,7 +1294,7 @@ public class MaxDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                 }
             }
 
-            value.putLong(0, nextRingIndex(loIdx, bufferSize));
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
             value.putLong(1, startOffset);
             if (frameLoBounded) {
                 value.putLong(2, dequeStartOffset);
@@ -1913,7 +1913,7 @@ public class MaxDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
 
             //overwrite oldest element
             buffer.putDouble((long) loIdx * Double.BYTES, d);
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override

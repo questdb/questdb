@@ -863,7 +863,7 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
             value.putDouble(0, sum);
             value.putDouble(1, c);
             value.putLong(2, count);
-            value.putLong(3, nextRingIndex(loIdx, bufferSize));
+            value.putLong(3, advanceRingIndex(loIdx, bufferSize));
             value.putLong(4, startOffset);
             memory.putDouble(startOffset + loIdx * Double.BYTES, d);
         }
@@ -1332,7 +1332,7 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
 
             // overwrite oldest element
             buffer.putDouble((long) loIdx * Double.BYTES, d);
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override

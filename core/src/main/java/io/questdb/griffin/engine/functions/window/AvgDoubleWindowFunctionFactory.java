@@ -1595,7 +1595,7 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
 
             value.putDouble(0, sum);
             value.putLong(1, count);
-            value.putLong(2, nextRingIndex(loIdx, bufferSize));
+            value.putLong(2, advanceRingIndex(loIdx, bufferSize));
             value.putLong(3, startOffset);//not necessary because it doesn't change
             memory.putDouble(startOffset + loIdx * Double.BYTES, d);
         }
@@ -2170,7 +2170,7 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
 
             //overwrite oldest element
             buffer.putDouble((long) loIdx * Double.BYTES, d);
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override

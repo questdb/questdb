@@ -1167,7 +1167,7 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
             }
 
             count = Math.min(count + 1, bufferSize);
-            mapValue.putLong(0, nextRingIndex(loIdx, bufferSize));
+            mapValue.putLong(0, advanceRingIndex(loIdx, bufferSize));
             mapValue.putLong(2, count);
 
             memory.putLong(startOffset + loIdx * Long.BYTES, d);
@@ -1706,7 +1706,7 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
 
             count = Math.min(count + 1, bufferSize);
             buffer.putLong((long) loIdx * Long.BYTES, d);
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override

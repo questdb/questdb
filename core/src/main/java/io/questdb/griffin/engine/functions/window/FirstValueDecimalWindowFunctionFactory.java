@@ -2195,7 +2195,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                 if (firstNotNullIdx == loIdx) {
                     firstNotNullIdx = -1;
                 }
-                value.putLong(0, nextRingIndex(loIdx, bufferSize));
+                value.putLong(0, advanceRingIndex(loIdx, bufferSize));
                 value.putLong(2, firstNotNullIdx);
                 memory.putDecimal128(startOffset + loIdx * Decimal128.BYTES, scratch.getHigh(), scratch.getLow());
             }
@@ -2410,7 +2410,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                     firstNotNullIdx = -1;
                 }
                 buffer.putDecimal128((long) loIdx * Decimal128.BYTES, scratch.getHigh(), scratch.getLow());
-                loIdx = nextRingIndex(loIdx, bufferSize);
+                loIdx = advanceRingIndex(loIdx, bufferSize);
             }
         }
 
@@ -3250,7 +3250,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
             }
 
             count = Math.min(count + 1, bufferSize);
-            value.putLong(0, nextRingIndex(loIdx, bufferSize));
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
             value.putLong(2, count);
             memory.putDecimal128(startOffset + loIdx * Decimal128.BYTES, scratch.getHigh(), scratch.getLow());
         }
@@ -3703,7 +3703,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
 
             count = Math.min(count + 1, bufferSize);
             buffer.putDecimal128((long) loIdx * Decimal128.BYTES, scratch.getHigh(), scratch.getLow());
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -4385,7 +4385,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                 if (firstNotNullIdx == loIdx) {
                     firstNotNullIdx = -1;
                 }
-                value.putLong(0, nextRingIndex(loIdx, bufferSize));
+                value.putLong(0, advanceRingIndex(loIdx, bufferSize));
                 value.putLong(2, firstNotNullIdx);
                 memory.putShort(startOffset + loIdx * Short.BYTES, d);
             }
@@ -4585,7 +4585,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                     firstNotNullIdx = -1;
                 }
                 buffer.putShort((long) loIdx * Short.BYTES, d);
-                loIdx = nextRingIndex(loIdx, bufferSize);
+                loIdx = advanceRingIndex(loIdx, bufferSize);
             }
         }
 
@@ -5409,7 +5409,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
             }
 
             count = Math.min(count + 1, bufferSize);
-            value.putLong(0, nextRingIndex(loIdx, bufferSize));
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
             value.putLong(2, count);
             memory.putShort(startOffset + loIdx * Short.BYTES, d);
         }
@@ -5852,7 +5852,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
 
             count = Math.min(count + 1, bufferSize);
             buffer.putShort((long) loIdx * Short.BYTES, d);
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -6563,7 +6563,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                 if (firstNotNullIdx == loIdx) {
                     firstNotNullIdx = -1;
                 }
-                value.putLong(0, nextRingIndex(loIdx, bufferSize));
+                value.putLong(0, advanceRingIndex(loIdx, bufferSize));
                 value.putLong(2, firstNotNullIdx);
                 memory.putDecimal256(startOffset + loIdx * Decimal256.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
             }
@@ -6780,7 +6780,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                     firstNotNullIdx = -1;
                 }
                 buffer.putDecimal256((long) loIdx * Decimal256.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
-                loIdx = nextRingIndex(loIdx, bufferSize);
+                loIdx = advanceRingIndex(loIdx, bufferSize);
             }
         }
 
@@ -7632,7 +7632,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
             }
 
             count = Math.min(count + 1, bufferSize);
-            value.putLong(0, nextRingIndex(loIdx, bufferSize));
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
             value.putLong(2, count);
             memory.putDecimal256(startOffset + loIdx * Decimal256.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
         }
@@ -8091,7 +8091,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
 
             count = Math.min(count + 1, bufferSize);
             buffer.putDecimal256((long) loIdx * Decimal256.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -8781,7 +8781,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                 if (firstNotNullIdx == loIdx) {
                     firstNotNullIdx = -1;
                 }
-                value.putLong(0, nextRingIndex(loIdx, bufferSize));
+                value.putLong(0, advanceRingIndex(loIdx, bufferSize));
                 value.putLong(2, firstNotNullIdx);
                 memory.putInt(startOffset + loIdx * Integer.BYTES, d);
             }
@@ -8981,7 +8981,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                     firstNotNullIdx = -1;
                 }
                 buffer.putInt((long) loIdx * Integer.BYTES, d);
-                loIdx = nextRingIndex(loIdx, bufferSize);
+                loIdx = advanceRingIndex(loIdx, bufferSize);
             }
         }
 
@@ -9805,7 +9805,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
             }
 
             count = Math.min(count + 1, bufferSize);
-            value.putLong(0, nextRingIndex(loIdx, bufferSize));
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
             value.putLong(2, count);
             memory.putInt(startOffset + loIdx * Integer.BYTES, d);
         }
@@ -10248,7 +10248,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
 
             count = Math.min(count + 1, bufferSize);
             buffer.putInt((long) loIdx * Integer.BYTES, d);
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -10920,7 +10920,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                 if (firstNotNullIdx == loIdx) {
                     firstNotNullIdx = -1;
                 }
-                value.putLong(0, nextRingIndex(loIdx, bufferSize));
+                value.putLong(0, advanceRingIndex(loIdx, bufferSize));
                 value.putLong(2, firstNotNullIdx);
                 memory.putLong(startOffset + loIdx * Long.BYTES, d);
             }
@@ -11120,7 +11120,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                     firstNotNullIdx = -1;
                 }
                 buffer.putLong((long) loIdx * Long.BYTES, d);
-                loIdx = nextRingIndex(loIdx, bufferSize);
+                loIdx = advanceRingIndex(loIdx, bufferSize);
             }
         }
 
@@ -11944,7 +11944,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
             }
 
             count = Math.min(count + 1, bufferSize);
-            value.putLong(0, nextRingIndex(loIdx, bufferSize));
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
             value.putLong(2, count);
             memory.putLong(startOffset + loIdx * Long.BYTES, d);
         }
@@ -12387,7 +12387,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
 
             count = Math.min(count + 1, bufferSize);
             buffer.putLong((long) loIdx * Long.BYTES, d);
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -13059,7 +13059,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                 if (firstNotNullIdx == loIdx) {
                     firstNotNullIdx = -1;
                 }
-                value.putLong(0, nextRingIndex(loIdx, bufferSize));
+                value.putLong(0, advanceRingIndex(loIdx, bufferSize));
                 value.putLong(2, firstNotNullIdx);
                 memory.putByte(startOffset + loIdx * Byte.BYTES, d);
             }
@@ -13259,7 +13259,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
                     firstNotNullIdx = -1;
                 }
                 buffer.putByte((long) loIdx * Byte.BYTES, d);
-                loIdx = nextRingIndex(loIdx, bufferSize);
+                loIdx = advanceRingIndex(loIdx, bufferSize);
             }
         }
 
@@ -14083,7 +14083,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
             }
 
             count = Math.min(count + 1, bufferSize);
-            value.putLong(0, nextRingIndex(loIdx, bufferSize));
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
             value.putLong(2, count);
             memory.putByte(startOffset + loIdx * Byte.BYTES, d);
         }
@@ -14526,7 +14526,7 @@ public class FirstValueDecimalWindowFunctionFactory extends AbstractWindowFuncti
 
             count = Math.min(count + 1, bufferSize);
             buffer.putByte((long) loIdx * Byte.BYTES, d);
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override

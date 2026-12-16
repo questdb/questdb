@@ -29,6 +29,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimals;
@@ -242,6 +243,43 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
                 }
             }
         });
+    }
+
+    @Test
+    public void testRingIndexHelpers() {
+        Assert.assertEquals(0, AbstractWindowFunctionFactory.advanceRingIndex(0, 1));
+        for (int cap : new int[]{2, 3, 16, Integer.MAX_VALUE - 1, Integer.MAX_VALUE}) {
+            Assert.assertEquals(1, AbstractWindowFunctionFactory.advanceRingIndex(0, cap));
+            Assert.assertEquals(cap - 1, AbstractWindowFunctionFactory.advanceRingIndex(cap - 2, cap));
+            Assert.assertEquals(0, AbstractWindowFunctionFactory.advanceRingIndex(cap - 1, cap));
+        }
+
+        Assert.assertEquals(0L, AbstractWindowFunctionFactory.advanceRingIndex(0L, 1L));
+        Assert.assertEquals(0L, AbstractWindowFunctionFactory.wrapRingIndex(0L, 1L));
+        Assert.assertEquals(0L, AbstractWindowFunctionFactory.wrapRingIndex(1L, 1L));
+
+        final long[] caps = {
+                2L, 3L, 16L,
+                Integer.MAX_VALUE,
+                (long) Integer.MAX_VALUE + 1L,
+                Long.MAX_VALUE - 1L,
+                Long.MAX_VALUE
+        };
+        for (long cap : caps) {
+            Assert.assertEquals(1L, AbstractWindowFunctionFactory.advanceRingIndex(0L, cap));
+            Assert.assertEquals(cap - 1L, AbstractWindowFunctionFactory.advanceRingIndex(cap - 2L, cap));
+            Assert.assertEquals(0L, AbstractWindowFunctionFactory.advanceRingIndex(cap - 1L, cap));
+
+            Assert.assertEquals(0L, AbstractWindowFunctionFactory.wrapRingIndex(0L, cap));
+            Assert.assertEquals(1L, AbstractWindowFunctionFactory.wrapRingIndex(1L, cap));
+            Assert.assertEquals(cap - 1L, AbstractWindowFunctionFactory.wrapRingIndex(cap - 1L, cap));
+            Assert.assertEquals(0L, AbstractWindowFunctionFactory.wrapRingIndex(cap, cap));
+            if (cap < Long.MAX_VALUE) {
+                Assert.assertEquals(1L, AbstractWindowFunctionFactory.wrapRingIndex(cap + 1L, cap));
+            }
+            final long maxIdx = cap <= Long.MAX_VALUE / 2 ? 2L * cap - 1L : Long.MAX_VALUE;
+            Assert.assertEquals(maxIdx % cap, AbstractWindowFunctionFactory.wrapRingIndex(maxIdx, cap));
+        }
     }
 
     private static void assertDecimalEq(BigDecimal expected, BigDecimal actual, String msg) {

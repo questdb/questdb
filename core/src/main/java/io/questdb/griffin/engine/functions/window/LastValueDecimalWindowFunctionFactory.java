@@ -2118,7 +2118,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 }
             }
             value.putDecimal128(0, cacheValue);
-            value.putLong(1, nextRingIndex(loIdx, bufferSize));
+            value.putLong(1, advanceRingIndex(loIdx, bufferSize));
             value.putLong(2, startOffset);
             memory.putDecimal128(startOffset + loIdx * Decimal128.BYTES, scratch.getHigh(), scratch.getLow());
         }
@@ -2447,7 +2447,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 }
             }
             buffer.putDecimal128((long) loIdx * Decimal128.BYTES, scratch.getHigh(), scratch.getLow());
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -3449,7 +3449,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             }
 
             memory.getDecimal128(startOffset + loIdx * Decimal128.BYTES, lastValue);
-            value.putLong(0, nextRingIndex(loIdx, bufferSize));
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
             memory.putDecimal128(startOffset + loIdx * Decimal128.BYTES, scratch.getHigh(), scratch.getLow());
         }
 
@@ -3837,7 +3837,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             buffer.getDecimal128((long) loIdx * Decimal128.BYTES, lastValue);
             arg.getDecimal128(record, scratch);
             buffer.putDecimal128((long) loIdx * Decimal128.BYTES, scratch.getHigh(), scratch.getLow());
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -4401,7 +4401,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 nextLastValue = Decimals.DECIMAL16_NULL;
             }
             value.putLong(0, nextLastValue);
-            value.putLong(1, nextRingIndex(loIdx, bufferSize));
+            value.putLong(1, advanceRingIndex(loIdx, bufferSize));
             value.putLong(2, startOffset);
             memory.putShort(startOffset + loIdx * Short.BYTES, s);
         }
@@ -4716,7 +4716,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 cacheValue = Decimals.DECIMAL16_NULL;
             }
             buffer.putShort((long) loIdx * Short.BYTES, s);
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -5686,7 +5686,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             }
 
             lastValue = memory.getShort(startOffset + loIdx * Short.BYTES);
-            value.putLong(0, nextRingIndex(loIdx, bufferSize));
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
             memory.putShort(startOffset + loIdx * Short.BYTES, s);
         }
 
@@ -6061,7 +6061,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         public void computeNext(Record record) {
             lastValue = buffer.getShort((long) loIdx * Short.BYTES);
             buffer.putShort((long) loIdx * Short.BYTES, arg.getDecimal16(record));
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -6656,7 +6656,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 }
             }
             value.putDecimal256(0, cacheValue);
-            value.putLong(2, nextRingIndex(loIdx, bufferSize));
+            value.putLong(2, advanceRingIndex(loIdx, bufferSize));
             value.putLong(3, startOffset);
             memory.putDecimal256(startOffset + loIdx * Decimal256.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
         }
@@ -6991,7 +6991,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 }
             }
             buffer.putDecimal256((long) loIdx * Decimal256.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -8009,7 +8009,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             }
 
             memory.getDecimal256(startOffset + loIdx * Decimal256.BYTES, lastValue);
-            value.putLong(0, nextRingIndex(loIdx, bufferSize));
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
             memory.putDecimal256(startOffset + loIdx * Decimal256.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
         }
 
@@ -8401,7 +8401,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             buffer.getDecimal256((long) loIdx * Decimal256.BYTES, lastValue);
             arg.getDecimal256(record, scratch);
             buffer.putDecimal256((long) loIdx * Decimal256.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -8969,7 +8969,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 nextLastValue = Decimals.DECIMAL32_NULL;
             }
             value.putLong(0, nextLastValue);
-            value.putLong(1, nextRingIndex(loIdx, bufferSize));
+            value.putLong(1, advanceRingIndex(loIdx, bufferSize));
             value.putLong(2, startOffset);
             memory.putInt(startOffset + loIdx * Integer.BYTES, i);
         }
@@ -9284,7 +9284,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 cacheValue = Decimals.DECIMAL32_NULL;
             }
             buffer.putInt((long) loIdx * Integer.BYTES, i);
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -10254,7 +10254,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             }
 
             lastValue = memory.getInt(startOffset + loIdx * Integer.BYTES);
-            value.putLong(0, nextRingIndex(loIdx, bufferSize));
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
             memory.putInt(startOffset + loIdx * Integer.BYTES, i);
         }
 
@@ -10629,7 +10629,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         public void computeNext(Record record) {
             lastValue = buffer.getInt((long) loIdx * Integer.BYTES);
             buffer.putInt((long) loIdx * Integer.BYTES, arg.getDecimal32(record));
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -11184,7 +11184,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 nextLastValue = Decimals.DECIMAL64_NULL;
             }
             value.putLong(0, nextLastValue);
-            value.putLong(1, nextRingIndex(loIdx, bufferSize));
+            value.putLong(1, advanceRingIndex(loIdx, bufferSize));
             value.putLong(2, startOffset);
             memory.putLong(startOffset + loIdx * Long.BYTES, d);
         }
@@ -11499,7 +11499,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 cacheValue = Decimals.DECIMAL64_NULL;
             }
             buffer.putLong((long) loIdx * Long.BYTES, d);
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -12464,7 +12464,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             }
 
             lastValue = memory.getLong(startOffset + loIdx * Long.BYTES);
-            value.putLong(0, nextRingIndex(loIdx, bufferSize));
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
             memory.putLong(startOffset + loIdx * Long.BYTES, d);
         }
 
@@ -12839,7 +12839,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         public void computeNext(Record record) {
             lastValue = buffer.getLong((long) loIdx * Long.BYTES);
             buffer.putLong((long) loIdx * Long.BYTES, arg.getDecimal64(record));
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -13389,7 +13389,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 nextLastValue = Decimals.DECIMAL8_NULL;
             }
             value.putLong(0, nextLastValue);
-            value.putLong(1, nextRingIndex(loIdx, bufferSize));
+            value.putLong(1, advanceRingIndex(loIdx, bufferSize));
             value.putLong(2, startOffset);
             memory.putByte(startOffset + loIdx * Byte.BYTES, b);
         }
@@ -13704,7 +13704,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 cacheValue = Decimals.DECIMAL8_NULL;
             }
             buffer.putByte((long) loIdx * Byte.BYTES, b);
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -14674,7 +14674,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             }
 
             lastValue = memory.getByte(startOffset + loIdx * Byte.BYTES);
-            value.putLong(0, nextRingIndex(loIdx, bufferSize));
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
             memory.putByte(startOffset + loIdx * Byte.BYTES, b);
         }
 
@@ -15049,7 +15049,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         public void computeNext(Record record) {
             lastValue = buffer.getByte((long) loIdx * Byte.BYTES);
             buffer.putByte((long) loIdx * Byte.BYTES, arg.getDecimal8(record));
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override

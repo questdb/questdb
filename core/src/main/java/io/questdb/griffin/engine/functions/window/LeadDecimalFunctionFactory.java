@@ -312,7 +312,7 @@ public class LeadDecimalFunctionFactory extends AbstractWindowFunctionFactory {
             boolean respectNulls = !ignoreNulls || !scratch.isNull();
             if (respectNulls) {
                 memory.putDecimal128(startOffset + firstIdx * Decimal128.BYTES, scratch.getHigh(), scratch.getLow());
-                firstIdx = nextRingIndex(firstIdx, offset);
+                firstIdx = advanceRingIndex(firstIdx, offset);
                 count++;
             }
             long addr = spi.getAddress(recordOffset, columnIndex);
@@ -614,7 +614,7 @@ public class LeadDecimalFunctionFactory extends AbstractWindowFunctionFactory {
             boolean respectNulls = !ignoreNulls || !scratch.isNull();
             if (respectNulls) {
                 memory.putDecimal256(startOffset + firstIdx * Decimal256.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
-                firstIdx = nextRingIndex(firstIdx, offset);
+                firstIdx = advanceRingIndex(firstIdx, offset);
                 count++;
             }
             long addr = spi.getAddress(recordOffset, columnIndex);

@@ -1509,7 +1509,7 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
                 }
             }
 
-            value.putLong(0, nextRingIndex(loIdx, bufferSize));
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
             value.putLong(1, startOffset);
             if (frameLoBounded) {
                 value.putLong(2, dequeStartOffset);
@@ -2278,7 +2278,7 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
 
             //overwrite oldest element
             buffer.putLong((long) loIdx * Long.BYTES, l);
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         /**

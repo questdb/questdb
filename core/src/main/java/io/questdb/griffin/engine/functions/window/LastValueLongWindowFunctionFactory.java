@@ -1212,7 +1212,7 @@ public class LastValueLongWindowFunctionFactory extends AbstractWindowFunctionFa
                 nextLastValue = Numbers.LONG_NULL;
             }
             value.putLong(0, nextLastValue);
-            value.putLong(1, nextRingIndex(loIdx, bufferSize));
+            value.putLong(1, advanceRingIndex(loIdx, bufferSize));
             value.putLong(2, startOffset);//not necessary because it doesn't change
             memory.putLong(startOffset + loIdx * Long.BYTES, d);
         }
@@ -1616,7 +1616,7 @@ public class LastValueLongWindowFunctionFactory extends AbstractWindowFunctionFa
                 this.cacheValue = Numbers.LONG_NULL;
             }
             buffer.putLong((long) loIdx * Long.BYTES, d);
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         /**
@@ -3021,7 +3021,7 @@ public class LastValueLongWindowFunctionFactory extends AbstractWindowFunctionFa
             }
 
             lastValue = memory.getLong(startOffset + loIdx * Long.BYTES);
-            value.putLong(0, nextRingIndex(loIdx, bufferSize));
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
             memory.putLong(startOffset + loIdx * Long.BYTES, d);
         }
 
@@ -3519,7 +3519,7 @@ public class LastValueLongWindowFunctionFactory extends AbstractWindowFunctionFa
         public void computeNext(Record record) {
             lastValue = buffer.getLong((long) loIdx * Long.BYTES);
             buffer.putLong((long) loIdx * Long.BYTES, arg.getLong(record));
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         /**

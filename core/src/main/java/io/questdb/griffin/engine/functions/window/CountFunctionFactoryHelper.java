@@ -65,6 +65,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
 
+import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.advanceRingIndex;
 import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.nextRingIndex;
 import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.validateRowsBounds;
 import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.wrapRingIndex;
@@ -1405,7 +1406,7 @@ public class CountFunctionFactoryHelper {
             }
 
             value.putLong(0, count);
-            value.putLong(1, nextRingIndex(loIdx, bufferSize));
+            value.putLong(1, advanceRingIndex(loIdx, bufferSize));
             value.putLong(2, startOffset);//not necessary because it doesn't change
             memory.putBool(startOffset + loIdx, isNotNull);
         }
@@ -1880,7 +1881,7 @@ public class CountFunctionFactoryHelper {
 
             //overwrite oldest element
             buffer.putBool(loIdx, originIsNotNull);
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override

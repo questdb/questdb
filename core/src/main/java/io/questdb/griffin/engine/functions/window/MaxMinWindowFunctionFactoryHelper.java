@@ -66,6 +66,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
 
+import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.advanceRingIndex;
 import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.nextRingIndex;
 import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.validateRowsBounds;
 import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.wrapRingIndex;
@@ -1472,7 +1473,7 @@ public class MaxMinWindowFunctionFactoryHelper {
                 }
             }
 
-            value.putLong(0, nextRingIndex(loIdx, bufferSize));
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
             value.putLong(1, startOffset);
             if (frameLoBounded) {
                 value.putLong(2, dequeStartOffset);
@@ -2074,7 +2075,7 @@ public class MaxMinWindowFunctionFactoryHelper {
 
             //overwrite oldest element
             buffer.putLong((long) loIdx * Long.BYTES, l);
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override

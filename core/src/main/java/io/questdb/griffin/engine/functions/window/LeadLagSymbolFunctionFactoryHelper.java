@@ -50,7 +50,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 
-import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.nextRingIndex;
+import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.advanceRingIndex;
 
 class LeadLagSymbolFunctionFactoryHelper {
 
@@ -260,7 +260,7 @@ class LeadLagSymbolFunctionFactoryHelper {
         @Override
         public void computeNext(Record record) {
             if (computeNext0(record)) {
-                loIdx = (int) nextRingIndex(loIdx, offset);
+                loIdx = (int) advanceRingIndex(loIdx, offset);
                 count++;
             }
         }
@@ -365,7 +365,7 @@ class LeadLagSymbolFunctionFactoryHelper {
             }
 
             if (computeNext0(count, startOffset, firstIdx, record)) {
-                firstIdx = nextRingIndex(firstIdx, offset);
+                firstIdx = advanceRingIndex(firstIdx, offset);
                 count++;
             }
 
@@ -435,7 +435,7 @@ class LeadLagSymbolFunctionFactoryHelper {
         @Override
         public void pass1(Record record, long recordOffset, WindowSPI spi) {
             if (doPass1(record, recordOffset, spi)) {
-                loIdx = (int) nextRingIndex(loIdx, offset);
+                loIdx = (int) advanceRingIndex(loIdx, offset);
                 count++;
             }
         }
@@ -535,7 +535,7 @@ class LeadLagSymbolFunctionFactoryHelper {
             }
 
             if (doPass1(count, startOffset, firstIdx, record, recordOffset, spi)) {
-                firstIdx = nextRingIndex(firstIdx, offset);
+                firstIdx = advanceRingIndex(firstIdx, offset);
                 count++;
             }
 

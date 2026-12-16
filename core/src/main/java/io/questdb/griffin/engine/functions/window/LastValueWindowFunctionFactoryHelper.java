@@ -65,6 +65,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
 
+import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.advanceRingIndex;
 import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.nextRingIndex;
 import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.prevRingIndex;
 import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.validateRowsBounds;
@@ -1328,7 +1329,7 @@ public class LastValueWindowFunctionFactoryHelper {
                 nextLastValue = Numbers.LONG_NULL;
             }
             value.putTimestamp(0, nextLastValue);
-            value.putLong(1, nextRingIndex(loIdx, bufferSize));
+            value.putLong(1, advanceRingIndex(loIdx, bufferSize));
             value.putLong(2, startOffset);//not necessary because it doesn't change
             memory.putLong(startOffset + loIdx * Long.BYTES, d);
         }
@@ -1792,7 +1793,7 @@ public class LastValueWindowFunctionFactoryHelper {
                 this.cacheValue = Numbers.LONG_NULL;
             }
             buffer.putLong((long) loIdx * Long.BYTES, d);
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         /**
@@ -3217,7 +3218,7 @@ public class LastValueWindowFunctionFactoryHelper {
             }
 
             lastValue = memory.getLong(startOffset + loIdx * Long.BYTES);
-            value.putLong(0, nextRingIndex(loIdx, bufferSize));
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
             memory.putLong(startOffset + loIdx * Long.BYTES, d);
         }
 
@@ -3737,7 +3738,7 @@ public class LastValueWindowFunctionFactoryHelper {
         public void computeNext(Record record) {
             lastValue = buffer.getLong((long) loIdx * Long.BYTES);
             buffer.putLong((long) loIdx * Long.BYTES, readArgValue(record));
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         /**

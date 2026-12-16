@@ -1854,7 +1854,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
 
             mv.putDecimal256(0, acc);
             mv.putLong(1, count);
-            mv.putLong(2, nextRingIndex(loIdx, bufferSize));
+            mv.putLong(2, advanceRingIndex(loIdx, bufferSize));
             mv.putLong(3, startOffset);
             memory.putLong(startOffset + loIdx * Decimal128.BYTES, inHigh);
             memory.putLong(startOffset + loIdx * Decimal128.BYTES + Long.BYTES, inLow);
@@ -2411,7 +2411,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
             long writeOff = (long) loIdx * Decimal128.BYTES;
             buffer.putLong(writeOff, inHigh);
             buffer.putLong(writeOff + Long.BYTES, inLow);
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -3837,7 +3837,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
 
             mv.putDecimal256(0, acc);
             mv.putLong(1, count);
-            mv.putLong(2, nextRingIndex(loIdx, bufferSize));
+            mv.putLong(2, advanceRingIndex(loIdx, bufferSize));
             mv.putLong(3, startOffset);
             memory.putShort(startOffset + loIdx * Short.BYTES, s);
         }
@@ -4436,7 +4436,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                 }
             }
             buffer.putShort((long) loIdx * Short.BYTES, s);
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -5919,7 +5919,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
 
             mv.putDecimal256(0, acc);
             mv.putLong(1, count);
-            mv.putLong(2, nextRingIndex(loIdx, bufferSize));
+            mv.putLong(2, advanceRingIndex(loIdx, bufferSize));
             mv.putLong(3, startOffset);
             long writeOff = startOffset + loIdx * Decimal256.BYTES;
             memory.putLong(writeOff, inHh);
@@ -6471,7 +6471,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
             buffer.putLong(writeOff + Long.BYTES, inHl);
             buffer.putLong(writeOff + 2 * Long.BYTES, inLh);
             buffer.putLong(writeOff + 3 * Long.BYTES, inLl);
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -7842,7 +7842,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
 
             mv.putDecimal256(0, acc);
             mv.putLong(1, count);
-            mv.putLong(2, nextRingIndex(loIdx, bufferSize));
+            mv.putLong(2, advanceRingIndex(loIdx, bufferSize));
             mv.putLong(3, startOffset);
             memory.putInt(startOffset + loIdx * Integer.BYTES, i);
         }
@@ -8419,7 +8419,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                 }
             }
             buffer.putInt((long) loIdx * Integer.BYTES, i);
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -9865,7 +9865,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
 
             v.putDecimal256(0, acc);
             v.putLong(1, count);
-            v.putLong(2, nextRingIndex(loIdx, bufferSize));
+            v.putLong(2, advanceRingIndex(loIdx, bufferSize));
             v.putLong(3, startOffset);
             memory.putLong(startOffset + loIdx * Long.BYTES, d);
         }
@@ -10417,7 +10417,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                 }
             }
             buffer.putLong((long) loIdx * Long.BYTES, d);
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -11907,7 +11907,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
 
             mv.putDecimal256(0, acc);
             mv.putLong(1, count);
-            mv.putLong(2, nextRingIndex(loIdx, bufferSize));
+            mv.putLong(2, advanceRingIndex(loIdx, bufferSize));
             mv.putLong(3, startOffset);
             memory.putByte(startOffset + loIdx * Byte.BYTES, b);
         }
@@ -12528,7 +12528,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                 }
             }
             buffer.putByte((long) loIdx * Byte.BYTES, b);
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override

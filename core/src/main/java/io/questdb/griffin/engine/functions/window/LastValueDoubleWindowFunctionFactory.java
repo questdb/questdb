@@ -925,7 +925,7 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
                 nextLastValue = Double.NaN;
             }
             value.putDouble(0, nextLastValue);
-            value.putLong(1, nextRingIndex(loIdx, bufferSize));
+            value.putLong(1, advanceRingIndex(loIdx, bufferSize));
             value.putLong(2, startOffset);//not necessary because it doesn't change
             memory.putDouble(startOffset + loIdx * Double.BYTES, d);
         }
@@ -1258,7 +1258,7 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
                 this.cacheValue = Double.NaN;
             }
             buffer.putDouble((long) loIdx * Double.BYTES, d);
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -2299,7 +2299,7 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
             }
 
             lastValue = memory.getDouble(startOffset + loIdx * Double.BYTES);
-            value.putLong(0, nextRingIndex(loIdx, bufferSize));
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
             memory.putDouble(startOffset + loIdx * Double.BYTES, d);
         }
 
@@ -2680,7 +2680,7 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
         public void computeNext(Record record) {
             lastValue = buffer.getDouble((long) loIdx * Double.BYTES);
             buffer.putDouble((long) loIdx * Double.BYTES, arg.getDouble(record));
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override

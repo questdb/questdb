@@ -934,7 +934,7 @@ public class FirstValueDoubleWindowFunctionFactory extends AbstractWindowFunctio
                 if (firstNotNullIdx == loIdx) {
                     firstNotNullIdx = -1;
                 }
-                value.putLong(0, nextRingIndex(loIdx, bufferSize));
+                value.putLong(0, advanceRingIndex(loIdx, bufferSize));
                 value.putLong(2, firstNotNullIdx);
                 memory.putDouble(startOffset + loIdx * Double.BYTES, d);
             }
@@ -1148,7 +1148,7 @@ public class FirstValueDoubleWindowFunctionFactory extends AbstractWindowFunctio
                     firstNotNullIdx = -1;
                 }
                 buffer.putDouble((long) loIdx * Double.BYTES, d);
-                loIdx = nextRingIndex(loIdx, bufferSize);
+                loIdx = advanceRingIndex(loIdx, bufferSize);
             }
         }
 
@@ -2056,7 +2056,7 @@ public class FirstValueDoubleWindowFunctionFactory extends AbstractWindowFunctio
             }
 
             count = Math.min(count + 1, bufferSize);
-            value.putLong(0, nextRingIndex(loIdx, bufferSize));
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
             value.putLong(2, count);
 
             memory.putDouble(startOffset + loIdx * Double.BYTES, d);
@@ -2502,7 +2502,7 @@ public class FirstValueDoubleWindowFunctionFactory extends AbstractWindowFunctio
 
             //overwrite oldest element
             buffer.putDouble((long) loIdx * Double.BYTES, d);
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override

@@ -65,6 +65,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
 
+import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.advanceRingIndex;
 import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.nextRingIndex;
 import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.validateRowsBounds;
 import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.wrapRingIndex;
@@ -1265,7 +1266,7 @@ public class FirstValueWindowFunctionFactoryHelper {
                 if (firstNotNullIdx == loIdx) {
                     firstNotNullIdx = -1;
                 }
-                value.putLong(0, nextRingIndex(loIdx, bufferSize));
+                value.putLong(0, advanceRingIndex(loIdx, bufferSize));
                 value.putLong(2, firstNotNullIdx);
                 memory.putLong(startOffset + loIdx * Long.BYTES, d);
             }
@@ -1549,7 +1550,7 @@ public class FirstValueWindowFunctionFactoryHelper {
                     firstNotNullIdx = -1;
                 }
                 buffer.putLong((long) loIdx * Long.BYTES, d);
-                loIdx = nextRingIndex(loIdx, bufferSize);
+                loIdx = advanceRingIndex(loIdx, bufferSize);
             }
         }
 
@@ -2751,7 +2752,7 @@ public class FirstValueWindowFunctionFactoryHelper {
             }
 
             count = Math.min(count + 1, bufferSize);
-            value.putLong(0, nextRingIndex(loIdx, bufferSize));
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
             value.putLong(2, count);
 
             memory.putLong(startOffset + loIdx * Long.BYTES, d);
@@ -3344,7 +3345,7 @@ public class FirstValueWindowFunctionFactoryHelper {
 
             //overwrite oldest element
             buffer.putLong((long) loIdx * Long.BYTES, d);
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         /**

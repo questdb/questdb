@@ -873,7 +873,7 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
             value.putDouble(0, sum);
             value.putDouble(1, sumSq);
             value.putLong(2, count);
-            value.putLong(3, nextRingIndex(loIdx, bufferSize));
+            value.putLong(3, advanceRingIndex(loIdx, bufferSize));
             value.putLong(4, startOffset);
             memory.putDouble(startOffset + loIdx * Double.BYTES, d);
         }
@@ -1274,7 +1274,7 @@ public abstract class AbstractStdDevDoubleWindowFunctionFactory extends Abstract
             }
 
             buffer.putDouble((long) loIdx * Double.BYTES, d);
-            loIdx = nextRingIndex(loIdx, bufferSize);
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
