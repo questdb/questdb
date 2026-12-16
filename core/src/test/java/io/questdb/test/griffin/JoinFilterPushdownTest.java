@@ -275,8 +275,10 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
     @Test
     public void testReducedOuterJoinKeepsGuardsBeforeTheirCondition() throws Exception {
         // The guards keep a.s > 100 from reading 'bad', the text of a row 2, which b row 2 joins. a.s > 100 is false
-        // on the rows that the join NULL-extends, so the join is an INNER JOIN, and the guards and the condition
-        // filter a in their written order.
+        // on the rows that the join NULL-extends, so the join is an INNER JOIN. Under FULL JOIN, which drops no row
+        // of a, the guards and the condition filter a in their written order. Under RIGHT JOIN, which drops the rows
+        // of a that match no row of b, the guards filter a, and a.s > 100, which may fail on a row the RIGHT JOIN
+        // drops, filters the joined rows.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE ga (id INT, s STRING)");
             execute("INSERT INTO ga VALUES (1, '200'), (2, 'bad'), (3, NULL)");
@@ -286,17 +288,22 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
             final String guard = "(a.s ~ '^[0-9]+$' OR a.id = $1)";
             final String pushedGuard = "filter: ((s ~ ^[0-9]+$ or id=$0::int) and ";
             for (String join : new String[]{"RIGHT", "FULL"}) {
+                final boolean isRight = "RIGHT".equals(join);
                 for (int bindValue : new int[]{999, Numbers.INT_NULL}) {
                     bindVariableService.clear();
                     bindVariableService.setInt(0, bindValue);
                     assertQuery(query.formatted(join, guard + " AND a.s > 100"))
                             .noLeakCheck()
-                            .withPlanContaining(pushedGuard + "100<s")
+                            .withPlanContaining(isRight
+                                    ? new String[]{"Filter filter: 100<a.s\n", "filter: (s ~ ^[0-9]+$ or id=$0::int)\n"}
+                                    : new String[]{pushedGuard + "100<s"})
                             .returns("id\tbid\n1\t1\n");
                     // the conjunct of b filters b, whichever side the join preserved
                     assertQuery(query.formatted(join, guard + " AND b.val > 5 AND a.s > 100"))
                             .noLeakCheck()
-                            .withPlanContaining(pushedGuard + "100<s", "filter: 5<val\n")
+                            .withPlanContaining(isRight
+                                    ? new String[]{"Filter filter: 100<a.s\n", "filter: (s ~ ^[0-9]+$ or id=$0::int)\n", "filter: 5<val\n"}
+                                    : new String[]{pushedGuard + "100<s", "filter: 5<val\n"})
                             .withPlanNotContaining("Outer Join")
                             .returns("id\tbid\n1\t1\n");
                 }
@@ -305,7 +312,9 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
                 bindVariableService.setInt(0, 2);
                 assertQuery(query.formatted(join, guard + " AND (a.id < 2 OR a.s IS NULL) AND a.s > 100"))
                         .noLeakCheck()
-                        .withPlanContaining(pushedGuard + "(id<2 or ")
+                        .withPlanContaining(isRight
+                                ? new String[]{"Filter filter: 100<a.s\n", "filter: ((s ~ ^[0-9]+$ or id=$0::int) and (id<2 or s is null))\n"}
+                                : new String[]{pushedGuard + "(id<2 or "})
                         .returns("id\tbid\n1\t1\n");
             }
             // neither conjunct is false on the row that the join NULL-extends, so the join stays RIGHT, and the
@@ -330,8 +339,9 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
     @Test
     public void testReducedOuterJoinEvaluatesFailingConjunctOnRealRowsOnly() throws Exception {
         // Reading CHAR NULL, '\0', as a number fails. ca.id > 1 is false on the rows that the RIGHT JOIN NULL-extends,
-        // so the join is an INNER JOIN, which forms no such row: the conjunct reads the rows of ca alone, and cb row
-        // 3, which matches none, fails nothing.
+        // so the join is an INNER JOIN, which forms no such row: the conjunct reads the joined rows alone, and cb row
+        // 3, which matches none, fails nothing. ca.ch < 9 may fail on a row of ca that the RIGHT JOIN drops, so it
+        // filters the joined rows, and ca.id > 1 filters ca.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE ca (id INT, ch CHAR)");
             execute("INSERT INTO ca VALUES (1, '1'), (2, '5')");
@@ -340,12 +350,12 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
             final String query = "SELECT ca.id, cb.id bid FROM ca RIGHT JOIN cb ON ca.id = cb.id WHERE %s ORDER BY bid";
             assertQuery(query.formatted("ca.ch < 9 AND ca.id > 1"))
                     .noLeakCheck()
-                    .withPlanContaining("filter: (ch<9 and 1<id)\n")
+                    .withPlanContaining("Filter filter: ca.ch<9\n", "filter: 1<id\n")
                     .withPlanNotContaining("Outer Join")
                     .returns("id\tbid\n2\t2\n");
             assertQuery(query.formatted("ca.id > 1 AND ca.ch < 9"))
                     .noLeakCheck()
-                    .withPlanContaining("filter: (1<id and ch<9)\n")
+                    .withPlanContaining("Filter filter: ca.ch<9\n", "filter: 1<id\n")
                     .withPlanNotContaining("Outer Join")
                     .returns("id\tbid\n2\t2\n");
             // nothing rejects the NULL-extended row of cb row 3, so the conjunct reads its NULL

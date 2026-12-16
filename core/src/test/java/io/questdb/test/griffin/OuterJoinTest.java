@@ -658,7 +658,14 @@ public class OuterJoinTest extends AbstractCairoTest {
             bindVariableService.setInt(0, Numbers.INT_NULL);
             assertQuery(guarded.formatted("$1")).noLeakCheck().noRandomAccess().expectSize().returns("count\n1\n");
             assertQuery(guarded.formatted("999")).noLeakCheck().noRandomAccess().expectSize().returns("count\n1\n");
+            // a.s > 100 may fail on a row of a that the RIGHT JOIN drops, so it filters the joined rows, after the
+            // guard filtered a, while an INNER JOIN filters a in the written order and reads 'bad'
             assertQuery("SELECT count(*) FROM ga a RIGHT JOIN gb b ON a.id = b.id WHERE a.s > 100 AND (a.s ~ '^[0-9]+$' OR a.id = 999)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n1\n");
+            assertQuery("SELECT count(*) FROM ga a JOIN gb b ON a.id = b.id WHERE a.s > 100 AND (a.s ~ '^[0-9]+$' OR a.id = 999)")
                     .noLeakCheck()
                     .failsWith("inconvertible value: `bad`");
         });
