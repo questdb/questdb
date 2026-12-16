@@ -166,6 +166,8 @@ public class FilterCursorClosedDeflationTest extends AbstractCairoTest {
                     ownerEq,
                     new IntHashSet(),
                     workerFilters,
+                    null,
+                    null,
                     new IntList(),
                     false
             );
@@ -203,6 +205,8 @@ public class FilterCursorClosedDeflationTest extends AbstractCairoTest {
                     owner,
                     new IntHashSet(),
                     workers,
+                    null,
+                    null,
                     new IntList(),
                     false
             );
@@ -279,6 +283,8 @@ public class FilterCursorClosedDeflationTest extends AbstractCairoTest {
                             owner,
                             new IntHashSet(),
                             workers,
+                            null,
+                            null,
                             null,
                             null,
                             bindVarMemory,

@@ -25,10 +25,14 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.TextPlanSink;
+import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
 import io.questdb.jit.JitUtil;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Before;
@@ -36,7 +40,7 @@ import org.junit.Test;
 
 /**
  * A filter whose conjuncts the JIT compiles only in part runs the JIT on those conjuncts and the Java filter on the
- * rows they keep, see {@link io.questdb.jit.CompiledFilter#isPartial}. The expected rows come from plain Java over the
+ * rows they keep with the conjuncts the JIT declined, see {@link io.questdb.jit.CompiledFilter#isPartial}. The expected rows come from plain Java over the
  * rows the tests insert: row {@code x} has {@code v = x % 10}, {@code s = 'a' || x % 3} and {@code sym = 's' || x % 4}.
  */
 public class PartialJitFilterTest extends AbstractCairoTest {
@@ -225,6 +229,75 @@ public class PartialJitFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIrTooLargeForConjunctsTheJitAcceptsAlone() throws Exception {
+        // id + i <> 0 takes 6 IR instructions of 24 bytes, so 500 of them overflow the IR memory of the JIT, 64 KiB by
+        // default, which each fits on its own: no conjunct is left to the Java filter, and the whole filter runs in
+        // Java, as when the JIT declines it.
+        assertMemoryLeak(() -> {
+            createTable();
+            final StringBuilder filter = new StringBuilder("v = 3");
+            for (int i = 1; i <= 500; i++) {
+                filter.append(" AND id + ").append(i).append(" <> 0");
+            }
+            final StringBuilder expected = new StringBuilder("id\n");
+            for (int x = 1; x <= ROW_COUNT; x++) {
+                if (x % 10 == 3) {
+                    expected.append(x).append('\n');
+                }
+            }
+            assertQuery("SELECT id FROM pj WHERE " + filter)
+                    .noLeakCheck()
+                    .withPlanContaining("Async Filter")
+                    .returns(expected.toString());
+            assertQuery("SELECT id FROM pj WHERE v = 3 AND id + 500 <> 0")
+                    .noLeakCheck()
+                    .withPlanContaining("Async JIT Filter")
+                    .returns(expected.toString());
+        });
+    }
+
+    @Test
+    public void testJavaFilterReadsOnlyTheConjunctsTheJitDeclines() throws Exception {
+        // The Java filter re-checks the rows the compiled filter keeps with the conjuncts the JIT declined, in their
+        // written order, and leaves out the ones it compiled. Each worker evaluates its own clone of a residual filter
+        // that is not thread-safe.
+        assertMemoryLeak(() -> {
+            createTable();
+            // the plan of a filter alone names column i of pj [column i]: s is column 2 and sym column 3
+            final String[][] filters = {
+                    {FILTER, "concat([[column 2],'x'])='a1x'"},
+                    {"concat(s, 'x') = 'a1x' AND v = 3", "concat([[column 2],'x'])='a1x'"},
+                    {"v = 3 AND concat(s, 'x') = 'a1x' AND id > 0 AND concat(sym, 'y') != 'zy'", "(concat([[column 2],'x'])='a1x' and concat([[column 3],'y'])!='zy')"},
+                    {"s ~ '1$' AND v = 3", "[column 2] ~ 1$"}
+            };
+            final String expected = expectedIds(3, 1);
+            for (String[] filter : filters) {
+                try (RecordCursorFactory factory = select("SELECT * FROM pj WHERE " + filter[0])) {
+                    final AsyncJitFilteredRecordCursorFactory.AsyncJitFilterAtom atom = jitFilterAtom(factory);
+                    Assert.assertTrue(filter[0], atom.getCompiledFilter().isPartial());
+                    final Function residual = atom.getResidualFilter(-1);
+                    final TextPlanSink sink = new TextPlanSink();
+                    sink.val(residual);
+                    TestUtils.assertEquals(filter[1], sink.getSink());
+                    if (!residual.isThreadSafe()) {
+                        Assert.assertNotSame(filter[0], residual, atom.getResidualFilter(0));
+                    }
+                }
+                assertQuery("SELECT id FROM pj WHERE " + filter[0])
+                        .noLeakCheck()
+                        .withPlanContaining("Async JIT Filter")
+                        .returns(expected);
+            }
+            // a filter the JIT compiles whole has no residual filter
+            try (RecordCursorFactory factory = select("SELECT * FROM pj WHERE v = 3 AND id > 0")) {
+                final AsyncJitFilteredRecordCursorFactory.AsyncJitFilterAtom atom = jitFilterAtom(factory);
+                Assert.assertFalse(atom.getCompiledFilter().isPartial());
+                Assert.assertNull(atom.getResidualFilter(-1));
+            }
+        });
+    }
+
+    @Test
     public void testOuterJoinKeepsJitOfPreservedSide() throws Exception {
         // WHERE reduces the FULL JOIN to a LEFT JOIN and pushes both conjuncts into the scan of l, whose JIT filter
         // keeps v = 3, as it would without the conjunct the JIT cannot compile.
@@ -267,5 +340,14 @@ public class PartialJitFilterTest extends AbstractCairoTest {
 
     private static boolean isKept(int x) {
         return x % 10 == 3 && x % 3 == 1;
+    }
+
+    private static AsyncJitFilteredRecordCursorFactory.AsyncJitFilterAtom jitFilterAtom(RecordCursorFactory factory) {
+        RecordCursorFactory f = factory;
+        while (!(f instanceof AsyncJitFilteredRecordCursorFactory jit)) {
+            Assert.assertNotNull(factory.toString(), f);
+            f = f.getBaseFactory();
+        }
+        return jit.getAtom();
     }
 }

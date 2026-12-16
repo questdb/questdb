@@ -83,6 +83,8 @@ public class AsyncFilterAtom extends AsyncFilter implements StatefulAtom, PerWor
             @NotNull Function filter,
             @NotNull IntHashSet filterUsedColumnIndexes,
             @Nullable ObjList<Function> perWorkerFilters,
+            @Nullable Function residualFilter,
+            @Nullable ObjList<Function> perWorkerResidualFilters,
             @NotNull IntList columnTypes,
             boolean preTouchEnabled
     ) {
@@ -93,8 +95,12 @@ public class AsyncFilterAtom extends AsyncFilter implements StatefulAtom, PerWor
                 filter,
                 filterUsedColumnIndexes,
                 perWorkerFilters,
+                residualFilter,
+                perWorkerResidualFilters,
                 perWorkerFilters != null ? perWorkerFilters.size() : 0
         );
+        // the residual filter reads a subset of the conjuncts of the filter, so it is thread-safe when the filter is
+        assert perWorkerResidualFilters == null || perWorkerFilters != null;
         try {
             perWorkerLocks = perWorkerFilters != null
                     ? new PerWorkerLocks(configuration, perWorkerFilters.size())

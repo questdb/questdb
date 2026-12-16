@@ -191,7 +191,7 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractAsyncFilteredRe
                         frameRowCount
                 ));
                 if (compiledFilter.isPartial()) {
-                    AsyncFilterUtils.applyResidualFilter(atom.getFilter(filterId), rows, record);
+                    AsyncFilterUtils.applyResidualFilter(atom.getResidualFilter(filterId), rows, record);
                 }
                 if (task.isCountOnly()) {
                     task.setFilteredRowCount(rows.size());
@@ -233,6 +233,8 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractAsyncFilteredRe
                 filterResources.takeFilter(),
                 filterResources.getFilterUsedColumnIndexes(),
                 filterResources.takePerWorkerFilters(),
+                filterResources.takeResidualFilter(),
+                filterResources.takePerWorkerResidualFilters(),
                 filterResources.takeCompiledFilter(),
                 filterResources.takeCompiledCountOnlyFilter(),
                 bindVarMemory,
@@ -266,6 +268,8 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractAsyncFilteredRe
                 Function filter,
                 IntHashSet filterUsedColumnIndexes,
                 ObjList<Function> perWorkerFilters,
+                Function residualFilter,
+                ObjList<Function> perWorkerResidualFilters,
                 CompiledFilter compiledFilter,
                 CompiledCountOnlyFilter compiledCountOnlyFilter,
                 MemoryCARW bindVarMemory,
@@ -282,6 +286,8 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractAsyncFilteredRe
                     filter,
                     filterUsedColumnIndexes,
                     perWorkerFilters,
+                    residualFilter,
+                    perWorkerResidualFilters,
                     columnTypes,
                     enablePreTouch
             );

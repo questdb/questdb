@@ -169,6 +169,8 @@ public class AsyncFilteredRecordCursorFactory extends AbstractAsyncFilteredRecor
                 filterResources.takeFilter(),
                 filterResources.getFilterUsedColumnIndexes(),
                 filterResources.takePerWorkerFilters(),
+                null,
+                null,
                 columnTypes,
                 enablePreTouch
         );
