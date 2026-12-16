@@ -92,14 +92,6 @@ import org.junit.Assert;
 import org.junit.Test;
 
 public class PlanVerifierTest extends AbstractCairoTest {
-    private void assertMatchFilterScopeContradicts(String query, MatchFilterScope planned, MatchFilterScope contradicting) throws Exception {
-        assertAlgorithmContradicts(query, JoinPlan.class, join -> {
-            final JoinInput step = join.getOrderedInputs().getLast();
-            Assert.assertEquals(query, planned, step.getMatchFilterScope());
-            step.setMatchFilterScope(contradicting);
-        }, PlanVerifier.JOIN_MATCH_FILTER_SCOPE);
-    }
-
     private static final String BINDING = "SqlBinder.bind";
     private static final String LATERAL_OVER_GROUP_BY = "SELECT t.k, l.v FROM (SELECT k, count() n FROM x GROUP BY k) t CROSS JOIN LATERAL (SELECT c + t.k v FROM y LIMIT 1) l";
     private static final String LATERAL_OVER_SCAN = "SELECT t.k, l.v FROM (SELECT k, a FROM x) t CROSS JOIN LATERAL (SELECT c + t.a v FROM y LIMIT 1) l";
@@ -1510,6 +1502,15 @@ public class PlanVerifierTest extends AbstractCairoTest {
                     MatchFilterScope.PER_PAIR, MatchFilterScope.PER_MASTER_ROW);
             assertMatchFilterScopeContradicts("SELECT a.id, b.id FROM mf_a a RIGHT JOIN mf_b b ON a.id = b.id AND b.x > rnd_int()",
                     MatchFilterScope.PER_PAIR, MatchFilterScope.PER_SLAVE_ROW);
+            // Only a hash step looks up the rows of a key, and only an outer step NULL-extends the rows its residual fails.
+            assertMatchFilterScopeContradicts("SELECT a.id, b.id FROM mf_a a RIGHT JOIN mf_b b ON a.w > 0 AND b.x > 0",
+                    MatchFilterScope.PER_PAIR, MatchFilterScope.PER_SLAVE_ROW);
+            assertMatchFilterScopeContradicts("SELECT a.id, b.id FROM mf_a a JOIN mf_b b ON a.id = b.id AND a.w > b.x",
+                    MatchFilterScope.PER_PAIR, MatchFilterScope.PER_MASTER_ROW);
+            // A full-fat step hashes copies of the rows of a slave without random access, which keep one value of an unstable
+            // projection.
+            assertMatchFilterScopeContradicts("SELECT a.id, b.id, b.st FROM mf_a a RIGHT JOIN (SELECT id, x, systimestamp() st FROM mf_b UNION ALL SELECT id, x, systimestamp() FROM mf_b) b ON a.id = b.id AND b.x > 0",
+                    MatchFilterScope.PER_SLAVE_ROW, MatchFilterScope.PER_PAIR);
             // A light step reads a hashed row again by its row id, which computes an unstable projection again; column
             // pruning drops one the query does not read.
             assertMatchFilterScopeContradicts("SELECT a.id, b.id, b.st FROM mf_a a RIGHT JOIN (SELECT id, x, systimestamp() st FROM mf_b) b ON a.id = b.id AND b.x > 0",
@@ -3348,6 +3349,14 @@ public class PlanVerifierTest extends AbstractCairoTest {
             change.apply(node);
             failure.assertFails(plan, invariant, type.getSimpleName());
         }
+    }
+
+    private void assertMatchFilterScopeContradicts(String query, MatchFilterScope planned, MatchFilterScope contradicting) throws Exception {
+        assertAlgorithmContradicts(query, JoinPlan.class, join -> {
+            final JoinInput step = join.getOrderedInputs().getLast();
+            Assert.assertEquals(query, planned, step.getMatchFilterScope());
+            step.setMatchFilterScope(contradicting);
+        }, PlanVerifier.JOIN_MATCH_FILTER_SCOPE);
     }
 
     private void assertKeyTranslations(String sql, String translations, String expected) throws Exception {

@@ -1386,14 +1386,11 @@ public final class PlanToFactoryRules {
 
     /**
      * Whether the master of the light RIGHT or FULL join step at {@code position}, the first {@code position} ordered
-     * inputs, yields the same values each time the join reads a row of it again by its row id, see
-     * {@link #isReReadStable}: a copy of the master holds the values it read once.
+     * inputs, yields the same values each time the join reads a row of it again by its row id: each of those inputs
+     * does, see {@link #isReReadStable}. A hash step takes no copy of its master, see {@link JoinInput#getMasterCopy()}.
      */
     private static boolean isMasterReReadStable(JoinPlan join, int position) {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
-        if (ordered.getQuick(position).getMasterCopy() != null) {
-            return true;
-        }
         for (int i = 0; i < position; i++) {
             if (!isReReadStable(ordered.getQuick(i).getInput())) {
                 return false;
