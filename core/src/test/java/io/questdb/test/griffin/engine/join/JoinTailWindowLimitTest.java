@@ -45,6 +45,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.TextPlanSink;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.table.AbstractAsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
@@ -66,6 +67,7 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.griffin.fuzz.FuzzConfig;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
+import io.questdb.test.tools.TripAtCheckCircuitBreaker;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -405,6 +407,52 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                 assertBindSingle(factory, -1, "id\tk\n8\t12\n", true);
             }
             bindVariableService.clear();
+        });
+    }
+
+    @Test
+    public void testCancellationAtEachCheckWhileReadingOlderFrames() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 5);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 5);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 5);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 1);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x::INT id, x::INT k, x::INT v,"
+                    + " timestamp_sequence(0, 10_000_000_000L) ts FROM long_sequence(100)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE w AS (SELECT 3::INT k FROM long_sequence(1))");
+            // only the oldest frame joins, so the LIMIT reads every older frame of the filter
+            final String sql = "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.v > 0 LIMIT -1";
+            final StringSink rowSink = new StringSink();
+            final TripAtCheckCircuitBreaker breaker = new TripAtCheckCircuitBreaker(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, Long.MAX_VALUE);
+            try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)) {
+                ctx.with(sqlExecutionContext.getSecurityContext(), bindVariableService, null, -1, breaker);
+                try (RecordCursorFactory factory = engine.select(sql, ctx)) {
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        CursorPrinter.println(cursor, factory.getMetadata(), rowSink, false, false);
+                    }
+                    TestUtils.assertEquals("3\t3\n", rowSink);
+                    final long checkCount = breaker.getCheckCount();
+                    Assert.assertTrue("checks: " + checkCount, checkCount > 20);
+                    for (long tripAt = 1; tripAt <= checkCount; tripAt++) {
+                        breaker.arm(tripAt);
+                        rowSink.clear();
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            CursorPrinter.println(cursor, factory.getMetadata(), rowSink, false, false);
+                            Assert.fail("the query returned [" + rowSink + "] when cancelled at check " + tripAt);
+                        } catch (CairoException e) {
+                            Assert.assertTrue("check " + tripAt + ": " + e.getFlyweightMessage(), e.isInterruption());
+                            Assert.assertEquals("check " + tripAt, SqlExecutionCircuitBreaker.STATE_CANCELLED, e.getInterruptionReason());
+                        }
+                        Assert.assertEquals(0, engine.getBusyReaderCount());
+                    }
+                    breaker.arm(Long.MAX_VALUE);
+                    rowSink.clear();
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        CursorPrinter.println(cursor, factory.getMetadata(), rowSink, false, false);
+                    }
+                    TestUtils.assertEquals("3\t3\n", rowSink);
+                }
+            }
         });
     }
 
@@ -1151,6 +1199,64 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJoinMasterFiltersEachRowOnce() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 1_000);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1_000);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 100);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 1);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS ("
+                    + "SELECT x::INT id, x::INT k, timestamp_sequence(0, 1_000_000) ts "
+                    + "FROM long_sequence(10_000)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s_oldest AS (SELECT x::INT k FROM long_sequence(3))");
+            execute("CREATE TABLE s_mid AS (SELECT (6_000 + x)::INT k FROM long_sequence(2))");
+            // {slave, LIMIT, expected rows, the oldest master row the LIMIT needs}
+            final Object[][] cases = {
+                    {"s_oldest", 2, "2\t2\n3\t3\n", 2},
+                    {"s_mid", 1, "6002\t6002\n", 6_002},
+            };
+            final StringSink rowSink = new StringSink();
+            try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)) {
+                ctx.with(sqlExecutionContext.getSecurityContext(), bindVariableService);
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    ctx.setJitMode(jitMode);
+                    // a filter the JIT cannot compile, and one whose JIT part leaves the counter to a residual; the
+                    // counter alone filters the joined rows, since it reads no column of the master
+                    for (String filter : new String[]{"(test_latched_counter() OR m.id < 0)", "m.id > 0 AND (test_latched_counter() OR m.id < 0)"}) {
+                        final boolean isJitFilter = jitMode == SqlJitMode.JIT_MODE_ENABLED && JitUtil.isJitSupported() && filter.startsWith("m.id");
+                        for (Object[] c : cases) {
+                            final String sql = "SELECT m.id, s.k FROM m JOIN " + c[0] + " s ON m.k = s.k WHERE " + filter + " LIMIT -" + c[1];
+                            TestLatchedCounterFunctionFactory.reset(null);
+                            try (RecordCursorFactory factory = engine.select(sql, ctx);
+                                 RecordCursor cursor = factory.getCursor(ctx)) {
+                                rowSink.clear();
+                                CursorPrinter.println(cursor, factory.getMetadata(), rowSink, false, false);
+                                TestUtils.assertEquals(sql, (String) c[2], rowSink);
+
+                                final PageFrameSequence<?> anchor = findFrameSequence(
+                                        factory,
+                                        isJitFilter ? AsyncJitFilteredRecordCursorFactory.class : AsyncFilteredRecordCursorFactory.class
+                                );
+                                // the frames ramp up from the last rows, and the LIMIT filters the rows of the frames
+                                // back to the one that holds the oldest row it needs, each of them once
+                                Assert.assertEquals(sql, 100, anchor.getFrameRowCount(0));
+                                final long neededRowCount = 10_000 - (int) c[3] + 1;
+                                long readRowCount = 0;
+                                for (int frame = 0; readRowCount < neededRowCount; frame++) {
+                                    readRowCount += anchor.getFrameRowCount(frame);
+                                }
+                                Assert.assertEquals(sql, readRowCount, TestLatchedCounterFunctionFactory.getCount());
+                            }
+                        }
+                    }
+                }
+            } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
+            }
+        });
+    }
+
+    @Test
     public void testKeylessLeftJoinAfterRightJoin() throws Exception {
         // The planner runs the LEFT join on q after the RIGHT join, which returns the unmatched row of w last, so the
         // rows of the last rows of t are not the last rows of the query. A filter of t leaves an INNER join on w. Row 5
@@ -1226,6 +1332,24 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                 }
             }
             bindVariableService.clear();
+        });
+    }
+
+    @Test
+    public void testLastRowsReadNoFramePastTheOldestRowTheyNeed() throws Exception {
+        assertMemoryLeak(() -> {
+            // hourly partitions of 2_800, 3_600 and 3_600 rows from the end
+            execute("CREATE TABLE m AS ("
+                    + "SELECT x::INT id, x::INT k, timestamp_sequence(0, 1_000_000) ts "
+                    + "FROM long_sequence(10_000)) TIMESTAMP(ts) PARTITION BY HOUR");
+            execute("CREATE TABLE s_newest AS (SELECT 9_951::INT k FROM long_sequence(1))");
+            execute("CREATE TABLE s_mid AS (SELECT 4_001::INT k FROM long_sequence(1))");
+            // the last 50 rows lie in the first frame, which the ramp-up cuts to 100 rows
+            setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 100);
+            assertLastRowsRead("SELECT m.id, s.k FROM m JOIN s_newest s ON m.k = s.k LIMIT -1", "9951\t9951\n", 1, 100);
+            // without the ramp-up, a frame holds a partition, and the row 6_000 rows from the end lies in the second
+            setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 0);
+            assertLastRowsRead("SELECT m.id, s.k FROM m JOIN s_mid s ON m.k = s.k LIMIT -1", "4001\t4001\n", 2, 6_400);
         });
     }
 
@@ -1546,6 +1670,49 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                         Assert.assertEquals(15_000, lastId);
                     }
                     Assert.assertEquals(defaultBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testStatefulFilterStartsAgainOnOlderFrames() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 1_000);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1_000);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 100);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 1);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS ("
+                    + "SELECT x::INT id, x::INT k, timestamp_sequence(0, 1_000_000) ts "
+                    + "FROM long_sequence(10_000)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s AS (SELECT 1::INT k FROM long_sequence(1))");
+            final String sql = "SELECT m.id, s.k FROM (SELECT * FROM m WHERE timestamp_sequence(0, 1) < %d::TIMESTAMP) m "
+                    + "JOIN s ON m.k = s.k LIMIT -1";
+            final StringSink rowSink = new StringSink();
+            try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)) {
+                ctx.with(sqlExecutionContext.getSecurityContext(), bindVariableService);
+                // The last frame alone gives the LIMIT its last row, and the filter then reads the older frames,
+                // newest first, from the first value of its sequence again: the oldest row, which the oldest
+                // frame holds first, takes the value of the rows of the older frames before that one.
+                long oldestRowValue = 0;
+                try (RecordCursorFactory factory = engine.select(String.format(sql, Long.MAX_VALUE), ctx);
+                     RecordCursor cursor = factory.getCursor(ctx)) {
+                    CursorPrinter.println(cursor, factory.getMetadata(), rowSink, false, false);
+                    TestUtils.assertEquals("1\t1\n", rowSink);
+                    final PageFrameSequence<?> anchor = findFrameSequence(factory, AsyncFilteredRecordCursorFactory.class);
+                    final int frameCount = anchor.getFrameCount();
+                    Assert.assertTrue("frames: " + frameCount, frameCount > 2);
+                    for (int frame = 1; frame < frameCount - 1; frame++) {
+                        oldestRowValue += anchor.getFrameRowCount(frame);
+                    }
+                }
+                for (long bound : new long[]{oldestRowValue, oldestRowValue + 1}) {
+                    try (RecordCursorFactory factory = engine.select(String.format(sql, bound), ctx);
+                         RecordCursor cursor = factory.getCursor(ctx)) {
+                        rowSink.clear();
+                        CursorPrinter.println(cursor, factory.getMetadata(), rowSink, false, false);
+                        TestUtils.assertEquals("bound " + bound, bound > oldestRowValue ? "1\t1\n" : "", rowSink);
+                    }
                 }
             }
         });
@@ -2203,6 +2370,18 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                 pool.halt();
             }
         });
+    }
+
+    private static void assertLastRowsRead(String sql, String expectedRows, int expectedFrameCount, long expectedRowCount) throws SqlException {
+        try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext);
+             RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            final StringSink rowSink = new StringSink();
+            CursorPrinter.println(cursor, factory.getMetadata(), rowSink, false, false);
+            TestUtils.assertEquals(sql, expectedRows, rowSink);
+            final LastRowsRecordCursorFactory lastRows = findLastRows(factory);
+            Assert.assertEquals(sql, expectedFrameCount, lastRows.getFrameCount());
+            Assert.assertEquals(sql, expectedRowCount, lastRows.getReadRowCount());
+        }
     }
 
     private static PageFrameSequence<?> findFrameSequence(RecordCursorFactory root, Class<? extends AbstractAsyncFilteredRecordCursorFactory<?>> filterClass) {

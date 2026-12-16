@@ -109,7 +109,13 @@ public abstract class AbstractAsyncFilteredRecordCursorFactory<T extends AsyncFi
             // Frames without column data, as a covering index emits, are all listed before the first one is read.
             final int rampStartRowCount = base.producesMaterializedPageFrames() ? configuration.getSqlPageFrameRampStartRows() : 0;
             cursor = new AsyncFilteredRecordCursor(configuration, base.getScanDirection(), workerCount, rampStartRowCount);
-            negativeLimitCursor = new AsyncFilteredNegativeLimitRecordCursor(configuration, base.getScanDirection(), workerCount);
+            negativeLimitCursor = new AsyncFilteredNegativeLimitRecordCursor(
+                    configuration,
+                    base.getScanDirection(),
+                    workerCount,
+                    limitLoFunction instanceof MasterSuffixLimitFunction,
+                    rampStartRowCount
+            );
             final int columnCount = base.getMetadata().getColumnCount();
             final IntList columnTypes = new IntList(columnCount);
             for (int i = 0; i < columnCount; i++) {

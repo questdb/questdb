@@ -1980,8 +1980,11 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                     }
                 }
 
-                final String earlySql = "SELECT m.i, s.k FROM (SELECT * FROM m WHERE timestamp_sequence(0, 1) < 5_000::TIMESTAMP) m JOIN s_early s ON m.i = s.k LIMIT -1";
-                final String lateSql = "SELECT m.i, s.k FROM (SELECT * FROM m WHERE timestamp_sequence(0, 1) < 5_000::TIMESTAMP) m JOIN s_late s ON m.i = s.k LIMIT -1";
+                // From each restart, a filter instance counts at most the 10_000 rows of m, whatever share of the frames
+                // its worker filters, so its sequence stays below 10_000 and both rows pass. JoinTailWindowLimitTest
+                // pins where the sequence restarts.
+                final String earlySql = "SELECT m.i, s.k FROM (SELECT * FROM m WHERE timestamp_sequence(0, 1) < 10_000::TIMESTAMP) m JOIN s_early s ON m.i = s.k LIMIT -1";
+                final String lateSql = "SELECT m.i, s.k FROM (SELECT * FROM m WHERE timestamp_sequence(0, 1) < 10_000::TIMESTAMP) m JOIN s_late s ON m.i = s.k LIMIT -1";
                 assertQuery(earlySql)
                         .noLeakCheck()
                         .withCompiler(compiler)

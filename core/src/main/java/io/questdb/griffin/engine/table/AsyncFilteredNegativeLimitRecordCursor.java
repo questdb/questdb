@@ -74,31 +74,40 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
     private static final Log LOG = LogFactory.getLog(AsyncFilteredNegativeLimitRecordCursor.class);
     // Each read of older rows covers this many times the rows read before it, so the join over the
     // master rows rewinds a logarithmic number of times.
-    private static final long ROW_COUNT_GROWTH = 4;
+    private static final long ROW_COUNT_GROWTH = 2;
     private final AdaptiveDispatchLimit dispatchLimit;
     // Used for random access: we may have to deserialize Parquet page frame.
     private final PageFrameMemoryPool frameMemoryPool;
     private final boolean hasDescendingOrder;
+    // The cursor returns the master rows of a join under a negative LIMIT, which may read older rows.
+    private final boolean isJoinMaster;
+    // The rows of the first frame a join's master reads; 0 gives every frame the regular size.
+    // The step between the rows of an older frame the cursor returns, in scan order.
+    private final long olderFrameRowStep;
+    private final int rampStartRowCount;
     private final PageFrameMemoryRecord record;
+    // The buffered rows start at bufferLo; the ones before rowLo are older than the rows the cursor returns.
+    private long bufferLo;
     private AsyncFilterFanOut fanOut;
     private int frameIndex;
     private int frameLimit;
     private PageFrameSequence<?> frameSequence;
+    // Rows older than the buffered ones may pass the filter.
     private boolean hasOlderRows;
     private boolean isOpen;
-    // The range of older frames the cursor returns from its next toTop(), from the oldest frame on; none when the
-    // count is 0. The rows of the range's last frame end at olderLastFrameRowLimit.
-    private int olderFirstFrameIndex;
-    // The task of the older frame whose rows the cursor returns.
+    // The sequence dispatches the frames older than the buffered rows, newest first, for the LIMIT to read one by one.
+    private boolean isStreamingOlderFrames;
+    // The task of the older frame whose rows the cursor returns; it stays held until the LIMIT reads older rows.
     private long olderFrameCursor = -1;
-    private int olderFrameCount;
-    private int olderFrameIndex;
-    private long olderFrameRowHi;
-    private long olderFrameRowIndex;
-    private long olderFrameRowLo;
+    // The older frame the cursor returns from its next toTop(), whose rows end at olderFrameRowLimit; -1 while the
+    // cursor returns buffered rows.
+    private int olderFrameIndex = -1;
+    // The rows of the older frame the cursor returns, in scan order: the index of the next one in olderFrameRows, and
+    // the index past the last one.
+    private long olderFrameRowEnd;
+    private long olderFrameRowLimit;
+    private long olderFrameRowPos;
     private DirectLongList olderFrameRows;
-    private int olderFramesLeft;
-    private long olderLastFrameRowLimit;
     private PageFrameMemoryRecord recordB;
     // The rows read so far that count toward the limit: the buffered rows, or the rows they return above the scan.
     private long rowCount;
@@ -118,7 +127,21 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
     private int unreadFrameIndex;
     private long unreadRowLimit;
 
-    public AsyncFilteredNegativeLimitRecordCursor(@NotNull CairoConfiguration configuration, int scanDirection, int workerCount) {
+    /**
+     * {@code isJoinMaster}: the cursor returns the master rows of a join under a negative LIMIT, which may read older
+     * rows through {@link #readOlderRows()}. The cursor then buffers every row that passes the filter in the frames it
+     * reads, up to the buffer's capacity, rather than only the rows of the limit, so that the older rows the buffer holds
+     * need no new read of their frames, and its frames ramp up from {@code rampStartRowCount} rows to their regular
+     * size, see {@link PageFrameSequence#rampUpFrameSizes(int)}, so that the join reads about as many of the last rows
+     * as it needs. A {@code rampStartRowCount} of 0 gives every frame the regular size.
+     */
+    public AsyncFilteredNegativeLimitRecordCursor(
+            @NotNull CairoConfiguration configuration,
+            int scanDirection,
+            int workerCount,
+            boolean isJoinMaster,
+            int rampStartRowCount
+    ) {
         // close() only frees these once isOpen (set in of()), so a ctor failure must free the
         // already-allocated natives here; build them into locals so the catch can release them.
         PageFrameMemoryRecord record = null;
@@ -133,6 +156,9 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
         }
         this.record = record;
         this.hasDescendingOrder = scanDirection == RecordCursorFactory.SCAN_DIRECTION_BACKWARD;
+        this.olderFrameRowStep = hasDescendingOrder ? -1 : 1;
+        this.isJoinMaster = isJoinMaster;
+        this.rampStartRowCount = isJoinMaster ? rampStartRowCount : 0;
         this.frameMemoryPool = frameMemoryPool;
         this.dispatchLimit = new AdaptiveDispatchLimit(configuration.getSqlParallelFilterDispatchLimit(), workerCount);
     }
@@ -196,6 +222,9 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
 
     @Override
     public boolean hasNext() {
+        if (olderFrameRowPos != olderFrameRowEnd) {
+            return returnOlderFrameRow();
+        }
         // check for the first hasNext call
         if (frameIndex == -1) {
             fetchAllFrames();
@@ -213,7 +242,7 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
 
     @Override
     public boolean hasOlderRows() {
-        return hasOlderRows;
+        return rowLo > bufferLo || hasOlderRows;
     }
 
     @Override
@@ -243,24 +272,38 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
 
     /**
      * Sets the rows the cursor returns from its next {@link #toTop()} to the rows that pass the filter before the ones
-     * it returned: while the buffer holds them, {@link #ROW_COUNT_GROWTH} times as many of the last rows, which the
-     * filter reads again, and then a range of older frames with {@link #ROW_COUNT_GROWTH} - 1 times as many rows as the
-     * frames read before it, which the frame sequence reads forward. Returns false, changing nothing, when no older row
-     * may pass the filter.
+     * it returned: while the buffer can hold them, {@link #ROW_COUNT_GROWTH} times as many of the last rows, and then
+     * the next older frame. The last rows come from the buffer, which holds every row that passes the filter in the
+     * frames read so far, up to its capacity; under an {@link AsyncFilterFanOut}, which buffers only the rows of the
+     * limit, the filter reads them again. The first read of an older frame has the sequence dispatch every older
+     * frame, newest first, so that the workers filter the next frames while the join reads one; the frames ramp up
+     * to their regular size, see {@link PageFrameSequence#rampUpFrameSizes(int)}, and the dispatch limit grows while
+     * the LIMIT reads on, see {@link AdaptiveDispatchLimit}. Returns false, changing nothing, when no older row may
+     * pass the filter.
      */
     @Override
     public boolean readOlderRows() {
         assert isRead() : "the LIMIT reads older rows after the join read the last ones";
-        if (!hasOlderRows) {
+        if (!hasOlderRows()) {
             return false;
         }
-        if (olderFrameCount == 0) {
-            if (rowLo < rowHi) {
+        if (olderFrameIndex == -1) {
+            final long capacity = rows.getCapacity();
+            if (rowLo > bufferLo) {
+                rowLimit = Math.min(rowLimit * ROW_COUNT_GROWTH, capacity);
+                rowHi = rowLo;
+                rowLo = Math.max(bufferLo, capacity - rowLimit);
+                return true;
+            }
+            if (fanOut == null && bufferLo > 0) {
+                // The buffer holds every row that passes the filter in the frames read so far, and the join read them.
+                unreadFrameIndex = frameIndex;
+                unreadRowLimit = hasDescendingOrder ? frameRowCount(frameIndex) - 1 : 0;
+            } else if (rowLo < rowHi) {
                 unreadFrameIndex = Rows.toPartitionIndex(rows.get(rowLo));
                 unreadRowLimit = Rows.toLocalRowID(rows.get(rowLo));
             }
-            final long capacity = rows.getCapacity();
-            if (rowLimit < capacity) {
+            if (fanOut != null && rowLimit < capacity) {
                 readLastRows(Math.min(rowLimit * ROW_COUNT_GROWTH, capacity));
                 rowHi = rowLo;
                 while (rowHi < capacity && isUnread(rows.get(rowHi))) {
@@ -270,33 +313,32 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
             }
             rowLo = capacity;
             rowHi = capacity;
+            bufferLo = capacity;
         }
-        int lastFrameIndex = unreadFrameIndex;
-        long lastFrameRowLimit = unreadRowLimit;
-        if (unreadRowCount(lastFrameIndex, lastFrameRowLimit) == 0) {
-            if (lastFrameIndex == frameLimit) {
+        int olderFrame = unreadFrameIndex;
+        long olderRowLimit = unreadRowLimit;
+        if (unreadRowCount(olderFrame, olderRowLimit) == 0) {
+            if (olderFrame == frameLimit) {
                 hasOlderRows = false;
                 return false;
             }
-            lastFrameIndex++;
-            lastFrameRowLimit = untouchedRowLimit(lastFrameIndex);
+            olderFrame++;
+            olderRowLimit = untouchedRowLimit(olderFrame);
         }
-        long rangeRowCount = unreadRowCount(lastFrameIndex, lastFrameRowLimit);
-        long readRowCount = frameRowCount(lastFrameIndex) - rangeRowCount;
-        for (int i = 0; i < lastFrameIndex; i++) {
-            readRowCount += frameRowCount(i);
+        // the join read the frame before this one
+        collectOlderFrame(false);
+        if (!isStreamingOlderFrames) {
+            frameSequence.toTop(olderFrame, frameLimit);
+            ((AsyncFilterAtom) frameSequence.getAtom()).toTop();
+            dispatchLimit.of(Long.MAX_VALUE);
+            dispatchLimit.expectLimitedRead();
+            isStreamingOlderFrames = true;
         }
-        final long targetRowCount = (ROW_COUNT_GROWTH - 1) * Math.max(readRowCount, 1);
-        int firstFrameIndex = lastFrameIndex;
-        while (rangeRowCount < targetRowCount && firstFrameIndex < frameLimit) {
-            rangeRowCount += frameRowCount(++firstFrameIndex);
-        }
-        olderFirstFrameIndex = firstFrameIndex;
-        olderFrameCount = firstFrameIndex - lastFrameIndex + 1;
-        olderLastFrameRowLimit = lastFrameRowLimit;
-        hasOlderRows = firstFrameIndex < frameLimit;
+        olderFrameIndex = olderFrame;
+        olderFrameRowLimit = olderRowLimit;
+        hasOlderRows = olderFrame < frameLimit;
         if (hasOlderRows) {
-            unreadFrameIndex = firstFrameIndex + 1;
+            unreadFrameIndex = olderFrame + 1;
             unreadRowLimit = untouchedRowLimit(unreadFrameIndex);
         }
         return true;
@@ -308,13 +350,18 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
         final long rowIdCount = rowIds.size();
         assert rowIdCount <= capacity;
         collectOlderFrame(false);
-        olderFrameCount = 0;
-        olderFramesLeft = 0;
+        if (isStreamingOlderFrames) {
+            // the frames the workers filter ahead hold no row the LIMIT keeps
+            cancelTasks();
+            isStreamingOlderFrames = false;
+        }
+        olderFrameIndex = -1;
         hasOlderRows = false;
         for (long i = 0; i < rowIdCount; i++) {
             rows.set(capacity - 1 - i, rowIds.get(i));
         }
         rowLo = capacity - rowIdCount;
+        bufferLo = rowLo;
         rowHi = capacity;
         rowIndex = rowLo;
     }
@@ -338,7 +385,7 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
 
     @Override
     public long size() {
-        if (frameIndex == -1 || olderFrameCount > 0) {
+        if (frameIndex == -1 || olderFrameIndex > -1) {
             return -1;
         }
         return rowHi - rowLo;
@@ -346,13 +393,10 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
 
     @Override
     public void toTop() {
+        // The LIMIT rewinds the join only after readOlderRows() or readRows() released the older frame, so the
+        // rewind leaves the frame to the next hasNext() to take.
+        assert olderFrameCursor == -1 : "the join rewinds its master while the master holds an older frame";
         rowIndex = rowLo;
-        if (olderFrameCount > 0) {
-            collectOlderFrame(false);
-            frameSequence.toTop(olderFirstFrameIndex, olderFirstFrameIndex - olderFrameCount + 1);
-            ((AsyncFilterAtom) frameSequence.getAtom()).toTop();
-            olderFramesLeft = olderFrameCount;
-        }
     }
 
     /**
@@ -422,25 +466,27 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
         if (olderFrameCursor > -1) {
             frameSequence.collect(olderFrameCursor, forceCollect);
             olderFrameCursor = -1;
-            olderFrameRowIndex = olderFrameRowHi - olderFrameRowLo;
+            olderFrameRowPos = olderFrameRowEnd;
             // The record reads the page frame memory of the task, which is no longer ours.
             record.clear();
         }
     }
 
     /**
-     * Buffers the last filtered rows of the frame, up to the limit, and returns how many rows the filter kept.
+     * Buffers the last filtered rows of the frame, up to the limit, or for a join's master up to the buffer's
+     * capacity, and returns how many rows the filter kept.
      */
     private long collectRows(DirectLongList frameRows) {
         final long frameRowCount = frameRows.size();
         if (frameRowCount > 0) {
             final long frameStartRowCount = rowCount;
+            final long bufferRowLimit = isJoinMaster ? rows.getCapacity() : rowLimit;
             if (hasDescendingOrder) {
-                for (long i = 0; i < frameRowCount && rowCount < rowLimit; i++, rowCount++) {
+                for (long i = 0; i < frameRowCount && rowCount < bufferRowLimit; i++, rowCount++) {
                     rows.set(--rowIndex, Rows.toRowID(frameIndex, frameRows.get(i)));
                 }
             } else {
-                for (long i = frameRowCount - 1; i > -1 && rowCount < rowLimit; i--, rowCount++) {
+                for (long i = frameRowCount - 1; i > -1 && rowCount < bufferRowLimit; i--, rowCount++) {
                     rows.set(--rowIndex, Rows.toRowID(frameIndex, frameRows.get(i)));
                 }
             }
@@ -475,6 +521,9 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
 
     private void fetchAllFrames() {
         if (frameLimit == -1) {
+            if (rampStartRowCount > 0 && fanOut == null) {
+                frameSequence.rampUpFrameSizes(rampStartRowCount);
+            }
             frameSequence.prepareForDispatch();
             frameLimit = frameSequence.getFrameCount() - 1;
         }
@@ -530,7 +579,9 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
         if (fanOut != null) {
             fanOut.clear();
         }
-        rowLo = rowIndex;
+        bufferLo = rowIndex;
+        rowLo = fanOut != null ? rowIndex : Math.max(rowIndex, rows.getCapacity() - rowLimit);
+        rowIndex = rowLo;
         rowHi = rows.getCapacity();
     }
 
@@ -551,44 +602,51 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
     }
 
     /**
-     * Takes the task of the next frame of the range of older frames; of the range's last frame, it keeps the rows
-     * before the ones the cursor returned. Returns false at the end of the range.
+     * Takes the task of the older frame the cursor returns, the next one the sequence dispatches, and keeps its rows
+     * before the ones the cursor returned. Returns false once the cursor took it: the task stays held until the LIMIT
+     * reads older rows or the rows it keeps.
      */
     private boolean nextOlderFrame() {
-        collectOlderFrame(false);
-        boolean isStopped = false;
+        if (olderFrameIndex == -1 || olderFrameCursor > -1) {
+            return false;
+        }
         try {
-            while (olderFramesLeft > 0) {
-                final long cursor = frameSequence.next();
+            while (true) {
+                final long cursor = frameSequence.next(
+                        dispatchLimit.get(
+                                frameSequence.getTaskCount(),
+                                frameSequence.getUpcomingAverageFrameRowCount(dispatchLimit.getInitialLimit())
+                        ),
+                        false
+                );
                 if (cursor > -1) {
                     olderFrameCursor = cursor;
-                    olderFramesLeft--;
                     final PageFrameReduceTask task = frameSequence.getTask(cursor);
                     if (task.hasError()) {
                         throw task.buildError();
                     }
                     if (frameSequence.isActive()) {
-                        olderFrameIndex = task.getFrameIndex();
+                        assert task.getFrameIndex() == olderFrameIndex : "the sequence dispatches the older frames newest first";
                         olderFrameRows = task.getFilteredRows();
-                        olderFrameRowLo = 0;
-                        olderFrameRowHi = olderFrameRows.size();
-                        if (olderFramesLeft == 0) {
-                            if (hasDescendingOrder) {
-                                olderFrameRowLo = lowerBound(olderFrameRows, olderLastFrameRowLimit + 1);
-                            } else {
-                                olderFrameRowHi = lowerBound(olderFrameRows, olderLastFrameRowLimit);
-                            }
+                        dispatchLimit.onFrameCollected(olderFrameRows.size(), frameRowCount(olderFrameIndex));
+                        if (hasDescendingOrder) {
+                            olderFrameRowPos = olderFrameRows.size() - 1;
+                            olderFrameRowEnd = lowerBound(olderFrameRows, olderFrameRowLimit + 1) - 1;
+                        } else {
+                            olderFrameRowPos = 0;
+                            olderFrameRowEnd = lowerBound(olderFrameRows, olderFrameRowLimit);
                         }
-                        olderFrameRowIndex = 0;
                         record.init(task.getFrameMemory());
                         return true;
                     }
                     // A stopped sequence filters no rows; a later task may carry the error that stopped it.
                     collectOlderFrame(false);
-                    isStopped = true;
                 } else if (cursor == -2) {
-                    isStopped = true;
-                    break;
+                    // The sequence dispatches every older frame the cursor takes, one task each, and only the
+                    // cursor stops it without a reason, after it read them: no frame runs short, and a stop with a
+                    // reason throws from next().
+                    assert false : "the sequence ran out of frames before older frame " + olderFrameIndex;
+                    throw buildInterruptionException();
                 } else {
                     Os.pause();
                 }
@@ -597,10 +655,6 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
             LOG.error().$("negative limit filter error [ex=").$(e).I$();
             throw e;
         }
-        if (isStopped) {
-            throw buildInterruptionException();
-        }
-        return false;
     }
 
     private int nextDispatchLimit(int taskCount) {
@@ -613,16 +667,12 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
     }
 
     private boolean nextOlderFrameRow() {
-        while (olderFrameRowIndex == olderFrameRowHi - olderFrameRowLo) {
+        while (olderFrameRowPos == olderFrameRowEnd) {
             if (!nextOlderFrame()) {
                 return false;
             }
         }
-        final long localRow = olderFrameRows.get(hasDescendingOrder ? olderFrameRowHi - 1 - olderFrameRowIndex : olderFrameRowLo + olderFrameRowIndex);
-        olderFrameRowIndex++;
-        record.setRowIndex(localRow);
-        rowId = Rows.toRowID(olderFrameIndex, localRow);
-        return true;
+        return returnOlderFrameRow();
     }
 
     private void readLastRows(long rowLimit) {
@@ -637,10 +687,19 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
         dispatchLimit.of(rowLimit);
         frameIndex = -1;
         rowIndex = rows.getCapacity();
+        bufferLo = rowIndex;
         rowLo = rowIndex;
         rowHi = rowIndex;
         rowCount = 0;
         hasOlderRows = false;
+    }
+
+    private boolean returnOlderFrameRow() {
+        final long localRow = olderFrameRows.get(olderFrameRowPos);
+        olderFrameRowPos += olderFrameRowStep;
+        record.setRowIndex(localRow);
+        rowId = Rows.toRowID(olderFrameIndex, localRow);
+        return true;
     }
 
     private long unreadRowCount(int frame, long rowLimit) {
@@ -669,11 +728,10 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
         this.rows = negativeLimitRows;
         this.fanOut = fanOut;
         olderFrameCursor = -1;
-        olderFrameCount = 0;
-        olderFramesLeft = 0;
-        olderFrameRowLo = 0;
-        olderFrameRowHi = 0;
-        olderFrameRowIndex = 0;
+        olderFrameIndex = -1;
+        isStreamingOlderFrames = false;
+        olderFrameRowEnd = 0;
+        olderFrameRowPos = 0;
         reset(rowLimit);
         frameMemoryPool.setMemoryTracker(frameSequence.getMemoryTracker());
         ((AsyncFilterAtom) frameSequence.getAtom()).setParentUsedColumns(null);

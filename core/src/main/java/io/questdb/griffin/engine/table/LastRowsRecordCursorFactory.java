@@ -49,6 +49,7 @@ import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_DESC;
  */
 public final class LastRowsRecordCursorFactory extends AbstractRecordCursorFactory {
     private final int lastRowsOrder;
+    private final int rampStartRowCount;
     private RecordCursorFactory base;
     private MasterSuffixLimitFunction count;
     private LastRowsRecordCursor cursor;
@@ -61,6 +62,8 @@ public final class LastRowsRecordCursorFactory extends AbstractRecordCursorFacto
         this.base = base;
         this.count = count;
         lastRowsOrder = base.getScanDirection() == SCAN_DIRECTION_BACKWARD ? ORDER_ASC : ORDER_DESC;
+        // Frames without column data, as a covering index emits, are all listed before the first one is read.
+        rampStartRowCount = base.producesMaterializedPageFrames() ? configuration.getSqlPageFrameRampStartRows() : 0;
         try {
             cursor = new LastRowsRecordCursor(configuration, base.getMetadata());
         } catch (Throwable th) {
@@ -83,7 +86,7 @@ public final class LastRowsRecordCursorFactory extends AbstractRecordCursorFacto
         }
         final PageFrameCursor frameCursor = base.getPageFrameCursor(executionContext, lastRowsOrder);
         try {
-            cursor.of(frameCursor, executionContext, lastRowCount, lastRowsOrder == ORDER_ASC);
+            cursor.of(frameCursor, executionContext, lastRowCount, lastRowsOrder == ORDER_ASC, rampStartRowCount);
         } catch (Throwable th) {
             Misc.free(cursor, th);
             throw th;
@@ -97,6 +100,14 @@ public final class LastRowsRecordCursorFactory extends AbstractRecordCursorFacto
     @TestOnly
     public int getFrameCount() {
         return cursor.getFrameCount();
+    }
+
+    /**
+     * The rows of the page frames the open cursor has read.
+     */
+    @TestOnly
+    public long getReadRowCount() {
+        return cursor.getReadRowCount();
     }
 
     @Override

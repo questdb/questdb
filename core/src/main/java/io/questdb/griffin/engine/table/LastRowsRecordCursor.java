@@ -44,12 +44,16 @@ import org.jetbrains.annotations.NotNull;
  * positions [positionLo, positionHi), highest first, or the rows of the list {@link #readRows} set.
  */
 class LastRowsRecordCursor extends AbstractPageFrameRecordCursor implements LastRowsCursor {
-    // Each read of older rows covers this many times the rows read before it, so the join over the rows rewinds a
-    // logarithmic number of times.
-    private static final long ROW_COUNT_GROWTH = 4;
+    // Each read of older rows covers this many times the rows read before it, up to the end of the frames read so far,
+    // so the join over the rows rewinds a logarithmic number of times and never reads past the frame that holds the
+    // oldest row it needs.
+    private static final long ROW_COUNT_GROWTH = 2;
     // The position of the last row of each frame in scan order, and, after them, the count of the rows of all frames.
     private final LongList framePositions = new LongList();
     private int boundFrameIndex;
+    // The record reads the rows of positions above this one of the bound frame by stepping rowId, or reads none so
+    // when the cursor returns listed rows or must bind its frame first.
+    private long boundPositionLo;
     private SqlExecutionCircuitBreaker circuitBreaker;
     private int frameIndex;
     private boolean hasDescendingOrder;
@@ -61,6 +65,8 @@ class LastRowsRecordCursor extends AbstractPageFrameRecordCursor implements Last
     private long positionHi;
     private long positionLo;
     private long rowId;
+    // The step of rowId from a row to the next one of the same frame.
+    private long rowIdStep;
 
     LastRowsRecordCursor(@NotNull CairoConfiguration configuration, @NotNull RecordMetadata metadata) {
         super(configuration, metadata);
@@ -71,6 +77,7 @@ class LastRowsRecordCursor extends AbstractPageFrameRecordCursor implements Last
         readLastRows();
         counter.add(position - positionLo);
         position = positionLo;
+        boundPositionLo = Long.MAX_VALUE;
     }
 
     @Override
@@ -87,21 +94,13 @@ class LastRowsRecordCursor extends AbstractPageFrameRecordCursor implements Last
 
     @Override
     public boolean hasNext() {
-        circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-        readLastRows();
-        if (position == positionLo) {
-            return false;
+        if (position > boundPositionLo && isFrameBound(boundFrameIndex)) {
+            position--;
+            rowId += rowIdStep;
+            recordA.setRowIndex(Rows.toLocalRowID(rowId));
+            return true;
         }
-        position--;
-        rowId = rowIdAt(position);
-        final int rowFrameIndex = Rows.toPartitionIndex(rowId);
-        if (rowFrameIndex != boundFrameIndex || recordA.getFrameIndex() != rowFrameIndex
-                || recordA.getBoundPool() == frameMemoryPool && recordA.getBoundGeneration() != frameMemoryPool.getBindGeneration()) {
-            recordA.init(navigateTo(rowFrameIndex));
-            boundFrameIndex = rowFrameIndex;
-        }
-        recordA.setRowIndex(Rows.toLocalRowID(rowId));
-        return true;
+        return nextFrameRow();
     }
 
     @Override
@@ -146,9 +145,11 @@ class LastRowsRecordCursor extends AbstractPageFrameRecordCursor implements Last
             return false;
         }
         final long readRowCount = positionHi;
-        fetchFrames(Math.max(readRowCount, 1) * ROW_COUNT_GROWTH);
         if (readRowCount == fetchedRowCount()) {
-            return false;
+            fetchFrames(readRowCount + 1);
+            if (readRowCount == fetchedRowCount()) {
+                return false;
+            }
         }
         positionLo = readRowCount;
         positionHi = Math.min(Math.max(readRowCount, 1) * ROW_COUNT_GROWTH, fetchedRowCount());
@@ -180,6 +181,7 @@ class LastRowsRecordCursor extends AbstractPageFrameRecordCursor implements Last
         final long skippedRowCount = Math.min(skipCounter.get(), position - positionLo);
         position -= skippedRowCount;
         skipCounter.dec(skippedRowCount);
+        boundPositionLo = Long.MAX_VALUE;
     }
 
     @Override
@@ -193,6 +195,7 @@ class LastRowsRecordCursor extends AbstractPageFrameRecordCursor implements Last
         frameIndex = frameCount - 1;
         // The rows to decode of the frame the record reads may differ from the ones of the pass before.
         boundFrameIndex = -1;
+        boundPositionLo = Long.MAX_VALUE;
     }
 
     /**
@@ -218,6 +221,36 @@ class LastRowsRecordCursor extends AbstractPageFrameRecordCursor implements Last
 
     private long fetchedRowCount() {
         return framePositions.getLast();
+    }
+
+    /**
+     * True when the record reads the frame, from the frame memory the pool bound for it.
+     */
+    private boolean isFrameBound(int rowFrameIndex) {
+        return rowFrameIndex == boundFrameIndex && recordA.getFrameIndex() == rowFrameIndex
+                && (recordA.getBoundPool() != frameMemoryPool || recordA.getBoundGeneration() == frameMemoryPool.getBindGeneration());
+    }
+
+    /**
+     * Returns the row at the next position, binding the record to its frame when it reads another frame, and lets
+     * {@link #hasNext()} step through the following rows of the frame.
+     */
+    private boolean nextFrameRow() {
+        readLastRows();
+        if (position == positionLo) {
+            return false;
+        }
+        position--;
+        rowId = rowIdAt(position);
+        final int rowFrameIndex = Rows.toPartitionIndex(rowId);
+        if (!isFrameBound(rowFrameIndex)) {
+            circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+            recordA.init(navigateTo(rowFrameIndex));
+            boundFrameIndex = rowFrameIndex;
+        }
+        recordA.setRowIndex(Rows.toLocalRowID(rowId));
+        boundPositionLo = listedRows != null ? Long.MAX_VALUE : Math.max(positionLo, framePositions.getQuick(frameIndex));
+        return true;
     }
 
     /**
@@ -281,14 +314,25 @@ class LastRowsRecordCursor extends AbstractPageFrameRecordCursor implements Last
         return frameCount;
     }
 
+    long getReadRowCount() {
+        return fetchedRowCount();
+    }
+
     /**
      * Opens the cursor over the last {@code rowCount} rows of the scan. {@code frameCursor}, which the cursor takes,
      * returns the frames of the scan last one first. {@code hasDescendingOrder}: whether the scan returns the rows of
-     * a frame last one first.
+     * a frame last one first. The frames ramp up from {@code rampStartRowCount} rows to their regular size, see
+     * {@link PageFrameCursor#rampUpFrameSizes(int)}, so that the join reads about as many of the last rows as it
+     * needs; 0 gives every frame the regular size.
      */
-    void of(PageFrameCursor frameCursor, SqlExecutionContext executionContext, long rowCount, boolean hasDescendingOrder) {
+    void of(PageFrameCursor frameCursor, SqlExecutionContext executionContext, long rowCount, boolean hasDescendingOrder, int rampStartRowCount) {
+        if (rampStartRowCount > 0) {
+            frameCursor.rampUpFrameSizes(rampStartRowCount);
+        }
         this.frameCursor = frameCursor;
         this.hasDescendingOrder = hasDescendingOrder;
+        rowIdStep = hasDescendingOrder ? -1 : 1;
+        boundPositionLo = Long.MAX_VALUE;
         circuitBreaker = executionContext.getCircuitBreaker();
         framePositions.clear();
         framePositions.add(0);
