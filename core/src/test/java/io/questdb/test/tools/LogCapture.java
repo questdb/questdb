@@ -275,6 +275,18 @@ public class LogCapture {
         }
     }
 
+    void onLog(LogRecordUtf8Sink record) {
+        // Hold the sink monitor for the whole record so readers calling SynchronizedSink methods
+        // never observe a partially decoded line, and so startSentinel stays in sync with start().
+        synchronized (sink) {
+            if (startSentinel == null) {
+                record.toSink(sink);
+            } else if (Utf8s.containsAscii(record, startSentinel)) {
+                startSentinel = null;
+            }
+        }
+    }
+
     private static @NotNull LogConsoleWriter getFirstConsoleWriter() {
         ObjHashSet<LogWriter> jobs = LogFactory.getInstance().getJobs();
         for (int i = 0, n = jobs.size(); i < n; i++) {
@@ -301,16 +313,6 @@ public class LogCapture {
             sleeper.accept(1);
         }
         return true;
-    }
-
-    private void onLog(LogRecordUtf8Sink record) {
-        synchronized (sink) {
-            if (startSentinel == null) {
-                record.toSink(sink);
-            } else if (Utf8s.containsAscii(record, startSentinel)) {
-                startSentinel = null;
-            }
-        }
     }
 
     static class SynchronizedSink extends StringSink {
