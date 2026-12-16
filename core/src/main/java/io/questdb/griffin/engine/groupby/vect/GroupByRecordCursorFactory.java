@@ -397,7 +397,8 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
                 pRosti[i] = ptr;
                 switch (keyType) {
                     case ColumnType.INT -> Unsafe.putInt(Rosti.getInitialValueSlot(ptr, 0), Numbers.INT_NULL);
-                    case ColumnType.SYMBOL -> Unsafe.putInt(Rosti.getInitialValueSlot(ptr, 0), SymbolTable.VALUE_IS_NULL);
+                    case ColumnType.SYMBOL ->
+                            Unsafe.putInt(Rosti.getInitialValueSlot(ptr, 0), SymbolTable.VALUE_IS_NULL);
                     default -> {
                     }
                 }

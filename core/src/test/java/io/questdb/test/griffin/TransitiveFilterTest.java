@@ -1305,7 +1305,7 @@ public class TransitiveFilterTest extends AbstractCairoTest {
             assertRowsOnly("SELECT a.x ax,b.x bx FROM kc_a a JOIN kc_b b ON a.k=b.k WHERE a.x=50 ORDER BY ax,bx",
                     "ax\tbx\n50\t4\n50\t60\n");
             assertRowsOnly("SELECT a.x ax,b.x bx FROM (SELECT k,x FROM kc_a WHERE x>0) a "
-                    + "JOIN (SELECT k,x FROM kc_b WHERE x>1) b ON a.k=b.k WHERE b.k=5 ORDER BY ax,bx",
+                            + "JOIN (SELECT k,x FROM kc_b WHERE x>1) b ON a.k=b.k WHERE b.k=5 ORDER BY ax,bx",
                     "ax\tbx\n50\t4\n50\t60\n");
             execute("CREATE TABLE kc_t1(ts TIMESTAMP,x INT) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE kc_t2(ts TIMESTAMP,x INT) TIMESTAMP(ts) PARTITION BY DAY");

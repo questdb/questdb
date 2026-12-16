@@ -654,7 +654,7 @@ public class EqSymTimestampFunctionFactoryTest extends AbstractCairoTest {
                         final String timestamp = isNano ? "TIMESTAMP_NS" : "TIMESTAMP";
                         final Class<?> factoryClass = !isParallel ? FilteredRecordCursorFactory.class
                                 : mode != SqlJitMode.JIT_MODE_DISABLED && JitUtil.isJitSupported() ? AsyncJitFilteredRecordCursorFactory.class
-                                : AsyncFilteredRecordCursorFactory.class;
+                                  : AsyncFilteredRecordCursorFactory.class;
                         assertQuery("SELECT * FROM x WHERE stamp::SYMBOL = 1::" + timestamp + " AND id < 4")
                                 .withBaseFactoryClass(factoryClass)
                                 .mutateWith("UPDATE x SET stamp = CASE WHEN id = 1 THEN '2'::VARCHAR WHEN id = 2 THEN '1'::VARCHAR ELSE stamp END")

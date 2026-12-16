@@ -743,7 +743,8 @@ public final class PlanToFactoryRules {
         final int reads = LogicalPlans.columnReads(matchFilter, step.getSourceOutput());
         final boolean isLight = algorithm == JoinInput.Algorithm.LIGHT_HASH;
         return switch (step.getJoinType()) {
-            case LEFT_OUTER -> (reads & LogicalPlans.READS_OUTPUT_COLUMN) == 0 ? MatchFilterScope.PER_MASTER_ROW : MatchFilterScope.PER_PAIR;
+            case LEFT_OUTER ->
+                    (reads & LogicalPlans.READS_OUTPUT_COLUMN) == 0 ? MatchFilterScope.PER_MASTER_ROW : MatchFilterScope.PER_PAIR;
             case RIGHT_OUTER, FULL_OUTER -> {
                 if (step.getNullExtension() != JoinNullExtension.BY_KEYS || (reads & LogicalPlans.READS_SUB_QUERY) != 0) {
                     yield MatchFilterScope.PER_PAIR;
