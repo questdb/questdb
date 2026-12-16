@@ -77,7 +77,7 @@ import java.util.function.Supplier;
  * a LIMIT between the joins and the filter, which keeps the filter above the joins, whatever values it binds.
  */
 public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
-    private static final String[] EXECUTION_STOP_MESSAGES = {"cancelled by user", "guard read failed", "guard out of memory", "guard denied"};
+    private static final String[] EXECUTION_STOP_MESSAGES = {"cancelled by user", "guard read failed", "guard denied"};
     private static final String EXPECTED_ASYNC_FILTER = JitUtil.isJitSupported() ? "Async JIT Filter" : "Async Filter";
 
     @Test
@@ -5051,7 +5051,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testNullStrideAndOutOfMemory() throws Exception {
+    public void testNullStride() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE ce0 (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE ce2 (k INT)");
@@ -5091,40 +5091,6 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                                 s.setInt(1, Numbers.INT_NULL);
                             })
                     ));
-
-            execute("CREATE TABLE eo0 (c INT, k INT, s VARCHAR)");
-            execute("CREATE TABLE eo2 (k INT)");
-            final String oomSql = "SELECT eo0.k, eo2.k FROM eo0 RIGHT JOIN eo2 ON eo2.k = eo0.k"
-                    + " WHERE eo0.c = $1 AND json_extract($2, '$.a') = eo0.s";
-            final String largeJson = "{\"a\":\"" + "x".repeat(4096) + "\"}";
-            bindVariableService.clear();
-            bindVariableService.setInt(0, 1);
-            bindVariableService.setStr(1, largeJson);
-            assertQuery(oomSql)
-                    .noLeakCheck()
-                    .assertsPlanContaining("Conditional Filter");
-
-            try (RecordCursorFactory factory = select(oomSql)) {
-                bindVariableService.clear();
-                bindVariableService.setInt(0, Numbers.INT_NULL);
-                bindVariableService.setStr(1, largeJson);
-                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1024L);
-                try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
-                    Assert.fail("expected OOM CairoException from probe evaluation");
-                } catch (CairoException e) {
-                    Assert.assertTrue("Expected an out of memory error, got: " + e.getMessage(), e.isOutOfMemory());
-                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
-                } finally {
-                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
-                }
-
-                // After lifting the limit, the same compiled factory succeeds cleanly.
-                assertFactory(factory)
-                        .withContext(sqlExecutionContext)
-                        .noRandomAccess()
-                        .returns("k\tk1\n");
-            }
-
         });
     }
 
@@ -5371,7 +5337,6 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
         final ObjList<Supplier<RuntimeException>> stops = new ObjList<>();
         stops.add(CairoException::queryCancelled);
         stops.add(() -> CairoException.critical(5).put("guard read failed"));
-        stops.add(() -> CairoException.nonCritical().setOutOfMemory(true).put("guard out of memory"));
         stops.add(() -> CairoException.authorization().put("guard denied"));
         return stops;
     }
@@ -5402,6 +5367,7 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
         failures.add(() -> CairoException.nonCritical().put("`null` is not a valid stride"));
         failures.add(() -> ImplicitCastException.inconvertibleValue(0, "x", ColumnType.STRING, ColumnType.TIMESTAMP));
         failures.add(UnsupportedOperationException::new);
+        failures.add(() -> CairoException.nonCritical().setOutOfMemory(true).put("guard out of memory"));
         return failures;
     }
 

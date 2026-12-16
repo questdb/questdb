@@ -31,6 +31,7 @@ import io.questdb.std.Chars;
 import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.griffin.fuzz.FuzzConfig;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -108,7 +109,8 @@ public class LateralJoinNullRejectionFuzzTest extends AbstractCairoTest {
     private static final String NESTED_SCALAR_SUB_QUERY = "CASE WHEN (SELECT count() FROM";
     // the plan nodes of a RIGHT or FULL join
     private static final String[] OUTER_JOIN_PLAN_NODES = {"Right Outer Join", "Full Outer Join", "Nested Loop Right Join", "Nested Loop Full Join"};
-    private static final int QUERIES_PER_ROUND = 40;
+    // -Dquestdb.fuzz.queries=N runs N random queries per round
+    private static final int QUERIES_PER_ROUND = Integer.getInteger(FuzzConfig.QUERIES_PROP, 40);
     // bind variable values of a filter on refunds, whose ids start at 100
     private static final Object[] REFUND_BIND_VALUES = {null, 0, 101};
     private static final String[] REFUND_CONSTANTS = {"0", "1", "2", "101", "NULL"};

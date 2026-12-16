@@ -2713,6 +2713,30 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return false;
     }
 
+    // Returns true if the factory chain contains a VirtualRecordCursorFactory whose projected
+    // functions are not stable within one execution (for example, systimestamp(), systimestamp_ns(),
+    // or sysdate()). On the light join path, VirtualFunctionRecordCursor.recordAt() clears memos and
+    // re-samples those functions on every probe, so single-side filter caching must be disabled.
+    private static boolean hasUnstableVirtualProjection(RecordCursorFactory factory) {
+        RecordCursorFactory cur = factory;
+        while (cur != null) {
+            if (cur instanceof VirtualRecordCursorFactory v) {
+                if (!v.areFunctionsStableWithinExecution()) {
+                    return true;
+                }
+                cur = v.getBaseFactory();
+            } else if (cur instanceof AbstractSetRecordCursorFactory set) {
+                // Set cursors delegate recordAt() to cursorA only.
+                cur = set.getFactoryA();
+            } else if (cur instanceof ConditionalScanFilterRecordCursorFactory cond) {
+                cur = cond.getUnfiltered();
+            } else {
+                cur = cur.getBaseFactory();
+            }
+        }
+        return false;
+    }
+
     private static boolean isAndOperation(@Nullable ExpressionNode node) {
         return node != null && node.paramCount == 2 && node.type == OPERATION && isAndKeyword(node.token);
     }
@@ -6125,10 +6149,22 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 );
             }
 
-            if (joinType == IQueryModel.JOIN_RIGHT_OUTER || joinType == IQueryModel.JOIN_FULL_OUTER) {
-                valueTypes.add(BOOLEAN);
-            }
             if (filter != null) {
+                // Only light build-side compaction caches filter verdicts across probe rows:
+                // slave is build-side for RIGHT/FULL, and master can be swapped to build-side for FULL.
+                final boolean isLightMasterOnly = isMasterOnlyFilter
+                        && (masterNullKeyColIndices != null
+                        || joinType != IQueryModel.JOIN_FULL_OUTER
+                        || !hasUnstableVirtualProjection(master));
+                final boolean isLightSlaveOnly = isSlaveOnlyFilter
+                        && (masterNullKeyColIndices != null
+                        || !hasUnstableVirtualProjection(slave));
+                final boolean hasSingleSideState = masterNullKeyColIndices == null
+                        && (joinType == IQueryModel.JOIN_RIGHT_OUTER || joinType == IQueryModel.JOIN_FULL_OUTER)
+                        && (isLightSlaveOnly || isLightMasterOnly);
+                if (hasSingleSideState) {
+                    valueTypes.add(INT); // per-bucket filter/match state or compacted slice offset
+                }
                 return new HashOuterJoinFilteredLightRecordCursorFactory(
                         configuration,
                         metadata,
@@ -6140,8 +6176,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         slaveKeyCopier,
                         masterMetadata.getColumnCount(),
                         filter,
-                        isMasterOnlyFilter,
-                        isSlaveOnlyFilter,
+                        isLightMasterOnly,
+                        isLightSlaveOnly,
                         masterNullKeyColIndices,
                         masterNullKeyColTypes,
                         context,
@@ -6151,6 +6187,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         preservesScanOrder,
                         tagSpec
                 );
+            }
+
+            if (joinType == IQueryModel.JOIN_RIGHT_OUTER || joinType == IQueryModel.JOIN_FULL_OUTER) {
+                valueTypes.add(BOOLEAN);
             }
 
             return new HashOuterJoinLightRecordCursorFactory(
@@ -12318,14 +12358,19 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 boolean isMasterOnlyJoinFilter = false;
                                 boolean isSlaveOnlyJoinFilter = false;
                                 if (slaveModel.getOuterJoinExpressionClause() != null) {
-                                    // A LEFT JOIN filter (or implied-key outer join filter) that reads no slave column
-                                    // has one value per master row, so the cursor evaluates it once per master row
-                                    // instead of once per entry of the row's hash chain. Likewise, a slave-only filter
-                                    // on an implied-key outer join lets the cursor check slave existence once during
-                                    // build. A random or non-deterministic filter must run per entry.
-                                    isMasterOnlyJoinFilter = (physicalJoinType == IQueryModel.JOIN_LEFT_OUTER || physicalImpliedKey)
+                                    // A single-side outer join filter has one value per row of that side, so
+                                    // outer join cursors evaluate probe-side filters once per hit probe row
+                                    // and build-side filters lazily on first hit of each bucket (or once during
+                                    // build for implied-key existence checks). A random or non-deterministic
+                                    // filter must run per entry.
+                                    final boolean isOuterJoin = physicalJoinType == IQueryModel.JOIN_LEFT_OUTER
+                                            || physicalJoinType == IQueryModel.JOIN_RIGHT_OUTER
+                                            || physicalJoinType == IQueryModel.JOIN_FULL_OUTER;
+                                    isMasterOnlyJoinFilter = isOuterJoin
                                             && isSideOnlyExpression(slaveModel.getOuterJoinExpressionClause(), joinMetadata, masterMetadata.getColumnCount(), true);
-                                    isSlaveOnlyJoinFilter = physicalImpliedKey
+                                    isSlaveOnlyJoinFilter = (physicalJoinType == IQueryModel.JOIN_RIGHT_OUTER
+                                            || physicalJoinType == IQueryModel.JOIN_FULL_OUTER
+                                            || physicalImpliedKey)
                                             && !isMasterOnlyJoinFilter
                                             && isSideOnlyExpression(slaveModel.getOuterJoinExpressionClause(), joinMetadata, masterMetadata.getColumnCount(), false);
                                     joinFilter = compileJoinFilter(slaveModel.getOuterJoinExpressionClause(), joinMetadata, executionContext);

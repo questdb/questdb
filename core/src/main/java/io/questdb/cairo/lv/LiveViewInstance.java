@@ -1304,9 +1304,12 @@ public class LiveViewInstance implements QuietCloseable {
      * rows - it is the state the replay was taken aside from. So the value has to go back
      * up, which {@link #setLatestSeenTs} cannot express. Travels with
      * {@link io.questdb.cairo.lv.LiveViewCheckpointSealCarryover}, which restores it only
-     * alongside the dirty sets whose keys describe the same batch. Bypassing the
-     * monotonic clamp is intentional and unsafe in any other context, hence the explicit
-     * name.
+     * alongside the dirty sets whose keys describe the same batch.
+     * <p>
+     * A resume from an anchor sets it too: back down to the minimum its chain's freezes
+     * restarted until the splice publishes the chain's roots, then back up to where those
+     * freezes left it. Bypassing the monotonic clamp is intentional and unsafe in any
+     * other context, hence the explicit name.
      */
     public void forceSetMinSeenTsSinceCheckpoint(long ts) {
         minSeenTsSinceCheckpoint = ts;

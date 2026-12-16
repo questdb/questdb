@@ -855,6 +855,9 @@ final class PhysicalChoiceVerifier {
         if (step.getMatchFilter() != (PlanToFactoryRules.isOnResidualFiltered(step) ? null : step.getOnResidual())) {
             return PlanVerifier.JOIN_MATCH_FILTER;
         }
+        if (position > 0 && step.isAlgorithmDecided() && step.getMatchFilterScope() != PlanToFactoryRules.matchFilterScope(join, position)) {
+            return PlanVerifier.JOIN_MATCH_FILTER_SCOPE;
+        }
         if (step.getFilterAlgorithm() != JoinOperatorPlanning.joinFilterAlgorithm(step)) {
             return PlanVerifier.FILTER_ALGORITHM;
         }

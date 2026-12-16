@@ -723,15 +723,43 @@ public final class PlanToFactoryRules {
     }
 
     /**
-     * Whether the factory of the LEFT hash join step evaluates the step's match filter, see
-     * {@link JoinInput#getMatchFilter}, once for a master row that finds a key chain instead of once per row of the
-     * chain: the filter reads no column of the slave and takes the same value for a row on every evaluation, see
-     * {@link LogicalPlans#isOrderIndependent}.
+     * How often the factory of the hash join step at {@code position} evaluates the step's match filter, see
+     * {@link MatchFilterScope}: a filter that takes the same value for a row on every evaluation, see
+     * {@link LogicalPlans#isOrderIndependent}, once per master row when it reads no slave column, for a LEFT step and
+     * for a RIGHT or FULL step its keys NULL-extend, see {@link JoinNullExtension#BY_KEYS}, and once per slave row when
+     * it reads no master column, for such a RIGHT or FULL step; per pair of rows otherwise. A light factory, see
+     * {@link JoinInput.Algorithm#LIGHT_HASH}, reads a hashed row again by its row id, so it keeps the verdict of a
+     * hashed row only when the input it hashes yields the same values on each read, see {@link #isReReadStable}: the
+     * slave, and the master when it may hash the master, see {@link BuildSide#SMALLER}.
      */
-    public static boolean isMatchFilterPerMasterRow(JoinInput step) {
+    public static MatchFilterScope matchFilterScope(JoinPlan join, int position) {
+        final JoinInput step = join.getOrderedInputs().getQuick(position);
+        final JoinInput.Algorithm algorithm = step.getAlgorithm();
         final BoundExpression matchFilter = step.getMatchFilter();
-        return step.getJoinType() == JoinKind.LEFT_OUTER && matchFilter != null && LogicalPlans.isOrderIndependent(matchFilter)
-                && (LogicalPlans.columnReads(matchFilter, step.getSourceOutput()) & LogicalPlans.READS_OUTPUT_COLUMN) == 0;
+        if (matchFilter == null || algorithm != JoinInput.Algorithm.HASH && algorithm != JoinInput.Algorithm.LIGHT_HASH
+                || !LogicalPlans.isOrderIndependent(matchFilter)) {
+            return MatchFilterScope.PER_PAIR;
+        }
+        final int reads = LogicalPlans.columnReads(matchFilter, step.getSourceOutput());
+        final boolean isLight = algorithm == JoinInput.Algorithm.LIGHT_HASH;
+        return switch (step.getJoinType()) {
+            case LEFT_OUTER -> (reads & LogicalPlans.READS_OUTPUT_COLUMN) == 0 ? MatchFilterScope.PER_MASTER_ROW : MatchFilterScope.PER_PAIR;
+            case RIGHT_OUTER, FULL_OUTER -> {
+                if (step.getNullExtension() != JoinNullExtension.BY_KEYS || (reads & LogicalPlans.READS_SUB_QUERY) != 0) {
+                    yield MatchFilterScope.PER_PAIR;
+                }
+                if ((reads & LogicalPlans.READS_OUTPUT_COLUMN) == 0) {
+                    yield !isLight || step.getBuildSide() != BuildSide.SMALLER || isMasterReReadStable(join, position)
+                            ? MatchFilterScope.PER_MASTER_ROW : MatchFilterScope.PER_PAIR;
+                }
+                if ((reads & LogicalPlans.READS_OTHER_COLUMN) == 0) {
+                    yield !isLight || isReReadStable(step.getInput())
+                            ? MatchFilterScope.PER_SLAVE_ROW : MatchFilterScope.PER_PAIR;
+                }
+                yield MatchFilterScope.PER_PAIR;
+            }
+            default -> MatchFilterScope.PER_PAIR;
+        };
     }
 
     /**
@@ -1357,6 +1385,21 @@ public final class PlanToFactoryRules {
     }
 
     /**
+     * Whether the master of the light RIGHT or FULL join step at {@code position}, the first {@code position} ordered
+     * inputs, yields the same values each time the join reads a row of it again by its row id: each of those inputs
+     * does, see {@link #isReReadStable}. A hash step takes no copy of its master, see {@link JoinInput#getMasterCopy()}.
+     */
+    private static boolean isMasterReReadStable(JoinPlan join, int position) {
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        for (int i = 0; i < position; i++) {
+            if (!isReReadStable(ordered.getQuick(i).getInput())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * True when a step after the ordered position {@code index} reads its master again.
      */
     private static boolean isMasterRewoundAfter(ObjList<JoinInput> ordered, int index) {
@@ -1400,6 +1443,16 @@ public final class PlanToFactoryRules {
 
     private static boolean isNeverMatchingKeyedStep(JoinInput step) {
         return step.isKeyed() && LogicalPlans.constantTruth(step.getOnResidual()) == 0;
+    }
+
+    /**
+     * Whether the input yields the same values each time a join reads a row of it again by its row id: the input holds
+     * copies of its rows, or every computation in it is stable, see {@link LogicalPlans#isResultStable}, as a factory
+     * computes a projection again on each read. A read by row id never runs a GROUP BY again, so the order of a
+     * parallel GROUP BY does not count.
+     */
+    private static boolean isReReadStable(LogicalPlan input) {
+        return input.getOutputCopy() != null || LogicalPlans.isResultStable(input, false, null);
     }
 
     /**

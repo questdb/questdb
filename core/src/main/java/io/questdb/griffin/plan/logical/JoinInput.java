@@ -74,6 +74,7 @@ public final class JoinInput implements PlanFactSource {
     private int markoutTimestampColumnId = -1;
     private RowCopy masterCopy;
     private BoundExpression matchFilter;
+    private MatchFilterScope matchFilterScope = MatchFilterScope.PER_PAIR;
     private JoinNullExtension nullExtension = JoinNullExtension.BY_KEYS;
     private BoundExpression nullKeyCheck;
     private BoundExpression nullKeyGate;
@@ -175,6 +176,7 @@ public final class JoinInput implements PlanFactSource {
         markoutTimestampColumnId = -1;
         masterCopy = null;
         matchFilter = null;
+        matchFilterScope = MatchFilterScope.PER_PAIR;
         nullExtension = JoinNullExtension.BY_KEYS;
         nullKeyCheck = null;
         nullKeyGate = null;
@@ -323,6 +325,15 @@ public final class JoinInput implements PlanFactSource {
     public BoundExpression getMatchFilter() {
         PlanFacts.checkDecided(algorithm != null, "JoinInput.matchFilter");
         return matchFilter;
+    }
+
+    /**
+     * How often the factory of the step evaluates its match filter, see {@link #getMatchFilter}, which operator
+     * planning records, see {@link PlanToFactoryRules#matchFilterScope}.
+     */
+    public MatchFilterScope getMatchFilterScope() {
+        PlanFacts.checkDecided(isAlgorithmDecided(), "JoinInput.matchFilterScope");
+        return matchFilterScope;
     }
 
     /**
@@ -641,6 +652,7 @@ public final class JoinInput implements PlanFactSource {
         buildSide = null;
         buildSideRule = null;
         deferredNullKeyBatchRows = 0;
+        matchFilterScope = MatchFilterScope.PER_PAIR;
     }
 
     public void setBuildSide(BuildSide buildSide) {
@@ -721,6 +733,10 @@ public final class JoinInput implements PlanFactSource {
         this.matchFilter = matchFilter;
     }
 
+    public void setMatchFilterScope(MatchFilterScope matchFilterScope) {
+        this.matchFilterScope = Objects.requireNonNull(matchFilterScope);
+    }
+
     public void setNullExtension(JoinNullExtension nullExtension) {
         this.nullExtension = Objects.requireNonNull(nullExtension);
     }
@@ -797,6 +813,7 @@ public final class JoinInput implements PlanFactSource {
         visitor.fact("isSubquery", isSubquery);
         visitor.fact("joinType", joinType);
         visitor.fact("masterCopy", masterCopy);
+        visitor.fact("matchFilterScope", matchFilterScope);
         visitor.fact("nullExtension", nullExtension);
         visitor.fact("reducedJoinType", reducedJoinType);
         visitor.fact("position", position);

@@ -139,6 +139,7 @@ public final class PlanVerifier {
     public static final String JOIN_KEY_TABLE = "join step key table is not that of the first later INNER step that hashes its slave and keys on columns of the step, before a step that NULL-extends its master";
     public static final String JOIN_KEY_TRANSLATION = "join key symbol translation contradicts the key types, static symbol tables or shared columns";
     public static final String JOIN_MATCH_FILTER = "join step match filter is not the ON residual of a step that NULL-extends an input";
+    public static final String JOIN_MATCH_FILTER_SCOPE = "join step evaluates its match filter per row of an input the filter does not allow";
     public static final String JOIN_NULL_EXTENSION = "join step NULL-extended by its ON residual is not a LEFT, RIGHT or FULL hash join with an ON residual";
     public static final String JOIN_NULL_KEY_CHECK = "join step NULL key check contradicts whether it NULL-extends master rows by its ON residual";
     public static final String JOIN_NULL_KEY_DEFERRAL = "join step defers matching its NULL key chain where it is not the light RIGHT or FULL hash join under a LIMIT that reads the first rows, or by another batch than the rows the LIMIT reads";

@@ -53,6 +53,7 @@ import io.questdb.griffin.plan.logical.JoinKey;
 import io.questdb.griffin.plan.logical.JoinKind;
 import io.questdb.griffin.plan.logical.JoinNullExtension;
 import io.questdb.griffin.plan.logical.JoinPlan;
+import io.questdb.griffin.plan.logical.MatchFilterScope;
 import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
@@ -1481,6 +1482,41 @@ public class PlanVerifierTest extends AbstractCairoTest {
                     2024-01-01T00:00:00.000000Z\t
                     2024-01-01T00:00:01.000000Z\t2024-01-01T00:00:00.500000Z
                     """);
+        });
+    }
+
+    @Test
+    public void testJoinMatchFilterScope() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE mf_a (id INT, w INT)");
+            execute("CREATE TABLE mf_b (id INT, x INT)");
+            // A RIGHT or FULL step keeps the verdict of a row of the one input its ON residual reads.
+            assertMatchFilterScopeContradicts("SELECT a.id, b.id FROM mf_a a RIGHT JOIN mf_b b ON a.id = b.id AND b.x > 0",
+                    MatchFilterScope.PER_SLAVE_ROW, MatchFilterScope.PER_PAIR);
+            assertMatchFilterScopeContradicts("SELECT a.id, b.id FROM mf_a a FULL JOIN mf_b b ON a.id = b.id AND a.w > 0",
+                    MatchFilterScope.PER_MASTER_ROW, MatchFilterScope.PER_SLAVE_ROW);
+            assertMatchFilterScopeContradicts("SELECT a.id, b.id FROM mf_a a LEFT JOIN mf_b b ON a.id = b.id AND a.w > 0",
+                    MatchFilterScope.PER_MASTER_ROW, MatchFilterScope.PER_SLAVE_ROW);
+            // A residual over both inputs, or one whose value varies between evaluations, is evaluated per pair.
+            assertMatchFilterScopeContradicts("SELECT a.id, b.id FROM mf_a a FULL JOIN mf_b b ON a.id = b.id AND a.w > b.x",
+                    MatchFilterScope.PER_PAIR, MatchFilterScope.PER_MASTER_ROW);
+            assertMatchFilterScopeContradicts("SELECT a.id, b.id FROM mf_a a RIGHT JOIN mf_b b ON a.id = b.id AND b.x > rnd_int()",
+                    MatchFilterScope.PER_PAIR, MatchFilterScope.PER_SLAVE_ROW);
+            // Only a hash step looks up the rows of a key, and only an outer step NULL-extends the rows its residual fails.
+            assertMatchFilterScopeContradicts("SELECT a.id, b.id FROM mf_a a RIGHT JOIN mf_b b ON a.w > 0 AND b.x > 0",
+                    MatchFilterScope.PER_PAIR, MatchFilterScope.PER_SLAVE_ROW);
+            assertMatchFilterScopeContradicts("SELECT a.id, b.id FROM mf_a a JOIN mf_b b ON a.id = b.id AND a.w > b.x",
+                    MatchFilterScope.PER_PAIR, MatchFilterScope.PER_MASTER_ROW);
+            // A full-fat step hashes copies of the rows of a slave without random access, which keep one value of an unstable
+            // projection.
+            assertMatchFilterScopeContradicts("SELECT a.id, b.id, b.st FROM mf_a a RIGHT JOIN (SELECT id, x, systimestamp() st FROM mf_b UNION ALL SELECT id, x, systimestamp() FROM mf_b) b ON a.id = b.id AND b.x > 0",
+                    MatchFilterScope.PER_SLAVE_ROW, MatchFilterScope.PER_PAIR);
+            // A light step reads a hashed row again by its row id, which computes an unstable projection again; column
+            // pruning drops one the query does not read.
+            assertMatchFilterScopeContradicts("SELECT a.id, b.id, b.st FROM mf_a a RIGHT JOIN (SELECT id, x, systimestamp() st FROM mf_b) b ON a.id = b.id AND b.x > 0",
+                    MatchFilterScope.PER_PAIR, MatchFilterScope.PER_SLAVE_ROW);
+            assertMatchFilterScopeContradicts("SELECT a.id, b.id FROM mf_a a RIGHT JOIN (SELECT id, x, systimestamp() st FROM mf_b) b ON a.id = b.id AND b.x > 0",
+                    MatchFilterScope.PER_SLAVE_ROW, MatchFilterScope.PER_PAIR);
         });
     }
 
@@ -3313,6 +3349,14 @@ public class PlanVerifierTest extends AbstractCairoTest {
             change.apply(node);
             failure.assertFails(plan, invariant, type.getSimpleName());
         }
+    }
+
+    private void assertMatchFilterScopeContradicts(String query, MatchFilterScope planned, MatchFilterScope contradicting) throws Exception {
+        assertAlgorithmContradicts(query, JoinPlan.class, join -> {
+            final JoinInput step = join.getOrderedInputs().getLast();
+            Assert.assertEquals(query, planned, step.getMatchFilterScope());
+            step.setMatchFilterScope(contradicting);
+        }, PlanVerifier.JOIN_MATCH_FILTER_SCOPE);
     }
 
     private void assertKeyTranslations(String sql, String translations, String expected) throws Exception {

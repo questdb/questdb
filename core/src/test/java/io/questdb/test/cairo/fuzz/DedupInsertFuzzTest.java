@@ -35,15 +35,19 @@ import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.TxReader;
+import io.questdb.cairo.arr.ArrayView;
+import io.questdb.cairo.arr.DirectArray;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableRecordMetadata;
+import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.SqlException;
 import io.questdb.log.Log;
 import io.questdb.std.Chars;
+import io.questdb.std.Files;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.LongHashSet;
@@ -56,8 +60,10 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8StringSink;
 import io.questdb.std.str.Utf8s;
+import io.questdb.test.cairo.TestTableReaderRecord;
 import io.questdb.test.cairo.parquet.ParquetDedupColumnTopTest;
 import io.questdb.test.cairo.parquet.ParquetDedupColumnTopTest.KeyType;
 import io.questdb.test.cairo.parquet.ParquetDedupColumnTopTest.Shape;
@@ -76,12 +82,29 @@ import org.junit.Test;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.stream.Collectors;
 
 import static io.questdb.test.tools.TestUtils.assertEquals;
 
 public class DedupInsertFuzzTest extends AbstractFuzzTest {
     private static final String NULL_SYMBOL_VALUE = "nullSymbolValue_unlikely_to_be_generated_by_random";
+
+    @Test
+    public void testDedupVarColumnZeroByteMergeTrimFuzz() throws Exception {
+        final Rnd rnd = generateRandom(LOG);
+        // Cover all four key shapes on every seed while fuzzing cache size, I/O mode, page size, column tops,
+        // string/array lengths, and trim triggers:
+        // 1) UPSERT full-piece replace with 0-byte VARCHAR/ARRAY values (pre-commit reader hazard)
+        // 2) UPSERT cut 1..5-row merge in a large partition (untouched live rows + pre-commit reader hazard)
+        // 3) SKIP cut merge where skipped rows carry long data and the kept/new rows write 0 data bytes
+        // 4) UPSERT cut merge with a non-zero column top on both VARCHAR and ARRAY columns
+        runDedupVarZeroByteMergeScenario(rnd, "upsert_full", false, false, false);
+        runDedupVarZeroByteMergeScenario(rnd, "upsert_cut", false, true, rnd.nextBoolean());
+        runDedupVarZeroByteMergeScenario(rnd, "skip_cut", true, true, rnd.nextBoolean());
+        runDedupVarZeroByteMergeScenario(rnd, "upsert_cut_top", false, true, true);
+    }
 
     @Test
     public void testDedupWithRandomShiftAndStep() throws Exception {
@@ -1858,6 +1881,7 @@ public class DedupInsertFuzzTest extends AbstractFuzzTest {
 
                     fuzzer.assertCounts(tableNameDedup, timestampColumnName);
                     fuzzer.assertStringColDensity(tableNameDedup);
+                    fuzzer.assertNoExcessColumnFileSlack(tableNameDedup);
                     if (allEqualTimestamps) {
                         try (TableReader reader = getReader(tableNameDedup)) {
                             Assert.assertTrue("expected at most 1 partition", reader.getPartitionCount() <= 1);
@@ -1895,6 +1919,7 @@ public class DedupInsertFuzzTest extends AbstractFuzzTest {
                     );
                     // The no-op leaves each partition's covering index as the last real change built it.
                     fuzzer.assertCoveredValuesMatchUnindexed(tableNameDedup);
+                    fuzzer.assertNoExcessColumnFileSlack(tableNameDedup);
 
                 } finally {
                     haltWorkerPool();
@@ -1967,6 +1992,7 @@ public class DedupInsertFuzzTest extends AbstractFuzzTest {
                         fuzzer.assertCounts(tableNameDedup, timestampColumnName);
                         fuzzer.assertCounts(tableNameNoWal, timestampColumnName);
                         fuzzer.assertStringColDensity(tableNameDedup);
+                        fuzzer.assertNoExcessColumnFileSlack(tableNameDedup);
                     } finally {
                         Misc.freeObjListAndClear(transactionsWithDups);
                     }
@@ -2338,6 +2364,313 @@ public class DedupInsertFuzzTest extends AbstractFuzzTest {
     // row of each dedup key, in the order the reference table returns the rows of one timestamp. That order is
     // the commit order only when the reference table is native. A Parquet O3 merge without dedup puts a new row
     // that lands on a row group boundary timestamp before the existing rows of the next row group.
+    private static double[] randomDoubleArray(Rnd rnd) {
+        final int len = 2 + rnd.nextInt(11);
+        final double[] values = new double[len];
+        for (int i = 0; i < len; i++) {
+            values[i] = rnd.nextDouble() * 1000.0;
+        }
+        return values;
+    }
+
+    private static String randomLongVarchar(Rnd rnd) {
+        final int len = 12 + rnd.nextInt(53);
+        final Utf8StringSink sink = new Utf8StringSink();
+        rnd.nextUtf8Str(len, sink);
+        // Ensure UTF-8 byte length is strictly > 9 so the value is stored out-of-line in v.d.
+        while (sink.size() <= 9) {
+            sink.put('x');
+        }
+        return Utf8s.toString(sink);
+    }
+
+    private static String randomZeroByteVarchar(Rnd rnd) {
+        if (rnd.nextBoolean()) {
+            return null;
+        }
+        // 0..9 ASCII chars -> always <= 9 UTF-8 bytes -> stored inline in v.i, 0 bytes in v.d.
+        final int len = rnd.nextInt(10);
+        final StringSink sink = new StringSink();
+        for (int i = 0; i < len; i++) {
+            sink.put((char) ('a' + rnd.nextInt(26)));
+        }
+        return sink.toString();
+    }
+
+    private static void appendVarRow(
+            WalWriter ww,
+            DirectArray array,
+            Utf8StringSink utf8Sink,
+            int arrayType,
+            long ts,
+            long k,
+            long payload,
+            String v,
+            double[] a,
+            boolean hasVarCols
+    ) {
+        final TableWriter.Row row = ww.newRow(ts);
+        row.putLong(1, k);
+        row.putLong(2, payload);
+        if (hasVarCols) {
+            if (v == null) {
+                row.putVarchar(3, null);
+            } else {
+                utf8Sink.clear();
+                utf8Sink.put(v);
+                row.putVarchar(3, utf8Sink);
+            }
+            if (a == null) {
+                array.ofNull();
+            } else {
+                array.setType(arrayType);
+                array.setDimLen(0, a.length);
+                array.applyShape();
+                for (int i = 0; i < a.length; i++) {
+                    array.putDouble(i, a[i]);
+                }
+            }
+            row.putArray(4, array);
+        }
+        row.append();
+    }
+
+    private static void assertReaderMatchesOracle(TableReader reader, TreeMap<Long, VarRow> expected, int arrayType) {
+        final TestTableReaderRecord record = new TestTableReaderRecord();
+        record.of(reader);
+        long actualCount = 0;
+        final var it = expected.entrySet().iterator();
+        for (int p = 0, np = reader.getPartitionCount(); p < np; p++) {
+            final long size = reader.openPartition(p);
+            for (long r = 0; r < size; r++) {
+                Assert.assertTrue("reader has more rows than oracle", it.hasNext());
+                final Map.Entry<Long, VarRow> entry = it.next();
+                final VarRow exp = entry.getValue();
+                record.jumpTo(p, r);
+                Assert.assertEquals("ts mismatch at row " + actualCount, entry.getKey().longValue(), record.getTimestamp(0));
+                Assert.assertEquals("k mismatch at row " + actualCount, exp.k, record.getLong(1));
+                Assert.assertEquals("payload mismatch at row " + actualCount, exp.payload, record.getLong(2));
+                final Utf8Sequence actualV = record.getVarcharA(3);
+                final String actualVStr = actualV == null ? null : Utf8s.toString(actualV);
+                Assert.assertEquals("varchar mismatch at row " + actualCount, exp.v, actualVStr);
+                final ArrayView actualA = record.getArray(4, arrayType);
+                if (exp.a == null) {
+                    Assert.assertTrue("expected null array at row " + actualCount, actualA.isNull());
+                } else {
+                    Assert.assertFalse("expected non-null array at row " + actualCount, actualA.isNull());
+                    Assert.assertEquals("array len mismatch at row " + actualCount, exp.a.length, actualA.getDimLen(0));
+                    for (int i = 0; i < exp.a.length; i++) {
+                        Assert.assertEquals("array element mismatch at row " + actualCount + "[" + i + "]", exp.a[i], actualA.getDouble(i), 0.0);
+                    }
+                }
+                actualCount++;
+            }
+        }
+        Assert.assertFalse("oracle has more rows than reader", it.hasNext());
+        Assert.assertEquals(expected.size(), actualCount);
+    }
+
+    private void runDedupVarZeroByteMergeScenario(
+            Rnd rnd,
+            String suffix,
+            boolean isSkipMode,
+            boolean isCutShape,
+            boolean useColumnTop
+    ) throws Exception {
+        assertMemoryLeak(() -> {
+            final int frameCacheSize = rnd.nextInt(3); // 0, 1, or 2
+            final boolean allowMixedIo = rnd.nextBoolean();
+            final long pageSize = switch (rnd.nextInt(3)) {
+                case 0 -> Files.PAGE_SIZE;
+                case 1 -> 64 * 1024L;
+                default -> 1024 * 1024L;
+            };
+            final int avgRowsPieceLim = 64;
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_FRAME_CACHE_SIZE, frameCacheSize);
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, "1G");
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_AVG_ROWS_PIECE_LIM, avgRowsPieceLim);
+            node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_ROWS_RATIO, "10.0");
+            node1.setProperty(PropertyKey.CAIRO_WRITER_DATA_APPEND_PAGE_SIZE, pageSize);
+            if (configuration.getFilesFacade().allowMixedIO(root)) {
+                node1.setProperty(PropertyKey.DEBUG_CAIRO_ALLOW_MIXED_IO, allowMixedIo);
+            }
+            engine.releaseAllWriters();
+            engine.resetFrameFactory();
+
+            final String tableName = getTestName() + "_" + suffix;
+            final String dedupMode = dedupModeSql(isSkipMode);
+            if (useColumnTop) {
+                execute("CREATE TABLE " + tableName + " (ts TIMESTAMP, k LONG, payload LONG) "
+                        + "TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP " + dedupMode + " KEYS(ts, k)");
+            } else {
+                execute("CREATE TABLE " + tableName + " (ts TIMESTAMP, k LONG, payload LONG, v VARCHAR, a DOUBLE[]) "
+                        + "TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP " + dedupMode + " KEYS(ts, k)");
+            }
+
+            final TableToken token = engine.verifyTableName(tableName);
+            final int arrayType = ColumnType.encodeArrayType(ColumnType.DOUBLE, 1);
+            final long day0 = MicrosTimestampDriver.floor("2024-01-01");
+            final long stepMicros = 10 * Micros.SECOND_MICROS;
+            final TreeMap<Long, VarRow> oracle = new TreeMap<>();
+            final Utf8StringSink utf8Sink = new Utf8StringSink();
+
+            final int topRows = useColumnTop ? 5 + rnd.nextInt(11) : 0;
+            final int mainRows = isCutShape ? 600 + rnd.nextInt(300) : 10 + rnd.nextInt(40);
+            final int targetCount = isCutShape ? 1 + rnd.nextInt(5) : mainRows;
+            final int targetStart = isCutShape ? topRows + mainRows / 2 : topRows;
+
+            // Phase 1: optional column top rows before adding v and a.
+            if (useColumnTop) {
+                try (WalWriter ww = engine.getWalWriter(token); DirectArray array = new DirectArray()) {
+                    for (int i = 0; i < topRows; i++) {
+                        final long ts = day0 + i * stepMicros;
+                        final long k = i + 1L;
+                        appendVarRow(ww, array, utf8Sink, arrayType, ts, k, i, null, null, false);
+                        oracle.put(ts, new VarRow(k, i, null, null));
+                    }
+                    ww.commit();
+                }
+                drainWalQueue();
+                execute("ALTER TABLE " + tableName + " ADD COLUMN v VARCHAR");
+                execute("ALTER TABLE " + tableName + " ADD COLUMN a DOUBLE[]");
+                drainWalQueue();
+            }
+
+            // Phase 2: seed partition 2024-01-01 with out-of-line VARCHAR and non-null DOUBLE[] data, plus a
+            // sentinel row in 2024-01-02 so 2024-01-01 is non-active.
+            try (WalWriter ww = engine.getWalWriter(token); DirectArray array = new DirectArray()) {
+                for (int i = 0; i < mainRows; i++) {
+                    final int idx = topRows + i;
+                    final long ts = day0 + idx * stepMicros;
+                    final long k = idx + 1L;
+                    final boolean isSkipTarget = isSkipMode && idx >= targetStart && idx < targetStart + targetCount;
+                    final String v = isSkipTarget ? randomZeroByteVarchar(rnd) : randomLongVarchar(rnd);
+                    final double[] a = isSkipTarget ? null : randomDoubleArray(rnd);
+                    appendVarRow(ww, array, utf8Sink, arrayType, ts, k, idx, v, a, true);
+                    oracle.put(ts, new VarRow(k, idx, v, a));
+                }
+                final long day1Ts = MicrosTimestampDriver.floor("2024-01-02");
+                final String v1 = randomLongVarchar(rnd);
+                final double[] a1 = randomDoubleArray(rnd);
+                appendVarRow(ww, array, utf8Sink, arrayType, day1Ts, 1_000_000L, 1_000_000L, v1, a1, true);
+                oracle.put(day1Ts, new VarRow(1_000_000L, 1_000_000L, v1, a1));
+                ww.commit();
+            }
+            drainWalQueue();
+            if (rnd.nextBoolean()) {
+                engine.releaseAllWriters();
+            }
+
+            // Phase 3: hold a pre-commit TableReader across the zero-byte dedup merge and trim.
+            final TreeMap<Long, VarRow> preCommitOracle = new TreeMap<>(oracle);
+            try (TableReader preCommitReader = getReader(token)) {
+                assertReaderMatchesOracle(preCommitReader, preCommitOracle, arrayType);
+
+                try (WalWriter ww = engine.getWalWriter(token); DirectArray array = new DirectArray()) {
+                    for (int i = 0; i < targetCount; i++) {
+                        final int idx = targetStart + i;
+                        final long ts = day0 + idx * stepMicros;
+                        final long k = idx + 1L;
+                        final long payload = 10_000L + i;
+                        if (isSkipMode) {
+                            // Incoming duplicate carries long out-of-line data so reserve() reserves > 0 bytes,
+                            // while DEDUP SKIP drops it.
+                            appendVarRow(ww, array, utf8Sink, arrayType, ts, k, payload, randomLongVarchar(rnd), randomDoubleArray(rnd), true);
+                        } else {
+                            // Incoming upsert replaces existing out-of-line data with 0-byte values.
+                            final String newV = randomZeroByteVarchar(rnd);
+                            appendVarRow(ww, array, utf8Sink, arrayType, ts, k, payload, newV, null, true);
+                            oracle.put(ts, new VarRow(k, payload, newV, null));
+                        }
+                    }
+                    if (isSkipMode) {
+                        // One brand-new 0-byte row inside the cut window so the merge is not a no-op, yet
+                        // writes 0 bytes to both v.d and a.d.
+                        final long newTs = day0 + targetStart * stepMicros + Micros.SECOND_MICROS;
+                        final long newK = 500_000L;
+                        final String newV = randomZeroByteVarchar(rnd);
+                        appendVarRow(ww, array, utf8Sink, arrayType, newTs, newK, 500_000L, newV, null, true);
+                        oracle.put(newTs, new VarRow(newK, 500_000L, newV, null));
+                    }
+                    ww.commit();
+                }
+                drainWalQueue();
+
+                // Force a trim via cache eviction (writing extra days) or writer release while preCommitReader is open.
+                if (frameCacheSize > 0 && rnd.nextBoolean()) {
+                    for (int d = 3; d <= 3 + frameCacheSize; d++) {
+                        try (WalWriter ww = engine.getWalWriter(token); DirectArray array = new DirectArray()) {
+                            final long ts = MicrosTimestampDriver.floor("2024-01-0" + d);
+                            final String v = randomLongVarchar(rnd);
+                            final double[] a = randomDoubleArray(rnd);
+                            appendVarRow(ww, array, utf8Sink, arrayType, ts, 2_000_000L + d, d, v, a, true);
+                            oracle.put(ts, new VarRow(2_000_000L + d, d, v, a));
+                            ww.commit();
+                        }
+                        drainWalQueue();
+                    }
+                } else {
+                    engine.releaseAllWriters();
+                }
+
+                // Re-read every committed row through the pre-commit reader: truncating .d below committed size
+                // would SIGBUS or corrupt values here.
+                assertReaderMatchesOracle(preCommitReader, preCommitOracle, arrayType);
+            }
+
+            Assert.assertFalse("table suspended", engine.getTableSequencerAPI().isSuspended(token));
+            fuzzer.assertNoExcessColumnFileSlack(tableName);
+            fuzzer.assertStringColDensity(tableName);
+            try (TableReader postReader = getReader(token)) {
+                Assert.assertTrue("expected partition 0 to be composite", postReader.getTxFile().isPartitionComposite(0));
+                assertReaderMatchesOracle(postReader, oracle, arrayType);
+            }
+
+            // Phase 4: follow-up zero-byte merge on the now-composite partition (after reopening), plus a long-value
+            // commit, verifying cache reuse and trim coherence.
+            engine.releaseAllWriters();
+            try (WalWriter ww = engine.getWalWriter(token); DirectArray array = new DirectArray()) {
+                final int idx = targetStart;
+                final long ts = day0 + idx * stepMicros;
+                final long k = idx + 1L;
+                if (isSkipMode) {
+                    appendVarRow(ww, array, utf8Sink, arrayType, ts, k, 20_000L, randomLongVarchar(rnd), randomDoubleArray(rnd), true);
+                    final long newTs = day0 + targetStart * stepMicros + 2 * Micros.SECOND_MICROS;
+                    final String newV = randomZeroByteVarchar(rnd);
+                    appendVarRow(ww, array, utf8Sink, arrayType, newTs, 600_000L, 600_000L, newV, null, true);
+                    oracle.put(newTs, new VarRow(600_000L, 600_000L, newV, null));
+                } else {
+                    final String newV = randomZeroByteVarchar(rnd);
+                    appendVarRow(ww, array, utf8Sink, arrayType, ts, k, 20_000L, newV, null, true);
+                    oracle.put(ts, new VarRow(k, 20_000L, newV, null));
+                }
+                ww.commit();
+            }
+            drainWalQueue();
+
+            try (WalWriter ww = engine.getWalWriter(token); DirectArray array = new DirectArray()) {
+                final long newTs = day0 + (topRows + mainRows + 1L) * stepMicros;
+                final String newV = randomLongVarchar(rnd);
+                final double[] newA = randomDoubleArray(rnd);
+                appendVarRow(ww, array, utf8Sink, arrayType, newTs, 700_000L, 700_000L, newV, newA, true);
+                oracle.put(newTs, new VarRow(700_000L, 700_000L, newV, newA));
+                ww.commit();
+            }
+            drainWalQueue();
+
+            Assert.assertFalse("table suspended after follow-up", engine.getTableSequencerAPI().isSuspended(token));
+            fuzzer.assertNoExcessColumnFileSlack(tableName);
+            fuzzer.assertStringColDensity(tableName);
+            try (TableReader finalReader = getReader(token)) {
+                assertReaderMatchesOracle(finalReader, oracle, arrayType);
+            }
+        });
+    }
+
+    private record VarRow(long k, long payload, String v, double[] a) {
+    }
+
     private static class DedupCursor implements RecordCursor {
 
         private final StringSink currentRecordKeys = new StringSink();

@@ -51,6 +51,7 @@ import io.questdb.std.Chars;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -517,6 +518,105 @@ public class JoinMemoryTrackerTest extends AbstractCairoTest {
             assertOpenFailureReleasesAllocations(
                     "SELECT m.k, s.v FROM m JOIN s ON k",
                     HashJoinLightRecordCursorFactory.class
+            );
+        });
+    }
+
+    @Test
+    public void testHashOuterJoinFilteredBuildSideCompactionBreachesAndReleasesAllocations() throws Exception {
+        // Mixed buckets in RIGHT/FULL outer joins with a build-side-only filter allocate a
+        // tracker-bound DirectLongList (filteredRowIds, NATIVE_LONG_LIST) lazily on first bucket
+        // compaction. Verify breach on NATIVE_LONG_LIST, under-limit execution, and repeated
+        // getCursor()-to-close leak balance on light, setFullFatJoins(true), and default-config
+        // non-random-access full-fat factories.
+        assertMemoryLeak(() -> {
+            // Keep |m| >= |s| so FULL OUTER JOIN keeps s on the build side (no swap) and exercises
+            // build-side compaction. s has row 1 failing (pass-first in light LIFO, fail-first in
+            // full-fat FIFO); s_pf has row 20_000 failing (fail-first in light LIFO, pass-first
+            // backfill in full-fat FIFO).
+            executeWithoutQueryMemoryLimit("CREATE TABLE m AS (SELECT CASE WHEN x <= 2 THEN 1.0 ELSE 9.0 END AS k FROM long_sequence(25_000))");
+            executeWithoutQueryMemoryLimit("CREATE TABLE s AS (SELECT CASE WHEN x = 1 THEN 2.0 ELSE 1.0 END AS x, 1.0 AS y FROM long_sequence(20_000))");
+            executeWithoutQueryMemoryLimit("CREATE TABLE s_pf AS (SELECT CASE WHEN x = 20_000 THEN 2.0 ELSE 1.0 END AS x, 1.0 AS y FROM long_sequence(20_000))");
+            drainWalQueue();
+            final String rightSql = "SELECT count(*) FROM m a RIGHT JOIN s b ON a.k = b.y AND b.x = b.y";
+            final String fullSql = "SELECT count(*) FROM m a FULL JOIN s b ON a.k = b.y AND b.x = b.y";
+            final String rightPfSql = "SELECT count(*) FROM m a RIGHT JOIN s_pf b ON a.k = b.y AND b.x = b.y";
+            final String fullPfSql = "SELECT count(*) FROM m a FULL JOIN s_pf b ON a.k = b.y AND b.x = b.y";
+            final String unionRightSql = "SELECT count(*) FROM m a RIGHT JOIN (SELECT x, y FROM s UNION ALL SELECT x, y FROM s WHERE false) b ON a.k = b.y AND b.x = b.y";
+            final String unionFullSql = "SELECT count(*) FROM m a FULL JOIN (SELECT x, y FROM s UNION ALL SELECT x, y FROM s WHERE false) b ON a.k = b.y AND b.x = b.y";
+            assertUsesFactory(rightSql, HashOuterJoinFilteredLightRecordCursorFactory.class);
+            assertUsesFactory(fullSql, HashOuterJoinFilteredLightRecordCursorFactory.class);
+            assertUsesFactory(unionRightSql, HashOuterJoinFilteredRecordCursorFactory.class);
+            assertUsesFactory(unionFullSql, HashOuterJoinFilteredRecordCursorFactory.class);
+
+            // Under a tight limit, buildMap() LongChain growth breaches via MemoryTracker with zero leaks.
+            setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_LIGHT_VALUE_PAGE_SIZE, 64 * 1024L);
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 128 * 1024L);
+            assertQueryBreaches(rightSql);
+            assertQueryBreaches(fullSql);
+
+            // Light: breach filteredRowIds (NATIVE_LONG_LIST) during compaction after slaveChain
+            // (256 KiB) has allocated; matchIdsMap is omitted on build-side-only filters.
+            setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_LIGHT_VALUE_PAGE_SIZE, 256 * 1024L);
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 450 * 1024L);
+            for (String sql : new String[]{rightSql, fullSql, rightPfSql, fullPfSql}) {
+                assertBreachesNativeLongList(sql, false, HashOuterJoinFilteredLightRecordCursorFactory.class);
+            }
+
+            // Full-fat (setFullFatJoins(true) fail-first & pass-first backfill, plus default-config
+            // non-random-access UNION ALL slave): breach filteredRowIds (NATIVE_LONG_LIST) cleanly.
+            setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 64 * 1024L);
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 750 * 1024L);
+            for (String sql : new String[]{rightSql, fullSql, rightPfSql, fullPfSql}) {
+                assertBreachesNativeLongList(sql, true, HashOuterJoinFilteredRecordCursorFactory.class);
+            }
+            for (String sql : new String[]{unionRightSql, unionFullSql}) {
+                assertBreachesNativeLongList(sql, false, HashOuterJoinFilteredRecordCursorFactory.class);
+            }
+
+            // Under a generous limit, repeated getCursor()-to-close reuse stays balanced for light and full-fat.
+            setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 64 * 1024L);
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 8 * 1024 * 1024L);
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    compiler.setFullFatJoins(isFullFat);
+                    final long[] expectedCounts = {39_999L, 64_997L};
+                    final String[] queries = {rightSql, fullSql};
+                    for (int q = 0; q < queries.length; q++) {
+                        try (RecordCursorFactory factory = compiler.compile(queries[q], sqlExecutionContext).getRecordCursorFactory()) {
+                            final Class<?> expectedFactory = isFullFat
+                                    ? HashOuterJoinFilteredRecordCursorFactory.class
+                                    : HashOuterJoinFilteredLightRecordCursorFactory.class;
+                            Assert.assertTrue(isFactoryInChain(factory, expectedFactory));
+                            for (int i = 0; i < 3; i++) {
+                                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                    Assert.assertTrue(cursor.hasNext());
+                                    Assert.assertEquals(expectedCounts[q], cursor.getRecord().getLong(0));
+                                    Assert.assertFalse(cursor.hasNext());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testHashOuterJoinFilteredBuildSideOpenFailureReleasesAllocations() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_LIGHT_VALUE_PAGE_SIZE, 2 * 1024 * 1024L);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::DOUBLE k FROM long_sequence(20))");
+            execute("CREATE TABLE s AS (SELECT x::DOUBLE x, x::DOUBLE y FROM long_sequence(20))");
+            drainWalQueue();
+            assertOpenFailureReleasesAllocations(
+                    "SELECT * FROM m RIGHT JOIN s ON m.k = s.y AND s.x = s.y",
+                    HashOuterJoinFilteredLightRecordCursorFactory.class
+            );
+            setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_KEY_CAPACITY, 50_000);
+            assertFullFatOpenFailureReleasesAllocations(
+                    "SELECT * FROM m RIGHT JOIN s ON m.k = s.y AND s.x = s.y",
+                    HashOuterJoinFilteredRecordCursorFactory.class
             );
         });
     }
@@ -1175,6 +1275,36 @@ public class JoinMemoryTrackerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOuterJoinConditionalScanProbeDefersOutOfMemory() throws Exception {
+        // The conditional scan probes the WHERE on the NULL row of t0, where coalesce() reads the 1 MB $1. A probe
+        // that breaches the limit must leave the scan unfiltered: every row joins, so the WHERE never reads $1.
+        assertMemoryLeak(() -> {
+            executeWithoutQueryMemoryLimit("CREATE TABLE t0 (k INT, v VARCHAR)");
+            executeWithoutQueryMemoryLimit("INSERT INTO t0 VALUES (1, 'zz'), (2, 'aa')");
+            executeWithoutQueryMemoryLimit("CREATE TABLE t1 (k INT)");
+            executeWithoutQueryMemoryLimit("INSERT INTO t1 VALUES (1), (2)");
+            final Utf8String largeValue = new Utf8String("x".repeat(1_000_000));
+            for (long limit : new long[]{512 * 1024L, 2 * 1024 * 1024L}) {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
+                for (String joinType : new String[]{"RIGHT", "FULL"}) {
+                    bindVariableService.clear();
+                    bindVariableService.setVarchar(0, largeValue);
+                    bindVariableService.setBoolean(1, true);
+                    assertQuery("SELECT t0.k, t0.v, t1.k k1 FROM t0 " + joinType + " JOIN t1 ON t1.k = t0.k "
+                            + "WHERE coalesce(t0.v, $1)::SYMBOL = 'zz' AND $2")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .withPlanContaining("Conditional Filter")
+                            .returns("""
+                                    k\tv\tk1
+                                    1\tzz\t1
+                                    """);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testSpliceJoinFailsOnLargeInput() throws Exception {
         assertMemoryLeak(() -> {
             executeWithoutQueryMemoryLimit("CREATE TABLE m AS (SELECT x::SYMBOL k, (x * 1_000_000L)::timestamp ts FROM long_sequence(40_000)) TIMESTAMP(ts) PARTITION BY DAY");
@@ -1245,6 +1375,26 @@ public class JoinMemoryTrackerTest extends AbstractCairoTest {
                 }
             }
         });
+    }
+
+    private void assertBreachesNativeLongList(String sql, boolean isFullFat, Class<?> expectedFactory) throws SqlException {
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            compiler.setFullFatJoins(isFullFat);
+            try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                Assert.assertTrue(isFactoryInChain(factory, expectedFactory));
+                for (int iter = 0; iter < 2; iter++) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        while (cursor.hasNext()) {
+                            // drain until filteredRowIds breaches
+                        }
+                        Assert.fail("expected NATIVE_LONG_LIST breach for " + sql + " (fullFat=" + isFullFat + ", iter=" + iter + ")");
+                    } catch (CairoException e) {
+                        Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
+                        TestUtils.assertContains(e.getFlyweightMessage(), "memoryTag=" + MemoryTag.NATIVE_LONG_LIST + ']');
+                    }
+                }
+            }
+        }
     }
 
     private void assertFullFatOpenFailureReleasesAllocations(String sql, Class<?> factoryClass) throws Exception {

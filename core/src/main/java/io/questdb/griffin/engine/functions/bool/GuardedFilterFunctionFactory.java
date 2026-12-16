@@ -86,9 +86,10 @@ public final class GuardedFilterFunctionFactory implements FunctionFactory {
 
     /**
      * Evaluates the guard, which reads no column, for the execution and returns whether it is false, so that the filter
-     * applies. A guard that fails on a value does not fail the execution, which may read no row the conjunct fails on;
-     * a critical error, and one that stops the execution, as an interruption, a cancellation, the memory limit or a
-     * denied permission, propagates.
+     * applies. A guard that fails on a value does not fail the execution, which may read no row the conjunct fails on,
+     * nor does one that runs out of memory, as the query memory limit stops it: the execution may never need what the
+     * guard tried to allocate, and it reads every row unfiltered instead. A critical error, and one that stops the
+     * execution, as an interruption, a cancellation or a denied permission, propagates.
      */
     public static boolean isFilterApplied(Function guard, SqlExecutionContext executionContext) throws SqlException {
         final SqlExecutionResources resources = executionContext.getExecutionResources();
@@ -97,7 +98,7 @@ public final class GuardedFilterFunctionFactory implements FunctionFactory {
             guard.init(null, executionContext);
             return !guard.getBool(null);
         } catch (CairoException e) {
-            if (e.isCritical() || e.isInterruption() || e.isCancellation() || e.isOutOfMemory() || e.isAuthorizationError()) {
+            if (e.isCritical() || e.isInterruption() || e.isCancellation() || e.isAuthorizationError()) {
                 throw e;
             }
             return false;
