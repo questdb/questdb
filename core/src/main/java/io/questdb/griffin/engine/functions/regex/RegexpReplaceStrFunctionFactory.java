@@ -31,7 +31,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.BindCallContext;
-import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.FallibleFunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -46,7 +46,7 @@ import org.jetbrains.annotations.Nullable;
 
 import java.util.regex.Matcher;
 
-public class RegexpReplaceStrFunctionFactory implements FunctionFactory {
+public class RegexpReplaceStrFunctionFactory implements FallibleFunctionFactory {
     private static final String SIGNATURE = "regexp_replace(SSS)";
 
     @Override

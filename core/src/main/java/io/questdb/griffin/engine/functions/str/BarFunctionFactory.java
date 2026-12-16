@@ -29,7 +29,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.FallibleFunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.QuaternaryFunction;
 import io.questdb.griffin.engine.functions.VarcharFunction;
@@ -39,7 +39,7 @@ import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8StringSink;
 import org.jetbrains.annotations.Nullable;
 
-public class BarFunctionFactory implements FunctionFactory {
+public class BarFunctionFactory implements FallibleFunctionFactory {
     private static final String SIGNATURE = "bar(DDDI)";
     // ▏▎▍▌▋▊▉█ - fractional blocks in increasing fill order
     private static final char[] BAR_CHARS = {'▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'};

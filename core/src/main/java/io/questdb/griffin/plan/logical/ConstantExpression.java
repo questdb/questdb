@@ -621,6 +621,19 @@ public final class ConstantExpression extends BoundExpression {
     }
 
     /**
+     * Whether the constant holds zero of an integer or a decimal type.
+     */
+    public boolean isZero() {
+        return switch (ColumnType.tagOf(getDataType())) {
+            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG, ColumnType.DECIMAL8,
+                 ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64 -> longValue == 0;
+            case ColumnType.DECIMAL128 -> lh == 0 && longValue == 0;
+            case ColumnType.DECIMAL256 -> hh == 0 && hl == 0 && lh == 0 && longValue == 0;
+            default -> false;
+        };
+    }
+
+    /**
      * A hash of the value that agrees with {@link #isSameValue}: constants of the same value hash equally.
      */
     public int valueHash() {

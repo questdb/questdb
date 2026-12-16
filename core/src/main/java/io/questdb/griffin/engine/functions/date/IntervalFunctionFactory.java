@@ -47,6 +47,7 @@ import io.questdb.std.Interval;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -93,6 +94,14 @@ public class IntervalFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "interval(NN)";
+    }
+
+    /**
+     * The interval fails when its lower bound is above its upper bound, which binding and init check for constants.
+     */
+    @Override
+    public boolean isFallible(@Transient ObjList<BoundExpression> args) {
+        return !args.getQuick(0).isConstantOrRuntimeConstant() || !args.getQuick(1).isConstantOrRuntimeConstant();
     }
 
     @Override

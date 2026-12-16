@@ -34,7 +34,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.vm.api.MemoryA;
 import io.questdb.griffin.BindCallContext;
-import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.FallibleFunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -49,7 +49,7 @@ import io.questdb.std.Transient;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-public class BuildArrayFunctionFactory implements FunctionFactory {
+public class BuildArrayFunctionFactory implements FallibleFunctionFactory {
 
     @Override
     public @Nullable BoundExpression bindCall(

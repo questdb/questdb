@@ -30,7 +30,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.FallibleFunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.griffin.engine.functions.TernaryFunction;
@@ -39,7 +39,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 
-public class RPadStrFunctionFactory implements FunctionFactory {
+public class RPadStrFunctionFactory implements FallibleFunctionFactory {
 
     private static final String SIGNATURE = "rpad(SIS)";
 

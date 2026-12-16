@@ -105,6 +105,15 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
         return "geo_distance_meters(DDDD)";
     }
 
+    /**
+     * A coordinate fails when it is out of range, see {@link #mayBeOutOfRange}.
+     */
+    @Override
+    public boolean isFallible(@Transient ObjList<BoundExpression> args) {
+        return mayBeOutOfRange(args.getQuick(0), 90) || mayBeOutOfRange(args.getQuick(1), 180)
+                || mayBeOutOfRange(args.getQuick(2), 90) || mayBeOutOfRange(args.getQuick(3), 180);
+    }
+
     @Override
     public Function newInstance(
             int position,
@@ -163,6 +172,14 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
                 lat1Func, lon1Func, lat2Func, lon2Func,
                 lat1Pos, lon1Pos, lat2Pos, lon2Pos
         );
+    }
+
+    /**
+     * Whether a coordinate argument may hold a value beyond the limit, which fails the call: one that is not constant,
+     * or a constant beyond it, which binding checks only for the first point.
+     */
+    static boolean mayBeOutOfRange(BoundExpression coordinate, double limit) {
+        return !(coordinate instanceof ConstantExpression constant) || !constant.isNull() && Math.abs(constant.getDouble()) > limit;
     }
 
     // an argument the function reads once per execution, constant or runtime constant

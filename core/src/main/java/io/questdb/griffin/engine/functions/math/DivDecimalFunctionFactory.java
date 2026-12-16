@@ -25,12 +25,16 @@
 package io.questdb.griffin.engine.functions.math;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.DecimalUtil;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.Decimal256;
+import io.questdb.std.Decimals;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
@@ -50,11 +54,19 @@ public class DivDecimalFunctionFactory implements FunctionFactory {
     }
 
     /**
-     * The quotient fails when the divisor is zero or the quotient overflows the precision of its type.
+     * The quotient fails when the divisor is zero, and when the scale or the digits of the dividend, which
+     * {@link Decimal256#divide} scales up by twice the scale of the divisor, exceed the maximum of a decimal.
      */
     @Override
     public boolean isFallible(@Transient ObjList<BoundExpression> args) {
-        return true;
+        final int leftType = DecimalUtil.getImplicitCastType(args.getQuick(0).getDataType());
+        final int rightType = DecimalUtil.getImplicitCastType(args.getQuick(1).getDataType());
+        if (leftType == 0 || rightType == 0 || !(args.getQuick(1) instanceof ConstantExpression divisor) || divisor.isZero()) {
+            return true;
+        }
+        final int rightScale = ColumnType.getDecimalScale(rightType);
+        return rightScale > 0 && (ColumnType.getDecimalScale(leftType) + 2 * rightScale >= Decimals.MAX_SCALE
+                || ColumnType.getDecimalPrecision(leftType) + 2 * rightScale > Decimals.MAX_PRECISION);
     }
 
     @Override

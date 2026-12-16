@@ -54,6 +54,14 @@ public class CeilDecimalFunctionFactory implements FunctionFactory {
         return "ceil(ΞI)";
     }
 
+    /**
+     * Rounding fails when the rounded value overflows, see {@link RoundDecimalFunctionFactory#isRoundingFallible}.
+     */
+    @Override
+    public boolean isFallible(@Transient ObjList<BoundExpression> args) {
+        return RoundDecimalFunctionFactory.isRoundingFallible(args, RoundingMode.CEILING);
+    }
+
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         return RoundDecimalFunctionFactory.newInstance(position, args.getQuick(0), args.getQuick(1), RoundingMode.CEILING);

@@ -43,6 +43,7 @@ import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimal64;
+import io.questdb.std.Decimals;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -104,6 +105,14 @@ public class RoundDecimalFunctionFactory implements FunctionFactory {
         return "round(ΞI)";
     }
 
+    /**
+     * Rounding fails when the rounded value overflows, see {@link #isRoundingFallible}.
+     */
+    @Override
+    public boolean isFallible(@Transient ObjList<BoundExpression> args) {
+        return isRoundingFallible(args, RoundingMode.HALF_UP);
+    }
+
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         return newInstance(position, args.getQuick(0), args.getQuick(1), RoundingMode.HALF_UP);
@@ -150,6 +159,30 @@ public class RoundDecimalFunctionFactory implements FunctionFactory {
             return value;
         }
         return null;
+    }
+
+    /**
+     * Whether rounding the decimal of the first argument at the scale of the second, or at zero without one, may fail:
+     * a mode that rounds away from zero at a power of ten above every integer digit overflows the result type, see
+     * {@link #checkRoundsToZero}, and a value of the maximum precision rounded at its first integer digit overflows
+     * the scale {@link Decimal256#round} divides at.
+     */
+    static boolean isRoundingFallible(ObjList<BoundExpression> args, RoundingMode roundingMode) {
+        final int type = args.getQuick(0).getDataType();
+        final int precision = ColumnType.getDecimalPrecision(type);
+        final int scale = ColumnType.getDecimalScale(type);
+        final boolean isRoundedAway = roundingMode == RoundingMode.UP || roundingMode == RoundingMode.CEILING || roundingMode == RoundingMode.FLOOR;
+        final int roundingScale;
+        if (args.size() < 2) {
+            roundingScale = 0;
+        } else if (args.getQuick(1) instanceof ConstantExpression scaleConst) {
+            roundingScale = scaleConst.getInt();
+        } else {
+            return isRoundedAway || precision == Decimals.MAX_PRECISION;
+        }
+        // binding folds a call over a NULL value, a NULL scale and a scale no smaller than the value's
+        return isRoundedAway && roundingScale < scale - precision
+                || precision == Decimals.MAX_PRECISION && roundingScale == scale - Decimals.MAX_PRECISION;
     }
 
     static int resolveResultType(ObjList<BoundExpression> args, RoundingMode roundingMode) {

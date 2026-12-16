@@ -109,6 +109,17 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
         return true;
     }
 
+    /**
+     * A coordinate fails when it is out of range, see {@link GeoDistanceMetersFunctionFactory#mayBeOutOfRange}.
+     */
+    @Override
+    public boolean isFallible(@Transient ObjList<BoundExpression> args) {
+        return GeoDistanceMetersFunctionFactory.mayBeOutOfRange(args.getQuick(0), 90)
+                || GeoDistanceMetersFunctionFactory.mayBeOutOfRange(args.getQuick(1), 180)
+                || GeoDistanceMetersFunctionFactory.mayBeOutOfRange(args.getQuick(2), 90)
+                || GeoDistanceMetersFunctionFactory.mayBeOutOfRange(args.getQuick(3), 180);
+    }
+
     @Override
     public Function newInstance(
             int position,

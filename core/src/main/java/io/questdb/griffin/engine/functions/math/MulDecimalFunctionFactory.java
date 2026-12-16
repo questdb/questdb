@@ -25,12 +25,15 @@
 package io.questdb.griffin.engine.functions.math;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.DecimalUtil;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.Decimal256;
+import io.questdb.std.Decimals;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
@@ -48,11 +51,14 @@ public class MulDecimalFunctionFactory implements FunctionFactory {
     }
 
     /**
-     * The product fails when it overflows the precision of its type.
+     * The product fails when its digits, or its scale, which they hold, exceed the maximum of a decimal.
      */
     @Override
     public boolean isFallible(@Transient ObjList<BoundExpression> args) {
-        return true;
+        final int leftType = DecimalUtil.getImplicitCastType(args.getQuick(0).getDataType());
+        final int rightType = DecimalUtil.getImplicitCastType(args.getQuick(1).getDataType());
+        return leftType == 0 || rightType == 0
+                || ColumnType.getDecimalPrecision(leftType) + ColumnType.getDecimalPrecision(rightType) > Decimals.MAX_PRECISION;
     }
 
     @Override

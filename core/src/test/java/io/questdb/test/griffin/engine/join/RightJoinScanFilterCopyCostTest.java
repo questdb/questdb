@@ -235,7 +235,6 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
 
             for (String where : new String[]{
                     "a.id > 0 AND md5(a.s) IS NOT NULL",
-                    "a.id > 0 AND replace(a.s, 'a', 'b') > ''",
                     "a.id > 0 AND lower(a.s) > ''",
                     "a.id > 0 AND to_str(a.ts, 'yyyy-MM-dd') > ''",
             }) {
@@ -247,6 +246,11 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                 Assert.assertEquals(plan, 1, countOccurrences(plan, "0<id"));
                 Assert.assertFalse(plan, plan.contains("0<a.id"));
             }
+            // replace() fails on a result above the configured size, so it filters the rows the join keeps
+            final String replaceWhere = "a.id > 0 AND replace(a.s, 'a', 'b') > ''";
+            final String replaceSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE " + replaceWhere + " ORDER BY a.id, b.k";
+            assertMatchesReference(replaceSql, equiRightJoinRef(replaceWhere, " ORDER BY a.id, a.k"));
+            assertEvaluatedAboveJoin(replaceSql, "replace(", "replace(", "0<id");
 
             // Mixed cheap + volatile + non-null-rejecting siblings
             final String volatileWhere = "a.id > 0 AND a.c >= rnd_int(-1000000, -100000, 0)";
@@ -301,12 +305,10 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             assertQuery(matmulDirect)
                     .noLeakCheck()
                     .returns("id\tk\n1\t1\n2\t2\n");
-            final String matmulDirectBelow = planFrom(matmulDirect, "Hash Join Light");
-            Assert.assertTrue(matmulDirectBelow, matmulDirectBelow.contains("0<id"));
-            Assert.assertEquals(matmulDirectBelow, 1, countOccurrences(matmulDirectBelow, "matmul"));
+            // matmul() fails on arrays whose shapes do not fit, so it filters the rows the join keeps
+            assertEvaluatedAboveJoin(matmulDirect, "matmul(", "matmul(", "0<id");
             final String matmulAmp = "SELECT arr_a.id, t1.k, b.k FROM arr_a CROSS JOIN t1 RIGHT JOIN b ON b.k = t1.k WHERE arr_a.id > 0 AND matmul(arr_a.m, ARRAY[[1.0], [1.0]])[1, 1] >= 0 ORDER BY arr_a.id, t1.k, b.k";
-            final String matmulAmpBelow = planFrom(matmulAmp, "Cross Join");
-            Assert.assertTrue(matmulAmpBelow, matmulAmpBelow.contains("matmul"));
+            assertEvaluatedAbove(matmulAmp, "Cross Join", "matmul(", "matmul(", "0<id");
         });
     }
 
@@ -734,30 +736,17 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     "sha256(a.bin) IS NOT NULL",
                     "a.s ~ '[a-z]+[0-9]+'",
                     "a.str ~ '[a-z]+[0-9]+'",
-                    "regexp_replace(a.s, '[0-9]+', 'X') > ''",
-                    "regexp_replace(a.str, '[0-9]+', 'X') > ''",
                     "a.s LIKE '%a%1%'",
                     "a.s ILIKE '%A%1%'",
                     "a.str LIKE '%a%1%'",
                     "glob(a.str, '*a*1*')",
                     "json_extract(a.j, '$.k') = 'v1'",
-                    "geo_distance_meters(a.lat, a.lon, 0.0, 0.0) < 500000",
-                    "replace(a.s, 'a', 'b') > ''",
-                    "replace(a.str, 'a', 'b') > ''",
                     "lower(a.s) > ''",
                     "lower(a.str) > ''",
                     "upper(a.s) > ''",
                     "upper(a.str) > ''",
                     "split_part(a.s, 'a', 1) > ''",
                     "split_part(a.str, 'a', 1) > ''",
-                    "lpad(a.s, 10) > ''",
-                    "lpad(a.s, 10, 'x') > ''",
-                    "lpad(a.str, 10) > ''",
-                    "lpad(a.str, 10, 'x') > ''",
-                    "rpad(a.s, 10) > ''",
-                    "rpad(a.s, 10, 'x') > ''",
-                    "rpad(a.str, 10) > ''",
-                    "rpad(a.str, 10, 'x') > ''",
                     "to_str(a.ts, 'yyyy-MM-dd') > ''",
                     "concat(a.s, a.s) > ''",
                     "concat(a.str, a.str) > ''",
@@ -779,7 +768,6 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     "strpos(a.str, 'a') > 0",
                     "a.s LIKE '%alpha1234%'",
                     "a.str ILIKE '%alpha%'",
-                    "geo_within_radius_latlon(a.lat, a.lon, a.lat, a.lon, 100.0)",
             };
 
             for (String where : predicates) {
@@ -787,6 +775,29 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                 assertMatchesReference(sql, equiRightJoinRef(where, ""));
                 final String below = planFrom(sql, "Hash Join Light");
                 Assert.assertEquals(sql + '\n' + below, 1, countOccurrences(below, "Filter"));
+            }
+
+            // these fail on a value of a column, past a configured size or out of a coordinate's range, so they filter
+            // the rows the join keeps
+            for (String[] fallible : new String[][]{
+                    {"regexp_replace(a.s, '[0-9]+', 'X') > ''", "regexp_replace("},
+                    {"regexp_replace(a.str, '[0-9]+', 'X') > ''", "regexp_replace("},
+                    {"geo_distance_meters(a.lat, a.lon, 0.0, 0.0) < 500000", "geo_distance_meters("},
+                    {"replace(a.s, 'a', 'b') > ''", "replace("},
+                    {"replace(a.str, 'a', 'b') > ''", "replace("},
+                    {"lpad(a.s, 10) > ''", "lpad("},
+                    {"lpad(a.s, 10, 'x') > ''", "lpad("},
+                    {"lpad(a.str, 10) > ''", "lpad("},
+                    {"lpad(a.str, 10, 'x') > ''", "lpad("},
+                    {"rpad(a.s, 10) > ''", "rpad("},
+                    {"rpad(a.s, 10, 'x') > ''", "rpad("},
+                    {"rpad(a.str, 10) > ''", "rpad("},
+                    {"rpad(a.str, 10, 'x') > ''", "rpad("},
+                    {"geo_within_radius_latlon(a.lat, a.lon, a.lat, a.lon, 100.0)", "geo_within_radius_latlon("},
+            }) {
+                final String sql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE " + fallible[0];
+                assertMatchesReference(sql, equiRightJoinRef(fallible[0], ""));
+                assertEvaluatedAboveJoin(sql, fallible[1], fallible[1]);
             }
 
             bindVariableService.clear();
@@ -889,7 +900,6 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     "a.id > 0 AND a.s ~ '[a-z]+[0-9]+'",
                     "a.id > 0 AND a.s !~ '^zzz$'",
                     "a.id > 0 AND a.str !~ '^zzz$'",
-                    "a.id > 0 AND regexp_replace(a.s, '[0-9]+', 'X') != ''",
                     "a.id > 0 AND sha256(a.s) IS NOT NULL",
                     "a.id > 0 AND json_extract(a.j, '$.k') = 'v1'",
                     "a.id > 0 AND md5(a.s) IS NULL",
@@ -911,6 +921,11 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                 Assert.assertEquals(sql + '\n' + below, 1, countOccurrences(below, "Filter"));
                 Assert.assertTrue(sql + '\n' + below, below.contains(where.endsWith("a.id > 0") ? " and 0<id)" : "filter: (0<id and "));
             }
+            // regexp_replace() fails on a result above the configured size, so it filters the rows the join keeps
+            final String regexpWhere = "a.id > 0 AND regexp_replace(a.s, '[0-9]+', 'X') != ''";
+            final String regexpSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE " + regexpWhere;
+            assertMatchesReference(regexpSql, equiRightJoinRef(regexpWhere, ""));
+            assertEvaluatedAboveJoin(regexpSql, "regexp_replace(", "regexp_replace(", "0<id");
         });
     }
 
@@ -1892,7 +1907,6 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     "a.s ILIKE '%alpha%'",
                     "a.s ILIKE '%alphaneedle12345%'",
                     "a.str LIKE '%alpha%'",
-                    "geo_within_radius_latlon(json_extract(a.j, '$.lat')::double, json_extract(a.j, '$.lon')::double, 37.77, -122.42, 100000.0)",
                     "within_box(json_extract(a.j, '$.lat')::double, json_extract(a.j, '$.lon')::double, 30.0, -130.0, 40.0, -110.0)",
                     "within_box(json_extract(a.j, '$.lat')::double, json_extract(a.j, '$.lon')::double, a.lat - 1.0, a.lon - 1.0, a.lat + 1.0, a.lon + 1.0)",
                     "within_radius(json_extract(a.j, '$.lat')::double, json_extract(a.j, '$.lon')::double, 37.77, -122.42, 10.0)",
@@ -1910,8 +1924,20 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                 Assert.assertTrue(sql + '\n' + below, below.contains("filter: (0<id and "));
             }
 
-            for (String cheapGeo : new String[]{
+            // geo_within_radius_latlon() fails on a coordinate out of range, so it filters the rows the join keeps
+            for (String fallibleGeo : new String[]{
+                    "geo_within_radius_latlon(json_extract(a.j, '$.lat')::double, json_extract(a.j, '$.lon')::double, 37.77, -122.42, 100000.0)",
                     "geo_within_radius_latlon(a.lat, a.lon, 37.77, -122.42, 100000.0)",
+            }) {
+                final String sql = "SELECT a.id, b.k FROM a_geo a RIGHT JOIN b ON a.id = b.k WHERE a.id > 0 AND " + fallibleGeo + " ORDER BY a.id, b.k";
+                final String refSql = "SELECT a.id, a.k FROM ("
+                        + "SELECT a.id, b.k, a.j, a.lat, a.lon FROM a_geo a RIGHT JOIN b ON a.id = b.k LIMIT 1_000_000_000"
+                        + ") a WHERE a.id > 0 AND " + fallibleGeo + " ORDER BY a.id, a.k";
+                assertMatchesReference(sql, refSql);
+                assertEvaluatedAboveJoin(sql, "geo_within_radius_latlon(", "geo_within_radius_latlon(", "0<id");
+            }
+
+            for (String cheapGeo : new String[]{
                     "within_box(a.lat, a.lon, 30.0, -130.0, 40.0, -110.0)",
                     "within_box(a.lat + 1.0, a.lon + 1.0, a.lat - 1.0, a.lon - 1.0, a.lat + 2.0, a.lon + 2.0)",
                     "within_radius(a.lat, a.lon, 37.77, -122.42, 10.0)",
@@ -1972,8 +1998,12 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                           : "within_box";
                 Assert.assertEquals("Expected single evaluation in outermost filter for: " + sql + '\n' + plan,
                         1, countOccurrences(plan, marker));
-                final String below = slicePlanFrom(plan, sql, "Hash Join Light");
-                assertEvaluatedInOrder(below, marker, " and 0<id)", "Frame forward scan on: a_geo");
+                if (marker.equals("geo_within_radius_latlon")) {
+                    // it fails on a coordinate out of range, so it filters the rows the joins keep
+                    assertEvaluatedAbove(sql, "Hash Join Light", marker, marker, "0<id");
+                } else {
+                    assertEvaluatedInOrder(slicePlanFrom(plan, sql, "Hash Join Light"), marker, " and 0<id)", "Frame forward scan on: a_geo");
+                }
             }
         });
     }
@@ -3255,7 +3285,9 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             assertReturnsWhereOuterJoinReduces(subOffsetSql, expectedHit, "inconvertible value: `bad` [STRING -> INT]");
             assertEvaluatedAboveJoin(subOffsetSql, "100<sub.s", "100<s", "st='filled'", "Interval forward scan");
 
-            assertFailsAsInnerJoin("""
+            // dateadd() over months fails on the February row 'bad', which the RIGHT JOIN keeps for b_sc id 2, so it
+            // filters the rows the join keeps, after sub.s = '200' dropped that row from the scan
+            assertReturnsWhereOuterJoinReduces("""
                     SELECT sub.id, b.val
                     FROM (
                         SELECT id, s, ts FROM a_feb
@@ -3265,6 +3297,10 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     RIGHT JOIN b_sc b ON sub.id = b.id
                     WHERE sub.s = '200' AND dateadd('M', 2_147_483_647, sub.ts) > '2024-01-01'
                     ORDER BY sub.id
+                    """, """
+                    id\tval
+                    1\t10
+                    1\t10
                     """, "out of bounds");
             assertQuery("""
                     SELECT sub.id, b.val

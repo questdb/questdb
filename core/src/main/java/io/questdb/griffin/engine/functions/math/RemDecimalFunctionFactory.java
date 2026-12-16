@@ -27,12 +27,15 @@ package io.questdb.griffin.engine.functions.math;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.DecimalUtil;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
+import io.questdb.std.Decimals;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
@@ -50,11 +53,21 @@ public class RemDecimalFunctionFactory implements FunctionFactory {
     }
 
     /**
-     * The remainder fails when the divisor is zero.
+     * The remainder fails when the divisor is zero, and when the scale or the digits of the operand
+     * {@link Decimal256#modulo} scales up to the scale of the other exceed the maximum of a decimal.
      */
     @Override
     public boolean isFallible(@Transient ObjList<BoundExpression> args) {
-        return true;
+        final int leftType = DecimalUtil.getImplicitCastType(args.getQuick(0).getDataType());
+        final int rightType = DecimalUtil.getImplicitCastType(args.getQuick(1).getDataType());
+        if (leftType == 0 || rightType == 0 || !(args.getQuick(1) instanceof ConstantExpression divisor) || divisor.isZero()) {
+            return true;
+        }
+        final int leftScale = ColumnType.getDecimalScale(leftType);
+        final int rightScale = ColumnType.getDecimalScale(rightType);
+        final int scale = Math.max(leftScale, rightScale);
+        return leftScale != rightScale && scale >= Decimals.MAX_SCALE
+                || Math.max(ColumnType.getDecimalPrecision(leftType) - leftScale, ColumnType.getDecimalPrecision(rightType) - rightScale) + scale > Decimals.MAX_PRECISION;
     }
 
     @Override

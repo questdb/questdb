@@ -143,6 +143,21 @@ public class DoubleArrayAccessFunctionFactory implements FunctionFactory {
         return "[](D[]LV)";
     }
 
+    /**
+     * An index that is not constant fails when it is zero or out of the INT range, as does a constant index of zero
+     * and a slice bound that is not constant when it is zero; code generation checks constant slice bounds.
+     */
+    @Override
+    public boolean isFallible(@Transient ObjList<BoundExpression> args) {
+        for (int i = 1, n = args.size(); i < n; i++) {
+            final BoundExpression arg = args.getQuick(i);
+            if (ColumnType.isInterval(arg.getDataType()) ? !arg.isConstant() : !(arg instanceof ConstantExpression index) || index.isZero()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     @Override
     public Function newInstance(
             int position,
