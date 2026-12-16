@@ -655,7 +655,6 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
 
                             default:
                                 // Always set full path when using thread static path
-                                operationExecutor.setNowAndFixClock(commitTimestamp, writer.getTimestampType());
                                 tempPath.of(engine.getConfiguration().getDbRoot()).concat(tableToken).slash().putAscii(WAL_NAME_BASE).put(walId).slash().put(segmentId);
                                 final long start = microClock.getTicks();
 
@@ -1186,7 +1185,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     walTelemetryFacade.store(WAL_TXN_APPLY_START, writer.getTableToken(), walId, seqTxn, -1L, -1L, start - commitTimestamp, Numbers.LONG_NULL, Numbers.LONG_NULL);
                     writer.clearCommittedChangedPartitionTimestamps();
                     try {
-                        processWalSql(writer, sqlInfo, operationExecutor, seqTxn);
+                        processWalSql(writer, sqlInfo, operationExecutor, seqTxn, commitTimestamp);
                     } finally {
                         // An ATTACH PARTITION or an UPDATE that published a _txn commit records the partitions it
                         // changed, including a partial ATTACH or a post-commit failure inside TableWriter.
@@ -1451,9 +1450,17 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
         }
     }
 
-    private void processWalSql(TableWriter tableWriter, WalEventCursor.SqlInfo sqlInfo, OperationExecutor operationExecutor, long seqTxn) {
+    private void processWalSql(
+            TableWriter tableWriter,
+            WalEventCursor.SqlInfo sqlInfo,
+            OperationExecutor operationExecutor,
+            long seqTxn,
+            long commitTimestamp
+    ) {
         final int cmdType = sqlInfo.getCmdType();
         final CharSequence sql = sqlInfo.getSql();
+        // Sequencer commitTimestamp is always in microseconds regardless of the table's timestamp type.
+        operationExecutor.setNowAndFixClock(commitTimestamp, ColumnType.TIMESTAMP_MICRO);
         operationExecutor.resetRnd(sqlInfo.getRndSeed0(), sqlInfo.getRndSeed1());
         sqlInfo.populateBindVariableService(operationExecutor.getBindVariableService());
         try {

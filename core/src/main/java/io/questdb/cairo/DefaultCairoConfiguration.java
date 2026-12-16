@@ -1346,6 +1346,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public int getSqlIntervalMaxExpandedLeaves() {
+        return 4_194_304;
+    }
+
+    @Override
     public int getSqlIntervalMaxIntervalsAfterMerge() {
         return 1024;
     }

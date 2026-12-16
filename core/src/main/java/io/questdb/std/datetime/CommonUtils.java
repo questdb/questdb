@@ -435,6 +435,16 @@ public class CommonUtils {
         return ((dayOfTheWeekOfEndOfPreviousYear <= 3) ? 0 : 7) - dayOfTheWeekOfEndOfPreviousYear;
     }
 
+    /**
+     * Computes the remainder of the non-negative difference {@code ts - offset} modulo a positive
+     * {@code interval} when {@code ts >= offset}. When {@code offset < 0} and
+     * {@code ts > Long.MAX_VALUE + offset}, the signed difference {@code ts - offset} wraps
+     * negative, while its unsigned 64-bit value still equals the exact mathematical difference.
+     */
+    public static long getOffsetRemainder(long diff, long interval) {
+        return diff >= 0 ? diff % interval : Long.remainderUnsigned(diff, interval);
+    }
+
     public static int getStrideMultiple(CharSequence str, int position) throws SqlException {
         if (str != null) {
             if (Chars.equals(str, '-')) {

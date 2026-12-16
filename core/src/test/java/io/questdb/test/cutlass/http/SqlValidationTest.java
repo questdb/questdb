@@ -24,11 +24,15 @@
 
 package io.questdb.test.cutlass.http;
 
+import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriter;
 import io.questdb.std.Rnd;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
 import org.junit.Test;
 
 public class SqlValidationTest extends AbstractCairoTest {
@@ -322,6 +326,217 @@ public class SqlValidationTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testValidateTickDateVariableAlterPartitionAndLimit() throws Exception {
+        final long now1200 = MicrosFormatUtils.parseTimestamp("2024-01-02T12:00:00.000000Z");
+        final long now0300 = MicrosFormatUtils.parseTimestamp("2024-01-02T03:00:00.000000Z");
+        execute("CREATE TABLE t_wal (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+        execute("""
+                INSERT INTO t_wal VALUES
+                ('2024-01-02T08:00:00.000000Z', 1),
+                ('2024-01-02T10:00:00.000000Z', 2),
+                ('2024-01-02T11:00:00.000000Z', 3),
+                ('2024-01-02T13:00:00.000000Z', 4)
+                """);
+        execute("CREATE TABLE t_wal_ns (ts TIMESTAMP_NS, v INT) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+        execute("""
+                INSERT INTO t_wal_ns VALUES
+                ('2024-01-02T08:00:00.000000000Z', 1),
+                ('2024-01-02T10:00:00.000000000Z', 2)
+                """);
+        execute("CREATE TABLE t_nonwal (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
+        execute("""
+                INSERT INTO t_nonwal VALUES
+                ('2024-01-02T08:00:00.000000Z', 1),
+                ('2024-01-02T10:00:00.000000Z', 2)
+                """);
+        execute("CREATE TABLE t_lim (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("""
+                INSERT INTO t_lim
+                SELECT timestamp_sequence('2024-01-02T00:00:00.000000Z', 60_000_000L), x::int
+                FROM long_sequence(15)
+                """);
+        drainWalQueue();
+
+        final String lim1 = "SELECT ts, v FROM t_lim ORDER BY ts DESC, v ASC LIMIT CASE WHEN now() IN '$today + 570m..$now' THEN 10 ELSE 5 END";
+        final String lim2 = "SELECT ts, v FROM t_lim ORDER BY ts DESC, v ASC LIMIT CASE WHEN now() IN '$today + 60m..$now - 6h' THEN 10 ELSE 5 END";
+        final String lim3 = "SELECT ts, v FROM t_lim ORDER BY ts DESC, v ASC LIMIT CASE WHEN now() IN '[$now..$today + 1024d]T09:00' THEN 10 ELSE 5 END";
+        final String limSignFlip = "SELECT ts, v FROM t_lim ORDER BY ts DESC, v ASC LIMIT CASE WHEN now() IN '$today + 570m..$now' THEN -5 ELSE 10 END";
+        final String badAlter = "ALTER TABLE t_wal DROP PARTITION WHERE ts IN '$today;1x'";
+        final String badLimit = "SELECT ts, v FROM t_lim ORDER BY ts DESC, v ASC LIMIT CASE WHEN now() IN '$today;1x' THEN 10 ELSE 5 END";
+        final String overLimitAlter = "ALTER TABLE t_wal DROP PARTITION WHERE ts IN '[$today..$today + 2000d]T09:00'";
+
+        // At 03:00 (validation clock before range start), time-dependent reversed ranges in WAL
+        // ALTER PARTITION, non-WAL validation, and multi-key ORDER BY ... LIMIT still validate
+        // cleanly, while syntax and live-clock interval-limit errors still fail validation.
+        getSimpleTester()
+                .withMicrosecondClock(() -> now0300)
+                .withNanosClock(() -> now0300 * 1_000L)
+                .run((_, _) -> {
+                    try (TestHttpClient client = new TestHttpClient()) {
+                        for (String sql : new String[]{
+                                "ALTER TABLE t_wal DROP PARTITION WHERE ts IN '$today + 570m..$now'",
+                                "ALTER TABLE t_wal CONVERT PARTITION TO PARQUET WHERE ts IN '$today + 570m..$now'",
+                                "ALTER TABLE t_wal CONVERT PARTITION TO NATIVE WHERE ts IN '$today + 570m..$now'",
+                                "ALTER TABLE t_wal DETACH PARTITION WHERE ts IN '$today + 570m..$now'",
+                                "ALTER TABLE t_wal_ns DROP PARTITION WHERE ts IN '$today + 570m..$now'",
+                                "ALTER TABLE t_nonwal DROP PARTITION WHERE ts NOT IN '$today + 570m..$now'"
+                        }) {
+                            client.assertGet("/api/v1/sql/validate", "{\"queryType\":\"ALTER TABLE\"}", sql);
+                        }
+
+                        // Non-WAL validation runs filterPartitions with empty intervals at 03:00,
+                        // reporting no matched partitions rather than failing with Invalid date range.
+                        client.assertGet(
+                                "/api/v1/sql/validate",
+                                "{\"query\":\"ALTER TABLE t_nonwal DROP PARTITION WHERE ts IN '$today + 570m..$now'\",\"error\":\"no partitions matched WHERE clause\",\"position\":42}",
+                                "ALTER TABLE t_nonwal DROP PARTITION WHERE ts IN '$today + 570m..$now'"
+                        );
+
+                        for (String sql : new String[]{lim1, lim2, limSignFlip}) {
+                            client.assertGet(
+                                    "/api/v1/sql/validate",
+                                    "{\"query\":\"" + sql + "\",\"columns\":[{\"name\":\"ts\",\"type\":\"TIMESTAMP\"},{\"name\":\"v\",\"type\":\"INT\"}],\"timestamp\":0}",
+                                    sql
+                            );
+                        }
+
+                        client.assertGet(
+                                "/api/v1/sql/validate",
+                                "{\"query\":\"" + badAlter + "\",\"error\":\"Invalid duration unit: x\",\"position\":" + badAlter.indexOf('\'') + "}",
+                                badAlter
+                        );
+                        client.assertGet(
+                                "/api/v1/sql/validate",
+                                "{\"query\":\"" + badLimit + "\",\"error\":\"Invalid duration unit: x\",\"position\":" + badLimit.indexOf('\'') + "}",
+                                badLimit
+                        );
+                        client.assertGet(
+                                "/api/v1/sql/validate",
+                                "{\"query\":\"" + overLimitAlter + "\",\"error\":\"Date range expansion produces too many intervals (max 1024)\",\"position\":" + overLimitAlter.indexOf('\'') + "}",
+                                overLimitAlter
+                        );
+                        final String maxAt0300 = "ALTER TABLE t_wal DROP PARTITION WHERE ts IN '[$now..$today + 1024d]T09:00'";
+                        client.assertGet(
+                                "/api/v1/sql/validate",
+                                "{\"query\":\"" + maxAt0300 + "\",\"error\":\"Date range expansion produces too many intervals (max 1024)\",\"position\":" + maxAt0300.indexOf('\'') + "}",
+                                maxAt0300
+                        );
+
+                        // Malformed, invalid-timezone, and over-limit runtime-constant partition
+                        // filters fail /api/v1/sql/validate while a valid reversed runtime-const
+                        // range still validates cleanly at 03:00.
+                        final String badRuntimeWal = "ALTER TABLE t_wal DROP PARTITION WHERE ts NOT IN to_str(now(), 'yyyy/MM/dd')";
+                        client.assertGet(
+                                "/api/v1/sql/validate",
+                                "{\"query\":\"" + badRuntimeWal + "\",\"error\":\"Invalid date: 2024/01/02\",\"position\":" + badRuntimeWal.indexOf("to_str") + "}",
+                                badRuntimeWal
+                        );
+                        final String badRuntimeNonWal = "ALTER TABLE t_nonwal DROP PARTITION WHERE ts NOT IN to_str(now(), 'yyyy/MM/dd')";
+                        client.assertGet(
+                                "/api/v1/sql/validate",
+                                "{\"query\":\"" + badRuntimeNonWal + "\",\"error\":\"Invalid date: 2024/01/02\",\"position\":" + badRuntimeNonWal.indexOf("to_str") + "}",
+                                badRuntimeNonWal
+                        );
+                        final String badTzRuntimeWal = "ALTER TABLE t_wal DROP PARTITION WHERE ts NOT IN concat(to_str(now(), 'yyyy-MM-dd'), '@Invalid/Zone')";
+                        client.assertGet(
+                                "/api/v1/sql/validate",
+                                "{\"query\":\"" + badTzRuntimeWal + "\",\"error\":\"invalid timezone: Invalid/Zone\",\"position\":" + badTzRuntimeWal.indexOf("concat") + "}",
+                                badTzRuntimeWal
+                        );
+                        final String overLimitRuntimeWal = "ALTER TABLE t_wal DROP PARTITION WHERE ts NOT IN concat('[$today..$today + ', to_str(now(), 'yyyy'), 'd]T09:00')";
+                        client.assertGet(
+                                "/api/v1/sql/validate",
+                                "{\"query\":\"" + overLimitRuntimeWal + "\",\"error\":\"Date range expansion produces too many intervals (max 1024)\",\"position\":" + overLimitRuntimeWal.indexOf("concat") + "}",
+                                overLimitRuntimeWal
+                        );
+                        client.assertGet(
+                                "/api/v1/sql/validate",
+                                "{\"queryType\":\"ALTER TABLE\"}",
+                                "ALTER TABLE t_wal DROP PARTITION WHERE ts NOT IN concat('$today + 570m..', CASE WHEN now() > 0 THEN '$now' ELSE '$now' END)"
+                        );
+                    }
+                });
+
+        // At 12:00 (live clock after range start), all valid ALTER PARTITION and LIMIT statements
+        // validate cleanly, including [$now..$today + 1024d]T09:00 and non-WAL IN matching 10:00.
+        getSimpleTester()
+                .withMicrosecondClock(() -> now1200)
+                .withNanosClock(() -> now1200 * 1_000L)
+                .run((_, _) -> {
+                    try (TestHttpClient client = new TestHttpClient()) {
+                        for (String sql : new String[]{
+                                "ALTER TABLE t_wal DROP PARTITION WHERE ts IN '$today + 570m..$now'",
+                                "ALTER TABLE t_wal DROP PARTITION WHERE ts IN '[$now..$today + 1024d]T09:00'",
+                                "ALTER TABLE t_nonwal DROP PARTITION WHERE ts IN '$today + 570m..$now'",
+                                "ALTER TABLE t_nonwal DROP PARTITION WHERE ts NOT IN '$today + 570m..$now'"
+                        }) {
+                            client.assertGet("/api/v1/sql/validate", "{\"queryType\":\"ALTER TABLE\"}", sql);
+                        }
+                        for (String sql : new String[]{lim1, lim2, lim3, limSignFlip}) {
+                            client.assertGet(
+                                    "/api/v1/sql/validate",
+                                    "{\"query\":\"" + sql + "\",\"columns\":[{\"name\":\"ts\",\"type\":\"TIMESTAMP\"},{\"name\":\"v\",\"type\":\"INT\"}],\"timestamp\":0}",
+                                    sql
+                            );
+                        }
+                    }
+                });
+
+        // Validation must not modify t_nonwal.
+        assertQuery("SELECT v FROM t_nonwal ORDER BY ts")
+                .expectSize()
+                .returns("""
+                        v
+                        1
+                        2
+                        """);
+    }
+
+    @Test
+    public void testValidationDynamicPivotNowAndToday() throws Exception {
+        final long day1Noon = MicrosFormatUtils.parseTimestamp("2026-06-14T12:00:00.000000Z");
+        final long day2Noon = MicrosFormatUtils.parseTimestamp("2026-06-15T12:00:00.000000Z");
+        setCurrentMicros(day2Noon);
+        execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO t VALUES
+                ('2026-06-14T10:00:00.000000Z', 'day1', 10),
+                ('2026-06-15T10:00:00.000000Z', 'day2', 20)
+                """);
+        final String nowSql = "SELECT * FROM t PIVOT (sum(v) FOR sym IN (SELECT sym FROM t WHERE ts <= now()))";
+        final String notInTodaySql = "SELECT * FROM t PIVOT (sum(v) FOR sym IN (SELECT sym FROM t WHERE ts NOT IN '$today'))";
+        final String inTodaySql = "SELECT * FROM t PIVOT (sum(v) FOR sym IN (SELECT sym FROM t WHERE ts IN '$today'))";
+        final String expectedNow = "{\"query\":\"" + nowSql + "\",\"columns\":[{\"name\":\"day1\",\"type\":\"LONG\"},{\"name\":\"day2\",\"type\":\"LONG\"}],\"timestamp\":-1}";
+        final String expectedNotInToday = "{\"query\":\"" + notInTodaySql + "\",\"columns\":[{\"name\":\"day1\",\"type\":\"LONG\"}],\"timestamp\":-1}";
+        final String expectedInToday = "{\"query\":\"" + inTodaySql + "\",\"columns\":[{\"name\":\"day2\",\"type\":\"LONG\"}],\"timestamp\":-1}";
+
+        getSimpleTester().withMicrosecondClock(() -> currentMicros).run((_, _) -> {
+            // Fresh connection with no prior /exec (nowMicros would be 0 without initNow()).
+            try (TestHttpClient client = new TestHttpClient()) {
+                client.assertGet("/api/v1/sql/validate", expectedNow, nowSql);
+            }
+            try (TestHttpClient client = new TestHttpClient()) {
+                client.assertGet("/api/v1/sql/validate", expectedNotInToday, notInTodaySql);
+            }
+
+            // Reused keep-alive connection whose prior request ran on day 1.
+            try (TestHttpClient client = new TestHttpClient()) {
+                client.setKeepConnection(true);
+                currentMicros = day1Noon;
+                client.assertGet(
+                        "/exec",
+                        "{\"query\":\"SELECT 1\",\"columns\":[{\"name\":\"1\",\"type\":\"INT\"}],\"timestamp\":-1,\"dataset\":[[1]],\"count\":1}",
+                        "SELECT 1"
+                );
+                currentMicros = day2Noon;
+                client.assertGet("/api/v1/sql/validate", expectedNow, nowSql);
+                client.assertGet("/api/v1/sql/validate", expectedNotInToday, notInTodaySql);
+                client.assertGet("/api/v1/sql/validate", expectedInToday, inTodaySql);
+            }
+        });
+    }
+
+    @Test
     public void testValidationOk() throws Exception {
         execute("create table xyz as (select rnd_int() a from long_sequence(1000))");
         Rnd rnd = TestUtils.generateRandom(LOG);
@@ -337,6 +552,133 @@ public class SqlValidationTest extends AbstractCairoTest {
                         );
                     }
                 });
+    }
+
+    @Test
+    public void testValidationPivotInSubqueryDateVarTickRanges() throws Exception {
+        final long now0300 = MicrosFormatUtils.parseTimestamp("2024-01-02T03:00:00.000000Z");
+        final long now1200 = MicrosFormatUtils.parseTimestamp("2024-01-02T12:00:00.000000Z");
+        setCurrentMicros(now1200);
+        execute("CREATE TABLE t_pivot (ts TIMESTAMP, sym SYMBOL, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("""
+                INSERT INTO t_pivot VALUES
+                ('2024-01-02T08:00:00.000000Z', 'early', 10),
+                ('2024-01-02T09:00:00.000000Z', 'd0_09', 15),
+                ('2024-01-02T10:00:00.000000Z', 'midday', 25),
+                ('2024-01-02T13:00:00.000000Z', 'late', 20),
+                ('2024-01-03T09:00:00.000000Z', 'd1_09', 30)
+                """);
+        drainWalQueue();
+
+        final String notInSql = "SELECT * FROM t_pivot PIVOT (sum(v) FOR sym IN (SELECT sym FROM t_pivot WHERE ts NOT IN '$today + 570m..$now'))";
+        final String bareInSql = "SELECT * FROM t_pivot PIVOT (sum(v) FOR sym IN (SELECT sym FROM t_pivot WHERE ts IN '$today + 570m..$now'))";
+        final String limitSql = "SELECT * FROM t_pivot PIVOT (sum(v) FOR sym IN (SELECT sym FROM t_pivot WHERE ts IN '[$now..$today + 1024d]T09:00'))";
+        final String nonPivotSql = "SELECT ts, v FROM t_pivot WHERE ts IN '$today + 570m..$now' AND v > 0";
+
+        final String expectedNotIn = "{\"query\":\"" + notInSql + "\","
+                + "\"columns\":[{\"name\":\"early\",\"type\":\"LONG\"},{\"name\":\"d0_09\",\"type\":\"LONG\"},"
+                + "{\"name\":\"late\",\"type\":\"LONG\"},{\"name\":\"d1_09\",\"type\":\"LONG\"}],\"timestamp\":-1}";
+        final String expectedBareIn = "{\"query\":\"" + bareInSql + "\","
+                + "\"columns\":[{\"name\":\"midday\",\"type\":\"LONG\"}],\"timestamp\":-1}";
+        final String expectedLimit = "{\"query\":\"" + limitSql + "\","
+                + "\"columns\":[{\"name\":\"d1_09\",\"type\":\"LONG\"}],\"timestamp\":-1}";
+        final String expectedNonPivot = "{\"query\":\"" + nonPivotSql + "\","
+                + "\"columns\":[{\"name\":\"ts\",\"type\":\"TIMESTAMP\"},{\"name\":\"v\",\"type\":\"INT\"}],\"timestamp\":0}";
+
+        getSimpleTester()
+                .withMicrosecondClock(testMicrosClock)
+                .run((_, _) -> {
+                    // Fresh HTTP connections at 12:00 (nowMicros == 0 before validate)
+                    currentMicros = now1200;
+                    try (TestHttpClient client = new TestHttpClient()) {
+                        client.assertGet("/api/v1/sql/validate", expectedNotIn, notInSql);
+                        client.assertGet("/api/v1/sql/validate", expectedBareIn, bareInSql);
+                        client.assertGet("/api/v1/sql/validate", expectedLimit, limitSql);
+                    }
+
+                    // Keep-alive HTTP connection after /exec at 03:00 -> /validate at 12:00
+                    try (TestHttpClient client = new TestHttpClient()) {
+                        client.setKeepConnection(true);
+                        currentMicros = now0300;
+                        client.assertGet(
+                                "/exec",
+                                "{\"query\":\"SELECT 1\",\"columns\":[{\"name\":\"1\",\"type\":\"INT\"}],\"timestamp\":-1,\"dataset\":[[1]],\"count\":1}",
+                                "SELECT 1"
+                        );
+                        currentMicros = now1200;
+                        client.assertGet("/api/v1/sql/validate", expectedNotIn, notInSql);
+                        client.assertGet("/api/v1/sql/validate", expectedLimit, limitSql);
+
+                        // At wall clock 03:00, PIVOT ranges genuinely fail while non-PIVOT validation still succeeds
+                        currentMicros = now0300;
+                        client.assertGet(
+                                "/api/v1/sql/validate",
+                                "{\"query\":\"" + notInSql + "\",\"error\":\"Invalid date range: start is after end\",\"position\":" + notInSql.indexOf('\'') + "}",
+                                notInSql
+                        );
+                        client.assertGet(
+                                "/api/v1/sql/validate",
+                                "{\"query\":\"" + limitSql + "\",\"error\":\"Date range expansion produces too many intervals (max 1024)\",\"position\":" + limitSql.indexOf('\'') + "}",
+                                limitSql
+                        );
+                        client.assertGet("/api/v1/sql/validate", expectedNonPivot, nonPivotSql);
+
+                        // Connection keeps answering cleanly after validation errors
+                        currentMicros = now1200;
+                        client.assertGet("/api/v1/sql/validate", expectedNotIn, notInSql);
+                    }
+                });
+    }
+
+    @Test
+    public void testAlterPartitionReversedNotInOnReadOnlyPartitionOverHttp() throws Exception {
+        final long nowNoon = MicrosFormatUtils.parseTimestamp("2024-01-02T12:00:00.000000Z");
+        setCurrentMicros(nowNoon);
+        try {
+            execute("CREATE TABLE t_ro_http (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t_ro_http VALUES ('2024-01-01T12:00:00.000000Z', 1), ('2024-01-02T12:00:00.000000Z', 2)");
+            drainWalQueue();
+            final TableToken tt = engine.verifyTableName("t_ro_http");
+            try (TableWriter w = getWriter("t_ro_http")) {
+                w.getTxWriter().setPartitionReadOnly(0, true);
+                w.bumpPartitionTableVersion();
+                w.commit();
+            }
+            engine.releaseAllWriters();
+            engine.releaseAllReaders();
+
+            final String bracketLit = "ALTER TABLE t_ro_http DETACH PARTITION WHERE ts NOT IN '[$tomorrow..$yesterday]T[00..01]:00'";
+            final String runtimeConst = "ALTER TABLE t_ro_http DETACH PARTITION WHERE ts NOT IN concat('[$tomorrow..$yesterday]', left(to_str(now(), 'yyyy'), 0))";
+            final String validNotIn = "ALTER TABLE t_ro_http DETACH PARTITION WHERE ts NOT IN '2024-01-02'";
+
+            getSimpleTester()
+                    .withMicrosecondClock(() -> nowNoon)
+                    .withNanosClock(() -> nowNoon * 1_000L)
+                    .run((_, _) -> {
+                        try (TestHttpClient client = new TestHttpClient()) {
+                            for (String endpoint : new String[]{"/exec", "/api/v1/sql/validate"}) {
+                                client.assertGet(
+                                        endpoint,
+                                        "{\"query\":\"" + bracketLit + "\",\"error\":\"Invalid date range: start is after end\",\"position\":" + bracketLit.indexOf('\'') + "}",
+                                        bracketLit
+                                );
+                                client.assertGet(
+                                        endpoint,
+                                        "{\"query\":\"" + runtimeConst + "\",\"error\":\"Invalid date range: start is after end\",\"position\":" + runtimeConst.indexOf("concat") + "}",
+                                        runtimeConst
+                                );
+                                client.assertGet(
+                                        endpoint,
+                                        "{\"query\":\"" + validNotIn + "\",\"error\":\"cannot detach partition, partition is read-only [table=t_ro_http, partition=2024-01-01]\",\"position\":" + validNotIn.indexOf("ts NOT IN") + "}",
+                                        validNotIn
+                                );
+                            }
+                        }
+                    });
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tt));
+        } finally {
+            setCurrentMicros(-1);
+        }
     }
 
     @Test

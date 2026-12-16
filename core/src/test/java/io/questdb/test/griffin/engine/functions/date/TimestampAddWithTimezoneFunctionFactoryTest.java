@@ -138,6 +138,206 @@ public class TimestampAddWithTimezoneFunctionFactoryTest extends AbstractFunctio
     }
 
     @Test
+    public void testCalendarNegativeUnderflowAndBoundaries() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Constant-folded scalar calendar underflows clamp to NULL instead of wrapping into
+            //    year 2262 / 294247 (positive offsets) or shifting to bogus 1677 dates (negative offsets).
+            assertQuery("SELECT dateadd('y', -300, '1970-01-01T00:00:00Z'::TIMESTAMP_NS, '+02:00') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n\n");
+            assertQuery("SELECT dateadd('y', -300_000, '1970-01-01T00:00:00Z'::TIMESTAMP, '+02:00') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n\n");
+            assertQuery("SELECT dateadd('y', -300, '1970-01-01T00:00:00Z'::TIMESTAMP_NS, '-05:00') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n\n");
+            assertQuery("SELECT dateadd('y', -300, '1970-01-01T00:00:00Z'::TIMESTAMP_NS, 'UTC') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n\n");
+            assertQuery("SELECT dateadd('y', -300, '1970-01-01T00:00:00Z'::TIMESTAMP_NS, 'Europe/Berlin') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n\n");
+            assertQuery("SELECT dateadd('y', -300, '1970-01-01T00:00:00Z'::TIMESTAMP_NS, 'America/New_York') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n\n");
+            assertQuery("SELECT dateadd('M', -3_600, '1970-01-01T00:00:00Z'::TIMESTAMP_NS, '+02:00') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n\n");
+            assertQuery("SELECT dateadd('M', -3_600_000, '1970-01-01T00:00:00Z'::TIMESTAMP, '+02:00') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n\n");
+            assertQuery("SELECT dateadd('M', -3_600, '1970-01-01T00:00:00Z'::TIMESTAMP_NS, '-05:00') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n\n");
+            assertQuery("SELECT dateadd('y', -5, null::TIMESTAMP_NS, '+02:00') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n\n");
+
+            // 2. Exact year-count thresholds (representable vs clamped) for TIMESTAMP_NS and TIMESTAMP.
+            assertQuery("SELECT dateadd('y', -292, '1970-01-01'::TIMESTAMP_NS, '+02:00') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n1678-01-01T00:00:00.000000000Z\n");
+            assertQuery("SELECT dateadd('y', -293, '1970-01-01'::TIMESTAMP_NS, '+02:00') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n\n");
+            assertQuery("SELECT dateadd('y', -292_277, '1970-01-01'::TIMESTAMP, '+02:00') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n-290307-01-01T00:00:00.000000Z\n");
+            assertQuery("SELECT dateadd('y', -292_278, '1970-01-01'::TIMESTAMP, '+02:00') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n\n");
+            assertQuery("SELECT dateadd('y', -348, '2026-04-01T00:00:00Z'::TIMESTAMP_NS, 'Europe/Berlin') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n1678-04-01T01:06:32.000000000Z\n");
+            assertQuery("SELECT dateadd('y', -349, '2026-04-01T00:00:00Z'::TIMESTAMP_NS, 'Europe/Berlin') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n\n");
+            assertQuery("SELECT dateadd('y', -349, '2026-12-05T12:00:00Z'::TIMESTAMP_NS, 'Europe/Berlin') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n1677-12-05T12:06:32.000000000Z\n");
+            assertQuery("SELECT dateadd('y', -350, '2026-12-05T12:00:00Z'::TIMESTAMP_NS, 'Europe/Berlin') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n\n");
+
+            // 3. Post-add subtraction underflow window (localTimestamp in (Long.MIN_VALUE, Long.MIN_VALUE + localOffset])
+            //    and exact +1 tick above Long.MIN_VALUE.
+            assertQuery("SELECT dateadd('y', -293, '1970-09-21T00:00:00Z'::TIMESTAMP_NS, '+02:00') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n\n");
+            assertQuery("SELECT dateadd('y', -293, '1970-09-21T00:12:43.145224192Z'::TIMESTAMP_NS, '+02:00') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n\n");
+            assertQuery("SELECT dateadd('y', -293, '1970-09-21T00:12:43.145224193Z'::TIMESTAMP_NS, '+02:00') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n1677-09-21T00:12:43.145224193Z\n");
+            assertQuery("SELECT dateadd('y', -293, '1970-09-21T12:00:00Z'::TIMESTAMP_NS, 'America/Sitka') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n\n");
+            assertQuery("SELECT dateadd('y', -292_278, '1970-12-21T19:00:00Z'::TIMESTAMP, '+02:00') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n\n");
+            assertQuery("SELECT dateadd('y', -292_278, '1970-12-21T19:59:05.224192Z'::TIMESTAMP, '+02:00') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n\n");
+            assertQuery("SELECT dateadd('y', -292_278, '1970-12-21T19:59:05.224193Z'::TIMESTAMP, '+02:00') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n-290308-12-21T19:59:05.224193Z\n");
+
+            // 4. Pre-add negative-offset underflow (timestamp + offset <= Long.MIN_VALUE) clamps to NULL
+            //    instead of wrapping into year 2262 and subtracting into 2261.
+            assertQuery("SELECT dateadd('y', -1, '1677-09-21T02:00:00Z'::TIMESTAMP_NS, '-05:00') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n\n");
+            assertQuery("SELECT dateadd('y', -1, '1677-09-21T05:12:43.145224192Z'::TIMESTAMP_NS, '-05:00') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n\n");
+            assertQuery("SELECT dateadd('y', -1, '1678-09-21T06:00:00Z'::TIMESTAMP_NS, '-05:00') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n1677-09-21T06:00:00.000000000Z\n");
+            assertQuery("SELECT dateadd('y', -1, '-290308-12-21T21:00:00Z'::TIMESTAMP, '-05:00') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n\n");
+
+            // 5. Valid stride >= 0 boundary instants whose intermediate local timestamp wraps past
+            //    Long.MAX_VALUE / Long.MIN_VALUE and unwraps back to an exact UTC instant stay preserved.
+            assertQuery("SELECT dateadd('y', 1, '2261-04-11T23:00:00Z'::TIMESTAMP_NS, '+09:00') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n2262-04-11T23:00:00.000000000Z\n");
+            assertQuery("SELECT dateadd('y', 1, '2261-04-11T14:47:16.854775808Z'::TIMESTAMP_NS, '+09:00') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n2262-04-11T14:47:16.854775808Z\n");
+            assertQuery("SELECT dateadd('y', 0, '1677-09-21T02:12:43.145224192Z'::TIMESTAMP_NS, '-02:00') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n1677-09-21T02:12:43.145224192Z\n");
+            assertQuery("SELECT dateadd('y', 0, '2262-04-11T23:00:00Z'::TIMESTAMP_NS, '+09:00') AS d")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("d\n2262-04-11T23:00:00.000000000Z\n");
+
+            // 6. Table WHERE predicates and all three factory specializations (const stride, variable/bind
+            //    stride, dynamic period and timezone).
+            execute("CREATE TABLE t_cal_underflow (id INT, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY YEAR");
+            execute("""
+                    INSERT INTO t_cal_underflow VALUES
+                        (1, '1970-01-01T00:00:00Z'::TIMESTAMP_NS),
+                        (2, '1970-06-15T12:00:00Z'::TIMESTAMP_NS)
+                    """);
+            assertQuery("SELECT id FROM t_cal_underflow WHERE dateadd('y', -300, ts, '+02:00') > '2025-01-01'")
+                    .noLeakCheck()
+                    .returns("id\n");
+            assertQuery("SELECT id FROM t_cal_underflow WHERE dateadd('y', -300, ts, '+02:00') IS NULL")
+                    .noLeakCheck()
+                    .returns("id\n1\n2\n");
+
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 349);
+            assertQuery("SELECT id FROM t_cal_underflow WHERE ts < dateadd('y', -$1, '2026-04-01T00:00:00Z'::TIMESTAMP_NS, 'Europe/Berlin')")
+                    .noLeakCheck()
+                    .returns("id\n");
+
+            execute("CREATE TABLE t_cal_var (id INT, ts TIMESTAMP_NS, s INT, p CHAR, tz STRING)");
+            execute("""
+                    INSERT INTO t_cal_var VALUES
+                        (1, '1970-01-01T00:00:00Z'::TIMESTAMP_NS, -300, 'y', '+02:00'),
+                        (2, '1970-01-01T00:00:00Z'::TIMESTAMP_NS, -3_600, 'M', '-05:00'),
+                        (3, '2020-01-01T00:00:00Z'::TIMESTAMP_NS, 2, 'y', '+02:00'),
+                        (4, '2020-01-01T00:00:00Z'::TIMESTAMP_NS, -1, 'd', '+02:00'),
+                        (5, null, -300, 'y', '+02:00')
+                    """);
+            assertQuery("SELECT id, dateadd('y', s, ts, '+02:00') AS dy, dateadd('d', s, ts, '+02:00') AS dd, dateadd(p, s, ts, tz) AS dyn FROM t_cal_var")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tdy\tdd\tdyn
+                            1\t\t1969-03-07T00:00:00.000000000Z\t
+                            2\t\t1960-02-23T00:00:00.000000000Z\t
+                            3\t2022-01-01T00:00:00.000000000Z\t2020-01-03T00:00:00.000000000Z\t2022-01-01T00:00:00.000000000Z
+                            4\t2019-01-01T00:00:00.000000000Z\t2019-12-31T00:00:00.000000000Z\t2019-12-31T00:00:00.000000000Z
+                            5\t\t\t
+                            """);
+
+            // 7. Positive Integer.MAX_VALUE month stride must not overflow 32-bit int into negative
+            //    underflow clamping and wrap Long.MIN_VALUE - 2h into 2262-04-11T21:47:16.854775808Z.
+            assertQuery("SELECT dateadd('M', 2_147_483_647, '1970-06-15T00:00:00Z'::TIMESTAMP_NS, '+02:00') != '2262-04-11T21:47:16.854775808Z'::TIMESTAMP_NS AS ok")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("ok\ntrue\n");
+        });
+    }
+
+    @Test
     public void testDSTTransitionToUTC() throws Exception {
         assertMemoryLeak(() -> {
             // Input query performing DATEADD and converting to UTC
@@ -245,6 +445,31 @@ public class TimestampAddWithTimezoneFunctionFactoryTest extends AbstractFunctio
                               functions: [2024-10-28T01:00:11.123456789Z]
                                 long_sequence count: 1
                             """);
+        });
+    }
+
+    @Test
+    public void testFixedUnitExactPruningWithMinValueIntermediate() throws Exception {
+        assertMemoryLeak(() -> {
+            // Fixed-duration units with a fixed-offset timezone rely on ((x + c) + k) - c == x + k
+            // across 64-bit wraparound for EXACT filter-free pruning; hitting Long.MIN_VALUE in the
+            // intermediate local timestamp must not turn the scalar result into NULL.
+            execute("CREATE TABLE t_fixed_wrap (id INT, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY YEAR");
+            execute("INSERT INTO t_fixed_wrap VALUES (1, '1970-01-01T21:47:16.854775808Z'::TIMESTAMP_NS)");
+
+            assertQuery("SELECT id, dateadd('d', 106_751, ts, '+02:00') AS d FROM t_fixed_wrap")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\td
+                            1\t2262-04-11T21:47:16.854775808Z
+                            """);
+
+            assertQuery("SELECT id FROM t_fixed_wrap WHERE dateadd('d', 106_751, ts, '+02:00') = '2262-04-11T21:47:16.854775808Z'::TIMESTAMP_NS")
+                    .noLeakCheck()
+                    .withPlanContaining("Interval forward scan on: t_fixed_wrap")
+                    .withPlanNotContaining("filter:")
+                    .returns("id\n1\n");
         });
     }
 

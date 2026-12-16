@@ -271,6 +271,7 @@ public class SqlValidationProcessor implements HttpRequestProcessor, HttpRequest
                     context.getFd(),
                     circuitBreaker.of(context.getFd())
             );
+            sqlExecutionContext.initNow();
             sqlExecutionContext.setValidationOnly(true);
             final CompiledQuery cc;
             // the variables reach this compile and nothing else, as on /exec

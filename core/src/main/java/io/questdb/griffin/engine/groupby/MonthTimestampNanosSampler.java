@@ -35,6 +35,10 @@ import static io.questdb.std.datetime.nanotime.Nanos.toNanos;
 public class MonthTimestampNanosSampler implements TimestampSampler {
     // month index (12 * year + month - 1) of January 1970, the default grid anchor, as in Nanos.floorMM()
     private static final long EPOCH_MONTH_INDEX = Nanos.EPOCH_YEAR_0 * 12L;
+    // month index (12 * year + month - 1) of April 2262, which contains Long.MAX_VALUE (2262-04-11)
+    private static final long MAX_MONTH_INDEX = Nanos.MAX_YEAR * 12L + 3;
+    // month index (12 * year + month - 1) of September 1677, which contains Long.MIN_VALUE (1677-09-21)
+    private static final long MIN_MONTH_INDEX = Nanos.MIN_YEAR * 12L + 8;
     // Bucket month of each month of the year, at indexes 1 to 12, when the stride divides 12. 12 * year is then a
     // multiple of the stride, so the bucket month depends only on the month and anchorPhase.
     private final int[] bucketMonths = new int[13];
@@ -66,52 +70,60 @@ public class MonthTimestampNanosSampler implements TimestampSampler {
 
     @Override
     public long nextTimestamp(long timestamp) {
-        try {
-            return addMonth(timestamp, stepMonths);
-        } catch (ArithmeticException e) {
-            return Long.MAX_VALUE;
-        }
+        return addMonth(timestamp, stepMonths);
     }
 
     @Override
     public long nextTimestamp(long timestamp, long numSteps) {
+        final long months;
         try {
-            return addMonth(timestamp, Math.toIntExact(Math.multiplyExact(numSteps, stepMonths)));
+            months = Math.multiplyExact(numSteps, stepMonths);
         } catch (ArithmeticException e) {
-            return Long.MAX_VALUE;
+            return numSteps > 0 ? Long.MAX_VALUE : Long.MIN_VALUE;
         }
+        return addMonth(timestamp, months);
     }
 
     @Override
     public long previousTimestamp(long timestamp) {
-        return addMonth(timestamp, -stepMonths);
+        return addMonth(timestamp, -(long) stepMonths);
     }
 
     @Override
     public long round(long value) {
         // Returns the last bucket start at or before the value. A negative offset moves bucket starts into the
         // previous month, so use the month of the value shifted by the offset; max() keeps the value as is when
-        // the shift overflows near Long.MAX_VALUE. The candidate bucket in that month starts after the value when
-        // the value lies earlier in its month than the grid's day and time. In that case, the bucket one stride
-        // back is the answer: setStart() keeps the time of day under a day, and setOffset() uses offsets far
-        // shorter than a month.
+        // the shift overflows near Long.MAX_VALUE. When the grid bucket falls in an earlier month than the value,
+        // its start strictly precedes the value (setStart() keeps the time of day under a day, and setOffset()
+        // uses offsets far shorter than a month). When it falls in the same month, the candidate starts after the
+        // value only when the value lies earlier in its month than the grid's day and time.
         final long shifted = dayMod < 0 ? Math.max(value, value - dayMod) : value;
         final int y = Nanos.getYear(shifted);
         final boolean isLeap = CommonUtils.isLeapYear(y);
         final int m = Nanos.getMonthOfYear(shifted, y, isLeap);
         // Stride 1 uses the month itself, and other strides that divide 12 read the bucket month from the table,
-        // which skips the division. The remaining strides compute it from the month index, where
-        // 12 * y + m - 1 - anchorPhase fits an int for any timestamp year. bucketMonth < 1 means that the bucket
-        // starts in an earlier year.
-        final int bucketMonth = stepMonths == 1 ? m
+        // which skips the division. The remaining strides compute it from the 64-bit month index;
+        // bucketMonth < 1 means that the bucket starts in an earlier year.
+        final long bucketMonth = stepMonths == 1 ? m
                 : isYearAligned ? bucketMonths[m]
-                  : m - Math.floorMod(12 * y + m - 1 - anchorPhase, stepMonths);
-        if (bucketMonth > 0) {
-            final long bucketStart = toNanos(y, isLeap, bucketMonth, startDay > 0 ? startDay : 1) + dayMod;
-            // compare via subtraction, which stays correct when bucketStart overflows near Long.MAX_VALUE
-            return value - bucketStart < 0 ? bucketStart(12L * y + bucketMonth - 1 - stepMonths) : bucketStart;
+                  : (long) m - Math.floorMod(12L * y + m - 1 - anchorPhase, stepMonths);
+        final int day = startDay > 0 ? startDay : 1;
+        if (bucketMonth < m) {
+            if (bucketMonth <= 0) {
+                return bucketStart(12L * y + bucketMonth - 1);
+            }
+            final long bucketStart = toNanos(y, isLeap, (int) bucketMonth, day) + dayMod;
+            return y == Nanos.MIN_YEAR && bucketStart >= 0 ? Long.MIN_VALUE : bucketStart;
         }
-        return roundFromEarlierYear(value, 12L * y + bucketMonth - 1);
+        final long candidate = toNanos(y, isLeap, m, day) + dayMod;
+        if (Integer.compareUnsigned(y - (Nanos.MIN_YEAR + 1), (Nanos.MAX_YEAR - 1) - (Nanos.MIN_YEAR + 1)) <= 0) {
+            return value < candidate ? bucketStart(12L * y + m - 1 - stepMonths) : candidate;
+        }
+        if (y == Nanos.MIN_YEAR) {
+            return candidate >= 0 ? Long.MIN_VALUE
+                    : value < candidate ? bucketStart(12L * y + m - 1 - stepMonths) : candidate;
+        }
+        return candidate <= 0 || value < candidate ? bucketStart(12L * y + m - 1 - stepMonths) : candidate;
     }
 
     @Override
@@ -141,54 +153,51 @@ public class MonthTimestampNanosSampler implements TimestampSampler {
         sink.putAscii("MonthTsSampler");
     }
 
-    private long addMonth(long timestamp, int monthCount) {
-        // the calendar month of a bucket start that a negative offset moved into the previous month
-        final long shifted = timestamp - Math.min(dayMod, 0);
-        int y = Nanos.getYear(shifted);
-        final boolean leap = CommonUtils.isLeapYear(y);
-        int m = Nanos.getMonthOfYear(shifted, y, leap);
-
-        int _y;
-        int _m = m - 1 + monthCount;
-        if (_m > -1) {
-            _y = y + _m / 12;
-            _m = (_m % 12) + 1;
-        } else {
-            _y = y + _m / 12 - 1;
-            _m = -_m % 12;
-            if (_m == 0) {
-                _m = 12;
-            }
-            _m = 12 - _m + 1;
-            if (_m == 1) {
-                _y += 1;
-            }
+    private long addMonth(long timestamp, long monthCount) {
+        if (monthCount == 0) {
+            return timestamp;
         }
-        int _d = startDay;
-        if (startDay == 0) {
-            _d = 1;
-        } else {
-            int maxDay = CommonUtils.getDaysPerMonth(_m, CommonUtils.isLeapYear(_y));
-            if (_d > maxDay) {
-                _d = maxDay;
+        final long baseMonthIndex;
+        if (timestamp == Long.MIN_VALUE) {
+            if (monthCount < 0) {
+                return Long.MIN_VALUE;
             }
+            // Long.MIN_VALUE represents a clamped bucket whose true calendar start is at or before Long.MIN_VALUE.
+            // Snap to that grid month so stepping forward lands on the exact calendar grid.
+            long m = stepMonths == 1
+                    ? MIN_MONTH_INDEX
+                    : MIN_MONTH_INDEX - Math.floorMod(MIN_MONTH_INDEX - anchorPhase, stepMonths);
+            if (bucketStart(m) > Long.MIN_VALUE) {
+                m -= stepMonths;
+            }
+            baseMonthIndex = m;
+        } else {
+            if (timestamp == Long.MAX_VALUE && monthCount > 0) {
+                return Long.MAX_VALUE;
+            }
+            // the calendar month of a bucket start that a negative offset moved into the previous month
+            final long shifted = dayMod < 0 ? Math.max(timestamp, timestamp - dayMod) : timestamp;
+            final int y = Nanos.getYear(shifted);
+            final boolean leap = CommonUtils.isLeapYear(y);
+            final int m = Nanos.getMonthOfYear(shifted, y, leap);
+            baseMonthIndex = 12L * y + m - 1;
         }
-        return Nanos.toNanos(_y, _m, _d) + dayMod;
+        if (monthCount > MAX_MONTH_INDEX - baseMonthIndex) {
+            return Long.MAX_VALUE;
+        }
+        if (monthCount < MIN_MONTH_INDEX - baseMonthIndex) {
+            return Long.MIN_VALUE;
+        }
+        return bucketStart(baseMonthIndex + monthCount);
     }
 
-    // Returns the bucket start in the month with the given index (12 * year + month - 1). A start day past
-    // the end of the month is clamped to its last day, as in addMonth().
+    // Returns the bucket start in the month with the given index (12 * year + month - 1), saturating
+    // out-of-range instants to [Long.MIN_VALUE, Long.MAX_VALUE]. Nanos.toNanosClamped() clamps a start
+    // day past the end of the month to its last day.
     private long bucketStart(long monthIndex) {
-        final int y = (int) Math.floorDiv(monthIndex, 12);
-        final int m = (int) Math.floorMod(monthIndex, 12) + 1;
-        return toNanos(y, CommonUtils.isLeapYear(y), m, startDay > 0 ? startDay : 1) + dayMod;
-    }
-
-    // Returns the last bucket start at or before the value, given the month index (12 * year + month - 1)
-    // of the candidate bucket, which falls in an earlier year than the value.
-    private long roundFromEarlierYear(long value, long bucketMonthIndex) {
-        final long bucketStart = bucketStart(bucketMonthIndex);
-        return value - bucketStart < 0 ? bucketStart(bucketMonthIndex - stepMonths) : bucketStart;
+        final long y = Math.floorDiv(monthIndex, 12);
+        final int m = Math.floorMod(monthIndex, 12) + 1;
+        return Nanos.toNanosClamped(y, m, startDay > 0 ? startDay : 1, dayMod);
     }
 
     // The only writer of anchorPhase. It rebuilds bucketMonths along with it, so the table never goes stale.

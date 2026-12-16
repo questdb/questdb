@@ -36,8 +36,10 @@ import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.std.IntList;
 import io.questdb.std.Interval;
+import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -143,7 +145,62 @@ public class ToUTCTimestampFunctionFactory implements FunctionFactory {
 
         @Override
         public int invertTimestampInterval(Interval io) {
-            return MonotonicTimestampFunction.invertZoneOffsetShift(io, tzRules, timestampDriver, 1);
+            return MonotonicTimestampFunction.invertZoneOffsetShift(
+                    io,
+                    tzRules,
+                    timestampDriver,
+                    1,
+                    shiftInputFloor(),
+                    shiftInputCeiling(getType()),
+                    timestampFunc instanceof MonotonicTimestampFunction
+            );
+        }
+
+        @Override
+        public int invertTimestampIntervals(LongList intervals, int startIndex, Interval scratch) {
+            // the conversion takes the local times of each run of one offset of the zone exactly,
+            // across the changes of the clocks too, but would overflow near the ends of the range
+            // and a negative tail zone offset adds a positive shift that wraps inputs near Long.MAX_VALUE
+            final long margin = timestampDriver.fromHours(48);
+            final long minTimestamp = shiftInputFloor();
+            final long maxTimestamp = shiftInputCeiling(getType());
+            final boolean isLowerNearMin = minTimestamp < Long.MIN_VALUE + margin;
+            final long maxPosForwardShift = isLowerNearMin ? margin : -tzRules.getMinTailOffset();
+            final long maxNegForwardShift = isLowerNearMin ? -margin : 0;
+            if (MonotonicTimestampFunction.shiftWrapsIntoIntervals(maxPosForwardShift, maxNegForwardShift, intervals, startIndex, minTimestamp, maxTimestamp)
+                    || MonotonicTimestampFunction.hasEndNearLongLimits(intervals, startIndex, 2 * margin)) {
+                return NONE;
+            }
+            if (!IntervalUtils.utcIntervalsToLocal(tzRules, intervals, startIndex, margin)) {
+                return NONE;
+            }
+            return EXACT;
+        }
+
+        @Override
+        public boolean isExactForFiniteIntervals(Interval scratch) {
+            return true;
+        }
+
+        @Override
+        public long minOutputTimestamp() {
+            return MonotonicTimestampFunction.shiftedZoneFloor(
+                    shiftInputFloor(),
+                    -tzRules.getMinTailOffset(),
+                    timestampDriver.fromHours(24),
+                    shiftInputCeiling(getType())
+            );
+        }
+
+        @Override
+        public boolean probeTickInversionExact(LongList intervals, Interval scratch) {
+            return MonotonicTimestampFunction.probeDstTickInversion(
+                    this,
+                    intervals,
+                    scratch,
+                    tzRules.hasFixedOffset() ? 0L : timestampDriver.fromHours(2),
+                    timestampDriver.fromHours(48)
+            );
         }
     }
 

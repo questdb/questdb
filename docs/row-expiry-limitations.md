@@ -266,6 +266,32 @@ for it, so the row expires. `KEEP HIGHEST/LOWEST` keeps NULL rows. Under
   mean something other than its text.
 - **Pinned by:** `MatViewExpireRowsTest.testExpireScalarNullRowsFollowPredicateTruthValue`.
 
+### A TICK range that starts after it ends holds no instant
+
+A read resolves the date variables of a policy against the time of the read,
+and a range that starts after it ends then holds no instant: from midnight to
+06:00, `WHEN ts IN '$today..$now - 6h'` expires no row, and before 09:30,
+`WHEN ts NOT IN '$today + 570m..$now'` expires every row. A row value that does
+not parse, or that expands to more intervals than
+`cairo.sql.interval.max.intervals.after.merge`, acts as NULL: `WHEN ts IN s`
+keeps a row whose `s` is `'garbage'`, and `WHEN ts NOT IN s` expires it. So does
+a value that the policy computes as the read runs, such as
+`WHEN ts IN concat(to_str(now(), 'yyyy-MM-dd'), 'T09:30..$now')`. The cleanup
+job never evaluates such a policy: a date variable or a value that is not a
+constant classifies it `FILTER_ONLY`, see "Cleanup classification is
+conservative", so its expired rows stay on disk. A range or a value that the
+reader writes in its own query still fails that query, and a literal of the
+policy that expands to more intervals than the limit still fails every read.
+
+- **Why accepted:** the reader can change neither the policy nor the rows of
+  the view, and whether a range starts after it ends depends on the time of
+  the read, which `CREATE` and `ALTER` cannot check. A failing read would make
+  the view unreadable for part of every day, or until someone fixes the row.
+- **Pinned by:** `MatViewExpiryTickRangeTest`,
+  `WhereClauseParserTest.testExpiryPolicyTickRangeBeforeItStarts`,
+  `PGTickExprPreparedStatementTest.testPreparedReadOfExpiringViewFollowsNowOfEachRun`,
+  `RowExpiryFuzzTest.testFuzzRelativeModes` (`SCALAR_TICK_WHEN`).
+
 ### Arithmetic that overflows wraps
 
 A policy evaluates its predicate with the engine's own functions, so arithmetic

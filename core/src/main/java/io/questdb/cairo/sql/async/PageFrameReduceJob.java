@@ -26,6 +26,7 @@ package io.questdb.cairo.sql.async;
 
 import io.questdb.MessageBus;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerWrapper;
@@ -38,6 +39,7 @@ import io.questdb.mp.continuation.CancellationBinding;
 import io.questdb.mp.continuation.Fiber;
 import io.questdb.mp.continuation.FiberCancellationSignal;
 import io.questdb.mp.continuation.SuspensionScope;
+import io.questdb.std.FiberLocal;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Os;
@@ -47,7 +49,17 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
+import java.util.concurrent.atomic.AtomicBoolean;
+
 public class PageFrameReduceJob implements Job, QuietCloseable {
+    /**
+     * Read-only singleton breaker that delegates worker-clone checks to the active reducer's
+     * fiber-local {@link SqlExecutionCircuitBreakerWrapper}, keeping non-thread-safe owner
+     * breakers off parallel worker threads without per-function allocation.
+     */
+    public static final SqlExecutionCircuitBreaker WORKER_REDUCER_CIRCUIT_BREAKER = new WorkerReducerCircuitBreaker();
+    static final FiberLocal<ReducerCircuitBreakerSlot> ACTIVE_REDUCER_CIRCUIT_BREAKER =
+            new FiberLocal<>(ReducerCircuitBreakerSlot::new);
     private final static Log LOG = LogFactory.getLog(PageFrameReduceJob.class);
     private final CairoEngine engine;
     private final MessageBus messageBus;
@@ -415,12 +427,13 @@ public class PageFrameReduceJob implements Job, QuietCloseable {
         // we deliberately hold the queue item because
         // processing is daisy-chained. If we were to release item before
         // finishing reduction, next step (job) will be processing an incomplete task
-        final int cbState = frameSequence.isUninterruptible()
+        final boolean isUninterruptible = frameSequence.isUninterruptible();
+        final SqlExecutionCircuitBreaker seqBreaker = isUninterruptible ? null : frameSequence.getCircuitBreaker();
+        final long startTime = isUninterruptible ? 0L : frameSequence.getStartTime();
+        final long fd = isUninterruptible ? -1L : seqBreaker.getFd();
+        final int cbState = isUninterruptible
                 ? SqlExecutionCircuitBreaker.STATE_OK
-                : circuitBreaker.getStateOrYield(
-                frameSequence.getStartTime(),
-                frameSequence.getCircuitBreaker().getFd()
-        );
+                : circuitBreaker.getStateOrYield(startTime, fd);
 
         if (cbState == SqlExecutionCircuitBreaker.STATE_OK) {
             record.of(frameSequence.getSymbolTableSource());
@@ -428,9 +441,150 @@ public class PageFrameReduceJob implements Job, QuietCloseable {
             frameSequence.getReduceStartedCounter().incrementAndGet();
             // One task is a whole row-group run; runReduce drives the per-frame reducer over its sub-frames. A
             // completion-tracked sequence reduces into the task's result slot instead of the queued task.
-            frameSequence.getReduceTarget(task).runReduce(workerId, record, circuitBreaker, stealingFrameSequence);
+            if (isUninterruptible || !seqBreaker.isThreadSafe()) {
+                final ReducerCircuitBreakerSlot slot = ACTIVE_REDUCER_CIRCUIT_BREAKER.get();
+                final SqlExecutionCircuitBreaker prevBreaker = slot.circuitBreaker;
+                final long prevStartTime = slot.startTime;
+                final long prevFd = slot.fd;
+                slot.circuitBreaker = isUninterruptible
+                        ? SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER
+                        : circuitBreaker;
+                slot.startTime = startTime;
+                slot.fd = fd;
+                try {
+                    frameSequence.getReduceTarget(task).runReduce(workerId, record, circuitBreaker, stealingFrameSequence);
+                } finally {
+                    slot.circuitBreaker = prevBreaker;
+                    slot.startTime = prevStartTime;
+                    slot.fd = prevFd;
+                }
+            } else {
+                frameSequence.getReduceTarget(task).runReduce(workerId, record, circuitBreaker, stealingFrameSequence);
+            }
         } else {
             frameSequence.cancel(cbState);
+        }
+    }
+
+    /**
+     * Non-Closeable box holding the active reducer's borrowed circuit breaker.
+     * Keeping it non-Closeable prevents {@code Fiber.freeFiberLocals()} from closing
+     * a pooled task's {@link SqlExecutionCircuitBreakerWrapper} if a fiber retires.
+     */
+    static final class ReducerCircuitBreakerSlot {
+        SqlExecutionCircuitBreaker circuitBreaker;
+        long fd;
+        long startTime;
+    }
+
+    private static final class WorkerReducerCircuitBreaker implements SqlExecutionCircuitBreaker {
+        @Override
+        public void cancel() {
+            throw new UnsupportedOperationException("worker reducer circuit breaker is read-only");
+        }
+
+        @Override
+        public boolean checkIfTripped() {
+            return getState() != STATE_OK;
+        }
+
+        @Override
+        public void clearCancelledFlag(AtomicBoolean expected) {
+            throw new UnsupportedOperationException("worker reducer circuit breaker is read-only");
+        }
+
+        @Override
+        public void copyCancelledFlagTo(CancellationBinding target) {
+            final ReducerCircuitBreakerSlot slot = ACTIVE_REDUCER_CIRCUIT_BREAKER.getIfPresent();
+            if (slot != null && slot.circuitBreaker != null) {
+                slot.circuitBreaker.copyCancelledFlagTo(target);
+            } else {
+                target.clear();
+            }
+        }
+
+        @Override
+        public AtomicBoolean getCancelledFlag() {
+            final ReducerCircuitBreakerSlot slot = ACTIVE_REDUCER_CIRCUIT_BREAKER.getIfPresent();
+            return slot != null && slot.circuitBreaker != null ? slot.circuitBreaker.getCancelledFlag() : null;
+        }
+
+        @Override
+        public long getFd() {
+            final ReducerCircuitBreakerSlot slot = ACTIVE_REDUCER_CIRCUIT_BREAKER.getIfPresent();
+            return slot != null && slot.circuitBreaker != null ? slot.fd : -1L;
+        }
+
+        @Override
+        public int getState() {
+            final ReducerCircuitBreakerSlot slot = ACTIVE_REDUCER_CIRCUIT_BREAKER.getIfPresent();
+            if (slot == null || slot.circuitBreaker == null) {
+                return STATE_OK;
+            }
+            return slot.circuitBreaker.getState(slot.startTime, slot.fd);
+        }
+
+        @Override
+        public int getState(long millis, long fd) {
+            final ReducerCircuitBreakerSlot slot = ACTIVE_REDUCER_CIRCUIT_BREAKER.getIfPresent();
+            if (slot == null || slot.circuitBreaker == null) {
+                return STATE_OK;
+            }
+            return slot.circuitBreaker.getState(millis, fd);
+        }
+
+        @Override
+        public long getTimeout() {
+            final ReducerCircuitBreakerSlot slot = ACTIVE_REDUCER_CIRCUIT_BREAKER.getIfPresent();
+            return slot != null && slot.circuitBreaker != null ? slot.circuitBreaker.getTimeout() : -1L;
+        }
+
+        @Override
+        public boolean isThreadSafe() {
+            return true;
+        }
+
+        @Override
+        public boolean isTimerSet() {
+            return true;
+        }
+
+        @Override
+        public void resetTimer() {
+            throw new UnsupportedOperationException("worker reducer circuit breaker is read-only");
+        }
+
+        @Override
+        public void setCancelledFlag(AtomicBoolean cancelled) {
+            throw new UnsupportedOperationException("worker reducer circuit breaker is read-only");
+        }
+
+        @Override
+        public void statefulThrowExceptionIfTripped() {
+            statefulThrowExceptionIfTrippedNoThrottle();
+        }
+
+        @Override
+        public void statefulThrowExceptionIfTrippedNoThrottle() {
+            final ReducerCircuitBreakerSlot slot = ACTIVE_REDUCER_CIRCUIT_BREAKER.getIfPresent();
+            if (slot == null || slot.circuitBreaker == null) {
+                return;
+            }
+            final int state = slot.circuitBreaker.getState(slot.startTime, slot.fd);
+            if (state != STATE_OK) {
+                if (state == STATE_CANCELLED) {
+                    throw CairoException.queryCancelled(slot.fd);
+                }
+                if (state == STATE_BROKEN_CONNECTION) {
+                    throw CairoException.queryDisconnected(slot.fd);
+                }
+                throw CairoException.queryTimedOut();
+            }
+        }
+
+        @Override
+        public void unsetTimer() {
+            throw new UnsupportedOperationException("worker reducer circuit breaker is read-only");
         }
     }
 }

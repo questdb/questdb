@@ -61,31 +61,45 @@ public class YearTimestampMicrosSampler implements TimestampSampler {
 
     @Override
     public long nextTimestamp(long timestamp, long numSteps) {
+        final long years;
         try {
-            return addYears(timestamp, Math.toIntExact(Math.multiplyExact(numSteps, stepYears)));
+            years = Math.multiplyExact(numSteps, stepYears);
         } catch (ArithmeticException e) {
-            return Long.MAX_VALUE;
+            return numSteps > 0 ? Long.MAX_VALUE : Long.MIN_VALUE;
         }
+        return addYears(timestamp, years);
     }
 
     @Override
     public long previousTimestamp(long timestamp) {
-        return addYears(timestamp, -stepYears);
+        return addYears(timestamp, -(long) stepYears);
     }
 
     @Override
     public long round(long value) {
         // Returns the last bucket start at or before the value. A negative offset moves bucket starts into the
         // previous year, so use the year of the value shifted by the offset; max() keeps the value as is when the
-        // shift overflows near Long.MAX_VALUE. The candidate bucket in that year starts after the value when the
-        // value lies earlier in its year than the grid's month, day and time. In that case, the bucket one stride
-        // back is the answer: setStart() keeps the time of day under a day, and setOffset() uses offsets far
-        // shorter than a year.
+        // shift overflows near Long.MAX_VALUE. When the grid bucket falls in an earlier year than the value, its
+        // start strictly precedes the value (setStart() keeps the time of day under a day, and setOffset() uses
+        // offsets far shorter than a year). When it falls in the same year, the candidate starts after the value
+        // only when the value lies earlier in its year than the grid's month, day, and time.
         final int y = Micros.getYear(dayMod < 0 ? Math.max(value, value - dayMod) : value);
-        final int bucketYear = stepYears == 1 ? y : anchorYear + Math.floorDiv(y - anchorYear, stepYears) * stepYears;
-        final long bucketStart = bucketStart(bucketYear);
-        // compare via subtraction, which stays correct when bucketStart overflows near Long.MAX_VALUE
-        return value - bucketStart < 0 ? bucketStart(bucketYear - stepYears) : bucketStart;
+        final long bucketYear = stepYears == 1
+                ? y
+                : (long) anchorYear + (long) Math.floorDiv(y - anchorYear, stepYears) * stepYears;
+        if (bucketYear < y) {
+            return bucketStart(bucketYear);
+        }
+        final int month = startMonth > 0 ? startMonth : 1;
+        final int day = startDay > 0 ? startDay : 1;
+        final long candidate = Micros.toMicros(y, CommonUtils.isLeapYear(y), month, day) + dayMod;
+        if (Integer.compareUnsigned(y - (Micros.MIN_YEAR + 1), (Micros.MAX_YEAR - 1) - (Micros.MIN_YEAR + 1)) <= 0) {
+            return value < candidate ? bucketStart(bucketYear - stepYears) : candidate;
+        }
+        if (y == Micros.MIN_YEAR) {
+            return candidate >= 0 || value < candidate ? Long.MIN_VALUE : candidate;
+        }
+        return candidate <= 0 || value < candidate ? bucketStart(bucketYear - stepYears) : candidate;
     }
 
     @Override
@@ -116,22 +130,43 @@ public class YearTimestampMicrosSampler implements TimestampSampler {
         sink.putAscii("YearTsSampler");
     }
 
-    private long addYears(long timestamp, int numYears) {
+    private long addYears(long timestamp, long numYears) {
         if (numYears == 0) {
             return timestamp;
         }
-        // the calendar year of a bucket start that a negative offset moved into the previous year
-        final int y = Micros.getYear(timestamp - Math.min(dayMod, 0));
-        final boolean leap = CommonUtils.isLeapYear(y + numYears);
-        int month = startMonth > 0 ? startMonth : 1;
-        int day = startDay > 0 ? startDay : 1;
-        day = Math.min(CommonUtils.getDaysPerMonth(month, leap), day);
-        return Micros.toMicros(y + numYears, month, day) + dayMod;
+        final long baseYear;
+        if (timestamp == Long.MIN_VALUE) {
+            if (numYears < 0) {
+                return Long.MIN_VALUE;
+            }
+            // Long.MIN_VALUE represents a clamped bucket whose true calendar start is at or before Long.MIN_VALUE.
+            // Snap to that grid year so stepping forward lands on the exact calendar grid.
+            long y = stepYears == 1
+                    ? Micros.MIN_YEAR
+                    : (long) anchorYear + (long) Math.floorDiv(Micros.MIN_YEAR - anchorYear, stepYears) * stepYears;
+            if (bucketStart(y) > Long.MIN_VALUE) {
+                y -= stepYears;
+            }
+            baseYear = y;
+        } else {
+            if (timestamp == Long.MAX_VALUE && numYears > 0) {
+                return Long.MAX_VALUE;
+            }
+            // the calendar year of a bucket start that a negative offset moved into the previous year
+            baseYear = Micros.getYear(dayMod < 0 ? Math.max(timestamp, timestamp - dayMod) : timestamp);
+        }
+        if (numYears > Micros.MAX_YEAR - baseYear) {
+            return Long.MAX_VALUE;
+        }
+        if (numYears < Micros.MIN_YEAR - baseYear) {
+            return Long.MIN_VALUE;
+        }
+        return bucketStart(baseYear + numYears);
     }
 
-    // Returns the bucket start in the given year. A start day past the end of the month is clamped to its
-    // last day, as in addYears().
-    private long bucketStart(int year) {
-        return Micros.toMicros(year, CommonUtils.isLeapYear(year), startMonth > 0 ? startMonth : 1, startDay > 0 ? startDay : 1) + dayMod;
+    // Returns the bucket start in the given year, saturating out-of-range instants to [Long.MIN_VALUE, Long.MAX_VALUE].
+    // Micros.toMicrosClamped() clamps a start day past the end of the month to its last day.
+    private long bucketStart(long year) {
+        return Micros.toMicrosClamped(year, startMonth > 0 ? startMonth : 1, startDay > 0 ? startDay : 1, dayMod);
     }
 }

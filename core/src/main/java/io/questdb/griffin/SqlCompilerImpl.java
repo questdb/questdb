@@ -121,6 +121,7 @@ import io.questdb.griffin.model.ExportModel;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.IQueryModel;
 import io.questdb.griffin.model.InsertModel;
+import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.QueryModelWrapper;
@@ -1826,6 +1827,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 || (from == ColumnType.IPv4 && to == ColumnType.VARCHAR);
     }
 
+    private static boolean isPartitionFilterRangeOrderDeferred(
+            TableRecordMetadata tableMetadata,
+            SqlExecutionContext executionContext
+    ) {
+        return (tableMetadata.isWalEnabled() && !executionContext.isWalApplication())
+                || executionContext.isValidationOnly();
+    }
+
     /**
      * The compile-time partition layout checks (reject*On*Partitions) only gate statements a user
      * submits. They are skipped when:
@@ -3122,8 +3131,16 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 final int functionPosition = lexer.getPosition();
                 try (Function function = parsePartitionFilter(tableMetadata, executionContext)) {
                     if (partitionCheckReader != null) {
-                        rejectPartitionChange(partitionCheckReader, tableToken, function, Long.MIN_VALUE,
-                                action, functionPosition);
+                        rejectPartitionChange(
+                                partitionCheckReader,
+                                tableToken,
+                                function,
+                                Long.MIN_VALUE,
+                                action,
+                                functionPosition,
+                                executionContext,
+                                isPartitionFilterRangeOrderDeferred(tableMetadata, executionContext)
+                        );
                     }
                     if (reader != null) {
                         int affected = filterPartitions(function, functionPosition, reader, alterOperationBuilder);
@@ -3225,7 +3242,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 long timestamp = PartitionBy.parsePartitionDirName(partitionName, timestampType, partitionBy, 0, hi);
                 if (partitionCheckReader != null) {
                     rejectPartitionChange(partitionCheckReader, tableToken, null, timestamp,
-                            action, lastPosition);
+                            action, lastPosition, null, false);
                 }
                 alterOperationBuilder.addPartitionToList(timestamp, lastPosition);
             } catch (CairoException e) {
@@ -6771,6 +6788,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             throw CairoException.viewDoesNotExist(viewToken.getTableName());
         }
 
+        compileViewContext.initNow();
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
             compiler.generateExecutionModel(viewDefinition.getViewSql(), compileViewContext);
         } catch (SqlException | CairoException e) {
@@ -7158,11 +7176,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             // as a metadata probe, so that an audited view in the SELECT does not
                             // record a read that never happened.
                             final boolean wasMetadataProbe = executionContext.isMetadataProbe();
+                            final boolean wasCompileProbe = executionContext.isCompileProbe();
                             executionContext.setMetadataProbe(true);
+                            executionContext.setCompileProbe(true);
                             try {
                                 newCursor = newFactory.getCursor(executionContext);
                             } finally {
                                 executionContext.setMetadataProbe(wasMetadataProbe);
+                                executionContext.setCompileProbe(wasCompileProbe);
                             }
                             final RecordMetadata metadata = newFactory.getMetadata();
                             try (TableReader baseReader = engine.getReader(createMatViewOp.getBaseTableName())) {
@@ -8593,7 +8614,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             @Nullable Function filter,
             long listedTimestamp,
             int action,
-            int position
+            int position,
+            @Nullable SqlExecutionContext executionContext,
+            boolean isDeferredRangeOrder
     ) throws SqlException {
         final TxReader txFile = reader.getTxFile();
         final boolean isDetach = action == PartitionAction.DETACH;
@@ -8620,6 +8643,21 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             }
             if (!selected) {
                 continue;
+            }
+            if (filter != null && isDeferredRangeOrder) {
+                assert executionContext != null;
+                // Re-probe strictly before reporting a layout error: a reversed date-variable
+                // range emits 0 intervals under TICK_EVAL_DEFER_RANGE_ORDER, which turns NOT IN
+                // into match-all and would otherwise report a misleading read-only/delta-active
+                // partition error instead of the range-order error.
+                final byte prevTickMode = executionContext.getTickEvaluationMode();
+                executionContext.setTickEvaluationMode(IntervalUtils.TICK_EVAL_STRICT);
+                try {
+                    filter.init(null, executionContext);
+                    filter.getBool(partitionFunctionRec);
+                } finally {
+                    executionContext.setTickEvaluationMode(prevTickMode);
+                }
             }
             throw SqlException.position(position)
                     .put(switch (action) {
@@ -9300,12 +9338,15 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 // Nobody is handed a row, so the open is flagged as a metadata probe: an audited view the
                 // probe reads must not record a read.
                 final boolean wasMetadataProbe = executionContext.isMetadataProbe();
+                final boolean wasCompileProbe = executionContext.isCompileProbe();
                 executionContext.setMetadataProbe(true);
+                executionContext.setCompileProbe(true);
                 final RecordCursor cursor;
                 try {
                     cursor = factory.getCursor(executionContext);
                 } finally {
                     executionContext.setMetadataProbe(wasMetadataProbe);
+                    executionContext.setCompileProbe(wasCompileProbe);
                 }
                 //noinspection EmptyTryBlock
                 try (cursor) {
@@ -10182,7 +10223,22 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             if (function == null || !ColumnType.isBoolean(function.getType())) {
                 throw SqlException.$(lexer.lastTokenPosition(), "boolean expression expected");
             }
-            function.init(null, executionContext);
+            // WAL client compile (not WAL apply) and /api/v1/sql/validate probe the filter at a
+            // clock that may precede the execution or WAL commit clock (for example PG Parse or
+            // /api/v1/sql/validate), so they defer only TICK_CHECK_RANGE_ORDER while still
+            // rejecting malformed, empty, invalid-timezone, and over-limit runtime constants.
+            // Both non-WAL execution and WAL apply run filterPartitions() immediately and stay
+            // strict so a bad predicate never turns NOT IN into match-all.
+            final byte tickMode = isPartitionFilterRangeOrderDeferred(tableMetadata, executionContext)
+                    ? IntervalUtils.TICK_EVAL_DEFER_RANGE_ORDER
+                    : IntervalUtils.TICK_EVAL_STRICT;
+            final byte prevTickMode = executionContext.getTickEvaluationMode();
+            executionContext.setTickEvaluationMode(tickMode);
+            try {
+                function.init(null, executionContext);
+            } finally {
+                executionContext.setTickEvaluationMode(prevTickMode);
+            }
             return function;
         } catch (Throwable th) {
             Misc.free(function);

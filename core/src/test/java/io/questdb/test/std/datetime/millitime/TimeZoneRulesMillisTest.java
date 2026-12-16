@@ -31,6 +31,7 @@ import io.questdb.std.NumericException;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.millitime.Dates;
 import io.questdb.std.datetime.millitime.TimeZoneRulesMillis;
+import io.questdb.test.std.datetime.RepeatedTimesOfDayOracle;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -124,6 +125,13 @@ public class TimeZoneRulesMillisTest {
     }
 
     @Test
+    public void testMinRepeatGapMatchesJavaTime() {
+        final int zoneCount = RepeatedTimesOfDayOracle.assertMinRepeatGapMatchesJavaTime(TimeZoneRulesMillis::new, Dates.SECOND_MILLIS);
+        // most zones set their clocks back more than once, if only for summer time in the wars
+        Assert.assertTrue(String.valueOf(zoneCount), zoneCount > 300);
+    }
+
+    @Test
     public void testPerformance() {
         Set<String> allZones = ZoneId.getAvailableZoneIds();
         List<String> zoneList = new ArrayList<>(allZones);
@@ -151,6 +159,13 @@ public class TimeZoneRulesMillisTest {
             }
             millis += Dates.DAY_MILLIS;
         }
+    }
+
+    @Test
+    public void testRepeatedTimesOfDayMatchJavaTime() {
+        final int zoneCount = RepeatedTimesOfDayOracle.assertMatchesJavaTime(TimeZoneRulesMillis::new, Dates.SECOND_MILLIS);
+        // most zones moved their clocks back at some point, from local mean time if not later
+        Assert.assertTrue(String.valueOf(zoneCount), zoneCount > 400);
     }
 
     @Test

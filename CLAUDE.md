@@ -259,7 +259,11 @@ when it is missing.
   method or a configuration property) or prove the path unreachable.
 - write all tests using assertMemoryLeak(). This isn't needed for narrow unit
   tests that don't allocate native memory, or for a test whose only statement
-  is an `assertQuery(...)` chain, which runs its own leak check.
+  is an `assertQuery(...)` chain, which runs its own leak check: put its DDL in
+  `.ddl(...)` and set static state, such as the clock, ahead of the chain. Wrap
+  in `assertMemoryLeak()`, and add `.noLeakCheck()` to the chains inside, only
+  when several statements share one leak-check scope; outside a wrapper,
+  `.noLeakCheck()` leaves the chain with no leak check.
 - assert query results with the fluent `assertQuery(query)` builder
   (`AbstractCairoTest.assertQuery(...)`): `assertQuery(sql).returns(expected)`.
   Chain factory-property assertions as the query warrants — `.timestamp(...)`,
@@ -427,11 +431,13 @@ and the size of tool results drive what a session costs.
 
 `ci/skills/render.py` generates the PR skills (`review-pr`, `fix-pr`,
 `approve-pr`, `reject-pr`) and their review agents for Claude Code
-(`.claude/`), Codex (`.codex/`) and pi (`.pi/`). Each skill and agent has one
-shared body in `ci/skills/`, `ci/skills/all/` holds the values every harness
-shares, such as descriptions, and each harness has a fragment file with only the
-text that harness needs. Edit the sources, never the generated files, then run
-`python3 ci/skills/render.py`; CI fails when a generated file is out of date.
+(`.claude/`), Codex (`.codex/`), pi (`.pi/`) and Antigravity
+(`.agents/plugins/questdb/`, currently `review-pr` and its review agents). Each
+skill and agent has one shared body in `ci/skills/`, `ci/skills/all/` holds the
+values every harness shares, such as descriptions, and each harness has a
+fragment file with only the text that harness needs. Edit the sources, never the
+generated files, then run `python3 ci/skills/render.py`; CI fails when a
+generated file is out of date.
 
 ## Build Commands
 

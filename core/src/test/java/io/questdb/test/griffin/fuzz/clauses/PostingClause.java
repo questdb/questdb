@@ -31,6 +31,7 @@ import io.questdb.test.griffin.fuzz.FuzzColumn;
 import io.questdb.test.griffin.fuzz.FuzzIndex;
 import io.questdb.test.griffin.fuzz.FuzzTable;
 import io.questdb.test.griffin.fuzz.GeneratedQuery;
+import io.questdb.test.griffin.fuzz.PredicateGenerator;
 import io.questdb.test.griffin.fuzz.expr.BindContext;
 import io.questdb.test.griffin.fuzz.expr.ConstantExpr;
 import io.questdb.test.griffin.fuzz.expr.FuzzConstant;
@@ -174,7 +175,9 @@ public final class PostingClause {
             switch (rnd.nextInt(3)) {
                 case 0 -> sql.put(" WHERE ").put(ts).put(" >= '").put(lit).put('\'');
                 case 1 -> sql.put(" WHERE ").put(ts).put(" < '").put(lit).put('\'');
-                default -> sql.put(" WHERE ").put(ts).put(" in '2024-01-01'");
+                default -> sql.put(" WHERE ").put(ts).put(" in '")
+                        .put(rnd.nextBoolean() ? "2024-01-01" : PredicateGenerator.pickTickLiteral(rnd))
+                        .put('\'');
             }
         }
         boolean hasLimit = rnd.nextBoolean();

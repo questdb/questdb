@@ -54,6 +54,33 @@ public class FiberLocalTest {
     }
 
     @Test
+    public void testGetIfPresentDoesNotInvokeFactory() throws Exception {
+        final AtomicInteger factoryCalls = new AtomicInteger();
+        final FiberLocal<TestValue> lazyLocal = new FiberLocal<>(() -> {
+            factoryCalls.incrementAndGet();
+            return new TestValue();
+        });
+        runOnCarrier(id -> {
+            Assert.assertNull(lazyLocal.getIfPresent());
+            Assert.assertEquals(0, factoryCalls.get());
+
+            final TestValue created = lazyLocal.get();
+            Assert.assertEquals(1, factoryCalls.get());
+            Assert.assertSame(created, lazyLocal.getIfPresent());
+
+            final ObjList<Object> prev = FiberLocal.enter(new ObjList<>());
+            Assert.assertNull(lazyLocal.getIfPresent());
+            Assert.assertEquals(1, factoryCalls.get());
+            FiberLocal.exit(prev);
+
+            Assert.assertSame(created, lazyLocal.getIfPresent());
+            lazyLocal.removeAndFree();
+            Assert.assertNull(lazyLocal.getIfPresent());
+            Assert.assertEquals(1, factoryCalls.get());
+        });
+    }
+
+    @Test
     public void testNestedEnterRestoresOuterSlots() throws Exception {
         runOnCarrier(id -> {
             final TestValue carrierValue = LOCAL.get();

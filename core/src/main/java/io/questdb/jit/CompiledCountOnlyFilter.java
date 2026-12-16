@@ -51,6 +51,32 @@ import java.io.Closeable;
 public class CompiledCountOnlyFilter implements Closeable {
     private static final CarrierLocal<FiltersCompiler.JitError> tlJitError = new CarrierLocal<>(FiltersCompiler.JitError::new);
     private long fnAddress;
+    // the lean function, see compileLean(), or 0
+    private long leanFnAddress;
+
+    private static long compileFunction(MemoryCARW filter, int options) throws SqlException {
+        final long filterSize = filter.getAppendOffset();
+        final long filterAddress = filter.getPageAddress(0);
+
+        final FiltersCompiler.JitError error = tlJitError.get();
+        error.reset();
+        final long fnAddress = FiltersCompiler.compileCountOnlyFunction(filterAddress, filterSize, options, error);
+        if (error.errorCode() != 0) {
+            throw SqlException.position(0)
+                    .put("JIT count-only compilation failed [errorCode").put(error.errorCode())
+                    .put(", msg=").put(error.message()).put("]");
+        }
+        Unsafe.recordMemAlloc(1, MemoryTag.NATIVE_JIT);
+        return fnAddress;
+    }
+
+    private static long release(long fnAddress) {
+        if (fnAddress > 0) {
+            FiltersCompiler.freeFunction(fnAddress);
+            Unsafe.recordMemAlloc(-1, MemoryTag.NATIVE_JIT);
+        }
+        return 0;
+    }
 
     /**
      * Executes the compiled count-only filter function on the given data.
@@ -72,7 +98,7 @@ public class CompiledCountOnlyFilter implements Closeable {
             long rowsCount
     ) {
         return FiltersCompiler.callCountOnlyFunction(
-                fnAddress,
+                isLeanSelected(varsAddress, varsSize) ? leanFnAddress : fnAddress,
                 dataAddress,
                 dataSize,
                 varSizeAuxAddress,
@@ -88,11 +114,8 @@ public class CompiledCountOnlyFilter implements Closeable {
      */
     @Override
     public void close() {
-        if (fnAddress > 0) {
-            FiltersCompiler.freeFunction(fnAddress);
-            Unsafe.recordMemAlloc(-1, MemoryTag.NATIVE_JIT);
-            fnAddress = 0;
-        }
+        fnAddress = release(fnAddress);
+        leanFnAddress = release(leanFnAddress);
     }
 
     /**
@@ -109,17 +132,28 @@ public class CompiledCountOnlyFilter implements Closeable {
      * @throws SqlException if JIT compilation fails
      */
     public void compile(MemoryCARW filter, int options) throws SqlException {
-        final long filterSize = filter.getAppendOffset();
-        final long filterAddress = filter.getPageAddress(0);
+        fnAddress = compileFunction(filter, options);
+    }
 
-        final FiltersCompiler.JitError error = tlJitError.get();
-        error.reset();
-        fnAddress = FiltersCompiler.compileCountOnlyFunction(filterAddress, filterSize, options, error);
-        if (error.errorCode() != 0) {
-            throw SqlException.position(0)
-                    .put("JIT count-only compilation failed [errorCode").put(error.errorCode())
-                    .put(", msg=").put(error.message()).put("]");
-        }
-        Unsafe.recordMemAlloc(1, MemoryTag.NATIVE_JIT);
+    /**
+     * Compiles the lean filter, see {@link CompiledFilterIRSerializer#compactToLeanFilter}, which
+     * {@link #call} runs instead of the filter where the last bind variable slot, see
+     * {@link io.questdb.griffin.engine.functions.bind.CompiledFilterLeanSelector}, holds 1.
+     *
+     * @param filter  memory containing the IR of the lean filter
+     * @param options the compilation options of the filter, see {@link #compile}
+     * @throws SqlException if JIT compilation fails
+     */
+    public void compileLean(MemoryCARW filter, int options) throws SqlException {
+        leanFnAddress = compileFunction(filter, options);
+    }
+
+    /**
+     * Returns whether {@link #call} runs the lean filter with the given bind variables: it has one,
+     * and the last bind variable slot holds 1.
+     */
+    public boolean isLeanSelected(long varsAddress, long varsSize) {
+        return leanFnAddress != 0
+                && Unsafe.getLong(varsAddress + (varsSize - 1) * CompiledFilterIRSerializer.BIND_VAR_SLOT_SIZE) == 1;
     }
 }

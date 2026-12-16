@@ -84,7 +84,24 @@ import java.util.stream.Stream;
  *   threshold</li>
  *   <li>{@code UNBOUNDED_RANGE}: {@code tm IN '$today - 2d..$today;1h'}, which the JIT cannot
  *   bound</li>
+ *   <li>{@code SLOT}: {@code tm IN '$todayT09:00'}, one range check</li>
+ *   <li>{@code ZONE_SLOT}: {@code tm IN '$todayT09:00@Europe/London'}, one range check, as London
+ *   never repeats 09:00 when its clocks go back</li>
+ *   <li>{@code ZONE_TWO_SLOTS}: {@code tm IN '[$today]T[09:00,14:30]@Europe/London'}, two range
+ *   checks</li>
+ *   <li>{@code ZONE_FOUR_SLOTS}: {@code tm IN '[$today]T[09:00,10:00,11:00,12:00]@Europe/London'},
+ *   four range checks</li>
+ *   <li>{@code ZONE_REPEATED_HOUR_SLOT}: {@code tm IN '$todayT01:30@Europe/London'}, two range
+ *   checks, as London repeats 01:30 when its clocks go back</li>
+ *   <li>{@code ZONE_NOW}: {@code tm IN '$now - 1h@Europe/London;1h'}, two range checks, as the
+ *   hour can fall where London repeats its local times</li>
+ *   <li>{@code TWO_DAYS}: {@code tm IN '[$yesterday, $today]'}, two range checks, of which the days
+ *   that touch fill one</li>
  * </ul>
+ * The JIT runs a lean filter with one range check per IN where each of them yields one interval
+ * at most, see {@code CompiledFilterIRSerializer.compactToLeanFilter()}, which serves
+ * {@code ZONE_REPEATED_HOUR_SLOT}, {@code ZONE_NOW} and {@code TWO_DAYS}, as "now" falls on no clock
+ * change.
  * The setup prints whether each factory compiled its filter with the JIT.
  */
 @State(Scope.Benchmark)
@@ -101,7 +118,8 @@ public class SqlJitDateVariableInBenchmark {
 
     @Param({
             "DAYS_20", "DAYS_5", "WORKDAYS_20", "OR_REFERENCE", "DAY_IN_PARENTHESES", "DATE_DAY", "TODAY",
-            "TEN_VARIABLES", "ELEVEN_VARIABLES", "UNBOUNDED_RANGE"
+            "TEN_VARIABLES", "ELEVEN_VARIABLES", "UNBOUNDED_RANGE", "SLOT", "ZONE_SLOT", "ZONE_TWO_SLOTS",
+            "ZONE_FOUR_SLOTS", "ZONE_REPEATED_HOUR_SLOT", "ZONE_NOW", "TWO_DAYS"
     })
     public Filter filter;
     @Param({"ENABLED", "DISABLED"})
@@ -199,7 +217,14 @@ public class SqlJitDateVariableInBenchmark {
                 + "$today - 7d, $today - 8d, $today - 9d]'"),
         ELEVEN_VARIABLES("tm IN '[$today, $yesterday, $today - 2d, $today - 3d, $today - 4d, $today - 5d, $today - 6d, "
                 + "$today - 7d, $today - 8d, $today - 9d, $today - 10d]'"),
-        UNBOUNDED_RANGE("tm IN '$today - 2d..$today;1h'");
+        UNBOUNDED_RANGE("tm IN '$today - 2d..$today;1h'"),
+        SLOT("tm IN '$todayT09:00'"),
+        ZONE_SLOT("tm IN '$todayT09:00@Europe/London'"),
+        ZONE_TWO_SLOTS("tm IN '[$today]T[09:00,14:30]@Europe/London'"),
+        ZONE_FOUR_SLOTS("tm IN '[$today]T[09:00,10:00,11:00,12:00]@Europe/London'"),
+        ZONE_REPEATED_HOUR_SLOT("tm IN '$todayT01:30@Europe/London'"),
+        ZONE_NOW("tm IN '$now - 1h@Europe/London;1h'"),
+        TWO_DAYS("tm IN '[$yesterday, $today]'");
 
         private final String sql;
 

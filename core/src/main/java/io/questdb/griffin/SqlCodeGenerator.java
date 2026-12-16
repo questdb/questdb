@@ -2639,6 +2639,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return false;
     }
 
+    private static boolean hasSymbolColumn(IntHashSet columnIndexes, RecordMetadata metadata) {
+        for (int i = 0, n = columnIndexes.size(); i < n; i++) {
+            if (ColumnType.isSymbol(metadata.getColumnType(columnIndexes.get(i)))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Returns true if the factory chain contains a VirtualRecordCursorFactory whose projected
     // functions are not stable within one execution (for example, systimestamp(), systimestamp_ns(),
     // or sysdate()). On the light join path, VirtualFunctionRecordCursor.recordAt() clears memos and
@@ -5259,6 +5268,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         executionContext.getJitMode() == SqlJitMode.JIT_MODE_FORCE_SCALAR, enableJitDebug, enableJitNullChecks);
                 compiled = new CompiledFilter();
                 compiled.compile(jitIRMem, options);
+                if (jitIRSerializer.hasLeanFilter()) {
+                    jitIRSerializer.compactToLeanFilter();
+                    compiled.compileLean(jitIRMem, options);
+                }
             } catch (Throwable th) {
                 failure = th;
                 throw th;
@@ -5364,6 +5377,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         if (borrowed != null) {
             isWorkerBorrowActive = true;
         }
+        final boolean wasCompilingWorkerClone = executionContext != null && executionContext.isCompilingWorkerClone();
+        if (executionContext != null && workerCount > 0) {
+            executionContext.setCompilingWorkerClone(true);
+        }
         workerCopyDepth++;
         try {
             for (int i = 0; i < workerCount; i++) {
@@ -5429,6 +5446,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             throw th;
         } finally {
             workerCopyDepth--;
+            if (executionContext != null && workerCount > 0) {
+                executionContext.setCompilingWorkerClone(wasCompilingWorkerClone);
+            }
             if (borrowed != null) {
                 functionParser.setBorrowedSubQueryFactories(prevBorrowed);
                 borrowed.clear();
@@ -5464,6 +5484,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
         Function workerProvider = null;
         Function workerResidual = null;
+        final boolean wasCompilingWorkerClone = executionContext != null && executionContext.isCompilingWorkerClone();
+        if (executionContext != null) {
+            executionContext.setCompilingWorkerClone(true);
+        }
         try {
             for (int i = 0; i < sharedQueryWorkerCount; i++) {
                 restoreWhereClause(providerExpression, borrowed);
@@ -5493,6 +5517,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             Misc.freeObjList(workerFilters, th);
             throw th;
         } finally {
+            if (executionContext != null) {
+                executionContext.setCompilingWorkerClone(wasCompilingWorkerClone);
+            }
             if (borrowed != null) {
                 functionParser.setBorrowedSubQueryFactories(prevBorrowed);
                 borrowed.clear();
@@ -5552,6 +5579,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             if (borrowed != null) {
                 isWorkerBorrowActive = true;
             }
+            final boolean wasCompilingWorkerClone = executionContext != null && executionContext.isCompilingWorkerClone();
+            if (executionContext != null) {
+                executionContext.setCompilingWorkerClone(true);
+            }
             workerCopyDepth++;
             try {
                 for (int i = 0; i < sharedQueryWorkerCount; i++) {
@@ -5565,6 +5596,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 throw th;
             } finally {
                 workerCopyDepth--;
+                if (executionContext != null) {
+                    executionContext.setCompilingWorkerClone(wasCompilingWorkerClone);
+                }
                 if (borrowed != null) {
                     functionParser.setBorrowedSubQueryFactories(prevBorrowed);
                     borrowed.clear();
@@ -5591,6 +5625,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         if (func != null && !func.isThreadSafe() && sharedQueryWorkerCount > 0) {
             assert funcExpr != null;
             ObjList<Function> workerFunctions = new ObjList<>();
+            final boolean wasCompilingWorkerClone = executionContext != null && executionContext.isCompilingWorkerClone();
+            if (executionContext != null) {
+                executionContext.setCompilingWorkerClone(true);
+            }
             try {
                 for (int i = 0; i < sharedQueryWorkerCount; i++) {
                     Function workerFunc = functionParser.parseFunction(funcExpr, metadata, executionContext);
@@ -5599,6 +5637,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             } catch (Throwable th) {
                 Misc.freeObjList(workerFunctions);
                 throw th;
+            } finally {
+                if (executionContext != null) {
+                    executionContext.setCompilingWorkerClone(wasCompilingWorkerClone);
+                }
             }
             return workerFunctions;
         }
@@ -8544,10 +8586,22 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         int jitOptions;
                         Throwable jitScratchFailure = null;
                         try {
-                            try (PageFrameCursor cursor = base.getPageFrameCursor(executionContext, ORDER_ANY)) {
+                            // The cursor only lends the serializer its symbol tables, so a tick
+                            // expression evaluates in it without failing, see
+                            // SqlExecutionContext.isCompileProbe(): its "now" need not be the one the
+                            // query runs at, as a PostgreSQL Parse compiles before the Execute that
+                            // sets "now". Restored rather than cleared, so that an outer probe
+                            // survives.
+                            final boolean wasCompileProbe = executionContext.isCompileProbe();
+                            executionContext.setCompileProbe(true);
+                            try (PageFrameCursor cursor = hasSymbolColumn(filterUsedColumnIndexes, baseMetadata)
+                                    ? base.getPageFrameCursor(executionContext, ORDER_ANY)
+                                    : null) {
                                 final boolean forceScalar = executionContext.getJitMode() == SqlJitMode.JIT_MODE_FORCE_SCALAR;
                                 jitIRSerializer.of(jitIRMem, executionContext, baseMetadata, cursor, bindVarFunctions);
                                 jitOptions = jitIRSerializer.serialize(filterExpr, forceScalar, enableJitDebug, enableJitNullChecks);
+                            } finally {
+                                executionContext.setCompileProbe(wasCompileProbe);
                             }
 
                             compiledFilter = new CompiledFilter();
@@ -8555,6 +8609,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
                             compiledCountOnlyFilter = new CompiledCountOnlyFilter();
                             compiledCountOnlyFilter.compile(jitIRMem, jitOptions);
+
+                            if (jitIRSerializer.hasLeanFilter()) {
+                                // an IN over a date variable expression checks ranges that most
+                                // executions pad, see CompiledFilterIRSerializer.compactToLeanFilter()
+                                jitIRSerializer.compactToLeanFilter();
+                                compiledFilter.compileLean(jitIRMem, jitOptions);
+                                compiledCountOnlyFilter.compileLean(jitIRMem, jitOptions);
+                            }
                         } catch (Throwable th) {
                             jitScratchFailure = th;
                             throw th;
@@ -9043,10 +9105,22 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         int jitOptions;
                         Throwable jitScratchFailure = null;
                         try {
-                            try (PageFrameCursor cursor = factory.getPageFrameCursor(executionContext, ORDER_ANY)) {
+                            // The cursor only lends the serializer its symbol tables, so a tick
+                            // expression evaluates in it without failing, see
+                            // SqlExecutionContext.isCompileProbe(): its "now" need not be the one the
+                            // query runs at, as a PostgreSQL Parse compiles before the Execute that
+                            // sets "now". Restored rather than cleared, so that an outer probe
+                            // survives.
+                            final boolean wasCompileProbe = executionContext.isCompileProbe();
+                            executionContext.setCompileProbe(true);
+                            try (PageFrameCursor cursor = hasSymbolColumn(filterUsedColumnIndexes, factory.getMetadata())
+                                    ? factory.getPageFrameCursor(executionContext, ORDER_ANY)
+                                    : null) {
                                 final boolean forceScalar = executionContext.getJitMode() == SqlJitMode.JIT_MODE_FORCE_SCALAR;
                                 jitIRSerializer.of(jitIRMem, executionContext, factory.getMetadata(), cursor, bindVarFunctions);
                                 jitOptions = jitIRSerializer.serialize(filterExpr, forceScalar, enableJitDebug, enableJitNullChecks);
+                            } finally {
+                                executionContext.setCompileProbe(wasCompileProbe);
                             }
 
                             compiledFilter = new CompiledFilter();
@@ -9054,6 +9128,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
                             compiledCountOnlyFilter = new CompiledCountOnlyFilter();
                             compiledCountOnlyFilter.compile(jitIRMem, jitOptions);
+
+                            if (jitIRSerializer.hasLeanFilter()) {
+                                // an IN over a date variable expression checks ranges that most
+                                // executions pad, see CompiledFilterIRSerializer.compactToLeanFilter()
+                                jitIRSerializer.compactToLeanFilter();
+                                compiledFilter.compileLean(jitIRMem, jitOptions);
+                                compiledCountOnlyFilter.compileLean(jitIRMem, jitOptions);
+                            }
                         } catch (Throwable th) {
                             jitScratchFailure = th;
                             throw th;

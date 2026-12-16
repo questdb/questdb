@@ -111,6 +111,8 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private int intervalFunctionType;
     private long intervalPlanGeneration;
     private long intervalPlanGenerationCounter;
+    private boolean isCompileProbe;
+    private boolean isCompilingWorkerClone;
     private boolean isMetadataProbe;
     private boolean isViewCompile;
     private boolean isViewMetadataSubquery;
@@ -141,6 +143,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private long requestFd = -1;
     private boolean streamGroupByEnabled;
     private TableFunctionView tableFunctionView;
+    private byte tickEvaluationMode = IntervalUtils.TICK_EVAL_DEFAULT;
     private boolean useSimpleCircuitBreaker;
     private boolean validationOnly = false;
     private SecurityContext validationSecurityContext;
@@ -478,6 +481,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public byte getTickEvaluationMode() {
+        return tickEvaluationMode;
+    }
+
+    @Override
     public WindowContext getWindowContext() {
         return windowContext;
     }
@@ -503,6 +511,16 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
 
     public boolean isCacheHit() {
         return cacheHit;
+    }
+
+    @Override
+    public boolean isCompileProbe() {
+        return isCompileProbe;
+    }
+
+    @Override
+    public boolean isCompilingWorkerClone() {
+        return isCompilingWorkerClone;
     }
 
     @Override
@@ -754,6 +772,16 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public void setCompileProbe(boolean value) {
+        this.isCompileProbe = value;
+    }
+
+    @Override
+    public void setCompilingWorkerClone(boolean value) {
+        this.isCompilingWorkerClone = value;
+    }
+
+    @Override
     public void setExpiryRawReadTable(@Nullable TableToken tableToken) {
         this.expiryRawReadTable = tableToken;
     }
@@ -911,6 +939,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public void setTickEvaluationMode(byte mode) {
+        this.tickEvaluationMode = mode;
+    }
+
+    @Override
     public void setUseSimpleCircuitBreaker(boolean value) {
         this.useSimpleCircuitBreaker = value;
     }
@@ -1064,6 +1097,9 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         // setLiveViewCompile also clears the mirrored windowContext flag.
         setLiveViewCompile(false);
         this.tableFunctionView = null;
+        this.tickEvaluationMode = IntervalUtils.TICK_EVAL_DEFAULT;
+        isCompileProbe = false;
+        isCompilingWorkerClone = false;
         isMetadataProbe = false;
         isViewCompile = false;
         isViewMetadataSubquery = false;

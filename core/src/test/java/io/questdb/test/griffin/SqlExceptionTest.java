@@ -139,15 +139,94 @@ public class SqlExceptionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTickEvalLimitFlagDoesNotChangeSqlError() {
+        final SqlException exception = SqlException.$(17, "Date range expansion produces too many intervals (max 1024)").setTickEvalLimit(true);
+        Assert.assertTrue(exception.isTickEvalLimit());
+        Assert.assertFalse(exception.isWalRecoverable());
+        Assert.assertFalse(exception.isTableBusy());
+        Assert.assertFalse(exception.isTableLocked());
+        Assert.assertEquals(0, exception.getErrorCode());
+        Assert.assertEquals(17, exception.getPosition());
+        TestUtils.assertEquals("[17] Date range expansion produces too many intervals (max 1024)", exception.getMessage());
+        TestUtils.assertEquals("[17]: Date range expansion produces too many intervals (max 1024)", exception);
+
+        exception.setTickEvalLimit(false);
+        Assert.assertFalse(exception.isTickEvalLimit());
+    }
+
+    @Test
+    public void testTickEvalLimitFlagIsNotInferredFromMessage() {
+        // Matching error text alone must not classify a fresh exception as a TICK limit error.
+        final SqlException other = SqlException.$(23, "Date range expansion produces too many intervals (max 1024)");
+        Assert.assertFalse(other.isTickEvalLimit());
+        Assert.assertEquals(23, other.getPosition());
+    }
+
+    @Test
+    public void testTickEvalLimitFlagResetsOnFlyweightReuse() throws Exception {
+        // -ea makes position() allocate fresh exceptions. Load just SqlException without assertions
+        // to verify that its production flyweight clears the flag before the next throw.
+        final Class<?> exceptionClass = TestUtils.loadSqlExceptionWithAssertionsDisabled();
+        Assert.assertFalse(exceptionClass.desiredAssertionStatus());
+        final Method position = exceptionClass.getMethod("position", int.class);
+        final Method isTickEvalLimit = exceptionClass.getMethod("isTickEvalLimit");
+        final Object limited = position.invoke(null, 17);
+        exceptionClass.getMethod("setTickEvalLimit", boolean.class).invoke(limited, true);
+        Assert.assertEquals(true, isTickEvalLimit.invoke(limited));
+
+        final Object other = position.invoke(null, 23);
+        Assert.assertSame(limited, other);
+        Assert.assertEquals(false, isTickEvalLimit.invoke(other));
+    }
+
+    @Test
     public void testTimeoutResetsOnFlyweightReuse() {
         final SqlTimeoutException first = SqlTimeoutException.timeout("first timeout");
         first.setPosition(5);
         first.setTableBusy(true);
+        first.setTickEvalLimit(true);
 
         final SqlTimeoutException second = SqlTimeoutException.timeout("second timeout");
         Assert.assertSame(first, second);
         TestUtils.assertEquals("[0] second timeout", second.getMessage());
         Assert.assertFalse(second.isTableBusy());
+        Assert.assertFalse(second.isTickEvalLimit());
+    }
+
+    @Test
+    public void testSetWalRecoverableMarksFlyweightInPlaceAndResets() throws Exception {
+        final SqlException exception = SqlException.$(17, "Interval expansion exceeds maximum leaf count (max 16)").setTickEvalLimit(true);
+        Assert.assertFalse(exception.isWalRecoverable());
+        Assert.assertSame(exception, exception.setWalRecoverable());
+        Assert.assertTrue(exception.isWalRecoverable());
+        Assert.assertTrue(exception.isTickEvalLimit());
+        Assert.assertEquals(17, exception.getPosition());
+        TestUtils.assertEquals("[17] Interval expansion exceeds maximum leaf count (max 16)", exception.getMessage());
+        // Idempotent when already marked WAL-recoverable.
+        Assert.assertSame(exception, exception.setWalRecoverable());
+        Assert.assertTrue(exception.isWalRecoverable());
+
+        // Overwriting a distinct sentinel error code triggers the assertion guard.
+        final SqlException missing = SqlException.tableDoesNotExist(5, "t");
+        try {
+            missing.setWalRecoverable();
+            Assert.fail("expected AssertionError when overwriting non-zero error code");
+        } catch (AssertionError expected) {
+            Assert.assertTrue(missing.isTableDoesNotExist());
+        }
+
+        // Under -da, position() reuses the flyweight and resets error back to 0.
+        final Class<?> exceptionClass = TestUtils.loadSqlExceptionWithAssertionsDisabled();
+        Assert.assertFalse(exceptionClass.desiredAssertionStatus());
+        final Method position = exceptionClass.getMethod("position", int.class);
+        final Method isWalRecoverable = exceptionClass.getMethod("isWalRecoverable");
+        final Object recoverable = position.invoke(null, 17);
+        exceptionClass.getMethod("setWalRecoverable").invoke(recoverable);
+        Assert.assertEquals(true, isWalRecoverable.invoke(recoverable));
+
+        final Object next = position.invoke(null, 23);
+        Assert.assertSame(recoverable, next);
+        Assert.assertEquals(false, isWalRecoverable.invoke(next));
     }
 
     @Test

@@ -58,13 +58,14 @@ public class TopKFilterCompilationLeakTest extends AbstractCairoTest {
 
             TestThrowingFilterFunctionFactory.reset(3);
 
-            try (
-                    SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, 4);
-                    RecordCursorFactory ignored = engine.select("SELECT * FROM tab WHERE test_throwing_filter() ORDER BY x LIMIT 10", ctx)
-            ) {
-                Assert.fail("expected SqlException from test_throwing_filter");
-            } catch (SqlException e) {
-                TestUtils.assertContains(e.getFlyweightMessage(), "configured to throw on call 3");
+            try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, 4)) {
+                try (RecordCursorFactory ignored = engine.select("SELECT * FROM tab WHERE test_throwing_filter() ORDER BY x LIMIT 10", ctx)) {
+                    Assert.fail("expected SqlException from test_throwing_filter");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "configured to throw on call 3");
+                }
+                // compileWorkerFiltersConditionally must restore the flag even when a worker clone throws
+                Assert.assertFalse(ctx.isCompilingWorkerClone());
             }
 
             // 3 constructions total: one for the recordCursorFactory's own filter, one

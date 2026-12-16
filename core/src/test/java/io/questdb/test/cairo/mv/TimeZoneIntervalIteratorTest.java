@@ -672,6 +672,21 @@ public class TimeZoneIntervalIteratorTest extends AbstractIntervalIteratorTest {
             }
 
             @Override
+            public long getMaxTailOffset() {
+                return delegate.getMaxTailOffset();
+            }
+
+            @Override
+            public long getMinRepeatGap() {
+                return delegate.getMinRepeatGap();
+            }
+
+            @Override
+            public long getMinTailOffset() {
+                return delegate.getMinTailOffset();
+            }
+
+            @Override
             public long getNextDST(long utcEpoch) {
                 return delegate.getNextDST(utcEpoch);
             }
@@ -699,6 +714,16 @@ public class TimeZoneIntervalIteratorTest extends AbstractIntervalIteratorTest {
             @Override
             public boolean hasFixedOffset() {
                 return delegate.hasFixedOffset();
+            }
+
+            @Override
+            public boolean hasRepeatedTimesOfDay() {
+                return delegate.hasRepeatedTimesOfDay();
+            }
+
+            @Override
+            public boolean isRepeatedTimeOfDay(long timeOfDay) {
+                return delegate.isRepeatedTimeOfDay(timeOfDay);
             }
         };
 

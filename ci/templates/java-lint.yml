@@ -3,8 +3,9 @@ steps:
     displayName: "Test the unterminated log statement check"
   - bash: python3 find_unterminated_logs.py core/src --exclude=LogParanoiaTest.java
     displayName: "Check for unterminated log statements"
-  # ci/skills/render.py generates the PR skills and review agents in .claude/,
-  # .codex/ and .pi/; this fails when one was edited by hand or not re-rendered.
+  # ci/skills/render.py generates the PR skills and review agents in
+  # .agents/plugins/questdb/, .claude/, .codex/ and .pi/; this fails when one
+  # was edited by hand or not re-rendered.
   - bash: python3 ci/skills/render.py --check
     displayName: "Check generated agent skills"
   - bash: |

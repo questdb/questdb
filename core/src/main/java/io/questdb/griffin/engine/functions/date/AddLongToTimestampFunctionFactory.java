@@ -108,12 +108,27 @@ public class AddLongToTimestampFunctionFactory implements FunctionFactory {
             if (k == Numbers.LONG_NULL) {
                 return NONE;
             }
-            return MonotonicTimestampFunction.invertConstantShift(io, k, shiftInputCeiling(getType()));
+            return MonotonicTimestampFunction.invertConstantShift(
+                    io,
+                    k,
+                    shiftInputFloor(),
+                    shiftInputCeiling(getType()),
+                    hasOpenLowerCastUnderflow(),
+                    hasOpenUpperCastOverflow()
+            );
         }
 
         @Override
         public boolean isOperator() {
             return true;
+        }
+
+        @Override
+        public long minOutputTimestamp() {
+            if (!right.isConstant()) {
+                return Long.MIN_VALUE + 1;
+            }
+            return MonotonicTimestampFunction.shiftedFloor(shiftInputFloor(), right.getLong(null), shiftInputCeiling(getType()));
         }
     }
 }
