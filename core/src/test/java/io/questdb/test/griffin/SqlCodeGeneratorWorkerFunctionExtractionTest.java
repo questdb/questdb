@@ -531,7 +531,7 @@ public class SqlCodeGeneratorWorkerFunctionExtractionTest extends AbstractCairoT
                     null
             )) {
                 final ObjList<ObjList<GroupByFunction>> workerFunctions = codeGenerator.compileWorkerGroupByFunctionsConditionallyForTesting(
-                        null,
+                        sqlExecutionContext,
                         queryColumns,
                         innerProjectionFunctions,
                         workerCount,
@@ -739,7 +739,7 @@ public class SqlCodeGeneratorWorkerFunctionExtractionTest extends AbstractCairoT
             IntList flags
     ) throws SqlException {
         return codeGenerator.compilePerWorkerInnerProjectionFunctionsForTesting(
-                null,
+                sqlExecutionContext,
                 queryColumns,
                 ownerFunctions,
                 workerCount,

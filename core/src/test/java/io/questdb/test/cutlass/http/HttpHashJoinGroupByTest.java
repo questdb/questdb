@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
+import io.questdb.std.CharSequenceObjHashMap;
 import io.questdb.std.str.Utf8StringSink;
 import io.questdb.test.AbstractTest;
 import io.questdb.test.tools.TestUtils;
@@ -68,6 +69,69 @@ public class HttpHashJoinGroupByTest extends AbstractTest {
                         2,500,25220\r
                         """
         );
+    }
+
+    @Test
+    public void testImpliedKeyFullJoinExecAndExportLimitCapsPhase3Batch() throws Exception {
+        // Online Phase 3 batch doubling starts at 1 row so HTTP /exec?limit=0,1 and /exp?limit=0,1
+        // resolve 1 slave row (~500 evals) instead of 4_096, while /exec?limit=0,1&count=true drains
+        // all 1_000 rows without altering AsyncFiltered parallel dispatch.
+        getSimpleTester().run((engine, _) -> {
+            engine.execute("CREATE TABLE m_ik (k INT, v INT)");
+            engine.execute("INSERT INTO m_ik SELECT (1 + (x % 50))::INT, 10::INT FROM long_sequence(500)");
+            engine.execute("CREATE TABLE b_ik (id INT, k INT, u INT)");
+            engine.execute("INSERT INTO b_ik SELECT x::INT, NULL::INT, 100::INT FROM long_sequence(1_000)");
+            final String sql = "SELECT m.v, b.id FROM m_ik m FULL JOIN b_ik b ON test_latched_counter() AND m.v > b.u WHERE m.k = b.k";
+
+            try (TestHttpClient client = new TestHttpClient()) {
+                final Utf8StringSink sink = new Utf8StringSink();
+                client.toSink("/exec", "EXPLAIN " + sql, sink);
+                TestUtils.assertContains(sink.toString(), "impliedKey: true");
+
+                // 1) /exec?limit=0,1 (count=false): caps Phase 3 to 1 row (~500 evals, vs 500_000 uncapped).
+                final CharSequenceObjHashMap<String> limitParams = new CharSequenceObjHashMap<>();
+                limitParams.put("limit", "0,1");
+                TestLatchedCounterFunctionFactory.reset(null);
+                client.assertGet(
+                        "/exec",
+                        "{\"query\":\"" + sql + "\",\"columns\":[{\"name\":\"v\",\"type\":\"INT\"},{\"name\":\"id\",\"type\":\"INT\"}],"
+                                + "\"timestamp\":-1,\"dataset\":[[null,1000]],\"count\":1}",
+                        sql,
+                        limitParams
+                );
+                final int execLimitEvals = TestLatchedCounterFunctionFactory.getCount();
+                Assert.assertTrue("expected <= 2_000 evals on /exec?limit=0,1, got " + execLimitEvals,
+                        execLimitEvals > 0 && execLimitEvals <= 2_000);
+
+                // 2) /exec?limit=0,1&count=true: drains entire cursor via calculateSize() -> exact count 1_000.
+                final CharSequenceObjHashMap<String> countParams = new CharSequenceObjHashMap<>();
+                countParams.put("limit", "0,1");
+                countParams.put("count", "true");
+                TestLatchedCounterFunctionFactory.reset(null);
+                client.assertGet(
+                        "/exec",
+                        "{\"query\":\"" + sql + "\",\"columns\":[{\"name\":\"v\",\"type\":\"INT\"},{\"name\":\"id\",\"type\":\"INT\"}],"
+                                + "\"timestamp\":-1,\"dataset\":[[null,1000]],\"count\":1000}",
+                        sql,
+                        countParams
+                );
+                Assert.assertEquals(500_000, TestLatchedCounterFunctionFactory.getCount());
+
+                // 3) /exp?limit=0,1: caps Phase 3 to 1 row (~500 evals, vs 500_000 uncapped).
+                TestLatchedCounterFunctionFactory.reset(null);
+                client.assertGet(
+                        "/exp",
+                        "\"v\",\"id\"\r\n,1000\r\n",
+                        sql,
+                        limitParams
+                );
+                final int expLimitEvals = TestLatchedCounterFunctionFactory.getCount();
+                Assert.assertTrue("expected <= 2_000 evals on /exp?limit=0,1, got " + expLimitEvals,
+                        expLimitEvals > 0 && expLimitEvals <= 2_000);
+            } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
+            }
+        });
     }
 
     @Test

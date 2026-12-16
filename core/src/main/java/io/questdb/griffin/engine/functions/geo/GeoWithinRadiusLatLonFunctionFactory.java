@@ -28,12 +28,13 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
@@ -168,7 +169,7 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
      * Precomputes cosLat, metersPerDegLon, and radiusSq to eliminate Math.cos()
      * and Math.toRadians() from the hot path.
      */
-    private static class ConstCenterGeoWithinRadiusLatLonFunction extends BooleanFunction {
+    private static class ConstCenterGeoWithinRadiusLatLonFunction extends BooleanFunction implements BinaryFunction {
         private final double centerLat;
         private final double centerLon;
         private final Function latFunc;
@@ -202,18 +203,6 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public void close() {
-            Misc.free(latFunc);
-            Misc.free(lonFunc);
-        }
-
-        @Override
-        public void cursorClosed() {
-            latFunc.cursorClosed();
-            lonFunc.cursorClosed();
-        }
-
-        @Override
         public boolean getBool(Record rec) {
             final double lat = latFunc.getDouble(rec);
             final double lon = lonFunc.getDouble(rec);
@@ -239,14 +228,18 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-            latFunc.init(symbolTableSource, executionContext);
-            lonFunc.init(symbolTableSource, executionContext);
+        public Function getLeft() {
+            return latFunc;
         }
 
         @Override
-        public boolean isConstant() {
-            return latFunc.isConstant() && lonFunc.isConstant();
+        public String getName() {
+            return "geo_within_radius_latlon";
+        }
+
+        @Override
+        public Function getRight() {
+            return lonFunc;
         }
 
         @Override
@@ -265,42 +258,6 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public boolean isNonDeterministic() {
-            return latFunc.isNonDeterministic() || lonFunc.isNonDeterministic();
-        }
-
-        @Override
-        public boolean isRandom() {
-            return latFunc.isRandom() || lonFunc.isRandom();
-        }
-
-        @Override
-        public boolean isRuntimeConstant() {
-            return (latFunc.isConstant() || latFunc.isRuntimeConstant())
-                    && (lonFunc.isConstant() || lonFunc.isRuntimeConstant());
-        }
-
-        @Override
-        public boolean isThreadSafe() {
-            return latFunc.isThreadSafe() && lonFunc.isThreadSafe();
-        }
-
-        @Override
-        public boolean shouldMemoize() {
-            return latFunc.shouldMemoize() || lonFunc.shouldMemoize();
-        }
-
-        @Override
-        public boolean supportsParallelism() {
-            return latFunc.supportsParallelism() && lonFunc.supportsParallelism();
-        }
-
-        @Override
-        public boolean supportsRandomAccess() {
-            return latFunc.supportsRandomAccess() && lonFunc.supportsRandomAccess();
-        }
-
-        @Override
         public void toPlan(PlanSink sink) {
             sink.val("geo_within_radius_latlon(")
                     .val(latFunc).val(',')
@@ -309,15 +266,10 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
                     .val(centerLon).val(',')
                     .val(radius).val(')');
         }
-
-        @Override
-        public void toTop() {
-            latFunc.toTop();
-            lonFunc.toTop();
-        }
     }
 
-    private static class GeoWithinRadiusLatLonFunction extends BooleanFunction {
+    private static class GeoWithinRadiusLatLonFunction extends BooleanFunction implements MultiArgFunction {
+        private final ObjList<Function> args;
         private final Function centerLatFunc;
         private final int centerLatPos;
         private final Function centerLonFunc;
@@ -344,6 +296,12 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
             this.centerLatFunc = centerLatFunc;
             this.centerLonFunc = centerLonFunc;
             this.radiusFunc = radiusFunc;
+            this.args = new ObjList<>(5);
+            this.args.add(latFunc);
+            this.args.add(lonFunc);
+            this.args.add(centerLatFunc);
+            this.args.add(centerLonFunc);
+            this.args.add(radiusFunc);
             this.latPos = latPos;
             this.lonPos = lonPos;
             this.centerLatPos = centerLatPos;
@@ -351,21 +309,8 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public void close() {
-            Misc.free(latFunc);
-            Misc.free(lonFunc);
-            Misc.free(centerLatFunc);
-            Misc.free(centerLonFunc);
-            Misc.free(radiusFunc);
-        }
-
-        @Override
-        public void cursorClosed() {
-            latFunc.cursorClosed();
-            lonFunc.cursorClosed();
-            centerLatFunc.cursorClosed();
-            centerLonFunc.cursorClosed();
-            radiusFunc.cursorClosed();
+        public ObjList<Function> args() {
+            return args;
         }
 
         @Override
@@ -417,21 +362,13 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-            latFunc.init(symbolTableSource, executionContext);
-            lonFunc.init(symbolTableSource, executionContext);
-            centerLatFunc.init(symbolTableSource, executionContext);
-            centerLonFunc.init(symbolTableSource, executionContext);
-            radiusFunc.init(symbolTableSource, executionContext);
+        public String getName() {
+            return "geo_within_radius_latlon";
         }
 
         @Override
-        public boolean isConstant() {
-            return latFunc.isConstant()
-                    && lonFunc.isConstant()
-                    && centerLatFunc.isConstant()
-                    && centerLonFunc.isConstant()
-                    && radiusFunc.isConstant();
+        public int getOwnComplexity() {
+            return COMPLEXITY_GEO;
         }
 
         @Override
@@ -450,69 +387,6 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public boolean isNonDeterministic() {
-            return latFunc.isNonDeterministic()
-                    || lonFunc.isNonDeterministic()
-                    || centerLatFunc.isNonDeterministic()
-                    || centerLonFunc.isNonDeterministic()
-                    || radiusFunc.isNonDeterministic();
-        }
-
-        @Override
-        public boolean isRandom() {
-            return latFunc.isRandom()
-                    || lonFunc.isRandom()
-                    || centerLatFunc.isRandom()
-                    || centerLonFunc.isRandom()
-                    || radiusFunc.isRandom();
-        }
-
-        @Override
-        public boolean isRuntimeConstant() {
-            return (latFunc.isConstant() || latFunc.isRuntimeConstant())
-                    && (lonFunc.isConstant() || lonFunc.isRuntimeConstant())
-                    && (centerLatFunc.isConstant() || centerLatFunc.isRuntimeConstant())
-                    && (centerLonFunc.isConstant() || centerLonFunc.isRuntimeConstant())
-                    && (radiusFunc.isConstant() || radiusFunc.isRuntimeConstant());
-        }
-
-        @Override
-        public boolean isThreadSafe() {
-            return latFunc.isThreadSafe()
-                    && lonFunc.isThreadSafe()
-                    && centerLatFunc.isThreadSafe()
-                    && centerLonFunc.isThreadSafe()
-                    && radiusFunc.isThreadSafe();
-        }
-
-        @Override
-        public boolean shouldMemoize() {
-            return latFunc.shouldMemoize()
-                    || lonFunc.shouldMemoize()
-                    || centerLatFunc.shouldMemoize()
-                    || centerLonFunc.shouldMemoize()
-                    || radiusFunc.shouldMemoize();
-        }
-
-        @Override
-        public boolean supportsParallelism() {
-            return latFunc.supportsParallelism()
-                    && lonFunc.supportsParallelism()
-                    && centerLatFunc.supportsParallelism()
-                    && centerLonFunc.supportsParallelism()
-                    && radiusFunc.supportsParallelism();
-        }
-
-        @Override
-        public boolean supportsRandomAccess() {
-            return latFunc.supportsRandomAccess()
-                    && lonFunc.supportsRandomAccess()
-                    && centerLatFunc.supportsRandomAccess()
-                    && centerLonFunc.supportsRandomAccess()
-                    && radiusFunc.supportsRandomAccess();
-        }
-
-        @Override
         public void toPlan(PlanSink sink) {
             sink.val("geo_within_radius_latlon(")
                     .val(latFunc).val(',')
@@ -520,15 +394,6 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
                     .val(centerLatFunc).val(',')
                     .val(centerLonFunc).val(',')
                     .val(radiusFunc).val(')');
-        }
-
-        @Override
-        public void toTop() {
-            latFunc.toTop();
-            lonFunc.toTop();
-            centerLatFunc.toTop();
-            centerLonFunc.toTop();
-            radiusFunc.toTop();
         }
     }
 }
