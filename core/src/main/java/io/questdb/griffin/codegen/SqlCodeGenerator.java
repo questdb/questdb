@@ -162,7 +162,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             final PageFrameReduceTaskFactory reduceTaskFactory =
                     () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_SQL_COMPILER);
             this.filterGenerator = new FilterFactoryGenerator(configuration, characterStore, jitIRMem, reduceTaskFactory,
-                    functionInstantiator, temporaries.sink, temporaries.indexes, temporaries.values, temporaries.longs);
+                    functionInstantiator, expressionRewriter, temporaries.sink, temporaries.indexes, temporaries.values, temporaries.longs);
             this.aggregateGenerator = new AggregateFactoryGenerator(configuration, this, filterGenerator,
                     functionInstantiator, asm, entityColumnFilter, reduceTaskFactory);
             this.joinGenerator = new JoinFactoryGenerator(configuration, this, filterGenerator, functionInstantiator, asm,

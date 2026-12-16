@@ -57,6 +57,7 @@ import io.questdb.griffin.engine.table.MasterSuffixRows;
 import io.questdb.griffin.engine.table.RecordFanOut;
 import io.questdb.griffin.engine.table.RuntimeConstGateRecordCursorFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
@@ -83,13 +84,21 @@ import org.jetbrains.annotations.Nullable;
 final class FilterFactoryGenerator implements Mutable {
     private static final Log LOG = LogFactory.getLog(FilterFactoryGenerator.class);
     private final CairoConfiguration configuration;
-    private final boolean isJitDebugEnabled;
+    private final BoundExpressionRewriter expressionRewriter;
     private final FunctionInstantiator functionInstantiator;
+    private final boolean isJitDebugEnabled;
+    // The bind variables the JIT serializes for a conjunct isJitConjunct() tries, which it frees.
+    private final ObjList<Function> jitConjunctBindVars = new ObjList<>();
+    private final BoundExpressionRewriter.ConjunctTest jitConjuncts = this::isJitConjunct;
     private final MemoryCARW jitIRMem;
     private final CompiledFilterIRSerializer jitIRSerializer;
     private final IntHashSet latestByColumns = new IntHashSet();
     private final PageFrameReduceTaskFactory reduceTaskFactory;
     private boolean isJitNullChecksEnabled = true;
+    // The context, input and metadata of the filter whose conjuncts isJitConjunct() tries, see tryCompilePartialJit().
+    private SqlExecutionContext jitConjunctContext;
+    private OutputSchema jitConjunctInput;
+    private RecordMetadata jitConjunctMetadata;
 
     FilterFactoryGenerator(
             CairoConfiguration configuration,
@@ -97,6 +106,7 @@ final class FilterFactoryGenerator implements Mutable {
             MemoryCARW jitIRMem,
             PageFrameReduceTaskFactory reduceTaskFactory,
             FunctionInstantiator functionInstantiator,
+            BoundExpressionRewriter expressionRewriter,
             StringSink tmpSink,
             IntList tmpIndexes,
             IntList tmpValues,
@@ -106,6 +116,7 @@ final class FilterFactoryGenerator implements Mutable {
         this.jitIRMem = jitIRMem;
         this.reduceTaskFactory = reduceTaskFactory;
         this.functionInstantiator = functionInstantiator;
+        this.expressionRewriter = expressionRewriter;
         this.jitIRSerializer = new CompiledFilterIRSerializer(characterStore, tmpSink, tmpIndexes, tmpValues, tmpLongs);
         this.isJitDebugEnabled = configuration.isSqlJitDebugEnabled();
     }
@@ -114,6 +125,21 @@ final class FilterFactoryGenerator implements Mutable {
     public void clear() {
         if (latestByColumns.size() > 0) {
             latestByColumns.clear();
+        }
+    }
+
+    /**
+     * Frees what the JIT compiled into the prepared filter before it declined; a failure to free it fails with the
+     * decline.
+     */
+    private static void freeDeclinedJit(PreparedFilter target, Exception decline) throws SqlException {
+        final Throwable cleanup = target.freeJit();
+        if (cleanup != null) {
+            decline.addSuppressed(cleanup);
+            if (decline instanceof SqlException sqlException) {
+                throw sqlException;
+            }
+            throw (LimitOverflowException) decline;
         }
     }
 
@@ -301,6 +327,33 @@ final class FilterFactoryGenerator implements Mutable {
         }
     }
 
+    /**
+     * Whether the JIT serializes the conjunct over the input of the filter {@link #tryCompilePartialJit} splits.
+     * Frees the bind variables the serialization took.
+     */
+    private boolean isJitConjunct(BoundExpression conjunct) {
+        Throwable failure = null;
+        try {
+            jitIRSerializer.of(jitIRMem, jitConjunctContext, jitConjunctMetadata, jitConjunctInput, jitConjunctBindVars);
+            jitIRSerializer.serialize(conjunct, false, false, isJitNullChecksEnabled);
+            return true;
+        } catch (SqlException | LimitOverflowException decline) {
+            return false;
+        } catch (Throwable th) {
+            failure = th;
+            throw th;
+        } finally {
+            clearJitScratch(failure);
+            final Throwable cleanup = Misc.freeObjListBestEffort(null, jitConjunctBindVars);
+            jitConjunctBindVars.clear();
+            if (failure == null) {
+                CairoException.rethrowCleanupFailure(cleanup);
+            } else if (cleanup != null) {
+                failure.addSuppressed(cleanup);
+            }
+        }
+    }
+
     private Function positivePattern(GenerationFrame frame, FunctionExpression pattern, OutputSchema input, RecordMetadata metadata,
                                      SqlExecutionContext executionContext) throws SqlException {
         if (!MatchSymbolFunctionFactory.isNegatedPattern(pattern)) {
@@ -332,26 +385,62 @@ final class FilterFactoryGenerator implements Mutable {
 
     /**
      * Compiles the predicate, which operator planning records as eligible for the JIT, into the prepared filter's JIT
-     * filters, see {@link #compileJit}, and returns whether the JIT accepted it. On its decline frees what it compiled
-     * and logs the decline at debug level, after which the caller falls back to the Java filter, which EXPLAIN shows; a
-     * failure to free it fails with the decline.
+     * filters, see {@link #compileJit}, and returns whether the JIT accepted it. When the JIT declines the predicate,
+     * and {@code isPartialAllowed}, compiles the conjuncts of the predicate the JIT accepts each on its own instead,
+     * see {@link CompiledFilter#isPartial}, with no count-only filter: the consumer then evaluates the Java filter of
+     * the whole predicate on the rows the compiled filter keeps, so that one conjunct the JIT cannot compile does not
+     * cost the JIT of the rest of the filter, which a planner that pushed fewer conjuncts into the scan would keep.
+     * On a final decline frees what it compiled and logs the decline at debug level, after which the caller falls back
+     * to the Java filter, which EXPLAIN shows; a failure to free it fails with the decline.
      */
     private boolean tryCompileJit(GenerationFrame frame, PreparedFilter target, boolean isCountOnlyCompiled, BoundExpression predicate,
-                                  OutputSchema input, RecordMetadata metadata, SqlExecutionContext executionContext) throws SqlException {
+                                  OutputSchema input, RecordMetadata metadata, boolean isPartialAllowed,
+                                  SqlExecutionContext executionContext) throws SqlException {
         try {
             compileJit(frame, target, isCountOnlyCompiled, predicate, input, metadata, executionContext);
             return true;
         } catch (SqlException | LimitOverflowException decline) {
-            final Throwable cleanup = target.freeJit();
-            if (cleanup != null) {
-                decline.addSuppressed(cleanup);
-                throw decline;
+            freeDeclinedJit(target, decline);
+            if (isPartialAllowed && predicate instanceof FunctionExpression call && call.isAnd()
+                    && tryCompilePartialJit(frame, target, predicate, input, metadata, executionContext)) {
+                return true;
             }
             LOG.debug()
                     .$("JIT declined the filter, falling back to the Java filter [ex=").$safe(decline.getFlyweightMessage())
                     .$(", fd=").$(executionContext.getRequestFd()).I$();
             return false;
         }
+    }
+
+    /**
+     * Compiles the conjuncts of the predicate, an AND, that the JIT accepts each on its own, when there are some and
+     * not all, and marks the compiled filter partial, see {@link CompiledFilter#markPartial}. Returns whether it
+     * compiled them; frees what it compiled when the JIT declines them together.
+     */
+    private boolean tryCompilePartialJit(GenerationFrame frame, PreparedFilter target, BoundExpression predicate, OutputSchema input,
+                                         RecordMetadata metadata, SqlExecutionContext executionContext) throws SqlException {
+        final BoundExpression jitPredicate;
+        jitConjunctContext = executionContext;
+        jitConjunctInput = input;
+        jitConjunctMetadata = metadata;
+        try {
+            jitPredicate = expressionRewriter.retainConjuncts(predicate, jitConjuncts);
+        } finally {
+            jitConjunctContext = null;
+            jitConjunctInput = null;
+            jitConjunctMetadata = null;
+        }
+        if (jitPredicate == null || jitPredicate == predicate) {
+            return false;
+        }
+        try {
+            compileJit(frame, target, false, jitPredicate, input, metadata, executionContext);
+        } catch (SqlException | LimitOverflowException decline) {
+            freeDeclinedJit(target, decline);
+            return false;
+        }
+        target.getCompiledFilter().markPartial();
+        return true;
     }
 
     static void collectColumnIndexes(BoundExpression expression, OutputSchema input, IntHashSet columns) {
@@ -388,7 +477,7 @@ final class FilterFactoryGenerator implements Mutable {
         final PreparedFilter jit = frame.pushPreparedFilter();
         Throwable primary = null;
         try {
-            if (!tryCompileJit(frame, jit, false, predicate, input, metadata, executionContext)) {
+            if (!tryCompileJit(frame, jit, false, predicate, input, metadata, false, executionContext)) {
                 return filter;
             }
             latestByColumns.clear();
@@ -689,7 +778,7 @@ final class FilterFactoryGenerator implements Mutable {
         final IntHashSet columns = new IntHashSet();
         collectColumnIndexes(predicate, input, columns);
         target.setColumns(columns);
-        if (target.isJitAllowed() && tryCompileJit(frame, target, false, predicate, input, leaf.getMetadata(), executionContext)) {
+        if (target.isJitAllowed() && tryCompileJit(frame, target, false, predicate, input, leaf.getMetadata(), true, executionContext)) {
             target.setBindVarMemory(Vm.getCARWInstance(
                     configuration.getSqlJitBindVarsMemoryPageSize(),
                     configuration.getSqlJitBindVarsMemoryMaxPages(),
@@ -732,7 +821,7 @@ final class FilterFactoryGenerator implements Mutable {
         boolean isFilterOwnedByJit = false;
         Throwable primary = null;
         try {
-            if (!tryCompileJit(frame, jit, true, predicate, input, base.getMetadata(), executionContext)) {
+            if (!tryCompileJit(frame, jit, true, predicate, input, base.getMetadata(), true, executionContext)) {
                 return null;
             }
             LOG.debug().$("JIT enabled for (sub)query [fd=").$(executionContext.getRequestFd()).I$();

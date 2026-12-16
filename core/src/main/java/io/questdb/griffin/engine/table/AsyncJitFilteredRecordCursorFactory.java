@@ -163,8 +163,10 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractAsyncFilteredRe
             task.populateJitData();
             final DirectLongList dataAddresses = task.getDataAddresses();
             final DirectLongList auxAddresses = task.getAuxAddresses();
+            final CompiledFilter compiledFilter = atom.getCompiledFilter();
 
-            if (task.isCountOnly()) {
+            // A partial compiled filter has no count-only variant: the rows it keeps must pass the Java filter too.
+            if (task.isCountOnly() && !compiledFilter.isPartial()) {
                 final long filteredRowCount = atom.compiledCountOnlyFilter.call(
                         dataAddresses.getAddress(),
                         dataAddresses.size(),
@@ -174,8 +176,12 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractAsyncFilteredRe
                         frameRowCount
                 );
                 task.setFilteredRowCount(filteredRowCount);
-            } else { // normal filter task
-                final long filteredRowCount = atom.getCompiledFilter().call(
+            } else { // normal filter task, or a count-only task of a partial compiled filter
+                // populateJitData() sizes the rows of a task that is not count-only.
+                if (rows.getCapacity() < frameRowCount) {
+                    rows.setCapacity(frameRowCount);
+                }
+                rows.setPos(compiledFilter.call(
                         dataAddresses.getAddress(),
                         dataAddresses.size(),
                         auxAddresses.getAddress(),
@@ -183,9 +189,15 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractAsyncFilteredRe
                         atom.getBindVarFunctions().size(),
                         rows.getAddress(),
                         frameRowCount
-                );
-
-                rows.setPos(filteredRowCount);
+                ));
+                if (compiledFilter.isPartial()) {
+                    AsyncFilterUtils.applyResidualFilter(atom.getFilter(filterId), rows, record);
+                }
+                if (task.isCountOnly()) {
+                    task.setFilteredRowCount(rows.size());
+                    return;
+                }
+                final long filteredRowCount = rows.size();
                 if (isParquetFrame) {
                     atom.getSelectivityStats(filterId).update(filteredRowCount, frameRowCount);
                 }

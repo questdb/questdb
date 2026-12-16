@@ -93,6 +93,26 @@ public class AsyncFilterUtils {
         }
     }
 
+    /**
+     * Keeps in {@code rows}, in their order, the rows of the frame {@code record} reads that {@code filter} passes as
+     * well: the rows a partial compiled filter kept, see {@link CompiledFilter#isPartial}.
+     */
+    public static void applyResidualFilter(
+            @NotNull Function filter,
+            @NotNull DirectLongList rows,
+            @NotNull PageFrameMemoryRecord record
+    ) {
+        long kept = 0;
+        for (long i = 0, n = rows.size(); i < n; i++) {
+            final long row = rows.get(i);
+            record.setRowIndex(row);
+            if (filter.getBool(record)) {
+                rows.set(kept++, row);
+            }
+        }
+        rows.setPos(kept);
+    }
+
     public static void prepareBindVarMemory(
             SqlExecutionContext executionContext,
             SymbolTableSource symbolTableSource,

@@ -246,7 +246,8 @@ public class AsyncFilter implements QuietCloseable {
      * Leaves in {@code filteredRows} the rows of the frame in {@code frameMemory} that pass the filter, and returns
      * their number: the compiled filter, which reads the column addresses of the frame from {@code dataAddresses} and
      * {@code auxAddresses}, filters a frame it applies to, see {@link #isCompiledFilterApplicable}, and the filter
-     * function of {@code slotId} reads every other frame through {@code record}. Updates the selectivity statistics
+     * function of {@code slotId} reads every other frame through {@code record}, and the rows a partial compiled filter
+     * keeps, see {@link CompiledFilter#isPartial}. Updates the selectivity statistics
      * of {@code slotId} for a Parquet frame. The address lists are read only for a frame the compiled filter filters.
      */
     protected long filterFrame(
@@ -272,6 +273,9 @@ public class AsyncFilter implements QuietCloseable {
                     filteredRows,
                     frameRowCount
             );
+            if (compiledFilter.isPartial()) {
+                AsyncFilterUtils.applyResidualFilter(filter.get(slotId), filteredRows, record);
+            }
         } else {
             AsyncFilterUtils.applyFilter(filter.get(slotId), filteredRows, record, frameRowCount);
         }

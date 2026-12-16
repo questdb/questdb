@@ -370,6 +370,9 @@ public class AsyncGroupingSetsRecordCursorFactory extends AbstractRecordCursorFa
                         rows,
                         frameRowCount
                 );
+                if (compiledFilter.isPartial()) {
+                    AsyncFilterUtils.applyResidualFilter(filterContext.getFilter(slotId), rows, record);
+                }
             }
 
             long baseRowId = Rows.toRowID(frameIndex, 0);
