@@ -35,11 +35,17 @@ import io.questdb.cairo.idx.PostingSealPurgeSink;
 import io.questdb.std.Misc;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
+import org.jetbrains.annotations.Nullable;
+
+import java.util.function.BooleanSupplier;
 
 public class ContiguousFileIndexedFrameColumn extends ContiguousFileFixFrameColumn {
     private final CairoConfiguration configuration;
     private byte indexType = IndexType.NONE;
     private IndexWriter indexWriter;
+    private @Nullable BooleanSupplier isSealCoveredBySavePoint;
+    private boolean isSkipIndexTruncateOnClose;
+    private @Nullable PostingSealPurgeSink postingSealPurgeSink;
     private long upcomingTableTxn = -1L;
 
     public ContiguousFileIndexedFrameColumn(CairoConfiguration configuration) {
@@ -56,17 +62,16 @@ public class ContiguousFileIndexedFrameColumn extends ContiguousFileFixFrameColu
             final long sourceTop = sourceColumn.getColumnTop();
             final long keysAddr = sourceColumn.getContiguousDataAddr(sourceHi)
                     + ((sourceLo - sourceTop) << ColumnType.pow2SizeOf(getColumnType()));
-            indexWrittenRows(appendOffsetRowCount, sourceHi - sourceLo, keysAddr);
+            indexWrittenRows(appendOffsetRowCount, sourceHi - sourceLo, keysAddr, commitMode);
         }
     }
 
     @Override
     public void appendNulls(long rowCount, long sourceColumnTop, int commitMode) {
         super.appendNulls(rowCount, sourceColumnTop, commitMode);
+        indexWriter.setCommitMode(commitMode);
         // Must come BEFORE rollbackConditionally, which can publish. See append().
-        if (upcomingTableTxn >= 0) {
-            indexWriter.setNextTxnAtSeal(upcomingTableTxn);
-        }
+        armNextTxnAtSeal(upcomingTableTxn);
         indexWriter.rollbackConditionally(rowCount);
         for (long i = 0; i < sourceColumnTop; i++) {
             indexWriter.add(0, rowCount + i);
@@ -80,8 +85,16 @@ public class ContiguousFileIndexedFrameColumn extends ContiguousFileFixFrameColu
         if (indexWriter != null) {
             // The column pool outlives the write, and the sink is usually its table writer
             indexWriter.setPartitionContext(Long.MIN_VALUE, -1L, null);
+            indexWriter.setCurrentTableTxn(-1L);
+            if (isSkipIndexTruncateOnClose) {
+                indexWriter.abandon();
+            } else {
+                Misc.free(indexWriter);
+            }
         }
-        Misc.free(indexWriter);
+        isSkipIndexTruncateOnClose = false;
+        postingSealPurgeSink = null;
+        isSealCoveredBySavePoint = null;
         upcomingTableTxn = -1L;
         super.close();
     }
@@ -116,7 +129,7 @@ public class ContiguousFileIndexedFrameColumn extends ContiguousFileFixFrameColu
         if (mergeIndexRows > 0) {
             final int shl = ColumnType.pow2SizeOf(getColumnType());
             final long offset = (appendOffsetRowCount - getColumnTop()) << shl;
-            indexWrittenRows(appendOffsetRowCount, mergeIndexRows, mapWritable(offset + (mergeIndexRows << shl)) + offset);
+            indexWrittenRows(appendOffsetRowCount, mergeIndexRows, mapWritable(offset + (mergeIndexRows << shl)) + offset, commitMode);
         }
     }
 
@@ -129,10 +142,17 @@ public class ContiguousFileIndexedFrameColumn extends ContiguousFileFixFrameColu
             byte indexType,
             long columnTop,
             int columnIndex,
-            boolean isEmpty
+            boolean isEmpty,
+            long currentTableTxn,
+            @Nullable PostingSealPurgeSink postingSealPurgeSink,
+            long partitionTimestamp,
+            long partitionNameTxn
     ) {
         super.ofRW(partitionPath, columnName, columnTxn, columnType, columnTop, columnIndex);
+        this.isSkipIndexTruncateOnClose = false;
         this.upcomingTableTxn = -1L;
+        this.postingSealPurgeSink = postingSealPurgeSink;
+        this.isSealCoveredBySavePoint = null;
         try {
             if (indexWriter == null || this.indexType != indexType) {
                 if (indexWriter != null) {
@@ -141,7 +161,15 @@ public class ContiguousFileIndexedFrameColumn extends ContiguousFileFixFrameColu
                 this.indexType = indexType;
                 this.indexWriter = IndexFactory.createWriter(indexType, configuration);
             }
+            if (postingSealPurgeSink != null) {
+                indexWriter.setPartitionContext(partitionTimestamp, partitionNameTxn, postingSealPurgeSink);
+            }
+            // Always pass currentTableTxn (including -1L) so a pooled writer never inherits a prior caller's txn.
+            indexWriter.setCurrentTableTxn(currentTableTxn);
             indexWriter.of(partitionPath, columnName, columnTxn, isEmpty ? indexBlockCapacity : 0);
+            if (currentTableTxn >= 0 && postingSealPurgeSink != null && IndexType.isPosting(indexType)) {
+                postingSealPurgeSink.deferPostingSealPurges(indexWriter);
+            }
         } catch (Throwable e) {
             close();
             throw e;
@@ -159,7 +187,21 @@ public class ContiguousFileIndexedFrameColumn extends ContiguousFileFixFrameColu
             int columnIndex,
             boolean isEmpty
     ) {
-        ofRW(partitionPath, columnName, columnTxn, columnType, indexBlockCapacity, IndexType.BITMAP, columnTop, columnIndex, isEmpty);
+        ofRW(
+                partitionPath,
+                columnName,
+                columnTxn,
+                columnType,
+                indexBlockCapacity,
+                IndexType.BITMAP,
+                columnTop,
+                columnIndex,
+                isEmpty,
+                -1L,
+                null,
+                Long.MIN_VALUE,
+                -1L
+        );
     }
 
     @Override
@@ -178,7 +220,42 @@ public class ContiguousFileIndexedFrameColumn extends ContiguousFileFixFrameColu
     }
 
     @Override
-    public void setPostingSealPurgeSink(PostingSealPurgeSink sink, long partitionTimestamp, long partitionNameTxn) {
+    public boolean needsPostingSeal(int threshold) {
+        assert indexWriter != null;
+        return IndexType.isPosting(indexType) && indexWriter.needsSeal(threshold);
+    }
+
+    @Override
+    public void resetReservation(boolean isTrimUnused) {
+        super.resetReservation(isTrimUnused);
+        if (!isTrimUnused) {
+            isSkipIndexTruncateOnClose = true;
+        }
+    }
+
+    @Override
+    public void sealPostingIndex(int threshold, long upcomingTableTxn, int commitMode) {
+        assert indexWriter != null && IndexType.isPosting(indexType);
+        indexWriter.setCommitMode(commitMode);
+        armNextTxnAtSeal(upcomingTableTxn);
+        try {
+            indexWriter.sealIfMultiGen(threshold);
+        } finally {
+            if (postingSealPurgeSink != null) {
+                postingSealPurgeSink.deferPostingSealPurges(indexWriter);
+            }
+        }
+    }
+
+    @Override
+    public void setPostingSealPurgeSink(
+            PostingSealPurgeSink sink,
+            long partitionTimestamp,
+            long partitionNameTxn,
+            @Nullable BooleanSupplier isCoveredBySavePoint
+    ) {
+        this.postingSealPurgeSink = sink;
+        this.isSealCoveredBySavePoint = isCoveredBySavePoint;
         indexWriter.setPartitionContext(partitionTimestamp, partitionNameTxn, sink);
     }
 
@@ -187,18 +264,35 @@ public class ContiguousFileIndexedFrameColumn extends ContiguousFileFixFrameColu
         this.upcomingTableTxn = upcomingTableTxn;
     }
 
+    @Override
+    public void syncIndexWriter() {
+        assert indexWriter != null;
+        if (indexWriter.isOpen()) {
+            indexWriter.sync(false);
+        }
+    }
+
+    private void armNextTxnAtSeal(long txnAtSeal) {
+        if (txnAtSeal >= 0) {
+            if (isSealCoveredBySavePoint != null) {
+                indexWriter.setNextTxnAtSeal(txnAtSeal, isSealCoveredBySavePoint);
+            } else {
+                indexWriter.setNextTxnAtSeal(txnAtSeal);
+            }
+        }
+    }
+
     /**
      * Publishes index entries for {@code rowCount} rows this column has just written at
      * {@code appendOffsetRowCount}, whose keys are at {@code mappedAddress}.
      */
-    private void indexWrittenRows(long appendOffsetRowCount, long rowCount, long mappedAddress) {
+    private void indexWrittenRows(long appendOffsetRowCount, long rowCount, long mappedAddress, int commitMode) {
         assert rowCount > 0;
         final int shl = ColumnType.pow2SizeOf(getColumnType());
+        indexWriter.setCommitMode(commitMode);
         // Must come BEFORE rollbackConditionally: that call publishes when the index still holds rowids at or above
         // the append offset (an O3 split shrank the partition without resealing the parent), and ofRW's of() has.
-        if (upcomingTableTxn >= 0) {
-            indexWriter.setNextTxnAtSeal(upcomingTableTxn);
-        }
+        armNextTxnAtSeal(upcomingTableTxn);
         indexWriter.rollbackConditionally(appendOffsetRowCount);
         for (long i = 0; i < rowCount; i++) {
             indexWriter.add(TableUtils.toIndexKey(Unsafe.getInt(mappedAddress + (i << shl))), appendOffsetRowCount + i);

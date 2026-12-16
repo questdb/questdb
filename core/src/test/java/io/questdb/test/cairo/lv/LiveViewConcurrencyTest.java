@@ -2199,6 +2199,16 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
         return false;
     }
 
+    // Advances the clock on a tick that drains a base commit or waits out a refresh retry, and
+    // returns the base seqTxn it clocked: the idle ticks between commits must not flush every lead.
+    private static long advanceClockOnDrain(TableToken baseToken, long clockedBaseSeqTxn, long stepMicros) {
+        final long baseSeqTxn = engine.getTableSequencerAPI().lastTxn(baseToken);
+        if (baseSeqTxn != clockedBaseSeqTxn || nextRefreshRetryMicros() != Numbers.LONG_NULL) {
+            setCurrentMicros(currentMicros + stepMicros);
+        }
+        return baseSeqTxn;
+    }
+
     private static void appendRow(WalWriter walWriter, long ts, int symIdx, long iv, double xv) {
         appendRow(walWriter, ts, symIdx < 0 ? null : SYMBOLS[symIdx], iv, xv);
     }
@@ -2800,8 +2810,8 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                 }
             }) {
                 final Thread driver = newTierSwapRefreshThread(
-                        job, tier, new CyclicBarrier(1), isRunning, refreshTicks, swapsObserved,
-                        inPlacePublishesObserved, errors, CLOCK_ADVANCE_MICROS
+                        job, tier, engine.verifyTableName("base"), new CyclicBarrier(1), isRunning, refreshTicks,
+                        swapsObserved, inPlacePublishesObserved, errors, CLOCK_ADVANCE_MICROS
                 );
                 try {
                     driver.start();
@@ -3134,6 +3144,7 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
     private Thread newTierSwapRefreshThread(
             LiveViewRefreshJob job,
             LiveViewInMemoryTier tier,
+            TableToken baseToken,
             CyclicBarrier barrier,
             AtomicBoolean isRunning,
             AtomicLong refreshTicks,
@@ -3157,8 +3168,9 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                     int lastPublishedIdx = tier.getPublishedIdx();
                     long lastPublishedLvSeqTxn = tier.getSlot(lastPublishedIdx).lvSeqTxn();
                     barrier.await(REFRESH_TICK_WAIT_NANOS, TimeUnit.NANOSECONDS);
+                    long clockedBaseSeqTxn = Numbers.LONG_NULL;
                     while (isRunning.get() && errors.isEmpty()) {
-                        setCurrentMicros(currentMicros + clockStepMicros);
+                        clockedBaseSeqTxn = advanceClockOnDrain(baseToken, clockedBaseSeqTxn, clockStepMicros);
                         drainWalQueue();
                         // Sample between passes: O3 can publish in place without changing the
                         // slot index. This driver owns every refresh, so it can read the stamp
@@ -4999,11 +5011,11 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                 );
             }
             // The clock step is a fraction of FLUSH EVERY, so a flush comes due only every
-            // few ticks and the refreshes in between leave an un-flushed lead resident -
+            // few commits and the refreshes in between leave an un-flushed lead resident -
             // which is what makes the frames the filter workers read carry slot rows disk
             // does not have.
             final Thread driver = newTierSwapRefreshThread(
-                    job, tier, barrier, running, refreshTicks, swapsObserved, new AtomicLong(), errors, CLOCK_ADVANCE_MICROS / 6
+                    job, tier, baseToken, barrier, running, refreshTicks, swapsObserved, new AtomicLong(), errors, CLOCK_ADVANCE_MICROS / 6
             );
 
             final Thread[] readers = new Thread[numReaders];
@@ -5143,9 +5155,9 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
         final AtomicLong routedReads = new AtomicLong();
         final AtomicLong swapsObserved = new AtomicLong();
         final AtomicLong inPlacePublishesObserved = new AtomicLong();
-        // In lead mode advance the clock by a fraction of FLUSH EVERY per tick so a flush comes
-        // due only every few ticks; the refreshes in between publish the un-flushed lead (Mode
-        // A). Otherwise advance past FLUSH EVERY every tick so every refresh also flushes and
+        // In lead mode advance the clock by a fraction of FLUSH EVERY per commit so a flush comes
+        // due only every few commits; the refreshes in between publish the un-flushed lead (Mode
+        // A). Otherwise advance past FLUSH EVERY per commit so every refresh also flushes and
         // the tier stays a disk subset the read seams over (Mode B).
         final long clockStepMicros = leadMode ? CLOCK_ADVANCE_MICROS / 6 : CLOCK_ADVANCE_MICROS;
         try {
@@ -5184,7 +5196,7 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                 );
             }
             final Thread driver = newTierSwapRefreshThread(
-                    job, tier, barrier, running, refreshTicks, swapsObserved, inPlacePublishesObserved, errors, clockStepMicros
+                    job, tier, baseToken, barrier, running, refreshTicks, swapsObserved, inPlacePublishesObserved, errors, clockStepMicros
             );
 
             final Thread[] readers = new Thread[numReaders];
@@ -5396,10 +5408,9 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                 try (TableReader lvReader = engine.getReader(instance.getLiveViewToken())) {
                     barrier.await(REFRESH_TICK_WAIT_NANOS, TimeUnit.NANOSECONDS);
                     final AtomicReference<Thread> pinner = new AtomicReference<>();
+                    long clockedBaseSeqTxn = Numbers.LONG_NULL;
                     while (isRunning.get() && errors.isEmpty()) {
-                        // A fraction of FLUSH EVERY per tick, so a flush lands every few ticks
-                        // and the ticks between leave the lead resident for the fault to discard.
-                        setCurrentMicros(currentMicros + CLOCK_ADVANCE_MICROS / 6);
+                        clockedBaseSeqTxn = advanceClockOnDrain(baseToken, clockedBaseSeqTxn, CLOCK_ADVANCE_MICROS / 6);
                         drainWalQueue();
                         // Armed for these turns alone: the base's own apply and the final oracle
                         // read the same files, and must never meet the fault. Either fault
@@ -5613,7 +5624,7 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
                 );
             }
             final Thread driver = newTierSwapRefreshThread(
-                    job, tier, barrier, running, refreshTicks, swapsObserved, inPlacePublishesObserved, errors, CLOCK_ADVANCE_MICROS
+                    job, tier, baseToken, barrier, running, refreshTicks, swapsObserved, inPlacePublishesObserved, errors, CLOCK_ADVANCE_MICROS
             );
 
             final Thread[] readers = new Thread[numReaders];

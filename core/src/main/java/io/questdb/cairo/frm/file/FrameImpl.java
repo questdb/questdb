@@ -42,6 +42,7 @@ import io.questdb.cairo.frm.FrameAlgebra;
 import io.questdb.cairo.frm.FrameColumn;
 import io.questdb.cairo.frm.FrameColumnPool;
 import io.questdb.cairo.frm.FrameColumnTypePool;
+import io.questdb.cairo.idx.IndexWriter;
 import io.questdb.cairo.idx.PostingSealPurgeSink;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.vm.api.MemoryCR;
@@ -60,6 +61,7 @@ import io.questdb.tasks.ColumnTask;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 
 import static io.questdb.cairo.TableUtils.setSinkForNativePartition;
 import static io.questdb.cairo.frm.FrameColumn.COLUMN_CONTIGUOUS_FILE;
@@ -80,6 +82,7 @@ public class FrameImpl implements Frame {
     private final TableWriter.ColumnTaskHandler cthAppendColumnRef = this::cthAppendColumn;
     private final TableWriter.ColumnTaskHandler cthMergeColumnRef = this::cthMergeColumn;
     private final TableWriter.ColumnTaskHandler cthReserveColumnRef = this::cthReserveColumn;
+    private final TableWriter.ColumnTaskHandler cthSealPostingColumnRef = this::cthSealPostingColumn;
     private final TableWriter.ColumnTaskHandler cthSyncColumnRef = this::cthSyncColumn;
     private final SOUnboundedCountDownLatch doneLatch = new SOUnboundedCountDownLatch();
     private final AtomicInteger errorCount = new AtomicInteger();
@@ -115,19 +118,30 @@ public class FrameImpl implements Frame {
     private ColumnVersionReader crv;
     private RecycleBin<FrameImpl> frameRecycleBin;
     private int frameType;
+    // When true, newly opened writable columns floor usedBytes to the existing file length (default safe mode,
+    // also kept for composite partitions while a backup checkpoint is active).
+    private boolean isFloorUsedBytesToFileLength = true;
     // See setKeepColumnsOpen: the columns openColumn hands out stay here, open, until close().
     private boolean isKeepingColumnsOpen = false;
+    private boolean hasKeptIndexedColumn = false;
+    private boolean hasKeptPostingColumn = false;
+    private @Nullable BooleanSupplier isSealCoveredBySavePoint;
     // Whether an append or merge under CommitMode.SYNC ran since the last sync(): without one there is nothing to
     // flush, and sync() returns before looking at a single column.
     private boolean isSyncPending = false;
     private final ObjList<FrameColumn> keptColumns = new ObjList<>();
+    private @Nullable ObjList<IndexWriter> keptCoveringIndexWriters;
+    // Upper bound for geometric preallocation on cached writable frames; 0 allocates exact page-aligned sizes.
+    private long maxPreallocSize;
     private final MessageBus messageBus;
     private RecordMetadata metadata;
     private long offset = 0;
     private Path partitionPath = new Path();
     private long partitionTimestamp;
+    private long postingCurrentTableTxn = -1;
     private long postingSealPurgeNameTxn = -1;
     private PostingSealPurgeSink postingSealPurgeSink;
+    private int postingSealThreshold;
     private long rowCount;
     private long timestampIndexAddr;
     // The logical row window shift() points this frame at, [windowLo, windowHi). Long.MAX_VALUE: no window.
@@ -183,9 +197,16 @@ public class FrameImpl implements Frame {
         // Everything openColumn kept open dies with the frame; the next open starts with nothing cached, no
         // window and per-operation columns, whatever the previous one asked for. So does any flush not synced by
         // now: it belongs to a write being abandoned.
-        Misc.freeObjListAndClear(keptColumns);
+        Throwable failure = null;
+        try {
+            releaseKeptColumns();
+        } catch (Throwable th) {
+            failure = th;
+        }
         this.isSyncPending = false;
+        this.isFloorUsedBytesToFileLength = true;
         this.isKeepingColumnsOpen = false;
+        this.maxPreallocSize = 0;
         this.windowLo = 0;
         this.windowHi = Long.MAX_VALUE;
         // Scoped to the open that set it, the same way deferCoveredIndexing is: the next open gets a frame
@@ -198,13 +219,16 @@ public class FrameImpl implements Frame {
         // open gets it as a frame that indexes every column, whatever the previous one asked for.
         this.deferCoveredIndexing = false;
         this.deferPostingIndexing = false;
+        this.postingCurrentTableTxn = -1;
         this.postingSealPurgeSink = null;
         this.postingSealPurgeNameTxn = -1;
+        this.isSealCoveredBySavePoint = null;
         if (frameRecycleBin != null && !frameRecycleBin.isClosed()) {
             frameRecycleBin.put(this);
         } else {
             free();
         }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
@@ -356,10 +380,27 @@ public class FrameImpl implements Frame {
                 // Kept for the whole plan, so it sees the reservation and every write it was for, and closes only
                 // when nothing more is going to be written: what it reserved and did not write is unused for good.
                 column.setTrimOnClose(canWrite);
+                if (canWrite) {
+                    if (maxPreallocSize > 0) {
+                        column.setMaxPreallocSize(maxPreallocSize);
+                    }
+                    if (!isFloorUsedBytesToFileLength) {
+                        column.setCommittedRowCount(rowCount);
+                    }
+                    if (column instanceof ContiguousFileIndexedFrameColumn) {
+                        hasKeptIndexedColumn = true;
+                        if (IndexType.isPosting(metadata.getColumnIndexType(columnIndex))) {
+                            hasKeptPostingColumn = true;
+                        }
+                    }
+                }
                 keptColumns.extendAndSet(columnIndex, column);
             }
         } else {
             column = createColumn(columnIndex);
+            if (canWrite && !isFloorUsedBytesToFileLength) {
+                column.setCommittedRowCount(rowCount);
+            }
         }
         if (frameType == COLUMN_CONTIGUOUS_FILE && !canWrite) {
             // A kept column maps the whole extent on its first use, which is every row any window of this
@@ -510,15 +551,106 @@ public class FrameImpl implements Frame {
         this.windowHi = Long.MAX_VALUE;
     }
 
+    public long getMaxPreallocSize() {
+        return maxPreallocSize;
+    }
+
+    public boolean hasUnusedReservation() {
+        for (int i = 0, n = keptColumns.size(); i < n; i++) {
+            final FrameColumn column = keptColumns.getQuick(i);
+            if (column != null && column.hasUnusedReservation()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public @Nullable IndexWriter getKeptCoveringIndexWriter(int columnIndex) {
+        return keptCoveringIndexWriters != null ? keptCoveringIndexWriters.getQuiet(columnIndex) : null;
+    }
+
+    public void setKeptCoveringIndexWriter(int columnIndex, IndexWriter writer) {
+        if (keptCoveringIndexWriters == null) {
+            keptCoveringIndexWriters = new ObjList<>();
+        }
+        keptCoveringIndexWriters.extendAndSet(columnIndex, writer);
+    }
+
+    /**
+     * Closes every kept column on this frame while leaving the frame open for lazy re-opening via {@link #openColumn}.
+     */
+    public void releaseKeptColumns() {
+        Throwable failure = Misc.freeObjListBestEffort(null, keptColumns);
+        keptColumns.clear();
+        if (keptCoveringIndexWriters != null) {
+            failure = Misc.freeObjListBestEffort(failure, keptCoveringIndexWriters);
+            keptCoveringIndexWriters.clear();
+        }
+        hasKeptIndexedColumn = false;
+        hasKeptPostingColumn = false;
+        CairoException.rethrowCleanupFailure(failure);
+    }
+
+    /**
+     * Controls whether newly opened writable columns floor {@code usedBytes} to the on-disk file length instead of
+     * deriving it from this frame's committed {@code rowCount}.
+     */
+    public void setFloorUsedBytesToFileLength(boolean floorUsedBytesToFileLength) {
+        this.isFloorUsedBytesToFileLength = floorUsedBytesToFileLength;
+    }
+
     /**
      * Resets every kept column's reservation; see {@link FrameColumn#resetReservation}. For a writable frame that
      * outlives the plan that wrote through it.
      */
     public void resetReservation(boolean isTrimUnused) {
+        this.maxPreallocSize = 0;
         for (int i = 0, n = keptColumns.size(); i < n; i++) {
             final FrameColumn column = keptColumns.getQuick(i);
             if (column != null) {
                 column.resetReservation(isTrimUnused);
+            }
+        }
+        if (!isTrimUnused && keptCoveringIndexWriters != null) {
+            for (int i = 0, n = keptCoveringIndexWriters.size(); i < n; i++) {
+                final IndexWriter writer = keptCoveringIndexWriters.getQuick(i);
+                if (writer != null) {
+                    keptCoveringIndexWriters.setQuick(i, null);
+                    try {
+                        writer.setPartitionContext(Long.MIN_VALUE, -1L, null);
+                        writer.abandon();
+                    } catch (Throwable th) {
+                        LOG.error().$("could not abandon covering index writer [columnIndex=").$(i).$(", e=").$(th).I$();
+                    }
+                }
+            }
+            keptCoveringIndexWriters.clear();
+        }
+    }
+
+    /**
+     * Enables or disables geometric preallocation for every kept writable column on this frame; see
+     * {@link FrameColumn#setMaxPreallocSize}.
+     */
+    public void setMaxPreallocSize(long maxPreallocSize) {
+        this.maxPreallocSize = Math.max(0, maxPreallocSize);
+        for (int i = 0, n = keptColumns.size(); i < n; i++) {
+            final FrameColumn column = keptColumns.getQuick(i);
+            if (column != null) {
+                column.setMaxPreallocSize(this.maxPreallocSize);
+            }
+        }
+    }
+
+    /**
+     * Trims unused reservation on every kept writable column without clearing its cached file length; see
+     * {@link FrameColumn#trimUnusedReservation}.
+     */
+    public void trimUnusedReservation() {
+        for (int i = 0, n = keptColumns.size(); i < n; i++) {
+            final FrameColumn column = keptColumns.getQuick(i);
+            if (column != null) {
+                column.trimUnusedReservation();
             }
         }
     }
@@ -583,6 +715,51 @@ public class FrameImpl implements Frame {
     }
 
     @Override
+    public void sealPostingIndexes(int threshold, long upcomingTableTxn, int commitMode) {
+        if (!hasKeptPostingColumn) {
+            return;
+        }
+        final int keptCount = keptColumns.size();
+        int sealCount = 0;
+        int singleColIdx = -1;
+        for (int i = 0; i < keptCount; i++) {
+            final FrameColumn column = keptColumns.getQuick(i);
+            if (column != null && column.needsPostingSeal(threshold)) {
+                sealCount++;
+                singleColIdx = i;
+            }
+        }
+        if (sealCount == 0) {
+            return;
+        }
+        if (sealCount == 1) {
+            keptColumns.getQuick(singleColIdx).sealPostingIndex(threshold, upcomingTableTxn, commitMode);
+            return;
+        }
+        this.postingSealThreshold = threshold;
+        this.upcomingTableTxn = upcomingTableTxn;
+        this.commitMode = commitMode;
+        errorCount.set(0);
+        error = null;
+        targetColumns.setAll(keptCount, null);
+        source1Columns.setAll(keptCount, DeletedFrameColumn.INSTANCE);
+        try {
+            for (int i = 0; i < keptCount; i++) {
+                final FrameColumn column = keptColumns.getQuick(i);
+                if (column != null && column.needsPostingSeal(threshold)) {
+                    source1Columns.setQuick(i, column);
+                    targetColumns.setQuick(i, column);
+                }
+            }
+            dispatchColumns(cthSealPostingColumnRef, messageBus != null, 0, keptCount, IGNORE, IGNORE, IGNORE, IGNORE, IGNORE);
+            throwOnError();
+        } finally {
+            targetColumns.clear();
+            source1Columns.clear();
+        }
+    }
+
+    @Override
     public void setKeepColumnsOpen(boolean isKeepColumnsOpen) {
         // Whatever the column count: a plan holds every column file of its frames open, the same way a classic O3
         // merge holds every file of the partition it rewrites. What CompositeFrameCache retains across commits is
@@ -590,7 +767,7 @@ public class FrameImpl implements Frame {
         if (!isKeepColumnsOpen) {
             // A kept column carries its own pending flush, and sync() reaches it only while the frame keeps it.
             assert !isSyncPending;
-            Misc.freeObjListAndClear(keptColumns);
+            releaseKeptColumns();
         }
         this.isKeepingColumnsOpen = isKeepColumnsOpen;
     }
@@ -608,8 +785,20 @@ public class FrameImpl implements Frame {
 
     @Override
     public void setPostingSealPurgeSink(PostingSealPurgeSink sink, long partitionNameTxn) {
+        setPostingSealPurgeSink(sink, partitionNameTxn, -1L, null);
+    }
+
+    @Override
+    public void setPostingSealPurgeSink(
+            PostingSealPurgeSink sink,
+            long partitionNameTxn,
+            long currentTableTxn,
+            @Nullable BooleanSupplier isCoveredBySavePoint
+    ) {
         this.postingSealPurgeSink = sink;
         this.postingSealPurgeNameTxn = partitionNameTxn;
+        this.postingCurrentTableTxn = currentTableTxn;
+        this.isSealCoveredBySavePoint = isCoveredBySavePoint;
     }
 
     @Override
@@ -622,6 +811,32 @@ public class FrameImpl implements Frame {
         assert 0 <= rowLo && rowLo <= rowHi && rowHi <= rowCount;
         this.windowLo = rowLo;
         this.windowHi = rowHi;
+    }
+
+    public void syncMapped() {
+        for (int i = 0, n = keptColumns.size(); i < n; i++) {
+            final FrameColumn column = keptColumns.getQuick(i);
+            if (column != null) {
+                column.syncMapped();
+            }
+        }
+        if (hasKeptIndexedColumn) {
+            for (int i = 0, n = keptColumns.size(); i < n; i++) {
+                final FrameColumn column = keptColumns.getQuick(i);
+                if (column != null) {
+                    column.syncIndexWriter();
+                }
+            }
+        }
+        if (keptCoveringIndexWriters != null) {
+            for (int i = 0, n = keptCoveringIndexWriters.size(); i < n; i++) {
+                final IndexWriter writer = keptCoveringIndexWriters.getQuick(i);
+                if (writer != null) {
+                    assert writer.isOpen();
+                    writer.sync(false);
+                }
+            }
+        }
     }
 
     @Override
@@ -735,7 +950,7 @@ public class FrameImpl implements Frame {
         try {
             final FrameColumn targetColumn = targetColumns.getQuick(columnIndex);
             targetColumn.setUpcomingTableTxn(upcomingTableTxn);
-            targetColumn.setPostingSealPurgeSink(postingSealPurgeSink, partitionTimestamp, postingSealPurgeNameTxn);
+            targetColumn.setPostingSealPurgeSink(postingSealPurgeSink, partitionTimestamp, postingSealPurgeNameTxn, isSealCoveredBySavePoint);
             // rowCount is this frame's own tail; getLiveRowCount() is how much of it rows still point at.
             FrameAlgebra.appendColumn(targetColumn, rowCount, getLiveRowCount(), source1Columns.getQuick(columnIndex), sourceLo, sourceHi, commitMode);
         } catch (Throwable th) {
@@ -762,7 +977,7 @@ public class FrameImpl implements Frame {
         try {
             final FrameColumn targetColumn = targetColumns.getQuick(columnIndex);
             targetColumn.setUpcomingTableTxn(upcomingTableTxn);
-            targetColumn.setPostingSealPurgeSink(postingSealPurgeSink, partitionTimestamp, postingSealPurgeNameTxn);
+            targetColumn.setPostingSealPurgeSink(postingSealPurgeSink, partitionTimestamp, postingSealPurgeNameTxn, isSealCoveredBySavePoint);
             targetColumn.merge(
                     rowCount,
                     source1Columns.getQuick(columnIndex),
@@ -775,6 +990,29 @@ public class FrameImpl implements Frame {
                     mergeIndexRows,
                     commitMode
             );
+        } catch (Throwable th) {
+            onError(columnIndex, th);
+        }
+    }
+
+    /**
+     * One column's share of {@link #sealPostingIndexes}.
+     */
+    private void cthSealPostingColumn(
+            int columnIndex,
+            int columnType,
+            long timestampColumnIndex,
+            long ignore0,
+            long ignore1,
+            long ignore2,
+            long ignore3,
+            long ignore4
+    ) {
+        if (errorCount.get() > 0) {
+            return;
+        }
+        try {
+            targetColumns.getQuick(columnIndex).sealPostingIndex(postingSealThreshold, upcomingTableTxn, commitMode);
         } catch (Throwable th) {
             onError(columnIndex, th);
         }
@@ -976,7 +1214,7 @@ public class FrameImpl implements Frame {
     }
 
     private void free() {
-        Misc.freeObjListAndClear(keptColumns);
+        releaseKeptColumns();
         partitionPath = Misc.free(partitionPath);
     }
 
@@ -1017,7 +1255,11 @@ public class FrameImpl implements Frame {
                 columnTop,
                 columnIndex,
                 createNew,
-                canWrite
+                canWrite,
+                postingCurrentTableTxn,
+                postingSealPurgeSink,
+                partitionTimestamp,
+                postingSealPurgeNameTxn
         );
     }
 
