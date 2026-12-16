@@ -86,7 +86,19 @@ public class HorizonJoinMatcher implements QuietCloseable, Mutable {
             @NotNull ObjList<HorizonJoinSlaveState> slaveStates,
             int workerIndex
     ) {
+        this(configuration, slaveStates, workerIndex, null);
+    }
+
+    // Shares the prototype matcher's immutable symbol-key lookup arrays across parallel workers
+    // while giving each worker its own translation caches, key sinks, maps and scan helpers.
+    HorizonJoinMatcher(
+            @NotNull CairoConfiguration configuration,
+            @NotNull ObjList<HorizonJoinSlaveState> slaveStates,
+            int workerIndex,
+            @Nullable HorizonJoinMatcher prototype
+    ) {
         this.slaveCount = slaveStates.size();
+        assert prototype == null || prototype.slaveCount == slaveCount;
         this.asOfJoinMaps = new ObjList<>(slaveCount);
         this.helpers = new ObjList<>(slaveCount);
         this.masterSinks = new ObjList<>(slaveCount);
@@ -109,7 +121,8 @@ public class HorizonJoinMatcher implements QuietCloseable, Mutable {
                         configuration.getSqlHorizonJoinBwdScanSwitchFactor(),
                         workerIndex == -1 || perWorkerFilters == null ? state.getFilter() : perWorkerFilters.getQuick(workerIndex),
                         state.getAsOfJoinKeyTypes(),
-                        true
+                        true,
+                        state.getSharedKeyCheckTemplate()
                 ));
                 if (state.isKeyed()) {
                     isKeyed = true;
@@ -123,9 +136,16 @@ public class HorizonJoinMatcher implements QuietCloseable, Mutable {
                     slaveSinks.add(null);
                     asOfJoinMaps.add(null);
                 }
-                translatingRecords.add(state.getMasterSymbolKeyColumnIndices() != null
-                        ? new SymbolTranslatingRecord(configuration, state.getMasterColumnCount(), state.getMasterSymbolKeyColumnIndices(), state.getSlaveSymbolKeyColumnIndices())
-                        : null);
+                final SymbolTranslatingRecord protoRecord = prototype != null ? prototype.translatingRecords.getQuick(s) : null;
+                if (protoRecord != null) {
+                    assert state.getMasterSymbolKeyColumnIndices() != null;
+                    translatingRecords.add(new SymbolTranslatingRecord(protoRecord));
+                } else if (state.getMasterSymbolKeyColumnIndices() != null) {
+                    assert prototype == null;
+                    translatingRecords.add(new SymbolTranslatingRecord(configuration, state.getMasterColumnCount(), state.getMasterSymbolKeyColumnIndices(), state.getSlaveSymbolKeyColumnIndices()));
+                } else {
+                    translatingRecords.add(null);
+                }
             }
         } catch (Throwable th) {
             Misc.free(this, th);

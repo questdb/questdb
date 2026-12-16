@@ -34,7 +34,9 @@ import io.questdb.cairo.RowExpiryCleanupJob;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.file.AppendableBlock;
 import io.questdb.cairo.file.BlockFileReader;
+import io.questdb.cairo.file.BlockFileWriter;
 import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.InsertOperation;
@@ -52,6 +54,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.model.ExecutionModel;
+import io.questdb.log.LogFactory;
 import io.questdb.mp.Job;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
@@ -793,7 +796,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
     public void testExpireScalarCleanupNanoTimestampLogsPartitionsInNanos() throws Exception {
         // Cleanup logs each partition it compacts or wipes by its floor, which a TIMESTAMP_NS table holds in
         // nanos. The log line formats the floor with the table's timestamp driver, so it names the partition's
-        // actual day.
+        // actual day. A guaranteed logger keeps a full log ring from dropping these INFO lines.
         assertMemoryLeak(() -> {
             execute("create table base (sym symbol, v double, ts timestamp_ns) timestamp(ts) partition by day wal");
             execute("insert into base values " +
@@ -811,6 +814,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                 predicate = m.getExpiryPredicate();
             }
             final LogCapture capture = new LogCapture();
+            LogFactory.enableGuaranteedLogging(RowExpiryCleanupJob.class);
             capture.start();
             try {
                 try (RowExpiryCleanupJob job = new RowExpiryCleanupJob(engine)) {
@@ -821,6 +825,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                 capture.assertLoggedRE("reclaimed fully-expired partition \\[table=mv, partitionTs=2024-01-02T00:00:00\\.000000000Z]");
             } finally {
                 capture.stop();
+                LogFactory.disableGuaranteedLogging(RowExpiryCleanupJob.class);
             }
             drainWalAndMatViewQueues();
         });
@@ -2598,6 +2603,60 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             table.setExpiryQuotedColumnsCsv(null);
             printSql("select * from mv where not false");
             TestUtils.assertEquals("k\tv\tts\n", sink);
+        });
+    }
+
+    @Test
+    public void testPassthroughFlagMissingFromDefinitionFileReadsFalse() throws Exception {
+        // Builds before passthrough views end the _mv extra block before the flag, so the flag must read as false.
+        assertMemoryLeak(() -> {
+            execute("create table base (sym symbol, v double, ts timestamp) timestamp(ts) partition by day wal");
+            execute("create materialized view mv as (select * from base) expire rows when v < 2.0");
+            drainWalAndMatViewQueues();
+
+            final TableToken mvToken = engine.verifyTableName("mv");
+            final MatViewDefinition definition = engine.getDependentViewGraph().getViewDefinition(mvToken);
+            assertNotNull(definition);
+            engine.releaseInactive();
+
+            try (BlockFileReader reader = new BlockFileReader(configuration); Path path = new Path()) {
+                path.of(configuration.getDbRoot());
+                final int rootLen = path.size();
+                final MatViewDefinition withFlag = new MatViewDefinition();
+                MatViewDefinition.readFrom(engine, withFlag, reader, path, rootLen, mvToken);
+                assertTrue(withFlag.isPassthrough());
+
+                try (BlockFileWriter writer = new BlockFileWriter(configuration.getFilesFacade(), configuration.getCommitMode())) {
+                    writer.of(path.trimTo(rootLen).concat(mvToken).concat(MatViewDefinition.MAT_VIEW_DEFINITION_FILE_NAME).$());
+                    AppendableBlock block = writer.append();
+                    MatViewDefinition.append(definition, block);
+                    block.commit(MatViewDefinition.MAT_VIEW_DEFINITION_FORMAT_MSG_TYPE);
+                    block = writer.append();
+                    block.putInt(definition.getRefreshLimitHoursOrMonths());
+                    block.putInt(definition.getTimerInterval());
+                    block.putChar(definition.getTimerUnit());
+                    block.putLong(definition.getTimerStartUs());
+                    block.putStr(definition.getTimerTimeZone());
+                    block.putInt(definition.getPeriodLength());
+                    block.putChar(definition.getPeriodLengthUnit());
+                    block.putInt(definition.getPeriodDelay());
+                    block.putChar(definition.getPeriodDelayUnit());
+                    block.commit(MatViewDefinition.MAT_VIEW_DEFINITION_FORMAT_EXTRA_MSG_TYPE);
+                    // A block the reader never reaches follows. Its length, 8 + 249 = 0x101, starts with the byte
+                    // 0x01, which a read past the extra block's payload would take for a true flag.
+                    block = writer.append();
+                    for (int i = 0; i < 249; i++) {
+                        block.putByte((byte) 0);
+                    }
+                    block.commit(MatViewDefinition.MAT_VIEW_DEFINITION_FORMAT_EXTRA_MSG_TYPE + 1);
+                    writer.commit();
+                }
+
+                final MatViewDefinition withoutFlag = new MatViewDefinition();
+                MatViewDefinition.readFrom(engine, withoutFlag, reader, path, rootLen, mvToken);
+                assertFalse(withoutFlag.isPassthrough());
+                assertEquals(definition.getMatViewSql(), withoutFlag.getMatViewSql());
+            }
         });
     }
 

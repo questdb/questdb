@@ -205,7 +205,8 @@ public abstract class BaseAsyncMultiHorizonJoinAtom implements StatefulAtom, Per
                         bwdScanMinGap,
                         bwdScanSwitchFactor,
                         state.getFilter(),
-                        state.getAsOfJoinKeyTypes()
+                        state.getAsOfJoinKeyTypes(),
+                        state.getSharedKeyCheckTemplate()
                 ));
             }
             // Per-worker flat lists use worker-major order so that element at
@@ -222,7 +223,8 @@ public abstract class BaseAsyncMultiHorizonJoinAtom implements StatefulAtom, Per
                             bwdScanMinGap,
                             bwdScanSwitchFactor,
                             state.getPerWorkerFilters() == null ? state.getFilter() : state.getPerWorkerFilters().getQuick(w),
-                            state.getAsOfJoinKeyTypes()
+                            state.getAsOfJoinKeyTypes(),
+                            state.getSharedKeyCheckTemplate()
                     ));
                 }
             }
@@ -271,14 +273,9 @@ public abstract class BaseAsyncMultiHorizonJoinAtom implements StatefulAtom, Per
             // Worker-major order: index = slotId * slaveCount + slaveIndex
             for (int w = 0; w < workerCount; w++) {
                 for (int s = 0; s < slaveCount; s++) {
-                    HorizonJoinSlaveState state = slaveStates.getQuick(s);
-                    if (state.getMasterSymbolKeyColumnIndices() != null) {
-                        perWorkerSymbolTranslatingRecords.add(new SymbolTranslatingRecord(
-                                configuration,
-                                state.getMasterColumnCount(),
-                                state.getMasterSymbolKeyColumnIndices(),
-                                state.getSlaveSymbolKeyColumnIndices()
-                        ));
+                    SymbolTranslatingRecord ownerRecord = ownerSymbolTranslatingRecords.getQuick(s);
+                    if (ownerRecord != null) {
+                        perWorkerSymbolTranslatingRecords.add(new SymbolTranslatingRecord(ownerRecord));
                     } else {
                         perWorkerSymbolTranslatingRecords.add(null);
                     }

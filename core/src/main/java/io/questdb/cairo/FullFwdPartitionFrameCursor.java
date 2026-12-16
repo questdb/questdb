@@ -66,22 +66,38 @@ public class FullFwdPartitionFrameCursor extends AbstractFullPartitionFrameCurso
     public @Nullable PartitionFrame next(long skipTarget, boolean isParquetRowGroupFilterActive) {
         while (partitionIndex < partitionScanHi) {
             final long hi = reader.getPartitionRowCountFromMetadata(partitionIndex);
-            if (hi < 1 && !reader.getTxFile().getPartitionHasDelta(partitionIndex)) {
+            final boolean hasDelta = reader.getTxFile().getPartitionHasDelta(partitionIndex);
+            if (hi < 1 && !hasDelta) {
                 // this partition is missing, skip
                 partitionIndex++;
             } else {
                 frame.partitionIndex = partitionIndex;
                 frame.rowLo = 0;
                 frame.rowHi = hi;
-                if (hi <= skipTarget
-                        && !reader.getTxFile().getPartitionHasDelta(partitionIndex)
-                        && (!isParquetRowGroupFilterActive || !reader.getTxFile().isPartitionParquet(partitionIndex))) {
-                    // Skip-only skeleton: drop any prior nextSlow()'s state view.
-                    frame.format = PartitionFormat.NATIVE;
-                    frame.parquetMetaDecoder = null;
-                    frame.partitionFrameState = 0;
-                    partitionIndex++;
-                    return frame;
+                if (!hasDelta) {
+                    if (hi <= skipTarget
+                            && (!isParquetRowGroupFilterActive || !reader.getTxFile().isPartitionParquet(partitionIndex))) {
+                        // Skip-only skeleton: drop any prior nextSlow()'s state view.
+                        frame.format = PartitionFormat.NATIVE;
+                        frame.parquetMetaDecoder = null;
+                        frame.partitionFrameState = 0;
+                        partitionIndex++;
+                        return frame;
+                    }
+                } else if (skipTarget > 0 && !isParquetRowGroupFilterActive) {
+                    final long exactRows = reader.getExactDeltaPartitionRowCount(partitionIndex);
+                    if (exactRows >= 0 && exactRows <= skipTarget) {
+                        if (exactRows == 0) {
+                            partitionIndex++;
+                            continue;
+                        }
+                        frame.rowHi = exactRows;
+                        frame.format = PartitionFormat.NATIVE;
+                        frame.parquetMetaDecoder = null;
+                        frame.partitionFrameState = 0;
+                        partitionIndex++;
+                        return frame;
+                    }
                 }
                 return nextSlow();
             }

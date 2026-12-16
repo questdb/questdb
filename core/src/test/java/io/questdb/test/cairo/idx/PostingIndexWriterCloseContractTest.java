@@ -55,6 +55,24 @@ import static io.questdb.cairo.TableUtils.COLUMN_NAME_TXN_NONE;
 public class PostingIndexWriterCloseContractTest extends AbstractCairoTest {
 
     @Test
+    public void testAbandonReleasesSavePointCallback() throws Exception {
+        assertMemoryLeak(() -> {
+            try (
+                    Path path = new Path().of(configuration.getDbRoot());
+                    PostingIndexWriter writer = new PostingIndexWriter(configuration)
+            ) {
+                writer.of(path, "sym", COLUMN_NAME_TXN_NONE, true);
+                writer.setNextTxnAtSeal(1L, () -> true);
+                Assert.assertTrue(writer.hasSealSavePointCallbackForTesting());
+
+                writer.abandon();
+
+                Assert.assertFalse(writer.hasSealSavePointCallbackForTesting());
+            }
+        });
+    }
+
+    @Test
     public void testCloseDoesNotTruncateWhenHeaderIsUnreadable() throws Exception {
         assertMemoryLeak(() -> {
             final String name = "posting_close_contract";
