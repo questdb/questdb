@@ -5959,7 +5959,7 @@ public class PivotTest extends AbstractSqlParserTest {
                             GroupBy vectorized: false
                               keys: [country,name]
                               values: [first_not_null(case([sum,nullL,year])),first_not_null(case([sum,nullL,year])),first_not_null(case([sum,nullL,year]))]
-                                Async Group By workers: 1
+                                Async JIT Group By workers: 1
                                   keys: [country,name,year]
                                   values: [sum(population)]
                                   filter: (population%2=0 and year in [2000,2010,2020])
@@ -6130,7 +6130,7 @@ public class PivotTest extends AbstractSqlParserTest {
                     .withPlan("""
                             GroupBy vectorized: false
                               values: [first_not_null(case([(year=2000 and name='Amsterdam'),SUM(population),nullL])),first_not_null(case([(year=2000 and name='New York City'),SUM(population),nullL])),first_not_null(case([(year=2000 and name='Seattle'),SUM(population),nullL])),first_not_null(case([(year=2010 and name='Amsterdam'),SUM(population),nullL])),first_not_null(case([(year=2010 and name='New York City'),SUM(population),nullL])),first_not_null(case([(year=2010 and name='Seattle'),SUM(population),nullL])),first_not_null(case([(year=2020 and name='Amsterdam'),SUM(population),nullL])),first_not_null(case([(year=2020 and name='New York City'),SUM(population),nullL])),first_not_null(case([(year=2020 and name='Seattle'),SUM(population),nullL]))]
-                                Async Group By workers: 1
+                                Async JIT Group By workers: 1
                                   keys: [year,name]
                                   values: [sum(population)]
                                   filter: (year in [2000,2010,2020] and name in [Amsterdam,New York City,Seattle])
@@ -6174,7 +6174,7 @@ public class PivotTest extends AbstractSqlParserTest {
                     .withPlan("""
                             GroupBy vectorized: false
                               values: [first_not_null(case([(year=2000 and name='Amsterdam'),SUM(population),nullL])),first_not_null(case([(year=2000 and name='Amsterdam'),AVG(population),NaN])),first_not_null(case([(year=2000 and name='New York City'),SUM(population),nullL])),first_not_null(case([(year=2000 and name='New York City'),AVG(population),NaN])),first_not_null(case([(year=2000 and name='Seattle'),SUM(population),nullL])),first_not_null(case([(year=2000 and name='Seattle'),AVG(population),NaN])),first_not_null(case([(year=2010 and name='Amsterdam'),SUM(population),nullL])),first_not_null(case([(year=2010 and name='Amsterdam'),AVG(population),NaN])),first_not_null(case([(year=2010 and name='New York City'),SUM(population),nullL])),first_not_null(case([(year=2010 and name='New York City'),AVG(population),NaN])),first_not_null(case([(year=2010 and name='Seattle'),SUM(population),nullL])),first_not_null(case([(year=2010 and name='Seattle'),AVG(population),NaN])),first_not_null(case([(year=2020 and name='Amsterdam'),SUM(population),nullL])),first_not_null(case([(year=2020 and name='Amsterdam'),AVG(population),NaN])),first_not_null(case([(year=2020 and name='New York City'),SUM(population),nullL])),first_not_null(case([(year=2020 and name='New York City'),AVG(population),NaN])),first_not_null(case([(year=2020 and name='Seattle'),SUM(population),nullL])),first_not_null(case([(year=2020 and name='Seattle'),AVG(population),NaN]))]
-                                Async Group By workers: 1
+                                Async JIT Group By workers: 1
                                   keys: [year,name]
                                   values: [sum(population),avg(population)]
                                   filter: (year in [2000,2010,2020] and name in [Amsterdam,New York City,Seattle])
@@ -6830,7 +6830,7 @@ public class PivotTest extends AbstractSqlParserTest {
                             GroupBy vectorized: false
                               keys: [name]
                               values: [first_not_null(case([(year=2000 and country='NL'),total,nullL])),sum(case([(year=2000 and country='NL'),count,0L])),sum(case([(year=2000 and country='NL'),count_dis,0L])),first_not_null(case([(year=2000 and country='US'),total,nullL])),sum(case([(year=2000 and country='US'),count,0L])),sum(case([(year=2000 and country='US'),count_dis,0L])),first_not_null(case([(year=2010 and country='NL'),total,nullL])),sum(case([(year=2010 and country='NL'),count,0L])),sum(case([(year=2010 and country='NL'),count_dis,0L])),first_not_null(case([(year=2010 and country='US'),total,nullL])),sum(case([(year=2010 and country='US'),count,0L])),sum(case([(year=2010 and country='US'),count_dis,0L]))]
-                                Async Group By workers: 1
+                                Async JIT Group By workers: 1
                                   keys: [name,year,country]
                                   values: [sum(population),count(population),count_distinct(population)]
                                   filter: (year in [2000,2010] and country in [NL,US])
@@ -6868,7 +6868,7 @@ public class PivotTest extends AbstractSqlParserTest {
                             GroupBy vectorized: false
                               keys: [name]
                               values: [first_not_null(case([(year=2000 and country='NL'),total,nullL])),sum(case([(year=2000 and country='NL'),count,0L])),first_not_null(case([(year=2000 and country='US'),total,nullL])),sum(case([(year=2000 and country='US'),count,0L])),first_not_null(case([(year=2010 and country='NL'),total,nullL])),sum(case([(year=2010 and country='NL'),count,0L])),first_not_null(case([(year=2010 and country='US'),total,nullL])),sum(case([(year=2010 and country='US'),count,0L]))]
-                                Async Group By workers: 1
+                                Async JIT Group By workers: 1
                                   keys: [name,year,country]
                                   values: [sum(population),count(population)]
                                   filter: (year in [2000,2010] and country in [NL,US])
@@ -6905,7 +6905,7 @@ public class PivotTest extends AbstractSqlParserTest {
                           functions: [2000_NL_total,case([pivot_cell_present,2000_NL_count,0L]),2000_US_total,case([pivot_cell_present1,2000_US_count,0L]),2010_NL_total,case([pivot_cell_present2,2010_NL_count,0L]),2010_US_total,case([pivot_cell_present3,2010_US_count,0L])]
                             GroupBy vectorized: false
                               values: [first_not_null(case([(year=2000 and country='NL'),total,nullL])),first_not_null(case([(year=2000 and country='NL'),count,nullL])),first_not_null(case([(year=2000 and country='US'),total,nullL])),first_not_null(case([(year=2000 and country='US'),count,nullL])),first_not_null(case([(year=2010 and country='NL'),total,nullL])),first_not_null(case([(year=2010 and country='NL'),count,nullL])),first_not_null(case([(year=2010 and country='US'),total,nullL])),first_not_null(case([(year=2010 and country='US'),count,nullL])),bool_or((year=2000 and country='NL')),bool_or((year=2000 and country='US')),bool_or((year=2010 and country='NL')),bool_or((year=2010 and country='US'))]
-                                Async Group By workers: 1
+                                Async JIT Group By workers: 1
                                   keys: [year,country]
                                   values: [sum(population),count(population)]
                                   filter: (year in [2000,2010] and country in [NL,US])
@@ -6944,7 +6944,7 @@ public class PivotTest extends AbstractSqlParserTest {
                               keys: [country]
                               values: [first_not_null(case([(year=2000 and country_2='NL'),SUM(population),nullL]))]
                                 SelectedRecord
-                                    Async Group By workers: 1
+                                    Async JIT Group By workers: 1
                                       keys: [country,year]
                                       values: [sum(population)]
                                       filter: (year in [2000] and country in [NL])
@@ -6981,7 +6981,7 @@ public class PivotTest extends AbstractSqlParserTest {
                               keys: [country]
                               values: [first_not_null(case([(year=2000 and country_2='NL'),SUM(population),nullL])),first_not_null(case([(year=2000 and country_2='NL'),AVG(population),NaN]))]
                                 SelectedRecord
-                                    Async Group By workers: 1
+                                    Async JIT Group By workers: 1
                                       keys: [country,year]
                                       values: [sum(population),avg(population)]
                                       filter: (year in [2000] and country in [NL])
@@ -7013,7 +7013,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         GroupBy vectorized: false
                           keys: [name]
                           values: [first_not_null(case([(year=2000 and country='NL'),SUM(population),nullL])),first_not_null(case([(year=2000 and country='US'),SUM(population),nullL])),first_not_null(case([(year=2010 and country='NL'),SUM(population),nullL])),first_not_null(case([(year=2010 and country='US'),SUM(population),nullL])),first_not_null(case([(year=2020 and country='NL'),SUM(population),nullL])),first_not_null(case([(year=2020 and country='US'),SUM(population),nullL]))]
-                            Async Group By workers: 1
+                            Async JIT Group By workers: 1
                               keys: [name,year,country]
                               values: [sum(population)]
                               filter: (year in [2000,2010,2020] and country in [NL,US])
@@ -7051,7 +7051,7 @@ public class PivotTest extends AbstractSqlParserTest {
                           functions: [2000_Amsterdam_NL_SUM(population),case([pivot_cell_present,2000_Amsterdam_NL_COUNT(population),0L]),2000_Amsterdam_US_SUM(population),case([pivot_cell_present1,2000_Amsterdam_US_COUNT(population),0L]),2000_Seattle_NL_SUM(population),case([pivot_cell_present2,2000_Seattle_NL_COUNT(population),0L]),2000_Seattle_US_SUM(population),case([pivot_cell_present3,2000_Seattle_US_COUNT(population),0L]),2000_New York City_NL_SUM(population),case([pivot_cell_present4,2000_New York City_NL_COUNT(population),0L]),2000_New York City_US_SUM(population),case([pivot_cell_present5,2000_New York City_US_COUNT(population),0L]),2010_Amsterdam_NL_SUM(population),case([pivot_cell_present6,2010_Amsterdam_NL_COUNT(population),0L]),2010_Amsterdam_US_SUM(population),case([pivot_cell_present7,2010_Amsterdam_US_COUNT(population),0L]),2010_Seattle_NL_SUM(population),case([pivot_cell_present8,2010_Seattle_NL_COUNT(population),0L]),2010_Seattle_US_SUM(population),case([pivot_cell_present9,2010_Seattle_US_COUNT(population),0L]),2010_New York City_NL_SUM(population),case([pivot_cell_present10,2010_New York City_NL_COUNT(population),0L]),2010_New York City_US_SUM(population),case([pivot_cell_present11,2010_New York City_US_COUNT(population),0L]),2020_Amsterdam_NL_SUM(population),case([pivot_cell_present12,2020_Amsterdam_NL_COUNT(population),0L]),2020_Amsterdam_US_SUM(population),case([pivot_cell_present13,2020_Amsterdam_US_COUNT(population),0L]),2020_Seattle_NL_SUM(population),case([pivot_cell_present14,2020_Seattle_NL_COUNT(population),0L]),2020_Seattle_US_SUM(population),case([pivot_cell_present15,2020_Seattle_US_COUNT(population),0L]),2020_New York City_NL_SUM(population),case([pivot_cell_present16,2020_New York City_NL_COUNT(population),0L]),2020_New York City_US_SUM(population),case([pivot_cell_present17,2020_New York City_US_COUNT(population),0L])]
                             GroupBy vectorized: false
                               values: [first_not_null(case([(year=2000 and name='Amsterdam' and country='NL'),SUM(population),nullL])),first_not_null(case([(year=2000 and name='Amsterdam' and country='NL'),COUNT(population),nullL])),first_not_null(case([(year=2000 and name='Amsterdam' and country='US'),SUM(population),nullL])),first_not_null(case([(year=2000 and name='Amsterdam' and country='US'),COUNT(population),nullL])),first_not_null(case([(year=2000 and name='Seattle' and country='NL'),SUM(population),nullL])),first_not_null(case([(year=2000 and name='Seattle' and country='NL'),COUNT(population),nullL])),first_not_null(case([(year=2000 and name='Seattle' and country='US'),SUM(population),nullL])),first_not_null(case([(year=2000 and name='Seattle' and country='US'),COUNT(population),nullL])),first_not_null(case([(year=2000 and name='New York City' and country='NL'),SUM(population),nullL])),first_not_null(case([(year=2000 and name='New York City' and country='NL'),COUNT(population),nullL])),first_not_null(case([(year=2000 and name='New York City' and country='US'),SUM(population),nullL])),first_not_null(case([(year=2000 and name='New York City' and country='US'),COUNT(population),nullL])),first_not_null(case([(year=2010 and name='Amsterdam' and country='NL'),SUM(population),nullL])),first_not_null(case([(year=2010 and name='Amsterdam' and country='NL'),COUNT(population),nullL])),first_not_null(case([(year=2010 and name='Amsterdam' and country='US'),SUM(population),nullL])),first_not_null(case([(year=2010 and name='Amsterdam' and country='US'),COUNT(population),nullL])),first_not_null(case([(year=2010 and name='Seattle' and country='NL'),SUM(population),nullL])),first_not_null(case([(year=2010 and name='Seattle' and country='NL'),COUNT(population),nullL])),first_not_null(case([(year=2010 and name='Seattle' and country='US'),SUM(population),nullL])),first_not_null(case([(year=2010 and name='Seattle' and country='US'),COUNT(population),nullL])),first_not_null(case([(year=2010 and name='New York City' and country='NL'),SUM(population),nullL])),first_not_null(case([(year=2010 and name='New York City' and country='NL'),COUNT(population),nullL])),first_not_null(case([(year=2010 and name='New York City' and country='US'),SUM(population),nullL])),first_not_null(case([(year=2010 and name='New York City' and country='US'),COUNT(population),nullL])),first_not_null(case([(year=2020 and name='Amsterdam' and country='NL'),SUM(population),nullL])),first_not_null(case([(year=2020 and name='Amsterdam' and country='NL'),COUNT(population),nullL])),first_not_null(case([(year=2020 and name='Amsterdam' and country='US'),SUM(population),nullL])),first_not_null(case([(year=2020 and name='Amsterdam' and country='US'),COUNT(population),nullL])),first_not_null(case([(year=2020 and name='Seattle' and country='NL'),SUM(population),nullL])),first_not_null(case([(year=2020 and name='Seattle' and country='NL'),COUNT(population),nullL])),first_not_null(case([(year=2020 and name='Seattle' and country='US'),SUM(population),nullL])),first_not_null(case([(year=2020 and name='Seattle' and country='US'),COUNT(population),nullL])),first_not_null(case([(year=2020 and name='New York City' and country='NL'),SUM(population),nullL])),first_not_null(case([(year=2020 and name='New York City' and country='NL'),COUNT(population),nullL])),first_not_null(case([(year=2020 and name='New York City' and country='US'),SUM(population),nullL])),first_not_null(case([(year=2020 and name='New York City' and country='US'),COUNT(population),nullL])),bool_or((year=2000 and name='Amsterdam' and country='NL')),bool_or((year=2000 and name='Amsterdam' and country='US')),bool_or((year=2000 and name='Seattle' and country='NL')),bool_or((year=2000 and name='Seattle' and country='US')),bool_or((year=2000 and name='New York City' and country='NL')),bool_or((year=2000 and name='New York City' and country='US')),bool_or((year=2010 and name='Amsterdam' and country='NL')),bool_or((year=2010 and name='Amsterdam' and country='US')),bool_or((year=2010 and name='Seattle' and country='NL')),bool_or((year=2010 and name='Seattle' and country='US')),bool_or((year=2010 and name='New York City' and country='NL')),bool_or((year=2010 and name='New York City' and country='US')),bool_or((year=2020 and name='Amsterdam' and country='NL')),bool_or((year=2020 and name='Amsterdam' and country='US')),bool_or((year=2020 and name='Seattle' and country='NL')),bool_or((year=2020 and name='Seattle' and country='US')),bool_or((year=2020 and name='New York City' and country='NL')),bool_or((year=2020 and name='New York City' and country='US'))]
-                                Async Group By workers: 1
+                                Async JIT Group By workers: 1
                                   keys: [year,name,country]
                                   values: [sum(population),count(population)]
                                   filter: (year in [2000,2010,2020] and name in [Amsterdam,Seattle,New York City] and country in [NL,US])
@@ -7490,7 +7490,7 @@ public class PivotTest extends AbstractSqlParserTest {
                         Stream Group By
                           keys: [timestamp]
                           values: [first_not_null(case([(symbol='ETH-USDT' and side='buy'),sum(price),NaN])),first_not_null(case([(symbol='ETH-USDT' and side='sell'),sum(price),NaN]))]
-                            Async Stream Group By workers: 1
+                            Async JIT Stream Group By workers: 1
                               segmentKey: timestamp
                               keys: [timestamp,symbol,side]
                               values: [sum(price)]
@@ -7684,7 +7684,7 @@ public class PivotTest extends AbstractSqlParserTest {
                               segmentKey: timestamp
                               keys: [timestamp,symbol,side]
                               values: [sum(price)]
-                                Async Stream Group By workers: 1
+                                Async JIT Stream Group By workers: 1
                                   segmentKey: timestamp
                                   keys: [timestamp,symbol,side]
                                   values: [avg(price)]
@@ -7742,7 +7742,7 @@ public class PivotTest extends AbstractSqlParserTest {
                                   segmentKey: timestamp
                                   keys: [timestamp,symbol,side]
                                   values: [sum(price)]
-                                    Async Stream Group By workers: 1
+                                    Async JIT Stream Group By workers: 1
                                       segmentKey: timestamp_floor_utc('1m',timestamp)
                                       keys: [timestamp,symbol,side]
                                       keyFunctions: [timestamp_floor_utc('1m',timestamp)]
@@ -7787,7 +7787,7 @@ public class PivotTest extends AbstractSqlParserTest {
                               segmentKey: timestamp
                               keys: [timestamp,symbol,side]
                               values: [sum(price)]
-                                Async Stream Group By workers: 1
+                                Async JIT Stream Group By workers: 1
                                   segmentKey: timestamp_floor_utc('1m',timestamp)
                                   keys: [timestamp,symbol,side]
                                   keyFunctions: [timestamp_floor_utc('1m',timestamp)]
@@ -7979,7 +7979,7 @@ public class PivotTest extends AbstractSqlParserTest {
                             GroupBy vectorized: false
                               keys: [country,name]
                               values: [first_not_null(case([sum,nullL,year])),first_not_null(case([sum,nullL,year])),first_not_null(case([sum,nullL,year]))]
-                                Async Group By workers: 1
+                                Async JIT Group By workers: 1
                                   keys: [country,name,year]
                                   values: [sum(population)]
                                   filter: (year in [2000,2010,2020] and population%2=0)

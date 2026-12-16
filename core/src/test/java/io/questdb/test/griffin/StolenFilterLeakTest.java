@@ -29,6 +29,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.jit.JitUtil;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.FaultInjectedException;
 import io.questdb.test.tools.FaultInjectingConfiguration;
@@ -57,7 +58,7 @@ public class StolenFilterLeakTest extends AbstractCairoTest {
     public void testHorizonJoinFreesStolenFilterOnConstructorFailure() throws Exception {
         assertNoLeakOnFault(
                 FaultMethod.PAGE_FRAME_REDUCE_ROW_ID_LIST_CAPACITY,
-                "Async Horizon Join",
+                "Async JIT Horizon Join",
                 """
                         SELECT t.sym, avg(p.px) a
                         FROM trades AS t
@@ -72,7 +73,7 @@ public class StolenFilterLeakTest extends AbstractCairoTest {
     public void testTopKFreesStolenFilterOnConstructorFailure() throws Exception {
         assertNoLeakOnFault(
                 FaultMethod.PAGE_FRAME_REDUCE_ROW_ID_LIST_CAPACITY,
-                "Async Top K",
+                "Async JIT Top K",
                 "SELECT * FROM trades WHERE price > 150 AND sym ~ 'b' ORDER BY price DESC LIMIT 1"
         );
     }
@@ -99,7 +100,7 @@ public class StolenFilterLeakTest extends AbstractCairoTest {
                         sink.put(cursor.getRecord().getStrA(0)).put('\n');
                     }
                 }
-                TestUtils.assertContains(sink, consumer);
+                TestUtils.assertContains(sink, JitUtil.isJitSupported() ? consumer : consumer.replace("Async JIT", "Async"));
 
                 config.setArmed(true);
                 try (RecordCursorFactory ignored = faultEngine.select(query, context)) {

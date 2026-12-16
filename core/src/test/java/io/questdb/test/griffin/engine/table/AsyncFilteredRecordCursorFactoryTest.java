@@ -769,7 +769,7 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
                             " sample by 1h")
                             .noLeakCheck()
                             .assertsPlan("""
-                                    Async Stream Group By workers: 1
+                                    Async JIT Stream Group By workers: 1
                                       keys: [timestamp]
                                       keyFunctions: [timestamp_floor_utc('1h',timestamp)]
                                       values: [count(*)]

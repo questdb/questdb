@@ -1004,16 +1004,16 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
 
     @Test
     public void testHashJoinFiltersItsRows() throws Exception {
-        // The hash join evaluates the second ON conjunct itself, over the rows of w: the key equates t.k with w.k. It
-        // holds for the keys 11 and 12, so rows 5, 6 and 8 of t join, and row 5 fails t.x > 1. The last rows of t join
-        // none, so the LIMIT reads older ones.
+        // The scan of w evaluates the second ON conjunct over its own rows, before the hash: the key equates t.k with
+        // w.k. It holds for the keys 11 and 12, so rows 5, 6 and 8 of t join, and row 5 fails t.x > 1. The last rows
+        // of t join none, so the LIMIT reads older ones.
         assertMemoryLeak(() -> {
             createBaseTables();
             final String sql = "SELECT t.id, w.k FROM t JOIN w ON w.k = t.k AND length(w.sym) + t.k > 11";
             for (String where : new String[]{"", " WHERE t.x > 1"}) {
                 assertQuery(sql + where + " LIMIT -2")
                         .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
-                        .withPlanContaining("filter: 11<length(w.sym)+w.k").withPlanMatching(LAST_ROWS_READ)
+                        .withPlanContaining("filter: 11<length(sym)+k").withPlanMatching(LAST_ROWS_READ)
                         .returns("id\tk\n6\t11\n8\t12\n");
                 assertTailWindowQuery(sql + where + " LIMIT -1", "id\tk\n8\t12\n");
                 assertTailWindowQuery(sql + where + " LIMIT -2, -1", "id\tk\n6\t11\n");

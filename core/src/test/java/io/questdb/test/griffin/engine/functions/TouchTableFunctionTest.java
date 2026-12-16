@@ -38,6 +38,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestWorkerCloneFunctionFactory;
 import io.questdb.griffin.engine.table.AsyncFilterAtom;
+import io.questdb.jit.JitUtil;
 import io.questdb.mp.WorkerPool;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
@@ -241,22 +242,22 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                             },
                             {
                                     "id < (SELECT sum(id) FROM inner_t WHERE id > 0 AND touch(SELECT * FROM target) != '')",
-                                    "Async Group By workers: 4",
+                                    "Async JIT Group By workers: 4",
                                     "1000",
                             },
                             {
                                     "(SELECT sum(id) > 0 FROM inner_t WHERE id > 0 AND touch(SELECT * FROM target) != '')",
-                                    "Async Group By workers: 4",
+                                    "Async JIT Group By workers: 4",
                                     "1000",
                             },
                             {
                                     "id < (SELECT id FROM inner_t WHERE touch(SELECT * FROM target) != '' AND id = 1000)",
-                                    "Async Filter workers: 4",
+                                    "Async JIT Filter workers: 4",
                                     "999",
                             },
                             {
                                     "id < (SELECT count() FROM inner_t WHERE id > 0 AND touch(SELECT * FROM target) != '' GROUP BY k LIMIT 1)",
-                                    "Async Group By workers: 4",
+                                    "Async JIT Group By workers: 4",
                                     "199",
                             },
                             {
@@ -276,12 +277,12 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                             },
                             {
                                     "k IN (SELECT k FROM inner_t WHERE touch(SELECT * FROM target) != '' AND id = 1000)",
-                                    "Async Filter workers: 4",
+                                    "Async JIT Filter workers: 4",
                                     "200",
                             },
                             {
                                     "id < (SELECT id FROM inner_t WHERE id > 0 AND touch(SELECT * FROM target) != '' ORDER BY id DESC LIMIT 1)",
-                                    "Async Top K",
+                                    "Async JIT Top K",
                                     "999",
                             },
                     };
@@ -290,7 +291,7 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                     for (String[] c : cases) {
                         final String explainSql = "EXPLAIN SELECT id FROM inner_t WHERE " + c[0];
                         final String plan = readExplainWithZeroTargetIo(compiler, ctx, eng, tff, explainSql);
-                        TestUtils.assertContains(plan, c[1]);
+                        TestUtils.assertContains(plan, jitAware(c[1]));
                     }
 
                     // Self-referencing single-table parallel EXPLAIN shape.
@@ -472,13 +473,13 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                         }
                     }
 
-                    // Parallel EXPLAIN plans still report Async Filter and [state-shared], while touching zero pages.
-                    for (String parallelExplain : new String[]{
-                            "EXPLAIN SELECT id FROM t WHERE s ~ 'a' AND touch(SELECT * FROM target) IS NOT NULL",
-                            "EXPLAIN SELECT id FROM t WHERE id > 0 AND touch(SELECT * FROM target) IS NOT NULL",
+                    // Parallel EXPLAIN plans still report the async filter and [state-shared], while touching zero pages.
+                    for (String[] parallelExplain : new String[][]{
+                            {"EXPLAIN SELECT id FROM t WHERE s ~ 'a' AND touch(SELECT * FROM target) IS NOT NULL", "Async Filter workers: 4"},
+                            {"EXPLAIN SELECT id FROM t WHERE id > 0 AND touch(SELECT * FROM target) IS NOT NULL", "Async JIT Filter workers: 4"},
                     }) {
-                        final String plan = readExplainWithZeroTargetIo(compiler, ctx, eng, tff, parallelExplain);
-                        TestUtils.assertContains(plan, "Async Filter workers: 4");
+                        final String plan = readExplainWithZeroTargetIo(compiler, ctx, eng, tff, parallelExplain[0]);
+                        TestUtils.assertContains(plan, jitAware(parallelExplain[1]));
                         TestUtils.assertContains(plan, "[state-shared]");
                     }
 
@@ -1285,6 +1286,10 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
             }
         }
         return rows;
+    }
+
+    private static String jitAware(String planFragment) {
+        return JitUtil.isJitSupported() ? planFragment : planFragment.replace("Async JIT", "Async");
     }
 
     private static long parseJsonLong(String json, String key) {

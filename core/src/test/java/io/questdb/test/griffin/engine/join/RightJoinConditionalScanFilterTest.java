@@ -192,7 +192,8 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                     s -> s.setInt(0, 2)
             );
 
-            // Runtime constant now() without bind variables: ts = now() rejects NULL whenever now() is non-null
+            // Runtime constant now() without bind variables: ts = now() rejects NULL, as the clock never returns NULL,
+            // so the RIGHT join runs as an INNER join with no conditional filter, and the scan of t0 reads the interval
             setCurrentMicros(1_704_416_400_000_000L); // 2024-01-05T01:00:00.000000Z
             final String nowSql = "SELECT t0.c, t0.k, t2.k FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k"
                     + " WHERE t0.ts = now() ORDER BY t0.k, t2.k";
@@ -201,7 +202,25 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                     + ") t0 WHERE t0.ts = now() ORDER BY t0.k, t0.k1";
             assertQuery(nowSql)
                     .noLeakCheck()
-                    .assertsPlanContaining("Conditional Filter", "Interval forward scan on: t0");
+                    .assertsPlan("""
+                            Encode sort
+                              keys: [k, k1]
+                                SelectedRecord
+                                    Cross Join
+                                        Hash Join Light
+                                          condition: t2.k=t0.k
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t2
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Interval forward scan on: t0
+                                                      intervals: [("2024-01-05T01:00:00.000000Z","2024-01-05T01:00:00.000000Z")]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t1
+                            """);
             assertReferencePlanHasNoConditionalFilter(nowRefSql);
             try (RecordCursorFactory factory = select(nowSql)) {
                 assertFactoryMatchesReference(factory, nowRefSql);
@@ -433,9 +452,27 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
             setCurrentMicros(1_704_416_400_000_000L);
             final String nowConcat = "SELECT a.id, b.k FROM a " + equiRightJoin + " WHERE a.ts <= now() AND concat(a.s, '_x', a.s) != '' ORDER BY a.id, b.k";
             final String nowConcatRef = "SELECT a.id, a.k FROM (SELECT a.id, b.k, a.s, a.ts FROM a " + equiRightJoin + " LIMIT 1_000_000_000) a WHERE a.ts <= now() AND concat(a.s, '_x', a.s) != '' ORDER BY a.id, a.k";
-            final String nowConcatBelow = planFrom(nowConcat, "Hash Right Outer Join Light");
-            Assert.assertTrue(nowConcatBelow, nowConcatBelow.contains("Conditional Filter"));
-            Assert.assertFalse(nowConcatBelow, nowConcatBelow.contains("filter: (now()>=ts and "));
+            // a.ts <= now() rejects NULL, as the clock never returns NULL, so the RIGHT join runs as an INNER join with
+            // no conditional filter: the scan of a reads the interval up to now() and runs concat() on its rows
+            assertQuery(nowConcat)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Encode sort
+                              keys: [id, k]
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: b.k=a.id
+                                        Async Filter workers: 1
+                                          filter: concat([s,'_x',s])!=''
+                                            PageFrame
+                                                Row forward scan
+                                                Interval forward scan on: a
+                                                  intervals: [("MIN","2024-01-05T01:00:00.000000Z")]
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: b
+                            """);
             assertReferencePlanHasNoConditionalFilter(nowConcatRef);
             try (RecordCursorFactory factory = select(nowConcat)) {
                 assertFactoryMatchesReference(factory, nowConcatRef);

@@ -1196,7 +1196,7 @@ public class ParallelFilterTest extends AbstractCairoTest {
                             .withPlan("""
                                     Encode sort light
                                       keys: [ts]
-                                        Async Group By workers: 4
+                                        Async JIT Group By workers: 4
                                           keys: [ts]
                                           keyFunctions: [timestamp_floor_utc('1d',ts,'2024-01-02T00:00:00.000Z')]
                                           values: [count(*),sum(v)]
@@ -1267,7 +1267,7 @@ public class ParallelFilterTest extends AbstractCairoTest {
                                       fill: null
                                         Encode sort light
                                           keys: [ts]
-                                            Async Group By workers: 4
+                                            Async JIT Group By workers: 4
                                               keys: [ts]
                                               keyFunctions: [timestamp_floor_utc('1d',ts,'2024-01-02T00:00:00.000Z')]
                                               values: [count(*),sum(v)]
@@ -1445,13 +1445,14 @@ public class ParallelFilterTest extends AbstractCairoTest {
                             0L
                     );
 
-                    // 2. Plain Async Filter (generateFilter0) without regex (TouchTableFunc itself is non-thread-safe)
+                    // 2. Async JIT Filter without regex: the JIT compiles id > 0, and touch(), which is non-thread-safe,
+                    // runs in the per-worker Java filter clones that re-check the rows the JIT keeps
                     final String idTouchSql = "SELECT id FROM t WHERE id > 0 AND touch(SELECT * FROM c WHERE ts IN '2024-01-01') = '" + singleDayTouch + "'";
                     assertQuery(idTouchSql)
                             .withEngine(engine)
                             .withContext(sqlExecutionContext)
                             .noLeakCheck()
-                            .assertsPlanContaining("Async Filter workers: 4");
+                            .assertsPlanContaining("Async JIT Filter workers: 4");
                     assertRowCountAndIdSum(compiler, sqlExecutionContext, idTouchSql, 5_000L, expectedSum5k);
 
                     // 3. Filter stealing into AsyncGroupByNotKeyed

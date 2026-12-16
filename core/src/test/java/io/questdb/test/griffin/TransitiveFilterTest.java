@@ -855,7 +855,7 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                         Hash Join Light
                                           condition: r.k=l.k
                                           symbolKeyJoin: true
-                                            Async Filter workers: 1
+                                            Async JIT Filter workers: 1
                                               filter: (k='aa' and k ~ ^a)
                                                 PageFrame
                                                     Row forward scan
@@ -878,7 +878,7 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                         Hash Join Light
                                           condition: r.k=l.k
                                           symbolKeyJoin: true
-                                            Async Filter workers: 1
+                                            Async JIT Filter workers: 1
                                               filter: (k ~ ^a and k='aa')
                                                 PageFrame
                                                     Row forward scan

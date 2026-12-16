@@ -3255,7 +3255,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                                 Interval forward scan on: WorkflowEvent
                                                   intervals: [("2016-01-01T00:00:00.000000Z","2016-01-01T10:00:00.000000Z")]
                                         Hash
-                                            Async Filter workers: 1
+                                            Async JIT Filter workers: 1
                                               filter: (ActionTypeId=13 and Message='2')
                                                 PageFrame
                                                     Row forward scan

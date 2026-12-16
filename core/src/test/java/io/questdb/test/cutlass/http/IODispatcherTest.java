@@ -952,6 +952,8 @@ public class IODispatcherTest extends AbstractTest {
 
     @Test
     public void testExpExplainQueryPlan() throws Exception {
+        // the JIT compiles f<0 and the Java filter re-checks the rows it keeps
+        final boolean isJit = JitUtil.isJitSupported();
         testJsonQuery(1, """
                 GET /exp?query=explain+select+1+from+x+where+f>systimestamp()+and+f<0+limit+1 HTTP/1.1\r
                 Host: localhost:9001\r
@@ -972,11 +974,11 @@ public class IODispatcherTest extends AbstractTest {
                 Content-Disposition: attachment; filename="questdb-query-0.csv"\r
                 Keep-Alive: timeout=5, max=10000\r
                 \r
-                ed\r
+                %s\r
                 "QUERY PLAN"\r
                 "VirtualRecord"\r
                 "  functions: [1]"\r
-                "    Async Filter workers: 2"\r
+                "    %s workers: 2"\r
                 "      limit: 1"\r
                 "      filter: (systimestamp()<f and f<0)"\r
                 "        PageFrame"\r
@@ -985,7 +987,7 @@ public class IODispatcherTest extends AbstractTest {
                 \r
                 00\r
                 \r
-                """, 1);
+                """.formatted(isJit ? "f1" : "ed", isJit ? "Async JIT Filter" : "Async Filter"), 1);
     }
 
     @Test
@@ -1061,6 +1063,8 @@ public class IODispatcherTest extends AbstractTest {
 
     @Test
     public void testExplainQueryPlan() throws Exception {
+        // the JIT compiles f<0 and the Java filter re-checks the rows it keeps
+        final boolean isJit = JitUtil.isJitSupported();
         testJsonQuery(1, """
                 GET /query?query=explain+select+1+from+x+where+f>systimestamp()+and+f<0+limit+1 HTTP/1.1\r
                 Accept: */*\r
@@ -1086,12 +1090,12 @@ public class IODispatcherTest extends AbstractTest {
                 Content-Type: application/json; charset=utf-8\r
                 Keep-Alive: timeout=5, max=10000\r
                 \r
-                0188\r
+                %s\r
                 {"query":"explain select 1 from x where f>systimestamp() and f<0 limit 1","columns":[{"name":"QUERY PLAN","type":"STRING"}],\
                 "timestamp":-1,"dataset":\
                 [["VirtualRecord"],\
                 ["  functions: [1]"],\
-                ["    Async Filter workers: 2"],\
+                ["    %s workers: 2"],\
                 ["      limit: 1"],\
                 ["      filter: (systimestamp()<f and f<0)"],\
                 ["        PageFrame"],\
@@ -1100,7 +1104,7 @@ public class IODispatcherTest extends AbstractTest {
                 "count":8}\r
                 00\r
                 \r
-                """, 1);
+                """.formatted(isJit ? "018c" : "0188", isJit ? "Async JIT Filter" : "Async Filter"), 1);
     }
 
     @Test
