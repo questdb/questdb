@@ -73,14 +73,11 @@ import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.LongHashSet;
 import io.questdb.std.LongList;
-import io.questdb.std.MemoryTag;
-import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
-import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.datetime.nanotime.NanosFormatUtils;
@@ -3398,29 +3395,6 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             reader.openPartition(partitionIndex);
             return reader.getPartitionFormat(partitionIndex) == PartitionFormat.NATIVE
                     || reader.getAndInitParquetPartitionDecoder(partitionIndex).metadata().getRowGroupCount() == 1;
-        }
-    }
-
-    // Allocates past what the view's refresh memory limit has left, which takes back the memory of the checkpoint the
-    // rebuild has staged.
-    private static void reclaimRefreshMemory() {
-        final MemoryTracker tracker = engine.getLiveViewRegistry().getViewInstance("lv").getMemoryTracker();
-        if (tracker.getReclaimerCount() > 0) {
-            final long used = tracker.getUsed();
-            final long size = tracker.getLimit() - used + 1;
-            final long address;
-            try {
-                address = Unsafe.malloc(size, MemoryTag.NATIVE_DEFAULT, tracker);
-            } catch (CairoException e) {
-                // A checkpoint stores only the finite values of a RANGE frame, so one whose rows are all NULL in the
-                // view's arguments has no page to give back, and this allocation alone fails. A checkpoint that gave
-                // memory back must have made room for it.
-                if (!e.isOutOfMemory() || tracker.getUsed() != used) {
-                    throw e;
-                }
-                return;
-            }
-            Unsafe.free(address, size, MemoryTag.NATIVE_DEFAULT, tracker);
         }
     }
 
@@ -9421,7 +9395,8 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                     case 2 -> hooks(job).setSimulateHeadMissLowerRootPublicationStart(() -> {
                         throw CairoException.critical(0).put("simulated lower root publication fault");
                     });
-                    case 3 -> hooks(job).setSimulateHeadMissHeadSealStart(LiveViewFuzzTest::reclaimRefreshMemory);
+                    case 3 -> hooks(job).setSimulateHeadMissHeadSealStart(() ->
+                            reclaimRefreshMemory(engine.getLiveViewRegistry().getViewInstance("lv").getMemoryTracker()));
                     default -> {
                     }
                 }

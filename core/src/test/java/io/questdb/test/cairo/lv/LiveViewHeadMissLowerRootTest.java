@@ -1277,13 +1277,12 @@ public class LiveViewHeadMissLowerRootTest extends AbstractLiveViewTest {
             withFixture(job -> {
                 final MemoryTracker tracker = view().getMemoryTracker();
                 final AtomicInteger reclaimers = new AtomicInteger(-1);
+                final AtomicBoolean isRoomMade = new AtomicBoolean();
                 final long[] used = new long[2];
                 final Runnable allocation = () -> {
                     reclaimers.set(tracker.getReclaimerCount());
                     used[0] = tracker.getUsed();
-                    final long size = tracker.getLimit() - used[0] + 1;
-                    final long address = Unsafe.malloc(size, MemoryTag.NATIVE_DEFAULT, tracker);
-                    Unsafe.free(address, size, MemoryTag.NATIVE_DEFAULT, tracker);
+                    isRoomMade.set(reclaimRefreshMemory(tracker));
                     used[1] = tracker.getUsed();
                 };
                 if (isHeadSealed) {
@@ -1298,6 +1297,7 @@ public class LiveViewHeadMissLowerRootTest extends AbstractLiveViewTest {
                     events.assertNotLogged(LiveViewEvent.O3_HEAD_MISS_LOWER_ROOT_KEPT);
                 }
                 Assert.assertEquals("the staged root must have offered its pages", 1, reclaimers.get());
+                Assert.assertTrue("a root with a page must make room", isRoomMade.get());
                 Assert.assertTrue("the reclaim must give its page back [before=" + used[0] + ", after=" + used[1] + ']', used[0] - used[1] >= Files.PAGE_SIZE);
                 Assert.assertEquals(0, tracker.getReclaimerCount());
                 assertHeadStandsAlone(job, 1);
@@ -1316,18 +1316,12 @@ public class LiveViewHeadMissLowerRootTest extends AbstractLiveViewTest {
         withView(STDDEV_QUERY, tenNullRows(), job -> {
             final MemoryTracker tracker = view().getMemoryTracker();
             final AtomicInteger reclaimers = new AtomicInteger(-1);
-            final AtomicBoolean isOutOfMemory = new AtomicBoolean();
+            final AtomicBoolean isRoomMade = new AtomicBoolean(true);
             final long[] used = new long[2];
             hooks(job).setSimulateHeadMissHeadSealStart(() -> {
                 reclaimers.set(tracker.getReclaimerCount());
                 used[0] = tracker.getUsed();
-                final long size = tracker.getLimit() - used[0] + 1;
-                try {
-                    final long address = Unsafe.malloc(size, MemoryTag.NATIVE_DEFAULT, tracker);
-                    Unsafe.free(address, size, MemoryTag.NATIVE_DEFAULT, tracker);
-                } catch (CairoException e) {
-                    isOutOfMemory.set(e.isOutOfMemory());
-                }
+                isRoomMade.set(reclaimRefreshMemory(tracker));
                 used[1] = tracker.getUsed();
             });
             try (LiveViewEventRecorder events = new LiveViewEventRecorder()) {
@@ -1337,7 +1331,7 @@ public class LiveViewHeadMissLowerRootTest extends AbstractLiveViewTest {
                 events.assertNotLogged(LiveViewEvent.O3_HEAD_MISS_LOWER_ROOT_KEPT);
             }
             Assert.assertEquals("the staged root must have been offered", 1, reclaimers.get());
-            Assert.assertTrue("a root without a page must not make room", isOutOfMemory.get());
+            Assert.assertFalse("a root without a page must not make room", isRoomMade.get());
             Assert.assertEquals("a root without a page must give nothing back", used[0], used[1]);
             Assert.assertEquals(0, tracker.getReclaimerCount());
             assertHeadStandsAlone(job, 1);

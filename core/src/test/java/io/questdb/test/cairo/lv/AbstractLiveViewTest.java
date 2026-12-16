@@ -87,11 +87,13 @@ import io.questdb.mp.Job;
 import io.questdb.std.Chars;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
+import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.datetime.nanotime.NanosFormatUtils;
 import io.questdb.std.str.Path;
@@ -836,6 +838,34 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
      */
     protected static LiveViewTestRefreshHooks hooks(LiveViewRefreshJob job) {
         return LiveViewTestRefreshHooks.install(job);
+    }
+
+    /**
+     * Allocates past what {@code tracker}, a view's, has left of its refresh memory limit, which
+     * takes back the memory of the checkpoint a rebuild has staged. Returns whether the allocation
+     * fit: it does not when that checkpoint holds no memory, and no allocation is made when none is
+     * staged.
+     */
+    protected static boolean reclaimRefreshMemory(MemoryTracker tracker) {
+        if (tracker.getReclaimerCount() == 0) {
+            return false;
+        }
+        final long used = tracker.getUsed();
+        final long size = tracker.getLimit() - used + 1;
+        final long address;
+        try {
+            address = Unsafe.malloc(size, MemoryTag.NATIVE_DEFAULT, tracker);
+        } catch (CairoException e) {
+            // A checkpoint stores only the finite values of a RANGE frame, so one whose rows are all NULL in the
+            // view's arguments has no page to give back, and this allocation alone fails. A checkpoint that gave
+            // memory back must have made room for it.
+            if (!e.isOutOfMemory() || tracker.getUsed() != used) {
+                throw e;
+            }
+            return false;
+        }
+        Unsafe.free(address, size, MemoryTag.NATIVE_DEFAULT, tracker);
+        return true;
     }
 
     /**
