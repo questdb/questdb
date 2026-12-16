@@ -1746,10 +1746,7 @@ mod tests {
                             .map(|ct| ct.code())
                             .unwrap_or(-1)
                     }),
-                    id: qdb_parquet_meta::convert::resolve_column_id(
-                        cm.and_then(|c| c.id),
-                        field_info.id,
-                    ),
+                    id: field_info.id.unwrap_or(-1),
                     flags,
                     fixed_byte_len: match col_desc.descriptor.primitive_type.physical_type {
                         PhysicalType::FixedLenByteArray(len) => len as i32,

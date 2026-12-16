@@ -31,16 +31,13 @@ pub const COLUMN_TYPE_STRIDED_TIMESTAMP_16_BIT: i32 = 0x4000_0000;
 pub const COLUMN_TYPE_ID_MASK: i32 = 0x3FFF_FFFF;
 
 pub fn column_type_to_parquet_type(
-    _column_id: i32,
+    column_id: i32,
     column_name: &str,
     column_type: ColumnType,
     designated_timestamp: bool,
     raw_array_encoding: bool,
 ) -> ParquetResult<ParquetType> {
     let name = column_name.to_string();
-    // Parquet `field_id` is intentionally left unset (None): QuestDB stores column IDs in
-    // `QdbMeta` (footer key-value metadata), and leaving `field_id` unset prevents external
-    // engines such as Iceberg from misinterpreting QuestDB's writer indexes as Iceberg field IDs.
     // BOOLEAN/BYTE/SHORT/CHAR have no in-band null sentinel in QuestDB, but they are declared
     // Optional so that rows in the column-top region can be flagged as parquet-NULL via
     // def-level = 0. Without this, an ALTER from one of these types to a nullable target
@@ -67,7 +64,7 @@ pub fn column_type_to_parquet_type(
             repetition,
             None,
             None,
-            None,
+            Some(column_id),
         )?),
         ColumnTypeTag::Byte => Ok(ParquetType::try_from_primitive(
             name,
@@ -75,7 +72,7 @@ pub fn column_type_to_parquet_type(
             repetition,
             Some(PrimitiveConvertedType::Int8),
             Some(PrimitiveLogicalType::Integer(IntegerType::Int8)),
-            None,
+            Some(column_id),
         )?),
         ColumnTypeTag::Short => Ok(ParquetType::try_from_primitive(
             name,
@@ -83,7 +80,7 @@ pub fn column_type_to_parquet_type(
             repetition,
             Some(PrimitiveConvertedType::Int16),
             Some(PrimitiveLogicalType::Integer(IntegerType::Int16)),
-            None,
+            Some(column_id),
         )?),
         ColumnTypeTag::Char => Ok(ParquetType::try_from_primitive(
             name,
@@ -91,7 +88,7 @@ pub fn column_type_to_parquet_type(
             repetition,
             Some(PrimitiveConvertedType::Uint16),
             Some(PrimitiveLogicalType::Integer(IntegerType::UInt16)),
-            None,
+            Some(column_id),
         )?),
         ColumnTypeTag::Int => Ok(ParquetType::try_from_primitive(
             name,
@@ -99,7 +96,7 @@ pub fn column_type_to_parquet_type(
             repetition,
             None,
             None,
-            None,
+            Some(column_id),
         )?),
         ColumnTypeTag::Long => Ok(ParquetType::try_from_primitive(
             name,
@@ -107,7 +104,7 @@ pub fn column_type_to_parquet_type(
             repetition,
             None,
             None,
-            None,
+            Some(column_id),
         )?),
         ColumnTypeTag::Date => Ok(ParquetType::try_from_primitive(
             name,
@@ -118,7 +115,7 @@ pub fn column_type_to_parquet_type(
                 unit: TimeUnit::Milliseconds,
                 is_adjusted_to_utc: true,
             }),
-            None,
+            Some(column_id),
         )?),
         ColumnTypeTag::Timestamp => {
             if column_type.has_flag(QDB_TIMESTAMP_NS_COLUMN_TYPE_FLAG) {
@@ -131,7 +128,7 @@ pub fn column_type_to_parquet_type(
                         unit: TimeUnit::Nanoseconds,
                         is_adjusted_to_utc: true,
                     }),
-                    None,
+                    Some(column_id),
                 )?)
             } else {
                 Ok(ParquetType::try_from_primitive(
@@ -143,7 +140,7 @@ pub fn column_type_to_parquet_type(
                         unit: TimeUnit::Microseconds,
                         is_adjusted_to_utc: true,
                     }),
-                    None,
+                    Some(column_id),
                 )?)
             }
         }
@@ -153,7 +150,7 @@ pub fn column_type_to_parquet_type(
             repetition,
             None,
             None,
-            None,
+            Some(column_id),
         )?),
         ColumnTypeTag::Double => Ok(ParquetType::try_from_primitive(
             name,
@@ -161,7 +158,7 @@ pub fn column_type_to_parquet_type(
             repetition,
             None,
             None,
-            None,
+            Some(column_id),
         )?),
         ColumnTypeTag::Binary => Ok(ParquetType::try_from_primitive(
             name,
@@ -169,7 +166,7 @@ pub fn column_type_to_parquet_type(
             repetition,
             None,
             None,
-            None,
+            Some(column_id),
         )?),
         ColumnTypeTag::String
         | ColumnTypeTag::Symbol
@@ -180,7 +177,7 @@ pub fn column_type_to_parquet_type(
             repetition,
             Some(PrimitiveConvertedType::Utf8),
             Some(PrimitiveLogicalType::String),
-            None,
+            Some(column_id),
         )?),
         ColumnTypeTag::Array => {
             if raw_array_encoding {
@@ -191,7 +188,7 @@ pub fn column_type_to_parquet_type(
                     repetition,
                     None,
                     None,
-                    None,
+                    Some(column_id),
                 )?)
             } else {
                 // encode as nested lists
@@ -240,7 +237,7 @@ pub fn column_type_to_parquet_type(
                             Some(GroupConvertedType::List),
                             Some(GroupLogicalType::List),
                             vec![list],
-                            None,
+                            Some(column_id),
                         );
                     }
                 }
@@ -253,7 +250,7 @@ pub fn column_type_to_parquet_type(
             repetition,
             None,
             None,
-            None,
+            Some(column_id),
         )?),
         ColumnTypeTag::GeoByte => Ok(ParquetType::try_from_primitive(
             name,
@@ -261,7 +258,7 @@ pub fn column_type_to_parquet_type(
             repetition,
             Some(PrimitiveConvertedType::Int8),
             Some(PrimitiveLogicalType::Integer(IntegerType::Int8)),
-            None,
+            Some(column_id),
         )?),
         ColumnTypeTag::GeoShort => Ok(ParquetType::try_from_primitive(
             name,
@@ -269,7 +266,7 @@ pub fn column_type_to_parquet_type(
             repetition,
             Some(PrimitiveConvertedType::Int16),
             Some(PrimitiveLogicalType::Integer(IntegerType::Int16)),
-            None,
+            Some(column_id),
         )?),
         ColumnTypeTag::GeoInt => Ok(ParquetType::try_from_primitive(
             name,
@@ -277,7 +274,7 @@ pub fn column_type_to_parquet_type(
             repetition,
             Some(PrimitiveConvertedType::Int32),
             Some(PrimitiveLogicalType::Integer(IntegerType::Int32)),
-            None,
+            Some(column_id),
         )?),
         ColumnTypeTag::GeoLong => Ok(ParquetType::try_from_primitive(
             name,
@@ -285,7 +282,7 @@ pub fn column_type_to_parquet_type(
             repetition,
             Some(PrimitiveConvertedType::Int64),
             Some(PrimitiveLogicalType::Integer(IntegerType::Int64)),
-            None,
+            Some(column_id),
         )?),
         ColumnTypeTag::Long128 => Ok(ParquetType::try_from_primitive(
             name,
@@ -293,7 +290,7 @@ pub fn column_type_to_parquet_type(
             repetition,
             None,
             None,
-            None,
+            Some(column_id),
         )?),
         ColumnTypeTag::Uuid => Ok(ParquetType::try_from_primitive(
             name,
@@ -301,7 +298,7 @@ pub fn column_type_to_parquet_type(
             repetition,
             None,
             Some(PrimitiveLogicalType::Uuid),
-            None,
+            Some(column_id),
         )?),
         ColumnTypeTag::IPv4 => Ok(ParquetType::try_from_primitive(
             name,
@@ -309,7 +306,7 @@ pub fn column_type_to_parquet_type(
             repetition,
             Some(PrimitiveConvertedType::Uint32),
             Some(PrimitiveLogicalType::Integer(IntegerType::UInt32)),
-            None,
+            Some(column_id),
         )?),
         ColumnTypeTag::Decimal8
         | ColumnTypeTag::Decimal16
@@ -334,7 +331,7 @@ pub fn column_type_to_parquet_type(
                 repetition,
                 Some(PrimitiveConvertedType::Decimal(precision, scale)),
                 Some(PrimitiveLogicalType::Decimal(precision, scale)),
-                None,
+                Some(column_id),
             )?)
         }
     }
@@ -1415,90 +1412,6 @@ mod tests {
                     enc_id,
                     tag
                 );
-            }
-        }
-    }
-
-    #[test]
-    fn test_to_parquet_schema_omits_parquet_field_ids_and_preserves_qdb_meta_ids() {
-        use parquet2::metadata::FileMetaData;
-        use qdb_core::col_type::encode_array_type;
-
-        let mut types: Vec<ColumnType> = ALL_TAGS
-            .into_iter()
-            .map(|tag| match tag {
-                ColumnTypeTag::Array => {
-                    encode_array_type(ColumnTypeTag::Double, 1).expect("1d array")
-                }
-                ColumnTypeTag::Decimal8 => ColumnType::new_decimal(2, 1).expect("d8"),
-                ColumnTypeTag::Decimal16 => ColumnType::new_decimal(4, 1).expect("d16"),
-                ColumnTypeTag::Decimal32 => ColumnType::new_decimal(9, 1).expect("d32"),
-                ColumnTypeTag::Decimal64 => ColumnType::new_decimal(18, 1).expect("d64"),
-                ColumnTypeTag::Decimal128 => ColumnType::new_decimal(38, 1).expect("d128"),
-                ColumnTypeTag::Decimal256 => ColumnType::new_decimal(76, 1).expect("d256"),
-                _ => col_type(tag),
-            })
-            .collect();
-        types.push(encode_array_type(ColumnTypeTag::Double, 2).expect("2d array"));
-        types.push(ColumnType::new(
-            ColumnTypeTag::Timestamp,
-            QDB_TIMESTAMP_NS_COLUMN_TYPE_FLAG,
-        ));
-        let names: Vec<String> = (0..types.len()).map(|i| format!("c{i}")).collect();
-        let columns: Vec<Column> = types
-            .iter()
-            .enumerate()
-            .map(|(i, &ty)| {
-                let name: &'static str = Box::leak(names[i].clone().into_boxed_str());
-                Column::from_raw_data(
-                    (i as i32) + 7,
-                    name,
-                    ty.code(),
-                    0,
-                    0,
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null(),
-                    0,
-                    i == 0 && ty.tag() == ColumnTypeTag::Timestamp,
-                    true,
-                    0,
-                )
-                .expect("column")
-            })
-            .collect();
-        let partition = Partition { table: "t".to_string(), columns };
-
-        for raw_array_encoding in [false, true] {
-            let (schema, kvs) =
-                to_parquet_schema(&partition, raw_array_encoding, -1, SeqTxn::new(0))
-                    .expect("schema");
-            let thrift = FileMetaData {
-                version: 1,
-                num_rows: 0,
-                created_by: None,
-                row_groups: Vec::new(),
-                key_value_metadata: None,
-                schema_descr: schema,
-                column_orders: None,
-            }
-            .into_thrift();
-            assert!(
-                thrift.schema.iter().all(|e| e.field_id.is_none()),
-                "parquet schema must omit field_id (raw_array_encoding={raw_array_encoding})"
-            );
-
-            let qdb_meta_json = kvs
-                .iter()
-                .find(|kv| kv.key == QDB_META_KEY)
-                .and_then(|kv| kv.value.as_ref())
-                .expect("QdbMeta");
-            let qdb_meta = QdbMeta::deserialize(qdb_meta_json).expect("deserialize QdbMeta");
-            assert_eq!(qdb_meta.schema.len(), types.len());
-            for (i, col) in qdb_meta.schema.iter().enumerate() {
-                assert_eq!(col.id, Some((i as i32) + 7));
             }
         }
     }

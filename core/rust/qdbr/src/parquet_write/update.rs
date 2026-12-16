@@ -10203,6 +10203,7 @@ mod tests {
             .skip(1)
             .position(|element| element.name == "b")
             .expect("BYTE column");
+        thrift.schema[byte_idx + 1].field_id = None;
         if let Some(kvs) = thrift.key_value_metadata.as_mut() {
             if let Some(kv) = kvs.iter_mut().find(|kv| kv.key == QDB_META_KEY) {
                 if let Some(val) = kv.value.as_ref() {
@@ -11823,6 +11824,174 @@ mod tests {
             assert!(matches!(err.reason(), ParquetErrorReason::InvalidLayout));
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn updater_resolves_column_ids_from_qdb_meta_when_field_id_is_absent(
+    ) -> Result<(), Box<dyn Error>> {
+        use super::ParquetUpdater;
+        use crate::parquet_read::{DecodeContext, ParquetDecoder, RowGroupBuffers};
+
+        let alloc = crate::allocator::TestAllocatorState::new();
+        let ts: [i64; 2] = [1_000_000, 2_000_000];
+        let vals: [i32; 2] = [11, 22];
+
+        let src_partition = Partition {
+            table: "t".to_string(),
+            columns: vec![
+                Column::from_raw_data(
+                    0,
+                    "ts",
+                    ColumnTypeTag::Timestamp.into_type().code(),
+                    0,
+                    2,
+                    ts.as_ptr() as *const u8,
+                    std::mem::size_of_val(&ts),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    true,
+                    false,
+                    0,
+                )?,
+                Column::from_raw_data(
+                    5,
+                    "v",
+                    ColumnTypeTag::Int.into_type().code(),
+                    0,
+                    2,
+                    vals.as_ptr() as *const u8,
+                    std::mem::size_of_val(&vals),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    false,
+                    false,
+                    0,
+                )?,
+            ],
+        };
+
+        let raw_src = NamedTempFile::new()?;
+        ParquetWriter::new(raw_src.reopen()?).finish(src_partition)?;
+        let bytes = std::fs::read(raw_src.path())?;
+        let len = bytes.len();
+        let meta_len = i32::from_le_bytes(bytes[len - 8..len - 4].try_into()?) as usize;
+        let mut thrift =
+            read_metadata_with_size(&mut Cursor::new(&bytes), len as u64)?.into_thrift();
+        // Strip every parquet field_id while keeping QdbMeta column ids intact.
+        for elem in &mut thrift.schema {
+            elem.field_id = None;
+        }
+        let mut stripped = bytes[..len - 8 - meta_len].to_vec();
+        parquet2::write::end_file(&mut stripped, &thrift)?;
+
+        let src = NamedTempFile::new()?;
+        std::fs::write(src.path(), &stripped)?;
+
+        let dst = NamedTempFile::new()?;
+        let mut updater = ParquetUpdater::new(
+            alloc.allocator(),
+            src.reopen()?,
+            stripped.len() as u64,
+            dst.reopen()?,
+            0,
+            None,
+            true,
+            false,
+            CompressionOptions::Uncompressed,
+            None,
+            None,
+            0.01,
+            0.0,
+            None,
+            0,
+            0,
+            -1,
+            SeqTxn::UNSET,
+        )?;
+        let target_partition = Partition {
+            table: "t".to_string(),
+            columns: vec![
+                Column::from_raw_data(
+                    0,
+                    "ts",
+                    ColumnTypeTag::Timestamp.into_type().code(),
+                    0,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    true,
+                    false,
+                    0,
+                )?,
+                Column::from_raw_data(
+                    5,
+                    "v",
+                    ColumnTypeTag::Int.into_type().code(),
+                    0,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    false,
+                    false,
+                    0,
+                )?,
+                Column::from_raw_data(
+                    9,
+                    "extra",
+                    ColumnTypeTag::Int.into_type().code(),
+                    0,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    false,
+                    false,
+                    0,
+                )?,
+            ],
+        };
+        updater.set_target_schema(&target_partition)?;
+        updater.copy_row_group_with_null_columns(0, &[(2, ColumnTypeTag::Int.into_type())])?;
+        updater.end(None)?;
+
+        let dst_bytes = std::fs::read(dst.path())?;
+        let mut cursor = Cursor::new(dst_bytes.as_slice());
+        let decoder = ParquetDecoder::read(alloc.allocator(), &mut cursor, dst_bytes.len() as u64)?;
+        let mut ctx = DecodeContext::new(dst_bytes.as_ptr(), dst_bytes.len() as u64);
+        let mut bufs = RowGroupBuffers::new(alloc.allocator());
+        decoder.decode_row_group(
+            &mut ctx,
+            &mut bufs,
+            &[(1, ColumnTypeTag::Int.into_type())],
+            0,
+            0,
+            2,
+        )?;
+        let decoded: Vec<i32> = bufs.column_buffers()[0]
+            .data_vec
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(i32::from_le_bytes)
+            .collect();
+        assert_eq!(decoded, vec![11, 22]);
         Ok(())
     }
 }

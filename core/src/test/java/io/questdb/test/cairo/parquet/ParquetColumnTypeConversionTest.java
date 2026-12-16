@@ -559,16 +559,16 @@ public class ParquetColumnTypeConversionTest extends AbstractCairoTest {
     /**
      * Reproducer for the claimed C1 defect: a column is type-converted BEFORE the
      * partition is encoded to parquet, then converted again AFTER. The claim was that
-     * the encoder stamps each parquet column's id with the column's CURRENT
+     * the encoder stamps each parquet column's field_id with the column's CURRENT
      * (intermediate) writer index, so a later reader -- which only probes the chain
      * head (getOriginalWriterIndex) or the current index -- would miss the intermediate
      * id and silently read every row as NULL.
      * <p>
-     * In this codebase every encode path records column id = getOriginalWriterIndex()
-     * (the chain head) in QdbMeta, see TableUtils.java and O3PartitionJob.java. So the
-     * column is always findable by the head, regardless of how deep the conversion chain
-     * grows. This test pins that behaviour: a parquet partition encoded mid-chain must
-     * keep reading the real values, matching the native control table.
+     * In this codebase every encode path stamps field_id = getOriginalWriterIndex()
+     * (the chain head), see TableUtils.java and O3PartitionJob.java. So the column is
+     * always findable by the head, regardless of how deep the conversion chain grows.
+     * This test pins that behaviour: a parquet partition encoded mid-chain must keep
+     * reading the real values, matching the native control table.
      */
     @Test
     public void testColumnEncodedToParquetMidChainThenConvertedAgain() throws Exception {
