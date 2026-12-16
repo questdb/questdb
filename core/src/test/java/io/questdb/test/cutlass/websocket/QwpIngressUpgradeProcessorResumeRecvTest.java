@@ -55,6 +55,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.datetime.NanosecondClock;
+import io.questdb.std.datetime.nanotime.StationaryNanosClock;
 import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.DirectUtf8String;
 import io.questdb.std.str.Utf8Sequence;
@@ -84,8 +85,6 @@ public class QwpIngressUpgradeProcessorResumeRecvTest extends AbstractCairoTest 
     private static final byte[] PING_PAYLOAD = {1, 2, 3, 4};
     // the time each receive takes on the turn's clock in the time slice tests
     private static final long RECV_MILLIS = 3;
-    // a clock that does not move: a turn under it never runs out of time
-    private static final NanosecondClock STATIONARY_CLOCK = () -> 0;
     private static final int RECV_BUFFER_SIZE = 1024;
     private static final int SEND_BUFFER_SIZE = 256;
 
@@ -1703,46 +1702,33 @@ public class QwpIngressUpgradeProcessorResumeRecvTest extends AbstractCairoTest 
     @Test
     public void testRecvTurnOutsideATurnReceivesOnce() throws Exception {
         assertMemoryLeak(() -> {
-            HttpFullFatServerConfiguration httpConfig = createRecvTimeSliceConfiguration(Long.MAX_VALUE, STATIONARY_CLOCK);
+            HttpFullFatServerConfiguration httpConfig = createRecvTimeSliceConfiguration(Long.MAX_VALUE, StationaryNanosClock.INSTANCE);
             QwpIngressUpgradeProcessor processor = new QwpIngressUpgradeProcessor(engine, httpConfig);
             byte[] ping = createMaskedFrame(WebSocketOpcode.PING, PING_PAYLOAD);
             RecordingNetworkFacade mockNf = new RecordingNetworkFacade(repeatFrame(ping, 3));
             mockNf.maxBytesPerRecv = ping.length;
 
-            long recvBuf = Unsafe.malloc(RECV_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
-            long sendBuf = Unsafe.malloc(SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
-            MockRawSocket rawSocket = new MockRawSocket(sendBuf, SEND_BUFFER_SIZE);
-            try (TestableContext context = new TestableContext(httpConfig, mockNf, rawSocket, recvBuf, RECV_BUFFER_SIZE)) {
-                setupState(httpConfig, context);
-
+            withContext(httpConfig, mockNf, (context, state, rawSocket) -> {
                 // No dispatcher turn started, so the connection has no time to receive in: a call
                 // receives once, though the time slice never ends and the socket holds more.
                 processor.resumeRecv(context);
                 Assert.assertEquals(1, mockNf.recvCalls);
                 Assert.assertEquals("one PONG per PING received", 1, rawSocket.sendCallCount);
-            } finally {
-                Unsafe.free(recvBuf, RECV_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
-                Unsafe.free(sendBuf, SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
-            }
+            });
         });
     }
 
     @Test
     public void testRecvTurnPeerDisconnectAfterFramesOfTheTurn() throws Exception {
         assertMemoryLeak(() -> {
-            HttpFullFatServerConfiguration httpConfig = createRecvTimeSliceConfiguration(Long.MAX_VALUE, STATIONARY_CLOCK);
+            HttpFullFatServerConfiguration httpConfig = createRecvTimeSliceConfiguration(Long.MAX_VALUE, StationaryNanosClock.INSTANCE);
             QwpIngressUpgradeProcessor processor = new QwpIngressUpgradeProcessor(engine, httpConfig);
             byte[] ping = createMaskedFrame(WebSocketOpcode.PING, PING_PAYLOAD);
             // two frames, then the peer closes: recv returns -1
             RecordingNetworkFacade mockNf = new RecordingNetworkFacade(repeatFrame(ping, 2));
             mockNf.maxBytesPerRecv = ping.length;
 
-            long recvBuf = Unsafe.malloc(RECV_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
-            long sendBuf = Unsafe.malloc(SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
-            MockRawSocket rawSocket = new MockRawSocket(sendBuf, SEND_BUFFER_SIZE);
-            try (TestableContext context = new TestableContext(httpConfig, mockNf, rawSocket, recvBuf, RECV_BUFFER_SIZE)) {
-                setupState(httpConfig, context);
-
+            withContext(httpConfig, mockNf, (context, state, rawSocket) -> {
                 context.beginRecvTurn();
                 try {
                     processor.resumeRecv(context);
@@ -1752,17 +1738,14 @@ public class QwpIngressUpgradeProcessorResumeRecvTest extends AbstractCairoTest 
                 }
                 Assert.assertEquals(3, mockNf.recvCalls);
                 Assert.assertEquals("both frames received before the close are processed", 2, rawSocket.sendCallCount);
-            } finally {
-                Unsafe.free(recvBuf, RECV_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
-                Unsafe.free(sendBuf, SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
-            }
+            });
         });
     }
 
     @Test
     public void testRecvTurnStopsOnceServerCloseIsOnTheWire() throws Exception {
         assertMemoryLeak(() -> {
-            HttpFullFatServerConfiguration httpConfig = createRecvTimeSliceConfiguration(Long.MAX_VALUE, STATIONARY_CLOCK);
+            HttpFullFatServerConfiguration httpConfig = createRecvTimeSliceConfiguration(Long.MAX_VALUE, StationaryNanosClock.INSTANCE);
             QwpIngressUpgradeProcessor processor = new QwpIngressUpgradeProcessor(engine, httpConfig);
 
             // The header of a binary frame larger than the receive buffer, which the server answers
@@ -1783,12 +1766,7 @@ public class QwpIngressUpgradeProcessorResumeRecvTest extends AbstractCairoTest 
             RecordingNetworkFacade mockNf = new HalfClosingNetworkFacade(data);
             mockNf.maxBytesPerRecv = tooLarge.length;
 
-            long recvBuf = Unsafe.malloc(RECV_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
-            long sendBuf = Unsafe.malloc(SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
-            MockRawSocket rawSocket = new MockRawSocket(sendBuf, SEND_BUFFER_SIZE);
-            try (TestableContext context = new TestableContext(httpConfig, mockNf, rawSocket, recvBuf, RECV_BUFFER_SIZE)) {
-                QwpIngressProcessorState state = setupState(httpConfig, context);
-
+            withContext(httpConfig, mockNf, (context, state, rawSocket) -> {
                 // The turn has time left after the first receive, but the CLOSE is on the wire, so
                 // the call returns: the post-CLOSE drain receives on later dispatches, within its own
                 // per-dispatch quantum, and no frame after the CLOSE is processed.
@@ -1797,10 +1775,7 @@ public class QwpIngressUpgradeProcessorResumeRecvTest extends AbstractCairoTest 
                 Assert.assertEquals(1, mockNf.recvCalls);
                 Assert.assertTrue(state.isCloseDraining());
                 Assert.assertEquals("only the CLOSE frame is sent, no PONG", 1, rawSocket.sendCallCount);
-            } finally {
-                Unsafe.free(recvBuf, RECV_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
-                Unsafe.free(sendBuf, SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
-            }
+            });
         });
     }
 
@@ -1854,15 +1829,11 @@ public class QwpIngressUpgradeProcessorResumeRecvTest extends AbstractCairoTest 
     @Test
     public void testResumeRecvBufferFullSendsCloseAndArmsDrain() throws Exception {
         assertMemoryLeak(() -> {
-            HttpFullFatServerConfiguration httpConfig = createRecvTimeSliceConfiguration(Long.MAX_VALUE, STATIONARY_CLOCK);
+            HttpFullFatServerConfiguration httpConfig = createRecvTimeSliceConfiguration(Long.MAX_VALUE, StationaryNanosClock.INSTANCE);
             QwpIngressUpgradeProcessor processor = new QwpIngressUpgradeProcessor(engine, httpConfig);
             RecordingNetworkFacade mockNf = new HalfClosingNetworkFacade(createMaskedFrame(WebSocketOpcode.PING, PING_PAYLOAD));
 
-            long recvBuf = Unsafe.malloc(RECV_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
-            long sendBuf = Unsafe.malloc(SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
-            MockRawSocket rawSocket = new MockRawSocket(sendBuf, SEND_BUFFER_SIZE);
-            try (TestableContext context = new TestableContext(httpConfig, mockNf, rawSocket, recvBuf, RECV_BUFFER_SIZE)) {
-                QwpIngressProcessorState state = setupState(httpConfig, context);
+            withContext(httpConfig, mockNf, (context, state, rawSocket) -> {
                 // a frame that fills the whole buffer and still needs more bytes
                 state.setRecvBufferLen(RECV_BUFFER_SIZE);
 
@@ -1873,10 +1844,7 @@ public class QwpIngressUpgradeProcessorResumeRecvTest extends AbstractCairoTest 
                 Assert.assertEquals(0, mockNf.recvCalls);
                 Assert.assertTrue(state.isCloseDraining());
                 Assert.assertEquals("only the CLOSE frame is sent", 1, rawSocket.sendCallCount);
-            } finally {
-                Unsafe.free(recvBuf, RECV_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
-                Unsafe.free(sendBuf, SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
-            }
+            });
         });
     }
 
@@ -2095,11 +2063,7 @@ public class QwpIngressUpgradeProcessorResumeRecvTest extends AbstractCairoTest 
             mockNf.maxBytesPerRecv = ping.length;
             mockNf.wouldBlockAfter = ping.length * FRAME_COUNT;
 
-            long recvBuf = Unsafe.malloc(RECV_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
-            long sendBuf = Unsafe.malloc(SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
-            MockRawSocket rawSocket = new MockRawSocket(sendBuf, SEND_BUFFER_SIZE);
-            try (TestableContext context = new TestableContext(httpConfig, mockNf, rawSocket, recvBuf, RECV_BUFFER_SIZE)) {
-                setupState(httpConfig, context);
+            withContext(httpConfig, mockNf, (context, state, rawSocket) -> {
                 long processed = 0;
                 for (int turn = 1; ; turn++) {
                     final String turnName = "turn " + turn + " [timeSliceMillis=" + timeSliceMillis + ']';
@@ -2120,10 +2084,7 @@ public class QwpIngressUpgradeProcessorResumeRecvTest extends AbstractCairoTest 
                         break;
                     }
                 }
-            } finally {
-                Unsafe.free(recvBuf, RECV_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
-                Unsafe.free(sendBuf, SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
-            }
+            });
         });
     }
 
@@ -2302,6 +2263,29 @@ public class QwpIngressUpgradeProcessorResumeRecvTest extends AbstractCairoTest 
         state.of(-1, AllowAllSecurityContext.INSTANCE);
         lv.set(context, state);
         return state;
+    }
+
+    // Runs the code over a connection whose peer is mockNf, with a processor state set up, and frees
+    // the connection's receive and send buffers afterwards.
+    private static void withContext(
+            HttpFullFatServerConfiguration httpConfig,
+            MockNetworkFacade mockNf,
+            ContextCode code
+    ) throws Exception {
+        long recvBuf = Unsafe.malloc(RECV_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+        long sendBuf = Unsafe.malloc(SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+        MockRawSocket rawSocket = new MockRawSocket(sendBuf, SEND_BUFFER_SIZE);
+        try (TestableContext context = new TestableContext(httpConfig, mockNf, rawSocket, recvBuf, RECV_BUFFER_SIZE)) {
+            code.run(context, setupState(httpConfig, context), rawSocket);
+        } finally {
+            Unsafe.free(recvBuf, RECV_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+            Unsafe.free(sendBuf, SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+        }
+    }
+
+    @FunctionalInterface
+    private interface ContextCode {
+        void run(TestableContext context, QwpIngressProcessorState state, MockRawSocket rawSocket) throws Exception;
     }
 
     /**
