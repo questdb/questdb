@@ -538,12 +538,12 @@ public class JoinMemoryTrackerTest extends AbstractCairoTest {
             executeWithoutQueryMemoryLimit("CREATE TABLE s AS (SELECT CASE WHEN x = 1 THEN 2.0 ELSE 1.0 END AS x, 1.0 AS y FROM long_sequence(20_000))");
             executeWithoutQueryMemoryLimit("CREATE TABLE s_pf AS (SELECT CASE WHEN x = 20_000 THEN 2.0 ELSE 1.0 END AS x, 1.0 AS y FROM long_sequence(20_000))");
             drainWalQueue();
-            final String rightSql = "SELECT count(*) FROM m a RIGHT JOIN s b ON a.k = b.x AND a.k = b.y";
-            final String fullSql = "SELECT count(*) FROM m a FULL JOIN s b ON a.k = b.x AND a.k = b.y";
-            final String rightPfSql = "SELECT count(*) FROM m a RIGHT JOIN s_pf b ON a.k = b.x AND a.k = b.y";
-            final String fullPfSql = "SELECT count(*) FROM m a FULL JOIN s_pf b ON a.k = b.x AND a.k = b.y";
-            final String unionRightSql = "SELECT count(*) FROM m a RIGHT JOIN (SELECT x, y FROM s UNION ALL SELECT x, y FROM s WHERE false) b ON a.k = b.x AND a.k = b.y";
-            final String unionFullSql = "SELECT count(*) FROM m a FULL JOIN (SELECT x, y FROM s UNION ALL SELECT x, y FROM s WHERE false) b ON a.k = b.x AND a.k = b.y";
+            final String rightSql = "SELECT count(*) FROM m a RIGHT JOIN s b ON a.k = b.y AND b.x = b.y";
+            final String fullSql = "SELECT count(*) FROM m a FULL JOIN s b ON a.k = b.y AND b.x = b.y";
+            final String rightPfSql = "SELECT count(*) FROM m a RIGHT JOIN s_pf b ON a.k = b.y AND b.x = b.y";
+            final String fullPfSql = "SELECT count(*) FROM m a FULL JOIN s_pf b ON a.k = b.y AND b.x = b.y";
+            final String unionRightSql = "SELECT count(*) FROM m a RIGHT JOIN (SELECT x, y FROM s UNION ALL SELECT x, y FROM s WHERE false) b ON a.k = b.y AND b.x = b.y";
+            final String unionFullSql = "SELECT count(*) FROM m a FULL JOIN (SELECT x, y FROM s UNION ALL SELECT x, y FROM s WHERE false) b ON a.k = b.y AND b.x = b.y";
             assertUsesFactory(rightSql, HashOuterJoinFilteredLightRecordCursorFactory.class);
             assertUsesFactory(fullSql, HashOuterJoinFilteredLightRecordCursorFactory.class);
             assertUsesFactory(unionRightSql, HashOuterJoinFilteredRecordCursorFactory.class);
@@ -610,12 +610,12 @@ public class JoinMemoryTrackerTest extends AbstractCairoTest {
             execute("CREATE TABLE s AS (SELECT x::DOUBLE x, x::DOUBLE y FROM long_sequence(20))");
             drainWalQueue();
             assertOpenFailureReleasesAllocations(
-                    "SELECT * FROM m RIGHT JOIN s ON m.k = s.x AND m.k = s.y",
+                    "SELECT * FROM m RIGHT JOIN s ON m.k = s.y AND s.x = s.y",
                     HashOuterJoinFilteredLightRecordCursorFactory.class
             );
             setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_KEY_CAPACITY, 50_000);
             assertFullFatOpenFailureReleasesAllocations(
-                    "SELECT * FROM m RIGHT JOIN s ON m.k = s.x AND m.k = s.y",
+                    "SELECT * FROM m RIGHT JOIN s ON m.k = s.y AND s.x = s.y",
                     HashOuterJoinFilteredRecordCursorFactory.class
             );
         });

@@ -21710,7 +21710,7 @@ public class JoinTest extends AbstractCairoTest {
                     (601, null, null),
                     (602, 1.0, null)""");
 
-            final String rightSlaveSql = "SELECT a.id aid, b.id bid FROM fm a RIGHT JOIN fs b ON a.k = b.x AND a.k = b.y ORDER BY aid, bid";
+            final String rightSlaveSql = "SELECT a.id aid, b.id bid FROM fm a RIGHT JOIN fs b ON a.k = b.y AND b.x = b.y ORDER BY aid, bid";
             final String expectedRightSlave = """
                     aid\tbid
                     null\t101
@@ -21763,7 +21763,7 @@ public class JoinTest extends AbstractCairoTest {
                     .withPlanContaining("Hash Right Outer Join", "condition: b.y=a.k", "filter: b.x=b.y")
                     .returns(expectedRightSlave);
 
-            final String fullSlaveSql = "SELECT a.id aid, b.id bid FROM fm a FULL JOIN fs b ON a.k = b.x AND a.k = b.y ORDER BY aid, bid";
+            final String fullSlaveSql = "SELECT a.id aid, b.id bid FROM fm a FULL JOIN fs b ON a.k = b.y AND b.x = b.y ORDER BY aid, bid";
             final String expectedFullSlave = """
                     aid\tbid
                     null\t101
@@ -21914,7 +21914,7 @@ public class JoinTest extends AbstractCairoTest {
             // Swapped light FULL OUTER JOIN (|fs| = 17 < |fm| = 19):
             // 1) logical master-only filter (a.x = a.y) becomes build-side lazy bucket filter on fs;
             // 2) logical slave-only filter (b.x = b.y) becomes probe-side filter on fm.
-            final String swappedMasterOnlySql = "SELECT a.id aid, b.id bid FROM fs a FULL JOIN fm b ON a.x = b.k AND a.y = b.k ORDER BY aid, bid";
+            final String swappedMasterOnlySql = "SELECT a.id aid, b.id bid FROM fs a FULL JOIN fm b ON a.y = b.k AND a.x = a.y ORDER BY aid, bid";
             final String expectedSwappedMasterOnly = """
                     aid\tbid
                     null\t1
@@ -22088,9 +22088,9 @@ public class JoinTest extends AbstractCairoTest {
                     (100, 9.0, 1.0), (101, 9.0, 1.0), (102, 1.0, 1.0), (103, 1.0, 1.0), (104, 9.0, 1.0), (105, 9.0, 1.0),
                     (201, 2.0, 2.0), (202, 2.0, 2.0), (203, 9.0, 2.0), (204, 2.0, 2.0), (205, 2.0, 2.0)""");
             final String[] partialQueries = {
-                    "SELECT a.id aid, b.id bid FROM pm_tt a RIGHT JOIN ps_tt b ON a.k = b.x AND a.k = b.y",
-                    "SELECT a.id aid, b.id bid FROM pm_tt a FULL JOIN ps_tt b ON a.k = b.x AND a.k = b.y",
-                    "SELECT a.id aid, b.id bid FROM ps_tt a FULL JOIN pm_tt b ON a.x = b.k AND a.y = b.k"
+                    "SELECT a.id aid, b.id bid FROM pm_tt a RIGHT JOIN ps_tt b ON a.k = b.y AND b.x = b.y",
+                    "SELECT a.id aid, b.id bid FROM pm_tt a FULL JOIN ps_tt b ON a.k = b.y AND b.x = b.y",
+                    "SELECT a.id aid, b.id bid FROM ps_tt a FULL JOIN pm_tt b ON a.y = b.k AND a.x = a.y"
             };
             final String[] twoSidedToTopQueries = {
                     "SELECT a.id aid, b.id bid FROM pm_tt a RIGHT JOIN ps_tt b ON a.k = b.y AND a.id + b.id > 105 AND a.id + b.id != 107",
@@ -22182,10 +22182,10 @@ public class JoinTest extends AbstractCairoTest {
                 }
             }
             // Pure-SQL CROSS JOIN driving repeated mid-compaction toTop() via LIMIT 5 (RIGHT and swapped light FULL).
-            final String crossLimitSql = "SELECT count(*) FROM long_sequence(200) o CROSS JOIN (SELECT a.id aid, b.id bid FROM pm_tt a RIGHT JOIN ps_tt b ON a.k = b.x AND a.k = b.y LIMIT 5) j";
+            final String crossLimitSql = "SELECT count(*) FROM long_sequence(200) o CROSS JOIN (SELECT a.id aid, b.id bid FROM pm_tt a RIGHT JOIN ps_tt b ON a.k = b.y AND b.x = b.y LIMIT 5) j";
             assertQuery(crossLimitSql).noLeakCheck().noRandomAccess().expectSize().returns("count\n1000\n");
             assertQuery(crossLimitSql).noLeakCheck().noRandomAccess().expectSize().fullFatJoins().returns("count\n1000\n");
-            final String crossLimitSwappedFullSql = "SELECT count(*) FROM long_sequence(200) o CROSS JOIN (SELECT a.id aid, b.id bid FROM ps_tt a FULL JOIN pm_tt b ON a.x = b.k AND a.y = b.k LIMIT 5) j";
+            final String crossLimitSwappedFullSql = "SELECT count(*) FROM long_sequence(200) o CROSS JOIN (SELECT a.id aid, b.id bid FROM ps_tt a FULL JOIN pm_tt b ON a.y = b.k AND a.x = a.y LIMIT 5) j";
             assertQuery(crossLimitSwappedFullSql).noLeakCheck().noRandomAccess().expectSize().returns("count\n1000\n");
             assertQuery(crossLimitSwappedFullSql).noLeakCheck().noRandomAccess().expectSize().fullFatJoins().returns("count\n1000\n");
 
@@ -22397,8 +22397,8 @@ public class JoinTest extends AbstractCairoTest {
             execute("CREATE TABLE pm (id INT, k DOUBLE)");
             execute("INSERT INTO pm VALUES (1, 1.0), (2, 1.0), (3, 2.0), (4, 2.0), (5, 99.0), (6, 99.0)");
             execute("CREATE TABLE ps (id INT, x DOUBLE, y DOUBLE)");
-            final String reuseRightSql = "SELECT a.id aid, b.id bid FROM pm a RIGHT JOIN ps b ON a.k = b.x AND a.k = b.y ORDER BY aid, bid";
-            final String reuseFullSql = "SELECT a.id aid, b.id bid FROM pm a FULL JOIN ps b ON a.k = b.x AND a.k = b.y ORDER BY aid, bid";
+            final String reuseRightSql = "SELECT a.id aid, b.id bid FROM pm a RIGHT JOIN ps b ON a.k = b.y AND b.x = b.y ORDER BY aid, bid";
+            final String reuseFullSql = "SELECT a.id aid, b.id bid FROM pm a FULL JOIN ps b ON a.k = b.y AND b.x = b.y ORDER BY aid, bid";
             for (boolean isFullFat : new boolean[]{false, true}) {
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
                     compiler.setFullFatJoins(isFullFat);
@@ -22526,7 +22526,7 @@ public class JoinTest extends AbstractCairoTest {
                     (10, 0.0, -0.0), (11, -0.0, 0.0), (12, 9.0, 0.0),
                     (13, 1.0, 1.00000000001), (14, 9.0, 1.00000000001),
                     (15, 2.0, 3.0), (16, null, null), (17, 1.0, null)""");
-            final String dzSql = "SELECT a.id aid, b.id bid FROM dz_a a RIGHT JOIN dz_b b ON a.k = b.x AND a.k = b.y ORDER BY aid, bid";
+            final String dzSql = "SELECT a.id aid, b.id bid FROM dz_a a RIGHT JOIN dz_b b ON a.k = b.y AND b.x = b.y ORDER BY aid, bid";
             final String expectedDz = """
                     aid\tbid
                     null\t12
@@ -22552,7 +22552,7 @@ public class JoinTest extends AbstractCairoTest {
                     (10, 0.0::FLOAT, -0.0::FLOAT), (11, -0.0::FLOAT, 0.0::FLOAT), (12, 9.0::FLOAT, 0.0::FLOAT),
                     (13, 1.0::FLOAT, 1.0::FLOAT), (14, 2.0::FLOAT, 1.0::FLOAT),
                     (15, null, null), (16, 1.0::FLOAT, null), (17, 3.0::FLOAT, 3.0::FLOAT)""");
-            final String flSql = "SELECT a.id aid, b.id bid FROM fl_a a FULL JOIN fl_b b ON a.k = b.x AND a.k = b.y ORDER BY aid, bid";
+            final String flSql = "SELECT a.id aid, b.id bid FROM fl_a a FULL JOIN fl_b b ON a.k = b.y AND b.x = b.y ORDER BY aid, bid";
             final String expectedFl = """
                     aid\tbid
                     null\t12
@@ -22591,7 +22591,7 @@ public class JoinTest extends AbstractCairoTest {
                     (12, '2024-01-01T00:00:02.000000000Z', '2024-01-01T00:00:02.000000Z'),
                     (13, null, null),
                     (14, '2024-01-01T00:00:01.000000000Z', null)""");
-            final String tsMixSql = "SELECT a.id aid, b.id bid FROM ts_a a RIGHT JOIN ts_b b ON a.k = b.x AND a.k = b.y ORDER BY aid, bid";
+            final String tsMixSql = "SELECT a.id aid, b.id bid FROM ts_a a RIGHT JOIN ts_b b ON a.k = b.y AND b.x = b.y ORDER BY aid, bid";
             final String expectedTsMix = """
                     aid\tbid
                     null\t11
@@ -22615,7 +22615,7 @@ public class JoinTest extends AbstractCairoTest {
             execute("INSERT INTO il_a VALUES (1, 1), (2, 1), (3, null)");
             execute("CREATE TABLE il_b (id INT, x LONG, y INT)");
             execute("INSERT INTO il_b VALUES (10, 1L, 1), (11, 9L, 1), (12, null, null)");
-            final String ilMixSql = "SELECT a.id aid, b.id bid FROM il_a a RIGHT JOIN il_b b ON a.k = b.x AND a.k = b.y ORDER BY aid, bid";
+            final String ilMixSql = "SELECT a.id aid, b.id bid FROM il_a a RIGHT JOIN il_b b ON a.k = b.y AND b.x = b.y ORDER BY aid, bid";
             final String expectedIlMix = """
                     aid\tbid
                     null\t11
@@ -22687,9 +22687,9 @@ public class JoinTest extends AbstractCairoTest {
             // backfill, and circuit-breaker checks on RIGHT, non-swapped FULL, and swapped FULL.
             execute("CREATE TABLE lm AS (SELECT CASE WHEN x <= 5 THEN 1.0 ELSE 9.0 END AS k FROM long_sequence(3_000))");
             execute("CREATE TABLE ls AS (SELECT CASE WHEN x <= 1_300 THEN 1.0 ELSE 2.0 END AS x, 1.0 AS y FROM long_sequence(2_600))");
-            final String largeRightSql = "SELECT count(*) FROM lm a RIGHT JOIN ls b ON a.k = b.x AND a.k = b.y";
-            final String largeFullSql = "SELECT count(*) FROM lm a FULL JOIN ls b ON a.k = b.x AND a.k = b.y";
-            final String largeSwappedFullSql = "SELECT count(*) FROM ls a FULL JOIN lm b ON a.x = b.k AND a.y = b.k";
+            final String largeRightSql = "SELECT count(*) FROM lm a RIGHT JOIN ls b ON a.k = b.y AND b.x = b.y";
+            final String largeFullSql = "SELECT count(*) FROM lm a FULL JOIN ls b ON a.k = b.y AND b.x = b.y";
+            final String largeSwappedFullSql = "SELECT count(*) FROM ls a FULL JOIN lm b ON a.y = b.k AND a.x = a.y";
             // RIGHT: 5 * 1,300 + 1,300 = 7,800; FULL: 7,800 + 2,995 = 10,795.
             assertQuery(largeRightSql).noLeakCheck().noRandomAccess().expectSize().returns("count\n7800\n");
             assertQuery(largeRightSql).noLeakCheck().noRandomAccess().expectSize().fullFatJoins().returns("count\n7800\n");
@@ -22708,8 +22708,8 @@ public class JoinTest extends AbstractCairoTest {
             for (String joinKind : new String[]{"RIGHT JOIN", "FULL JOIN"}) {
                 for (boolean isFullFat : new boolean[]{false, true}) {
                     final String cancelSql = isFullFat
-                            ? "SELECT * FROM lm a " + joinKind + " ls_cancel_fifo b ON a.k = b.x AND a.k = b.y"
-                            : "SELECT * FROM lm a " + joinKind + " ls_cancel_lifo b ON a.k = b.x AND a.k = b.y";
+                            ? "SELECT * FROM lm a " + joinKind + " ls_cancel_fifo b ON a.k = b.y AND b.x = b.y"
+                            : "SELECT * FROM lm a " + joinKind + " ls_cancel_lifo b ON a.k = b.y AND b.x = b.y";
                     for (int tripAfterChecks : new int[]{3, 4}) {
                         final AtomicInteger tripCountdown = new AtomicInteger(Integer.MAX_VALUE);
                         final SqlExecutionCircuitBreaker trippingBreaker = new CountingSqlExecutionCircuitBreaker(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER) {
@@ -22974,7 +22974,8 @@ public class JoinTest extends AbstractCairoTest {
                 final String clkCondBindSql = "SELECT a.id aid, a.cutoff <= a.st ok, b.id bid FROM clk_v a FULL JOIN clk_m b ON a.k = b.k AND a.st >= a.cutoff WHERE a.id != $1";
                 assertQuery(clkStackedSwappedFullSql).noLeakCheck().assertsPlanContaining("Hash Full Outer Join Light", "VirtualRecord");
                 assertQuery(clkLimitSwappedFullSql).noLeakCheck().assertsPlanContaining("Hash Full Outer Join Light", "Limit", "VirtualRecord");
-                assertQuery(clkCondNowSql).noLeakCheck().assertsPlanContaining("Conditional Filter", "Hash Full Outer Join Light");
+                // The WHERE over now() stays above the join: NULL-extended rows pass it, so no copy filters the scan.
+                assertQuery(clkCondNowSql).noLeakCheck().assertsPlanContaining("Filter filter: now()!=a.cutoff", "Hash Full Outer Join Light", "memoize(systimestamp())");
                 bindVariableService.clear();
                 bindVariableService.setInt(0, 999);
                 assertQuery(clkCondBindSql).noLeakCheck().assertsPlanContaining("Conditional Filter", "Hash Full Outer Join Light");
@@ -23055,8 +23056,9 @@ public class JoinTest extends AbstractCairoTest {
                     .returns("aid\tbid\n1\t10\n2\t10\n");
             // Downgraded RIGHT JOIN -> INNER JOIN (physicalJoinType == JOIN_INNER with outerJoinExpressionClause != null).
             final String downgradedRightSql = "SELECT a.id aid, b.id bid FROM clk_m a RIGHT JOIN disp_s b ON a.k = b.k AND b.id = 10 WHERE a.id IS NOT NULL ORDER BY aid, bid";
-            assertQuery(downgradedRightSql).noLeakCheck().withPlanContaining("Filter filter: b.id=10", "Hash Join Light").returns("aid\tbid\n1\t10\n2\t10\n");
-            assertQuery(downgradedRightSql).noLeakCheck().fullFatJoins().withPlanContaining("Filter filter: b.id=10", "Hash Join").returns("aid\tbid\n1\t10\n2\t10\n");
+            // The INNER join filters the slave before it hashes it.
+            assertQuery(downgradedRightSql).noLeakCheck().withPlanContaining("Hash Join Light", "filter: id=10").returns("aid\tbid\n1\t10\n2\t10\n");
+            assertQuery(downgradedRightSql).noLeakCheck().fullFatJoins().expectSize().withPlanContaining("Hash Join", "filter: id=10").returns("aid\tbid\n1\t10\n2\t10\n");
             // Genuine keyless implied-key outer joins (master-only, slave-only, and downgraded FULL->LEFT with physicalImpliedKey).
             execute("CREATE TABLE ik_a (id INT, k INT)");
             execute("INSERT INTO ik_a VALUES (1, 1), (2, 1), (3, null)");
