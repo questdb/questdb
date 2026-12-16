@@ -91,6 +91,24 @@ public interface LiveViewRefreshHooks {
     }
 
     /**
+     * Called by a head-miss rebuild for a late row once its replay folded every row below the
+     * rebuild's cut and before it folds the first row at or above it: immediately before it
+     * freezes the window state there for the root it keeps below the late row, inside the try
+     * whose catch drops that root and lets the replay go on. A rebuild with no row below the cut
+     * does not call it.
+     */
+    default void beforeHeadMissLowerRootFreeze() {
+    }
+
+    /**
+     * Called by a head-miss rebuild that froze a root below its late row, once its head seal has
+     * published the root at the view's newest row: immediately before it publishes the lower
+     * root, inside the try whose catch drops that root and leaves the sealed head alone.
+     */
+    default void beforeHeadMissLowerRootPublication() {
+    }
+
+    /**
      * Called by a keyed repair's hand-back right before it restores each frozen key into the
      * primary runtime, with that key's position in the hand-back. Position 0 follows
      * {@link #beforeKeyedTransplantRestore()}; at a higher position every key below it is

@@ -106,6 +106,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.IntStream;
 
 /**
  * Differential fuzz test for live views.
@@ -215,6 +216,92 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     private static final int LAST_VALUE_IGNORE_NULLS_VARIANT = 14;
     private static final int NTH_VALUE_VARIANT = 15;
     private static final int FIRST_VALUE_IGNORE_NULLS_VARIANT = 16;
+    // Statistical window families over bounded frames (see testFuzzStatRowsFrame and
+    // testFuzzStatRangeFrame): stddev/variance, covar/corr and ksum. Every shape reads the
+    // LONG column i, whose values in [-1000, 1000] keep every running sum, square and cross
+    // product exact far below 2^53, so the sums a restore carries, the ones a repair
+    // re-accumulates and the ones the recompute builds are the same doubles. The second
+    // argument of the bivariate shapes is STAT_Y, an exact LONG derived from i and NULL
+    // wherever i is, so a frame's (x, y) pairs drop out together and the pair count still
+    // varies. Values are contiguous past FIRST_VALUE_IGNORE_NULLS_VARIANT so projection()
+    // can switch on them.
+    private static final int STDDEV_SAMP_ROWS_VARIANT = 17;
+    private static final int VAR_POP_ROWS_VARIANT = 18;
+    private static final int COVAR_SAMP_ROWS_VARIANT = 19;
+    private static final int CORR_ROWS_VARIANT = 20;
+    // A ROWS frame ending two rows back: the ring holds two rows the frame has not reached.
+    private static final int STDDEV_POP_ROWS_LAGGED_VARIANT = 21;
+    private static final int COVAR_POP_ROWS_EXCLUDED_VARIANT = 22;
+    private static final int RANGE_STDDEV_POP_VARIANT = 23;
+    private static final int RANGE_VARIANCE_VARIANT = 24;
+    private static final int RANGE_COVAR_POP_VARIANT = 25;
+    private static final int RANGE_CORR_VARIANT = 26;
+    private static final int RANGE_KSUM_VARIANT = 27;
+    // RANGE frames ending one minute back: the ring buffers rows the frame has not reached,
+    // so a restored count differs from the restored row count.
+    private static final int RANGE_VAR_SAMP_LAGGED_VARIANT = 28;
+    private static final int RANGE_COVAR_SAMP_LAGGED_VARIANT = 29;
+    private static final int RANGE_KSUM_LAGGED_VARIANT = 30;
+    private static final int RANGE_STDDEV_SAMP_EXCLUDED_VARIANT = 31;
+    // The partition keys the statistical variants take in turn; see runStatFuzz(Rnd, int[]). Each refines sym, and the
+    // first columns of the composite ones repeat across partitions.
+    private static final String[] STAT_KEYS = {"sym", "sym, i % 2", "i % 2, sym"};
+    private static final int[] STAT_ROWS_VARIANTS = {
+            STDDEV_SAMP_ROWS_VARIANT, VAR_POP_ROWS_VARIANT, COVAR_SAMP_ROWS_VARIANT,
+            CORR_ROWS_VARIANT, STDDEV_POP_ROWS_LAGGED_VARIANT, COVAR_POP_ROWS_EXCLUDED_VARIANT
+    };
+    private static final int[] STAT_RANGE_VARIANTS = {
+            RANGE_STDDEV_POP_VARIANT, RANGE_VARIANCE_VARIANT, RANGE_COVAR_POP_VARIANT,
+            RANGE_CORR_VARIANT, RANGE_KSUM_VARIANT, RANGE_VAR_SAMP_LAGGED_VARIANT,
+            RANGE_COVAR_SAMP_LAGGED_VARIANT, RANGE_KSUM_LAGGED_VARIANT,
+            RANGE_STDDEV_SAMP_EXCLUDED_VARIANT
+    };
+    // Every integer-column stat shape, the ROWS ones first, so a variant added to either list
+    // joins the pool the other fuzz arms draw from.
+    private static final int[] STAT_VARIANTS = IntStream.concat(
+            Arrays.stream(STAT_ROWS_VARIANTS),
+            Arrays.stream(STAT_RANGE_VARIANTS)
+    ).toArray();
+    // The bivariate shapes' second argument: exact, small, NULL exactly where i is NULL, and
+    // not a linear function of i, so corr stays off +/-1 on most frames.
+    private static final String STAT_Y = "(i * 7) % 13";
+    // The same statistical families over the DOUBLE column x (see testFuzzStatNonIntegerBitExact),
+    // a full-precision value in [0, 1000) or NULL, so every add to and drop from a running sum
+    // rounds, and a frame's sums carry the rounding history of the order they slid in. The
+    // bivariate shapes pair x with the LONG i, whose NULLs fall elsewhere, so a pair can be
+    // half NULL. Values are contiguous past RANGE_STDDEV_SAMP_EXCLUDED_VARIANT so projection()
+    // can switch on them.
+    private static final int X_STDDEV_SAMP_ROWS_VARIANT = 32;
+    private static final int X_VAR_POP_ROWS_LAGGED_VARIANT = 33;
+    private static final int X_COVAR_SAMP_ROWS_EXCLUDED_VARIANT = 34;
+    private static final int X_CORR_ROWS_VARIANT = 35;
+    private static final int X_RANGE_STDDEV_POP_VARIANT = 36;
+    private static final int X_RANGE_VAR_SAMP_LAGGED_VARIANT = 37;
+    private static final int X_RANGE_COVAR_POP_VARIANT = 38;
+    private static final int X_RANGE_CORR_LAGGED_VARIANT = 39;
+    private static final int X_RANGE_STDDEV_SAMP_EXCLUDED_VARIANT = 40;
+    private static final int X_RANGE_KSUM_VARIANT = 41;
+    private static final int X_RANGE_KSUM_LAGGED_VARIANT = 42;
+    // The x shapes whose formulas subtract nearly equal sums. They decline frame-local state, so
+    // every repair resumes from a sealed root or rebuilds from the START FROM boundary, and a
+    // restore carries their sums verbatim: the view must print exactly what the recompute prints.
+    private static final int[] STAT_X_BIT_EXACT_VARIANTS = {
+            X_STDDEV_SAMP_ROWS_VARIANT, X_VAR_POP_ROWS_LAGGED_VARIANT, X_COVAR_SAMP_ROWS_EXCLUDED_VARIANT,
+            X_CORR_ROWS_VARIANT, X_RANGE_STDDEV_POP_VARIANT, X_RANGE_VAR_SAMP_LAGGED_VARIANT,
+            X_RANGE_COVAR_POP_VARIANT, X_RANGE_CORR_LAGGED_VARIANT, X_RANGE_STDDEV_SAMP_EXCLUDED_VARIANT
+    };
+    // The x shapes of ksum, which keeps the localized repair: its warm-up re-accumulates a frame
+    // from the lower edge, so the view must stay within the documented floating ceiling of the
+    // recompute rather than match its bits.
+    private static final int[] STAT_X_CEILING_VARIANTS = {
+            X_RANGE_KSUM_VARIANT, X_RANGE_KSUM_LAGGED_VARIANT
+    };
+    // How runFuzz compares a variant's view with its recompute: assertSqlCursors, which allows a
+    // small tolerance on doubles; printed text, which is equal bits; or the documented floating
+    // ceiling, cell by cell.
+    private static final int ORACLE_BIT_EXACT = 1;
+    private static final int ORACLE_CURSORS = 0;
+    private static final int ORACLE_FLOATING_CEILING = 2;
     // Window shapes driven over concurrent multi-WalWriter base ingestion by
     // runConcurrentWriterFuzz. Every shape here reads the (ts, sym, i, x) base the
     // writer threads populate (so the DECIMAL variant, which needs a d column, is
@@ -483,6 +570,10 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     private static final int SPARSE_DEPARTURE_KEEP = 1;
     private static final int SPARSE_DEPARTURE_SHAPES = 3;
     private static final int SPARSE_DEPARTURE_TRUNCATE = 0;
+    // Salt the sequence of runOverlappingWriters apart from the run's, so the run draws what it drew before the
+    // overlapping writers existed.
+    private static final long OVERLAPPING_WRITERS_SALT0 = 0x3C6EF372FE94F82BL;
+    private static final long OVERLAPPING_WRITERS_SALT1 = 0x510E527FADE682D1L;
     // Salt the draw of a runSeedResumeFuzz run's page frame sizes apart from the run's sequence, so the run draws what
     // it drew before the draw existed.
     private static final long SEED_RESUME_PAGE_FRAME_SALT0 = 0xA54FF53A510E527FL;
@@ -779,6 +870,11 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     // observeFrontierRootPass and dropTheFrontierRootsDay.
     private int frontierRootResumes;
     private int frontierRootEpisodes;
+    // What the runs of runOverlappingWriters reached over a test: the checkpoints their rebuilds kept
+    // below a late row, the repairs that resumed from one, and the restarts that met one on disk.
+    private int lowerRootResumes;
+    private int lowerRootRestarts;
+    private int lowerRootsKept;
     // Set while testFuzzDepartedOwedRootEpisodes or a pinned-seed test of it runs: every run
     // filters its view, and a departure that leaves a row above the root its repair anchors on,
     // with no root above that row, fails the repair's closing seal, which owes the row a root: the
@@ -1064,9 +1160,10 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         // registry rebuilds.
         final Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
+        final int[] variants = withStatDraw(rnd, FIXED_WIDTH_VARIANTS, STAT_VARIANTS);
         assertMemoryLeak(() -> {
-            for (int i = 0; i < FIXED_WIDTH_VARIANTS.length; i++) {
-                runBaseDdlFuzz(rnd, FIXED_WIDTH_VARIANTS[i], 120 + rnd.nextInt(160),
+            for (int i = 0; i < variants.length; i++) {
+                runBaseDdlFuzz(rnd, variants[i], 120 + rnd.nextInt(160),
                         rnd.nextBoolean(), rnd.nextBoolean(), rnd.nextBoolean());
             }
         });
@@ -1086,9 +1183,10 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         // with the TTL granularity matched to it, plus restart and IN MEMORY.
         final Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
+        final int[] variants = withStatDraw(rnd, FIXED_WIDTH_VARIANTS, STAT_VARIANTS);
         assertMemoryLeak(() -> {
-            for (int i = 0; i < FIXED_WIDTH_VARIANTS.length; i++) {
-                runBaseTtlFuzz(rnd, FIXED_WIDTH_VARIANTS[i], 120 + rnd.nextInt(160),
+            for (int i = 0; i < variants.length; i++) {
+                runBaseTtlFuzz(rnd, variants[i], 120 + rnd.nextInt(160),
                         rnd.nextBoolean(), rnd.nextBoolean(), rnd.nextBoolean());
             }
         });
@@ -1137,9 +1235,10 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         // concurrent suffix.
         final Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
+        final int[] variants = withStatDraw(rnd, CONCURRENT_WRITER_VARIANTS, STAT_VARIANTS);
         assertMemoryLeak(() -> {
-            for (int i = 0; i < CONCURRENT_WRITER_VARIANTS.length; i++) {
-                final int variant = CONCURRENT_WRITER_VARIANTS[i];
+            for (int i = 0; i < variants.length; i++) {
+                final int variant = variants[i];
                 // row_number() OVER () (variant 5) always drives a concurrent refresh
                 // so the apply-ahead re-sequencing path is exercised every run.
                 final boolean concurrentRefresh = variant == 5 || rnd.nextBoolean();
@@ -1194,7 +1293,8 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         // - a removed row the LV never emitted must not leak onto the raw-WAL path.
         isSecondRepairCommitFaultArm = true;
         isKeptTimelineEpisodeArm = true;
-        runDedupFuzzBatch(TestUtils.generateRandom(LOG));
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        runDedupFuzzBatch(rnd, withStatDraw(rnd, DEDUP_VARIANTS, STAT_VARIANTS));
         coverage.log(LOG, "dedup");
         // Each run ends moving its newest rows out of the view: see departNewestRows, and
         // departNewestRowsOverSparseRoots for the RANGE-frame runs, which take one shape each.
@@ -1486,9 +1586,12 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         // IN MEMORY.
         final Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
+        // Only the ROWS stat shapes: a RANGE frame's radius is a time interval, which the
+        // nanos arm leaves to the micros arms (see NANOS_BASE_VARIANTS).
+        final int[] variants = withStatDraw(rnd, NANOS_BASE_VARIANTS, STAT_ROWS_VARIANTS);
         assertMemoryLeak(() -> {
-            for (int i = 0; i < NANOS_BASE_VARIANTS.length; i++) {
-                runNanosBaseFuzz(rnd, NANOS_BASE_VARIANTS[i], 120 + rnd.nextInt(160),
+            for (int i = 0; i < variants.length; i++) {
+                runNanosBaseFuzz(rnd, variants[i], 120 + rnd.nextInt(160),
                         true, rnd.nextBoolean(), rnd.nextBoolean(), rnd.nextBoolean());
             }
         });
@@ -1516,6 +1619,13 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             for (int v = 0; v < variantCount(); v++) {
                 runFuzz(rnd, v, 140, true, true, false, rnd.nextBoolean());
             }
+            // avg(x) over a ROWS frame, which no repair localizes: its overlapping commits resume
+            // from the checkpoint the first of them keeps below its late row.
+            final Rnd overlapRnd = overlappingWritersRnd(rnd);
+            for (int i = 0; i < 6; i++) {
+                runOverlappingWriters(overlapRnd, 4, "sym");
+            }
+            assertReachedLowerRoots();
         });
     }
 
@@ -1628,9 +1738,10 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         // since it reads base partitions rather than the WAL stream.
         final Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
+        final int[] variants = withStatDraw(rnd, FIXED_WIDTH_VARIANTS, STAT_VARIANTS);
         assertMemoryLeak(() -> {
-            for (int i = 0; i < FIXED_WIDTH_VARIANTS.length; i++) {
-                runParquetBaseFuzz(rnd, FIXED_WIDTH_VARIANTS[i], 120 + rnd.nextInt(160),
+            for (int i = 0; i < variants.length; i++) {
+                runParquetBaseFuzz(rnd, variants[i], 120 + rnd.nextInt(160),
                         rnd.nextBoolean(), rnd.nextBoolean());
             }
         });
@@ -1771,9 +1882,10 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         // days of the emitted range), restart, SEED, and IN MEMORY.
         final Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
+        final int[] variants = withStatDraw(rnd, FIXED_WIDTH_VARIANTS, STAT_VARIANTS);
         assertMemoryLeak(() -> {
-            for (int i = 0; i < FIXED_WIDTH_VARIANTS.length; i++) {
-                runRemovalFreezeContinueFuzz(rnd, FIXED_WIDTH_VARIANTS[i], 120 + rnd.nextInt(160),
+            for (int i = 0; i < variants.length; i++) {
+                runRemovalFreezeContinueFuzz(rnd, variants[i], 120 + rnd.nextInt(160),
                         rnd.nextBoolean(), rnd.nextBoolean(), rnd.nextBoolean(), rnd.nextBoolean(), false);
             }
         });
@@ -1922,7 +2034,8 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         // recompute oracle at quiescence.
         isSecondRepairCommitFaultArm = true;
         isKeptTimelineEpisodeArm = true;
-        runReplaceRangeFuzzVariants(TestUtils.generateRandom(LOG), true);
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        runReplaceRangeFuzzVariants(rnd, withStatDraw(rnd, FIXED_WIDTH_VARIANTS, STAT_VARIANTS), true);
         // Each run ends moving its newest rows out of the view: see departNewestRows, and
         // departNewestRowsOverSparseRoots for the RANGE-frame runs, which take one shape each.
         coverage.assertReachedStat(LiveViewRefreshStats.SPLICE_FRONTIER_TRUNCATE_COUNT);
@@ -2115,11 +2228,62 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         // variant runs under in-order / O3 and optional SEED.
         final Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
+        final int[] variants = withStatDraw(rnd, FIXED_WIDTH_VARIANTS, STAT_VARIANTS);
         assertMemoryLeak(() -> {
-            for (int i = 0; i < FIXED_WIDTH_VARIANTS.length; i++) {
-                runRolledBackFuzz(rnd, FIXED_WIDTH_VARIANTS[i], 120 + rnd.nextInt(160),
+            for (int i = 0; i < variants.length; i++) {
+                runRolledBackFuzz(rnd, variants[i], 120 + rnd.nextInt(160),
                         rnd.nextBoolean(), rnd.nextBoolean());
             }
+        });
+    }
+
+    @Test
+    public void testFuzzStatRangeFrame() throws Exception {
+        // stddev/variance, covar/corr and ksum over bounded RANGE frames: the ring checkpoint
+        // codecs. Each carries its running sums through the ring's scalar words. Only ksum
+        // keeps the localized repair, which re-accumulates its sum from the frame's lower edge;
+        // the cancelling families decline it and resume from a sealed root. Over the exact
+        // integer column every route reaches the sums the recompute builds, so the standard
+        // oracle holds across every restore and repair route.
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
+        assertMemoryLeak(() -> {
+            runStatFuzz(rnd, STAT_RANGE_VARIANTS);
+            assertReachedLowerRoots();
+        });
+    }
+
+    @Test
+    public void testFuzzStatNonIntegerBitExact() throws Exception {
+        // The statistical families over the full-precision DOUBLE column x, where the order a
+        // running sum adds and drops values decides its bits. stddev/variance and covar/corr
+        // decline frame-local state, so every repair resumes from a sealed root or rebuilds from
+        // the START FROM boundary, sliding the frames in the order the recompute slides them, and
+        // every restore carries the sums verbatim: the view must print exactly what the recompute
+        // prints, under O3, restarts, seed, IN MEMORY and every START FROM mode. A route that
+        // re-summed a frame instead would leave the sums a few ULPs off, which the cancelling
+        // formulas scale up past any fixed tolerance. ksum keeps the localized repair, so its
+        // shapes must stay within the documented floating ceiling instead.
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
+        assertMemoryLeak(() -> {
+            runStatFuzz(rnd, STAT_X_BIT_EXACT_VARIANTS);
+            runStatFuzz(rnd, STAT_X_CEILING_VARIANTS);
+            assertReachedLowerRoots();
+        });
+    }
+
+    @Test
+    public void testFuzzStatRowsFrame() throws Exception {
+        // stddev/variance and covar/corr over bounded ROWS frames: the whole-state codec, the
+        // running sums plus the partition's raw ring, NULL placeholders included. Covers a
+        // frame ending at the current row, one ending two rows back and an EXCLUDE CURRENT ROW
+        // frame.
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
+        assertMemoryLeak(() -> {
+            runStatFuzz(rnd, STAT_ROWS_VARIANTS);
+            assertReachedLowerRoots();
         });
     }
 
@@ -2220,9 +2384,32 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         Assert.assertTrue("the rule must wrap every test of the class", WalApplySuspensionRule.isInstalledOn(engine));
     }
 
-    // runAnchoredRemovalFuzz's check that no live view code logged a CRITICAL line during a run. It
-    // reads the events recorded from the run's mark on: the recorder spans the whole test, and the
-    // events of setUp and of earlier runs sit ahead of the mark.
+    // runFuzz's check that every restart of a run over a view that held rows restored the view from
+    // its checkpoint timeline. The rows cannot tell: a restart whose restore fails falls back to an
+    // older root or rebuilds the view from the base, prints what the recompute prints either way,
+    // and charges no refresh fault. The named events come first, since their text holds the error
+    // of the codec that failed. A failed seal, or a root a repair could not resume from, logs a
+    // CRITICAL line, and the count catches a restart that rebuilt without trying to restore. Reads
+    // the events recorded from the run's mark on, as assertNoLiveViewCriticalLineSince does.
+    static void assertEveryRestartRestoredSince(LiveViewEventRecorder events, int runMark, int restoringRestarts) {
+        final LiveViewEventRecorder runEvents = events.since(runMark);
+        runEvents.assertNotLogged(
+                LiveViewEvent.TIMELINE_RESTORE_FAILED,
+                LiveViewEvent.TIMELINE_RESTORE_RETRYING,
+                LiveViewEvent.CORRUPT_ROOTS_RESTORE_FALLBACK
+        );
+        assertNoLiveViewCriticalLineSince(events, runMark);
+        Assert.assertEquals(
+                "restarts over a non-empty view that restored its timeline",
+                restoringRestarts,
+                runEvents.count(LiveViewEvent.TIMELINE_RESTORED)
+        );
+    }
+
+    // The check of runAnchoredRemovalFuzz, and of runFuzz through assertEveryRestartRestoredSince,
+    // that no live view code logged a CRITICAL line during a run. It reads the events recorded from
+    // the run's mark on: the recorder spans the whole test, and the events of setUp and of earlier
+    // runs sit ahead of the mark.
     static void assertNoLiveViewCriticalLineSince(LiveViewEventRecorder events, int runMark) {
         events.since(runMark).assertNotLoggedAtLevel(LogLevel.CRITICAL);
     }
@@ -2296,6 +2483,39 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             values.put(", ");
         }
         values.put('(').put(ts).put("::timestamp, '").put(SYMBOLS[symIdx]).put("', ").put(iv).put(", ").put(xv).put(')');
+    }
+
+    // Appends one (ts, sym, i, x) row of runOverlappingWriters, i and x now and then NULL.
+    private static void appendOverlappingRow(Rnd rnd, StringSink values, long ts, int symIdx) {
+        if (values.length() > 0) {
+            values.put(", ");
+        }
+        values.put('(').put(ts).put("::timestamp, '").put(SYMBOLS[symIdx]).put("', ");
+        if (rnd.nextInt(10) == 0) {
+            values.put("NULL, ");
+        } else {
+            values.put(rnd.nextInt(2_001) - 1_000).put(", ");
+        }
+        if (rnd.nextInt(10) == 0) {
+            values.put("NULL)");
+        } else {
+            values.put(rnd.nextDouble() * 1_000).put(')');
+        }
+    }
+
+    // As above at a step of the writers' grid, unless the key has a row there already, so (ts, sym) stays unique.
+    private static void appendOverlappingRow(
+            Rnd rnd,
+            StringSink values,
+            long start,
+            long stepMicros,
+            int step,
+            int symIdx,
+            LongHashSet usedKeys
+    ) {
+        if (usedKeys.add((long) step * SYMBOLS.length + symIdx)) {
+            appendOverlappingRow(rnd, values, start + step * stepMicros, symIdx);
+        }
     }
 
     // Appends one (ts, sym, i, x) row through a WalWriter. A negative symIdx writes
@@ -2620,6 +2840,11 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         return new Rnd(rnd.getSeed0() ^ OWED_SEAL_EPISODE_SALT0, rnd.getSeed1() ^ OWED_SEAL_EPISODE_SALT1);
     }
 
+    // The overlapping writers' own random sequence, drawn from the run's without advancing it.
+    private static Rnd overlappingWritersRnd(Rnd rnd) {
+        return new Rnd(rnd.getSeed0() ^ OVERLAPPING_WRITERS_SALT0, rnd.getSeed1() ^ OVERLAPPING_WRITERS_SALT1);
+    }
+
     // The sequence an episode draws a lock on _timeline for a retire from, drawn from the episode's
     // without advancing it.
     private static Rnd keptTimelineRetireRnd(Rnd rnd) {
@@ -2742,6 +2967,21 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         return k;
     }
 
+    // How runFuzz compares the variant's view with its recompute.
+    private static int oracleOf(int variant) {
+        for (int v : STAT_X_BIT_EXACT_VARIANTS) {
+            if (v == variant) {
+                return ORACLE_BIT_EXACT;
+            }
+        }
+        for (int v : STAT_X_CEILING_VARIANTS) {
+            if (v == variant) {
+                return ORACLE_FLOATING_CEILING;
+            }
+        }
+        return ORACLE_CURSORS;
+    }
+
     // Returns the projection (SELECT list) for the given non-decimal window-query
     // variant (the decimal variant routes to decimalProjection instead). Every
     // shape is grammar-legal in a live view and deterministic under a
@@ -2755,11 +2995,19 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     // the bounded-frame radius (rows for ROWS frames; minutes for RANGE frames;
     // the lookback offset for lag).
     private static String projection(int variant, int n) {
-        final String frame = "PARTITION BY sym ORDER BY ts ROWS BETWEEN " + n + " PRECEDING AND CURRENT ROW";
+        return projection(variant, n, "sym");
+    }
+
+    // key is the PARTITION BY list of the statistical variants and of every frame the variants share. It must refine sym:
+    // (ts, sym) is unique, so a partition then holds no two rows of one timestamp and its order is total.
+    private static String projection(int variant, int n, String key) {
+        final String frame = "PARTITION BY " + key + " ORDER BY ts ROWS BETWEEN " + n + " PRECEDING AND CURRENT ROW";
         // Bounded RANGE frame: the radius is a time interval (n minutes), so the
         // captured row count varies with the per-run ts step. The frame is over
         // the designated timestamp and deterministic under a unique-ts total order.
-        final String rangeFrame = "PARTITION BY sym ORDER BY ts RANGE BETWEEN '" + n + "' MINUTE PRECEDING AND CURRENT ROW";
+        final String rangeFrame = "PARTITION BY " + key + " ORDER BY ts RANGE BETWEEN '" + n + "' MINUTE PRECEDING AND CURRENT ROW";
+        // A RANGE frame ending one minute back; at n = 1 both bounds sit on the same instant.
+        final String laggedRangeFrame = "PARTITION BY " + key + " ORDER BY ts RANGE BETWEEN '" + n + "' MINUTE PRECEDING AND '1' MINUTE PRECEDING";
         return switch (variant) {
             case 0 -> "ts, sym, i, sum(i) OVER (" + frame + ") AS v";
             case 1 -> "ts, sym, i, max(i) OVER (" + frame + ") AS v";
@@ -2791,6 +3039,40 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             case NTH_VALUE_VARIANT -> "ts, sym, i, nth_value(ts, " + (1 + (n & 3)) + ") OVER (" + frame + ") AS v";
             case FIRST_VALUE_IGNORE_NULLS_VARIANT ->
                     "ts, sym, i, first_value(i) IGNORE NULLS OVER (" + frame + ") AS v";
+            // Statistical families over bounded frames, all over the exact LONG column i.
+            case STDDEV_SAMP_ROWS_VARIANT -> "ts, sym, i, stddev_samp(i) OVER (" + frame + ") AS v";
+            case VAR_POP_ROWS_VARIANT -> "ts, sym, i, var_pop(i) OVER (" + frame + ") AS v";
+            case COVAR_SAMP_ROWS_VARIANT -> "ts, sym, i, covar_samp(i, " + STAT_Y + ") OVER (" + frame + ") AS v";
+            case CORR_ROWS_VARIANT -> "ts, sym, i, corr(i, " + STAT_Y + ") OVER (" + frame + ") AS v";
+            case STDDEV_POP_ROWS_LAGGED_VARIANT ->
+                    "ts, sym, i, stddev_pop(i) OVER (PARTITION BY " + key + " ORDER BY ts ROWS BETWEEN " + (n + 2) + " PRECEDING AND 2 PRECEDING) AS v";
+            case COVAR_POP_ROWS_EXCLUDED_VARIANT -> "ts, sym, i, covar_pop(i, " + STAT_Y + ") OVER (" + frame + " EXCLUDE CURRENT ROW) AS v";
+            case RANGE_STDDEV_POP_VARIANT -> "ts, sym, i, stddev_pop(i) OVER (" + rangeFrame + ") AS v";
+            case RANGE_VARIANCE_VARIANT -> "ts, sym, i, variance(i) OVER (" + rangeFrame + ") AS v";
+            case RANGE_COVAR_POP_VARIANT -> "ts, sym, i, covar_pop(i, " + STAT_Y + ") OVER (" + rangeFrame + ") AS v";
+            case RANGE_CORR_VARIANT -> "ts, sym, i, corr(i, " + STAT_Y + ") OVER (" + rangeFrame + ") AS v";
+            case RANGE_KSUM_VARIANT -> "ts, sym, i, ksum(i) OVER (" + rangeFrame + ") AS v";
+            case RANGE_VAR_SAMP_LAGGED_VARIANT -> "ts, sym, i, var_samp(i) OVER (" + laggedRangeFrame + ") AS v";
+            case RANGE_COVAR_SAMP_LAGGED_VARIANT ->
+                    "ts, sym, i, covar_samp(i, " + STAT_Y + ") OVER (" + laggedRangeFrame + ") AS v";
+            case RANGE_KSUM_LAGGED_VARIANT -> "ts, sym, i, ksum(i) OVER (" + laggedRangeFrame + ") AS v";
+            case RANGE_STDDEV_SAMP_EXCLUDED_VARIANT ->
+                    "ts, sym, i, stddev_samp(i) OVER (" + rangeFrame + " EXCLUDE CURRENT ROW) AS v";
+            // Statistical families over the full-precision DOUBLE column x.
+            case X_STDDEV_SAMP_ROWS_VARIANT -> "ts, sym, x, stddev_samp(x) OVER (" + frame + ") AS v";
+            case X_VAR_POP_ROWS_LAGGED_VARIANT ->
+                    "ts, sym, x, var_pop(x) OVER (PARTITION BY " + key + " ORDER BY ts ROWS BETWEEN " + (n + 2) + " PRECEDING AND 2 PRECEDING) AS v";
+            case X_COVAR_SAMP_ROWS_EXCLUDED_VARIANT ->
+                    "ts, sym, x, covar_samp(x, i) OVER (" + frame + " EXCLUDE CURRENT ROW) AS v";
+            case X_CORR_ROWS_VARIANT -> "ts, sym, x, corr(x, i) OVER (" + frame + ") AS v";
+            case X_RANGE_STDDEV_POP_VARIANT -> "ts, sym, x, stddev_pop(x) OVER (" + rangeFrame + ") AS v";
+            case X_RANGE_VAR_SAMP_LAGGED_VARIANT -> "ts, sym, x, var_samp(x) OVER (" + laggedRangeFrame + ") AS v";
+            case X_RANGE_COVAR_POP_VARIANT -> "ts, sym, x, covar_pop(x, i) OVER (" + rangeFrame + ") AS v";
+            case X_RANGE_CORR_LAGGED_VARIANT -> "ts, sym, x, corr(x, i) OVER (" + laggedRangeFrame + ") AS v";
+            case X_RANGE_STDDEV_SAMP_EXCLUDED_VARIANT ->
+                    "ts, sym, x, stddev_samp(x) OVER (" + rangeFrame + " EXCLUDE CURRENT ROW) AS v";
+            case X_RANGE_KSUM_VARIANT -> "ts, sym, x, ksum(x) OVER (" + rangeFrame + ") AS v";
+            case X_RANGE_KSUM_LAGGED_VARIANT -> "ts, sym, x, ksum(x) OVER (" + laggedRangeFrame + ") AS v";
             default -> throw new IllegalArgumentException("variant=" + variant);
         };
     }
@@ -3273,6 +3555,15 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         return DECIMAL_VARIANT + 1;
     }
 
+    // An arm's own variant set plus one statistical-family variant drawn from pool, so the
+    // arm keeps its run count within one of what it was while every CI run still drives a
+    // bounded-frame stat shape through it.
+    private static int[] withStatDraw(Rnd rnd, int[] variants, int[] pool) {
+        final int[] out = Arrays.copyOf(variants, variants.length + 1);
+        out[variants.length] = pool[rnd.nextInt(pool.length)];
+        return out;
+    }
+
     // Renders one INSERT value tuple for the four var-length passthrough columns
     // (STRING, VARCHAR, BINARY, DOUBLE[]) - each an occasional NULL, else a random
     // value. STRING/VARCHAR carry an empty string on some rows (a real value
@@ -3472,11 +3763,16 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     // removals, with a random restart and seed, and the RANGE-frame runs' sparse departures taking
     // one shape each, from the first one the batch draws.
     private void runDedupFuzzBatch(Rnd rnd) throws Exception {
+        runDedupFuzzBatch(rnd, DEDUP_VARIANTS);
+    }
+
+    // runDedupFuzzBatch over the given variants rather than DEDUP_VARIANTS alone.
+    private void runDedupFuzzBatch(Rnd rnd, int[] variants) throws Exception {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
         final int firstSparseDepartureShape = rnd.nextInt(SPARSE_DEPARTURE_SHAPES);
         assertMemoryLeak(checkpointFaults, () -> {
-            for (int i = 0, rangeFrameRuns = 0; i < DEDUP_VARIANTS.length; i++) {
-                final int variant = DEDUP_VARIANTS[i];
+            for (int i = 0, rangeFrameRuns = 0; i < variants.length; i++) {
+                final int variant = variants[i];
                 final int sparseDepartureShape = isRangeFrameVariant(variant)
                         ? (firstSparseDepartureShape + rangeFrameRuns++) % SPARSE_DEPARTURE_SHAPES
                         : -1;
@@ -3529,6 +3825,24 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                 .$(", headMiss=").$(headMissFrontierTruncateCrashes)
                 .$(", rebuilt=").$(rebuiltFrontierTruncateCrashes)
                 .$(", blocked=").$(blockedFrontierTruncateCrashes).I$();
+    }
+
+    // The view against its recompute, as close as the oracle of its variant demands.
+    private void assertViewMatches(int oracle, String oracleSql) throws Exception {
+        switch (oracle) {
+            case ORACLE_BIT_EXACT ->
+                    assertViewPrintsLikePlain("(lv) ORDER BY 1, 2", "(" + oracleSql + ") ORDER BY 1, 2", "ts");
+            case ORACLE_FLOATING_CEILING ->
+                    assertAllRowsWithinFloatingCeiling("(lv) ORDER BY 1, 2", "(" + oracleSql + ") ORDER BY 1, 2");
+            default -> TestUtils.assertSqlCursors(
+                    engine,
+                    sqlExecutionContext,
+                    "(" + oracleSql + ") ORDER BY 1, 2",
+                    "(lv) ORDER BY 1, 2",
+                    LOG,
+                    true
+            );
+        }
     }
 
     /**
@@ -4423,6 +4737,14 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                 }
             }
         }
+    }
+
+    private void assertReachedLowerRoots() {
+        LOG.info().$("LV fuzz lower roots: kept=").$(lowerRootsKept).$(", resumes=").$(lowerRootResumes)
+                .$(", restarts=").$(lowerRootRestarts).$();
+        Assert.assertTrue("no rebuild kept a checkpoint below its late row", lowerRootsKept > 0);
+        Assert.assertTrue("no repair resumed from a checkpoint a rebuild kept below its late row", lowerRootResumes > 0);
+        Assert.assertTrue("no restart met a checkpoint a rebuild kept below its late row", lowerRootRestarts > 0);
     }
 
     // The frontier-root episodes of a batch: see dropTheFrontierRootsDay.
@@ -6832,6 +7154,25 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         }
     }
 
+    // Whether the table of the run's view holds rows, which a checkpoint root then covers. An
+    // un-flushed lead does not count: no root covers it, and a restart loses it.
+    private boolean hasViewRows() {
+        final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+        try (TableReader reader = engine.getReader(instance.getLiveViewToken())) {
+            return reader.size() > 0;
+        }
+    }
+
+    // Commits the rows to the base and its shadow, unless every one of them met its key on the grid.
+    private void insertOverlappingRows(StringSink values) throws Exception {
+        if (values.length() > 0) {
+            execute("INSERT INTO base VALUES " + values);
+            execute("INSERT INTO base_shadow VALUES " + values);
+            drainWalQueue();
+            values.clear();
+        }
+    }
+
     private void insertCommit(
             StringSink sink,
             int[] order,
@@ -6880,6 +7221,21 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             sink.put(')');
         }
         execute(sink);
+    }
+
+    // Whether the view's oldest checkpoint is the one a rebuild kept below its late row at the timestamp. Such a
+    // checkpoint is the second its timeline allocated.
+    private boolean isLowestRoot(long lowerRootTs) {
+        final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+        return lowerRootTs != Numbers.LONG_NULL
+                && checkpointTimelineIds(instance).getQuick(0) == 1
+                && snapshotCheckpointLadder(instance).getQuick(0) == lowerRootTs;
+    }
+
+    // Whether the run's view is registered and ACTIVE: neither seeding nor gone.
+    private boolean isViewActive() {
+        final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+        return instance != null && instance.getStateReader().getSeedState() == LiveViewState.SEED_STATE_ACTIVE;
     }
 
     // Inserts the full logical dataset into the named table in ts order, in
@@ -7316,6 +7672,15 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             drainJob(job);
         }
         drainWalQueue();
+    }
+
+    // Simulates a restart once the caller has freed its refresh job: rebuilds the registry from
+    // on-disk state and returns the job the run continues on. The caller nulls its job first, so
+    // a throw here leaves its cleanup nothing to close twice.
+    private LiveViewRefreshJob restartViews() {
+        engine.getLiveViewRegistry().clear();
+        engine.buildViewGraphs();
+        return new LiveViewRefreshJob(0, engine, 1);
     }
 
     // Differential fuzz for an anchored window variant. Mirrors runFuzz's
@@ -8954,6 +9319,196 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         }
     }
 
+    // Two writers of one base whose commits overlap in event time, over a view of the variant under the
+    // production rows cadence. Writer A appends and writer B trails it by a drawn lag, so every commit
+    // of both reaches below the newest row of the one before: the first such commit rebuilds the view
+    // and keeps a checkpoint below its late row, and the ones after it resume. Some runs also draw a
+    // late row below every one so far, an un-flushed lead under the late rows, a restart, a fault at
+    // the kept checkpoint's freeze or publication, an allocation that takes its memory back, and the
+    // loss of the base's first day, whose keys no later row has. The view is compared with its
+    // recompute over base_shadow, which keeps that day, after every commit.
+    private void runOverlappingWriters(Rnd rnd, int variant, String key) throws Exception {
+        final long rowsCadence = engine.getConfiguration().getLiveViewCheckpointRows();
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
+        // Fits every view here; only the hook that fills it up breaches it.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 268_435_456);
+        final int frame = 1 + rnd.nextInt(MAX_FRAME);
+        final int symCount = 1 + rnd.nextInt(SYMBOLS.length - 1);
+        final int stepSeconds = new int[]{1, 7, 45}[rnd.nextInt(3)];
+        final int lag = 2 + rnd.nextInt(60);
+        final int commits = 5 + rnd.nextInt(21);
+        final int historyRows = rnd.nextInt(200);
+        final boolean isInMemory = rnd.nextBoolean();
+        final boolean isSeeded = rnd.nextBoolean();
+        final int dropAt = rnd.nextInt(3) == 0 ? rnd.nextInt(commits) : -1;
+        final String projection = projection(variant, frame, key);
+        final String oracleSql = "SELECT " + projection + " FROM base_shadow";
+        final int oracle = oracleOf(variant);
+        LOG.info().$("LV fuzz overlapping writers: variant=").$(variant).$(", key=").$(key).$(", n=").$(frame).$(", symCount=").$(symCount)
+                .$(", stepSeconds=").$(stepSeconds).$(", lag=").$(lag).$(", commits=").$(commits)
+                .$(", historyRows=").$(historyRows).$(", inMem=").$(isInMemory).$(", seeded=").$(isSeeded)
+                .$(", dropAt=").$(dropAt).$();
+
+        execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, i LONG, x DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE TABLE base_shadow (ts TIMESTAMP, sym SYMBOL, i LONG, x DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        // A day of 30 rows under the keys no later row has, then the history of both writers. Timestamps
+        // are whole steps from the second day's start on, so rows of different keys tie often.
+        final long start = MicrosTimestampDriver.floor("2026-01-02T00:00:00.000000Z");
+        final long stepMicros = stepSeconds * 1_000_000L;
+        final LongHashSet usedKeys = new LongHashSet();
+        final StringSink values = new StringSink();
+        for (int k = 0; k < 30; k++) {
+            appendOverlappingRow(rnd, values, start - (31 - k) * stepMicros, symCount + rnd.nextInt(SYMBOLS.length - symCount));
+        }
+        int front = 0;
+        for (; front < historyRows; front++) {
+            appendOverlappingRow(rnd, values, start, stepMicros, front, rnd.nextInt(symCount), usedKeys);
+        }
+        final String createSql = "CREATE LIVE VIEW lv FLUSH EVERY 100ms " + (isInMemory ? "IN MEMORY 60s " : "")
+                + "START FROM BEGINNING AS SELECT " + projection + " FROM base";
+        LiveViewRefreshJob job = null;
+        try {
+            if (!isSeeded) {
+                execute(createSql);
+                drainWalQueue();
+            }
+            insertOverlappingRows(values);
+            if (isSeeded) {
+                execute(createSql);
+            }
+            job = new LiveViewRefreshJob(0, engine, 1);
+            driveSeedToCompletion(job, "lv");
+            driveRefreshToQuiescence(job);
+
+            // The timestamp of the checkpoint the last rebuild kept below its late row, or LONG_NULL.
+            long lowerRootTs = Numbers.LONG_NULL;
+            int lowest = Math.max(0, front - lag);
+            for (int c = 0; c < commits; c++) {
+                final boolean hadLowerRoot = isLowestRoot(lowerRootTs);
+                switch (rnd.nextInt(10)) {
+                    case 0 -> {
+                        job = Misc.free(job);
+                        job = restartViews();
+                        driveRefreshToQuiescence(job);
+                        assertRestoredFromTimeline("lv");
+                        if (hadLowerRoot) {
+                            lowerRootRestarts++;
+                        }
+                    }
+                    case 1 -> hooks(job).setSimulateHeadMissLowerRootFreezeStart(() -> {
+                        throw CairoException.critical(0).put("simulated lower root freeze fault");
+                    });
+                    case 2 -> hooks(job).setSimulateHeadMissLowerRootPublicationStart(() -> {
+                        throw CairoException.critical(0).put("simulated lower root publication fault");
+                    });
+                    case 3 -> hooks(job).setSimulateHeadMissHeadSealStart(() ->
+                            reclaimRefreshMemory(engine.getLiveViewRegistry().getViewInstance("lv").getMemoryTracker()));
+                    default -> {
+                    }
+                }
+
+                final int mark = events.mark();
+                final int rowsA = 1 + rnd.nextInt(20);
+                for (int k = 0; k < rowsA; k++) {
+                    appendOverlappingRow(rnd, values, start, stepMicros, front + k, rnd.nextInt(symCount), usedKeys);
+                }
+                if (rnd.nextBoolean()) {
+                    insertOverlappingRows(values);
+                    if (isInMemory && rnd.nextBoolean()) {
+                        pinnedRefreshCycle(job);
+                    }
+                }
+                final int rowsB = 1 + rnd.nextInt(20);
+                for (int k = 0; k < rowsB; k++) {
+                    appendOverlappingRow(rnd, values, start, stepMicros, Math.max(0, front - lag) + k, rnd.nextInt(symCount), usedKeys);
+                }
+                if (rnd.nextInt(6) == 0) {
+                    lowest = rnd.nextInt(lowest + 1);
+                    appendOverlappingRow(rnd, values, start, stepMicros, lowest, rnd.nextInt(symCount), usedKeys);
+                }
+                insertOverlappingRows(values);
+                if (c == dropAt) {
+                    execute("ALTER TABLE base DROP PARTITION LIST '2026-01-01'");
+                }
+                front += rowsA;
+                driveRefreshToQuiescence(job);
+
+                final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                final LiveViewEventRecorder logged = events.since(mark);
+                final int kept = logged.count(LiveViewEvent.O3_HEAD_MISS_LOWER_ROOT_KEPT);
+                if (kept > 0) {
+                    lowerRootsKept += kept;
+                    lowerRootTs = snapshotCheckpointLadder(instance).getQuick(0);
+                } else if (hadLowerRoot) {
+                    lowerRootResumes += logged.count(LiveViewEvent.O3_RESUME_REPLAY_COMPLETED, ", anchorCheckpointId=1, ");
+                }
+                final LiveViewRefreshStats stats = job.getStatsForTest();
+                Assert.assertTrue(
+                        "more lower roots than rebuilds",
+                        stats.get(LiveViewRefreshStats.HEAD_MISS_LOWER_ROOT_COUNT)
+                                + stats.get(LiveViewRefreshStats.HEAD_MISS_LOWER_ROOT_DROP_COUNT) <= countHeadMissRepairs(job)
+                );
+                assertRepairRootsAmongTheTwoNewest(instance);
+                assertViewMatches(oracle, oracleSql);
+                assertNoRefreshFaults("lv");
+            }
+
+            // The checkpoints on disk, the lower one included, carry the view over a restart.
+            final boolean hasLowerRoot = isLowestRoot(lowerRootTs);
+            job = Misc.free(job);
+            job = restartViews();
+            driveRefreshToQuiescence(job);
+            assertRestoredFromTimeline("lv");
+            if (hasLowerRoot) {
+                lowerRootRestarts++;
+            }
+            for (int k = 0; k < 3; k++) {
+                appendOverlappingRow(rnd, values, start, stepMicros, front - 2 + k, rnd.nextInt(symCount), usedKeys);
+            }
+            insertOverlappingRows(values);
+            driveRefreshToQuiescence(job);
+            assertViewMatches(oracle, oracleSql);
+            assertCatalogueMatchesDisk(engine.getLiveViewRegistry().getViewInstance("lv"));
+            assertNoRefreshFaults("lv");
+        } finally {
+            Misc.free(job);
+            setProperty(PropertyKey.CAIRO_LIVE_VIEW_REFRESH_MEMORY_LIMIT_BYTES, (String) null);
+            setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, rowsCadence);
+        }
+        execute("DROP LIVE VIEW lv");
+        execute("DROP TABLE base");
+        execute("DROP TABLE base_shadow");
+        drainWalQueue();
+    }
+
+    // One run of a statistical-family variant. Restoring the state codecs is what these runs are
+    // for, so every run restarts at least once over a view that holds rows, unless its view stays
+    // empty, and every such restart must restore the checkpoint timeline. On top of the random
+    // restarts runFuzz draws after a commit, it forces one after a commit drawn short of the last,
+    // so in-order and late rows still meet the restored state. A quarter ingest in order, so a
+    // restored state meets only forward rows; the rest ingest out of order, half of them with a
+    // bounded lateness, which keeps a commit's late rows near the frontier so a repair resumes
+    // from a sealed root of the checkpoint ring rather than rebuilding the frame's reach.
+    private void runStatFuzz(Rnd rnd, int variant, String key) throws Exception {
+        final boolean o3 = rnd.nextInt(4) > 0;
+        final int maxLateness = o3 && rnd.nextBoolean() ? 1 + rnd.nextInt(20) : 0;
+        runFuzz(rnd, variant, 120 + rnd.nextInt(160), o3, true, rnd.nextBoolean(), rnd.nextBoolean(),
+                false, false, maxLateness, true, key);
+        final Rnd overlapRnd = overlappingWritersRnd(rnd);
+        for (int i = 0; i < 2; i++) {
+            runOverlappingWriters(overlapRnd, variant, key);
+        }
+    }
+
+    // The variants, each under the next key from a random one on: three variants or more meet every key in each run of a
+    // test, and the seeds pair every variant with every key.
+    private void runStatFuzz(Rnd rnd, int[] variants) throws Exception {
+        final int firstKey = rnd.nextInt(STAT_KEYS.length);
+        for (int i = 0; i < variants.length; i++) {
+            runStatFuzz(rnd, variants[i], STAT_KEYS[(firstKey + i) % STAT_KEYS.length]);
+        }
+    }
+
     private void runFuzz(
             Rnd rnd,
             int variant,
@@ -8990,9 +9545,14 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             boolean inMemReadBack,
             boolean leadReadBack
     ) throws Exception {
-        runFuzz(rnd, variant, rowCount, o3, restart, seed, inMemory, inMemReadBack, leadReadBack, 0);
+        runFuzz(rnd, variant, rowCount, o3, restart, seed, inMemory, inMemReadBack, leadReadBack, 0, false, "sym");
     }
 
+    // isRestartForced restarts an ACTIVE view after a post-CREATE commit, on top of the restarts
+    // drawn at random, and again after each commit that follows until a restart finds rows in the
+    // view's table: an empty view has no checkpoint root to restore. Every restart that found rows
+    // must have restored the view's timeline; see runStatFuzz. The view is compared with its
+    // recompute under the oracle oracleOf names for the variant.
     private void runFuzz(
             Rnd rnd,
             int variant,
@@ -9003,7 +9563,9 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             boolean inMemory,
             boolean inMemReadBack,
             boolean leadReadBack,
-            int maxLateness
+            int maxLateness,
+            boolean isRestartForced,
+            String key
     ) throws Exception {
         // Drive a controllable clock so FLUSH EVERY flush gating is deterministic.
         // Pin "now" a day BEFORE the data start (2026-01-01). A non-seed
@@ -9062,7 +9624,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         } else if (isDecimal) {
             projection = decimalProjection(decimalFunc, n, rescaleTargetScale);
         } else {
-            projection = projection(variant, n);
+            projection = projection(variant, n, key);
         }
         execute("DROP LIVE VIEW IF EXISTS lv");
         execute("DROP TABLE IF EXISTS base");
@@ -9114,7 +9676,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         LOG.info().$("LV fuzz: variant=").$(variant).$(", rows=").$(rowCount)
                 .$(", n=").$(n).$(", symCount=").$(symCount).$(", stepMode=").$(stepMode)
                 .$(", tiePct=").$(tiePct).$(", ties=").$(rows.getTieCount())
-                .$(", o3=").$(o3).$(", restart=").$(restart)
+                .$(", o3=").$(o3).$(", maxLateness=").$(maxLateness).$(", restart=").$(restart)
                 .$(", preCount=").$(preCount).$(", startMode=").$(startMode)
                 .$(", boundary=").$(boundary).$(", inMem=").$(inMem)
                 .$(", inMemReadBack=").$(inMemReadBack).$(", leadReadBack=").$(leadReadBack)
@@ -9123,7 +9685,11 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                 .$(", sql=").$(viewSql).$();
 
         final StringSink sink = new StringSink();
+        final int runMark = events.mark();
         LiveViewRefreshJob job = null;
+        int restarts = 0;
+        // The restarts of a run with isRestartForced that found rows in the view's table.
+        int restoringRestarts = 0;
         try {
             // Pre-CREATE history: earliest segment [0, preCount), inserted in
             // random commit order for O3.
@@ -9152,6 +9718,12 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             if (preCount < rowCount) {
                 final int[] postOrder = segmentOrder(rnd, preCount, rowCount, o3, maxLateness);
                 final int[] cb = commitBounds(rnd, postOrder.length);
+                final int commitCount = cb.length - 1;
+                // The first commit a forced restart may follow: one short of the last when there
+                // are two or more, so later commits still meet the restored state.
+                final int forcedRestartCommit = isRestartForced
+                        ? (commitCount > 1 ? rnd.nextInt(commitCount - 1) : 0)
+                        : Integer.MAX_VALUE;
                 for (int c = 0; c + 1 < cb.length; c++) {
                     insertCommit(sink, postOrder, cb[c], cb[c + 1], tsv, symIdx, iv, xv, xNull, dLit);
                     drainWalQueue();
@@ -9164,39 +9736,64 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                     }
 
                     // Simulate a restart (ACTIVE state only), a resident lead included.
-                    if (restart && rnd.nextInt(3) == 0) {
-                        LiveViewInstance inst = engine.getLiveViewRegistry().getViewInstance("lv");
-                        if (inst != null
-                                && inst.getStateReader().getSeedState() == LiveViewState.SEED_STATE_ACTIVE) {
-                            // In a test that installs CheckpointFaults, a shutdown can cancel a lead drain ahead of
-                            // the restart.
-                            final Rnd shutdownRnd = shutdownMidDrainRnd(rnd);
-                            final boolean isShutDownMidDrain = ff == checkpointFaults
-                                    && shutdownRnd.nextInt(2) == 0
-                                    && shutDownMidDrain(shutdownRnd, job, inst, symCount, tsv[rowCount - 1]);
-                            job = Misc.free(job);
-                            engine.getLiveViewRegistry().clear();
-                            engine.buildViewGraphs();
-                            job = new LiveViewRefreshJob(0, engine, 1);
-                            if (isShutDownMidDrain) {
-                                // The restart restores the newest root the closing window left. One sealed from the
-                                // accumulators the cancelled drain fed would count those rows twice here.
-                                driveRefreshToQuiescence(job);
-                                TestUtils.assertSqlCursors(
-                                        engine,
-                                        sqlExecutionContext,
-                                        "(" + oracleSql + ") ORDER BY 1, 2",
-                                        "(lv) ORDER BY 1, 2",
-                                        LOG,
-                                        true
-                                );
-                            }
+                    final boolean isRandomRestart = restart && rnd.nextInt(3) == 0;
+                    if ((isRandomRestart || (restoringRestarts == 0 && c >= forcedRestartCommit)) && isViewActive()) {
+                        final LiveViewInstance inst = engine.getLiveViewRegistry().getViewInstance("lv");
+                        // In a test that installs CheckpointFaults, a shutdown can cancel a lead drain ahead of
+                        // the restart.
+                        final Rnd shutdownRnd = shutdownMidDrainRnd(rnd);
+                        final boolean isShutDownMidDrain = ff == checkpointFaults
+                                && shutdownRnd.nextInt(2) == 0
+                                && shutDownMidDrain(shutdownRnd, job, inst, symCount, tsv[rowCount - 1]);
+                        if (isRestartForced && hasViewRows()) {
+                            restoringRestarts++;
+                        }
+                        job = Misc.free(job);
+                        job = restartViews();
+                        restarts++;
+                        if (isShutDownMidDrain) {
+                            // The restart restores the newest root the closing window left. One sealed from the
+                            // accumulators the cancelled drain fed would count those rows twice here.
+                            driveRefreshToQuiescence(job);
+                            TestUtils.assertSqlCursors(
+                                    engine,
+                                    sqlExecutionContext,
+                                    "(" + oracleSql + ") ORDER BY 1, 2",
+                                    "(lv) ORDER BY 1, 2",
+                                    LOG,
+                                    true
+                            );
                         }
                     }
                 }
             }
+            if (isRestartForced && restoringRestarts == 0 && isViewActive()) {
+                // No restart found rows in the view's table: the seed took every row, or the view
+                // was empty or held its first rows as an un-flushed lead at each. Flush what the
+                // view holds and restart over it.
+                driveRefreshToQuiescence(job);
+                if (hasViewRows()) {
+                    restoringRestarts++;
+                }
+                job = Misc.free(job);
+                job = restartViews();
+                restarts++;
+            }
+            LOG.info().$("LV fuzz restarts: variant=").$(variant).$(", restarts=").$(restarts)
+                    .$(", restoringRestarts=").$(restoringRestarts).$();
+            if (isRestartForced) {
+                Assert.assertTrue("a run that forces a restart must have restarted", restarts > 0);
+            }
 
             driveRefreshToQuiescence(job);
+            if (isRestartForced) {
+                // A run whose restarts all met an empty view restores nothing, and the check of its
+                // restores below passes with none to expect. Only a view that stayed empty may.
+                Assert.assertTrue(
+                        "a view that ends with rows must have restarted over rows",
+                        restoringRestarts > 0 || !hasViewRows()
+                );
+            }
 
             if (inMemReadBack) {
                 // Top up with one clean forward row above the global max ts so the
@@ -9270,16 +9867,13 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             // The oracle: the live view must equal its own window query recomputed over the
             // base table under the run's START FROM boundary. ORDER BY 1, 2 - (ts, sym), unique
             // even over timestamp ties - gives both sides a total order; genericStringMatch
-            // tolerates SYMBOL-vs-STRING on passthrough.
-            TestUtils.assertSqlCursors(
-                    engine,
-                    sqlExecutionContext,
-                    "(" + oracleSql + ") ORDER BY 1, 2",
-                    "(lv) ORDER BY 1, 2",
-                    LOG,
-                    true
-            );
+            // tolerates SYMBOL-vs-STRING on passthrough. The variant's oracle decides how close
+            // its doubles must come.
+            assertViewMatches(inMemReadBack ? ORACLE_CURSORS : oracleOf(variant), oracleSql);
             assertNoRefreshFaults("lv");
+            if (isRestartForced) {
+                assertEveryRestartRestoredSince(events, runMark, restoringRestarts);
+            }
             assertRepairRootsAmongTheTwoNewest(engine.getLiveViewRegistry().getViewInstance("lv"));
 
             if (inMemReadBack) {
@@ -11786,11 +12380,16 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     // a row cadence drawn once for the batch. With isSparseDepartureDrawn, the RANGE-frame runs
     // end on departNewestRowsOverSparseRoots, taking its shapes in turn from one the batch draws.
     private void runReplaceRangeFuzzVariants(Rnd rnd, boolean isSparseDepartureDrawn) throws Exception {
+        runReplaceRangeFuzzVariants(rnd, FIXED_WIDTH_VARIANTS, isSparseDepartureDrawn);
+    }
+
+    // runReplaceRangeFuzzVariants over the given variants rather than FIXED_WIDTH_VARIANTS alone.
+    private void runReplaceRangeFuzzVariants(Rnd rnd, int[] variants, boolean isSparseDepartureDrawn) throws Exception {
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1 + rnd.nextInt(4));
         final int firstSparseDepartureShape = isSparseDepartureDrawn ? rnd.nextInt(SPARSE_DEPARTURE_SHAPES) : -1;
         assertMemoryLeak(checkpointFaults, () -> {
-            for (int i = 0, rangeFrameRuns = 0; i < FIXED_WIDTH_VARIANTS.length; i++) {
-                final int variant = FIXED_WIDTH_VARIANTS[i];
+            for (int i = 0, rangeFrameRuns = 0; i < variants.length; i++) {
+                final int variant = variants[i];
                 final int sparseDepartureShape = isSparseDepartureDrawn && isRangeFrameVariant(variant)
                         ? (firstSparseDepartureShape + rangeFrameRuns++) % SPARSE_DEPARTURE_SHAPES
                         : -1;

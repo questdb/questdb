@@ -313,9 +313,10 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     private final ApplyWal2TableJob applyJob;
     private final BlockFileWriter blockFileWriter;
     // Sits directly under the window cursor on the two repair replays that
-    // re-version logical roots, so each boundary freezes between two rows rather
-    // than inside one. See BoundaryFreezingCursor for why the replay's own row
-    // loop is one row too late to freeze from.
+    // re-version logical roots, and on the unlocalized rebuild that stages one below
+    // its late rows, so each boundary freezes between two rows rather than inside
+    // one. See BoundaryFreezingCursor for why the replay's own row loop is one row
+    // too late to freeze from.
     private final BoundaryFreezingCursor boundaryFreezingCursor = new BoundaryFreezingCursor();
     // Flyweight record over an in-mem tier buffer row, used by the flush path to
     // feed the compiled copier when materialising the un-flushed lead into the LV
@@ -10351,6 +10352,9 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         // started.
         LiveViewCheckpointRepairSession session = null;
         LiveViewCheckpointTimelineStoreWriter.RepairCapture timelineCapture = null;
+        // The root an unlocalized rebuild stages below its late rows, or null. The closing seal
+        // publishes it and the finally at the bottom closes it on every other path.
+        LiveViewCheckpointTimelineStoreWriter.StagedRoot lowerRoot = null;
         boolean isReplayEntered = false;
         // The executor's prologue runs from here to the replay's own try/finally below,
         // and it starts out holding the view's stored-row merge cursor a keyed route bound
@@ -10376,7 +10380,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             // Everything one localized repair carries across the turns it may take. A
             // repair that never yields uses it as plain scratch and disposes of it on
             // the way out; only a repair that parks leaves it on the instance. The
-            // unlocalized rebuild has none - it stages no roots, keeps no overlay and
+            // unlocalized rebuild has none - it re-versions no roots, keeps no overlay and
             // may not yield.
             //
             // Opened for a spliceable repair as well as a converging one, because the
@@ -10572,9 +10576,14 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             }
             // The logical boundaries this repair re-versions, and the cursor into them:
             // the ones the replay has already frozen. Empty for an unlocalized rebuild,
-            // which freezes none.
+            // which re-versions none.
             final ObjList<LiveViewCheckpointTimelineEntry> repairBoundaries =
                     session != null ? session.getBoundaries() : emptyRepairBoundaries;
+            if (!resuming && !fullRebuild && !localized) {
+                // This rebuild retires the timeline with its commit, so it must leave a root
+                // the next late row can resume from.
+                lowerRoot = stageHeadMissLowerRoot(instance, plan);
+            }
             int capturedBoundaries = resuming ? resumed.getCapturedBoundaries() : 0;
             boolean replayCompleted = false;
             // The range splice this repair published, null until it does (and if it
@@ -10996,6 +11005,22 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                     boundaryFreezingCursor.setFreezeBudget(session.getChainPrice());
                                 }
                                 source = boundaryFreezingCursor;
+                            } else if (lowerRoot != null) {
+                                // Below the anchor dispatch for the same reason. Nothing freezes
+                                // what is left once the scan ends: a replay that never reached
+                                // the cut has no late row above the state it ends on.
+                                boundaryFreezingCursor.of(
+                                        source,
+                                        lowerRoot,
+                                        lowerRoot.getBoundaries(),
+                                        null,
+                                        replayWindowFactory.getWindowFunctions(),
+                                        replayAnchorWindow,
+                                        null,
+                                        0,
+                                        pageFrameFactory.getMetadata().getTimestampIndex()
+                                );
+                                source = boundaryFreezingCursor;
                             }
                             source = compiledPlan.wrapWindowInput(source, executionContext);
                             if (replayAnchorWindow != null) {
@@ -11112,6 +11137,8 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                             // after this one, so it carries this row's position.
                                             boundaryFreezingCursor.setRowPosition(
                                                     durableRowsBelowFloor + appendedRows + repairKeyedReplay.getMergedRows());
+                                        } else if (lowerRoot != null) {
+                                            lowerRoot.stamp(appendedRows, ts);
                                         }
                                     }
                                     if (mayYield && session != null
@@ -12096,6 +12123,12 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                         ? !isFrontierRootKept
                                         : timelineSplice == null || headMaxTs > timelineSplice.getHeadRootMaxTimestamp()
                         );
+                        if (lowerRoot != null) {
+                            if (headSealed && lowerRoot.isStaged()) {
+                                publishHeadMissLowerRoot(instance, windowFactory, anchorWindow, lowerRoot, appendedRows);
+                            }
+                            lowerRoot = closeHeadMissLowerRoot(lowerRoot);
+                        }
                     } else if (isFrontierStateSealOwed) {
                         // The repair emitted nothing, no root a restart could restore sits at the
                         // frontier, and the runtime holds the full-history state there, which the
@@ -12313,7 +12346,10 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     .$(", rowsEmitted=").$(appendedRows).I$();
             return false;
         } finally {
-            if (!isReplayEntered) {
+            if (isReplayEntered) {
+                // Ahead of the replay the root holds nothing to give back.
+                closeHeadMissLowerRoot(lowerRoot);
+            } else {
                 // The replay never started, so its cleanup and park handoff never ran. Release
                 // prologue resources best effort, preserve the first failure and always return the
                 // session. Clear the merge's cursor reference before freeing that cursor. A resumed
@@ -12338,6 +12374,116 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                 }
             }
         }
+    }
+
+    /**
+     * Decides whether an unlocalized head-miss rebuild stages a root below its late rows, and
+     * opens it. Every late commit that finds no root below it rebuilds the view from its
+     * boundary, and the rebuild retires the whole timeline, so with the head alone in its place
+     * a writer whose commits overlap would rebuild the whole history at every commit. The root
+     * stands right below the lowest timestamp a resume must replay from, which is as close as a
+     * later overlapping row can need it.
+     * <p>
+     * The rebuild runs without one when no head could seal above it, and while the view retries
+     * a failed refresh: the retry then holds nothing the failed attempt could have failed on.
+     *
+     * @return the root to freeze at the cut, or null when this rebuild keeps its head alone
+     */
+    private @Nullable LiveViewCheckpointTimelineStoreWriter.StagedRoot stageHeadMissLowerRoot(
+            LiveViewInstance instance,
+            LiveViewCheckpointRepairPlan plan
+    ) {
+        // o3Replay, which every rebuild for a late row comes through, repairs no other view.
+        assert instance.isSnapshotCapability() : "a rebuild for a late row needs a checkpoint capable view";
+        // Read once, ahead of the replay: the rebuild's own commit retries a kept retire.
+        if (instance.isCheckpointTimelineRetirePending()
+                || instance.isSealOnCooldown(engine.getConfiguration().getMicrosecondClock().getTicks())
+                || instance.getFlushRetryStartUs() != Numbers.LONG_NULL) {
+            return null;
+        }
+        final long retireLowTs = plan.getRetireLowTs();
+        return checkpointTimelineStoreWriterFor(instance).stageRoot(
+                instance.getDefinition().getViewName(),
+                hooks,
+                instance.getMemoryTracker(),
+                retireLowTs != Numbers.LONG_NULL ? retireLowTs : plan.getCorrectionTs()
+        );
+    }
+
+    /**
+     * Publishes the root a rebuild staged below its late rows under the head it just sealed. The
+     * head stays what it was - its identity, the cadence, the batch minimum and the repair roots
+     * are the seal's. A failure drops the staged root and nothing else: the view is as correct
+     * with its head alone.
+     *
+     * @param appendedRows the rows the rebuild emitted, which end at the view's newest row, so
+     *                     the ones above the staged root tell how many view rows sit below it
+     */
+    private void publishHeadMissLowerRoot(
+            LiveViewInstance instance,
+            WindowRecordCursorFactory windowFactory,
+            @Nullable LiveViewWindow anchorWindow,
+            LiveViewCheckpointTimelineStoreWriter.StagedRoot lowerRoot,
+            long appendedRows
+    ) {
+        try {
+            hooks.beforeHeadMissLowerRootPublication();
+            path.of(engine.getConfiguration().getDbRoot())
+                    .concat(instance.getLiveViewToken())
+                    .concat(LiveViewCheckpointLayout.CHECKPOINT_DIR_NAME);
+            final long lvRowPosition = instance.getLvRowsTotal() - (appendedRows - lowerRoot.getRowCount());
+            final LiveViewCheckpointTimelineStoreWriter.WatermarkResult result;
+            // Serialised against a role switch, as the seal's append is.
+            final Lock roleLock = engine.getRoleSwitchReadLock();
+            roleLock.lock();
+            try {
+                result = checkpointTimelineStoreWriterFor(instance).insertBelowHead(
+                        path,
+                        instance.getLiveViewToken().getTableId(),
+                        0,
+                        instance.getLifecycleIdentity(),
+                        instance.getHeadCheckpointMaxTs(),
+                        instance.getHeadCheckpointRootId(),
+                        lvRowPosition,
+                        windowFactory.getWindowFunctions(),
+                        anchorWindow,
+                        lowerRoot
+                );
+            } finally {
+                roleLock.unlock();
+            }
+            if (result == null) {
+                return;
+            }
+            instance.recordCheckpointTimelineWalPurgeFloor(result.getWalPurgeFloor());
+            instance.recordCheckpointTimelineStats(result.getStats());
+            stats.inc(HEAD_MISS_LOWER_ROOT_COUNT);
+            final TimestampDriver driver = ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType());
+            LiveViewEvent.O3_HEAD_MISS_LOWER_ROOT_KEPT.info(LOG).$("live view O3 head miss kept a root below its late rows [view=")
+                    .$safe(instance.getDefinition().getViewName())
+                    .$(", timestamp=").$ts(driver, lowerRoot.getMaxTimestamp())
+                    .$(", rowPosition=").$(lvRowPosition).I$();
+        } catch (Throwable t) {
+            lowerRoot.drop(t);
+        }
+    }
+
+    /**
+     * Releases what a rebuild staged below its late rows, published or not, and counts a root
+     * the rebuild lost.
+     *
+     * @return null, for the caller's reference
+     */
+    private @Nullable LiveViewCheckpointTimelineStoreWriter.StagedRoot closeHeadMissLowerRoot(
+            @Nullable LiveViewCheckpointTimelineStoreWriter.StagedRoot lowerRoot
+    ) {
+        if (lowerRoot != null) {
+            lowerRoot.close();
+            if (lowerRoot.isDropped()) {
+                stats.inc(HEAD_MISS_LOWER_ROOT_DROP_COUNT);
+            }
+        }
+        return null;
     }
 
     /**

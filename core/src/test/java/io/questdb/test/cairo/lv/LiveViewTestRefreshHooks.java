@@ -52,6 +52,8 @@ public final class LiveViewTestRefreshHooks implements LiveViewRefreshHooks {
     private final ObjList<FrontierStateDerivation> frontierStateDerivations = new ObjList<>();
     private Runnable headMissFrontierStateFoldStart;
     private Runnable headMissHeadSealStart;
+    private Runnable headMissLowerRootFreezeStart;
+    private Runnable headMissLowerRootPublicationStart;
     private boolean isColdKeyedTimelineFaultArmed;
     private boolean isForwardCommitDedupCollapsed;
     private boolean isKeyedTransplantFaultArmed;
@@ -147,6 +149,24 @@ public final class LiveViewTestRefreshHooks implements LiveViewRefreshHooks {
         final Runnable action = headMissHeadSealStart;
         if (action != null) {
             headMissHeadSealStart = null;
+            action.run();
+        }
+    }
+
+    @Override
+    public void beforeHeadMissLowerRootFreeze() {
+        final Runnable action = headMissLowerRootFreezeStart;
+        if (action != null) {
+            headMissLowerRootFreezeStart = null;
+            action.run();
+        }
+    }
+
+    @Override
+    public void beforeHeadMissLowerRootPublication() {
+        final Runnable action = headMissLowerRootPublicationStart;
+        if (action != null) {
+            headMissLowerRootPublicationStart = null;
             action.run();
         }
     }
@@ -518,6 +538,26 @@ public final class LiveViewTestRefreshHooks implements LiveViewRefreshHooks {
      */
     public void setSimulateHeadMissHeadSealStart(Runnable action) {
         headMissHeadSealStart = action;
+    }
+
+    /**
+     * One-shot. The action runs on the refresh worker with the refresh latch held, inside the
+     * replay of a head-miss rebuild that has folded every row below its late row, right before
+     * it freezes the root it keeps there. A throw drops that root and the replay goes on. It must
+     * not reach DROP LIVE VIEW or a checkpoint freeze, which wait for that latch.
+     */
+    public void setSimulateHeadMissLowerRootFreezeStart(Runnable action) {
+        headMissLowerRootFreezeStart = action;
+    }
+
+    /**
+     * One-shot. The action runs on the refresh worker with the refresh latch held, once a
+     * head-miss rebuild has sealed its head and before it publishes the root below its late row.
+     * A throw drops that root and leaves the sealed head. It must not reach DROP LIVE VIEW or a
+     * checkpoint freeze, which wait for that latch.
+     */
+    public void setSimulateHeadMissLowerRootPublicationStart(Runnable action) {
+        headMissLowerRootPublicationStart = action;
     }
 
     /**

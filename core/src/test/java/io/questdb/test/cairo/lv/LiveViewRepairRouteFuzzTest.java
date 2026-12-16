@@ -34,6 +34,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointLayout;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairMarker;
 import io.questdb.cairo.lv.LiveViewCheckpointRepairRoute;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineStoreWriter;
+import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInMemoryTier;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
@@ -52,6 +53,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
@@ -169,6 +171,13 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
     // newest row ahead of its keyed late row; every other one after it does too. The keyed arm runs
     // one episode a run, so runOne draws this run's variant from those the keyed routes serve.
     private static final int KEYED_OWED_ROOT_FIRST_DEPARTURE_EPISODE = 3;
+    // What the second pass of a run of lowerRootRun is steered to, by the run's number: a failed publication of the next
+    // checkpoint, a localized repair below the one there is, a resume of one key from it, and a resume of every key.
+    private static final int LOWER_ROOT_FAULT = 0;
+    private static final int LOWER_ROOT_KEYED_RESUME = 2;
+    private static final int LOWER_ROOT_LOCALIZED_REPAIR = 1;
+    private static final int LOWER_ROOT_STEERS = 4;
+    private static final int LOWER_ROOT_WHOLE_RESUME = 3;
     // How a pass decides whether to hold its flush off.
     private static final int PIN_NO = 0;
     private static final int PIN_RANDOM = -1;
@@ -179,6 +188,7 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
     private static final int STEER_FAULTS = 5;
     private static final int STEER_KEYED_OPEN_SEGMENT = 1;
     private static final int STEER_LEAD = 4;
+    private static final int STEER_LOWER_ROOT = 6;
     private static final int STEER_MIXED = 0;
     private static final int STEER_SPARSE_FALLBACK = 2;
     private static final String[] SYMBOLS = {"AA", "BB", "CC", "DD", "EE", "FF", "GG", "HH"};
@@ -242,6 +252,21 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
     private int secondKeyedRepairCommitFaultEpisodes;
     private int secondKeyedRepairCommitFaults;
     private int secondKeyedRepairCommitStops;
+    // What the runs of lowerRootRun did with a checkpoint a rebuild kept below its late row: resumes of
+    // one key and of every key from it, localized repairs that left it in place, and restarts over it.
+    private int lowerRootKeyedResumes;
+    private int lowerRootLocalizedRepairs;
+    private int lowerRootRestarts;
+    private int lowerRootWholeResumes;
+    // Commits of those runs with a row below the view's START FROM: beside rows above it, and alone.
+    private int lowerRootCommitsAcrossStart;
+    private int lowerRootCommitsBelowStart;
+    // Restarts of those runs right after a publication of such a checkpoint failed.
+    private int lowerRootFaultRestarts;
+    // The checkpoints those rebuilds kept in a view whose base held a row below its START FROM, and in a view whose SELECT
+    // list has the timestamp second.
+    private int lowerRootsAboveOlderRows;
+    private int lowerRootsWithTimestampSecond;
     // The highest timestamp inserted into the base so far this run.
     private long maxInsertedTs;
     // The keyed prices and keyed closed-segment repairs of sparsePublicationEpisode's steps this
@@ -410,6 +435,15 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
         // stays committed but unapplied, and tie rows behind late rows within one flush
         // interval. Reads through the tier are checked at those points.
         runBatch(STEER_LEAD);
+    }
+
+    @Test
+    public void testLowerRoot() throws Exception {
+        // Rebuilds over an un-flushed lead, whose checkpoint below the late row every later route meets: whole and
+        // keyed resumes above it, localized repairs below it, restarts over it, and faults at its freeze and at every stage
+        // of its publication. Views start from the beginning or above a base row, and have the timestamp first or second.
+        // The cadence is the production one, so no cadence checkpoint steps in between.
+        runBatch(STEER_LOWER_ROOT);
     }
 
     @Test
@@ -588,9 +622,17 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
             case STEER_SPARSE_FALLBACK -> "sparse fallback";
             case STEER_ANCHORS -> "anchors";
             case STEER_LEAD -> "lead resident";
+            case STEER_LOWER_ROOT -> "lower root";
             case STEER_FAULTS -> "faults";
             default -> throw new IllegalArgumentException("steer=" + steer);
         };
+    }
+
+    // A projection of viewProjection() or oracleProjection() with the timestamp second.
+    private static String timestampSecond(String projection) {
+        final String head = "ts, sym, ";
+        Assert.assertTrue(projection, projection.startsWith(head));
+        return "sym, ts, " + projection.substring(head.length());
     }
 
     private static String viewProjection(int variant) {
@@ -737,6 +779,28 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
                 Assert.assertTrue("no read through the tier ran over an unapplied view WAL block", tierReadTableOnlyChecks > 0);
                 Assert.assertTrue("no WINDOW JOIN from the view ran", windowJoinChecks > 0);
             }
+            case STEER_LOWER_ROOT -> {
+                LOG.info().$("LV route fuzz lower roots [wholeResumes=").$(lowerRootWholeResumes)
+                        .$(", keyedResumes=").$(lowerRootKeyedResumes)
+                        .$(", localizedRepairs=").$(lowerRootLocalizedRepairs)
+                        .$(", restarts=").$(lowerRootRestarts)
+                        .$(", aboveOlderRows=").$(lowerRootsAboveOlderRows)
+                        .$(", timestampSecond=").$(lowerRootsWithTimestampSecond)
+                        .$(", faultRestarts=").$(lowerRootFaultRestarts)
+                        .$(", commitsAcrossStart=").$(lowerRootCommitsAcrossStart)
+                        .$(", commitsBelowStart=").$(lowerRootCommitsBelowStart).I$();
+                coverage.assertReachedStat(LiveViewRefreshStats.HEAD_MISS_LOWER_ROOT_COUNT);
+                coverage.assertReachedStat(LiveViewRefreshStats.HEAD_MISS_LOWER_ROOT_DROP_COUNT);
+                Assert.assertTrue("no repair of every key resumed from a lower root", lowerRootWholeResumes > 0);
+                Assert.assertTrue("no repair of one key resumed from a lower root", lowerRootKeyedResumes > 0);
+                Assert.assertTrue("no localized repair ran beside a lower root", lowerRootLocalizedRepairs > 0);
+                Assert.assertTrue("no restart met a lower root", lowerRootRestarts > 0);
+                Assert.assertTrue("no view whose base held a row below its START FROM kept a lower root", lowerRootsAboveOlderRows > 0);
+                Assert.assertTrue("no view with the timestamp second kept a lower root", lowerRootsWithTimestampSecond > 0);
+                Assert.assertTrue("no restart followed a failed publication of a lower root", lowerRootFaultRestarts > 0);
+                Assert.assertTrue("no commit had rows on both sides of START FROM", lowerRootCommitsAcrossStart > 0);
+                Assert.assertTrue("no commit lay below START FROM", lowerRootCommitsBelowStart > 0);
+            }
             case STEER_FAULTS -> {
                 coverage.assertReached(LiveViewCheckpointRepairRoute.ROUTE_RANGE_REBUILD);
                 coverage.assertReachedStat(LiveViewRefreshStats.OPEN_SEGMENT_KEYED_PRICED_COUNT);
@@ -746,6 +810,16 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
             }
             default -> throw new IllegalArgumentException("steer=" + steer);
         }
+    }
+
+    // A rebuild keeps one lower root at most, and no other repair keeps or drops any.
+    private void assertLowerRootsWithinRebuilds() {
+        final LiveViewRefreshStats stats = job.getStatsForTest();
+        Assert.assertTrue(
+                "more lower roots than rebuilds",
+                stats.get(LiveViewRefreshStats.HEAD_MISS_LOWER_ROOT_COUNT)
+                        + stats.get(LiveViewRefreshStats.HEAD_MISS_LOWER_ROOT_DROP_COUNT) <= countHeadMissRepairs(job)
+        );
     }
 
     // Some repair checked a timestamp group wider than one row: the ties reached a repair.
@@ -927,6 +1001,7 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
         if (isPinned || pick >= 0) {
             checkReads(rnd, shape, false);
         }
+        assertLowerRootsWithinRebuilds();
 
         final LiveViewInstance instance = viewInstance();
         final boolean isParked = instance.getSuspendedRepair() != null
@@ -2153,6 +2228,12 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
                 + stats.getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_KEYED_RESUME_FROM_ANCHOR);
     }
 
+    private static long localizedRepairCount(LiveViewRefreshStats stats) {
+        return stats.getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_SEGMENT_REBUILD)
+                + stats.getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_KEYED_CLOSED_SEGMENT)
+                + stats.getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_KEYED_COLD_OPEN_SEGMENT);
+    }
+
     // count rows on the synthetic key at fromTs and the microseconds above it, in one commit,
     // applied and refreshed.
     private void commitSyntheticRows(long fromTs, int count) throws SqlException {
@@ -2327,6 +2408,348 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
         pass(rnd, shape, -1, PIN_NO, false);
     }
 
+    // Adds one row at a step of lowerRootRun's grid, under the first key from a drawn one on that has none there.
+    private void addLowerRootRow(Rnd rnd, LongHashSet usedKeys, long gridStart, long stepMicros, int step, int symCount) {
+        final int first = rnd.nextInt(symCount);
+        for (int k = 0; k < symCount; k++) {
+            final int sym = (first + k) % symCount;
+            if (usedKeys.add((long) step * SYMBOLS.length + sym)) {
+                syntheticSink.put(syntheticSink.length() > 0 ? ", (" : "(").put(gridStart + step * stepMicros).put("::timestamp, '")
+                        .put(SYMBOLS[sym]).put("', ").put(rnd.nextInt(1_000)).put(", ").put(rnd.nextInt(1_000) / 8.0).put(')');
+                return;
+            }
+        }
+    }
+
+    // Commits the gathered rows to the base and to base_shadow, the oracle's copy, which loses no partition.
+    private void insertLowerRootRows() throws Exception {
+        if (syntheticSink.length() > 0) {
+            execute("INSERT INTO base (ts, sym, i, x) VALUES " + syntheticSink);
+            execute("INSERT INTO base_shadow VALUES " + syntheticSink);
+            drainWalQueue();
+            syntheticSink.clear();
+        }
+    }
+
+    // The count of what the second pass of a run of lowerRootRun is steered to.
+    private int lowerRootSteeredCount(int steered) {
+        return switch (steered) {
+            case LOWER_ROOT_FAULT -> lowerRootFaultRestarts;
+            case LOWER_ROOT_LOCALIZED_REPAIR -> lowerRootLocalizedRepairs;
+            case LOWER_ROOT_KEYED_RESUME -> lowerRootKeyedResumes;
+            case LOWER_ROOT_WHOLE_RESUME -> lowerRootWholeResumes;
+            default -> throw new IllegalArgumentException("steered=" + steered);
+        };
+    }
+
+    // The timestamp of the view's lowest checkpoint, whose position must count the view's rows at or below it.
+    private long lowestRootTs() throws Exception {
+        final LongList ladder = snapshotCheckpointLadder(viewInstance());
+        final long ts = ladder.getQuick(0);
+        Assert.assertEquals("view rows at or below the lower root", queryLong("SELECT count() FROM lv WHERE ts <= " + ts), ladder.getQuick(1));
+        return ts;
+    }
+
+    /**
+     * The step of the checkpoint a rebuild kept below its late row at {@code lowerRootTs}, or -1 when the view has none
+     * any more. Such a checkpoint is the second its timeline allocated and the lowest of it.
+     */
+    private int lowerRootStep(long lowerRootTs, long gridStart, long stepMicros) {
+        final LiveViewInstance instance = viewInstance();
+        return lowerRootTs != Numbers.LONG_NULL
+                && checkpointTimelineIds(instance).getQuick(0) == 1
+                && snapshotCheckpointLadder(instance).getQuick(0) == lowerRootTs
+                ? (int) ((lowerRootTs - gridStart) / stepMicros)
+                : -1;
+    }
+
+    /**
+     * One run of {@link #testLowerRoot}, on a grid of timestamps under a drawn anchor and variant, over an unseeded
+     * view. Its first two commits overlap, the first of them an un-flushed lead, so the second rebuilds the view and
+     * keeps a checkpoint below its late row. Each pass after them draws a pair of overlapping commits, a late row with
+     * the removal of a column or of a partition of other keys applied ahead of it, a late row above or below that
+     * checkpoint, a restart, or a fault at the freeze or the publication of the next one, which a restart may follow. A
+     * publication that fails after its superblock leaves its checkpoint to the passes after that restart. Every other run
+     * forces the keyed replay of the open segment. Two runs of three have a START FROM above a row of the base, and one
+     * pass of each commits another row below it, alone or with rows above it. Runs 4 to 7 select the timestamp second.
+     * The view is compared with its recompute after every pass, and the position of each checkpoint kept with the view's
+     * rows.
+     * <p>
+     * The second pass is steered instead, to one of the LOWER_ROOT_* outcomes by the run's number, and asserts that it got
+     * there: left to the draw, about one batch in a thousand missed an outcome {@link #assertCoverage} requires. What the
+     * outcome depends on is therefore not drawn freely in such a run:
+     * <ul>
+     *     <li>The keyed routes serve the grouped variants only, so rank() and dense_rank() get the runs that resume every
+     *     key. The runs with the failed publication draw them too, at any step length, as their rebuild reads every key
+     *     of any variant. The keyed routes also need a segment with a start, which the 1970 data of DAILY_EPOCH lies
+     *     below.</li>
+     *     <li>A resume from the checkpoint beats the rebuild of the late row's segment when that segment starts at or below
+     *     the checkpoint. The first two passes reach step 118 at most, 59 minutes at 30 seconds a step, and no anchor
+     *     starts a segment within the first hour after its data starts.</li>
+     *     <li>The late row goes to a step that holds one row, below the newest row and above the view's first, so that it
+     *     is added, is late, and leaves a row below it.</li>
+     * </ul>
+     */
+    private void lowerRootRun(Rnd rnd, int run) throws Exception {
+        isOpenSegmentKeyedReplayForced = run % 2 == 0;
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_SCAN_INDEX_OPEN_ROWS, 1);
+        final int steered = run % LOWER_ROOT_STEERS;
+        final int variant = switch (steered) {
+            case LOWER_ROOT_FAULT -> rnd.nextInt(VARIANT_COUNT);
+            case LOWER_ROOT_WHOLE_RESUME -> GROUPED_VARIANT_COUNT + rnd.nextInt(VARIANT_COUNT - GROUPED_VARIANT_COUNT);
+            default -> rnd.nextInt(GROUPED_VARIANT_COUNT);
+        };
+        final boolean hasStart = run % 3 != 0;
+        final boolean isStartNow = run % 3 == 1;
+        // It changes every LOWER_ROOT_STEERS runs, so that each outcome the second pass is steered to meets both.
+        final boolean isTimestampFirst = run / LOWER_ROOT_STEERS % 2 == 0;
+        // DAILY_EPOCH, the last mode, has data of 1970, which leaves no room for a row below a START FROM.
+        final boolean isEpochDrawn = !hasStart && steered != LOWER_ROOT_LOCALIZED_REPAIR && steered != LOWER_ROOT_KEYED_RESUME;
+        final LiveViewFuzzAnchor anchor = LiveViewFuzzAnchor.draw(rnd, rnd.nextInt(isEpochDrawn ? LiveViewFuzzAnchor.MODE_COUNT : LiveViewFuzzAnchor.DAILY_EPOCH));
+        final long gridStart = anchor.dataStartMicros;
+        final long startMicros = isStartNow ? anchor.clockMicros : gridStart;
+        final String startFrom = !hasStart ? "BEGINNING" : isStartNow ? "NOW" : "'" + Micros.toUSecString(startMicros) + "'";
+        final boolean isResumeSteered = steered == LOWER_ROOT_KEYED_RESUME || steered == LOWER_ROOT_WHOLE_RESUME;
+        final long stepMicros = new long[]{1, 30, 300}[rnd.nextInt(isResumeSteered ? 2 : 3)] * SECOND_MICROS;
+        final int symCount = 2 + rnd.nextInt(SYMBOLS.length - 1);
+        // The commit below START FROM takes a pass, and leaves the next one no checkpoint to meet.
+        final int passes = 8 + rnd.nextInt(12) + (hasStart ? 2 : 0);
+        // Neither of the first two passes nor the last.
+        final int belowStartPass = hasStart ? 2 + rnd.nextInt(passes - 3) : -1;
+        final boolean isInMemory = rnd.nextBoolean();
+        final String viewColumns = viewProjection(variant);
+        final String oracleColumns = oracleProjection(variant, anchor.oraclePartition());
+        final String oracleSql = "SELECT " + (isTimestampFirst ? oracleColumns : timestampSecond(oracleColumns))
+                + " FROM " + anchor.oracleFrom("base_shadow", hasStart ? " WHERE ts >= '" + Micros.toUSecString(startMicros) + "'" : "");
+        final String orderBy = orderByAll(variant);
+        LOG.info().$("LV route fuzz: arm=lower root, run=").$(run).$(", variant=").$(variant).$(", anchor=").$(anchor.clause)
+                .$(", startFrom=").$(startFrom).$(", timestampFirst=").$(isTimestampFirst)
+                .$(", stepMicros=").$(stepMicros).$(", symCount=").$(symCount).$(", passes=").$(passes)
+                .$(", belowStartPass=").$(belowStartPass).$(", inMemory=").$(isInMemory).I$();
+
+        runKeys.clear();
+        for (int s = 0; s < symCount; s++) {
+            runKeys.add(SYMBOLS[s]);
+        }
+        runKeys.add(SYNTHETIC_KEY);
+        syntheticSink.clear();
+        setCurrentMicros(anchor.clockMicros);
+        ledger.clear();
+        final String columns = ", i LONG, x DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL";
+        execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL INDEX" + columns);
+        execute("CREATE TABLE base_shadow (ts TIMESTAMP, sym SYMBOL" + columns);
+        execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms " + (isInMemory ? "IN MEMORY 1h " : "") + "START FROM " + startFrom + " AS SELECT "
+                + (isTimestampFirst ? viewColumns : timestampSecond(viewColumns)) + " FROM base WINDOW w AS (PARTITION BY sym ORDER BY ts " + anchor.clause + ")");
+        drainWalQueue();
+
+        final LongHashSet usedKeys = new LongHashSet();
+        // A row of its own key two days below the grid, in a partition a pass may drop. 1970 data has no room for it. It is
+        // below either START FROM.
+        boolean hasDoomedPartition = gridStart >= 3 * DAY_MICROS;
+        if (hasDoomedPartition) {
+            syntheticSink.put('(').put(gridStart - 2 * DAY_MICROS).put("::timestamp, '").put(SYNTHETIC_KEY).put("', 1, 1.0)");
+        }
+        int front = 10 + rnd.nextInt(100);
+        for (int step = 0; step < front; step++) {
+            addLowerRootRow(rnd, usedKeys, gridStart, stepMicros, step, symCount);
+        }
+        long lowerRootTs = Numbers.LONG_NULL;
+        // Where the publication fails that the second pass of a LOWER_ROOT_FAULT run is steered to.
+        final int steeredStage = LiveViewCheckpointTimelineStoreWriter.TEST_FAIL_AFTER_DATA_PUBLISH + run / LOWER_ROOT_STEERS % 3;
+        try (LiveViewEventRecorder events = new LiveViewEventRecorder()) {
+            events.start();
+            job = newJob();
+            for (int p = 0; p < passes; p++) {
+                final int lowerStep = p == 0 ? -1 : lowerRootStep(lowerRootTs, gridStart, stepMicros);
+                final boolean isSteered = p == 1;
+                final int steeredCount = lowerRootSteeredCount(steered);
+                // The cost model may price a read of a small open segment whole below one by key, and only the second counts.
+                hooks(job).setForceOpenSegmentKeyedReplay(isOpenSegmentKeyedReplayForced || isSteered && steered == LOWER_ROOT_LOCALIZED_REPAIR);
+                final int pick;
+                if (p == belowStartPass) {
+                    pick = 12;
+                } else if (lowerStep == -1) {
+                    pick = 0;
+                } else if (isSteered) {
+                    pick = switch (steered) {
+                        // Each such run fails at a stage of its own, and restarts.
+                        case LOWER_ROOT_FAULT -> 11;
+                        case LOWER_ROOT_LOCALIZED_REPAIR -> 8;
+                        default -> 6;
+                    };
+                } else if (p == 2 && steered == LOWER_ROOT_WHOLE_RESUME) {
+                    // The resume before it left the checkpoint in place. Run 3 has no commit below START FROM to take this pass.
+                    pick = 9;
+                } else {
+                    pick = rnd.nextInt(12);
+                }
+                if (run == LOWER_ROOT_WHOLE_RESUME && p == 2) {
+                    // So every batch restarts over a checkpoint, whatever its other passes draw.
+                    Assert.assertNotEquals("the resume in the second pass of run " + run + " dropped the checkpoint", -1, lowerStep);
+                    Assert.assertEquals("the third pass of run " + run + " must restart", 9, pick);
+                }
+                if (pick == 10 || pick == 11) {
+                    final String message = pick == 10 ? "injected lower root freeze fault" : "injected lower root publication fault";
+                    final Runnable fault = () -> {
+                        throw CairoException.critical(0).put(message);
+                    };
+                    if (pick == 10) {
+                        hooks(job).setSimulateHeadMissLowerRootFreezeStart(fault);
+                    } else {
+                        // Before any file, which is 0, or after the data, the metadata or the superblock.
+                        final int stage = isSteered
+                                ? steeredStage
+                                : rnd.nextInt(LiveViewCheckpointTimelineStoreWriter.TEST_FAIL_AFTER_SUPERBLOCK_PUBLISH + 1);
+                        hooks(job).setSimulateHeadMissLowerRootPublicationStart(stage == 0 ? fault : () -> job.setCheckpointTimelineTestFailureStage(stage));
+                    }
+                }
+                final int mark = events.mark();
+                final LiveViewRefreshStats stats = job.getStatsForTest();
+                final long keyedResumes = stats.getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_KEYED_RESUME_FROM_ANCHOR);
+                final long localizedRepairs = localizedRepairCount(stats);
+                final long drops = stats.get(LiveViewRefreshStats.HEAD_MISS_LOWER_ROOT_DROP_COUNT);
+                switch (pick) {
+                    case 4 -> {
+                        // The view reads neither change. Both invalidate its compiled base query once.
+                        execute("ALTER TABLE base ADD COLUMN extra INT");
+                        drainWalQueue();
+                        driveRefreshToQuiescence(job);
+                        addLowerRootRow(rnd, usedKeys, gridStart, stepMicros, rnd.nextInt(front), symCount);
+                        insertLowerRootRows();
+                        execute("ALTER TABLE base DROP COLUMN extra");
+                        ledger.driftCredits += 2;
+                    }
+                    case 5 -> {
+                        addLowerRootRow(rnd, usedKeys, gridStart, stepMicros, rnd.nextInt(front), symCount);
+                        insertLowerRootRows();
+                        if (hasDoomedPartition) {
+                            hasDoomedPartition = false;
+                            execute("ALTER TABLE base DROP PARTITION WHERE ts < '" + Micros.toUSecString(gridStart - DAY_MICROS) + "'");
+                        }
+                    }
+                    case 6, 7 -> {
+                        // The step above the checkpoint holds the late row of the first pass as well.
+                        final int step = isSteered
+                                ? lowerStep + 2 + rnd.nextInt(front - lowerStep - 3)
+                                : lowerStep + 1 + rnd.nextInt(Math.max(1, front - lowerStep - 1));
+                        addLowerRootRow(rnd, usedKeys, gridStart, stepMicros, step, symCount);
+                    }
+                    case 8 -> addLowerRootRow(rnd, usedKeys, gridStart, stepMicros, isSteered ? 1 + rnd.nextInt(lowerStep) : rnd.nextInt(lowerStep + 1), symCount);
+                    case 9 -> {
+                        restart();
+                        lowerRootRestarts++;
+                    }
+                    case 12 -> {
+                        // The view takes no row below its START FROM.
+                        syntheticSink.put('(').put(startMicros - 1 - rnd.nextLong(DAY_MICROS)).put("::timestamp, '")
+                                .put(SYMBOLS[rnd.nextInt(symCount)]).put("', ").put(rnd.nextInt(1_000)).put(", ").put(rnd.nextInt(1_000) / 8.0).put(')');
+                        if (run / 3 % 2 == 0) {
+                            addLowerRootRow(rnd, usedKeys, gridStart, stepMicros, rnd.nextInt(front), symCount);
+                            addLowerRootRow(rnd, usedKeys, gridStart, stepMicros, front++, symCount);
+                            lowerRootCommitsAcrossStart++;
+                        } else {
+                            lowerRootCommitsBelowStart++;
+                        }
+                    }
+                    default -> {
+                        // A pair of overlapping commits. Under a fault its late row lies below the checkpoint there is.
+                        final int leadRows = 2 + rnd.nextInt(8);
+                        for (int k = 0; k < leadRows; k++) {
+                            addLowerRootRow(rnd, usedKeys, gridStart, stepMicros, front + k, symCount);
+                        }
+                        insertLowerRootRows();
+                        setCurrentMicros(currentMicros + CLOCK_ADVANCE_MICROS);
+                        viewInstance().setLastFlushTimeUs(currentMicros);
+                        drainJob(job);
+                        drainWalQueue();
+                        front += leadRows;
+                        final int step;
+                        if (pick >= 10) {
+                            step = isSteered ? 1 + rnd.nextInt(lowerStep) : rnd.nextInt(lowerStep + 1);
+                        } else {
+                            // Step 2 at the lowest: the checkpoint below it then stands above the view's first row.
+                            step = front - 2 - rnd.nextInt(Math.min(20, front - 3));
+                        }
+                        addLowerRootRow(rnd, usedKeys, gridStart, stepMicros, step, symCount);
+                        addLowerRootRow(rnd, usedKeys, gridStart, stepMicros, front++, symCount);
+                    }
+                }
+                insertLowerRootRows();
+                drainWalQueue();
+                driveRefreshToQuiescence(job);
+
+                final LiveViewEventRecorder logged = events.since(mark);
+                final boolean isRestarted = pick == 9;
+                final int kept = logged.count(LiveViewEvent.O3_HEAD_MISS_LOWER_ROOT_KEPT);
+                if (kept > 0) {
+                    lowerRootTs = lowestRootTs();
+                    if (hasStart && hasDoomedPartition) {
+                        lowerRootsAboveOlderRows++;
+                    }
+                    if (!isTimestampFirst) {
+                        lowerRootsWithTimestampSecond++;
+                    }
+                } else if (lowerStep != -1 && !isRestarted) {
+                    final int resumes = logged.count(LiveViewEvent.O3_RESUME_REPLAY_COMPLETED, ", anchorCheckpointId=1, ");
+                    if (stats.getRouteCount(LiveViewCheckpointRepairRoute.ROUTE_KEYED_RESUME_FROM_ANCHOR) > keyedResumes) {
+                        lowerRootKeyedResumes += resumes;
+                    } else {
+                        lowerRootWholeResumes += resumes;
+                    }
+                    if (localizedRepairCount(stats) > localizedRepairs && lowerRootStep(lowerRootTs, gridStart, stepMicros) != -1) {
+                        lowerRootLocalizedRepairs++;
+                    }
+                }
+                assertLowerRootsWithinRebuilds();
+                assertView(oracleSql, orderBy, "pass " + p + ", pick " + pick);
+                assertCatalogueMatchesDisk(viewInstance());
+                job.setCheckpointTimelineTestFailureStage(0);
+                if (pick == 11 && (isSteered || rnd.nextBoolean())) {
+                    if (stats.get(LiveViewRefreshStats.HEAD_MISS_LOWER_ROOT_DROP_COUNT) > drops) {
+                        lowerRootFaultRestarts++;
+                    }
+                    restart();
+                    driveRefreshToQuiescence(job);
+                    assertRestoredFromTimeline("lv");
+                    assertView(oracleSql, orderBy, "restart after pass " + p);
+                    // The rebuild's newest checkpoint has id 0. The one below it, id 1, is there only if its superblock was
+                    // published before the failure.
+                    final long lowestId = checkpointTimelineIds(viewInstance()).getQuick(0);
+                    if (isSteered) {
+                        Assert.assertEquals("lowest checkpoint of run " + run, steeredStage == LiveViewCheckpointTimelineStoreWriter.TEST_FAIL_AFTER_SUPERBLOCK_PUBLISH ? 1 : 0, lowestId);
+                    }
+                    if (lowestId == 1) {
+                        lowerRootTs = lowestRootTs();
+                    }
+                }
+                if (isSteered) {
+                    Assert.assertEquals("the second pass of run " + run + " missed what it is steered to", steeredCount + 1, lowerRootSteeredCount(steered));
+                }
+                hooks(job).setSimulateHeadMissLowerRootFreezeStart(null);
+                hooks(job).setSimulateHeadMissLowerRootPublicationStart(null);
+            }
+
+            if (lowerRootStep(lowerRootTs, gridStart, stepMicros) != -1) {
+                lowerRootRestarts++;
+            }
+            restart();
+            addLowerRootRow(rnd, usedKeys, gridStart, stepMicros, front, symCount);
+            insertLowerRootRows();
+            driveRefreshToQuiescence(job);
+            assertRestoredFromTimeline("lv");
+            assertView(oracleSql, orderBy, "final");
+        } finally {
+            coverage.absorb(job);
+            job = Misc.free(job);
+        }
+        ledger.assertExplained("arm=lower root, run=" + run);
+        execute("DROP LIVE VIEW lv");
+        execute("DROP TABLE base");
+        execute("DROP TABLE base_shadow");
+        drainWalQueue();
+    }
+
     // A crash-like restart: the registry drops every instance, a lead and a parked repair
     // included, and rebuilds from disk.
     private void restart() {
@@ -2354,6 +2777,12 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
             assertMemoryLeak(timelineLock, () -> {
                 for (int run = 0; run < RUNS_PER_TEST; run++) {
                     runOne(rnd, run, steer);
+                }
+            });
+        } else if (steer == STEER_LOWER_ROOT) {
+            assertMemoryLeak(() -> {
+                for (int run = 0; run < RUNS_PER_TEST; run++) {
+                    lowerRootRun(rnd, run);
                 }
             });
         } else {

@@ -267,6 +267,57 @@ public class LiveViewEventRecorderTest {
         Assert.assertEquals(0, second.count(LiveViewEvent.TIMELINE_RESTORED));
     }
 
+    @Test
+    public void testRestoreCheckReadsTheRunOnly() {
+        try (LiveViewEventRecorder events = new LiveViewEventRecorder()) {
+            events.start();
+            final LiveViewEvent[] failedRestores = {
+                    LiveViewEvent.TIMELINE_RESTORE_FAILED,
+                    LiveViewEvent.TIMELINE_RESTORE_RETRYING,
+                    LiveViewEvent.CORRUPT_ROOTS_RESTORE_FALLBACK
+            };
+            for (LiveViewEvent event : failedRestores) {
+                event.error(LOG).$("ahead of the run [view=lv").I$();
+            }
+            LiveViewEvent.O3_RESUME_ANCHOR_RESTORE_FAILED.critical(LOG).$("ahead of the run [view=lv").I$();
+            LiveViewEvent.TIMELINE_RESTORED.info(LOG).$("ahead of the run [view=lv").I$();
+            final int runMark = events.mark();
+            LiveViewFuzzTest.assertEveryRestartRestoredSince(events, runMark, 0);
+
+            // Two restarts restored the timeline.
+            LiveViewEvent.TIMELINE_RESTORED.info(LOG).$("first restart [view=lv").I$();
+            LiveViewEvent.REFRESH_FAILED.error(LOG).$("an error line of the run [view=lv").I$();
+            LiveViewEvent.TIMELINE_RESTORED.info(LOG).$("second restart [view=lv").I$();
+            LiveViewFuzzTest.assertEveryRestartRestoredSince(events, runMark, 2);
+            assertFails(
+                    () -> LiveViewFuzzTest.assertEveryRestartRestoredSince(events, runMark, 1),
+                    "restarts over a non-empty view that restored its timeline expected:<1> but was:<2>"
+            );
+            assertFails(
+                    () -> LiveViewFuzzTest.assertEveryRestartRestoredSince(events, runMark, 3),
+                    "restarts over a non-empty view that restored its timeline expected:<3> but was:<2>"
+            );
+
+            // The count is right in each run below, so only the failure event fails the check.
+            for (LiveViewEvent event : failedRestores) {
+                final int failedRunMark = events.mark();
+                LiveViewEvent.TIMELINE_RESTORED.info(LOG).$("in the run [view=lv").I$();
+                event.error(LOG).$("in the run [view=lv").I$();
+                assertFails(
+                        () -> LiveViewFuzzTest.assertEveryRestartRestoredSince(events, failedRunMark, 1),
+                        event + " was logged: ERROR " + event + " in the run [view=lv]"
+                );
+            }
+            final int failedRunMark = events.mark();
+            LiveViewEvent.TIMELINE_RESTORED.info(LOG).$("in the run [view=lv").I$();
+            LiveViewEvent.O3_RESUME_ANCHOR_RESTORE_FAILED.critical(LOG).$("in the run [view=lv").I$();
+            assertFails(
+                    () -> LiveViewFuzzTest.assertEveryRestartRestoredSince(events, failedRunMark, 1),
+                    "an event was logged at level CRITICAL: CRITICAL O3_RESUME_ANCHOR_RESTORE_FAILED in the run [view=lv]"
+            );
+        }
+    }
+
     private static void assertFails(ThrowingRunnable assertion, String expectedMessageStart) {
         final AssertionError error = Assert.assertThrows(AssertionError.class, assertion);
         final String message = error.getMessage();

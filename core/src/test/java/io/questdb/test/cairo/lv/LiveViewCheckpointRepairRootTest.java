@@ -620,7 +620,8 @@ public class LiveViewCheckpointRepairRootTest extends AbstractLiveViewTest {
         assertMemoryLeak(() -> {
             // A row below every root makes the repair rebuild the view and retire the timeline. The
             // retire forgets the repair roots and the cadence, so the fresh history's first root,
-            // id 0 again, is a cadence root.
+            // id 0 again, is a cadence root. The rebuild also roots the rows below the late row, id 1,
+            // and that root is no repair root either.
             final Stream s = stream(ROWS_FILTER_VIEW, ROWS_FILTER_VIEW, true, false, SHAPE_JITTER, 9, 0, (commit, job, instance) -> {
                 if (commit == 9) {
                     Assert.assertEquals("[0,1,7,8]", checkpointTimelineIds(instance).toString());
@@ -628,7 +629,7 @@ public class LiveViewCheckpointRepairRootTest extends AbstractLiveViewTest {
                     execute("INSERT INTO base (ts, sym, x) VALUES ((" + (TS0 + 50) + ")::timestamp, 'below', 1.0)");
                 }
             });
-            Assert.assertEquals("[0]", s.finalIds);
+            Assert.assertEquals("[1,0]", s.finalIds);
             Assert.assertEquals("[]", s.finalRepairRootIds);
             Assert.assertEquals(5, s.removals);
         });

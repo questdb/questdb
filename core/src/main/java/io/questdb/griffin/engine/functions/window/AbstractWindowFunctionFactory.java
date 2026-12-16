@@ -151,6 +151,18 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
         return ColumnType.sizeOfTag(accumulatorTag) + trailerBytes;
     }
 
+    // A ROWS checkpoint image names the ring cell computeNext reads and overwrites next. Checkpoint data segments
+    // carry no checksum, so a damaged word decodes as a legal long; unchecked, it addresses another partition's slab or
+    // memory outside the arena. The errno is the one the timeline restore falls back to an older root on.
+    static void validateRestoredRingIndex(CharSequence functionName, long index, long ringSize) {
+        if (index < 0 || index >= ringSize) {
+            throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
+                    .put("live view checkpoint ROWS ring index out of range [function=").put(functionName)
+                    .put(", index=").put(index)
+                    .put(", ringSize=").put(ringSize).put(']');
+        }
+    }
+
     static long validateStride(long stride, int position) throws SqlException {
         if (stride == Numbers.LONG_NULL) {
             throw SqlException.$(position, "stride must be set");

@@ -96,9 +96,6 @@ import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
-import java.lang.management.LockInfo;
-import java.lang.management.ManagementFactory;
-import java.lang.management.ThreadInfo;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -2364,19 +2361,6 @@ public class LiveViewConcurrencyTest extends AbstractLiveViewTest {
             execute("CREATE LIVE VIEW lv0 FLUSH EVERY 100ms START FROM BEGINNING AS " + FREEZE_VIEW_SQL);
         }
         return engine.verifyTableName("base");
-    }
-
-    // Is the thread blocked entering the monitor of the object?
-    private static boolean isBlockedOn(Thread thread, Object monitor) {
-        if (thread.getState() != Thread.State.BLOCKED) {
-            return false;
-        }
-        final ThreadInfo info = ManagementFactory.getThreadMXBean().getThreadInfo(thread.threadId());
-        if (info == null) {
-            return false;
-        }
-        final LockInfo lock = info.getLockInfo();
-        return lock != null && lock.getIdentityHashCode() == System.identityHashCode(monitor);
     }
 
     // Runs ROLLBACK_CREATE_SQL on a thread of its own, as a client session does, and records what it threw in
