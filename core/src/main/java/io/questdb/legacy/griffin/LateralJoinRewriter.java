@@ -413,7 +413,7 @@ class LateralJoinRewriter implements Mutable {
             //         WHERE order_id = __qdb_outer_ref__0.__qdb_outer_ref__0_id
             //         GROUP BY __qdb_outer_ref__0_id) sub
             //     ON sub.__qdb_outer_ref__0_id = o.id
-            decorrelate(model, 0, null);
+            decorrelate(model, 0, null, sqlExecutionContext);
             // Pass 3 (top-down): eliminate __qdb_outer_ref__ where possible.
             // From the alignment criterion sub.__qdb_outer_ref__0_id = o.id,
             // derives __qdb_outer_ref__0_id ≡ order_id, rewrites all refs,
@@ -2934,15 +2934,20 @@ class LateralJoinRewriter implements Mutable {
     //  4. Creates alignment join criteria (lateral.col = outer.col)
     //  5. Degrades the lateral join type to a regular join
     // Bottom-up order ensures nested laterals are decorrelated before their parents.
-    private void decorrelate(IQueryModel model, int lateralDepth, IQueryModel parent) throws SqlException {
+    private void decorrelate(
+            IQueryModel model,
+            int lateralDepth,
+            IQueryModel parent,
+            SqlExecutionContext sqlExecutionContext
+    ) throws SqlException {
         if (!model.isOptimisable()) {
             return;
         }
         if (model.getNestedModel() != null) {
-            decorrelate(model.getNestedModel(), lateralDepth, model);
+            decorrelate(model.getNestedModel(), lateralDepth, model, sqlExecutionContext);
         }
         if (model.getUnionModel() != null) {
-            decorrelate(model.getUnionModel(), lateralDepth, parent);
+            decorrelate(model.getUnionModel(), lateralDepth, parent, sqlExecutionContext);
         }
 
         for (int i = 1, n = model.getJoinModels().size(); i < n; i++) {
@@ -2952,7 +2957,7 @@ class LateralJoinRewriter implements Mutable {
                 assert topInner != null;
 
                 // bottom up
-                decorrelate(topInner, lateralDepth + 1, null);
+                decorrelate(topInner, lateralDepth + 1, null, sqlExecutionContext);
 
                 boolean isLeft = joinModel.getJoinType() == IQueryModel.JOIN_LATERAL_LEFT;
 
@@ -2979,7 +2984,8 @@ class LateralJoinRewriter implements Mutable {
                 }
 
                 setupOuterRefDataSource(outerRefSubquery, model, joinModel.getCorrelatedColumns());
-                pushOuterWhereToRefBases(model, outerRefSubquery);
+                final boolean hasLaterNullingJoin = lastMasterNullingJoin(model.getJoinModels()) > i;
+                pushOuterWhereToRefBases(model, outerRefSubquery, hasLaterNullingJoin ? i - 1 : -1, sqlExecutionContext);
 
                 IQueryModel outerRefJoinModel = queryModelPool.next();
                 outerRefJoinModel.setJoinType(IQueryModel.JOIN_CROSS);
@@ -3009,7 +3015,6 @@ class LateralJoinRewriter implements Mutable {
                 final CharSequence liftedCountColAlias = liftedScalarCountFilters != null
                         ? topInner.getBottomUpColumns().getQuick(0).getAlias()
                         : null;
-                final boolean hasLaterNullingJoin = lastMasterNullingJoin(model.getJoinModels()) > i;
                 scalarCountGuard = null;
                 scalarCountGuardBlocker = null;
                 scalarCountGuardDisarmed = false;
@@ -3207,7 +3212,7 @@ class LateralJoinRewriter implements Mutable {
                     }
                 }
             } else if (joinModel.getNestedModel() != null) {
-                decorrelate(joinModel.getNestedModel(), lateralDepth, null);
+                decorrelate(joinModel.getNestedModel(), lateralDepth, null, sqlExecutionContext);
             }
         }
     }
@@ -5952,8 +5957,11 @@ class LateralJoinRewriter implements Mutable {
     }
 
     private void pushMatchingPredicates(
+            IQueryModel outerModel,
             IQueryModel outerRefBase,
-            ObjList<ExpressionNode> predicates
+            ObjList<ExpressionNode> predicates,
+            int nullExtendedHi,
+            SqlExecutionContext sqlExecutionContext
     ) {
         if (outerRefBase == null) {
             return;
@@ -5967,7 +5975,8 @@ class LateralJoinRewriter implements Mutable {
 
         for (int i = 0, n = predicates.size(); i < n; i++) {
             ExpressionNode pred = predicates.getQuick(i);
-            if (allLiteralsBelongTo(pred, baseAlias, outerRefBase)) {
+            if (allLiteralsBelongTo(pred, baseAlias, outerRefBase)
+                    && (nullExtendedHi < 0 || isNullRejectingConjunct(outerModel, pred, 0, nullExtendedHi, sqlExecutionContext))) {
                 ExpressionNode cloned = ExpressionNode.deepClone(expressionNodePool, pred);
                 ExpressionNode existing = outerRefBase.getWhereClause();
                 outerRefBase.setWhereClause(
@@ -5983,7 +5992,15 @@ class LateralJoinRewriter implements Mutable {
     //   the __qdb_outer_ref__ base becomes:
     //   (SELECT DISTINCT id FROM orders WHERE status = 'ACTIVE') __qdb_outer_ref__0
     //   instead of scanning the full orders table.
-    private void pushOuterWhereToRefBases(IQueryModel outerModel, IQueryModel outerRefSubquery) {
+    // When a RIGHT, FULL or SPLICE join after the lateral NULL-extends the outer tables up to nullExtendedHi,
+    // only predicates that reject NULL are copied: a row the copy drops would otherwise leave a right row
+    // unmatched, and the outer WHERE keeps the NULL-extended row in its place unless it rejects NULL.
+    private void pushOuterWhereToRefBases(
+            IQueryModel outerModel,
+            IQueryModel outerRefSubquery,
+            int nullExtendedHi,
+            SqlExecutionContext sqlExecutionContext
+    ) {
         ExpressionNode where = outerModel.getWhereClause();
         if (where == null) {
             return;
@@ -5991,9 +6008,15 @@ class LateralJoinRewriter implements Mutable {
 
         splitAndPredicates(where, nonCorrelatedPreds);
 
-        pushMatchingPredicates(outerRefSubquery.getNestedModel(), nonCorrelatedPreds);
+        pushMatchingPredicates(outerModel, outerRefSubquery.getNestedModel(), nonCorrelatedPreds, nullExtendedHi, sqlExecutionContext);
         for (int i = 1, n = outerRefSubquery.getJoinModels().size(); i < n; i++) {
-            pushMatchingPredicates(outerRefSubquery.getJoinModels().getQuick(i), nonCorrelatedPreds);
+            pushMatchingPredicates(
+                    outerModel,
+                    outerRefSubquery.getJoinModels().getQuick(i),
+                    nonCorrelatedPreds,
+                    nullExtendedHi,
+                    sqlExecutionContext
+            );
         }
     }
 

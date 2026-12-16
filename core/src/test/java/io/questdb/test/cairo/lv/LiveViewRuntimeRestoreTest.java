@@ -5590,6 +5590,61 @@ public class LiveViewRuntimeRestoreTest extends AbstractLiveViewCheckpointCompat
     }
 
     @Test
+    public void testALateCommitAfterAResumeWhoseCleanupFaultedDoesNotResumeFromTheRootItsTieOutgrew() throws Exception {
+        // A cleanup fault discards the resume's splice after its commit, leaving the head root without
+        // the tie fed after its seal, so the retry must re-anchor below that root again.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 3);
+        assertMemoryLeak(() -> {
+            createBase("");
+            createView();
+            insertAndRefresh(
+                    """
+                            ('2026-01-01T09:00:00.000000Z', 'acct-1', 1.0),
+                            ('2026-01-01T09:01:00.000000Z', 'acct-2', 2.0),
+                            ('2026-01-01T09:02:00.000000Z', 'acct-1', 4.0)""",
+                    """
+                            ('2026-01-01T09:05:00.000000Z', 'acct-2', 8.0),
+                            ('2026-01-01T09:06:00.000000Z', 'acct-1', 16.0),
+                            ('2026-01-01T09:10:00.000000Z', 'acct-1', 32.0)""",
+                    """
+                            ('2026-01-01T09:10:00.000000Z', 'acct-1', 64.0),
+                            ('2026-01-01T09:30:00.000000Z', 'acct-1', 128.0)"""
+            );
+            Assert.assertEquals("a root per three rows", 2, countSealedBoundaries("lv"));
+            Assert.assertEquals(ts("2026-01-01T09:10:00.000000Z"), instance("lv").getHeadCheckpointMaxTs());
+
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                hooks(job).setSimulateRepairCleanupFault(0);
+                execute("INSERT INTO tx VALUES ('2026-01-01T09:20:00.000000Z', 'acct-1', 256.0)");
+                drainWalQueue();
+                driveRefreshToQuiescence(job);
+                Assert.assertFalse("the injected cleanup fault never fired", hooks(job).isRepairCleanupFaultArmed());
+            }
+
+            Assert.assertEquals("the cleanup fault is the one fault", 1, instance("lv").getRefreshFaultCount());
+            assertViewRowsMatchRecompute("""
+                    created_at\taccount_id\tcumulative_sum\tcumulative_count
+                    2026-01-01T09:00:00.000000Z\tacct-1\t1.0\t1
+                    2026-01-01T09:01:00.000000Z\tacct-2\t2.0\t1
+                    2026-01-01T09:02:00.000000Z\tacct-1\t5.0\t2
+                    2026-01-01T09:05:00.000000Z\tacct-2\t10.0\t2
+                    2026-01-01T09:06:00.000000Z\tacct-1\t21.0\t3
+                    2026-01-01T09:10:00.000000Z\tacct-1\t53.0\t4
+                    2026-01-01T09:10:00.000000Z\tacct-1\t117.0\t5
+                    2026-01-01T09:20:00.000000Z\tacct-1\t373.0\t6
+                    2026-01-01T09:30:00.000000Z\tacct-1\t501.0\t7
+                    """);
+            events.assertLoggedAfter(
+                    LiveViewEvent.REFRESH_FAILED,
+                    "injected repair cleanup fault",
+                    LiveViewEvent.RESUME_ANCHOR_REANCHORED,
+                    "[view=lv, anchorMaxTs=2026-01-01T09:10:00.000000Z"
+            );
+            events.assertNotLogged(LiveViewEvent.RESUME_REPLACEMENT_ROW_COUNT_MISMATCH);
+        });
+    }
+
+    @Test
     public void testARestartRestoresATieOnTheNewestRootAfterALateRowInAnAnchoredView() throws Exception {
         assertMemoryLeak(() -> assertRestartRestoresATieAfterALateRowBelowIt(false));
     }

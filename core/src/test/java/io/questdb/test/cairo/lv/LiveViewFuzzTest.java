@@ -4402,7 +4402,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
      */
     private void assertNoCheckpointRootCountsMoreRowsThanItsTableHolds() {
         final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
-        if (instance == null || !hasCheckpointTimeline(instance)) {
+        if (instance == null || !hasPublishedCheckpointGeneration(instance)) {
             return;
         }
         final LongList ladder = snapshotCheckpointLadder(instance);
@@ -4514,7 +4514,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         if (instance == null) {
             return;
         }
-        if (hasCheckpointTimeline(instance)) {
+        if (hasPublishedCheckpointGeneration(instance)) {
             frontierRootPassLadder.add(snapshotCheckpointLadder(instance));
         }
         frontierRootPassHeadMisses = countHeadMissRepairs(job);
@@ -4642,7 +4642,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
 
     // The timestamp of the newest root of the view's checkpoint timeline below ts, or LONG_NULL.
     private long newestRootBelow(LiveViewInstance instance, long ts) {
-        if (!hasCheckpointTimeline(instance)) {
+        if (!hasPublishedCheckpointGeneration(instance)) {
             return Numbers.LONG_NULL;
         }
         final LongList ladder = snapshotCheckpointLadder(instance);
@@ -5213,7 +5213,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         );
         long keptFromTs = floorTs - floorTs % Micros.DAY_MICROS + Micros.DAY_MICROS + 1 + rnd.nextLong(Micros.SECOND_MICROS);
         final long frameMicros = frameMinutes * Micros.MINUTE_MICROS;
-        if (shape == SPARSE_DEPARTURE_FRONTIER_SEAL && !isKeptPrefixSealed && hasCheckpointTimeline(instance)) {
+        if (shape == SPARSE_DEPARTURE_FRONTIER_SEAL && !isKeptPrefixSealed && hasPublishedCheckpointGeneration(instance)) {
             // The rebuild warms the frame of the kept batch's newest row from its floor only while
             // no root sits inside it, and the frame reaches the day below by up to its width: a
             // root the run sealed there moves the batch up by that width.
@@ -5621,7 +5621,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             rows = reader.size();
             maxTs = reader.getMaxTimestamp();
         }
-        if (rows > 0 && hasCheckpointTimeline(instance)) {
+        if (rows > 0 && hasPublishedCheckpointGeneration(instance)) {
             final LongList ladder = snapshotCheckpointLadder(instance);
             if (ladder.size() > 0
                     && ladder.getQuick(ladder.size() - 2) == maxTs
@@ -5839,7 +5839,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             if (clearedHeadRootTs != Numbers.LONG_NULL) {
                 assertTheStretchPublishedTheClearedHead(job, instance);
             }
-        } else if (hasCheckpointTimeline(instance)) {
+        } else if (hasPublishedCheckpointGeneration(instance)) {
             setCurrentMicros(currentMicros + DURATION_CADENCE_ELAPSED_MICROS);
             execute("ALTER TABLE base ADD COLUMN rowless_stretch INT");
             drainWalQueue();
@@ -6552,6 +6552,11 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             LiveViewCheckpointLayout.timelinePath(timelinePath, checkpointsDir);
             return configuration.getFilesFacade().exists(timelinePath.$());
         }
+    }
+
+    // A _timeline with no valid slot is ordinary: an opening that fails before it publishes leaves one.
+    private boolean hasPublishedCheckpointGeneration(LiveViewInstance instance) {
+        return hasCheckpointTimeline(instance) && publishedCheckpointGeneration(instance) > 0;
     }
 
     // Four rows a millisecond apart from fromTs, on random keys and with values the run's filter

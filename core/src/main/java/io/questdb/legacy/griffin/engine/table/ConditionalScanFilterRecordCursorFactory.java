@@ -155,14 +155,6 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
     public static byte evaluateProbe(
             @NotNull Function probeFilter,
             @NotNull Record nullRecord,
-            SqlExecutionContext executionContext
-    ) {
-        return evaluateProbe(probeFilter, nullRecord, executionContext, false);
-    }
-
-    public static byte evaluateProbe(
-            @NotNull Function probeFilter,
-            @NotNull Record nullRecord,
             SqlExecutionContext executionContext,
             boolean deferOutOfMemory
     ) {
@@ -275,6 +267,10 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
         return filteredDirection == unfiltered.getScanDirection() ? filteredDirection : SCAN_DIRECTION_OTHER;
     }
 
+    public RecordCursorFactory getUnfiltered() {
+        return unfiltered;
+    }
+
     @Override
     public boolean hasParquetConvertedColumns(SqlExecutionContext executionContext) {
         return unfiltered.hasParquetConvertedColumns(executionContext)
@@ -343,7 +339,7 @@ public final class ConditionalScanFilterRecordCursorFactory extends AbstractReco
         if (cachedProbeState != PROBE_UNSET) {
             return cachedProbeState == PROBE_FILTER;
         }
-        return evaluateProbe(probeFilter, nullRecord, executionContext) == PROBE_FILTER;
+        return evaluateProbe(probeFilter, nullRecord, executionContext, true) == PROBE_FILTER;
     }
 
     @Override
