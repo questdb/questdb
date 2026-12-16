@@ -2885,8 +2885,8 @@ public class GroupByTest extends AbstractCairoTest {
 
     @Test
     public void testGroupByVectorizedStartsAtConfiguredCapacity() throws Exception {
-        // A vectorized GROUP BY that runs starts with one hash table per worker, each of the
-        // configured capacity.
+        // A vectorized GROUP BY allocates no hash table until its cursor opens, then starts with
+        // one hash table per worker, each of the configured capacity.
         assertMemoryLeak(() -> {
             createCursorSubQueryTables();
             setProperty(PropertyKey.CAIRO_SQL_GROUPBY_MAP_CAPACITY, 4096);
@@ -2897,9 +2897,10 @@ public class GroupByTest extends AbstractCairoTest {
             context.setParallelGroupByEnabled(true);
             final long before = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI);
             try (RecordCursorFactory factory = select("SELECT v, max(c1) m FROM tb2 GROUP BY v ORDER BY v", context)) {
-                Assert.assertEquals(4 * tableSize, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI) - before);
+                Assert.assertEquals(before, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI));
                 final StringSink sink = new StringSink();
                 try (RecordCursor cursor = factory.getCursor(context)) {
+                    Assert.assertEquals(4 * tableSize, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI) - before);
                     println(factory.getMetadata(), cursor, sink);
                 }
                 TestUtils.assertEquals("""

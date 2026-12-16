@@ -246,7 +246,7 @@ public class SubqueryGenerationOrderTest extends AbstractCairoTest {
                         subqueryCreated = TestCloseCounterFunctionFactory.created("g");
                         subqueryRosti = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI) - rosti;
                     }
-                    Assert.assertTrue(subqueryRosti > 0);
+                    Assert.assertEquals(0, subqueryRosti);
                     assertSubqueryGeneratedOnce(keyQuery, executionContext, subqueryCreated, subqueryRosti);
                     assertQuery(keyQuery)
                             .withContext(executionContext)
@@ -349,8 +349,8 @@ public class SubqueryGenerationOrderTest extends AbstractCairoTest {
     }
 
     /**
-     * Compiling the query creates the sub-query's counter and allocates its vectorized GROUP BY maps as often as
-     * compiling the sub-query alone does.
+     * Compiling the query creates the sub-query's counter as often as compiling the sub-query alone does, and
+     * allocates no vectorized GROUP BY maps, which only an opened cursor allocates.
      */
     private static void assertSubqueryGeneratedOnce(String query, SqlExecutionContext executionContext, int subqueryCreated, long subqueryRosti) throws SqlException {
         TestCloseCounterFunctionFactory.reset();
