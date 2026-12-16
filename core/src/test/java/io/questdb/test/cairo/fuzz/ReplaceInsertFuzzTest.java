@@ -145,6 +145,34 @@ public class ReplaceInsertFuzzTest extends AbstractFuzzTest {
         runFuzz(rnd);
     }
 
+    @Test
+    public void testTightReplaceRangePlainBoundsFuzz() throws Exception {
+        Rnd rnd = generateRandom(LOG);
+        setFuzzProbabilities(
+                0.01,
+                0.2,
+                0.1,
+                0.01,
+                0.01,
+                0.01,
+                0.02,
+                0.02,
+                1.0,
+                0.01,
+                0.02,
+                0.01,
+                0.01,
+                0.2,
+                0.15 + 0.25 * rnd.nextDouble(),
+                0.05
+        );
+        setFuzzCounts(
+                rnd.nextBoolean(), 1000, 5 + rnd.nextInt(100),
+                20, 10, 200, rnd.nextInt(1000), 1 + rnd.nextInt(3)
+        );
+        runFuzz(rnd);
+    }
+
     // Half the runs keep rows at one timestamp rare, as the other fuzz tests do. The other half write long runs of rows
     // at one timestamp, so that one timestamp often spans three of the small row groups (one row group ends at it, the
     // next holds only it, the one after starts at it) and replace windows land on it. A run of rows at one timestamp
