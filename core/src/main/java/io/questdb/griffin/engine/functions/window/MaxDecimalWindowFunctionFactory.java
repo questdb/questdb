@@ -2160,6 +2160,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             offset += Long.BYTES;
             long dequeEndIndex = source.getLong(offset);
             offset += Long.BYTES;
+            // Normalize legacy 10.3.0 checkpoints that persisted unbounded dequeStartIndex.
             if (dequeBufferSize > 0 && dequeStartIndex >= dequeBufferSize) {
                 final long dequeSize = dequeEndIndex - dequeStartIndex;
                 dequeStartIndex %= dequeBufferSize;
@@ -4140,6 +4141,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             offset += Long.BYTES;
             long dequeEndIndex = source.getLong(offset);
             offset += Long.BYTES;
+            // Normalize legacy 10.3.0 checkpoints that persisted unbounded dequeStartIndex.
             if (dequeBufferSize > 0 && dequeStartIndex >= dequeBufferSize) {
                 final long dequeSize = dequeEndIndex - dequeStartIndex;
                 dequeStartIndex %= dequeBufferSize;
@@ -6122,6 +6124,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             offset += Long.BYTES;
             long dequeEndIndex = source.getLong(offset);
             offset += Long.BYTES;
+            // Normalize legacy 10.3.0 checkpoints that persisted unbounded dequeStartIndex.
             if (dequeBufferSize > 0 && dequeStartIndex >= dequeBufferSize) {
                 final long dequeSize = dequeEndIndex - dequeStartIndex;
                 dequeStartIndex %= dequeBufferSize;
@@ -8105,6 +8108,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             offset += Long.BYTES;
             long dequeEndIndex = source.getLong(offset);
             offset += Long.BYTES;
+            // Normalize legacy 10.3.0 checkpoints that persisted unbounded dequeStartIndex.
             if (dequeBufferSize > 0 && dequeStartIndex >= dequeBufferSize) {
                 final long dequeSize = dequeEndIndex - dequeStartIndex;
                 dequeStartIndex %= dequeBufferSize;
@@ -10005,6 +10009,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             offset += Long.BYTES;
             long dequeEndIndex = source.getLong(offset);
             offset += Long.BYTES;
+            // Normalize legacy 10.3.0 checkpoints that persisted unbounded dequeStartIndex.
             if (dequeBufferSize > 0 && dequeStartIndex >= dequeBufferSize) {
                 final long dequeSize = dequeEndIndex - dequeStartIndex;
                 dequeStartIndex %= dequeBufferSize;
@@ -11909,6 +11914,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             offset += Long.BYTES;
             long dequeEndIndex = source.getLong(offset);
             offset += Long.BYTES;
+            // Normalize legacy 10.3.0 checkpoints that persisted unbounded dequeStartIndex.
             if (dequeBufferSize > 0 && dequeStartIndex >= dequeBufferSize) {
                 final long dequeSize = dequeEndIndex - dequeStartIndex;
                 dequeStartIndex %= dequeBufferSize;
