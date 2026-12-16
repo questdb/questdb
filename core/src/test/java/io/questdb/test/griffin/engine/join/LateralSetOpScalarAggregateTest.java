@@ -24,7 +24,19 @@
 
 package io.questdb.test.griffin.engine.join;
 
+import io.questdb.cairo.ColumnTypes;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.engine.groupby.vect.GroupByRecordCursorFactory;
+import io.questdb.std.LongList;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.Numbers;
+import io.questdb.std.Rosti;
+import io.questdb.std.RostiAllocFacadeImpl;
+import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
 import org.junit.Test;
 
 public class LateralSetOpScalarAggregateTest extends AbstractCairoTest {
@@ -1839,6 +1851,61 @@ public class LateralSetOpScalarAggregateTest extends AbstractCairoTest {
                             ORDER BY 1, 2
                             """
             );
+        });
+    }
+
+    @Test
+    public void testBindLimitZeroOverScalarSumHoldsNoRostiMemory() throws Exception {
+        final LongList tables = new LongList();
+        configOverrideRostiAllocFacade(new RostiAllocFacadeImpl() {
+            @Override
+            public long alloc(ColumnTypes types, long capacity) {
+                final long pRosti = super.alloc(types, capacity);
+                tables.add(pRosti);
+                return pRosti;
+            }
+        });
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, 2)");
+            execute("CREATE TABLE t (id INT, k INT, x INT)");
+            execute("INSERT INTO t VALUES (1, 1, 1), (2, 1, 3)");
+            final String sql = "SELECT o.id, l.s FROM o JOIN LATERAL ("
+                    + "(SELECT sum(t.x) s FROM t WHERE t.k = o.k LIMIT $1) "
+                    + "UNION ALL SELECT 7L FROM t WHERE t.k = o.k) l ORDER BY 1, 2";
+            bindVariableService.setLong(0, 0L);
+            printSql("EXPLAIN " + sql);
+            TestUtils.assertContains(sink, "vectorized: true");
+            tables.clear();
+
+            final long rostiBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI);
+            try (RecordCursorFactory factory = select(sql)) {
+                Assert.assertEquals(0, tables.size());
+                Assert.assertEquals(rostiBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI));
+                for (int i = 0; i < 2; i++) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        TestUtils.assertCursor(
+                                """
+                                        id\ts
+                                        1\t7
+                                        1\t7
+                                        """,
+                                cursor,
+                                factory.getMetadata(),
+                                true,
+                                sink
+                        );
+                    }
+                    long tableMemory = 0;
+                    for (int j = 0, n = tables.size(); j < n; j++) {
+                        final long pRosti = tables.getQuick(j);
+                        Assert.assertEquals(Numbers.ceilPow2(GroupByRecordCursorFactory.ROSTI_MINIMIZED_SIZE) - 1, Rosti.getCapacity(pRosti));
+                        tableMemory += Rosti.getAllocMemory(pRosti);
+                    }
+                    Assert.assertEquals(rostiBefore + tableMemory, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI));
+                }
+            }
+            Assert.assertEquals(rostiBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI));
         });
     }
 

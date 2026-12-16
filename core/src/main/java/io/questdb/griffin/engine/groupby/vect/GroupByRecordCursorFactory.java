@@ -26,6 +26,7 @@ package io.questdb.griffin.engine.groupby.vect;
 
 import io.questdb.MessageBus;
 import io.questdb.cairo.AbstractRecordCursorFactory;
+import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
@@ -93,17 +94,21 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
     private final ObjectPool<VectorAggregateEntry> entryPool;
     private final PageFrameAddressCache frameAddressCache;
     private final int keyColumnIndex;
+    private final int keyColumnIndexInThisCursor;
     private final AtomicInteger oomCounter = new AtomicInteger();
     private final QueryParallelOwnerLoop ownerLoop = new QueryParallelOwnerLoop();
     private final PerWorkerLocks perWorkerLocks; // used to protect pRosti and VAF's internal slots
     private final AsyncQueryProgressState progressState = new AsyncQueryProgressState();
     private final RostiAllocFacade raf;
+    private final int rostiCapacity;
+    private final ArrayColumnTypes rostiColumnTypes = new ArrayColumnTypes();
     private final AtomicBooleanCircuitBreaker sharedCircuitBreaker; // used to signal cancellation to workers
     private final AtomicInteger startedCounter = new AtomicInteger();
     private final WorkStealingStrategy workStealingStrategy;
     private final int workerCount;
     private RecordCursorFactory base;
     private ObjList<PageFrameMemoryPool> frameMemoryPools; // per worker pools
+    private boolean isRostiAllocated;
     private long[] pRosti;
     private ObjList<RostiSharedCursor> sharedCursors;
     private ObjList<VectorAggregateFunction> vafList;
@@ -136,7 +141,8 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
     }
 
     /**
-     * @param rostiCapacity capacity each worker's hash table starts with: the configured one
+     * @param rostiCapacity capacity each worker's hash table starts with when the first cursor
+     *                      opens: the configured one
      *                      ({@link CairoConfiguration#getGroupByMapCapacity()}) for a plan that
      *                      runs, {@link #ROSTI_MINIMIZED_SIZE} for one that never does, such as the
      *                      plan of a sub-query in a per-worker copy of a function, which takes the
@@ -176,67 +182,22 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
             workStealingStrategy.of(startedCounter);
             // first column is INT or SYMBOL
             pRosti = new long[workerCount];
-            final int vafCount = vafList.size();
             this.vafList = new ObjList<>(vafList);
             raf = configuration.getRostiAllocFacade();
-            for (int i = 0; i < workerCount; i++) {
-                long ptr = raf.alloc(columnTypes, rostiCapacity);
-                if (ptr == 0) {
-                    for (int k = i - 1; k > -1; k--) {
-                        raf.free(pRosti[k]);
-                        pRosti[k] = 0;
-                    }
-                    throw CairoException.nonCritical()
-                            .put("could not allocate rosti hash table")
-                            .setOutOfMemory(true);
-                }
-                pRosti[i] = ptr;
-
-                // remember, single key for now
-                switch (ColumnType.tagOf(columnTypes.getColumnType(0))) {
-                    case ColumnType.INT:
-                        Unsafe.putInt(Rosti.getInitialValueSlot(pRosti[i], 0), Numbers.INT_NULL);
-                        break;
-                    case ColumnType.SYMBOL:
-                        Unsafe.putInt(Rosti.getInitialValueSlot(pRosti[i], 0), SymbolTable.VALUE_IS_NULL);
-                        break;
-                    default:
-                }
-
-                // configure map with default values
-                // when our execution order is sum(x) then min(y) over the same map
-                // min(y) may not find any new keys slots(they will be created by first pass with sum(x))
-                // for aggregation function to continue, such slots have to be initialized to the
-                // appropriate value for the function.
-                for (int j = 0; j < vafCount; j++) {
-                    this.vafList.getQuick(j).initRosti(pRosti[i]);
-                }
+            this.rostiCapacity = rostiCapacity;
+            final int columnCount = columnTypes.getColumnCount();
+            for (int i = 0; i < columnCount; i++) {
+                rostiColumnTypes.add(columnTypes.getColumnType(i));
             }
-
-            // all maps are the same at this point
-            // check where our keys are and pull them to front
-            final long pRosti = this.pRosti[0];
-            final long columnOffsets = Rosti.getValueOffsets(pRosti);
-
-            // skew logic assumes single key, for multiple keys skew would be different
-
-            final IntList columnSkewIndex = new IntList();
-            // key is in the middle, shift aggregates before the key one position left
-            addOffsets(columnSkewIndex, this.vafList, 0, keyColumnIndexInThisCursor, columnOffsets);
-
-            // this is offset of the key column
-            columnSkewIndex.add(0);
-
-            // add remaining aggregate columns as is
-            addOffsets(columnSkewIndex, this.vafList, keyColumnIndexInThisCursor, vafCount, columnOffsets);
-
+            this.keyColumnIndexInThisCursor = keyColumnIndexInThisCursor;
             keyColumnIndex = keyColumnIndexInBase;
+            final IntList columnSkewIndex = new IntList(columnCount);
             if (symbolTableSkewIndex != null && symbolTableSkewIndex.size() > 0) {
                 final IntList symbolSkew = new IntList(symbolTableSkewIndex.size());
                 symbolSkew.addAll(symbolTableSkewIndex);
-                cursor = new RostiRecordCursor(pRosti, columnTypes.getColumnCount(), columnSkewIndex, symbolSkew);
+                cursor = new RostiRecordCursor(columnCount, columnSkewIndex, symbolSkew);
             } else {
-                cursor = new RostiRecordCursor(pRosti, columnTypes.getColumnCount(), columnSkewIndex, null);
+                cursor = new RostiRecordCursor(columnCount, columnSkewIndex, null);
             }
 
             this.frameMemoryPools = new ObjList<>(workerCount);
@@ -422,19 +383,74 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
         return reclaimed;
     }
 
+    private void allocateRosti() {
+        final int keyType = ColumnType.tagOf(rostiColumnTypes.getColumnType(0));
+        final int vafCount = vafList.size();
+        try {
+            for (int i = 0; i < workerCount; i++) {
+                final long ptr = raf.alloc(rostiColumnTypes, rostiCapacity);
+                if (ptr == 0) {
+                    throw CairoException.nonCritical()
+                            .put("could not allocate rosti hash table")
+                            .setOutOfMemory(true);
+                }
+                pRosti[i] = ptr;
+                switch (keyType) {
+                    case ColumnType.INT -> Unsafe.putInt(Rosti.getInitialValueSlot(ptr, 0), Numbers.INT_NULL);
+                    case ColumnType.SYMBOL -> Unsafe.putInt(Rosti.getInitialValueSlot(ptr, 0), SymbolTable.VALUE_IS_NULL);
+                    default -> {
+                    }
+                }
+                // configure map with default values
+                // when our execution order is sum(x) then min(y) over the same map
+                // min(y) may not find any new keys slots(they will be created by first pass with sum(x))
+                // for aggregation function to continue, such slots have to be initialized to the
+                // appropriate value for the function.
+                for (int j = 0; j < vafCount; j++) {
+                    vafList.getQuick(j).initRosti(ptr);
+                }
+            }
+        } catch (Throwable th) {
+            for (int i = 0; i < workerCount; i++) {
+                final long ptr = pRosti[i];
+                if (ptr != 0) {
+                    pRosti[i] = 0;
+                    raf.free(ptr);
+                }
+            }
+            throw th;
+        }
+
+        // all maps are the same at this point
+        // check where our keys are and pull them to front
+        // skew logic assumes single key, for multiple keys skew would be different
+        final long columnOffsets = Rosti.getValueOffsets(pRosti[0]);
+        final IntList columnSkewIndex = cursor.columnSkewIndex;
+        // key is in the middle, shift aggregates before the key one position left
+        addOffsets(columnSkewIndex, vafList, 0, keyColumnIndexInThisCursor, columnOffsets);
+        // this is offset of the key column
+        columnSkewIndex.add(0);
+        // add remaining aggregate columns as is
+        addOffsets(columnSkewIndex, vafList, keyColumnIndexInThisCursor, vafCount, columnOffsets);
+        cursor.pRostiBig = pRosti[0];
+        isRostiAllocated = true;
+    }
+
     private RecordCursor openCursor(SqlExecutionContext executionContext) throws SqlException {
         aggregateError.clear();
         oomCounter.set(0);
-        // clear maps
-        for (int i = 0, n = pRosti.length; i < n; i++) {
-            raf.clear(pRosti[i]);
+        if (!isRostiAllocated) {
+            allocateRosti();
         }
-        // clear state of aggregate functions
-        for (int i = 0, n = vafList.size(); i < n; i++) {
-            vafList.getQuick(i).clear();
-        }
-        final PageFrameCursor pageFrameCursor = base.getPageFrameCursor(executionContext, ORDER_ASC);
         try {
+            for (int i = 0, n = pRosti.length; i < n; i++) {
+                raf.clear(pRosti[i]);
+            }
+            // clear state of aggregate functions
+            for (int i = 0, n = vafList.size(); i < n; i++) {
+                vafList.getQuick(i).clear();
+            }
+            final PageFrameCursor pageFrameCursor = base.getPageFrameCursor(executionContext, ORDER_ASC);
             return cursor.of(
                     base.getMetadata(),
                     pageFrameCursor,
@@ -443,7 +459,11 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
                     executionContext.getMemoryTracker()
             );
         } catch (Throwable th) {
-            cursor.closeUnderlyingBestEffort(th);
+            if (cursor.isOpen) {
+                cursor.closeUnderlyingBestEffort(th);
+            } else {
+                shrinkRostiBestEffort(th);
+            }
             throw th;
         }
     }
@@ -454,6 +474,20 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
                 LOG.debug().$("could not minimize rosti memory [i=").$(i).$(", currentSize=").$(Rosti.getSize(pRosti[i])).I$();
             }
         }
+    }
+
+    private @Nullable Throwable shrinkRostiBestEffort(@Nullable Throwable failure) {
+        final long[] pRosti = this.pRosti;
+        if (pRosti != null) {
+            for (int i = 0, n = pRosti.length; i < n; i++) {
+                try {
+                    raf.reset(pRosti[i], ROSTI_MINIMIZED_SIZE);
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailure(failure, th);
+                }
+            }
+        }
+        return failure;
     }
 
     @Override
@@ -516,8 +550,7 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
         private long size;
         private long slots;
 
-        public RostiRecordCursor(long pRosti, int columnCount, IntList columnSkewIndex, IntList symbolTableSkewIndex) {
-            this.pRostiBig = pRosti;
+        public RostiRecordCursor(int columnCount, IntList columnSkewIndex, IntList symbolTableSkewIndex) {
             this.columnCount = columnCount;
             this.record = new RostiRecord(columnCount);
             this.symbolTableSkewIndex = symbolTableSkewIndex;
@@ -553,11 +586,7 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
                 final PageFrameCursor fc = this.frameCursor;
                 this.frameCursor = null;
                 failure = Misc.freeBestEffort(failure, fc);
-                try {
-                    raf.reset(pRostiBig, ROSTI_MINIMIZED_SIZE);
-                } catch (Throwable th) {
-                    failure = Misc.foldCleanupFailure(failure, th);
-                }
+                failure = shrinkRostiBestEffort(failure);
             }
             return failure;
         }

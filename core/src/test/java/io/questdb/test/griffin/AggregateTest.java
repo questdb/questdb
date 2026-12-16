@@ -31,6 +31,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -38,13 +39,16 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.groupby.vect.GroupByRecordCursorFactory;
 import io.questdb.mp.MCSequence;
 import io.questdb.mp.RingQueue;
 import io.questdb.mp.Worker;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolConfiguration;
 import io.questdb.mp.WorkerPoolMode;
+import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.Numbers;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
 import io.questdb.std.Rosti;
@@ -74,6 +78,8 @@ import java.util.concurrent.atomic.AtomicReference;
 public class AggregateTest extends AbstractCairoTest {
     private static final int PAGE_FRAME_MAX_ROWS = 100;
     private static final Rnd rnd = TestUtils.generateRandom(null);
+    private static final String VECT_SUM_DDL = "CREATE TABLE tab AS (SELECT CASE WHEN x % 5 = 0 THEN NULL ELSE (x % 3)::INT END i, x l FROM long_sequence(1_000))";
+    private static final String VECT_SUM_QUERY = "SELECT i, sum(l) FROM tab";
     private final boolean enableParallelGroupBy;
     private int timestampType;
     private String timestampTypeName;
@@ -1803,6 +1809,161 @@ public class AggregateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRostiAllocatedOnFirstOpenAndShrunkOnClose() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 100);
+        final LongList tables = new LongList();
+        final AtomicInteger freeCount = new AtomicInteger();
+        final RostiAllocFacade rostiAllocFacade = new RostiAllocFacadeImpl() {
+            @Override
+            public long alloc(ColumnTypes types, long capacity) {
+                final long pRosti = super.alloc(types, capacity);
+                tables.add(pRosti);
+                return pRosti;
+            }
+
+            @Override
+            public void free(long pRosti) {
+                freeCount.incrementAndGet();
+                super.free(pRosti);
+            }
+        };
+
+        executeWithPool(
+                4, 16, rostiAllocFacade, (CairoEngine engine, SqlCompiler _, SqlExecutionContext sqlExecutionContext, String _) -> {
+                    Assert.assertEquals(4, sqlExecutionContext.getSharedQueryWorkerCount());
+                    engine.execute(VECT_SUM_DDL, sqlExecutionContext);
+                    final long rostiBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI);
+
+                    try (RecordCursorFactory factory = engine.select(VECT_SUM_QUERY, sqlExecutionContext)) {
+                        assertVectorized(factory);
+                        Assert.assertEquals(0, tables.size());
+                        Assert.assertEquals(rostiBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI));
+                    }
+                    Assert.assertEquals(0, freeCount.get());
+
+                    try (RecordCursorFactory factory = engine.select(VECT_SUM_QUERY, sqlExecutionContext)) {
+                        Assert.assertEquals(0, tables.size());
+                        Assert.assertEquals(rostiBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI));
+
+                        try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
+                            Assert.assertEquals(4, tables.size());
+                            assertRostiCapacity(tables, engine.getConfiguration().getGroupByMapCapacity());
+                        }
+                        assertRostiCapacity(tables, GroupByRecordCursorFactory.ROSTI_MINIMIZED_SIZE);
+                        assertRostiMemory(tables, rostiBefore);
+
+                        for (int i = 0; i < 3; i++) {
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                assertVectSums(cursor);
+                                cursor.toTop();
+                                assertVectSums(cursor);
+                            }
+                            Assert.assertEquals(4, tables.size());
+                            assertRostiCapacity(tables, GroupByRecordCursorFactory.ROSTI_MINIMIZED_SIZE);
+                            assertRostiMemory(tables, rostiBefore);
+                        }
+                    }
+                    Assert.assertEquals(4, freeCount.get());
+                    Assert.assertEquals(rostiBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI));
+
+                    tables.clear();
+                    try (RecordCursorFactory factory = engine.select(VECT_SUM_QUERY, sqlExecutionContext)) {
+                        try (RecordCursor shared = assertVectorized(factory).getSharedCursor(sqlExecutionContext, 1)) {
+                            Assert.assertEquals(4, tables.size());
+                            assertVectSums(shared);
+                        }
+                        assertRostiCapacity(tables, GroupByRecordCursorFactory.ROSTI_MINIMIZED_SIZE);
+                        assertRostiMemory(tables, rostiBefore);
+                    }
+                    Assert.assertEquals(8, freeCount.get());
+                    Assert.assertEquals(rostiBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI));
+                }
+        );
+    }
+
+    @Test
+    public void testRostiAllocationFailureOnFirstOpenLeavesFactoryReusable() throws Exception {
+        final AtomicInteger allocCount = new AtomicInteger();
+        final RostiAllocFacade rostiAllocFacade = new RostiAllocFacadeImpl() {
+            @Override
+            public long alloc(ColumnTypes types, long capacity) {
+                return allocCount.incrementAndGet() == 2 ? 0 : super.alloc(types, capacity);
+            }
+        };
+
+        executeWithPool(
+                4, 16, rostiAllocFacade, (CairoEngine engine, SqlCompiler _, SqlExecutionContext sqlExecutionContext, String _) -> {
+                    engine.execute(VECT_SUM_DDL, sqlExecutionContext);
+                    final long rostiBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI);
+                    try (RecordCursorFactory factory = engine.select(VECT_SUM_QUERY, sqlExecutionContext)) {
+                        assertVectorized(factory);
+                        try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
+                            Assert.fail("rosti allocation must fail");
+                        } catch (CairoException e) {
+                            Assert.assertTrue(e.isOutOfMemory());
+                            TestUtils.assertContains(e.getFlyweightMessage(), "could not allocate rosti hash table");
+                        }
+                        Assert.assertEquals(2, allocCount.get());
+                        Assert.assertEquals(rostiBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI));
+
+                        for (int i = 0; i < 2; i++) {
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                assertVectSums(cursor);
+                            }
+                        }
+                        Assert.assertEquals(6, allocCount.get());
+                    }
+                    Assert.assertEquals(rostiBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI));
+                }
+        );
+    }
+
+    @Test
+    public void testRostiShrunkWhenFirstOpenFailsAfterAllocation() throws Exception {
+        final LongList tables = new LongList();
+        final RostiAllocFacade rostiAllocFacade = new RostiAllocFacadeImpl() {
+            @Override
+            public long alloc(ColumnTypes types, long capacity) {
+                final long pRosti = super.alloc(types, capacity);
+                tables.add(pRosti);
+                return pRosti;
+            }
+        };
+
+        executeWithPool(
+                4, 16, rostiAllocFacade, (CairoEngine engine, SqlCompiler _, SqlExecutionContext sqlExecutionContext, String _) -> {
+                    engine.execute(VECT_SUM_DDL, sqlExecutionContext);
+                    final TableToken tableToken = engine.verifyTableName("tab");
+                    final long rostiBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI);
+                    try (RecordCursorFactory factory = engine.select(VECT_SUM_QUERY, sqlExecutionContext)) {
+                        assertVectorized(factory);
+                        Assert.assertTrue(engine.lockReaders(tableToken));
+                        try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
+                            Assert.fail("page frame cursor must fail while readers are locked");
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "table busy [reason=unknown]");
+                        } finally {
+                            engine.unlockReaders(tableToken);
+                        }
+                        Assert.assertEquals(4, tables.size());
+                        assertRostiCapacity(tables, GroupByRecordCursorFactory.ROSTI_MINIMIZED_SIZE);
+                        assertRostiMemory(tables, rostiBefore);
+
+                        for (int i = 0; i < 2; i++) {
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                assertVectSums(cursor);
+                            }
+                            Assert.assertEquals(4, tables.size());
+                            assertRostiCapacity(tables, GroupByRecordCursorFactory.ROSTI_MINIMIZED_SIZE);
+                            assertRostiMemory(tables, rostiBefore);
+                        }
+                    }
+                    Assert.assertEquals(rostiBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI));
+                }
+        );
+    }
+
+    @Test
     public void testRostiReallocation() throws Exception {
         configOverrideRostiAllocFacade(
                 new RostiAllocFacadeImpl() {
@@ -2286,6 +2447,46 @@ public class AggregateTest extends AbstractCairoTest {
     private static QueryAssertion assertQuery(CairoEngine engine, SqlExecutionContext sqlExecutionContext, String query) {
         return new QueryAssertion(engine, sqlExecutionContext, () -> {
         }, query);
+    }
+
+    private static void assertRostiCapacity(LongList tables, int capacity) {
+        for (int i = 0, n = tables.size(); i < n; i++) {
+            Assert.assertEquals(Numbers.ceilPow2(capacity) - 1, Rosti.getCapacity(tables.getQuick(i)));
+        }
+    }
+
+    private static void assertRostiMemory(LongList tables, long rostiBefore) {
+        long tableMemory = 0;
+        for (int i = 0, n = tables.size(); i < n; i++) {
+            tableMemory += Rosti.getAllocMemory(tables.getQuick(i));
+        }
+        Assert.assertEquals(rostiBefore + tableMemory, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI));
+    }
+
+    private static RecordCursorFactory assertVectorized(RecordCursorFactory factory) {
+        RecordCursorFactory f = factory;
+        while (f != null && !(f instanceof GroupByRecordCursorFactory)) {
+            f = f.getBaseFactory();
+        }
+        Assert.assertNotNull(f);
+        return f;
+    }
+
+    private static void assertVectSums(RecordCursor cursor) {
+        final long[] expected = new long[4];
+        for (long x = 1; x <= 1_000; x++) {
+            expected[x % 5 == 0 ? 3 : (int) (x % 3)] += x;
+        }
+        final long[] actual = new long[4];
+        int rowCount = 0;
+        final Record record = cursor.getRecord();
+        while (cursor.hasNext()) {
+            final int key = record.getInt(0);
+            actual[key == Numbers.INT_NULL ? 3 : key] += record.getLong(1);
+            rowCount++;
+        }
+        Assert.assertEquals(4, rowCount);
+        Assert.assertArrayEquals(expected, actual);
     }
 
     private static String getColumnName(int type) {
