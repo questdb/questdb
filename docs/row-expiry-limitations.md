@@ -258,13 +258,21 @@ passthrough views are the intended target.
 
 A row expires only when the predicate is `TRUE` for it. `v < 2.0` is false for a
 NULL `v`, so the row stays; `NOT (v >= 2.0)`, `v != 2.0` and `v IS NULL` are true
-for it, so the row expires. `KEEP HIGHEST/LOWEST` keeps NULL rows. Under
-`KEEP N`, where a NULL ranks depends on the column type.
+for it, so the row expires.
 
-- **Why accepted:** these are QuestDB's comparison semantics, and QuestDB has no
-  `NULLS LAST`. Rewriting predicates to treat NULL uniformly would make a policy
-  mean something other than its text.
-- **Pinned by:** `MatViewExpireRowsTest.testExpireScalarNullRowsFollowPredicateTruthValue`.
+`KEEP N HIGHEST|LOWEST` sorts by the column, and NULL ranks below every value,
+whatever the column type. `KEEP N HIGHEST` expires NULL rows first and
+`KEEP N LOWEST` keeps them first. A policy cannot choose the place of NULL:
+it takes no `NULLS FIRST` or `NULLS LAST`. `KEEP HIGHEST/LOWEST` without `N`
+does not sort and keeps every NULL row, except that a stored infinity is
+compared as a number: `HIGHEST` expires `-Infinity` and `LOWEST` expires
+`Infinity`.
+
+- **Why accepted:** these are QuestDB's comparison semantics. Rewriting
+  predicates to treat NULL uniformly would make a policy mean something other
+  than its text.
+- **Pinned by:** `MatViewExpireRowsTest.testExpireScalarNullRowsFollowPredicateTruthValue`,
+  `RowExpiryWindowTest.testKeepNNullRankIsTheSameForEveryType`.
 
 ### Arithmetic that overflows wraps
 
