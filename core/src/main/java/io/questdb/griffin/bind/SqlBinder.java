@@ -655,6 +655,17 @@ public final class SqlBinder implements Mutable {
         return ctx.functionSources.bind(expression, ctx.functionBinder, executionContext);
     }
 
+    /**
+     * Binds long_sequence(1), the one row that an UNNEST expands when it leads a join, as SqlParser spells it for an
+     * UNNEST that leads FROM.
+     */
+    LogicalPlan bindOneRowSource(int position, SqlExecutionContext executionContext) throws SqlException {
+        final ExpressionNode call = ctx.bindingExpressions.next().of(ExpressionNode.FUNCTION, "long_sequence", 0, position);
+        call.paramCount = 1;
+        call.rhs = ctx.bindingExpressions.next().of(ExpressionNode.CONSTANT, "1", 0, position);
+        return bindFunctionSource(call, executionContext);
+    }
+
     LogicalPlan bindQuery(QueryModel model, SqlExecutionContext executionContext) throws SqlException {
         enterModel(model);
         final BindScope scope = ctx.scope();

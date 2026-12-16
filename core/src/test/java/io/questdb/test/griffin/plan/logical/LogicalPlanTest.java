@@ -488,9 +488,9 @@ public class LogicalPlanTest {
     }
 
     @Test
-    public void testSchemaNameScopeHidesLaterColumns() {
+    public void testSchemaNameScopeRanksColumns() {
         // a wide schema builds its name index after a few lookups and extends it over the columns added later, so each
-        // schema answers many lookups; the model counts the columns that match in the scope and after it
+        // schema answers many lookups; the model counts the columns that match in the scope, before it and after it
         final Rnd rnd = TestUtils.generateRandom(LOG);
         final String[] names = {"a", "A", "b", "c", "long_name", "LONG_name", "d"};
         final String[] qualifiers = {"t", "u", "v"};
@@ -508,22 +508,25 @@ public class LogicalPlanTest {
                     columnNames.add(isVisible ? name : null);
                     columnQualifiers.add(qualifier);
                 }
-                final int scope = rnd.nextInt(columnNames.size() + 1);
+                final int scopeHi = rnd.nextInt(columnNames.size() + 1);
+                final int scopeLo = rnd.nextBoolean() ? 0 : rnd.nextInt(scopeHi + 1);
                 final String name = names[rnd.nextInt(names.length)];
                 final String qualifier = rnd.nextBoolean() ? null : qualifiers[rnd.nextInt(qualifiers.length)];
-                int first = -1;
-                int scopeMatches = 0;
-                int laterMatches = 0;
+                final int[] firstMatches = {-1, -1, -1};
+                final int[] matchCounts = new int[3];
                 for (int c = 0, n = columnNames.size(); c < n; c++) {
                     if (name.equalsIgnoreCase(columnNames.getQuick(c)) && (qualifier == null || qualifier.equals(columnQualifiers.getQuick(c)))) {
-                        first = first < 0 ? c : first;
-                        scopeMatches += c < scope ? 1 : 0;
-                        laterMatches += c < scope ? 0 : 1;
+                        final int rank = scopeHi == 0 || c >= scopeLo && c < scopeHi ? 0 : c < scopeLo ? 1 : 2;
+                        firstMatches[rank] = firstMatches[rank] < 0 ? c : firstMatches[rank];
+                        matchCounts[rank]++;
                     }
                 }
-                final boolean isAmbiguous = scopeMatches > 1 || scopeMatches == 0 && laterMatches > 1;
-                schema.setNameScope(scope);
-                Assert.assertEquals(isAmbiguous ? OutputSchema.COLUMN_AMBIGUOUS : first, schema.getColumnIndexQuiet(qualifier, "x." + name, 2, 2 + name.length()));
+                int expected = -1;
+                for (int rank = 0; rank < 3 && expected == -1; rank++) {
+                    expected = matchCounts[rank] > 1 ? OutputSchema.COLUMN_AMBIGUOUS : firstMatches[rank];
+                }
+                schema.setNameScope(scopeLo, scopeHi);
+                Assert.assertEquals(expected, schema.getColumnIndexQuiet(qualifier, "x." + name, 2, 2 + name.length()));
             }
         }
     }

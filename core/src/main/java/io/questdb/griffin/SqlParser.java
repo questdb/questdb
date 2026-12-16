@@ -6862,7 +6862,10 @@ public class SqlParser {
 
         // UNNEST in comma position: FROM t, UNNEST(...)
         if (isUnnestKeyword(tok) && joinType == QueryModel.JOIN_CROSS) {
-            return parseUnnest(lexer, model, decls, sqlParserCallback);
+            final QueryModel unnestModel = parseUnnest(lexer, model, decls, sqlParserCallback);
+            unnestModel.setSourcePosition(sourcePosition);
+            unnestModel.setIsCommaJoin(isCommaJoin);
+            return unnestModel;
         }
 
         if (isLateralKeyword(tok) && joinType != QueryModel.JOIN_LATERAL_CROSS) {

@@ -2013,17 +2013,22 @@ final class FilterPushdown implements OptimiserPass {
     /**
      * Moves each conjunct of the predicate, which the step at {@code position} filters with, that reads one input once
      * master key columns read as slave key columns, see {@link #pushKeySubstitutedConjunct}, and returns those that stay.
+     * A conjunct it moves into an input that holds a join moves on into that join, which runs this method for the inner
+     * join before the next conjunct of this one, so the method restores the join and position it replaced.
      */
     private BoundExpression pushKeySubstitutedConjuncts(JoinPlan join, BoundExpression predicate, int position) throws SqlException {
         if (predicate == null) {
             return null;
         }
+        final JoinPlan previousJoin = substitutedJoin;
+        final int previousPosition = substitutedPosition;
         substitutedJoin = join;
         substitutedPosition = position;
         try {
             return context.getRewriter().retainConjuncts(predicate, unsubstitutedJoinConjuncts);
         } finally {
-            substitutedJoin = null;
+            substitutedJoin = previousJoin;
+            substitutedPosition = previousPosition;
         }
     }
 

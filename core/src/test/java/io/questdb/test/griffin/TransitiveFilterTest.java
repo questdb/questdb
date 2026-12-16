@@ -1385,6 +1385,52 @@ public class TransitiveFilterTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testKeySubstitutedFiltersMoveIntoInputJoin() throws Exception {
+        // d.y > o.k filters the join on d.x = a.x twice, in ON and in WHERE. Once the join reads its LATERAL outer
+        // column through a key, each conjunct moves into the input of d, which holds a join of its own and moves it
+        // on into that join, before the second conjunct moves.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, k INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, 2), (3, null), (4, 1), (5, 3), (6, 4), (7, 0)");
+            execute("CREATE TABLE a (id INT, x INT, y INT)");
+            execute("INSERT INTO a VALUES (10, 1, 1), (11, 2, 2), (12, null, 3), (13, 3, null), (14, 1, 0), (15, 2, 5)");
+            execute("CREATE TABLE c (id INT, x INT, y INT)");
+            execute("INSERT INTO c VALUES (30, 2, 1), (31, 3, 2), (32, null, null), (33, 1, 4), (34, 5, 0)");
+            execute("CREATE TABLE d (id INT, x INT, y INT)");
+            execute("INSERT INTO d VALUES (40, 1, 1), (41, 4, 2), (42, 3, null), (43, 2, 3)");
+            final String body = """
+                    SELECT a.id aid, c.id cid, d.id did FROM a
+                    JOIN (SELECT * FROM c WHERE y > o.k) c ON c.x = a.x
+                    JOIN (SELECT x, y, id FROM d WHERE x <> o.k) d ON d.x = a.x AND d.y > o.k
+                    WHERE d.y > o.k""";
+            final String matches = """
+                    7\t10\t33\t40
+                    7\t11\t30\t43
+                    7\t14\t33\t40
+                    7\t15\t30\t43
+                    """;
+            for (String join : new String[]{"JOIN", "CROSS JOIN"}) {
+                assertQuery("SELECT o.id oid, l.* FROM o " + join + " LATERAL (" + body + ") l ORDER BY 1, 2, 3, 4")
+                        .noLeakCheck()
+                        .sizeMayVary()
+                        .returns("oid\taid\tcid\tdid\n" + matches);
+            }
+            assertQuery("SELECT o.id oid, l.* FROM o LEFT JOIN LATERAL (" + body + ") l ORDER BY 1, 2, 3, 4")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns("""
+                            oid\taid\tcid\tdid
+                            1\tnull\tnull\tnull
+                            2\tnull\tnull\tnull
+                            3\tnull\tnull\tnull
+                            4\tnull\tnull\tnull
+                            5\tnull\tnull\tnull
+                            6\tnull\tnull\tnull
+                            """ + matches);
+        });
+    }
+
     private void createKeyClassRows() throws Exception {
         execute("CREATE TABLE kc_a(k INT,s SYMBOL,x INT)");
         execute("CREATE TABLE kc_b(k INT,s SYMBOL,x INT)");

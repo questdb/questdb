@@ -2196,6 +2196,356 @@ public class JoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCommaJoinAfterUnnest() throws Exception {
+        // FROM C, UNNEST(...) u(x) RIGHT JOIN D ON ... reads as C, (u RIGHT JOIN D ON ...), as in PostgreSQL: the ON
+        // clause sees u and D, and D's unmatched rows repeat for every row of C. An ON clause that reads C keeps
+        // the comma binding like CROSS JOIN.
+        assertMemoryLeak(() -> {
+            createTablesForCommaJoinOnScope(false);
+            execute("CREATE TABLE T (id INT, arr DOUBLE[])");
+            execute("INSERT INTO T VALUES (1, ARRAY[1.0, 5.0]), (2, ARRAY[3.0]), (3, ARRAY[20.0]), (4, null)");
+            assertQuery("SELECT C.x cx, u.x ux, dk, w FROM C, UNNEST(ARRAY[1.0, 5.0]) u(x) LEFT JOIN D ON D.dk = C.k AND D.w > x ORDER BY cx, ux")
+                    .noLeakCheck()
+                    .returns("""
+                            cx\tux\tdk\tw
+                            3\t1.0\t1\t2
+                            3\t5.0\tnull\tnull
+                            4\t1.0\t2\t9
+                            4\t5.0\t2\t9
+                            """);
+            assertQuery("SELECT C.x cx, u.x ux, dk, w FROM C, UNNEST(ARRAY[1.0, 5.0]) u(x) JOIN D ON D.dk = C.k AND D.w > X ORDER BY cx, ux")
+                    .noLeakCheck()
+                    .returns("""
+                            cx\tux\tdk\tw
+                            3\t1.0\t1\t2
+                            4\t1.0\t2\t9
+                            4\t5.0\t2\t9
+                            """);
+            assertQuery("SELECT C.x cx, u.x ux, dk, w FROM C, UNNEST(ARRAY[3.0]) u(x) RIGHT JOIN D ON D.w > x ORDER BY cx, dk")
+                    .noLeakCheck()
+                    .returns("""
+                            cx\tux\tdk\tw
+                            3\tnull\t1\t2
+                            3\t3.0\t2\t9
+                            4\tnull\t1\t2
+                            4\t3.0\t2\t9
+                            """);
+            assertQuery("SELECT C.x cx, u.x ux, dk, w FROM C, UNNEST(ARRAY[3.0, 20.0]) u(x) FULL JOIN D ON D.w > x ORDER BY cx, dk")
+                    .noLeakCheck()
+                    .returns("""
+                            cx\tux\tdk\tw
+                            3\t20.0\tnull\tnull
+                            3\tnull\t1\t2
+                            3\t3.0\t2\t9
+                            4\t20.0\tnull\tnull
+                            4\tnull\t1\t2
+                            4\t3.0\t2\t9
+                            """);
+            assertQuery("SELECT C.x cx, u.x ux, n, dk, w FROM C, UNNEST(ARRAY[3.0, 20.0]) WITH ORDINALITY u(x, n) RIGHT JOIN D ON D.w > x ORDER BY cx, dk")
+                    .noLeakCheck()
+                    .returns("""
+                            cx\tux\tn\tdk\tw
+                            3\tnull\tnull\t1\t2
+                            3\t3.0\t1\t2\t9
+                            4\tnull\tnull\t1\t2
+                            4\t3.0\t1\t2\t9
+                            """);
+            assertQuery("SELECT C.x cx, ordinality, dk FROM C, UNNEST(ARRAY[3.0]) WITH ORDINALITY u(x) FULL JOIN D ON D.w > x ORDER BY cx, dk")
+                    .noLeakCheck()
+                    .returns("""
+                            cx\tordinality\tdk
+                            3\tnull\t1
+                            3\t1\t2
+                            4\tnull\t1
+                            4\t1\t2
+                            """);
+            // the UNNEST reads each row of T
+            assertQuery("SELECT id, v, dk, w FROM T, UNNEST(T.arr) u(v) RIGHT JOIN D ON D.w > v ORDER BY id, dk, v")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tv\tdk\tw
+                            1\t1.0\t1\t2
+                            1\t1.0\t2\t9
+                            1\t5.0\t2\t9
+                            2\tnull\t1\t2
+                            2\t3.0\t2\t9
+                            3\tnull\t1\t2
+                            3\tnull\t2\t9
+                            4\tnull\t1\t2
+                            4\tnull\t2\t9
+                            """);
+            assertQuery("SELECT id, v, dk, w FROM T, UNNEST(arr) u(v) FULL JOIN D ON D.w > v ORDER BY id, dk, v")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tv\tdk\tw
+                            1\t1.0\t1\t2
+                            1\t1.0\t2\t9
+                            1\t5.0\t2\t9
+                            2\tnull\t1\t2
+                            2\t3.0\t2\t9
+                            3\t20.0\tnull\tnull
+                            3\tnull\t1\t2
+                            3\tnull\t2\t9
+                            4\tnull\t1\t2
+                            4\tnull\t2\t9
+                            """);
+            // the ON clause reads C, so the outer join NULL-extends C and u together
+            assertQuery("SELECT C.x cx, u.x ux, dk, w FROM C, UNNEST(ARRAY[2.0]) u(x) RIGHT JOIN D ON D.dk = C.k AND D.w > x ORDER BY dk")
+                    .noLeakCheck()
+                    .returns("""
+                            cx\tux\tdk\tw
+                            null\tnull\t1\t2
+                            4\t2.0\t2\t9
+                            """);
+            assertQuery("SELECT C.x cx, u.x ux, F.x fx FROM C, UNNEST(ARRAY[3.0]) u(x), F ORDER BY cx")
+                    .noLeakCheck()
+                    .returns("""
+                            cx\tux\tfx
+                            3\t3.0\t7
+                            4\t3.0\t7
+                            """);
+            final String crossJoin = "SELECT * FROM C CROSS JOIN UNNEST(ARRAY[1.0]) u(x) LEFT JOIN D ON D.dk = C.k AND D.w > x";
+            assertExceptionNoLeakCheck(crossJoin, crossJoin.lastIndexOf('x'), "Ambiguous column [name=x]");
+            final String missingColumn = "SELECT * FROM T, UNNEST(T.nope) u(v) RIGHT JOIN D ON D.w > v";
+            assertExceptionNoLeakCheck(missingColumn, missingColumn.indexOf("T.nope"), "Invalid column: nope");
+            final String laterColumn = "SELECT * FROM T, UNNEST(D.w) u(v) FULL JOIN D ON D.w > v";
+            assertExceptionNoLeakCheck(laterColumn, laterColumn.indexOf("D.w"), "Invalid column: D.w");
+            final String unknownFunction = "SELECT * FROM T, UNNEST(nope_fn(T.arr)) u(v) RIGHT JOIN D ON D.w > v";
+            assertExceptionNoLeakCheck(unknownFunction, unknownFunction.indexOf("nope_fn"), "unknown function name: nope_fn(DOUBLE[])");
+            final String prefixArgument = "SELECT * FROM T, UNNEST(array_cum_sum(T.id)) u(v) RIGHT JOIN D ON D.w > v";
+            assertExceptionNoLeakCheck(prefixArgument, prefixArgument.indexOf("T.id"), "argument type mismatch for function `array_cum_sum`");
+            final String outerArgument = "SELECT * FROM T o, LATERAL (SELECT * FROM T, UNNEST(array_cum_sum(o.id)) u(v) RIGHT JOIN D ON D.w > v) l";
+            assertExceptionNoLeakCheck(outerArgument, outerArgument.indexOf("o.id"), "argument type mismatch for function `array_cum_sum`");
+        });
+    }
+
+    @Test
+    public void testCommaJoinOnNameAmbiguousInItsGroup() throws Exception {
+        // An ON clause sees the FROM items after the last comma before its join. A name that two of them share is
+        // ambiguous, as it is in PostgreSQL; so is a name that no item of the group has and two earlier items share.
+        // WHERE sees every FROM item.
+        assertMemoryLeak(() -> {
+            for (boolean isWide : new boolean[]{false, true}) {
+                createTablesForCommaJoinOnScope(isWide);
+                for (String[] testCase : new String[][]{
+                        {"SELECT * FROM A, B CROSS JOIN C LEFT JOIN D ON D.dk = C.k AND D.w > x", "x", "Ambiguous column [name=x]"},
+                        {"SELECT * FROM A, B CROSS JOIN C JOIN D ON D.dk = C.k AND D.w > x", "x", "Ambiguous column [name=x]"},
+                        {"SELECT * FROM A, B CROSS JOIN C RIGHT JOIN D ON D.dk = C.k AND D.w > x", "x", "Ambiguous column [name=x]"},
+                        {"SELECT * FROM A, B CROSS JOIN C FULL JOIN D ON D.dk = C.k AND D.w > X", "X", "Ambiguous column [name=X]"},
+                        {"SELECT * FROM A, B CROSS JOIN C LEFT JOIN D ON D.dk = C.k AND D.w > \"X\"", "\"X\"", "Ambiguous column [name=X]"},
+                        {"SELECT * FROM A CROSS JOIN B CROSS JOIN C LEFT JOIN D ON D.dk = C.k AND D.w > x", "x", "Ambiguous column [name=x]"},
+                        {"SELECT * FROM B, C, A LEFT JOIN D ON D.dk = A.a AND D.w > x", "x", "Ambiguous column [name=x]"},
+                        {"SELECT * FROM A, B, C LEFT JOIN D ON D.dk = C.k AND D.w > x WHERE x > 0", "x", "Ambiguous column [name=x]"},
+                        {"SELECT * FROM A, B, C LEFT JOIN D ON D.dk = C.k AND D.w > nope", "nope", "Invalid column: nope"}
+                }) {
+                    assertExceptionNoLeakCheck(testCase[0], testCase[0].lastIndexOf(testCase[1]), testCase[2]);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testCommaJoinOnNameFallsBackToEarlierItems() throws Exception {
+        // A name of an ON clause that no FROM item after the last comma before its join has resolves among the
+        // earlier items. PostgreSQL rejects it; QuestDB accepts it, as it does a qualified name of an earlier item.
+        assertMemoryLeak(() -> {
+            for (boolean isWide : new boolean[]{false, true}) {
+                createTablesForCommaJoinOnScope(isWide);
+                final String query = "SELECT a, B.x bx, v, C.x cx, k, dk, w FROM %s ORDER BY a, bx, cx, dk";
+                for (String from : new String[]{
+                        "A, B, C LEFT JOIN D ON D.dk = C.k AND v > D.w * 2",
+                        "A, B, C LEFT JOIN D ON D.dk = C.k AND V > D.w * 2",
+                        "A, B, C LEFT JOIN D ON D.dk = C.k AND B.v > D.w * 2",
+                        "A, B, C LEFT JOIN D ON D.dk = C.k AND b.V > D.w * 2"
+                }) {
+                    assertQuery(query.formatted(from))
+                            .noLeakCheck()
+                            .returns("""
+                                    a\tbx\tv\tcx\tk\tdk\tw
+                                    1\t1\t10\t3\t1\t1\t2
+                                    1\t1\t10\t4\t2\tnull\tnull
+                                    1\t5\t20\t3\t1\t1\t2
+                                    1\t5\t20\t4\t2\t2\t9
+                                    2\t1\t10\t3\t1\t1\t2
+                                    2\t1\t10\t4\t2\tnull\tnull
+                                    2\t5\t20\t3\t1\t1\t2
+                                    2\t5\t20\t4\t2\t2\t9
+                                    """);
+                }
+                assertQuery(query.formatted("A, B, C LEFT JOIN D ON D.dk = C.k AND D.w > B.x"))
+                        .noLeakCheck()
+                        .returns("""
+                                a\tbx\tv\tcx\tk\tdk\tw
+                                1\t1\t10\t3\t1\t1\t2
+                                1\t1\t10\t4\t2\t2\t9
+                                1\t5\t20\t3\t1\tnull\tnull
+                                1\t5\t20\t4\t2\t2\t9
+                                2\t1\t10\t3\t1\t1\t2
+                                2\t1\t10\t4\t2\t2\t9
+                                2\t5\t20\t3\t1\tnull\tnull
+                                2\t5\t20\t4\t2\t2\t9
+                                """);
+                // an earlier item hides a later one
+                assertQuery("SELECT B.x bx, a, dk, w FROM B, A LEFT JOIN D ON D.dk = A.a AND D.w > x, F ORDER BY bx, a")
+                        .noLeakCheck()
+                        .returns("""
+                                bx\ta\tdk\tw
+                                1\t1\t1\t2
+                                1\t2\t2\t9
+                                5\t1\tnull\tnull
+                                5\t2\t2\t9
+                                """);
+                // the ON clause reads B, so the comma binds like CROSS JOIN and the outer join NULL-extends A, B and C
+                assertQuery(query.formatted("A, B, C RIGHT JOIN D ON D.dk = C.k AND D.w > x AND v > 0"))
+                        .noLeakCheck()
+                        .returns("""
+                                a\tbx\tv\tcx\tk\tdk\tw
+                                null\tnull\tnull\tnull\tnull\t1\t2
+                                1\t1\t10\t4\t2\t2\t9
+                                1\t5\t20\t4\t2\t2\t9
+                                2\t1\t10\t4\t2\t2\t9
+                                2\t5\t20\t4\t2\t2\t9
+                                """);
+                assertQuery(query.formatted("A, B, C FULL JOIN D ON D.dk = C.k AND D.w > x AND v > 0"))
+                        .noLeakCheck()
+                        .returns("""
+                                a\tbx\tv\tcx\tk\tdk\tw
+                                null\tnull\tnull\tnull\tnull\t1\t2
+                                1\t1\t10\t3\t1\tnull\tnull
+                                1\t1\t10\t4\t2\t2\t9
+                                1\t5\t20\t3\t1\tnull\tnull
+                                1\t5\t20\t4\t2\t2\t9
+                                2\t1\t10\t3\t1\tnull\tnull
+                                2\t1\t10\t4\t2\t2\t9
+                                2\t5\t20\t3\t1\tnull\tnull
+                                2\t5\t20\t4\t2\t2\t9
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testCommaJoinOnNameResolvesInItsGroup() throws Exception {
+        // A comma binds looser than JOIN, so FROM A, B, C LEFT JOIN D ON ... reads as A, B, (C LEFT JOIN D ON ...),
+        // as in PostgreSQL: the ON clause sees C and D, and x, which B and C share, names C.x. An item before the last
+        // comma, or after the join, that shares the name does not make it ambiguous.
+        assertMemoryLeak(() -> {
+            for (boolean isWide : new boolean[]{false, true}) {
+                createTablesForCommaJoinOnScope(isWide);
+                final String query = "%sSELECT a, B.x bx, v, C.x cx, k, dk, w FROM %s ORDER BY a, bx, cx, dk";
+                for (String[] testCase : new String[][]{
+                        {"", "A, B, C LEFT JOIN D ON D.dk = C.k AND D.w > x"},
+                        {"", "A CROSS JOIN B, C LEFT OUTER JOIN D ON D.dk = C.k AND D.w > x"},
+                        {"", "A, B, C LEFT JOIN D ON D.dk = C.k AND D.w > X"},
+                        {"", "A, B, C LEFT JOIN D ON D.dk = C.k AND D.w > \"X\""},
+                        {"", "A, B, F, C LEFT JOIN D ON D.dk = C.k AND D.w > x"},
+                        {"", "A, B, C LEFT JOIN D ON D.dk = C.k AND D.w > x, F"},
+                        {"", "A, B, C LEFT JOIN D ON D.dk = C.k AND D.w > x, F, (SELECT x FROM F) G"},
+                        {"", "A, (SELECT x, v FROM B) B, (SELECT * FROM C) C LEFT JOIN D ON D.dk = C.k AND D.w > x"},
+                        {"WITH bb AS (SELECT x, v FROM B) ", "A, bb B, C LEFT JOIN D ON D.dk = C.k AND D.w > x"}
+                }) {
+                    assertQuery(query.formatted(testCase[0], testCase[1]))
+                            .noLeakCheck()
+                            .withPlanContaining("filter: C.x<D.w")
+                            .returns("""
+                                    a\tbx\tv\tcx\tk\tdk\tw
+                                    1\t1\t10\t3\t1\tnull\tnull
+                                    1\t1\t10\t4\t2\t2\t9
+                                    1\t5\t20\t3\t1\tnull\tnull
+                                    1\t5\t20\t4\t2\t2\t9
+                                    2\t1\t10\t3\t1\tnull\tnull
+                                    2\t1\t10\t4\t2\t2\t9
+                                    2\t5\t20\t3\t1\tnull\tnull
+                                    2\t5\t20\t4\t2\t2\t9
+                                    """);
+                }
+                assertQuery(query.formatted("", "A, B, C JOIN D ON D.dk = C.k AND D.w > x"))
+                        .noLeakCheck()
+                        .returns("""
+                                a\tbx\tv\tcx\tk\tdk\tw
+                                1\t1\t10\t4\t2\t2\t9
+                                1\t5\t20\t4\t2\t2\t9
+                                2\t1\t10\t4\t2\t2\t9
+                                2\t5\t20\t4\t2\t2\t9
+                                """);
+                assertQuery(query.formatted("", "A, B, C RIGHT JOIN D ON D.dk = C.k AND D.w > x"))
+                        .noLeakCheck()
+                        .returns("""
+                                a\tbx\tv\tcx\tk\tdk\tw
+                                1\t1\t10\tnull\tnull\t1\t2
+                                1\t1\t10\t4\t2\t2\t9
+                                1\t5\t20\tnull\tnull\t1\t2
+                                1\t5\t20\t4\t2\t2\t9
+                                2\t1\t10\tnull\tnull\t1\t2
+                                2\t1\t10\t4\t2\t2\t9
+                                2\t5\t20\tnull\tnull\t1\t2
+                                2\t5\t20\t4\t2\t2\t9
+                                """);
+                assertQuery(query.formatted("", "A, B, C FULL JOIN D ON D.dk = C.k AND D.w > x"))
+                        .noLeakCheck()
+                        .returns("""
+                                a\tbx\tv\tcx\tk\tdk\tw
+                                1\t1\t10\tnull\tnull\t1\t2
+                                1\t1\t10\t3\t1\tnull\tnull
+                                1\t1\t10\t4\t2\t2\t9
+                                1\t5\t20\tnull\tnull\t1\t2
+                                1\t5\t20\t3\t1\tnull\tnull
+                                1\t5\t20\t4\t2\t2\t9
+                                2\t1\t10\tnull\tnull\t1\t2
+                                2\t1\t10\t3\t1\tnull\tnull
+                                2\t1\t10\t4\t2\t2\t9
+                                2\t5\t20\tnull\tnull\t1\t2
+                                2\t5\t20\t3\t1\tnull\tnull
+                                2\t5\t20\t4\t2\t2\t9
+                                """);
+                // the group of the second ON clause holds C, D and E
+                assertQuery("SELECT a, B.x bx, C.x cx, dk, ew FROM A, B, C JOIN D ON D.dk = C.k LEFT JOIN E ON E.ew > x ORDER BY a, bx, cx")
+                        .noLeakCheck()
+                        .returns("""
+                                a\tbx\tcx\tdk\tew
+                                1\t1\t3\t1\t5
+                                1\t1\t4\t2\t5
+                                1\t5\t3\t1\t5
+                                1\t5\t4\t2\t5
+                                2\t1\t3\t1\t5
+                                2\t1\t4\t2\t5
+                                2\t5\t3\t1\t5
+                                2\t5\t4\t2\t5
+                                """);
+                // a standalone UNNEST is the first item of the join
+                assertQuery("SELECT u.x ux, C.x cx, dk, w FROM UNNEST(ARRAY[1.0]) u(x), C LEFT JOIN D ON D.dk = C.k AND D.w > x ORDER BY cx")
+                        .noLeakCheck()
+                        .returns("""
+                                ux\tcx\tdk\tw
+                                1.0\t3\tnull\tnull
+                                1.0\t4\t2\t9
+                                """);
+                assertQuery("SELECT s, L.x lx, C.x cx, dk, w FROM L, C LEFT JOIN D ON D.dk = C.k AND D.w > x LATEST ON ts PARTITION BY s ORDER BY s, cx")
+                        .noLeakCheck()
+                        .returns("""
+                                s\tlx\tcx\tdk\tw
+                                a\t1\t3\tnull\tnull
+                                a\t1\t4\t2\t9
+                                b\t0\t3\tnull\tnull
+                                b\t0\t4\t2\t9
+                                """);
+                // F is the only item of the group that has x
+                assertQuery("SELECT B.x bx, C.x cx, F.x fx, dk, w FROM B, C, F LEFT JOIN D ON D.w > x ORDER BY bx, cx")
+                        .noLeakCheck()
+                        .returns("""
+                                bx\tcx\tfx\tdk\tw
+                                1\t3\t7\t2\t9
+                                1\t4\t7\t2\t9
+                                5\t3\t7\t2\t9
+                                5\t4\t7\t2\t9
+                                """);
+            }
+        });
+    }
+
+    @Test
     public void testConstantFalseJoinKeepsDesignatedTimestamp() throws Exception {
         // A constant-false ON or WHERE empties the join, whose empty factory copies the join's metadata. The consumers
         // that read the join's designated timestamp still bind it, so they return no rows instead of failing.
@@ -26836,6 +27186,31 @@ public class JoinTest extends AbstractCairoTest {
                     ('2024-01-02T09:00:00.000000Z', 'A', 104.0),
                     ('2024-01-02T09:00:01.000000Z', 'A', 105.0)""");
         execute("INSERT INTO weights VALUES ('A', 10.0), ('B', 20.0)");
+    }
+
+    private void createTablesForCommaJoinOnScope(boolean isWide) throws SqlException {
+        // x exists in B, C, F and L; the columns of a wide A make the join look its names up through an index
+        for (String table : new String[]{"A", "B", "C", "D", "E", "F", "L"}) {
+            execute("DROP TABLE IF EXISTS " + table);
+        }
+        final StringBuilder padding = new StringBuilder();
+        for (int i = 0; isWide && i < 20; i++) {
+            padding.append(", p").append(i).append(" INT");
+        }
+        execute("CREATE TABLE A (a INT" + padding + ")");
+        execute("INSERT INTO A (a) VALUES (1), (2)");
+        execute("CREATE TABLE B (x INT, v INT)");
+        execute("INSERT INTO B VALUES (1, 10), (5, 20)");
+        execute("CREATE TABLE C (x INT, k INT)");
+        execute("INSERT INTO C VALUES (3, 1), (4, 2)");
+        execute("CREATE TABLE D (dk INT, w INT)");
+        execute("INSERT INTO D VALUES (1, 2), (2, 9)");
+        execute("CREATE TABLE E (ew INT)");
+        execute("INSERT INTO E VALUES (2), (5)");
+        execute("CREATE TABLE F (x INT)");
+        execute("INSERT INTO F VALUES (7)");
+        execute("CREATE TABLE L (s SYMBOL, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("INSERT INTO L VALUES ('a', 7, '2024-01-01'), ('a', 1, '2024-01-02'), ('b', 0, '2024-01-01')");
     }
 
     private void createTablesForCrossJoinBeforeRightJoin() throws SqlException {

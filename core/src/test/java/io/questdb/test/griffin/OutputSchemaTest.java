@@ -246,7 +246,7 @@ public class OutputSchemaTest {
             add(schema, 101, "dup", "a");
             add(schema, 102, "dup", "a");
             final int scope = schema.getColumnCount();
-            schema.setNameScope(scope);
+            schema.setNameScope(0, scope);
             add(schema, 103, "k", "a");
             add(schema, 104, "late", "a");
             add(schema, 105, "late", "a");
@@ -257,6 +257,13 @@ public class OutputSchemaTest {
                 Assert.assertEquals(OutputSchema.COLUMN_AMBIGUOUS, schema.getColumnIndexQuiet("a", "late", 0, 4));
                 Assert.assertEquals(scope + 3, schema.getColumnIndexQuiet("a", "once", 0, 4));
                 Assert.assertEquals(-1, schema.getColumnIndexQuiet("b", "once", 0, 4));
+            }
+            // the columns before the scope hide the later ones, and the scope hides them
+            schema.setNameScope(padding + 2, scope);
+            for (int i = 0; i < 20; i++) {
+                Assert.assertEquals(padding, schema.getColumnIndexQuiet("a", "k", 0, 1));
+                Assert.assertEquals(padding + 2, schema.getColumnIndexQuiet("a", "dup", 0, 3));
+                Assert.assertEquals(OutputSchema.COLUMN_AMBIGUOUS, schema.getColumnIndexQuiet("a", "late", 0, 4));
             }
         }
     }
