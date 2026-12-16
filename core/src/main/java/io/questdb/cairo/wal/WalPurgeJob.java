@@ -45,6 +45,7 @@ import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.log.LogRecord;
 import io.questdb.mp.SynchronizedJob;
+import io.questdb.std.CharSequenceLongHashMap;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntHashSet;
@@ -97,6 +98,7 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
     private int idleSavePointStart;
     private int idleSweepIndex;
     private long last = 0;
+    private boolean seqPartDeleteFailed;
     private TableToken tableToken;
 
     public WalPurgeJob(CairoEngine engine, FilesFacade ff, Clock clock) {
@@ -186,13 +188,15 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
         try {
             this.tableToken = tableToken;
             this.logic.reset(tableToken);
+            this.seqPartDeleteFailed = false;
             onDiskWalIDSet.clear();
 
+            final boolean droppedBeforeSweep = lastTxn < 0 && engine.isTableDropped(tableToken);
             boolean tableDropped = false;
             boolean hasPendingTasks;
             try {
                 hasPendingTasks = discoverWalSegments();
-                hasPendingTasks |= discoverSequencerParts();
+                discoverSequencerParts();
             } catch (Throwable th) {
                 logic.releaseLocks();
                 throw th;
@@ -200,7 +204,7 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
 
             if (logic.hasOnDiskSegments()) {
                 try {
-                    tableDropped = fetchSequencerPairs();
+                    tableDropped = fetchSequencerPairs(droppedBeforeSweep, hasPendingTasks);
                 } catch (Throwable th) {
                     logic.releaseLocks();
                     throw th;
@@ -224,7 +228,7 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
                 logic.run();
             }
 
-            if (tableDropped || (lastTxn < 0 && engine.isTableDropped(tableToken))) {
+            if (tableDropped || droppedBeforeSweep) {
                 if (hasPendingTasks) {
                     LOG.debug().$("table is dropped, but has WALs containing segments with pending tasks [table=")
                             .$(tableToken).I$();
@@ -236,6 +240,20 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
                                 tableToken.getDirName()
                         ) != TableUtils.TABLE_EXISTS
                 ) {
+                    if (!droppedBeforeSweep) {
+                        // The table transitioned from live to dropped mid-sweep: discovery above ran
+                        // against pre-drop state and may have missed WAL segments, sequencer parts,
+                        // or upload markers created right before the drop. Defer final removal to the
+                        // next sweep so discovery runs against the post-drop state.
+                        LOG.debug().$("table was dropped mid-sweep, deferring final removal to next sweep [table=")
+                                .$(tableToken).I$();
+                        return;
+                    }
+                    if (logic.hasUnpurgedSeqParts() || seqPartDeleteFailed || hasBackupSeqPartLock()) {
+                        LOG.debug().$("table is dropped, but has sequencer parts with pending tasks [table=")
+                                .$(tableToken).I$();
+                        return;
+                    }
                     if (!engine.lockWalWriters(tableToken)) {
                         // There are active WAL writers
                         // potentially opened after the table director is scanned above.
@@ -244,6 +262,14 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
                         return;
                     }
                     try {
+                        // Re-check under the WAL writer lock after table files are gone: a drop may
+                        // have published isTableDropped before TableSequencerAPI.dropTable finished
+                        // creating _txn_parts/0 and its upload markers.
+                        if (sequencerHasPendingTasks() || hasBackupSeqPartLock() || hasOnDiskSequencerParts()) {
+                            LOG.debug().$("table is dropped, but still has pending sequencer tasks or parts [table=")
+                                    .$(tableToken).I$();
+                            return;
+                        }
                         if (!beforeDroppedTableRemoved(tableToken)) {
                             // Removal deferred (e.g. remote objects not reclaimed yet); retry on a later sweep.
                             return;
@@ -303,12 +329,9 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
 
     /**
      * Discover all sequencer parts on disk for the current table.
-     *
-     * @return false if there aren't any pending tasks
      */
-    private boolean discoverSequencerParts() {
+    private void discoverSequencerParts() {
         LPSZ path = setSeqPartPath(tableToken).$();
-        boolean hasPendingTasks = false;
         if (ff.exists(path)) {
             long p = ff.findFirst(path);
             if (p > 0) {
@@ -321,7 +344,6 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
                             try {
                                 final long partNo = Numbers.parseLong(walName);
                                 logic.trackSeqPart(partNo);
-                                hasPendingTasks = true;
                             } catch (NumericException ne) {
                                 // Non-Part file directory, ignore.
                             }
@@ -332,7 +354,6 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
                 }
             }
         }
-        return hasPendingTasks;
     }
 
     /**
@@ -443,7 +464,7 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
         return hasPendingTasks;
     }
 
-    private boolean fetchSequencerPairs() {
+    private boolean fetchSequencerPairs(boolean droppedBeforeSweep, boolean hasPendingTasks) {
         setTxnPath(tableToken);
         if (engine.isClosing()) {
             // The engine is being torn down (for example during a primary->replica demote). It frees the
@@ -459,12 +480,16 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
                     txReader.ofRO(path.$(), tableMetadata.getTimestampType(), tableMetadata.getPartitionBy());
                     TableUtils.safeReadTxn(txReader, millisecondClock, spinLockTimeout);
                 } catch (CairoException | NullPointerException ex) {
-                    if (engine.isTableDropped(tableToken) || engine.isClosing()) {
-                        // This is ok, the table was dropped, or the engine started closing, while we tried to
-                        // read the txn. A concurrent drop can cause CairoException or NPE (when the metadata
-                        // pool tenant's txFile is closed during refresh); a concurrent engine close can do the
-                        // same as it frees the sequencer/metadata mappings underneath this worker.
+                    if (engine.isClosing()) {
+                        // The engine started closing while we tried to read the txn; it frees the
+                        // sequencer/metadata mappings underneath this worker.
                         return false;
+                    }
+                    if (engine.isTableDropped(tableToken)) {
+                        // This is ok, the table was dropped while we tried to read the txn. A
+                        // concurrent drop can cause CairoException or NPE (when the metadata pool
+                        // tenant's txFile is closed during refresh).
+                        return true;
                     }
                     throw ex;
                 }
@@ -506,10 +531,53 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
             } finally {
                 txReader.close();
             }
+            return false;
+        }
+        // If the table was already dropped before this sweep, all wals and unpinned sequencer parts
+        // can be deleted once table files are gone and no pending tasks or backup locks remain.
+        if (droppedBeforeSweep) {
+            trackDroppedTableSeqParts(hasPendingTasks);
+        }
+        return true;
+    }
+
+    private boolean hasBackupSeqPartLock() {
+        return engine.getBackupSeqPartLock().getLockedSeqTxn(tableToken) != CharSequenceLongHashMap.NO_ENTRY_VALUE;
+    }
+
+    private boolean hasOnDiskSequencerParts() {
+        final LPSZ path = setSeqPartPath(tableToken).$();
+        if (ff.exists(path)) {
+            final long p = ff.findFirst(path);
+            if (p > 0) {
+                try {
+                    do {
+                        if (ff.findType(p) == Files.DT_FILE && WalUtils.matchesNumberPattern(walName.of(ff.findName(p)))) {
+                            try {
+                                Numbers.parseLong(walName);
+                                return true;
+                            } catch (NumericException ne) {
+                                // Non-Part file, ignore.
+                            }
+                        }
+                    } while (ff.findNext(p) > 0);
+                } finally {
+                    ff.findClose(p);
+                }
+            }
         }
         return false;
-        // If table is dropped, all wals can be deleted.
-        // No need to do anything, all discovered segments / wals will be deleted
+    }
+
+    private void trackDroppedTableSeqParts(boolean hasPendingTasks) {
+        // Keep sequencer parts intact while any WAL/sequencer pending task (including isInUse(txn_seq)
+        // during hot promote or custom WalDirectoryPolicy implementations) or backup lock is active,
+        // or while ApplyWal2TableJob has not yet removed the table's files.
+        if (!hasPendingTasks
+                && !hasBackupSeqPartLock()
+                && TableUtils.exists(ff, Path.getThreadLocal(""), configuration.getDbRoot(), tableToken.getDirName()) != TableUtils.TABLE_EXISTS) {
+            logic.trackCurrentSeqPart(Long.MAX_VALUE);
+        }
     }
 
     // Segments that are considered safe to delete by PurgeJob may still be used by dependent materialized views.
@@ -887,6 +955,7 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
         private final int waitBeforeDelete;
         private long backupLockedPart;
         private long currentSeqPart;
+        private boolean hasUnpurgedSeqParts;
         private boolean logged;
         private TableToken tableToken;
 
@@ -905,6 +974,10 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
             return discovered.size() != 0;
         }
 
+        public boolean hasUnpurgedSeqParts() {
+            return hasUnpurgedSeqParts;
+        }
+
         public void releaseLocks() {
             unlockDiscovered(0);
         }
@@ -915,6 +988,7 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
             discovered.clear();
             backupLockedPart = -1;
             currentSeqPart = -1;
+            hasUnpurgedSeqParts = false;
             logged = false;
         }
 
@@ -940,7 +1014,11 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
                             if (!deleter.isSeqPartInUse(seqPart)) {
                                 logDebugInfo();
                                 deleter.deleteSequencerPart(seqPart);
+                            } else {
+                                hasUnpurgedSeqParts = true;
                             }
+                        } else {
+                            hasUnpurgedSeqParts = true;
                         }
                         // Move to next discovered entry, sequencer parts are composed of 2 longs (walId, seqPart)
                         i += 2;
@@ -1139,6 +1217,8 @@ public class WalPurgeJob extends SynchronizedJob implements Closeable {
                         path.of(configuration.getDbRoot()).concat(tableToken).concat(WalUtils.SEQ_DIR),
                         seqPart
                 );
+            } else if (ff.exists(path.$())) {
+                seqPartDeleteFailed = true;
             }
         }
 
