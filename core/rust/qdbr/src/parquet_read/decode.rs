@@ -24,8 +24,7 @@ use crate::parquet_read::decoders::{
 use crate::parquet_read::page::{split_buffer, DataPage, DictPage};
 use crate::parquet_read::slicer::rle::RleDictionarySlicer;
 use crate::parquet_read::slicer::{
-    DataPageFixedSlicer, DataPageSlicer, DeltaBytesArraySlicer, DeltaLengthArraySlicer,
-    PlainVarSlicer,
+    DataPageFixedSlicer, DeltaBytesArraySlicer, DeltaLengthArraySlicer, PlainVarSlicer,
 };
 use crate::parquet_read::{ColumnChunkBuffers, ExternalColumnView, PageBufferPool};
 use parquet2::deserialize::{HybridDecoderBitmapIter, HybridEncoded};
@@ -41,7 +40,7 @@ use std::ptr;
 mod array;
 mod decimal;
 
-use self::array::{decode_array_page, decode_array_page_filtered};
+use self::array::decode_array_page;
 
 impl ColumnChunkBuffers {
     pub fn new(allocator: QdbAllocator) -> Self {
@@ -455,31 +454,6 @@ impl<T: Pushable, const FILL_NULLS: bool> Pushable for TopRowRecorder<'_, '_, T,
     #[inline]
     fn skip(&mut self, count: usize) -> ParquetResult<()> {
         self.sink.skip(count)
-    }
-}
-
-#[inline(always)]
-fn decode_array_page_mode<T: DataPageSlicer, const FILTERED: bool, const FILL_NULLS: bool>(
-    page: &DataPage,
-    mode: DecodeModeContext<'_>,
-    slicer: &mut T,
-    bufs: &mut ColumnChunkBuffers,
-) -> ParquetResult<()> {
-    if FILTERED {
-        let filter = mode.filtered_context();
-        decode_array_page_filtered::<_, FILL_NULLS>(
-            page,
-            filter.page_row_start,
-            filter.page_row_count,
-            filter.row_group_lo,
-            mode.row_lo,
-            mode.row_hi,
-            filter.rows_filter,
-            slicer,
-            bufs,
-        )
-    } else {
-        decode_array_page(page, mode.row_lo, mode.row_hi, slicer, bufs)
     }
 }
 
@@ -2133,7 +2107,7 @@ fn decode_double_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
         }
         (Encoding::Plain, _, ColumnTypeTag::Array) => {
             let mut slicer = DataPageFixedSlicer::<8>::new(values_buffer, row_count);
-            decode_array_page_mode::<_, FILTERED, FILL_NULLS>(page, mode, &mut slicer, bufs)?;
+            decode_array_page::<_, FILL_NULLS>(page, mode, &mut slicer, bufs)?;
             Ok(true)
         }
         (
@@ -2142,9 +2116,15 @@ fn decode_double_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             ColumnTypeTag::Array,
         ) => {
             let dict_decoder = FixedDictDecoder::<8>::try_new(dict_page)?;
-            let mut slicer =
-                RleDictionarySlicer::try_new(values_buffer, dict_decoder, row_hi, row_count)?;
-            decode_array_page_mode::<_, FILTERED, FILL_NULLS>(page, mode, &mut slicer, bufs)?;
+            // Zero-bit dictionaries repeat index 0 for each present element.
+            // A single LIST row can consume up to num_values indices.
+            let mut slicer = RleDictionarySlicer::try_new(
+                values_buffer,
+                dict_decoder,
+                page.num_values(),
+                row_count,
+            )?;
+            decode_array_page::<_, FILL_NULLS>(page, mode, &mut slicer, bufs)?;
             Ok(true)
         }
         // -- Type conversion arms: Double physical → narrower QDB type --
