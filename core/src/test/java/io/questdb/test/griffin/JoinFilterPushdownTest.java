@@ -285,7 +285,7 @@ public class JoinFilterPushdownTest extends AbstractCairoTest {
             execute("INSERT INTO gb VALUES (1, 10), (2, 20), (9, 90)");
             final String query = "SELECT a.id, b.id bid FROM ga a %s JOIN gb b ON a.id = b.id WHERE %s ORDER BY bid";
             final String guard = "(a.s ~ '^[0-9]+$' OR a.id = $1)";
-                for (String join : new String[]{"RIGHT", "FULL"}) {
+            for (String join : new String[]{"RIGHT", "FULL"}) {
                 for (int bindValue : new int[]{999, Numbers.INT_NULL}) {
                     bindVariableService.clear();
                     bindVariableService.setInt(0, bindValue);

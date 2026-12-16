@@ -1499,7 +1499,8 @@ public final class PlanToFactoryRules {
             case ScanPlan scan -> isScanRereadAtRowCost(scan);
             case FilterPlan filter when isFusedFilter(filter) -> isScanRereadAtRowCost(fusedScan(filter));
             case FilterPlan filter -> filter.getAlgorithm() == FilterPlan.Algorithm.FOLDED_FALSE;
-            case AggregatePlan aggregate -> PhysicalProperties.rewindRecomputes(aggregate) == PhysicalProperties.Capability.NO;
+            case AggregatePlan aggregate ->
+                    PhysicalProperties.rewindRecomputes(aggregate) == PhysicalProperties.Capability.NO;
             case SetOperationPlan operation -> operation.getOperation() == SetOperationKind.UNION_ALL
                     && isRereadAtRowCost(operation.getLeft()) && isRereadAtRowCost(operation.getRight());
             default -> false;
