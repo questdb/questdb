@@ -2696,8 +2696,12 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     Assert.assertEquals(5, cursor.getRecord().getInt(1));
                     Assert.assertFalse(cursor.hasNext());
                     final long toTopChecks = counting.getCheckCount() - checksAfterFirst;
-                    Assert.assertTrue("toTop() must not read more than the first pass (" + checksAfterFirst + "), got "
-                            + toTopChecks + " (fullFat=" + isFullFat + ")", toTopChecks <= checksAfterFirst);
+                    // The full-fat join hashes b once and stops at its NULL-extended row 5 on toTop(). The light join
+                    // hashes the smaller p3la_a and probes the 40_005 rows of b again, a check in the probe and one in
+                    // the sort under it for each, but looks the rejected rows up in the table of p3la_c alone.
+                    final long maxToTopChecks = isFullFat ? 1_000L : 2L * 40_005L + 1_000L;
+                    Assert.assertTrue("expected bounded work over the 40_000 rejected rows on toTop() (< " + maxToTopChecks + " checks), got "
+                            + toTopChecks + " (fullFat=" + isFullFat + ")", toTopChecks < maxToTopChecks);
                 } finally {
                     ((SqlExecutionContextImpl) sqlExecutionContext).with(prev);
                 }
@@ -6909,6 +6913,242 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLaterJoinKeysOverCompositeAndNullKeysAcrossDml() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE lkc_a (k1 INT, k2 INT, v INT)");
+            execute("INSERT INTO lkc_a VALUES (1, 10, 50), (2, 20, 60), (NULL, NULL, 70), (NULL, NULL, -1)");
+            execute("CREATE TABLE lkc_b (id INT, k1 INT, k2 INT, u INT, tag INT)");
+            execute("""
+                    INSERT INTO lkc_b VALUES
+                    (1, 1, 10, 40, 1),
+                    (2, 2, 20, 65, 1),
+                    (3, NULL, NULL, 100, 1),
+                    (4, NULL, NULL, 100, 2),
+                    (5, NULL, NULL, 55, 1),
+                    (6, NULL, NULL, 75, 1),
+                    (7, 3, 30, 0, 1),
+                    (8, 3, 30, 100, 1)
+                    """);
+            execute("CREATE TABLE lkc_c (k1 INT, k2 INT, tag INT)");
+            final String laterKeys = " JOIN lkc_c c ON a.k1 = c.k1 AND b.k1 = c.k1 AND a.k2 = c.k2 AND b.k2 = c.k2 AND b.tag = c.tag ORDER BY b.id, a.v";
+            final String rightSql = "SELECT a.v, b.id FROM lkc_a a RIGHT JOIN lkc_b b ON a.v > b.u" + laterKeys;
+            final String fullSql = "SELECT a.v, b.id FROM lkc_a a FULL JOIN lkc_b b ON a.v > b.u" + laterKeys;
+            final String leftSql = "SELECT a.v, b.id FROM lkc_b b LEFT JOIN lkc_a a ON a.v > b.u" + laterKeys;
+            // b rows 3, 4 and 6 pass the ON residual with no a row, and b row 5 passes it with a row 3, whose NULL keys
+            // pair the two; the NULL-key a row 4 passes it with no b row. lkc_c keeps the rows of the NULL keys whose
+            // tag it holds, and the pair of a row 1 and b row 1.
+            final String keyedRows = "v\tid\n50\t1\n";
+            final String tagOneRows = "v\tid\n50\t1\nnull\t3\n70\t5\nnull\t6\n";
+            final String tagTwoRows = "v\tid\n50\t1\nnull\t3\nnull\t4\n70\t5\nnull\t6\n";
+            final String nullTagFullRows = "v\tid\n-1\tnull\n50\t1\nnull\t3\nnull\t4\n70\t5\nnull\t6\n";
+            final String[][] specs = {
+                    {rightSql, tagTwoRows},
+                    {fullSql, nullTagFullRows},
+                    {leftSql, tagTwoRows},
+            };
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                for (String[] spec : specs) {
+                    execute("TRUNCATE TABLE lkc_c");
+                    try (RecordCursorFactory factory = compile(spec[0], isFullFat)) {
+                        assertPlanContains(factory, "impliedKey: true");
+                        assertPlanContains(factory, "keyTable: ");
+                        assertFactory(factory).withContext(sqlExecutionContext).sizeMayVary().returns("v\tid\n");
+                        execute("INSERT INTO lkc_c VALUES (1, 10, 1)");
+                        assertFactory(factory).withContext(sqlExecutionContext).sizeMayVary().returns(keyedRows);
+                        execute("INSERT INTO lkc_c VALUES (NULL, NULL, 1)");
+                        assertFactory(factory).withContext(sqlExecutionContext).sizeMayVary().returns(tagOneRows);
+                        execute("INSERT INTO lkc_c VALUES (NULL, NULL, 2)");
+                        assertFactory(factory).withContext(sqlExecutionContext).sizeMayVary().returns(tagTwoRows);
+                        execute("INSERT INTO lkc_c VALUES (NULL, NULL, NULL)");
+                        assertFactory(factory).withContext(sqlExecutionContext).sizeMayVary().returns(spec[1]);
+                        execute("TRUNCATE TABLE lkc_c");
+                        assertFactory(factory).withContext(sqlExecutionContext).sizeMayVary().returns("v\tid\n");
+                    }
+                }
+                execute("INSERT INTO lkc_c VALUES (1, 10, 1), (NULL, NULL, 1)");
+                // an ON residual that reads one input: b row 5 passes b.u < 70 with the NULL-key a rows 3 and 4, and no
+                // pair passes a.v > 100
+                final String slaveOnlyRows = "v\tid\n50\t1\nnull\t3\n-1\t5\n70\t5\nnull\t6\n";
+                final String noPairRows = "v\tid\nnull\t3\nnull\t5\nnull\t6\n";
+                final String[][] oneInputSpecs = {
+                        {"SELECT a.v, b.id FROM lkc_a a RIGHT JOIN lkc_b b ON b.u < 70" + laterKeys, slaveOnlyRows},
+                        {"SELECT a.v, b.id FROM lkc_a a FULL JOIN lkc_b b ON b.u < 70" + laterKeys, slaveOnlyRows},
+                        {"SELECT a.v, b.id FROM lkc_b b LEFT JOIN lkc_a a ON b.u < 70" + laterKeys, slaveOnlyRows},
+                        {"SELECT a.v, b.id FROM lkc_a a RIGHT JOIN lkc_b b ON a.v > 100" + laterKeys, noPairRows},
+                        {"SELECT a.v, b.id FROM lkc_a a FULL JOIN lkc_b b ON a.v > 100" + laterKeys, noPairRows},
+                        {"SELECT a.v, b.id FROM lkc_b b LEFT JOIN lkc_a a ON a.v > 100" + laterKeys, noPairRows},
+                };
+                for (String[] spec : oneInputSpecs) {
+                    try (RecordCursorFactory factory = compile(spec[0], isFullFat)) {
+                        assertPlanContains(factory, "keyTable: ");
+                        assertFactory(factory).withContext(sqlExecutionContext).sizeMayVary().returns(spec[1]);
+                    }
+                }
+                execute("TRUNCATE TABLE lkc_c");
+
+                // a later LEFT join drops no row, so the RIGHT join keeps every row it NULL-extends
+                execute("INSERT INTO lkc_c VALUES (NULL, NULL, 1)");
+                assertQuery("SELECT a.v, b.id FROM lkc_a a RIGHT JOIN lkc_b b ON a.v > b.u"
+                        + " LEFT JOIN lkc_c c ON a.k1 = c.k1 AND b.k1 = c.k1 AND a.k2 = c.k2 AND b.k2 = c.k2 AND b.tag = c.tag ORDER BY b.id, a.v")
+                        .noLeakCheck()
+                        .fullFatJoins(isFullFat)
+                        .returns("""
+                                v\tid
+                                50\t1
+                                60\t1
+                                70\t1
+                                70\t2
+                                null\t3
+                                null\t4
+                                60\t5
+                                70\t5
+                                null\t6
+                                50\t7
+                                60\t7
+                                70\t7
+                                null\t8
+                                """);
+                execute("TRUNCATE TABLE lkc_c");
+            }
+        });
+    }
+
+    @Test
+    public void testLaterJoinKeysReadPastOtherJoins() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE lko_a (k1 INT, k2 INT, v INT)");
+            execute("INSERT INTO lko_a VALUES (NULL, NULL, 70), (2, 20, 60), (1, 10, 50), (NULL, NULL, -1)");
+            execute("CREATE TABLE lko_b (id INT, k1 INT, k2 INT, u INT, tag INT)");
+            execute("""
+                    INSERT INTO lko_b VALUES
+                    (1, 1, 10, 40, 1),
+                    (2, 2, 20, 65, 1),
+                    (3, NULL, NULL, 100, 1),
+                    (4, NULL, NULL, 100, 2),
+                    (5, NULL, NULL, 55, 1),
+                    (6, NULL, NULL, 75, 1),
+                    (7, 3, 30, 0, 1),
+                    (8, 3, 30, 100, 1)
+                    """);
+            execute("CREATE TABLE lko_c (k1 INT, k2 INT, tag INT)");
+            execute("INSERT INTO lko_c VALUES (1, 10, 1), (NULL, NULL, 1)");
+            execute("CREATE TABLE lko_d (id INT, x INT, y INT)");
+            execute("INSERT INTO lko_d VALUES (1, 50, 40), (3, 70, 55), (5, NULL, 55), (6, 70, 75), (9, NULL, NULL)");
+            final String laterKeys = " JOIN lko_c c ON a.k1 = c.k1 AND b.k1 = c.k1 AND a.k2 = c.k2 AND b.k2 = c.k2 AND b.tag = c.tag";
+            final String cTable = "keyTable: c.k1=b.k1 and c.k2=b.k2 and c.tag=b.tag";
+            final String[][] specs = {
+                    // the first a row sits on the NULL key chain and matches b row 5 there before the next a row seeks
+                    // a match for the b rows of that chain lko_c keeps NULL-extended
+                    {
+                            "SELECT a.v, b.id FROM lko_a a RIGHT JOIN lko_b b ON a.v > b.u" + laterKeys + " ORDER BY b.id",
+                            "v\tid\n50\t1\nnull\t3\n70\t5\nnull\t6\n", cTable, cTable
+                    },
+                    // with no a row, the ON residual over b alone matches no b row
+                    {
+                            "SELECT a.v, b.id FROM (SELECT * FROM lko_a WHERE v > 1_000) a RIGHT JOIN lko_b b ON b.u < 70" + laterKeys + " ORDER BY b.id",
+                            "v\tid\nnull\t3\nnull\t5\nnull\t6\n", cTable, cTable
+                    },
+                    // a LEFT join and an INNER join keyed on its slave sit between the RIGHT join and lko_c
+                    {
+                            "SELECT a.v, b.id, d.id, e.id FROM lko_a a RIGHT JOIN lko_b b ON a.v > b.u LEFT JOIN lko_d d ON d.id = b.id "
+                                    + "JOIN lko_d e ON e.id = d.id" + laterKeys + " ORDER BY b.id",
+                            "v\tid\tid1\tid2\n50\t1\t1\t1\nnull\t3\t3\t3\n70\t5\t5\t5\nnull\t6\t6\t6\n", cTable, cTable
+                    },
+                    // the keys of lko_d read a column of each input: the full-fat join, which probes with a rows, skips no
+                    // chain off either table and looks its NULL-extended rows up in that of lko_d, the first
+                    {
+                            "SELECT a.v, b.id, d.id FROM lko_a a RIGHT JOIN lko_b b ON a.v > b.u JOIN lko_d d ON d.x = a.v AND d.y = b.u"
+                                    + laterKeys + " ORDER BY b.id",
+                            "v\tid\tid1\n50\t1\t1\n70\t5\t3\n", cTable, "keyTable: d.x=a.v and d.y=b.u"
+                    },
+                    // a CROSS join filtered on b.id sits between the RIGHT join and lko_c
+                    {
+                            "SELECT a.v, b.id, d.id FROM lko_a a RIGHT JOIN lko_b b ON a.v > b.u JOIN (SELECT id FROM lko_d WHERE id = 9) d ON d.id > b.id"
+                                    + laterKeys + " ORDER BY b.id",
+                            "v\tid\tid1\n50\t1\t9\nnull\t3\t9\n70\t5\t9\nnull\t6\t9\n", cTable, cTable
+                    },
+                    // lko_c yields other rows on each read, so the RIGHT join has no NULL key gate, but reads its table
+                    {
+                            "SELECT a.v, b.id FROM lko_a a RIGHT JOIN lko_b b ON a.v > b.u JOIN (SELECT * FROM lko_c WHERE rnd_int(1, 2, 0) > 0) c "
+                                    + "ON a.k1 = c.k1 AND b.k1 = c.k1 AND a.k2 = c.k2 AND b.k2 = c.k2 AND b.tag = c.tag ORDER BY b.id",
+                            "v\tid\n50\t1\nnull\t3\n70\t5\nnull\t6\n", cTable, cTable
+                    },
+            };
+            for (String[] spec : specs) {
+                for (boolean isFullFat : new boolean[]{false, true}) {
+                    try (RecordCursorFactory factory = compile(spec[0], isFullFat)) {
+                        assertPlanContains(factory, "impliedKey: true");
+                        assertPlanContains(factory, isFullFat ? spec[3] : spec[2]);
+                        assertFactory(factory).withContext(sqlExecutionContext).sizeMayVary().returns(spec[1]);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testLaterJoinKeysSkipSearchForDroppedNullExtension() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE lk_a (k INT, g INT, v INT)");
+            execute("INSERT INTO lk_a SELECT (1 + (x % 20))::INT, 7, 10 FROM long_sequence(100)");
+            execute("CREATE TABLE lk_b (id INT, k INT, u INT, tag INT)");
+            execute("""
+                    INSERT INTO lk_b
+                    SELECT x::INT, NULL::INT, CASE WHEN x <= 4 THEN 5 ELSE 100 END, CASE WHEN x <= 5 THEN 1 ELSE 2 END
+                    FROM long_sequence(40_005)
+                    """);
+            execute("CREATE TABLE lk_c (k INT, g INT, tag INT)");
+            execute("INSERT INTO lk_c VALUES (NULL, NULL, 1)");
+            // b rows 1 to 4 pass the ON residual with every a row and b row 5 with none. No a key is NULL, so lk_c keeps
+            // the NULL extension of b row 5 alone: 4 evaluations match b rows 1 to 4 and 100 find b row 5 unmatched.
+            // The light join hashes the smaller lk_a and probes the b rows, so under LIMIT 1 in the descending order of
+            // id it stops at b row 5, before it matches b rows 1 to 4.
+            final Object[][] queries = {
+                    {"SELECT a.v, b.id FROM lk_a a RIGHT JOIN lk_b b ON test_latched_counter() AND a.v > b.u JOIN lk_c c ON a.k = c.k AND b.k = c.k AND b.tag = c.tag", 104},
+                    {"SELECT a.v, b.id FROM lk_a a RIGHT JOIN lk_b b ON test_latched_counter() AND a.v > b.u JOIN lk_c c ON a.k = c.k AND b.k = c.k AND b.tag = c.tag LIMIT 1", 104},
+                    {"SELECT a.v, b.id FROM lk_a a RIGHT JOIN (SELECT * FROM lk_b ORDER BY id DESC) b ON test_latched_counter() AND a.v > b.u JOIN lk_c c ON a.k = c.k AND b.k = c.k AND b.tag = c.tag LIMIT 1", 100},
+                    {"SELECT a.v, b.id FROM lk_a a FULL JOIN lk_b b ON test_latched_counter() AND a.v > b.u JOIN lk_c c ON a.k = c.k AND b.k = c.k AND b.tag = c.tag", 104},
+                    {"SELECT a.v, b.id FROM lk_b b LEFT JOIN lk_a a ON test_latched_counter() AND a.v > b.u JOIN lk_c c ON a.k = c.k AND b.k = c.k AND b.tag = c.tag", 104},
+                    // the keys of lk_c read a column of each input beside the key columns
+                    {"SELECT a.v, b.id FROM lk_a a RIGHT JOIN lk_b b ON test_latched_counter() AND a.v > b.u JOIN lk_c c ON a.k = c.k AND b.k = c.k AND a.g = c.g AND b.tag = c.tag", 104},
+            };
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                for (Object[] query : queries) {
+                    final String sql = (String) query[0];
+                    if (!isFullFat) {
+                        assertQuery(sql)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .sizeMayVary()
+                                .withPlanContaining("impliedKey: true", "keyTable: ")
+                                .returns("v\tid\nnull\t5\n");
+                    }
+                    assertOnEvaluations(sql, isFullFat, "v\tid\nnull\t5\n", isFullFat ? 104 : (int) query[1]);
+                }
+            }
+
+            final String bindSql = "SELECT a.v, b.id FROM lk_a a RIGHT JOIN lk_b b ON test_latched_counter() AND a.v > b.u + $1"
+                    + " JOIN lk_c c ON a.k = c.k AND b.k = c.k AND b.tag = c.tag ORDER BY b.id";
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                bindVariableService.clear();
+                bindVariableService.setInt(0, 0);
+                try (RecordCursorFactory factory = compile(bindSql, isFullFat)) {
+                    assertPlanContains(factory, "keyTable: ");
+                    // b rows 1 to 5 pass with the first a row: 5 evaluations
+                    bindVariableService.setInt(0, -95);
+                    assertOnEvaluations(factory, "v\tid\n", 5);
+                    // no pair passes: b rows 1 to 5 fail with each a row
+                    bindVariableService.setInt(0, Numbers.INT_NULL);
+                    assertOnEvaluations(factory, "v\tid\nnull\t1\nnull\t2\nnull\t3\nnull\t4\nnull\t5\n", 500);
+                    bindVariableService.setInt(0, 0);
+                    assertOnEvaluations(factory, "v\tid\nnull\t5\n", 104);
+                }
+            }
+            bindVariableService.clear();
+        });
+    }
+
+    @Test
     public void testLimitCorrelatedOnAndTrailingUnnestOverImpliedKeyLeftJoin() throws Exception {
         // Covers correlated ON (a.v > b.v) across multi-partition tables, trailing UNNEST after
         // implied-key LEFT JOIN, NULL-key rows (both NULL-extended and ON-matched/dropped),
@@ -8999,6 +9239,38 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                 + "CASE WHEN x % 5 = 0 THEN NULL ELSE 's' || (x % 4) END::SYMBOL s ";
         execute("CREATE TABLE " + master + " AS (SELECT x::INT id, ((x * 7) % 10)::INT x, " + columns + "FROM long_sequence(" + masterRows + "))");
         execute("CREATE TABLE " + slave + " AS (SELECT x::INT id, ((x * 3) % 10)::INT u, " + columns + "FROM long_sequence(" + slaveRows + "))");
+    }
+
+    private void assertOnEvaluations(String sql, boolean isFullFat, String expectedRows, int expectedEvaluations) throws SqlException {
+        try (RecordCursorFactory factory = compile(sql, isFullFat)) {
+            assertPlanContains(factory, "impliedKey: true");
+            assertPlanContains(factory, "keyTable: ");
+            assertOnEvaluations(factory, expectedRows, expectedEvaluations);
+        }
+    }
+
+    private void assertOnEvaluations(RecordCursorFactory factory, String expectedRows, int expectedEvaluations) throws SqlException {
+        final StringSink sink = new StringSink();
+        TestLatchedCounterFunctionFactory.reset(null);
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            for (int pass = 0; pass < 2; pass++) {
+                if (pass > 0) {
+                    TestLatchedCounterFunctionFactory.reset(null);
+                    cursor.toTop();
+                }
+                sink.clear();
+                CursorPrinter.println(cursor, factory.getMetadata(), sink);
+                TestUtils.assertEquals(expectedRows, sink);
+                if (pass == 0) {
+                    Assert.assertEquals("ON evaluations", expectedEvaluations, TestLatchedCounterFunctionFactory.getCount());
+                } else {
+                    Assert.assertTrue("ON evaluations after toTop(): " + TestLatchedCounterFunctionFactory.getCount(),
+                            TestLatchedCounterFunctionFactory.getCount() <= expectedEvaluations);
+                }
+            }
+        } finally {
+            TestLatchedCounterFunctionFactory.reset(null);
+        }
     }
 
     private long countOnEvaluations(String sql, boolean isFullFat) throws SqlException {

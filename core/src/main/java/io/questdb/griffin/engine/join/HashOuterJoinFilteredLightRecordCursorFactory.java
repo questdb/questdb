@@ -310,7 +310,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
         AbstractHashOuterJoinFilteredLightRecordCursor(int columnSplit, Map joinKeyMap, LongChain slaveChain) {
             super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord);
             nullKeys = new HashOuterJoinNullKeys(new NullKeyChains(), filter, joinKeyMap, masterKeySink, nullExtension, nullKeyCheck, slaveNullKeyCheck,
-                    nullKeyMatch, nullKeyGate, keyTableRead, getMetadata(), deferredNullKeyBatchRows);
+                    nullKeyMatch, nullKeyGate, keyTableRead, masterFactory.getMetadata(), slaveFactory.getMetadata(), deferredNullKeyBatchRows);
         }
 
         @Override

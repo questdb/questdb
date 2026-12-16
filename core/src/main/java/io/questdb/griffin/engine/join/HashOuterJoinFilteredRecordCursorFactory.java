@@ -290,7 +290,7 @@ public class HashOuterJoinFilteredRecordCursorFactory extends AbstractJoinRecord
         AbstractHashOuterJoinFilteredRecordCursor(int columnSplit, Map joinKeyMap, RecordChain slaveChain) {
             super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord);
             nullKeys = new HashOuterJoinNullKeys(new NullKeyChains(), filter, joinKeyMap, masterSink, nullExtension, nullKeyCheck, null, nullKeyMatch, nullKeyGate,
-                    keyTableRead, getMetadata(), 0);
+                    keyTableRead, masterFactory.getMetadata(), slaveFactory.getMetadata(), 0);
             bucketStates = hasBucketState ? new HashJoinBucketStates() : null;
         }
 

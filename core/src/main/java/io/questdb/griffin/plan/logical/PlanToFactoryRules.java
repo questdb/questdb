@@ -58,6 +58,11 @@ public final class PlanToFactoryRules {
      */
     public static final int KEY_TABLE_PER_SLAVE_ROW = 2;
     /**
+     * The keys of a later join step read nothing but columns of a join step, see {@link #keyTableReads}, so a row the
+     * step NULL-extends holds in them the key the later step looks up for it.
+     */
+    public static final int KEY_TABLE_PER_NULL_EXTENDED_ROW = 4;
+    /**
      * The most slots per master row, offsets times slaves, for which a HORIZON JOIN projection over a master with
      * random access runs in parallel, see {@link #isHorizonWithinSlotCap}.
      */
@@ -1004,12 +1009,13 @@ public final class PlanToFactoryRules {
 
     /**
      * What the keys of {@code later}, a later step of the join, read of the step at {@code position} of the join's
-     * ordered inputs, the union of {@link #KEY_TABLE_PER_MASTER_ROW} and {@link #KEY_TABLE_PER_SLAVE_ROW}: both when
-     * they read nothing but key columns of the step whose two types join keys match exactly the values {@code =} pairs,
-     * see {@link LogicalPlans#isKeyMatchType}, as every row of a key chain then holds one value in them and every row
-     * the step NULL-extends by its ON residual the value of a NULL record. A key column of any other types, two DOUBLE
-     * ones for one, counts as a column of its own input. 0 when the keys read columns of both inputs or a column of no
-     * input of the step, or one that {@code later} reads at another position than the output of the step holds it at.
+     * ordered inputs: {@link #KEY_TABLE_PER_NULL_EXTENDED_ROW} with the union of {@link #KEY_TABLE_PER_MASTER_ROW} and
+     * {@link #KEY_TABLE_PER_SLAVE_ROW}, both when they read nothing but key columns of the step whose two types join
+     * keys match exactly the values {@code =} pairs, see {@link LogicalPlans#isKeyMatchType}, as every row of a key
+     * chain then holds one value in them and every row the step NULL-extends by its ON residual the value of a NULL
+     * record, and neither when they read columns of both inputs. A key column of any other types, two DOUBLE ones for
+     * one, counts as a column of its own input. 0 when the keys read a column of no input of the step, or one that
+     * {@code later} reads at another position than the output of the step holds it at.
      */
     public static int keyTableReads(JoinPlan join, int position, JoinInput later) {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
@@ -1028,7 +1034,7 @@ public final class PlanToFactoryRules {
                 reads &= master.getColumnIndexById(columnId) >= 0 ? KEY_TABLE_PER_MASTER_ROW : KEY_TABLE_PER_SLAVE_ROW;
             }
         }
-        return reads;
+        return reads | KEY_TABLE_PER_NULL_EXTENDED_ROW;
     }
 
     /**
@@ -1039,9 +1045,12 @@ public final class PlanToFactoryRules {
      * instead, for the first later INNER step that always hashes its slave, whose keys read the step as
      * {@link #keyTableReads} tells. It skips a chain only where the later step drops each row it would emit for it, so
      * the later step may hold a key any number of times and the residual may take another value on each evaluation; a
-     * join order that joined the later input first would evaluate the residual again for each row that repeats a key. No
-     * step between the two NULL-extends its master, see {@link JoinKind#isMasterNulling}, as that step would pair
-     * otherwise without the rows the step skips.
+     * join order that joined the later input first would evaluate the residual again for each row that repeats a key.
+     * Without such a later step, the step reads the table of the first later INNER step that always hashes its slave
+     * and keys on nothing but its columns, see {@link #KEY_TABLE_PER_NULL_EXTENDED_ROW}: either table holds the key of
+     * each row the step may NULL-extend, so the step seeks no row that passes the residual with a row the later step
+     * drops NULL-extended. No step between the two NULL-extends its master, see {@link JoinKind#isMasterNulling}, as
+     * that step would pair otherwise without the rows the step skips.
      */
     public static @Nullable JoinInput keyTableStep(JoinPlan join, int position) {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
@@ -1052,16 +1061,23 @@ public final class PlanToFactoryRules {
             return null;
         }
         final int usedReads = probedReads(step);
+        JoinInput nullExtendedRowStep = null;
         for (int i = position + 1, n = ordered.size(); i < n; i++) {
             final JoinInput later = ordered.getQuick(i);
             if (later.getJoinType().isMasterNulling()) {
-                return null;
+                break;
             }
-            if (later.getJoinType() == JoinKind.INNER && isSlaveAlwaysHashed(later) && (keyTableReads(join, position, later) & usedReads) != 0) {
-                return later;
+            if (later.getJoinType() == JoinKind.INNER && isSlaveAlwaysHashed(later)) {
+                final int reads = keyTableReads(join, position, later);
+                if ((reads & usedReads) != 0) {
+                    return later;
+                }
+                if (nullExtendedRowStep == null && reads != 0) {
+                    nullExtendedRowStep = later;
+                }
             }
         }
-        return null;
+        return nullExtendedRowStep;
     }
 
     /**
@@ -1081,7 +1097,8 @@ public final class PlanToFactoryRules {
      * again for a run that meets few rows to NULL-extend; it holds no node the generator builds once, see
      * {@link LogicalPlans#isRebuildableForSourceRead}, and yields the same rows on each build within an execution, see
      * {@link LogicalPlans#isResultStable}, where {@code isParallelGroupByEnabled} says whether a GROUP BY may run in
-     * parallel. A step that reads the answer off the key table of a later step, see {@link #keyTableStep}, has no gate.
+     * parallel. A step that reads the answer off the key table of a later step, see {@link #keyTableStep}, whose keys
+     * read the key of a NULL record for every row the step NULL-extends, see {@link #keyTableReads}, has no gate.
      */
     public static @Nullable JoinInput nullKeyGateStep(JoinPlan join, int position, boolean isParallelGroupByEnabled) {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
@@ -1092,7 +1109,7 @@ public final class PlanToFactoryRules {
             return null;
         }
         final JoinInput keyTableStep = keyTableStep(join, position);
-        if (keyTableStep != null && keyTableReads(join, position, keyTableStep) == (KEY_TABLE_PER_MASTER_ROW | KEY_TABLE_PER_SLAVE_ROW)) {
+        if (keyTableStep != null && isNullKeyRead(keyTableReads(join, position, keyTableStep))) {
             return null;
         }
         for (int i = position + 1, n = ordered.size(); i < n; i++) {
@@ -1440,6 +1457,14 @@ public final class PlanToFactoryRules {
             }
         }
         return false;
+    }
+
+    /**
+     * Whether {@code reads}, see {@link #keyTableReads}, tell that every row the step NULL-extends by its ON residual
+     * has the key of a NULL record in the table of the later step.
+     */
+    private static boolean isNullKeyRead(int reads) {
+        return (reads & KEY_TABLE_PER_MASTER_ROW) != 0 && (reads & KEY_TABLE_PER_SLAVE_ROW) != 0;
     }
 
     private static boolean isNeverMatchingKeyedStep(JoinInput step) {

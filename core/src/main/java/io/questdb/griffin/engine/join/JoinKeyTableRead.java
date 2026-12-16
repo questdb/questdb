@@ -28,7 +28,8 @@ import io.questdb.griffin.plan.logical.JoinInput;
 
 /**
  * How an outer hash join reads the key table of a later INNER join, see {@link JoinInput#getKeyTableStep}: the keys of
- * the INNER join read key columns of the outer join, and columns of its master alone beside them when
+ * the INNER join read nothing but columns of the outer join, so a row the outer join might NULL-extend has the key the
+ * INNER join looks up for it. They read key columns of the outer join, and columns of its master alone beside them when
  * {@code isPerMasterRow} holds, or of its slave alone when {@code isPerSlaveRow} does. Every row of one key chain then
  * has one key in the table for a row of that input that probes the outer join. Both hold when they read nothing but key
  * columns: every row the outer join NULL-extends by its ON residual then has the key of a NULL record.

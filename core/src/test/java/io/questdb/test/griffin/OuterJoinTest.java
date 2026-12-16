@@ -1674,7 +1674,8 @@ public class OuterJoinTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE gate_c (id INT)");
             execute("CREATE TABLE gate_c_ts (id TIMESTAMP)");
-            // a TIMESTAMP_NS master key pairs with no exact type, so the LEFT join reads no key table and keeps its gate
+            // a TIMESTAMP_NS master key pairs with no exact type, so the LEFT join skips no chain off the key table of c,
+            // looks up in it only the rows it NULL-extends, and keeps its gate
             final int[][] keyTypes = {{ColumnType.INT, ColumnType.INT}, {ColumnType.TIMESTAMP_NANO, ColumnType.TIMESTAMP}};
             final String[] slaves = {"gate_c", "gate_c_ts"};
             final String[] gates = {"keyTable: c.id=b.id", NULL_KEY_GATE};
@@ -1706,7 +1707,8 @@ public class OuterJoinTest extends AbstractCairoTest {
     @Test
     public void testImpliedKeyNullKeyGateReadsRowsAtOpen() throws Exception {
         assertMemoryLeak(() -> {
-            // a TIMESTAMP_NS master key pairs with no exact type, so the LEFT join reads no key table and keeps its gate
+            // a TIMESTAMP_NS master key pairs with no exact type, so the LEFT join skips no chain off the key table of c,
+            // looks up in it only the rows it NULL-extends, and keeps its gate
             for (String[] types : new String[][]{{"INT", "INT", KEY_TABLE}, {"TIMESTAMP_NS", "TIMESTAMP", NULL_KEY_GATE}}) {
                 createImpliedKeyRows(types[0], types[1], types[1]);
                 execute("CREATE TABLE ik_cw (id INT, k " + types[1] + ", ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -1745,7 +1747,8 @@ public class OuterJoinTest extends AbstractCairoTest {
     @Test
     public void testImpliedKeyNullKeyGatePlan() throws Exception {
         assertMemoryLeak(() -> {
-            // a TIMESTAMP_NS master key pairs with no exact type, so the LEFT join reads no key table and keeps its gate
+            // a TIMESTAMP_NS master key pairs with no exact type, so the LEFT join skips no chain off the key table of c,
+            // looks up in it only the rows it NULL-extends, and keeps its gate
             createImpliedKeyRows("TIMESTAMP_NS", "TIMESTAMP", "TIMESTAMP");
             execute("CREATE TABLE ts_a (id INT, x INT, w TIMESTAMP)");
             execute("CREATE TABLE ts_b (id INT, x INT, k TIMESTAMP)");
@@ -1762,6 +1765,7 @@ public class OuterJoinTest extends AbstractCairoTest {
                                     Hash Left Outer Join Light
                                       condition: b.k=a.w
                                       impliedKey: true
+                                      keyTable: c.k=a.w and c.k=b.k
                                       filter: 1<b.x
                                         PageFrame
                                             Row forward scan

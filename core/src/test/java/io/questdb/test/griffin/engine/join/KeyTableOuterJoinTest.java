@@ -138,10 +138,11 @@ public class KeyTableOuterJoinTest extends AbstractCairoTest {
                     ORDER BY 1, 2, 3
                     """;
             // the implied key pairs TIMESTAMP_NS with TIMESTAMP, which keys match by value, not as the keys of one
-            // type: the LEFT join, whose master rows probe its table, reads no key table
+            // type: the LEFT join, whose master rows probe its table, skips no chain off the key table of c and looks
+            // up in it only the rows it NULL-extends
             for (boolean isFullFat : new boolean[]{false, true}) {
                 printSql(reference.formatted("LEFT"));
-                assertRows(query.formatted("LEFT"), isFullFat, "impliedKey: true", "keyTable", sink.toString());
+                assertRows(query.formatted("LEFT"), isFullFat, "keyTable: c.k=a.k and c.k=b.k", null, sink.toString());
                 printSql(reference.formatted("FULL"));
                 assertRows(query.formatted("FULL"), isFullFat, "impliedKey: true", null, sink.toString());
             }
@@ -202,7 +203,8 @@ public class KeyTableOuterJoinTest extends AbstractCairoTest {
                         assertRows(query, isFullFat, "Null key gate", null, expected);
                     }
                 }
-                // the LEFT join probes with a rows, and c keys on b.id beside the key b.k: it reads no table
+                // the LEFT join probes with a rows, and c keys on b.id beside the key b.k: it skips no chain off the
+                // table and looks up in it only the rows it NULL-extends
                 printSql("""
                         SELECT ab.aid id, ab.bid id1, c.id id2
                         FROM (SELECT a.id aid, a.k ak, b.id bid, b.k bk FROM a LEFT JOIN b ON a.v < b.v LIMIT 1_000_000) ab
@@ -214,7 +216,7 @@ public class KeyTableOuterJoinTest extends AbstractCairoTest {
                 final String query = "SELECT a.id, b.id, c.id FROM a LEFT JOIN b ON a.v < b.v JOIN c ON b.k = c.k AND b.id = c.bid "
                         + "WHERE a.k = b.k ORDER BY 1, 2, 3";
                 for (boolean isFullFat : new boolean[]{false, true}) {
-                    assertRows(query, isFullFat, "impliedKey: true", "keyTable", expected);
+                    assertRows(query, isFullFat, "keyTable: c.k=b.k and c.bid=b.id", null, expected);
                 }
                 execute("DROP TABLE a");
                 execute("DROP TABLE b");

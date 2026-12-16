@@ -346,7 +346,8 @@ public final class JoinInput implements PlanFactSource {
     /**
      * The later INNER hash join step of the join whose key table this step reads, which operator planning records for a
      * step NULL-extended by its ON residual, see {@link PlanToFactoryRules#keyTableStep}: the step evaluates its ON
-     * residual on no pair of rows that the later step drops for its key; null when the step reads none.
+     * residual on no pair of rows that the later step drops for its key, and seeks no row that passes it with a row the
+     * later step drops NULL-extended; null when the step reads none.
      */
     public JoinInput getKeyTableStep() {
         PlanFacts.checkDecided(algorithm != null, "JoinInput.keyTableStep");
