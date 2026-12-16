@@ -1700,6 +1700,31 @@ public class QwpIngressUpgradeProcessorResumeRecvTest extends AbstractCairoTest 
     }
 
     @Test
+    public void testRecvTurnClockStepBackEndsTheTurn() throws Exception {
+        assertMemoryLeak(() -> {
+            TimedNetworkFacade mockNf = createTimedPingPeer();
+            HttpFullFatServerConfiguration httpConfig = createRecvTimeSliceConfiguration(3 * RECV_MILLIS, () -> mockNf.nowNanos);
+            QwpIngressUpgradeProcessor processor = new QwpIngressUpgradeProcessor(engine, httpConfig);
+
+            withContext(httpConfig, mockNf, (context, state, rawSocket) -> {
+                // The wall clock steps back a second during the first receive. The turn ends after
+                // that receive, rather than receiving until the clock catches up.
+                mockNf.clockStepNanos = -1_000_000_000L;
+                context.beginRecvTurn();
+                processor.resumeRecv(context);
+                Assert.assertEquals(1, mockNf.recvCalls);
+                Assert.assertEquals("one PONG per PING received", 1, rawSocket.sendCallCount);
+
+                // the next turn measures from the clock as it reads now, and gets its whole slice
+                context.beginRecvTurn();
+                processor.resumeRecv(context);
+                Assert.assertEquals(4, mockNf.recvCalls);
+                Assert.assertEquals(4, rawSocket.sendCallCount);
+            });
+        });
+    }
+
+    @Test
     public void testRecvTurnOutsideATurnReceivesOnce() throws Exception {
         assertMemoryLeak(() -> {
             HttpFullFatServerConfiguration httpConfig = createRecvTimeSliceConfiguration(Long.MAX_VALUE, StationaryNanosClock.INSTANCE);
@@ -2052,16 +2077,9 @@ public class QwpIngressUpgradeProcessorResumeRecvTest extends AbstractCairoTest 
     // the socket runs dry.
     private static void assertRecvTurns(long timeSliceMillis, long recvsPerTurn) throws Exception {
         assertMemoryLeak(() -> {
-            byte[] ping = createMaskedFrame(WebSocketOpcode.PING, PING_PAYLOAD);
-            // A byte the peer has not sent yet follows the frames, so once they are all received,
-            // recv reports that it would block rather than that the peer closed.
-            byte[] data = new byte[ping.length * FRAME_COUNT + 1];
-            System.arraycopy(repeatFrame(ping, FRAME_COUNT), 0, data, 0, ping.length * FRAME_COUNT);
-            TimedNetworkFacade mockNf = new TimedNetworkFacade(data);
+            TimedNetworkFacade mockNf = createTimedPingPeer();
             HttpFullFatServerConfiguration httpConfig = createRecvTimeSliceConfiguration(timeSliceMillis, () -> mockNf.nowNanos);
             QwpIngressUpgradeProcessor processor = new QwpIngressUpgradeProcessor(engine, httpConfig);
-            mockNf.maxBytesPerRecv = ping.length;
-            mockNf.wouldBlockAfter = ping.length * FRAME_COUNT;
 
             withContext(httpConfig, mockNf, (context, state, rawSocket) -> {
                 long processed = 0;
@@ -2205,6 +2223,19 @@ public class QwpIngressUpgradeProcessorResumeRecvTest extends AbstractCairoTest 
                 return timeSliceMillis;
             }
         };
+    }
+
+    // A peer that has sent FRAME_COUNT PINGs, one per receive that takes RECV_MILLIS on its clock.
+    // A byte the peer has not sent yet follows the frames, so once they are all received, recv
+    // reports that it would block rather than that the peer closed.
+    private static TimedNetworkFacade createTimedPingPeer() {
+        byte[] ping = createMaskedFrame(WebSocketOpcode.PING, PING_PAYLOAD);
+        byte[] data = new byte[ping.length * FRAME_COUNT + 1];
+        System.arraycopy(repeatFrame(ping, FRAME_COUNT), 0, data, 0, ping.length * FRAME_COUNT);
+        TimedNetworkFacade mockNf = new TimedNetworkFacade(data);
+        mockNf.maxBytesPerRecv = ping.length;
+        mockNf.wouldBlockAfter = ping.length * FRAME_COUNT;
+        return mockNf;
     }
 
     private static int getCloseDrainMaxRecvPerDispatch() throws Exception {
@@ -2488,6 +2519,8 @@ public class QwpIngressUpgradeProcessorResumeRecvTest extends AbstractCairoTest 
     // A RecordingNetworkFacade whose receives that return data each take RECV_MILLIS on the clock it
     // keeps.
     private static class TimedNetworkFacade extends RecordingNetworkFacade {
+        // a one-off step of the clock, which the next receive that returns data takes
+        long clockStepNanos;
         long nowNanos;
 
         TimedNetworkFacade(byte[] data) {
@@ -2498,7 +2531,8 @@ public class QwpIngressUpgradeProcessorResumeRecvTest extends AbstractCairoTest 
         public int recvRaw(long fd, long buffer, int bufferLen) {
             int n = super.recvRaw(fd, buffer, bufferLen);
             if (n > 0) {
-                nowNanos += RECV_MILLIS * 1_000_000;
+                nowNanos += RECV_MILLIS * 1_000_000 + clockStepNanos;
+                clockStepNanos = 0;
             }
             return n;
         }

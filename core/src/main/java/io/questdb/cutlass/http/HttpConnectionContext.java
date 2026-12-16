@@ -554,9 +554,15 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
      * it has already received and yield back.
      */
     public boolean hasRecvTurnTimeLeft() {
-        // The whole elapsed millis are below the slice exactly when the elapsed nanos are below the
-        // slice in nanos, and the slice never has to be scaled up, so no value can overflow.
-        return isRecvTurnStarted && (nanosecondClock.getTicks() - recvTurnStartNanos) / Nanos.MILLI_NANOS < recvTimeSliceMillis;
+        if (!isRecvTurnStarted) {
+            return false;
+        }
+        final long elapsedNanos = nanosecondClock.getTicks() - recvTurnStartNanos;
+        // The clock is the wall clock, which can step back. Negative elapsed time ends the turn, so
+        // that a busy connection does not keep its worker until the clock catches up. The whole
+        // elapsed millis are below the slice exactly when the elapsed nanos are below the slice in
+        // nanos, and the slice never has to be scaled up, so no value can overflow.
+        return elapsedNanos >= 0 && elapsedNanos / Nanos.MILLI_NANOS < recvTimeSliceMillis;
     }
 
     @Override

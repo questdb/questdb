@@ -111,6 +111,24 @@ public class HttpRecvTimeSliceTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testClockStepBackEndsTheTurn() throws Exception {
+        assertMemoryLeak(() -> {
+            final byte[] request = contentLengthRequest(body(10_000));
+            try (Connection connection = new Connection(request, 3 * RECV_MILLIS)) {
+                // The wall clock steps back a second during the first receive. The turn ends after
+                // that receive, rather than receiving until the clock catches up.
+                connection.nf.clockStepNanos = -1_000_000_000L;
+                connection.runTurn();
+                Assert.assertEquals(RECV_SIZE, connection.nf.delivered);
+
+                // the next turn measures from the clock as it reads now, and gets its whole slice
+                connection.runTurn();
+                Assert.assertEquals(4 * RECV_SIZE, connection.nf.delivered);
+            }
+        });
+    }
+
+    @Test
     public void testContentLengthBodyYieldsOnceTimeSliceIsUsedUp() throws Exception {
         final byte[] body = body(10_000);
         assertTurns(contentLengthRequest(body), body, 3 * RECV_MILLIS, 3);
@@ -439,6 +457,8 @@ public class HttpRecvTimeSliceTest extends AbstractCairoTest {
     // connection ended.
     private static class ScriptedNetworkFacade extends NetworkFacadeImpl {
         int available;
+        // a one-off step of the clock, which the next receive that returns data takes
+        long clockStepNanos;
         int delivered;
         boolean isPeerClosed;
         long nowNanos;
@@ -462,7 +482,8 @@ public class HttpRecvTimeSliceTest extends AbstractCairoTest {
             for (int i = 0; i < n; i++) {
                 Unsafe.putByte(buffer + i, stream[delivered++]);
             }
-            nowNanos += RECV_MILLIS * 1_000_000;
+            nowNanos += RECV_MILLIS * 1_000_000 + clockStepNanos;
+            clockStepNanos = 0;
             return n;
         }
 
