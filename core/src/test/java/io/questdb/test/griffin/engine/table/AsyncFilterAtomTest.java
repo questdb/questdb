@@ -29,8 +29,10 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.bool.BorrowedConjunctsFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.table.AsyncFilterAtom;
+import io.questdb.jit.CompiledFilter;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTracker;
@@ -75,6 +77,52 @@ public class AsyncFilterAtomTest extends AbstractCairoTest {
                 sqlExecutionContext.setMemoryTracker(null);
                 tracker.close();
                 atom.close();
+            }
+        });
+    }
+
+    @Test
+    public void testPartialCompiledFilterReadsItsResidualOrTheFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            final CursorClosedFilter ownerFilter = new CursorClosedFilter(null);
+            final CursorClosedFilter workerFilter0 = new CursorClosedFilter(null);
+            final CursorClosedFilter workerFilter1 = new CursorClosedFilter(null);
+            final ObjList<Function> perWorkerFilters = list(workerFilter0, workerFilter1);
+
+            // without a residual filter, a partial compiled filter re-checks its rows with the filter of each slot
+            final CompiledFilter partial = new CompiledFilter();
+            partial.markPartial();
+            try (AsyncFilterAtom atom = newAtom(partial, ownerFilter, perWorkerFilters, null, null)) {
+                Assert.assertSame(ownerFilter, atom.getResidualFilter(-1));
+                Assert.assertSame(workerFilter0, atom.getResidualFilter(0));
+                Assert.assertSame(workerFilter1, atom.getResidualFilter(1));
+            }
+            Assert.assertEquals(1, ownerFilter.closeCount);
+            Assert.assertEquals(1, workerFilter0.closeCount);
+
+            // with one, each slot reads its own, and the borrowed conjuncts close once, with the filter that owns them
+            final CursorClosedFilter ownerConjunct = new CursorClosedFilter(null);
+            final CursorClosedFilter workerConjunct = new CursorClosedFilter(null);
+            final Function residual = new BorrowedConjunctsFunction(list(ownerConjunct));
+            final Function workerResidual1 = new BorrowedConjunctsFunction(list(workerConjunct));
+            final ObjList<Function> perWorkerResiduals = list(new BorrowedConjunctsFunction(list(workerConjunct)), workerResidual1);
+            final CompiledFilter partialWithResidual = new CompiledFilter();
+            partialWithResidual.markPartial();
+            try (AsyncFilterAtom atom = newAtom(partialWithResidual, ownerConjunct, list(workerConjunct, new CursorClosedFilter(null)),
+                    residual, perWorkerResiduals)) {
+                Assert.assertSame(residual, atom.getResidualFilter(-1));
+                Assert.assertSame(workerResidual1, atom.getResidualFilter(1));
+                atom.init(null, sqlExecutionContext);
+                atom.clear();
+                Assert.assertEquals(1, ownerConjunct.cursorClosedCount);
+                Assert.assertEquals(1, workerConjunct.cursorClosedCount);
+            }
+            Assert.assertEquals(1, ownerConjunct.closeCount);
+            Assert.assertEquals(1, workerConjunct.closeCount);
+
+            // a filter the JIT compiled whole has no residual filter
+            try (AsyncFilterAtom atom = newAtom(new CompiledFilter(), new CursorClosedFilter(null), null, null, null)) {
+                Assert.assertNull(atom.getResidualFilter(-1));
             }
         });
     }
@@ -125,23 +173,41 @@ public class AsyncFilterAtomTest extends AbstractCairoTest {
     }
 
     private AsyncFilterAtom newAtom(Function filter, ObjList<Function> perWorkerFilters) {
+        return newAtom(null, filter, perWorkerFilters, null, null);
+    }
+
+    private AsyncFilterAtom newAtom(
+            CompiledFilter compiledFilter,
+            Function filter,
+            ObjList<Function> perWorkerFilters,
+            Function residualFilter,
+            ObjList<Function> perWorkerResidualFilters
+    ) {
         final IntHashSet filterColumns = new IntHashSet();
         filterColumns.add(0);
         final IntList columnTypes = new IntList();
         columnTypes.add(0);
         return new AsyncFilterAtom(
                 configuration,
-                null,
+                compiledFilter,
                 null,
                 null,
                 filter,
                 filterColumns,
                 perWorkerFilters,
-                null,
-                null,
+                residualFilter,
+                perWorkerResidualFilters,
                 columnTypes,
                 false
         );
+    }
+
+    private static ObjList<Function> list(Function... functions) {
+        final ObjList<Function> list = new ObjList<>(functions.length);
+        for (Function function : functions) {
+            list.add(function);
+        }
+        return list;
     }
 
     private AsyncFilterAtom newAtomWithPerWorkerFilters() {
@@ -154,10 +220,16 @@ public class AsyncFilterAtomTest extends AbstractCairoTest {
 
     private static class CursorClosedFilter extends BooleanFunction {
         private final RuntimeException failure;
+        private int closeCount;
         private int cursorClosedCount;
 
         private CursorClosedFilter(String failureMessage) {
             this.failure = failureMessage != null ? new RuntimeException(failureMessage) : null;
+        }
+
+        @Override
+        public void close() {
+            closeCount++;
         }
 
         @Override

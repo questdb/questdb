@@ -48,6 +48,32 @@ import org.jetbrains.annotations.Nullable;
 
 public class AndFunctionFactory implements FunctionFactory {
 
+    /**
+     * Appends the conjuncts of {@code filter} to {@code sink} in written order: the operands, at any depth, of the AND
+     * functions {@link #newInstance} builds, and {@code filter} itself when it is no such function. An operand that
+     * folds to a constant leaves no conjunct, see {@link #newInstance}.
+     */
+    public static void collectConjuncts(Function filter, ObjList<Function> sink) {
+        switch (filter) {
+            case AndBooleanFunction and -> {
+                collectConjuncts(and.left, sink);
+                collectConjuncts(and.right, sink);
+            }
+            case TernaryAndBooleanFunction and -> {
+                collectConjuncts(and.left, sink);
+                collectConjuncts(and.center, sink);
+                collectConjuncts(and.right, sink);
+            }
+            case QuaternaryAndBooleanFunction and -> {
+                collectConjuncts(and.func0, sink);
+                collectConjuncts(and.func1, sink);
+                collectConjuncts(and.func2, sink);
+                collectConjuncts(and.func3, sink);
+            }
+            default -> sink.add(filter);
+        }
+    }
+
     @Override
     public @Nullable BoundExpression bindCall(
             int position,

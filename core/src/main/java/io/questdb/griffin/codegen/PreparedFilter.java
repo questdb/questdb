@@ -34,7 +34,9 @@ import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.jit.CompiledCountOnlyFilter;
 import io.questdb.jit.CompiledFilter;
+import io.questdb.std.BoolList;
 import io.questdb.std.IntHashSet;
+import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
@@ -47,11 +49,13 @@ import java.io.Closeable;
  * node, with the pattern and residual a symbol pattern filter builds its per-worker clones from, and, once
  * {@link FilterFactoryGenerator#prepareParallel} ran, the column set it reads, its per-worker clones and its compiled
  * JIT filter with the bind variables it reads, and, for a partial JIT filter, the residual filter of the conjuncts the
- * JIT left out and its clones; a parallel HORIZON JOIN sets only the clones. It owns every resource
+ * JIT left out and its clones, which borrow those conjuncts from the filter and its clones; a parallel HORIZON JOIN sets only the clones. It owns every resource
  * it holds until the consumer's constructor adopts them as one value, see {@link #adopt()}; {@link #close()} frees
  * what it still holds.
  */
 final class PreparedFilter implements Closeable {
+    // The positions, in written order, of the conjuncts of the predicate the JIT declined, see setResidualConjuncts().
+    private final IntList residualConjuncts = new IntList();
     private ObjList<Function> bindVarFunctions;
     private MemoryCARW bindVarMemory;
     private IntHashSet columns;
@@ -64,7 +68,7 @@ final class PreparedFilter implements Closeable {
     private BoundExpression patternResidual;
     private BoundExpression predicate;
     private Function residual;
-    private BoundExpression residualPredicate;
+    private int residualConjunctCount;
     private ObjList<Function> residualWorkers;
     private ObjList<Function> workers;
 
@@ -107,7 +111,8 @@ final class PreparedFilter implements Closeable {
         compiledCountOnlyFilter = null;
         bindVarFunctions = null;
         residual = null;
-        residualPredicate = null;
+        residualConjuncts.clear();
+        residualConjunctCount = 0;
         residualWorkers = null;
         return failure;
     }
@@ -148,8 +153,16 @@ final class PreparedFilter implements Closeable {
         return residual;
     }
 
-    BoundExpression getResidualPredicate() {
-        return residualPredicate;
+    int getResidualConjunctCount() {
+        return residualConjunctCount;
+    }
+
+    IntList getResidualConjuncts() {
+        return residualConjuncts;
+    }
+
+    ObjList<Function> getWorkers() {
+        return workers;
     }
 
     boolean isJitAllowed() {
@@ -197,16 +210,27 @@ final class PreparedFilter implements Closeable {
     }
 
     /**
-     * Takes the residual filter of a partial JIT filter, see {@link CompiledFilter#isPartial}: the filter of the
-     * conjuncts of {@code residualPredicate}, which the holder owns from here on.
+     * Takes the residual filter of a partial JIT filter, see {@link CompiledFilter#isPartial}, and its per-worker
+     * clones: the conjuncts the JIT declined, which it borrows from the filter and its clones, see
+     * {@link #setResidualConjuncts}.
      */
-    void setResidual(BoundExpression residualPredicate, Function residual) {
-        this.residualPredicate = residualPredicate;
+    void setResidual(Function residual, @Nullable ObjList<Function> residualWorkers) {
         this.residual = residual;
+        this.residualWorkers = residualWorkers;
     }
 
-    void setResidualWorkers(ObjList<Function> residualWorkers) {
-        this.residualWorkers = residualWorkers;
+    /**
+     * Records which of the {@code verdicts.size()} conjuncts of the predicate the JIT declined, a false verdict, in
+     * the written order of the conjuncts.
+     */
+    void setResidualConjuncts(BoolList verdicts) {
+        residualConjuncts.clear();
+        for (int i = 0, n = verdicts.size(); i < n; i++) {
+            if (!verdicts.get(i)) {
+                residualConjuncts.add(i);
+            }
+        }
+        residualConjunctCount = verdicts.size();
     }
 
     void setWorkers(ObjList<Function> workers) {
@@ -226,7 +250,8 @@ final class PreparedFilter implements Closeable {
         patternResidual = null;
         predicate = null;
         residual = null;
-        residualPredicate = null;
+        residualConjuncts.clear();
+        residualConjunctCount = 0;
         residualWorkers = null;
         workers = null;
     }

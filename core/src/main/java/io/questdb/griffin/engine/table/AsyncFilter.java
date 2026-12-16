@@ -49,7 +49,9 @@ import org.jetbrains.annotations.Nullable;
  * The filter a parallel operator applies to its page frames: the filter function and its per-worker clones, see
  * {@link ClonedFunction}, the JIT-compiled filter with the memory and the functions of its bind variables, the
  * residual filter of a partial compiled filter and its clones, the columns the filter reads, and the selectivity
- * statistics that decide late materialization, one per worker slot. Owns all of them.
+ * statistics that decide late materialization, one per worker slot. Owns all of them; the residual filters borrow the
+ * conjuncts they evaluate from the filter and its clones, see
+ * {@link io.questdb.griffin.engine.functions.bool.BorrowedConjunctsFunction}.
  * <p>
  * Without worker slots, the owner thread, every reducing worker and every work-stealing thread share one statistics
  * instance: a filter that hands out no slots has no per-thread identity to key them on, and {@link SelectivityStats}
@@ -205,11 +207,14 @@ public class AsyncFilter implements QuietCloseable {
     }
 
     /**
-     * The residual filter the worker in {@code slotId} evaluates on the rows a partial compiled filter keeps, see
-     * {@link CompiledFilter#isPartial} and {@link ClonedFunction#get}.
+     * The filter the worker in {@code slotId} evaluates on the rows a partial compiled filter keeps, see
+     * {@link CompiledFilter#isPartial} and {@link ClonedFunction#get}: the residual filter of the conjuncts the JIT
+     * declined, or the filter itself when the generator could not single them out. Null for a filter the JIT compiled
+     * whole.
      */
-    public Function getResidualFilter(int slotId) {
-        return residualFilter.get(slotId);
+    public @Nullable Function getResidualFilter(int slotId) {
+        final Function residual = residualFilter.get(slotId);
+        return residual == null && compiledFilter != null && compiledFilter.isPartial() ? filter.get(slotId) : residual;
     }
 
     public SelectivityStats getSelectivityStats(int slotId) {
@@ -295,7 +300,7 @@ public class AsyncFilter implements QuietCloseable {
                     frameRowCount
             );
             if (compiledFilter.isPartial()) {
-                AsyncFilterUtils.applyResidualFilter(residualFilter.get(slotId), filteredRows, record);
+                AsyncFilterUtils.applyResidualFilter(getResidualFilter(slotId), filteredRows, record);
             }
         } else {
             AsyncFilterUtils.applyFilter(filter.get(slotId), filteredRows, record, frameRowCount);

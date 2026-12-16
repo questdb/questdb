@@ -260,7 +260,7 @@ public class PartialJitFilterTest extends AbstractCairoTest {
     public void testJavaFilterReadsOnlyTheConjunctsTheJitDeclines() throws Exception {
         // The Java filter re-checks the rows the compiled filter keeps with the conjuncts the JIT declined, in their
         // written order, and leaves out the ones it compiled. Each worker evaluates its own clone of a residual filter
-        // that is not thread-safe.
+        // that is not thread-safe. The residual filters borrow those conjuncts from the filter and its clones.
         assertMemoryLeak(() -> {
             createTable();
             // the plan of a filter alone names column i of pj [column i]: s is column 2 and sym column 3
@@ -276,6 +276,7 @@ public class PartialJitFilterTest extends AbstractCairoTest {
                     final AsyncJitFilteredRecordCursorFactory.AsyncJitFilterAtom atom = jitFilterAtom(factory);
                     Assert.assertTrue(filter[0], atom.getCompiledFilter().isPartial());
                     final Function residual = atom.getResidualFilter(-1);
+                    Assert.assertNotSame(filter[0], atom.getFilter(-1), residual);
                     final TextPlanSink sink = new TextPlanSink();
                     sink.val(residual);
                     TestUtils.assertEquals(filter[1], sink.getSink());

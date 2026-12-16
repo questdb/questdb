@@ -38,6 +38,8 @@ import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.LimitOverflowException;
+import io.questdb.griffin.engine.functions.bool.AndFunctionFactory;
+import io.questdb.griffin.engine.functions.bool.BorrowedConjunctsFunction;
 import io.questdb.griffin.engine.functions.regex.MatchSymbolFunctionFactory;
 import io.questdb.griffin.engine.functions.regex.SymbolKeySetProvider;
 import io.questdb.griffin.engine.join.ArrayUnnestSource;
@@ -85,8 +87,8 @@ import org.jetbrains.annotations.Nullable;
 final class FilterFactoryGenerator implements Mutable {
     private static final Log LOG = LogFactory.getLog(FilterFactoryGenerator.class);
     private final CairoConfiguration configuration;
-    // Retains the conjuncts isJitConjunct() declined, in the order it tried them, see tryCompilePartialJit().
-    private final BoundExpressionRewriter.ConjunctTest declinedJitConjuncts = this::isDeclinedJitConjunct;
+    // The conjuncts of a filter function, see shareResidual().
+    private final ObjList<Function> conjunctSink = new ObjList<>();
     private final BoundExpressionRewriter expressionRewriter;
     private final FunctionInstantiator functionInstantiator;
     private final boolean isJitDebugEnabled;
@@ -102,8 +104,6 @@ final class FilterFactoryGenerator implements Mutable {
     private boolean isJitNullChecksEnabled = true;
     // The context, input and metadata of the filter whose conjuncts isJitConjunct() tries, see tryCompilePartialJit().
     private SqlExecutionContext jitConjunctContext;
-    // The verdict of jitConjunctVerdicts that isDeclinedJitConjunct() reads next.
-    private int jitConjunctCursor;
     private OutputSchema jitConjunctInput;
     private RecordMetadata jitConjunctMetadata;
 
@@ -182,19 +182,6 @@ final class FilterFactoryGenerator implements Mutable {
         }
         if (!hasPrimary) {
             CairoException.rethrowCleanupFailure(failure);
-        }
-    }
-
-    /**
-     * Gives the prepared filter the per-worker clones of the residual filter of its partial JIT filter, when it has
-     * one, see {@link PreparedFilter#setResidual}.
-     */
-    private void cloneResidual(PreparedFilter target, OutputSchema input, RecordMetadata metadata, SqlExecutionContext executionContext)
-            throws SqlException {
-        final Function residual = target.getResidual();
-        if (residual != null) {
-            target.setResidualWorkers(ParallelWorkers.cloneFunction(functionInstantiator, target.getResidualPredicate(), input,
-                    metadata, residual, ParallelWorkers.count(executionContext), executionContext));
         }
     }
 
@@ -348,14 +335,6 @@ final class FilterFactoryGenerator implements Mutable {
     }
 
     /**
-     * Whether {@link #isJitConjunct} declined the conjunct, which is the next one it tried: the conjuncts come in the
-     * order {@link BoundExpressionRewriter#retainConjuncts} tests them, the same for the same predicate.
-     */
-    private boolean isDeclinedJitConjunct(BoundExpression conjunct) {
-        return !jitConjunctVerdicts.get(jitConjunctCursor++);
-    }
-
-    /**
      * Whether the JIT serializes the conjunct over the input of the filter {@link #tryCompilePartialJit} splits, which
      * it records in {@link #jitConjunctVerdicts}. Frees the bind variables the serialization took.
      */
@@ -443,15 +422,72 @@ final class FilterFactoryGenerator implements Mutable {
     }
 
     /**
+     * The residual filter of a partial JIT filter over {@code filter}, the filter function of the prepared filter or
+     * one of its per-worker clones: the conjuncts of {@code filter} the JIT declined, which it borrows, see
+     * {@link PreparedFilter#setResidualConjuncts}. Null when {@code filter} holds another number of conjuncts than the
+     * predicate, as when its instantiation folded one of them.
+     */
+    private @Nullable Function residualOf(Function filter, PreparedFilter target) {
+        conjunctSink.clear();
+        AndFunctionFactory.collectConjuncts(filter, conjunctSink);
+        try {
+            if (conjunctSink.size() != target.getResidualConjunctCount()) {
+                return null;
+            }
+            final IntList positions = target.getResidualConjuncts();
+            final ObjList<Function> conjuncts = new ObjList<>(positions.size());
+            for (int i = 0, n = positions.size(); i < n; i++) {
+                conjuncts.add(conjunctSink.getQuick(positions.getQuick(i)));
+            }
+            return new BorrowedConjunctsFunction(conjuncts);
+        } finally {
+            conjunctSink.clear();
+        }
+    }
+
+    /**
+     * Gives the prepared filter of a partial JIT filter its residual filter and the per-worker clones of that, which
+     * borrow the conjuncts the JIT declined from the filter and its clones, so that every conjunct, and every
+     * sub-query it reads, has one instance per filter instance, which the filter initializes once per execution.
+     * Leaves the prepared filter without one when a filter instance does not hold the conjuncts of the predicate: the
+     * consumer then evaluates the filter itself on the rows the compiled filter keeps, see
+     * {@link io.questdb.griffin.engine.table.AsyncFilter#getResidualFilter}. Runs once the prepared filter holds its
+     * filter and its per-worker clones.
+     */
+    private void shareResidual(PreparedFilter target) {
+        final CompiledFilter compiledFilter = target.getCompiledFilter();
+        if (compiledFilter == null || !compiledFilter.isPartial()) {
+            return;
+        }
+        final Function residual = residualOf(target.getFilter(), target);
+        if (residual == null) {
+            return;
+        }
+        final ObjList<Function> workers = target.getWorkers();
+        ObjList<Function> residualWorkers = null;
+        if (workers != null) {
+            residualWorkers = new ObjList<>(workers.size());
+            for (int i = 0, n = workers.size(); i < n; i++) {
+                final Function worker = residualOf(workers.getQuick(i), target);
+                if (worker == null) {
+                    return;
+                }
+                residualWorkers.add(worker);
+            }
+        }
+        target.setResidual(residual, residualWorkers);
+    }
+
+    /**
      * Compiles the conjuncts of the predicate, an AND, that the JIT accepts each on its own, when there are some and
-     * not all, marks the compiled filter partial, see {@link CompiledFilter#markPartial}, and gives the prepared
-     * filter the residual filter of the other conjuncts, see {@link PreparedFilter#setResidual}. Returns whether it
-     * compiled them; frees what it compiled when the JIT declines them together.
+     * not all, marks the compiled filter partial, see {@link CompiledFilter#markPartial}, and records in the prepared
+     * filter which conjuncts the JIT declined, see {@link PreparedFilter#setResidualConjuncts}, for
+     * {@link #shareResidual}. Returns whether it compiled them; frees what it compiled when the JIT declines them
+     * together.
      */
     private boolean tryCompilePartialJit(GenerationFrame frame, PreparedFilter target, BoundExpression predicate, OutputSchema input,
                                          RecordMetadata metadata, SqlExecutionContext executionContext) throws SqlException {
         final BoundExpression jitPredicate;
-        final BoundExpression residualPredicate;
         jitConjunctContext = executionContext;
         jitConjunctInput = input;
         jitConjunctMetadata = metadata;
@@ -460,8 +496,7 @@ final class FilterFactoryGenerator implements Mutable {
             if (jitPredicate == null || jitPredicate == predicate) {
                 return false;
             }
-            jitConjunctCursor = 0;
-            residualPredicate = expressionRewriter.retainConjuncts(predicate, declinedJitConjuncts);
+            target.setResidualConjuncts(jitConjunctVerdicts);
         } finally {
             jitConjunctContext = null;
             jitConjunctInput = null;
@@ -475,7 +510,6 @@ final class FilterFactoryGenerator implements Mutable {
             return false;
         }
         target.getCompiledFilter().markPartial();
-        target.setResidual(residualPredicate, functionInstantiator.instantiate(residualPredicate, input, metadata, executionContext));
         return true;
     }
 
@@ -827,7 +861,7 @@ final class FilterFactoryGenerator implements Mutable {
                 ParallelWorkers.count(executionContext), executionContext)
                 : instantiatePatternWorkers(frame, pattern, target.getPatternResidual(), input, leaf.getMetadata(),
                 target.getFilter(), executionContext));
-        cloneResidual(target, input, leaf.getMetadata(), executionContext);
+        shareResidual(target);
     }
 
     void setEnableJitNullChecks(boolean value) {
@@ -874,7 +908,7 @@ final class FilterFactoryGenerator implements Mutable {
             }
             jit.setWorkers(ParallelWorkers.cloneFunction(functionInstantiator, predicate, input, base.getMetadata(), filter,
                     ParallelWorkers.count(executionContext), executionContext));
-            cloneResidual(jit, input, base.getMetadata(), executionContext);
+            shareResidual(jit);
             resources = jit.adopt();
         } catch (Throwable th) {
             primary = th;
