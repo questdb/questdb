@@ -491,15 +491,34 @@ final class JoinBinder implements Mutable {
         final ObjList<QueryModel> sources = source.getJoinModels();
         final int dependencyBase = lateralDependencyInputs.size();
         final int modelBase = inputModels.size();
-        final JoinPlan group = ctx.planNodes.joins.next().of(sources.getQuick(lo).getModelPosition());
+        final QueryModel first = sources.getQuick(lo);
+        final JoinPlan group = ctx.planNodes.joins.next().of(first.getModelPosition());
         group.setExplicitTimestamp(false);
         final boolean hasGroupTemporalJoin = hasTemporalJoin(sources, lo, hi);
         final int outerColumnBase = ctx.scope().outerColumnCount();
+        final boolean isUnnestLed = first.getJoinType() == QueryModel.JOIN_UNNEST;
+        if (isUnnestLed) {
+            // the UNNEST expands one row, as it does when it leads FROM
+            inputModels.add(lo);
+            final JoinInput row = ctx.planNodes.joinInputs.next().of(binder.bindOneRowSource(first.getJoinKeywordPosition(), executionContext),
+                    JoinKind.CROSS, null, first.getJoinKeywordPosition());
+            group.getInputs().add(row);
+            group.getOutput().addColumnsFrom(row.getSourceOutput(), null);
+        }
         bindJoinInputs(group, source, lo, hi, hasGroupTemporalJoin, join.getOutput(), executionContext);
         final ObjList<JoinInput> inputs = group.getInputs();
         boolean hasPrefixReference = false;
         for (int i = 1, n = inputs.size(); i < n && !hasPrefixReference; i++) {
             hasPrefixReference = hasCommaPrefixReference(joinModel(source, modelBase, i).getJoinCriteria(), join, group);
+        }
+        if (hasPrefixReference && isUnnestLed) {
+            // the UNNEST joins the join directly and reads the inputs before it as its own columns
+            inputModels.setPos(modelBase);
+            lateralDependencyInputs.setPos(dependencyBase);
+            lateralDependencyParents.setPos(dependencyBase);
+            ctx.scope().outer().columnIds.setPos(outerColumnBase);
+            bindJoinInputs(join, source, lo, hi, hasTemporalJoin, null, executionContext);
+            return;
         }
         if (hasPrefixReference) {
             final int offset = join.getInputs().size();
@@ -779,7 +798,9 @@ final class JoinBinder implements Mutable {
             inputModels.add(i);
             final JoinInput step;
             if (occurrence.getJoinType() == QueryModel.JOIN_UNNEST) {
-                final UnnestSpec spec = bindUnnest(occurrence, join.getOutput(), executionContext);
+                final UnnestSpec spec = i == lo && prefix != null
+                        ? bindUnnest(occurrence, ctx.emptySchema, prefix, executionContext)
+                        : bindUnnest(occurrence, join.getOutput(), null, executionContext);
                 step = ctx.planNodes.joinInputs.next().ofUnnest(spec, alias, occurrence.getJoinKeywordPosition());
                 if (spec.isStandalone()) {
                     join.getOutput().clear();
@@ -949,14 +970,45 @@ final class JoinBinder implements Mutable {
         return where;
     }
 
-    private UnnestSpec bindUnnest(QueryModel model, OutputSchema prefix, SqlExecutionContext executionContext) throws SqlException {
+    /**
+     * Binds the UNNEST over {@code prefix}, the columns its expressions read. An UNNEST that leads a comma group expands
+     * one row, as one that leads FROM does, and reads {@code outerPrefix}, the inputs before the group, as outer
+     * columns, which make the group a dependent input of the join.
+     */
+    private UnnestSpec bindUnnest(QueryModel model, OutputSchema prefix, @Nullable OutputSchema outerPrefix,
+                                  SqlExecutionContext executionContext) throws SqlException {
         final BindScope scope = ctx.scope();
-        final UnnestSpec spec = ctx.planNodes.unnestSpecs.next().of(model.isStandaloneUnnest(), model.isUnnestOrdinality());
+        final UnnestSpec spec = ctx.planNodes.unnestSpecs.next().of(model.isStandaloneUnnest() || outerPrefix != null, model.isUnnestOrdinality());
         spec.getColumnAliases().addAll(model.getUnnestColumnAliases());
         final int outputCount = model.getUnnestOutputColumnCount();
         final int totalColumns = outputCount + (model.isUnnestOrdinality() ? 1 : 0);
-        int aliasIndex = 0;
         scope.resetAliases();
+        if (outerPrefix == null) {
+            bindUnnestColumns(model, spec, prefix, prefix, outputCount, executionContext);
+        } else {
+            final ObjList<OutputSchema> outerScopes = scope.outer().scopes;
+            outerScopes.add(outerPrefix);
+            try {
+                bindUnnestColumns(model, spec, prefix, outerPrefix, outputCount, executionContext);
+            } finally {
+                outerScopes.remove(outerScopes.size() - 1);
+            }
+        }
+        if (spec.hasOrdinality()) {
+            final CharSequence name = spec.getColumnAliases().size() == totalColumns
+                    ? spec.getColumnAliases().getQuick(outputCount) : "ordinality";
+            spec.getOutput().add(ctx.planNodes.nextColumnId(), ctx.createOutputName(name), ColumnType.LONG, true);
+        }
+        return spec;
+    }
+
+    /**
+     * Binds the expressions of the UNNEST over {@code prefix} and adds the columns they expand into to its output.
+     * {@code readable} holds the inputs before the UNNEST, which name the column an error reports.
+     */
+    private void bindUnnestColumns(QueryModel model, UnnestSpec spec, OutputSchema prefix, OutputSchema readable,
+                                   int outputCount, SqlExecutionContext executionContext) throws SqlException {
+        int aliasIndex = 0;
         for (int i = 0, n = model.getUnnestExpressions().size(); i < n; i++) {
             final ExpressionNode expression = model.getUnnestExpressions().getQuick(i);
             final BoundExpression bound;
@@ -964,13 +1016,13 @@ final class JoinBinder implements Mutable {
                 bound = ctx.functionBinder.bind(expression, prefix, null, executionContext);
             } catch (SqlException e) {
                 final ExpressionNode column = findUnnestColumn(expression, e.getPosition());
-                if (column != null && FunctionBinder.findColumn(column, prefix, null) == -1 && !ctx.functionBinder.isOuterScopeColumn(column)) {
-                    final int dot = FunctionBinder.qualifierEnd(column, prefix);
+                if (column != null && FunctionBinder.findColumn(column, readable, null) == -1 && !ctx.functionBinder.isOuterScopeColumn(column)) {
+                    final int dot = FunctionBinder.qualifierEnd(column, readable);
                     if (dot >= 0) {
                         // A qualifier of the inputs before UNNEST names a column they lack; any other qualifier names an
                         // input UNNEST cannot read, so the whole reference is the missing column.
                         throw SqlException.invalidColumn(e.getPosition(),
-                                FunctionBinder.hasUnknownQualifier(column, prefix, null)
+                                FunctionBinder.hasUnknownQualifier(column, readable, null)
                                         ? column.token : Chars.toString(column.token, dot + 1, column.token.length()));
                     }
                 }
@@ -1016,12 +1068,6 @@ final class JoinBinder implements Mutable {
                 aliasIndex++;
             }
         }
-        if (spec.hasOrdinality()) {
-            final CharSequence name = spec.getColumnAliases().size() == totalColumns
-                    ? spec.getColumnAliases().getQuick(outputCount) : "ordinality";
-            spec.getOutput().add(ctx.planNodes.nextColumnId(), ctx.createOutputName(name), ColumnType.LONG, true);
-        }
-        return spec;
     }
 
     /**

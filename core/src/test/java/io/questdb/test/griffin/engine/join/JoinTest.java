@@ -2196,6 +2196,132 @@ public class JoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCommaJoinAfterUnnest() throws Exception {
+        // FROM C, UNNEST(...) u(x) RIGHT JOIN D ON ... reads as C, (u RIGHT JOIN D ON ...), as in PostgreSQL: the ON
+        // clause sees u and D, and D's unmatched rows repeat for every row of C. An ON clause that reads C keeps
+        // the comma binding like CROSS JOIN.
+        assertMemoryLeak(() -> {
+            createTablesForCommaJoinOnScope(false);
+            execute("CREATE TABLE T (id INT, arr DOUBLE[])");
+            execute("INSERT INTO T VALUES (1, ARRAY[1.0, 5.0]), (2, ARRAY[3.0]), (3, ARRAY[20.0]), (4, null)");
+            assertQuery("SELECT C.x cx, u.x ux, dk, w FROM C, UNNEST(ARRAY[1.0, 5.0]) u(x) LEFT JOIN D ON D.dk = C.k AND D.w > x ORDER BY cx, ux")
+                    .noLeakCheck()
+                    .returns("""
+                            cx\tux\tdk\tw
+                            3\t1.0\t1\t2
+                            3\t5.0\tnull\tnull
+                            4\t1.0\t2\t9
+                            4\t5.0\t2\t9
+                            """);
+            assertQuery("SELECT C.x cx, u.x ux, dk, w FROM C, UNNEST(ARRAY[1.0, 5.0]) u(x) JOIN D ON D.dk = C.k AND D.w > X ORDER BY cx, ux")
+                    .noLeakCheck()
+                    .returns("""
+                            cx\tux\tdk\tw
+                            3\t1.0\t1\t2
+                            4\t1.0\t2\t9
+                            4\t5.0\t2\t9
+                            """);
+            assertQuery("SELECT C.x cx, u.x ux, dk, w FROM C, UNNEST(ARRAY[3.0]) u(x) RIGHT JOIN D ON D.w > x ORDER BY cx, dk")
+                    .noLeakCheck()
+                    .returns("""
+                            cx\tux\tdk\tw
+                            3\tnull\t1\t2
+                            3\t3.0\t2\t9
+                            4\tnull\t1\t2
+                            4\t3.0\t2\t9
+                            """);
+            assertQuery("SELECT C.x cx, u.x ux, dk, w FROM C, UNNEST(ARRAY[3.0, 20.0]) u(x) FULL JOIN D ON D.w > x ORDER BY cx, dk")
+                    .noLeakCheck()
+                    .returns("""
+                            cx\tux\tdk\tw
+                            3\t20.0\tnull\tnull
+                            3\tnull\t1\t2
+                            3\t3.0\t2\t9
+                            4\t20.0\tnull\tnull
+                            4\tnull\t1\t2
+                            4\t3.0\t2\t9
+                            """);
+            assertQuery("SELECT C.x cx, u.x ux, n, dk, w FROM C, UNNEST(ARRAY[3.0, 20.0]) WITH ORDINALITY u(x, n) RIGHT JOIN D ON D.w > x ORDER BY cx, dk")
+                    .noLeakCheck()
+                    .returns("""
+                            cx\tux\tn\tdk\tw
+                            3\tnull\tnull\t1\t2
+                            3\t3.0\t1\t2\t9
+                            4\tnull\tnull\t1\t2
+                            4\t3.0\t1\t2\t9
+                            """);
+            assertQuery("SELECT C.x cx, ordinality, dk FROM C, UNNEST(ARRAY[3.0]) WITH ORDINALITY u(x) FULL JOIN D ON D.w > x ORDER BY cx, dk")
+                    .noLeakCheck()
+                    .returns("""
+                            cx\tordinality\tdk
+                            3\tnull\t1
+                            3\t1\t2
+                            4\tnull\t1
+                            4\t1\t2
+                            """);
+            // the UNNEST reads each row of T
+            assertQuery("SELECT id, v, dk, w FROM T, UNNEST(T.arr) u(v) RIGHT JOIN D ON D.w > v ORDER BY id, dk, v")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tv\tdk\tw
+                            1\t1.0\t1\t2
+                            1\t1.0\t2\t9
+                            1\t5.0\t2\t9
+                            2\tnull\t1\t2
+                            2\t3.0\t2\t9
+                            3\tnull\t1\t2
+                            3\tnull\t2\t9
+                            4\tnull\t1\t2
+                            4\tnull\t2\t9
+                            """);
+            assertQuery("SELECT id, v, dk, w FROM T, UNNEST(arr) u(v) FULL JOIN D ON D.w > v ORDER BY id, dk, v")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tv\tdk\tw
+                            1\t1.0\t1\t2
+                            1\t1.0\t2\t9
+                            1\t5.0\t2\t9
+                            2\tnull\t1\t2
+                            2\t3.0\t2\t9
+                            3\t20.0\tnull\tnull
+                            3\tnull\t1\t2
+                            3\tnull\t2\t9
+                            4\tnull\t1\t2
+                            4\tnull\t2\t9
+                            """);
+            // the ON clause reads C, so the outer join NULL-extends C and u together
+            assertQuery("SELECT C.x cx, u.x ux, dk, w FROM C, UNNEST(ARRAY[2.0]) u(x) RIGHT JOIN D ON D.dk = C.k AND D.w > x ORDER BY dk")
+                    .noLeakCheck()
+                    .returns("""
+                            cx\tux\tdk\tw
+                            null\tnull\t1\t2
+                            4\t2.0\t2\t9
+                            """);
+            assertQuery("SELECT C.x cx, u.x ux, F.x fx FROM C, UNNEST(ARRAY[3.0]) u(x), F ORDER BY cx")
+                    .noLeakCheck()
+                    .returns("""
+                            cx\tux\tfx
+                            3\t3.0\t7
+                            4\t3.0\t7
+                            """);
+            final String crossJoin = "SELECT * FROM C CROSS JOIN UNNEST(ARRAY[1.0]) u(x) LEFT JOIN D ON D.dk = C.k AND D.w > x";
+            assertExceptionNoLeakCheck(crossJoin, crossJoin.lastIndexOf('x'), "Ambiguous column [name=x]");
+            final String missingColumn = "SELECT * FROM T, UNNEST(T.nope) u(v) RIGHT JOIN D ON D.w > v";
+            assertExceptionNoLeakCheck(missingColumn, missingColumn.indexOf("T.nope"), "Invalid column: nope");
+            final String laterColumn = "SELECT * FROM T, UNNEST(D.w) u(v) FULL JOIN D ON D.w > v";
+            assertExceptionNoLeakCheck(laterColumn, laterColumn.indexOf("D.w"), "Invalid column: D.w");
+            final String unknownFunction = "SELECT * FROM T, UNNEST(nope_fn(T.arr)) u(v) RIGHT JOIN D ON D.w > v";
+            assertExceptionNoLeakCheck(unknownFunction, unknownFunction.indexOf("nope_fn"), "unknown function name: nope_fn(DOUBLE[])");
+            final String prefixArgument = "SELECT * FROM T, UNNEST(array_cum_sum(T.id)) u(v) RIGHT JOIN D ON D.w > v";
+            assertExceptionNoLeakCheck(prefixArgument, prefixArgument.indexOf("T.id"), "argument type mismatch for function `array_cum_sum`");
+            final String outerArgument = "SELECT * FROM T o, LATERAL (SELECT * FROM T, UNNEST(array_cum_sum(o.id)) u(v) RIGHT JOIN D ON D.w > v) l";
+            assertExceptionNoLeakCheck(outerArgument, outerArgument.indexOf("o.id"), "argument type mismatch for function `array_cum_sum`");
+        });
+    }
+
+    @Test
     public void testCommaJoinOnNameAmbiguousInItsGroup() throws Exception {
         // An ON clause sees the FROM items after the last comma before its join. A name that two of them share is
         // ambiguous, as it is in PostgreSQL; so is a name that no item of the group has and two earlier items share.
