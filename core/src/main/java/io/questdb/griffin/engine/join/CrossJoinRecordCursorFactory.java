@@ -140,6 +140,12 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
                 isSlavePartialSizeCalculated = true;
                 tmpCounter.clear();
             }
+            if (!isSlaveSizeCalculated) {
+                // The slave stands at its top on a master-row boundary, and past the rows it returned for the current
+                // master row otherwise, so the slave rows left give its size without a second pass over the slave.
+                slaveSize = isMasterHasNextPending ? slavePartialSize : slaveRowsRead + slavePartialSize;
+                isSlaveSizeCalculated = true;
+            }
             if (isMasterHasNextPending && slavePartialSize == 0) {
                 return;
             }
@@ -155,16 +161,6 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
                     addSaturating(counter, slavePartialSize);
                 }
             } else {
-                if (!isSlaveSizeCalculated) {
-                    if (!isSlaveReset) {
-                        slaveCursor.toTop();
-                        isSlaveReset = true;
-                    }
-                    slaveCursor.calculateSize(circuitBreaker, tmpCounter);
-                    slaveSize = tmpCounter.get();
-                    isSlaveSizeCalculated = true;
-                }
-
                 long size = multiplySaturating(masterSize, slaveSize);
                 if (!isMasterHasNextPending) {
                     size = size > Long.MAX_VALUE - slavePartialSize ? Long.MAX_VALUE : size + slavePartialSize; // slave cursor was in the middle of the data set
