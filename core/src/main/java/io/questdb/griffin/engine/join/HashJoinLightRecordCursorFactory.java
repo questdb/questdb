@@ -137,7 +137,8 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
                     final long masterRows = masterCursor.sizeEstimate();
                     final long slaveRows = slaveCursor.sizeEstimate();
                     // Where one cursor cannot tell its size, the join hashes that input while it holds no more
-                    // rows than the other cursor reports, see BuildSide.SMALLER.
+                    // rows than the other cursor reports, unless a consumer that may stop early keeps the master
+                    // streamed, see BuildSide.SMALLER and expectLimitedIteration().
                     if ((masterRows < 0) != (slaveRows < 0)) {
                         buildRowLimit = Math.max(masterRows, slaveRows);
                         yield masterRows < 0;
@@ -341,11 +342,20 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
             }
         }
 
+        /**
+         * A consumer that may stop early reads less of the master when the cursor hashes the slave and streams the
+         * master, so the cursor counts no rows of a master that cannot tell its size, which it could read in full to
+         * count, and hashes the slave instead. It still counts the rows of a slave that cannot tell its size, which
+         * hashing the slave reads in full anyway; that slave may become the input it probes with, and an async filter
+         * sizes its frames for a limited read only before it reads its first row.
+         */
         @Override
         public void expectLimitedIteration() {
+            if (buildRowLimit > -1 && swapped) {
+                swapInputs();
+                setMasterRecord(masterCursor.getRecord());
+            }
             masterCursor.expectLimitedIteration();
-            // An input the cursor hashes until it holds more rows than the other may become the input it probes with,
-            // and an async filter sizes its frames for a limited read only before it reads its first row.
             if (buildRowLimit > -1) {
                 slaveCursor.expectLimitedIteration();
             }
@@ -558,19 +568,12 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
          * reaches.
          */
         private void hashMasterInstead() {
-            buildRowLimit = -1;
             joinKeyMap.clear();
             slaveChain.put(slaveCursor.getRecord().getRowId(), -1);
             trialRowCount = slaveChain.valueCount();
             trialRowIndex = 0;
-            final RecordCursor probeCursor = slaveCursor;
-            probeCursor.setParquetDecodeHint(ParquetDecodeHint.MONOTONIC);
-            slaveCursor = masterCursor;
-            slaveCursor.setParquetDecodeHint(ParquetDecodeHint.SCATTERED);
-            masterCursor = probeCursor;
-            orient(masterCursor, slaveCursor, !swapped);
+            swapInputs();
             setMasterRecord(masterCursor.getRecordB());
-            isMasterHashed = swapped;
         }
 
         /**
@@ -676,6 +679,21 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
                             slaveSymbolKeyColumnIndices, masterSymbolKeyColumnIndices);
                 }
             }
+        }
+
+        /**
+         * Hashes the input the cursor probes with and probes with the one it hashes, which ends the count of the rows
+         * of the input it hashed.
+         */
+        private void swapInputs() {
+            buildRowLimit = -1;
+            final RecordCursor probeCursor = slaveCursor;
+            probeCursor.setParquetDecodeHint(ParquetDecodeHint.MONOTONIC);
+            slaveCursor = masterCursor;
+            slaveCursor.setParquetDecodeHint(ParquetDecodeHint.SCATTERED);
+            masterCursor = probeCursor;
+            orient(masterCursor, slaveCursor, !swapped);
+            isMasterHashed = swapped;
         }
 
         /**

@@ -293,6 +293,8 @@ public class HashJoinLightTrialBuildTest extends AbstractCairoTest {
             assertJoin("SELECT e.id, s.id FROM " + empty + " JOIN s ON e.k = s.k WHERE counted(s.v) > 0", "id\tid1\n", false, 0);
             assertJoin("SELECT s.id, e.id FROM s JOIN " + empty + " ON e.k = s.k", "id\tid1\n", false, 0);
             assertJoin("SELECT e.id, s.id FROM " + empty + " JOIN s ON e.k = s.k", "id\tid1\n", true, 0);
+            // a LIMIT over the join keeps s streamed and still reads nothing
+            assertJoin("SELECT s.id, e.id FROM s JOIN " + empty + " ON e.k = s.k WHERE counted(s.v) > 0 LIMIT 2", "id\tid1\n", false, 0);
         });
     }
 
@@ -316,6 +318,64 @@ public class HashJoinLightTrialBuildTest extends AbstractCairoTest {
                     2\t4
                     3\t5
                     """, true, 5);
+        });
+    }
+
+    @Test
+    public void testLimitedIterationStreamsFilteredMaster() throws Exception {
+        assertWithCounted(() -> {
+            // a LIMIT over the join may stop early, so the join hashes m and streams s, which cannot tell its size,
+            // rather than read s to count it: it reads 2 rows of s for the 2 rows the LIMIT keeps
+            assertJoin(FILTERED_MASTER + "0 LIMIT 2", """
+                    id\tid1
+                    1\t2
+                    2\t3
+                    """, false, 2);
+            // the 2 rows the LIMIT keeps sit late in s
+            assertJoin(FILTERED_MASTER + "6 LIMIT 2", """
+                    id\tid1
+                    7\t2
+                    8\t3
+                    """, false, 8);
+            // without the LIMIT the join reads s in full, and hashes the 3 rows it keeps, no more than the 3 of m
+            assertJoin(FILTERED_MASTER + "6", """
+                    id\tid1
+                    9\t1
+                    7\t2
+                    8\t3
+                    """, true, 9);
+            // the join still counts the rows of s as the slave, which hashing s would read in full: it hashes m once
+            // s holds 4 rows, and the LIMIT stops before the join reads the other 5
+            assertJoin(FILTERED_SLAVE + "0 LIMIT 2", """
+                    id\tid1
+                    2\t1
+                    3\t2
+                    """, true, 4);
+            assertJoin(FILTERED_SLAVE + "0", S_ORDER, true, 9);
+            // the join picks the input to hash at each execution: a LIMIT that keeps the first rows hashes m, while
+            // one that keeps the last rows reads the join in full, and the join hashes the rows of s it counts
+            final String sql = "SELECT s.id, m.id FROM (SELECT id, k FROM s WHERE counted(v) > 6 LIMIT 100) s JOIN m ON s.k = m.k LIMIT :n";
+            bindVariableService.setLong("n", 2);
+            try (RecordCursorFactory factory = select(sql)) {
+                assertJoin(factory, """
+                        id\tid1
+                        7\t2
+                        8\t3
+                        """, false, 8);
+                bindVariableService.setLong("n", -2);
+                assertJoin(factory, """
+                        id\tid1
+                        7\t2
+                        8\t3
+                        """, true, 9);
+                bindVariableService.setLong("n", 100);
+                assertJoin(factory, """
+                        id\tid1
+                        7\t2
+                        8\t3
+                        9\t1
+                        """, false, 9);
+            }
         });
     }
 
