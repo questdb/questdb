@@ -30,6 +30,7 @@ import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -5679,6 +5680,148 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                         }
                     } finally {
                         ((SqlExecutionContextImpl) sqlExecutionContext).with(prev);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testDeferredPassResumesAfterInterruption() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE dpi_m (k INT, v INT)");
+            execute("INSERT INTO dpi_m VALUES (1, 50), (2, 5), (3, 0)");
+            execute("CREATE TABLE dpi_b (id INT, k INT, u INT)");
+            execute("INSERT INTO dpi_b VALUES (1, NULL, 100), (2, NULL, 10), (3, NULL, 100)");
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                // the light join reads the rows of a key from the last it hashed, the full-fat one from the first
+                final int firstId = isFullFat ? 1 : 3;
+                final int lastId = isFullFat ? 3 : 1;
+                for (String kind : new String[]{"RIGHT", "FULL"}) {
+                    final String sql = "SELECT m.v, b.id FROM dpi_m m " + kind
+                            + " JOIN dpi_b b ON test_latched_counter() AND m.v > b.u WHERE m.k = b.k";
+                    // The first pass pairs the first b row with the 3 master rows. The second pairs b row 2 and the
+                    // last b row with master row 1, which matches b row 2 and then fails on the last b row.
+                    TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                        @Override
+                        public boolean onGet(Record rec, int count) {
+                            if (count == 5) {
+                                throw CairoException.nonCritical().put("deferred pass interrupted");
+                            }
+                            return true;
+                        }
+                    });
+                    // the query's own cursor closes the join on an exception, so the test resumes the join's cursor
+                    try (RecordCursorFactory factory = compile(sql, isFullFat);
+                         RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                        assertPlanContains(factory, "nullKeyMatchBatch: 4096");
+                        final Record record = cursor.getRecord();
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(Numbers.INT_NULL, record.getInt(0));
+                        Assert.assertEquals(firstId, record.getInt(1));
+                        try {
+                            cursor.hasNext();
+                            Assert.fail("expected the interruption of the second pass");
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "deferred pass interrupted");
+                        }
+                        Assert.assertEquals(5, TestLatchedCounterFunctionFactory.getCount());
+                        Assert.assertTrue(sql, cursor.hasNext());
+                        Assert.assertEquals(Numbers.INT_NULL, record.getInt(0));
+                        Assert.assertEquals(sql, lastId, record.getInt(1));
+                        Assert.assertFalse(sql, cursor.hasNext());
+                        // the pass starts again with the last b row alone
+                        Assert.assertEquals(8, TestLatchedCounterFunctionFactory.getCount());
+                    } finally {
+                        TestLatchedCounterFunctionFactory.reset(null);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testDeferredPassSkipsProbedRowsOnNullKeyChain() throws Exception {
+        assertMemoryLeak(() -> {
+            final int n = 20;
+            // n + 1 master rows and n slave rows with NULL keys, no pair of which passes the ON residual; the slave
+            // row with key 7 passes with every master row, so that a FULL join NULL-extends no master row
+            execute("CREATE TABLE dps_m (k INT, v INT)");
+            execute("INSERT INTO dps_m SELECT NULL::INT, 50 FROM long_sequence(" + (n + 1) + ")");
+            execute("CREATE TABLE dps_b (id INT, k INT, u INT)");
+            execute("INSERT INTO dps_b SELECT x::INT, NULL::INT, 100 FROM long_sequence(" + n + ")");
+            execute("INSERT INTO dps_b VALUES (" + (n + 1) + ", 7, 0)");
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                final StringSink allRows = new StringSink();
+                allRows.put("v\tid\n");
+                for (int i = 1; i <= n; i++) {
+                    allRows.put("null\t").put(isFullFat ? i : n + 1 - i).put('\n');
+                }
+                final String firstRow = "v\tid\nnull\t" + (isFullFat ? 1 : n) + "\n";
+                for (String kind : new String[]{"RIGHT", "FULL"}) {
+                    final String sql = "SELECT m.v, b.id FROM dps_m m " + kind
+                            + " JOIN dps_b b ON test_latched_counter() AND m.v > b.u WHERE m.k = b.k";
+                    // the probe pairs each master row with the n slave rows of its NULL key chain, and a FULL join
+                    // then finds the slave row with key 7 for each; the passes evaluate no pair again
+                    final int expectedEvaluations = (n + 1) * n + ("FULL".equals(kind) ? n + 1 : 0);
+                    try (RecordCursorFactory factory = compile(sql + " LIMIT 1", isFullFat)) {
+                        assertPlanContains(factory, "nullKeyMatchBatch: 1");
+                        assertOnEvaluations(factory, firstRow, expectedEvaluations);
+                    }
+                    try (RecordCursorFactory factory = compile(sql, isFullFat)) {
+                        assertPlanContains(factory, "nullKeyMatchBatch: 4096");
+                        assertOnEvaluations(factory, allRows.toString(), expectedEvaluations);
+                    }
+                }
+            }
+
+            // The light FULL join hashes the smaller master, whose NULL key rows it defers, and probes the slave rows,
+            // which it tells by the NULL key check of the slave; the master row with key 8 passes with every slave row.
+            execute("CREATE TABLE dps_hm (id INT, k INT, v INT)");
+            execute("INSERT INTO dps_hm SELECT x::INT, NULL::INT, 50 FROM long_sequence(" + n + ")");
+            execute("INSERT INTO dps_hm VALUES (" + (n + 1) + ", 8, 200)");
+            execute("CREATE TABLE dps_hb (id INT, k INT, u INT)");
+            execute("INSERT INTO dps_hb SELECT x::INT, NULL::INT, 100 FROM long_sequence(" + (n + 2) + ")");
+            final StringSink masterRows = new StringSink();
+            masterRows.put("id\tid1\n");
+            for (int i = n; i > 0; i--) {
+                masterRows.put(i).put("\tnull\n");
+            }
+            final String sql = "SELECT m.id, b.id FROM dps_hm m FULL JOIN dps_hb b ON test_latched_counter() AND m.v > b.u WHERE m.k = b.k";
+            // each slave row passes with master row n + 1, the first the light join reads of the other keys
+            final int expectedEvaluations = (n + 2) * n + n + 2;
+            try (RecordCursorFactory factory = compile(sql + " LIMIT 1", false)) {
+                assertOnEvaluations(factory, "id\tid1\n" + n + "\tnull\n", expectedEvaluations);
+            }
+            try (RecordCursorFactory factory = compile(sql, false)) {
+                assertOnEvaluations(factory, masterRows.toString(), expectedEvaluations);
+            }
+        });
+    }
+
+    @Test
+    public void testDeferredPassTellsProbedRowsOnNullKeyChainOnceItPays() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE dpt_m (k INT, v INT)");
+            execute("INSERT INTO dpt_m VALUES (9, 0), (8, 0), (NULL, 50), (NULL, 50), (NULL, 50)");
+            execute("CREATE TABLE dpt_b (id INT, k INT, u INT)");
+            execute("INSERT INTO dpt_b VALUES (1, NULL, 100), (2, NULL, 100), (3, NULL, 100), (4, 9, 0)");
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                final String expectedRows = isFullFat
+                        ? "v\tid\nnull\t1\nnull\t2\nnull\t3\n"
+                        : "v\tid\nnull\t3\nnull\t2\nnull\t1\n";
+                for (String kind : new String[]{"RIGHT", "FULL"}) {
+                    final String sql = "SELECT m.v, b.id FROM dpt_m m " + kind
+                            + " JOIN dpt_b b ON test_latched_counter() AND m.v > b.u WHERE m.k = b.k";
+                    // The probe pairs the 3 master rows with NULL keys with the 3 slave rows of that key, and the
+                    // one with key 9 with the slave row of its key; a FULL join then finds that row for each master
+                    // row with a NULL key. The first pass, of one slave row, tells no probed row: 3 rows on the NULL
+                    // key chain save less than looking 5 rows up. The second, of 2 slave rows, evaluates the master
+                    // rows with keys 9 and 8, which a RIGHT join finds on another chain and on none, and skips the 3.
+                    final int expectedEvaluations = 9 + 1 + ("FULL".equals(kind) ? 3 : 0) + 5 + 4;
+                    try (RecordCursorFactory factory = compile(sql, isFullFat)) {
+                        assertPlanContains(factory, "nullKeyMatchBatch: 4096");
+                        assertOnEvaluations(factory, expectedRows, expectedEvaluations);
                     }
                 }
             }

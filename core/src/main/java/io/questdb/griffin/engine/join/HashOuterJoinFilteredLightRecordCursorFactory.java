@@ -922,7 +922,7 @@ public class HashOuterJoinFilteredLightRecordCursorFactory extends AbstractJoinR
             isProbeFiltered = matchFilterScope == (swapped ? MatchFilterScope.PER_SLAVE_ROW : MatchFilterScope.PER_MASTER_ROW);
             isHashedNullExtended = swapped ? joinType.isSlaveNulling() : joinType.isMasterNulling();
             isProbedNullExtended = swapped ? joinType.isMasterNulling() : joinType.isSlaveNulling();
-            nullKeys.setMasterHashed(swapped);
+            nullKeys.setMasterHashed(swapped, swapped ? slaveKeySink : masterKeySink);
             if (swapped) {
                 record.of(slaveRecord, masterRecord);
                 this.masterCursorSink = slaveKeySink;
