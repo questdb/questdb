@@ -32,6 +32,7 @@ import io.questdb.std.Chars;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.griffin.fuzz.FuzzConfig;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -56,10 +57,13 @@ import java.util.regex.Pattern;
  * less than a microsecond and rows that do not match.
  */
 public class TimeSeriesJoinOrderFuzzTest extends AbstractCairoTest {
+    // queries that the generator coverage test draws from a fixed seed
+    private static final int CORPUS_SIZE = 500;
     // the key columns of every table: SYMBOL s, VARCHAR v, INT k, LONG l, TIMESTAMP m and TIMESTAMP_NS n
     private static final String KEY_COLUMNS = "svklmn";
     private static final Log LOG = LogFactory.getLog(TimeSeriesJoinOrderFuzzTest.class);
-    private static final int QUERY_COUNT = 500;
+    // -Dquestdb.fuzz.queries=N runs N queries per test
+    private static final int QUERY_COUNT = Integer.getInteger(FuzzConfig.QUERIES_PROP, 500);
     private static final int TABLE_COUNT = 5;
 
     @Test
@@ -78,7 +82,7 @@ public class TimeSeriesJoinOrderFuzzTest extends AbstractCairoTest {
         int upperCaseKeyCount = 0;
         int deferredKeyCount = 0;
         int nonEquiOuterJoinCount = 0;
-        for (int i = 0; i < QUERY_COUNT; i++) {
+        for (int i = 0; i < CORPUS_SIZE; i++) {
             final String flat = generateQueries(rnd)[0];
             if (threeKeys.matcher(flat).find()) {
                 threeKeyCount++;
@@ -96,10 +100,10 @@ public class TimeSeriesJoinOrderFuzzTest extends AbstractCairoTest {
                 deferredKeyCount++;
             }
         }
-        Assert.assertTrue("INNER joins with three keys: " + threeKeyCount, threeKeyCount >= QUERY_COUNT / 10);
-        Assert.assertTrue("key columns in upper case: " + upperCaseKeyCount, upperCaseKeyCount >= QUERY_COUNT / 10);
-        Assert.assertTrue("RIGHT JOINs with a deferred key: " + deferredKeyCount, deferredKeyCount >= QUERY_COUNT / 10);
-        Assert.assertTrue("RIGHT and FULL JOINs on a non-equi condition: " + nonEquiOuterJoinCount, nonEquiOuterJoinCount >= QUERY_COUNT / 20);
+        Assert.assertTrue("INNER joins with three keys: " + threeKeyCount, threeKeyCount >= CORPUS_SIZE / 10);
+        Assert.assertTrue("key columns in upper case: " + upperCaseKeyCount, upperCaseKeyCount >= CORPUS_SIZE / 10);
+        Assert.assertTrue("RIGHT JOINs with a deferred key: " + deferredKeyCount, deferredKeyCount >= CORPUS_SIZE / 10);
+        Assert.assertTrue("RIGHT and FULL JOINs on a non-equi condition: " + nonEquiOuterJoinCount, nonEquiOuterJoinCount >= CORPUS_SIZE / 20);
     }
 
     @Test
