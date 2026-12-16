@@ -46,11 +46,9 @@ public class AddDecimalFunctionFactory implements FunctionFactory {
      * the maximum precision, which then caps the precision of its type, see {@link ResultTypes#decimalAddition}.
      */
     static boolean isSumFallible(ObjList<BoundExpression> args) {
+        // a NULL argument, which has no decimal type, reads as no digits
         final int leftType = DecimalUtil.getImplicitCastType(args.getQuick(0).getDataType());
         final int rightType = DecimalUtil.getImplicitCastType(args.getQuick(1).getDataType());
-        if (leftType == 0 || rightType == 0) {
-            return true;
-        }
         final int leftScale = ColumnType.getDecimalScale(leftType);
         final int rightScale = ColumnType.getDecimalScale(rightType);
         final int integerDigits = Math.max(ColumnType.getDecimalPrecision(leftType) - leftScale, ColumnType.getDecimalPrecision(rightType) - rightScale);

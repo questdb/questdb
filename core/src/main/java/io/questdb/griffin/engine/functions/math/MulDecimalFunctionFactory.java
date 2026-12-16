@@ -57,8 +57,7 @@ public class MulDecimalFunctionFactory implements FunctionFactory {
     public boolean isFallible(@Transient ObjList<BoundExpression> args) {
         final int leftType = DecimalUtil.getImplicitCastType(args.getQuick(0).getDataType());
         final int rightType = DecimalUtil.getImplicitCastType(args.getQuick(1).getDataType());
-        return leftType == 0 || rightType == 0
-                || ColumnType.getDecimalPrecision(leftType) + ColumnType.getDecimalPrecision(rightType) > Decimals.MAX_PRECISION;
+        return ColumnType.getDecimalPrecision(leftType) + ColumnType.getDecimalPrecision(rightType) > Decimals.MAX_PRECISION;
     }
 
     @Override

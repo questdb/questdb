@@ -56,6 +56,9 @@ public class FallibleConjunctOuterJoinTest extends AbstractCairoTest {
             "round_half_even(l.r76) IS NOT NULL",
             "round_down(l.r76, l.k - 2) >= 0m",
             "ceil(l.r76) IS NOT NULL",
+            "ceiling(l.r76) IS NOT NULL",
+            "round_up(l.r76) IS NOT NULL",
+            "round_down(l.r76) IS NOT NULL",
             "dateadd(l.u, l.stride, l.ts) IS NOT NULL",
             "dateadd(l.u, l.stride, l.ts, 'UTC') IS NOT NULL",
             "dateadd('M', l.stride, l.ts) IS NOT NULL",
@@ -107,20 +110,27 @@ public class FallibleConjunctOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testFallibleConjunctOnEveryRowStaysAtJoin() throws Exception {
-        // each conjunct fails on every l row that holds a value, so only the plan shows that it filters the joined rows
+    public void testFallibleConjunctStaysAtJoin() throws Exception {
+        // each conjunct may fail on a value of l, as most fail on every l row that holds a value, so the plan shows
+        // that it filters the joined rows
         assertMemoryLeak(() -> {
             createTables();
             for (String conjunct : new String[]{
                     "l.d10 / 0 > 0m",
                     "l.d10 / 0.00m > 0m",
                     "l.d10 % 0 > 0m",
+                    "l.d10 % 0." + "0".repeat(21) + "m > 0m",
+                    "l.d10 % 0." + "0".repeat(40) + "m > 0m",
                     "l.f74 / 1.5m > 0m",
                     "l.f74 % 0." + "0".repeat(75) + "1m > 0m",
                     "round(l.d76, -76) IS NOT NULL",
                     "l.a1[0] > 0",
                     "geo_within_radius_latlon(1.0, 1.0, 999.0, 0.0, l.w)",
                     "geo_distance_meters(1.0, 1.0, 999.0, l.lon) > 0",
+                    "geo_distance_meters(0.0, l.lon, 0.0, 0.0) > 0",
+                    "geo_distance_meters(0.0, 0.0, 0.0, l.lon) > 0",
+                    "geo_within_radius_latlon(0.0, l.lon, 0.0, 0.0, 1.0)",
+                    "geo_within_radius_latlon(0.0, 0.0, 0.0, l.lon, 1.0)",
             }) {
                 assertQuery("SELECT l.k, r.k FROM l RIGHT JOIN r ON l.k = r.k WHERE l.k > 0 AND " + conjunct)
                         .noLeakCheck()
@@ -184,6 +194,16 @@ public class FallibleConjunctOuterJoinTest extends AbstractCairoTest {
                     "l.d10 / 2 > 0m",
                     "l.d10 / 0.5m > 0m",
                     "l.d10 % 3 >= 0m",
+                    "l.d10 % 3.00m >= 0m",
+                    "l.d10 % 12345678901234567890.5m >= 0m",
+                    "l.d10 % 0." + "0".repeat(20) + "1m >= 0m",
+                    "l.d10 % 1234567890123456789012345678901234567890.5m >= 0m",
+                    "l.d10 % -1234567890123456789012345678901234567890.5m >= 0m",
+                    "l.d10 % 0." + "0".repeat(40) + "1m >= 0m",
+                    "l.d10 % 0." + "0".repeat(20) + "100000000000000000000m >= 0m",
+                    "l.d10 / NULL IS NULL",
+                    "l.d10 + NULL IS NULL",
+                    "l.d10 * NULL IS NULL",
                     "ceil(l.dr, -8) IS NOT NULL",
                     "ceil(l.dr, 1) IS NOT NULL",
                     "round(l.dr, l.sc) IS NOT NULL",
@@ -195,12 +215,16 @@ public class FallibleConjunctOuterJoinTest extends AbstractCairoTest {
                     "dateadd('M', 1, l.ts) IS NOT NULL",
                     "dateadd('M', 2_147_483_636, l.ts) IS NOT NULL",
                     "dateadd('d', 1, l.ts, 'UTC') IS NOT NULL",
+                    "dateadd('M', 1, l.ts, 'UTC') IS NOT NULL",
+                    "l.ts < interval_end(interval(now(), now()))",
                     "substring(l.s, 1, 2) <> 'zz'",
                     "l.a1[1] > 0",
                     "l.a1[1:2][1] > 0",
                     "dim_length(l.a1, 1) > 0",
                     "ARRAY[ARRAY[l.lat, l.lon], ARRAY[l.lon, l.lat]][1, 1] > 0",
                     "ARRAY[l.lat, l.lon][1] > 0",
+                    "ARRAY[l.a1][1, 1] > 0",
+                    "ARRAY[ARRAY[1.0, 2.0], ARRAY[3.0, 4.0]][1, 1] <= l.lat",
                     "geo_within_radius_latlon(1.0, 1.0, 0.0, 0.0, l.w * 1e5)",
             }) {
                 assertQuery("SELECT l.k, r.k FROM l RIGHT JOIN r ON l.k = r.k WHERE l.k > 0 AND " + conjunct)

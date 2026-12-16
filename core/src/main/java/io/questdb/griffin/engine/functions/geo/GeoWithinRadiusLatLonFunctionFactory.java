@@ -114,10 +114,7 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
      */
     @Override
     public boolean isFallible(@Transient ObjList<BoundExpression> args) {
-        return GeoDistanceMetersFunctionFactory.mayBeOutOfRange(args.getQuick(0), 90)
-                || GeoDistanceMetersFunctionFactory.mayBeOutOfRange(args.getQuick(1), 180)
-                || GeoDistanceMetersFunctionFactory.mayBeOutOfRange(args.getQuick(2), 90)
-                || GeoDistanceMetersFunctionFactory.mayBeOutOfRange(args.getQuick(3), 180);
+        return GeoDistanceMetersFunctionFactory.mayBeOutOfRange(args);
     }
 
     @Override

@@ -111,22 +111,20 @@ public class ArrayCreateFunctionFactory implements FunctionFactory {
     }
 
     /**
-     * An array of sub-arrays fails when their shapes differ, unless binding checks them all constant or code generation
-     * all arrays of elements.
+     * An array of sub-arrays fails when their shapes differ, unless they are all arrays of elements, whose shapes code
+     * generation checks.
      */
     @Override
     public boolean isFallible(@Transient ObjList<BoundExpression> args) {
         if (args.size() < 2 || !ColumnType.isArray(args.getQuick(0).getDataType())) {
             return false;
         }
-        boolean isConstant = true;
-        boolean isElementArrays = true;
         for (int i = 0, n = args.size(); i < n; i++) {
-            final BoundExpression arg = args.getQuick(i);
-            isConstant &= arg.isConstant();
-            isElementArrays &= functionArrayFlatLen(arg) >= 0;
+            if (functionArrayFlatLen(args.getQuick(i)) < 0) {
+                return true;
+            }
         }
-        return !isConstant && !isElementArrays;
+        return false;
     }
 
     @Override

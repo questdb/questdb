@@ -61,7 +61,7 @@ public class DivDecimalFunctionFactory implements FunctionFactory {
     public boolean isFallible(@Transient ObjList<BoundExpression> args) {
         final int leftType = DecimalUtil.getImplicitCastType(args.getQuick(0).getDataType());
         final int rightType = DecimalUtil.getImplicitCastType(args.getQuick(1).getDataType());
-        if (leftType == 0 || rightType == 0 || !(args.getQuick(1) instanceof ConstantExpression divisor) || divisor.isZero()) {
+        if (!(args.getQuick(1) instanceof ConstantExpression divisor) || divisor.isZero()) {
             return true;
         }
         final int rightScale = ColumnType.getDecimalScale(rightType);

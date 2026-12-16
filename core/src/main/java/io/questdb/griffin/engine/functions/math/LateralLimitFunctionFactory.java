@@ -34,7 +34,6 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.LongFunction;
 import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -55,11 +54,11 @@ public class LateralLimitFunctionFactory implements FunctionFactory {
     }
 
     /**
-     * A limit that is not constant fails when it is negative.
+     * The limit fails when it is negative; binding folds a call over a constant limit, as the second is constant.
      */
     @Override
     public boolean isFallible(@Transient ObjList<BoundExpression> args) {
-        return !(args.getQuick(0) instanceof ConstantExpression limit) || !limit.isNull() && limit.getLong() < 0;
+        return true;
     }
 
     @Override

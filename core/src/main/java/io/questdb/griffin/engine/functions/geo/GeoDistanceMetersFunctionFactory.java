@@ -110,8 +110,7 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
      */
     @Override
     public boolean isFallible(@Transient ObjList<BoundExpression> args) {
-        return mayBeOutOfRange(args.getQuick(0), 90) || mayBeOutOfRange(args.getQuick(1), 180)
-                || mayBeOutOfRange(args.getQuick(2), 90) || mayBeOutOfRange(args.getQuick(3), 180);
+        return mayBeOutOfRange(args);
     }
 
     @Override
@@ -175,11 +174,18 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
     }
 
     /**
-     * Whether a coordinate argument may hold a value beyond the limit, which fails the call: one that is not constant,
-     * or a constant beyond it, which binding checks only for the first point.
+     * Whether one of the first four arguments, the latitude and longitude of two points, may hold a value out of range,
+     * which fails the call: one that is not constant, or a constant out of range, which binding checks only for the
+     * first point. A NULL constant reads as NaN, which is in no range and fails nothing.
      */
-    static boolean mayBeOutOfRange(BoundExpression coordinate, double limit) {
-        return !(coordinate instanceof ConstantExpression constant) || !constant.isNull() && Math.abs(constant.getDouble()) > limit;
+    static boolean mayBeOutOfRange(ObjList<BoundExpression> args) {
+        for (int i = 0; i < 4; i++) {
+            final double limit = i % 2 == 0 ? 90 : 180;
+            if (!(args.getQuick(i) instanceof ConstantExpression constant) || Math.abs(constant.getDouble()) > limit) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // an argument the function reads once per execution, constant or runtime constant
