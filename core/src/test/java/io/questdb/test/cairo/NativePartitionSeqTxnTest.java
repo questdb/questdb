@@ -391,6 +391,37 @@ public class NativePartitionSeqTxnTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConvertPartitionToNativeTwoArgPreservesRemote() throws Exception {
+        // Callers that stamp or clear REMOTE on their own use the 2-arg overload
+        // convertPartitionParquetToNative(partitionTimestamp, updateMetadata). Unlike the 1-arg
+        // ALTER overload, it must clear the parquet bit while preserving REMOTE.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t VALUES ('2024-01-01T00:00:00', 1)");
+            drainWalQueue();
+            execute("INSERT INTO t VALUES ('2024-01-02T00:00:00', 2)");
+            drainWalQueue();
+
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            drainWalQueue();
+
+            try (TableWriter writer = getWriter("t")) {
+                TxWriter tx = writer.getTxWriter();
+                final long day1Ts = tx.getPartitionTimestampByIndex(0);
+                Assert.assertTrue("day1 must be parquet before convert", tx.isPartitionParquet(0));
+                tx.setPartitionRemote(0, true);
+                Assert.assertTrue(tx.isPartitionRemote(0));
+                writer.bumpPartitionTableVersion();
+                writer.commit();
+
+                writer.convertPartitionParquetToNative(day1Ts, true);
+                Assert.assertFalse("2-arg convert must clear parquet bit", tx.isPartitionParquet(0));
+                Assert.assertTrue("2-arg convert must preserve REMOTE bit", tx.isPartitionRemote(0));
+            }
+        });
+    }
+
+    @Test
     public void testConvertReadOnlyPartitionToNativeRejected() throws Exception {
         // A read-only parquet partition (e.g. a remotely-served one) has no local data.parquet to decode back
         // to native, so CONVERT PARTITION TO NATIVE rejects it on the read-only bit with a clear
