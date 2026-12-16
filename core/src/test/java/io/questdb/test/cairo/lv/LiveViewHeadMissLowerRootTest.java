@@ -98,6 +98,7 @@ public class LiveViewHeadMissLowerRootTest extends AbstractLiveViewTest {
     // Fits everything the views here do; the tests that breach it fill it.
     private static final long MEMORY_LIMIT = 67_108_864;
     private static final long MINUTE = 60_000_000;
+    private static final String NULL_LATE_ROW = row("00:05:30", "a", "NULL");
     private static final int OVERLAP_COMMIT_ROWS = 300;
     private static final int OVERLAP_LATE_ROWS = 150;
     private static final String OVERLAP_RANGE = " OVER (PARTITION BY sym ORDER BY ts RANGE BETWEEN '10' SECOND PRECEDING AND CURRENT ROW)";
@@ -153,12 +154,8 @@ public class LiveViewHeadMissLowerRootTest extends AbstractLiveViewTest {
 
     @Test
     public void testAllNullColumn() throws Exception {
-        final StringSink rows = new StringSink();
-        for (int minute = 0; minute < 10; minute++) {
-            rows.put(minute == 0 ? "" : ", ").put(row("00:0" + minute, "a", "NULL"));
-        }
-        withView(STDDEV_QUERY, rows.toString(), job -> {
-            commit(job, row("00:05:30", "a", "NULL"));
+        withView(STDDEV_QUERY, tenNullRows(), job -> {
+            commit(job, NULL_LATE_ROW);
             assertLowerRoots(job, 1, 0);
             assertCheckpointRoots(view(), FIXTURE_ROOTS);
             assertView(STDDEV_QUERY);
@@ -1311,6 +1308,45 @@ public class LiveViewHeadMissLowerRootTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testMemoryLimitFindsNoPageInANullRoot() throws Exception {
+        // A RANGE frame's state stores only finite values, so a lower root whose rows are all NULL in x holds no page.
+        // The rebuild stages it and offers it to the limit like any other, but it gives nothing back: the allocation
+        // that asked still fails, and the rebuild, which needs no memory of its own there, loses the root alone.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_REFRESH_MEMORY_LIMIT_BYTES, MEMORY_LIMIT);
+        withView(STDDEV_QUERY, tenNullRows(), job -> {
+            final MemoryTracker tracker = view().getMemoryTracker();
+            final AtomicInteger reclaimers = new AtomicInteger(-1);
+            final AtomicBoolean isOutOfMemory = new AtomicBoolean();
+            final long[] used = new long[2];
+            hooks(job).setSimulateHeadMissHeadSealStart(() -> {
+                reclaimers.set(tracker.getReclaimerCount());
+                used[0] = tracker.getUsed();
+                final long size = tracker.getLimit() - used[0] + 1;
+                try {
+                    final long address = Unsafe.malloc(size, MemoryTag.NATIVE_DEFAULT, tracker);
+                    Unsafe.free(address, size, MemoryTag.NATIVE_DEFAULT, tracker);
+                } catch (CairoException e) {
+                    isOutOfMemory.set(e.isOutOfMemory());
+                }
+                used[1] = tracker.getUsed();
+            });
+            try (LiveViewEventRecorder events = new LiveViewEventRecorder()) {
+                events.start();
+                commit(job, NULL_LATE_ROW);
+                events.assertOnlyOnce(LiveViewEvent.O3_HEAD_MISS_LOWER_ROOT_DROPPED);
+                events.assertNotLogged(LiveViewEvent.O3_HEAD_MISS_LOWER_ROOT_KEPT);
+            }
+            Assert.assertEquals("the staged root must have been offered", 1, reclaimers.get());
+            Assert.assertTrue("a root without a page must not make room", isOutOfMemory.get());
+            Assert.assertEquals("a root without a page must give nothing back", used[0], used[1]);
+            Assert.assertEquals(0, tracker.getReclaimerCount());
+            assertHeadStandsAlone(job, 1);
+            assertNextLateRowGetsItsLowerRoot(job);
+            Assert.assertEquals(0, tracker.getReclaimerCount());
+        });
+    }
+
+    @Test
     public void testNanosecondBase() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP_NS, sym SYMBOL, x DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -2070,6 +2106,15 @@ public class LiveViewHeadMissLowerRootTest extends AbstractLiveViewTest {
             default -> "('%s', NULL, %s, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)";
         };
         return row.formatted(DAY + time, (n + 1) + ".25, " + (n * n) + ".5, " + n + ".125m");
+    }
+
+    // The fixture's ten rows with x NULL, whose state over a RANGE frame needs no page.
+    private static String tenNullRows() {
+        final StringSink sink = new StringSink();
+        for (int minute = 0; minute < 10; minute++) {
+            sink.put(minute == 0 ? "" : ", ").put(row("00:0" + minute, "a", "NULL"));
+        }
+        return sink.toString();
     }
 
     private static String tenRows() {

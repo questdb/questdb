@@ -3406,8 +3406,20 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     private static void reclaimRefreshMemory() {
         final MemoryTracker tracker = engine.getLiveViewRegistry().getViewInstance("lv").getMemoryTracker();
         if (tracker.getReclaimerCount() > 0) {
-            final long size = tracker.getLimit() - tracker.getUsed() + 1;
-            final long address = Unsafe.malloc(size, MemoryTag.NATIVE_DEFAULT, tracker);
+            final long used = tracker.getUsed();
+            final long size = tracker.getLimit() - used + 1;
+            final long address;
+            try {
+                address = Unsafe.malloc(size, MemoryTag.NATIVE_DEFAULT, tracker);
+            } catch (CairoException e) {
+                // A checkpoint stores only the finite values of a RANGE frame, so one whose rows are all NULL in the
+                // view's arguments has no page to give back, and this allocation alone fails. A checkpoint that gave
+                // memory back must have made room for it.
+                if (!e.isOutOfMemory() || tracker.getUsed() != used) {
+                    throw e;
+                }
+                return;
+            }
             Unsafe.free(address, size, MemoryTag.NATIVE_DEFAULT, tracker);
         }
     }
