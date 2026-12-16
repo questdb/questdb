@@ -4198,6 +4198,56 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testGuardedConjunctSplitBindsLinearlyInItsConjuncts() throws Exception {
+        assertMemoryLeak(() -> {
+            final StringBuilder t = new StringBuilder("CREATE TABLE t (k INT");
+            final StringBuilder u = new StringBuilder("CREATE TABLE u (k INT");
+            for (int i = 1; i <= 64; i++) {
+                t.append(", v").append(i).append(" INT");
+                u.append(", w").append(i).append(" INT");
+            }
+            execute(t.append(')').toString());
+            execute(u.append(')').toString());
+            execute("CREATE TABLE b (k INT)");
+            bindVariableService.clear();
+            for (int i = 0; i < 128; i++) {
+                bindVariableService.setInt(i, i + 1);
+            }
+            // the guarded copy of the filter over 2 * width conjuncts splits where they go: into the inputs of the
+            // inner join, below the grouping keys of the aggregate, and below the plain columns of the projection;
+            // finding where each conjunct goes binds no node, and each pair of conjuncts binds the same nodes
+            final int[] slopes = {28, 27, 27};
+            final int[] offsets = {-5, -3, -4};
+            final int origJit = sqlExecutionContext.getJitMode();
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    sqlExecutionContext.setJitMode(jitMode);
+                    for (int shape = 0; shape < slopes.length; shape++) {
+                        for (int width : new int[]{16, 32, 64}) {
+                            final String sql = guardSplitSql(shape, width);
+                            Assert.assertEquals(sql, slopes[shape] * width + offsets[shape], boundFunctionCount(compiler, sql));
+                        }
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(origJit);
+            }
+
+            final String guard = " unless (null=$0::int and null=$1::int and null=$2::int and null=$3::int))";
+            final String joinPlan = planFrom(guardSplitSql(0, 2), "Hash Join Light");
+            Assert.assertTrue(joinPlan, joinPlan.contains("filter: (v1=$0::int and v2=$2::int)"));
+            Assert.assertTrue(joinPlan, joinPlan.contains("filter: (w1=$1::int and w2=$3::int)"));
+            Assert.assertEquals(joinPlan, 2, countOccurrences(joinPlan, "Conditional Filter guard: (null=$0::int and null=$1::int and null=$2::int and null=$3::int)"));
+            final String aggregatePlan = planFrom(guardSplitSql(1, 2), "Hash Right Outer Join");
+            Assert.assertTrue(aggregatePlan, aggregatePlan.contains("Filter filter: ((m1=$1::int and m2=$3::int)" + guard));
+            Assert.assertTrue(aggregatePlan, aggregatePlan.contains("filter: ((v1=$0::int and v2=$2::int)" + guard));
+            final String projectionPlan = planFrom(guardSplitSql(2, 2), "Hash Right Outer Join");
+            Assert.assertTrue(projectionPlan, projectionPlan.contains("Filter filter: ((p1=$1::int and p2=$3::int)" + guard));
+            Assert.assertTrue(projectionPlan, projectionPlan.contains("filter: ((v1=$0::int and v2=$2::int)" + guard));
+        });
+    }
+
+    @Test
     public void testGuardedConjunctsHoistAndSubstituteApart() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (k INT, v1 INT)");
@@ -4967,6 +5017,23 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
         try (RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
             return compiler.getBoundFunctionCount();
         }
+    }
+
+    private static String guardSplitSql(int shape, int width) {
+        final StringBuilder columns = new StringBuilder();
+        final StringBuilder where = new StringBuilder();
+        final char other = "wmp".charAt(shape);
+        for (int i = 1; i <= width; i++) {
+            switch (shape) {
+                case 0 -> columns.append(", t.v").append(i).append(", u.w").append(i);
+                case 1 -> columns.append(", v").append(i).append(", max(v").append(i).append(") m").append(i);
+                default -> columns.append(", v").append(i).append(", v").append(i).append(" + 1 p").append(i);
+            }
+            where.append(i == 1 ? " WHERE " : " AND ").append("a.v").append(i).append(" = $").append(2 * i - 1)
+                    .append(" AND a.").append(other).append(i).append(" = $").append(2 * i);
+        }
+        final String from = shape == 0 ? "(SELECT t.k" + columns + " FROM t JOIN u ON t.k = u.k) a" : "(SELECT k" + columns + " FROM t) a";
+        return "SELECT a.k FROM " + from + " RIGHT JOIN b ON a.k = b.k" + where;
     }
 
     private static String guardWidthSql(String from, int width) {

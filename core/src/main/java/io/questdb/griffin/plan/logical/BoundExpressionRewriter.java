@@ -72,6 +72,8 @@ public final class BoundExpressionRewriter implements Mutable {
     };
     private final FunctionFactoryCache functionFactoryCache;
     private final ObjectPool<FunctionExpression> functions;
+    // the guarded filter probeGuardedFilter() describes anew on each call, outside the pool
+    private final FunctionExpression guardedFilterProbe = new FunctionExpression();
     // Reads every column as the NULL of its type.
     private final ExpressionMap nullRow = new ExpressionMap() {
         @Override
@@ -181,6 +183,7 @@ public final class BoundExpressionRewriter implements Mutable {
         substitutedColumnId.clear();
         substitutedValue.clear();
         foldedSubqueryTarget = null;
+        guardedFilterProbe.clear();
         isReplacementPlaced = false;
     }
 
@@ -401,6 +404,16 @@ public final class BoundExpressionRewriter implements Mutable {
      */
     public FunctionExpression overNullRow(FunctionExpression call, ObjList<BoundExpression> arguments) {
         return substituted(call, arguments);
+    }
+
+    /**
+     * The guarded filter {@link #newGuardedFilter} describes over the guard and the filter, described into one probe
+     * that the rewriter keeps outside the pool and describes anew on each call: the caller reads it before the next call
+     * and never places it in a plan.
+     */
+    public FunctionExpression probeGuardedFilter(BoundExpression guard, BoundExpression filter) {
+        guardedFilterProbe.clear();
+        return describeBooleanCall(guardedFilterProbe, GuardedFilterFunctionFactory.DESCRIPTOR, guard, filter);
     }
 
     /**
@@ -645,6 +658,19 @@ public final class BoundExpressionRewriter implements Mutable {
     }
 
     private FunctionExpression describeBooleanCall(FunctionFactoryDescriptor overload, BoundExpression left, BoundExpression right) {
+        return describeBooleanCall(null, overload, left, right);
+    }
+
+    /**
+     * Describes the call of the boolean overload over the two arguments into {@code probe}, or into a node of the pool
+     * when it is null.
+     */
+    private FunctionExpression describeBooleanCall(
+            @Nullable FunctionExpression probe,
+            FunctionFactoryDescriptor overload,
+            BoundExpression left,
+            BoundExpression right
+    ) {
         tmpArguments.clear();
         tmpPositions.clear();
         try {
@@ -652,7 +678,7 @@ public final class BoundExpressionRewriter implements Mutable {
             tmpArguments.add(right);
             tmpPositions.add(left.getPosition());
             tmpPositions.add(right.getPosition());
-            return describeCall(overload, ColumnType.BOOLEAN, conjunctionFlags(left, right), right.getPosition());
+            return describeCall(probe, overload, ColumnType.BOOLEAN, conjunctionFlags(left, right), right.getPosition());
         } finally {
             tmpArguments.clear();
             tmpPositions.clear();
@@ -664,8 +690,17 @@ public final class BoundExpressionRewriter implements Mutable {
      * facts its factory declares for them, see {@link MonotonicTimestampFunctionFactory#recordOrderFacts}.
      */
     private FunctionExpression describeCall(FunctionFactoryDescriptor overload, int type, int flags, int position) {
+        return describeCall(null, overload, type, flags, position);
+    }
+
+    /**
+     * {@link #describeCall(FunctionFactoryDescriptor, int, int, int)} into {@code probe}, or into a node of the pool
+     * when it is null.
+     */
+    private FunctionExpression describeCall(@Nullable FunctionExpression probe, FunctionFactoryDescriptor overload, int type, int flags, int position) {
         convertTemporalText(overload, tmpArguments, tmpPositions, false);
-        return MonotonicTimestampFunctionFactory.recordOrderFacts(functions.next().of(overload, tmpArguments, tmpPositions, type, flags, position),
+        final FunctionExpression call = probe != null ? probe : functions.next();
+        return MonotonicTimestampFunctionFactory.recordOrderFacts(call.of(overload, tmpArguments, tmpPositions, type, flags, position),
                 constantArguments);
     }
 

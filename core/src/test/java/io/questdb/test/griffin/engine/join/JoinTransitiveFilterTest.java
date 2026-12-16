@@ -25,9 +25,11 @@
 package io.questdb.test.griffin.engine.join;
 
 import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
+import org.junit.Assert;
 import org.junit.Test;
 
 /**
@@ -1168,6 +1170,65 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOnFactCopiedOnlyWhereNoStepNullExtendsItsColumn() throws Exception {
+        // An ON fact of an INNER step holds for the rows of a later step keyed on its column unless a step between the
+        // fact's input and that step NULL-extends the column; a WHERE fact on the same column wins over an ON fact.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (k INT)");
+            execute("CREATE TABLE b (k INT)");
+            execute("CREATE TABLE c (k INT)");
+            execute("CREATE TABLE d (k INT)");
+            execute("INSERT INTO a VALUES (1), (2)");
+            execute("INSERT INTO b VALUES (1)");
+            execute("INSERT INTO c VALUES (1), (2)");
+            execute("INSERT INTO d VALUES (1), (2), (3)");
+
+            final String leftSql = "SELECT a.k ak, b.k bk, c.k ck, d.k dk FROM a LEFT JOIN b ON b.k = a.k"
+                    + " JOIN c ON c.k = a.k AND a.k = 1 JOIN d ON d.k = a.k ORDER BY dk";
+            assertQuery(leftSql)
+                    .noLeakCheck()
+                    .returns("""
+                            ak\tbk\tck\tdk
+                            1\t1\t1\t1
+                            """);
+            Assert.assertTrue(scanFilter(leftSql, "d"), scanFilter(leftSql, "d").contains("filter: k=1"));
+
+            final String rightSql = "SELECT a.k ak, c.k ck, d.k dk FROM a JOIN c ON c.k = a.k AND a.k = 1"
+                    + " RIGHT JOIN d ON d.k = a.k ORDER BY dk";
+            assertQuery(rightSql)
+                    .noLeakCheck()
+                    .returns("""
+                            ak\tck\tdk
+                            1\t1\t1
+                            null\tnull\t2
+                            null\tnull\t3
+                            """);
+            Assert.assertFalse(scanFilter(rightSql, "d"), scanFilter(rightSql, "d").contains("filter:"));
+
+            final String whereSql = "SELECT a.k ak, d.k dk FROM a LEFT JOIN b ON b.k = a.k"
+                    + " JOIN c ON c.k = a.k AND a.k = 2 JOIN d ON d.k = a.k WHERE a.k = 1";
+            assertQuery(whereSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("ak\tdk\n");
+            final String whereScan = scanFilter(whereSql, "d");
+            Assert.assertTrue(whereScan, whereScan.contains("filter: k=1"));
+            Assert.assertFalse(whereScan, whereScan.contains("k=2"));
+
+            // of two ON facts on one column, the later one stands
+            final String onSql = "SELECT a.k ak, d.k dk FROM a LEFT JOIN b ON b.k = a.k"
+                    + " JOIN c ON c.k = a.k AND a.k = 2 JOIN d ON d.k = a.k AND a.k = 1";
+            assertQuery(onSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("ak\tdk\n");
+            final String onScan = scanFilter(onSql, "d");
+            Assert.assertTrue(onScan, onScan.contains("filter: k=1"));
+            Assert.assertFalse(onScan, onScan.contains("k=2"));
+        });
+    }
+
+    @Test
     public void testOuterJoinCopiesOnlyConstantThatRejectsNull() throws Exception {
         // The copy onto the input of a RIGHT JOIN holds only when the original predicate drops the rows
         // that the join extends with NULL, and only for a key of one type. A NULL BOOLEAN reads as
@@ -1826,6 +1887,20 @@ public class JoinTransitiveFilterTest extends AbstractCairoTest {
 
     // l.sym = 42 holds for one l row, which joins with one r row; r.vk = 's2' fails to convert to INT, and
     // r.vk = '042' converts to 42. The r rows precede the l rows, for the ASOF and LT JOIN to find them.
+    // the four plan lines above the scan of the table: the filter of the scan, when it has one
+    private static String scanFilter(String sql, String table) throws SqlException {
+        sink.clear();
+        printSql("EXPLAIN " + sql);
+        final String plan = sink.toString();
+        final int scan = plan.indexOf("Frame forward scan on: " + table + '\n');
+        Assert.assertTrue(plan, scan > -1);
+        int start = scan;
+        for (int i = 0; i < 4; i++) {
+            start = plan.lastIndexOf('\n', start - 1);
+        }
+        return plan.substring(start + 1, scan);
+    }
+
     private static void createSymbolVarcharTables() throws Exception {
         execute("CREATE TABLE l (sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
         execute("CREATE TABLE r (vk VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");

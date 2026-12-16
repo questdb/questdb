@@ -92,8 +92,6 @@ final class FilterPushdown implements OptimiserPass {
     private static final int OTHER_LEAVES = 4;
     private static final int PLAIN_LEAVES = 2;
     private static final int RUNTIME_LEAVES = 1;
-    // a conjunct under the guard of a guarded filter that a split has placed, see splitGuardedConjunctions()
-    private static final int SPLIT_CONJUNCT = Integer.MIN_VALUE;
     private static final int STATIC_LEAVES = 0;
     private static final int UNKNOWN_POSITION = -2;
     private final AggregateInputOrder aggregateInputOrder;
@@ -113,6 +111,10 @@ final class FilterPushdown implements OptimiserPass {
     // the conjuncts under the guard of a guarded filter a split reads, and where each goes, see splitGuardedConjunctions()
     private final IntList guardedConjunctTargets = new IntList();
     private final ObjList<BoundExpression> guardedConjuncts = new ObjList<>();
+    // the index in guardedParts of the part of a split guarded filter that goes to each place; no place is the empty key
+    private final IntIntHashMap guardedPartIndexes = new IntIntHashMap(8, 0.5, Integer.MIN_VALUE);
+    // the conjunction of the conjuncts under the guard that go to each place, in the order of their first conjuncts
+    private final ObjList<BoundExpression> guardedParts = new ObjList<>();
     private final ConjunctTarget hoistTargets = this::hoistTarget;
     private final IntList joinConjunctTargets;
     // the union-find parents of the key columns of a join, see keyClassRoot()
@@ -122,6 +124,8 @@ final class FilterPushdown implements OptimiserPass {
     private final ObjList<BoundExpression> tmpExpressions;
     private final IntList transitiveFactNullRejections;
     private final IntList transitiveFactOrigins;
+    // the index in transitiveFacts of the fact on each column, see collectTransitiveFacts()
+    private final IntIntHashMap transitiveFactIndexes = new IntIntHashMap();
     private final ObjList<BoundExpression> transitiveFacts;
     private final ConjunctTarget joinInputTargets = conjunct -> singleSourceTarget(conjunct, this.splitJoin, this.splitLastInput, this.isSplitFallibleKept);
     private final ConjunctTarget setTargets = conjunct -> isSetConjunctPushable(conjunct) ? 0 : -1;
@@ -305,6 +309,8 @@ final class FilterPushdown implements OptimiserPass {
         conjunctSplit.clear();
         guardedConjuncts.clear();
         guardedConjunctTargets.clear();
+        guardedPartIndexes.clear();
+        guardedParts.clear();
         splitJoin = null;
         splitTest = null;
         hoistJoin = null;
@@ -321,6 +327,7 @@ final class FilterPushdown implements OptimiserPass {
         equivalentTargetIds.clear();
         equivalentTargets.clear();
         keyClasses.clear();
+        transitiveFactIndexes.clear();
         transitiveJoinStepCount = 0;
         unqualifiedStep = null;
         walkedJoin = null;
@@ -813,6 +820,7 @@ final class FilterPushdown implements OptimiserPass {
     private void collectTransitiveFacts(JoinPlan join, boolean isInnerRegion) {
         transitiveFacts.clear();
         transitiveFactOrigins.clear();
+        transitiveFactIndexes.clear();
         final ObjList<BoundExpression> conjuncts = join.getFilterConjuncts();
         final IntList origins = join.getFilterConjunctOrigins();
         for (int i = 0, n = conjuncts.size(); i < n; i++) {
@@ -826,16 +834,17 @@ final class FilterPushdown implements OptimiserPass {
                 continue;
             }
             final int columnId = column.getColumnId();
-            int index = transitiveFacts.size() - 1;
-            while (index >= 0 && factColumnId(transitiveFacts.getQuick(index)) != columnId) {
-                index--;
-            }
-            if (index < 0) {
+            final int keyIndex = transitiveFactIndexes.keyIndex(columnId);
+            if (keyIndex > -1) {
+                transitiveFactIndexes.putAt(keyIndex, columnId, transitiveFacts.size());
                 transitiveFacts.add(conjunct);
                 transitiveFactOrigins.add(origin);
-            } else if (origin < 0 || transitiveFactOrigins.getQuick(index) >= 0) {
-                transitiveFacts.setQuick(index, conjunct);
-                transitiveFactOrigins.setQuick(index, origin);
+            } else {
+                final int index = transitiveFactIndexes.valueAt(keyIndex);
+                if (origin < 0 || transitiveFactOrigins.getQuick(index) >= 0) {
+                    transitiveFacts.setQuick(index, conjunct);
+                    transitiveFactOrigins.setQuick(index, origin);
+                }
             }
         }
         transitiveFactNullRejections.setAll(transitiveFacts.size(), NULL_REJECTION_UNDECIDED);
@@ -1075,18 +1084,14 @@ final class FilterPushdown implements OptimiserPass {
                 if (pushedPredicate != null) {
                     deriveTransitiveFilter(pushedPredicate, -1, masterId, slave, k);
                 } else {
-                    for (int f = 0, factCount = transitiveFacts.size(); f < factCount; f++) {
+                    final int f = transitiveFactIndexes.get(masterId);
+                    if (f > -1) {
                         final BoundExpression fact = transitiveFacts.getQuick(f);
-                        final ColumnExpression column = transitiveFilterColumn(fact);
-                        assert column != null;
-                        if (column.getColumnId() == masterId) {
-                            final int origin = transitiveFactOrigins.getQuick(f);
-                            if (isInnerRegion || (origin < 0
-                                    ? isTransitiveFactSafe(join, joinSourceOrdinal(column, join), isMasterNulled, fact, f)
-                                    : isOnFactSafe(join, masterId, slave, origin, f))) {
-                                deriveTransitiveFilter(fact, f, masterId, slave, k);
-                            }
-                            break;
+                        final int origin = transitiveFactOrigins.getQuick(f);
+                        if (isInnerRegion || (origin < 0
+                                ? isTransitiveFactSafe(join, joinSourceOrdinal(transitiveFilterColumn(fact), join), isMasterNulled, fact, f)
+                                : isOnFactSafe(join, masterId, i, origin, f))) {
+                            deriveTransitiveFilter(fact, f, masterId, slave, k);
                         }
                     }
                 }
@@ -1262,16 +1267,17 @@ final class FilterPushdown implements OptimiserPass {
     /**
      * An INNER ON fact holds for every output row only up to the first master-nulling join after its
      * column's source; rows that join NULL-extends satisfy it only when the fact rejects NULL, see
-     * {@link #isNullRejectingFact} for {@code factIndex}.
+     * {@link #isNullRejectingFact} for {@code factIndex}. {@code targetPosition} is the ordered position of the step
+     * whose input the fact would filter.
      */
-    private boolean isOnFactSafe(JoinPlan join, int columnId, JoinInput target, int origin, int factIndex) {
+    private boolean isOnFactSafe(JoinPlan join, int columnId, int targetPosition, int origin, int factIndex) {
         final int source = LogicalPlans.findJoinColumnSource(join, columnId);
         if (source < 0) {
             return true;
         }
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         final int sourcePosition = ordered.indexOf(join.getInputs().getQuick(source));
-        return LogicalPlans.canPushJoinFilterPast(ordered, sourcePosition, ordered.indexOf(target), false)
+        return LogicalPlans.canPushJoinFilterPast(ordered, sourcePosition, targetPosition, false)
                 && (LogicalPlans.canPushJoinFilterPast(ordered, sourcePosition, ordered.indexOf(join.getInputs().getQuick(origin)), false)
                 || isNullRejectingFact(factIndex));
     }
@@ -2340,7 +2346,9 @@ final class FilterPushdown implements OptimiserPass {
      * the guarded conjuncts one by one. The targets give the place of a conjunct, -1 where it stays, and must not move
      * what they see; {@code isWholeTargetShared} when each conjunct under the guard of a guarded filter that goes
      * somewhere whole goes to the same place. The first part keeps the guard and the others take copies of it. The
-     * predicate itself when none splits.
+     * predicate itself when none splits. The targets read each conjunct under the guard as the guarded filter over it
+     * alone through one probe, see {@link BoundExpressionRewriter#probeGuardedFilter}, so that finding where the
+     * conjuncts go takes no node, and a split gathers the conjuncts of each place in one pass over them.
      */
     private BoundExpression splitGuardedConjunctions(BoundExpression predicate, ConjunctTarget targets, boolean isWholeTargetShared) throws SqlException {
         if (predicate instanceof FunctionExpression call && call.isAnd()) {
@@ -2356,27 +2364,28 @@ final class FilterPushdown implements OptimiserPass {
             LogicalPlans.collectConjuncts(GuardedFilterFunctionFactory.filterOf((FunctionExpression) predicate), guardedConjuncts);
             boolean isSplit = false;
             for (int i = 0, n = guardedConjuncts.size(); i < n; i++) {
-                final int target = targets.targetOf(rewriter.newGuardedFilter(guard, guardedConjuncts.getQuick(i)));
+                final int target = targets.targetOf(rewriter.probeGuardedFilter(guard, guardedConjuncts.getQuick(i)));
                 guardedConjunctTargets.add(target);
                 isSplit |= target != guardedConjunctTargets.getQuick(0);
             }
             if (!isSplit) {
                 return predicate;
             }
-            BoundExpression split = null;
             for (int i = 0, n = guardedConjuncts.size(); i < n; i++) {
+                final BoundExpression conjunct = guardedConjuncts.getQuick(i);
                 final int target = guardedConjunctTargets.getQuick(i);
-                if (target == SPLIT_CONJUNCT) {
-                    continue;
+                final int keyIndex = guardedPartIndexes.keyIndex(target);
+                if (keyIndex > -1) {
+                    guardedPartIndexes.putAt(keyIndex, target, guardedParts.size());
+                    guardedParts.add(conjunct);
+                } else {
+                    final int partIndex = guardedPartIndexes.valueAt(keyIndex);
+                    guardedParts.setQuick(partIndex, rewriter.combineConjunction(guardedParts.getQuick(partIndex), conjunct, conjunct.getPosition()));
                 }
-                BoundExpression part = guardedConjuncts.getQuick(i);
-                for (int j = i + 1; j < n; j++) {
-                    if (guardedConjunctTargets.getQuick(j) == target) {
-                        final BoundExpression conjunct = guardedConjuncts.getQuick(j);
-                        part = rewriter.combineConjunction(part, conjunct, conjunct.getPosition());
-                        guardedConjunctTargets.setQuick(j, SPLIT_CONJUNCT);
-                    }
-                }
+            }
+            BoundExpression split = null;
+            for (int p = 0, n = guardedParts.size(); p < n; p++) {
+                final BoundExpression part = guardedParts.getQuick(p);
                 split = rewriter.combineConjunction(split, rewriter.newGuardedFilter(split == null ? guard : rewriter.copy(guard), part),
                         part.getPosition());
             }
@@ -2384,6 +2393,8 @@ final class FilterPushdown implements OptimiserPass {
         } finally {
             guardedConjuncts.clear();
             guardedConjunctTargets.clear();
+            guardedPartIndexes.clear();
+            guardedParts.clear();
         }
     }
 
