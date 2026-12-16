@@ -615,6 +615,40 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDiscardedBranchColumnKeysImplicitAggregate() throws Exception {
+        // a CASE that reads a column only in a branch no key value selects still reads the column: next to an
+        // aggregate it keys the rows, as the same CASE that folds to a constant does, so it returns no row over no
+        // rows, where a key that reads no column returns one
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x::INT i FROM long_sequence(4))");
+            bindVariableService.clear();
+            bindVariableService.setBoolean("b", true);
+            bindVariableService.setBoolean("f", false);
+            final String[] decimalKeyed = {
+                    "SELECT CASE (null % 1)::DECIMAL(2, 2) WHEN 1 THEN i > 0 WHEN 4 THEN :f ELSE :b END k, avg(i) a FROM t",
+                    "SELECT CASE (null % 1)::DECIMAL(2, 2) WHEN 1 THEN i > 0 WHEN 4 THEN false ELSE true END k, avg(i) a FROM t"
+            };
+            for (String sql : decimalKeyed) {
+                assertQuery(sql).noLeakCheck().expectSize().returns("k\ta\ntrue\t2.5\n");
+                assertQuery(sql + " WHERE i > 10").noLeakCheck().expectSize().returns("k\ta\n");
+            }
+            final String[] booleanKeyed = {
+                    "SELECT CASE :b WHEN true THEN 1 WHEN false THEN 2 ELSE i END k, sum(i) s FROM t",
+                    "SELECT CASE true WHEN true THEN 1 WHEN false THEN 2 ELSE i END k, sum(i) s FROM t"
+            };
+            for (String sql : booleanKeyed) {
+                assertQuery(sql).noLeakCheck().expectSize().returns("k\ts\n1\t10\n");
+                assertQuery(sql + " WHERE i > 10").noLeakCheck().expectSize().returns("k\ts\n");
+            }
+            assertQuery("SELECT CASE :b WHEN true THEN 1 WHEN false THEN 2 ELSE 3 END k, sum(i) s FROM t WHERE i > 10")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("k\ts\n1\tnull\n");
+        });
+    }
+
+    @Test
     public void testBooleanIgnoredElseDecidesNoFlag() throws Exception {
         // WHEN true and WHEN false leave the ELSE nothing to match: the CASE is as constant as its key and other
         // branches, and neither random nor serial for an ELSE that is, on either planner

@@ -294,9 +294,11 @@ final class AggregateBinder implements Mutable {
                     : ctx.functionBinder.bindValue(expression, bindingScope, sourceAlias(source), context);
         }
         // A constant key groups every row into one group, as no key does, except over no rows: a key that reads a column
-        // keeps the GROUP BY keyed, so that it returns no row, even when the key folds to a constant.
+        // keeps the GROUP BY keyed, so that it returns no row, even when the key folds to a constant or reads the column
+        // only in an argument its call discards, such as a CASE branch no key value selects.
         if (aggregateScope.isImplicitAggregation && ((bound.getFunctionFlags() & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT)) != 0
                 && !ctx.functionBinder.hasFoldedColumnSince(foldedReferenceMark, bindingScope)
+                && (LogicalPlans.columnReads(bound, bindingScope) & LogicalPlans.READS_OUTPUT_COLUMN) == 0
                 || bound instanceof FunctionExpression call && LogicalPlans.isStableWithinExecution(call)
                 && LogicalPlans.readsOnlyOuterColumns(call) && LogicalPlans.readsOnly(call, bindingScope))) {
             aggregateScope.projectionExpressions.put(expression, bound);
