@@ -34,9 +34,12 @@ import io.questdb.cairo.lv.LiveViewCheckpointFunctionIdentity;
 import io.questdb.cairo.lv.LiveViewCheckpointGenerationPin;
 import io.questdb.cairo.lv.LiveViewCheckpointLayout;
 import io.questdb.cairo.lv.LiveViewCheckpointMetaStore;
+import io.questdb.cairo.lv.LiveViewCheckpointRoot;
 import io.questdb.cairo.lv.LiveViewCheckpointRowPositionDeltaReader;
+import io.questdb.cairo.lv.LiveViewCheckpointSegmentDirectory;
 import io.questdb.cairo.lv.LiveViewCheckpointSegmentDirectoryReader;
 import io.questdb.cairo.lv.LiveViewCheckpointSuperblock;
+import io.questdb.cairo.lv.LiveViewCheckpointTimelineEntry;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineReader;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineStoreReader;
 import io.questdb.cairo.lv.LiveViewCheckpointTimelineStoreWriter;
@@ -358,6 +361,69 @@ public class LiveViewCheckpointInsertBelowHeadTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSegmentsOfAReplacedLowerRootAreReclaimed() throws Exception {
+        // The catalogue counts the lower root's segments as it counts any root's. Once a repair re-versions the root, a
+        // sweep unlinks the data segment it had, and the timeline segments the two publications replaced.
+        assertMemoryLeak(() -> withStagedRoot(PAGE_STATE_BYTES, (writer, stub, root) -> {
+            final long headTimelineSegmentId = timelineSegmentId();
+            Assert.assertNotNull(insert(writer, stub, root));
+            final long insertTimelineSegmentId = timelineSegmentId();
+            final String lowerDataSegment = dataSegments().getQuick(1);
+
+            // Each root has a data, a function root and a checkpoint root segment of its own.
+            final TreeMap<Long, Long> rootCounts = referenceCounts(true);
+            Assert.assertEquals(6, rootCounts.size());
+            rootCounts.forEach((segmentId, count) -> Assert.assertEquals("segment " + segmentId, 1, (long) count));
+            assertCatalogueCountsRoots();
+            // One timeline page names both roots, and the head's page is gone.
+            Assert.assertEquals(0, (long) referenceCounts(false).get(headTimelineSegmentId));
+            Assert.assertEquals(1, (long) referenceCounts(false).get(insertTimelineSegmentId));
+
+            try (
+                    Path dir = checkpointsDir();
+                    StateStub repaired = new StateStub(PAGE_STATE_BYTES);
+                    LiveViewCheckpointTimelineStoreWriter.RepairCapture capture = writer.beginRepair(dir, null, null, false)
+            ) {
+                repaired.putState(1, 12);
+                repaired.putState(2, 20);
+                final ObjList<LiveViewCheckpointTimelineEntry> boundaries = new ObjList<>();
+                capture.collectBoundaries(LOWER_TS, HEAD_TS, boundaries);
+                Assert.assertEquals(1, boundaries.size());
+                capture.capture(boundaries.getQuick(0), functions(repaired), null, 2);
+                writer.publishRepair(capture, DEFINITION_TXN, BASE_SEQ_TXN, LV_SEQ_TXN, 0, LIFECYCLE_IDENTITY, true, HEAD_TS, 0);
+            }
+            assertCatalogueCountsRoots();
+
+            // Two seals move both superblock slots past the repair's generation.
+            stub.putState(4, 40);
+            seal(writer, stub, 3_000_000, 5);
+            stub.putState(5, 50);
+            seal(writer, stub, 4_000_000, 6);
+            assertTimeline(5, """
+                    1000000 id=1 position=2
+                    2000000 id=0 position=4
+                    3000000 id=2 position=5
+                    4000000 id=3 position=6
+                    """);
+            assertCatalogueCountsRoots();
+            Assert.assertTrue(dataSegments().contains(lowerDataSegment));
+            Assert.assertTrue(isMetaSegmentOnDisk(headTimelineSegmentId));
+            Assert.assertTrue(isMetaSegmentOnDisk(insertTimelineSegmentId));
+
+            try (Path dir = checkpointsDir()) {
+                writer.sweep(dir, DEFINITION_TXN, 0, LIFECYCLE_IDENTITY, true);
+            }
+            Assert.assertFalse(dataSegments().contains(lowerDataSegment));
+            Assert.assertFalse(isMetaSegmentOnDisk(headTimelineSegmentId));
+            Assert.assertFalse(isMetaSegmentOnDisk(insertTimelineSegmentId));
+            Assert.assertEquals("{1=12, 2=20}", restore(LOWER_TS, 1, PAGE_STATE_BYTES));
+            Assert.assertEquals("{1=11, 2=20, 3=30}", restore(HEAD_TS, 0, PAGE_STATE_BYTES));
+            Assert.assertEquals("{1=11, 2=20, 3=30, 4=40}", restore(3_000_000, 2, PAGE_STATE_BYTES));
+            Assert.assertEquals("{1=11, 2=20, 3=30, 4=40, 5=50}", restore(4_000_000, 3, PAGE_STATE_BYTES));
+        }));
+    }
+
+    @Test
     public void testStagedRootWithoutARowBelowTheCut() throws Exception {
         // The cut is at or below the view's first row: nothing to keep, and that is no drop.
         assertMemoryLeak(() -> {
@@ -435,6 +501,34 @@ public class LiveViewCheckpointInsertBelowHeadTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testTimelineEntryAndByteTotals() throws Exception {
+        // The state bytes of the lower root's entry price a keyed resume from it.
+        assertMemoryLeak(() -> {
+            for (int stateBytes : new int[]{Long.BYTES, PAGE_STATE_BYTES}) {
+                withStagedRoot(stateBytes, (writer, stub, root) -> {
+                    final long metadataBytes = superblock(block -> block.metadataBytes);
+                    final long metaFileBytes = metaFileBytes();
+                    Assert.assertNotNull(insert(writer, stub, root));
+
+                    final ObjList<LiveViewCheckpointTimelineEntry> entries = timelineEntries();
+                    Assert.assertEquals(2, entries.size());
+                    final LiveViewCheckpointTimelineEntry lower = entries.getQuick(0);
+                    final LiveViewCheckpointTimelineEntry head = entries.getQuick(1);
+                    Assert.assertEquals(LOWER_TS, lower.maxTimestamp);
+                    Assert.assertEquals(1, lower.checkpointId);
+                    Assert.assertEquals(LV_SEQ_TXN, lower.createdLvSeqTxn);
+                    // A key takes its LONG and its state: two keys in the lower root, three in the head.
+                    Assert.assertEquals(2 * (Long.BYTES + stateBytes), lower.logicalStateBytes);
+                    Assert.assertEquals(3 * (Long.BYTES + stateBytes), head.logicalStateBytes);
+                    Assert.assertEquals(5 * (Long.BYTES + stateBytes), superblock(block -> block.logicalStateBytes));
+                    // The publication unlinks nothing, so the files grow by the segments it wrote.
+                    Assert.assertEquals(metaFileBytes() - metaFileBytes, superblock(block -> block.metadataBytes) - metadataBytes);
+                });
+            }
+        });
+    }
+
     // The data segments the published catalogue names, ascending by id.
     private static ObjList<String> cataloguedDataSegments() {
         final ObjList<String> names = new ObjList<>();
@@ -504,6 +598,47 @@ public class LiveViewCheckpointInsertBelowHeadTest extends AbstractCairoTest {
         }
     }
 
+    private static boolean isMetaSegmentOnDisk(long segmentId) {
+        try (Path dir = checkpointsDir(); Path path = new Path()) {
+            return configuration.getFilesFacade().exists(LiveViewCheckpointLayout.metaSegmentPath(path, dir, segmentId).$());
+        }
+    }
+
+    // The size of every metadata segment on disk.
+    private static long metaFileBytes() {
+        try (Path dir = checkpointsDir(); Path metaDir = new Path()) {
+            final File[] files = new File(LiveViewCheckpointLayout.metaDirPath(metaDir, dir).toString()).listFiles();
+            Assert.assertNotNull(files);
+            long bytes = 0;
+            for (File file : files) {
+                bytes += file.length();
+            }
+            return bytes;
+        }
+    }
+
+    // The reference count of every segment the published catalogue holds, by id: of those a root names, or of those the
+    // timeline and the catalogue itself are in.
+    private static TreeMap<Long, Long> referenceCounts(boolean isNamedByRoots) {
+        final TreeMap<Long, Long> counts = new TreeMap<>();
+        try (
+                Path dir = checkpointsDir();
+                LiveViewCheckpointMetaStore metaStore = new LiveViewCheckpointMetaStore(configuration);
+                LiveViewCheckpointSegmentDirectoryReader directory = new LiveViewCheckpointSegmentDirectoryReader(configuration)
+        ) {
+            metaStore.of(dir);
+            try (LiveViewCheckpointGenerationPin pin = metaStore.pin()) {
+                directory.of(dir, pin.getSegmentDirectoryRootRef());
+                directory.iterateAll(entry -> {
+                    if (isNamedByRoots == (entry.kind != LiveViewCheckpointSegmentDirectory.SEGMENT_KIND_META)) {
+                        counts.put(entry.segmentId, entry.referenceCount);
+                    }
+                });
+            }
+        }
+        return counts;
+    }
+
     // The state of every key the root holds, read into a fresh function.
     private static String restore(long maxTimestamp, long checkpointId, int stateBytes) {
         try (StateStub restored = new StateStub(stateBytes)) {
@@ -562,8 +697,46 @@ public class LiveViewCheckpointInsertBelowHeadTest extends AbstractCairoTest {
         }
     }
 
+    // Copies of the published timeline's entries, oldest first.
+    private static ObjList<LiveViewCheckpointTimelineEntry> timelineEntries() {
+        final ObjList<LiveViewCheckpointTimelineEntry> entries = new ObjList<>();
+        try (
+                Path dir = checkpointsDir();
+                LiveViewCheckpointMetaStore metaStore = new LiveViewCheckpointMetaStore(configuration);
+                LiveViewCheckpointTimelineReader timeline = new LiveViewCheckpointTimelineReader(configuration)
+        ) {
+            metaStore.of(dir);
+            try (LiveViewCheckpointGenerationPin pin = metaStore.pin()) {
+                timeline.of(dir);
+                timeline.iterateAll(pin.getTimelineRootRef(), entry -> entries.add(new LiveViewCheckpointTimelineEntry().copyFrom(entry)));
+            }
+        }
+        return entries;
+    }
+
+    private static long timelineSegmentId() {
+        return superblock(block -> block.timelineRootRef.getSegmentId());
+    }
+
     private MemoryTracker acquireRefreshTracker() {
         return engine.getMemoryTrackerProvider().acquire(AllowAllSecurityContext.INSTANCE, 1, MemoryTrackerWorkload.LIVE_VIEW_REFRESH);
+    }
+
+    // Every data and boundary segment counts the published roots that name it, and those no root names count none.
+    private void assertCatalogueCountsRoots() {
+        final TreeMap<Long, Long> expected = new TreeMap<>();
+        final ObjList<LiveViewCheckpointTimelineEntry> entries = timelineEntries();
+        try (Path dir = checkpointsDir(); LiveViewCheckpointRoot root = new LiveViewCheckpointRoot(configuration)) {
+            for (int i = 0, n = entries.size(); i < n; i++) {
+                root.of(dir, entries.getQuick(i).rootRef);
+                for (int s = 0, m = root.getSegmentIdCount(); s < m; s++) {
+                    expected.merge(root.getSegmentId(s), 1L, Long::sum);
+                }
+            }
+        }
+        final TreeMap<Long, Long> actual = referenceCounts(true);
+        actual.values().removeIf(count -> count == 0);
+        Assert.assertEquals(expected, actual);
     }
 
     private void assertHeadUntouched() {
