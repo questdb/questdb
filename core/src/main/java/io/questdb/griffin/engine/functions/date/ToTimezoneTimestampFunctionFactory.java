@@ -216,6 +216,11 @@ public class ToTimezoneTimestampFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_STRING_OP;
+        }
+
+        @Override
         public Function getLeft() {
             return timestampFunc;
         }

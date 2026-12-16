@@ -179,6 +179,12 @@ public abstract class AbstractArrayAggDoubleGroupByFunction extends ArrayFunctio
     }
 
     @Override
+    public void cursorClosedShared() {
+        assert primary != null;
+        primary.cachedSrcPtr = 0;
+    }
+
+    @Override
     public Function getArg() {
         return arg;
     }

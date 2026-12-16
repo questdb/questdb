@@ -1036,6 +1036,9 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
     public void testCompiledTickExprLazyWorkerFallbackWithoutOfferStateTo() throws Exception {
         // Functions that initialize child expressions manually without propagating offerStateTo()
         // leave worker EqTimestampCompiledTickExprFunction clones with isStateInherited == false.
+        // UnaryFunction, BinaryFunction and MultiArgFunction propagate it to their args, so each
+        // case puts the TICK expression in an argument that its parent initializes on its own: a
+        // regex pattern, a regexp_replace() pattern and a value of a symbol IN list.
         // Worker clones must still skip eager compileTickExpr() during SQL compilation, compile
         // lazily on the first cursor open, preserve EXPIRE ROWS leniency, reuse the lazily
         // compiled expression on later opens, and return exact results across clock changes.
@@ -1057,16 +1060,6 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
 
                                 // {sql, fridayExpectedCount, mondayExpectedCount}
                                 final String[][] calendarCases = {
-                                        {
-                                                "SELECT count() FROM t WHERE within_box(CASE WHEN tm IN '$today#XNYS;1h' THEN 1.0 ELSE 999.0 END, 1.0, 0.0, 0.0, 10.0, 10.0) AND s ~ 'abc'",
-                                                "5",
-                                                "10"
-                                        },
-                                        {
-                                                "SELECT count() FROM t WHERE within_radius(CASE WHEN tm IN '$today#XNYS;1h' THEN 1.0 ELSE 999.0 END, 1.0, 0.0, 0.0, 10.0) AND s ~ 'abc'",
-                                                "5",
-                                                "10"
-                                        },
                                         {
                                                 "SELECT count() FROM t WHERE s ~ CASE WHEN '2025-01-27T15:00:00.000000Z'::timestamp IN '$today#XNYS;1h'::VARCHAR THEN 'abc' ELSE 'zzz' END",
                                                 "0",
@@ -1122,24 +1115,36 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
 
                 // EXPIRE ROWS combined with a non-propagating wrapper on a WAL materialized view:
                 // at 12:00Z, '$today + 18h..$now' is reversed and throws unless lazy worker
-                // compilation replays setExpiryPolicy(true).
+                // compilation replays setExpiryPolicy(true). The policy of mv_exp_in puts the TICK
+                // expression in a symbol IN list value, which the worker clones compile lazily, and
+                // expires every row with sym_plain = 'abc1', the rows that s ~ 'abc' matches, once
+                // the range holds 19:00. within_box() of mv_exp_wb hands the lenient intervals of
+                // the primary down to the worker clones instead.
                 final long mondayEvening = MicrosFormatUtils.parseTimestamp("2025-01-27T20:00:00.000000Z");
                 setCurrentMicros(MONDAY_NOON);
                 try {
                     createWorkerCloneTickTable(engine, sqlExecutionContext, true);
+                    execute(
+                            "CREATE MATERIALIZED VIEW mv_exp_in AS (SELECT * FROM t_wal) " +
+                                    "EXPIRE ROWS WHEN sym_plain IN ('zzz', CASE WHEN '2025-01-27T19:00:00.000000Z'::timestamp IN '$today + 18h..$now' THEN 'abc1' ELSE 'yyy' END)"
+                    );
                     execute(
                             "CREATE MATERIALIZED VIEW mv_exp_wb AS (SELECT * FROM t_wal) " +
                                     "EXPIRE ROWS WHEN within_box(CASE WHEN tm IN '$today + 18h..$now' THEN 1.0 ELSE 999.0 END, 1.0, 0.0, 0.0, 10.0, 10.0)"
                     );
                     drainWalAndMatViewQueues();
                     try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, workerCount)) {
-                        ctx.initNow();
-                        try (RecordCursorFactory factory = select("SELECT count() FROM mv_exp_wb WHERE s ~ 'abc'", ctx)) {
-                            Assert.assertEquals(42L, executeCountOrRowCount(factory, ctx, false));
-
-                            setCurrentMicros(mondayEvening);
+                        // {view, mondayNoonExpectedCount, mondayEveningExpectedCount}
+                        for (Object[] c : new Object[][]{{"mv_exp_in", 42L, 0L}, {"mv_exp_wb", 42L, 37L}}) {
+                            setCurrentMicros(MONDAY_NOON);
                             ctx.initNow();
-                            Assert.assertEquals(37L, executeCountOrRowCount(factory, ctx, false));
+                            try (RecordCursorFactory factory = select("SELECT count() FROM " + c[0] + " WHERE s ~ 'abc'", ctx)) {
+                                Assert.assertEquals("monday noon count for " + c[0], (long) c[1], executeCountOrRowCount(factory, ctx, false));
+
+                                setCurrentMicros(mondayEvening);
+                                ctx.initNow();
+                                Assert.assertEquals("monday evening count for " + c[0], (long) c[2], executeCountOrRowCount(factory, ctx, false));
+                            }
                         }
                     }
                 } finally {
@@ -1214,6 +1219,14 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                                         {
                                                 "SELECT count() FROM t WHERE '2025-01-27T15:00:00.000000Z'::timestamp IN '$today#XNYS;1h' AND s ~ 'abc'",
                                                 "0", "42", "false"
+                                        },
+                                        {
+                                                "SELECT count() FROM t WHERE within_box(CASE WHEN tm IN '$today#XNYS;1h' THEN 1.0 ELSE 999.0 END, 1.0, 0.0, 0.0, 10.0, 10.0) AND s ~ 'abc'",
+                                                "5", "10", "false"
+                                        },
+                                        {
+                                                "SELECT count() FROM t WHERE within_radius(CASE WHEN tm IN '$today#XNYS;1h' THEN 1.0 ELSE 999.0 END, 1.0, 0.0, 0.0, 10.0) AND s ~ 'abc'",
+                                                "5", "10", "false"
                                         }
                                 };
 
@@ -3753,6 +3766,70 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
                             .returns(expected);
                 }
             } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testOuterJoinScanFilterCompiledAtStaleNow() throws Exception {
+        // A RIGHT or FULL OUTER JOIN filters the scan of the side that it extends with nulls by a
+        // WHERE conjunct that reads that side and a bind variable, behind a guard. The JIT compiler
+        // of that filter opens the interval scan below it as the statement compiles, to read the
+        // symbol tables that the filter reads, at the stale "now" of a PostgreSQL Parse, where the
+        // range from 09:30 to "now" starts after it ends. The statement compiles all the same, and
+        // without opening the scan when the filter reads no symbol. At 12:00 it returns the rows of
+        // the same query over the range without date variables, and at 03:00 it fails on the range.
+        final int jitMode = sqlExecutionContext.getJitMode();
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE tv AS (
+                        SELECT timestamp_sequence('2024-01-01T00:00:00.000000Z', 3_600_000_000L) ts,
+                               (CASE WHEN x % 2 = 0 THEN 'a' ELSE 'b' END)::SYMBOL s,
+                               x v
+                        FROM long_sequence(96)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            final String tickExpr = "$today + 570m..$now";
+            final String reference = "BETWEEN '2024-01-02T09:30:00.000000Z' AND '2024-01-02T12:00:00.000000Z'";
+            final String jitFilter = JitUtil.isJitSupported() ? "Async JIT Filter" : "Async Filter";
+            try {
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "a");
+                bindVariableService.setLong(1, 36);
+                for (String join : new String[]{"RIGHT", "FULL OUTER"}) {
+                    // {the filter, the evaluations of the range as the statement compiles}: validate()
+                    // evaluates it once, and the open of the scan for the symbol tables once more
+                    for (Object[] c : new Object[][]{{"a.s = $1", 2L}, {"a.v = $2", 1L}}) {
+                        final String query = "SELECT a.v, b.v FROM (SELECT * FROM tv WHERE ts IN ?) a " + join
+                                + " JOIN tv b ON a.ts = b.ts WHERE " + c[0];
+                        final String sql = query.replace("?", "'" + tickExpr + "'");
+                        // the context keeps 03:00, and the clock says 12:00
+                        setCurrentMicros(NOW_0300);
+                        currentMicros = NOW_1200;
+                        final long evalBefore = CompiledTickExpression.getEvaluateCallCountForTesting();
+                        try (RecordCursorFactory factory = select(sql)) {
+                            Assert.assertEquals(
+                                    "compile evaluations for " + sql,
+                                    (long) c[1],
+                                    CompiledTickExpression.getEvaluateCallCountForTesting() - evalBefore
+                            );
+                            // the plan renders the intervals of the scan at the "now" of the context
+                            sqlExecutionContext.initNow();
+                            assertPlanContains(factory, "Conditional Filter");
+                            assertPlanContains(factory, jitFilter);
+                            try (RecordCursorFactory referenceFactory = select(query.replace("IN ?", reference))) {
+                                assertSameRows(referenceFactory, factory, sql);
+                            }
+                            setCurrentMicros(NOW_0300);
+                            assertRunFails(factory, sql, sql.indexOf('\'' + tickExpr), RANGE_ORDER_ERROR);
+                        }
+                    }
+                }
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setJitMode(jitMode);
                 setCurrentMicros(-1);
             }
         });

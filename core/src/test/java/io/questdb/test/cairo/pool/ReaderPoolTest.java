@@ -213,6 +213,162 @@ public class ReaderPoolTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCloseAndExpelClosesResourcesWhenGoPassiveThrows() throws Exception {
+        execute("CREATE TABLE fp AS (SELECT timestamp_sequence('2024-01-01', 3_600_000_000L) ts, x v FROM long_sequence(48)) TIMESTAMP(ts) PARTITION BY DAY");
+        final TableToken tableToken = engine.verifyTableName("fp");
+        final AtomicBoolean isArmed = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public void munmap(long address, long size, int memoryTag) {
+                if (isArmed.compareAndSet(true, false)) {
+                    throw CairoException.critical(0).put("injected munmap failure");
+                }
+                super.munmap(address, size, memoryTag);
+            }
+        };
+        assertWithPool(pool -> {
+            final ReaderPool.R reader = pool.get(tableToken);
+            Assert.assertEquals(2, reader.getPartitionCount());
+            reader.openPartition(0);
+            reader.openPartition(1);
+            isArmed.set(true);
+            try {
+                reader.closeAndExpel();
+                Assert.fail();
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "injected munmap failure");
+            }
+            Assert.assertFalse(reader.isOpen());
+            Assert.assertFalse(reader.isActive());
+            Assert.assertEquals(0, pool.getBusyCount());
+
+            try (ReaderPool.R next = pool.get(tableToken)) {
+                Assert.assertNotSame(reader, next);
+                Assert.assertEquals(48, next.size());
+                // A late close on the expelled reader must be a no-op and leave next intact.
+                reader.close();
+                Assert.assertTrue(next.isOpen());
+                Assert.assertTrue(next.isActive());
+                Assert.assertEquals(1, pool.getBusyCount());
+            }
+            Assert.assertEquals(0, pool.getBusyCount());
+        }, new DefaultTestCairoConfiguration(root) {
+            @Override
+            public @NotNull FilesFacade getFilesFacade() {
+                return ff;
+            }
+
+            @Override
+            public int getInactiveReaderMaxOpenPartitions() {
+                return 1;
+            }
+        });
+    }
+
+    @Test
+    public void testCloseAndExpelDetachedReaderPreservesRefCount() throws Exception {
+        assertWithPool(pool -> {
+            ReaderPool.R reader = pool.get(uTableToken);
+            pool.detach(reader);
+            pool.incDetachedRefCount(reader);
+            Assert.assertEquals(1, pool.getDetachedRefCount(reader));
+
+            reader.closeAndExpel();
+            Assert.assertTrue(reader.isOpen());
+            Assert.assertEquals(0, pool.getDetachedRefCount(reader));
+            Assert.assertEquals(1, pool.getBusyCount());
+
+            pool.attach(reader);
+            reader.close();
+            Assert.assertEquals(0, pool.getBusyCount());
+        });
+    }
+
+    @Test
+    public void testCloseAndExpelDetachesReaderFromPool() throws Exception {
+        assertWithPool(pool -> {
+            ReaderPool.R reader1 = pool.get(uTableToken);
+            Assert.assertEquals(1, pool.getBusyCount());
+            Assert.assertTrue(reader1.isOpen());
+
+            reader1.closeAndExpel();
+            Assert.assertFalse(reader1.isOpen());
+            Assert.assertFalse(reader1.isActive());
+            Assert.assertEquals(0, pool.getBusyCount());
+
+            try (ReaderPool.R reader2 = pool.get(uTableToken)) {
+                Assert.assertNotSame(reader1, reader2);
+                Assert.assertEquals(1, pool.getBusyCount());
+
+                // A late close on the expelled reader must be a no-op and leave reader2 intact.
+                reader1.close();
+                Assert.assertEquals(1, pool.getBusyCount());
+                Assert.assertTrue(reader2.isOpen());
+                Assert.assertTrue(reader2.isActive());
+            }
+            Assert.assertEquals(0, pool.getBusyCount());
+        });
+    }
+
+    @Test
+    public void testCloseAndExpelRetryWhenBothGoPassiveAndTeardownThrow() throws Exception {
+        execute("CREATE TABLE fp AS (SELECT timestamp_sequence('2024-01-01', 3_600_000_000L) ts, x v FROM long_sequence(48)) TIMESTAMP(ts) PARTITION BY DAY");
+        final TableToken tableToken = engine.verifyTableName("fp");
+        final AtomicBoolean isFailing = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public void munmap(long address, long size, int memoryTag) {
+                if (isFailing.get()) {
+                    throw CairoException.critical(0).put("injected munmap failure");
+                }
+                super.munmap(address, size, memoryTag);
+            }
+        };
+        assertWithPool(pool -> {
+            final ReaderPool.R failed = pool.get(tableToken);
+            failed.openPartition(0);
+            failed.openPartition(1);
+            isFailing.set(true);
+            try {
+                failed.closeAndExpel();
+                Assert.fail();
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "injected munmap failure");
+                Assert.assertEquals(1, e.getSuppressed().length);
+            } finally {
+                isFailing.set(false);
+            }
+            Assert.assertTrue(failed.isOpen());
+            Assert.assertFalse(failed.isActive());
+            Assert.assertEquals(0, pool.getBusyCount());
+
+            try (ReaderPool.R borrowed = pool.get(tableToken)) {
+                Assert.assertNotSame(failed, borrowed);
+                Assert.assertEquals(failed.getIndex(), borrowed.getIndex());
+                Assert.assertEquals(1, pool.getBusyCount());
+
+                // Retrying close on the expelled reader must finish teardown without affecting borrowed.
+                failed.close();
+                Assert.assertFalse(failed.isOpen());
+                Assert.assertEquals(1, pool.getBusyCount());
+                Assert.assertTrue(borrowed.isOpen());
+                Assert.assertEquals(48, borrowed.size());
+            }
+            Assert.assertEquals(0, pool.getBusyCount());
+        }, new DefaultTestCairoConfiguration(root) {
+            @Override
+            public @NotNull FilesFacade getFilesFacade() {
+                return ff;
+            }
+
+            @Override
+            public int getInactiveReaderMaxOpenPartitions() {
+                return 1;
+            }
+        });
+    }
+
+    @Test
     public void testCloseReaderWhenPoolClosed() throws Exception {
         assertWithPool(pool -> {
             TableReader reader = pool.get(uTableToken);

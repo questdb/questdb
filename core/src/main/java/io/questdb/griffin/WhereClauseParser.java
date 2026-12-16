@@ -43,9 +43,9 @@ import io.questdb.griffin.model.AliasTranslator;
 import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.DateExpressionEvaluator;
 import io.questdb.griffin.model.ExpressionNode;
-import io.questdb.griffin.model.IQueryModel;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.griffin.model.IntrinsicModel;
+import io.questdb.griffin.model.QueryModelGenerationState;
 import io.questdb.griffin.model.ScalarSubQueryCompileCache;
 import io.questdb.griffin.model.ScalarTimestampBoundHolder;
 import io.questdb.griffin.model.TimestampMonotonicInverter;
@@ -60,6 +60,7 @@ import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import io.questdb.std.ObjStack;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.str.FlyweightCharSequence;
 import io.questdb.std.str.StringSink;
@@ -113,6 +114,8 @@ public final class WhereClauseParser implements Mutable {
     // and the residual filter remains the single source of truth. Only the pruning optimization is
     // lost, and only for bounds nested deeper than any realistic query.
     private static final int MAX_SPECULATIVE_SCALAR_BOUND_DEPTH = 4;
+    private static final int NODE_SEARCH_STACK_SHRINK_THRESHOLD = 64;
+    private static final int REBUILD_AND_OFFSET_ITERATIVE_DEPTH = 64;
     private static final CharSequenceIntHashMap intrinsicOps = new CharSequenceIntHashMap();
     private final ObjectPool<FlyweightCharSequence> csPool = new ObjectPool<>(FlyweightCharSequence.FACTORY, 64);
     // Slots holding sub-query compiles parked for a declined bound's residual filter. Owned here and
@@ -126,6 +129,8 @@ public final class WhereClauseParser implements Mutable {
     private final StringSink intervalSink = new StringSink();
     private final ObjList<ExpressionNode> keyExclNodes = new ObjList<>();
     private final ObjList<ExpressionNode> keyNodes = new ObjList<>();
+    private final ObjStack<ExpressionNode> nodeSearchStack = new ObjStack<>();
+    private final IntList nodeSearchState = new IntList();
     private final ObjectPool<IntrinsicModel> models = new ObjectPool<>(IntrinsicModel.FACTORY, 4);
     // Tracks every node we mark with intrinsicValue=TRUE during a single
     // OR-tree extraction pass. If extraction fails partway through, the
@@ -172,6 +177,10 @@ public final class WhereClauseParser implements Mutable {
     // MonotonicTimestampFunction.shiftInputCeiling, which asks the same question of a function chain.
     private long andOffsetInputFloor;
     private boolean isInsideAndOffset;
+    // True while analyzing a scan-filter copy (scanFilterCopyKind != SCAN_FILTER_COPY_NONE) so
+    // runtime-constant or scalar-subquery timestamp bounds that can throw at cursor open stay in
+    // the residual filter and obey left-to-right AND short-circuiting.
+    private boolean isScanFilterCopy;
     private boolean isTickInversionValidated;
     private boolean noIndex;
     private CharSequence preferredKeyColumn;
@@ -232,6 +241,7 @@ public final class WhereClauseParser implements Mutable {
     void clearTransientState() {
         scalarBoundSpeculated = false;
         stack.clear();
+        clearNodeSearchStack();
         keyNodes.clear();
         keyExclNodes.clear();
         orIntrinsicNodes.clear();
@@ -252,6 +262,7 @@ public final class WhereClauseParser implements Mutable {
         expressionNodePool = null;
         andOffsetInputFloor = 0L;
         isInsideAndOffset = false;
+        isScanFilterCopy = false;
         resolvedBoundFunc = null;
         allKeyValuesAreKnown = true;
         allKeyExcludedValuesAreKnown = true;
@@ -383,8 +394,8 @@ public final class WhereClauseParser implements Mutable {
                 if (node != null) {
                     // tokenless nodes (e.g. sub-queries used as boolean predicates) are not
                     // intrinsic candidates; fall through to the poll branch so they stay in
-                    // the residual filter
-                    if (node.token != null && isAndKeyword(node.token)) {
+                    // the residual filter, as does a column whose name spells "and"
+                    if (node.token != null && node.type != ExpressionNode.LITERAL && isAndKeyword(node.token)) {
                         if (!removeAndIntrinsics(
                                 timestampDriver,
                                 translator,
@@ -430,7 +441,7 @@ public final class WhereClauseParser implements Mutable {
                 }
             }
             applyKeyExclusions(translator, functionParser, metadata, executionContext, model);
-            model.filter = collapseIntrinsicNodes(root);
+            model.filter = collapseIntrinsicNodes(root, false);
             createKeyValueBindVariables(model, functionParser, executionContext);
             return model;
         } catch (Throwable th) {
@@ -497,6 +508,22 @@ public final class WhereClauseParser implements Mutable {
         }
     }
 
+    private static void copyFromPreservingScanFilterCopy(ExpressionNode target, ExpressionNode source) {
+        final byte copyKind = target.scanFilterCopyKind;
+        final int copyId = target.scanFilterCopyId;
+        final int originId = target.scanFilterOriginId;
+        final int originExecPos = target.scanFilterOriginExecPos;
+        final boolean isNullExt = target.isNullExtensionFilter;
+        final boolean isGuarded = target.isScanFilterCopyGuarded;
+        target.copyFrom(source);
+        target.scanFilterCopyKind = copyKind;
+        target.scanFilterCopyId = copyId;
+        target.scanFilterOriginId = originId;
+        target.scanFilterOriginExecPos = originExecPos;
+        target.isNullExtensionFilter = isNullExt;
+        target.isScanFilterCopyGuarded = isGuarded;
+    }
+
     // Returns the token of the first column literal in the tree, or null when the tree has none.
     private static @Nullable CharSequence findLiteralToken(ExpressionNode node) {
         if (node == null) {
@@ -541,6 +568,47 @@ public final class WhereClauseParser implements Mutable {
         return n.type == ExpressionNode.FUNCTION
                 || n.type == ExpressionNode.BIND_VARIABLE
                 || n.type == ExpressionNode.OPERATION;
+    }
+
+    private static boolean isNonThrowingMonotonicTimestampBound(
+            TimestampDriver timestampDriver,
+            Function func,
+            boolean isFuncNonThrowing
+    ) {
+        if (!isFuncNonThrowing) {
+            return false;
+        }
+        final int funcType = func.getType();
+        if (ColumnType.isTimestamp(funcType)) {
+            return !ColumnType.isTimestampNano(timestampDriver.getTimestampType())
+                    || !ColumnType.isTimestampMicro(funcType);
+        }
+        // TimestampMonotonicInverter.resolveBound() reads non-TIMESTAMP bounds via getLong(null),
+        // which throws ImplicitCastException on STRING and reads DATE as raw milliseconds.
+        return isIntegerType(funcType);
+    }
+
+    private static boolean isNonThrowingRuntimeTimestampBound(
+            TimestampDriver timestampDriver,
+            Function func,
+            boolean isFuncNonThrowing
+    ) {
+        if (!isFuncNonThrowing) {
+            return false;
+        }
+        final int funcType = func.getType();
+        if (ColumnType.isString(funcType)) {
+            // RuntimeIntervalModel.getTimestamp() catches NumericException for STRING.
+            return true;
+        }
+        if (ColumnType.isTimestamp(funcType)) {
+            return !ColumnType.isTimestampNano(timestampDriver.getTimestampType())
+                    || !ColumnType.isTimestampMicro(funcType);
+        }
+        if (funcType == ColumnType.DATE) {
+            return !ColumnType.isTimestampNano(timestampDriver.getTimestampType());
+        }
+        return ColumnType.isInt(funcType) || funcType == ColumnType.LONG;
     }
 
     // A bound that resolves to a (runtime) function rather than a compile-time constant: either an
@@ -1088,12 +1156,19 @@ public final class WhereClauseParser implements Mutable {
                     node.intrinsicValue = IntrinsicModel.TRUE;
                     return true;
                 }
-                Function func = functionParser.parseFunction(b, m, executionContext);
+                Function func = parseTimestampBoundFunction(functionParser, b, m, executionContext);
                 try {
                     checkFunctionCanBeTimestamp(m, executionContext, func, b.position);
                     final Function ownedFunc = func;
                     func = null;
-                    return analyzeTimestampEqualsFunction(timestampDriver, model, node, ownedFunc, b.position);
+                    return analyzeTimestampEqualsFunction(
+                            timestampDriver,
+                            model,
+                            node,
+                            ownedFunc,
+                            b.position,
+                            functionParser.isLastFunctionNonThrowing()
+                    );
                 } catch (Throwable th) {
                     Misc.free(func, th);
                     throw th;
@@ -1198,13 +1273,13 @@ public final class WhereClauseParser implements Mutable {
             }
         }
         // special case for ts = (<subquery>) and similar cases
-        if (a.type == ExpressionNode.LITERAL && isTimestamp(a) && b.type == ExpressionNode.QUERY) {
-            Function func = functionParser.parseFunction(b, m, executionContext);
+        if (!isScanFilterCopy && a.type == ExpressionNode.LITERAL && isTimestamp(a) && b.type == ExpressionNode.QUERY) {
+            Function func = parseScalarSubQueryBound(b, functionParser, m, executionContext);
             try {
                 if (checkCursorFunctionReturnsSingleTimestamp(func)) {
                     final Function ownedFunc = func;
                     func = null;
-                    return analyzeTimestampEqualsFunction(timestampDriver, model, node, ownedFunc, b.position);
+                    return analyzeTimestampEqualsFunction(timestampDriver, model, node, ownedFunc, b.position, false);
                 }
                 final Function ownedFunc = func;
                 func = null;
@@ -1337,7 +1412,7 @@ public final class WhereClauseParser implements Mutable {
                     return true;
                 } else if (isFunc(inArg)) {
                     // Single value ts in $1 - treat string literal as an interval, not single Timestamp point
-                    Function func = functionParser.parseFunction(inArg, metadata, executionContext);
+                    Function func = parseTimestampBoundFunction(functionParser, inArg, metadata, executionContext);
                     try {
                         if (checkFunctionCanBeStrInterval(executionContext, func)) {
                             if (func.isConstant()) {
@@ -1350,7 +1425,8 @@ public final class WhereClauseParser implements Mutable {
                                 final Function ownedFunc = func;
                                 func = null;
                                 Misc.free(ownedFunc);
-                            } else if (func.isRuntimeConstant()) {
+                            } else if (func.isRuntimeConstant()
+                                    && (!isScanFilterCopy || functionParser.isLastFunctionNonThrowing())) {
                                 final Function ownedFunc = func;
                                 func = null;
                                 if (!isNegated) {
@@ -1379,7 +1455,8 @@ public final class WhereClauseParser implements Mutable {
                                 func = null;
                                 Misc.free(ownedFunc);
                                 return true;
-                            } else if (func.isRuntimeConstant()) {
+                            } else if (func.isRuntimeConstant()
+                                    && (!isScanFilterCopy || functionParser.isLastFunctionNonThrowing())) {
                                 final Function ownedFunc = func;
                                 func = null;
                                 if (!isNegated) {
@@ -1400,7 +1477,14 @@ public final class WhereClauseParser implements Mutable {
                             // This is same as equals
                             final Function ownedFunc = func;
                             func = null;
-                            return analyzeTimestampEqualsFunction(timestampDriver, model, in, ownedFunc, inArg.position);
+                            return analyzeTimestampEqualsFunction(
+                                    timestampDriver,
+                                    model,
+                                    in,
+                                    ownedFunc,
+                                    inArg.position,
+                                    functionParser.isLastFunctionNonThrowing()
+                            );
                         }
                     } catch (Throwable th) {
                         Misc.free(func, th);
@@ -2101,12 +2185,19 @@ public final class WhereClauseParser implements Mutable {
                     node.intrinsicValue = IntrinsicModel.TRUE;
                     return true;
                 }
-                Function func = functionParser.parseFunction(b, m, executionContext);
+                Function func = parseTimestampBoundFunction(functionParser, b, m, executionContext);
                 try {
                     checkFunctionCanBeTimestamp(m, executionContext, func, b.position);
                     final Function ownedFunc = func;
                     func = null;
-                    return analyzeTimestampNotEqualsFunction(timestampDriver, model, node, ownedFunc, b.position);
+                    return analyzeTimestampNotEqualsFunction(
+                            timestampDriver,
+                            model,
+                            node,
+                            ownedFunc,
+                            b.position,
+                            functionParser.isLastFunctionNonThrowing()
+                    );
                 } catch (Throwable th) {
                     Misc.free(func);
                     throw th;
@@ -2382,7 +2473,8 @@ public final class WhereClauseParser implements Mutable {
             IntrinsicModel model,
             ExpressionNode node,
             Function func,
-            int functionPosition
+            int functionPosition,
+            boolean isFuncNonThrowing
     ) throws SqlException {
         try {
             if (func.isConstant()) {
@@ -2398,7 +2490,9 @@ public final class WhereClauseParser implements Mutable {
                 func = null;
                 Misc.free(ownedFunc);
                 return true;
-            } else if (func.isRuntimeConstant() || func.getType() == ColumnType.CURSOR) {
+            } else if ((func.isRuntimeConstant()
+                    && (!isScanFilterCopy || isNonThrowingRuntimeTimestampBound(timestampDriver, func, isFuncNonThrowing)))
+                    || (!isScanFilterCopy && func.getType() == ColumnType.CURSOR)) {
                 final Function ownedFunc = func;
                 func = null;
                 model.intersectRuntimeTimestamp(ownedFunc, functionPosition);
@@ -2447,7 +2541,7 @@ public final class WhereClauseParser implements Mutable {
             node.intrinsicValue = IntrinsicModel.TRUE;
             return true;
         } else if (isFunc(compareWithNode)) {
-            Function func = functionParser.parseFunction(compareWithNode, metadata, executionContext);
+            Function func = parseTimestampBoundFunction(functionParser, compareWithNode, metadata, executionContext);
             try {
                 checkFunctionCanBeTimestamp(metadata, executionContext, func, compareWithNode.position);
                 if (func.isConstant()) {
@@ -2465,7 +2559,8 @@ public final class WhereClauseParser implements Mutable {
                     node.intrinsicValue = IntrinsicModel.TRUE;
                     Misc.free(func);
                     return true;
-                } else if (func.isRuntimeConstant()) {
+                } else if (func.isRuntimeConstant()
+                        && (!isScanFilterCopy || isNonThrowingRuntimeTimestampBound(timestampDriver, func, functionParser.isLastFunctionNonThrowing()))) {
                     final Function ownedFunc = func;
                     func = null;
                     model.intersectIntervals(ownedFunc, Long.MAX_VALUE, adjustComparison(equalsTo, true), compareWithNode.position);
@@ -2477,9 +2572,9 @@ public final class WhereClauseParser implements Mutable {
                 Misc.free(func);
                 throw th;
             }
-        } else if (compareWithNode.type == ExpressionNode.QUERY) {
-            // special case for ts = (<subquery>) and similar cases
-            Function func = functionParser.parseFunction(compareWithNode, metadata, executionContext);
+        } else if (!isScanFilterCopy && compareWithNode.type == ExpressionNode.QUERY) {
+            // special case for ts > (<subquery>) and similar cases
+            Function func = parseScalarSubQueryBound(compareWithNode, functionParser, metadata, executionContext);
             try {
                 if (checkCursorFunctionReturnsSingleTimestamp(func)) {
                     final Function ownedFunc = func;
@@ -2521,7 +2616,7 @@ public final class WhereClauseParser implements Mutable {
             }
             return true;
         } else if (isFunc(compareWithNode)) {
-            Function func = functionParser.parseFunction(compareWithNode, metadata, executionContext);
+            Function func = parseTimestampBoundFunction(functionParser, compareWithNode, metadata, executionContext);
             try {
                 checkFunctionCanBeTimestamp(metadata, executionContext, func, compareWithNode.position);
                 if (func.isConstant()) {
@@ -2534,7 +2629,8 @@ public final class WhereClauseParser implements Mutable {
                     node.intrinsicValue = IntrinsicModel.TRUE;
                     Misc.free(func);
                     return true;
-                } else if (func.isRuntimeConstant()) {
+                } else if (func.isRuntimeConstant()
+                        && (!isScanFilterCopy || isNonThrowingRuntimeTimestampBound(timestampDriver, func, functionParser.isLastFunctionNonThrowing()))) {
                     final Function ownedFunc = func;
                     func = null;
                     model.intersectIntervals(Long.MIN_VALUE, ownedFunc, adjustComparison(equalsTo, false), compareWithNode.position);
@@ -2546,9 +2642,9 @@ public final class WhereClauseParser implements Mutable {
                 Misc.free(func);
                 throw th;
             }
-        } else if (compareWithNode.type == ExpressionNode.QUERY) {
-            // special case for ts = (<subquery>) and similar cases
-            Function func = functionParser.parseFunction(compareWithNode, metadata, executionContext);
+        } else if (!isScanFilterCopy && compareWithNode.type == ExpressionNode.QUERY) {
+            // special case for ts < (<subquery>) and similar cases
+            Function func = parseScalarSubQueryBound(compareWithNode, functionParser, metadata, executionContext);
             try {
                 if (checkCursorFunctionReturnsSingleTimestamp(func)) {
                     final Function ownedFunc = func;
@@ -2571,7 +2667,8 @@ public final class WhereClauseParser implements Mutable {
             IntrinsicModel model,
             ExpressionNode node,
             Function func,
-            int functionPosition
+            int functionPosition,
+            boolean isFuncNonThrowing
     ) throws SqlException {
         try {
             if (func.isConstant()) {
@@ -2582,7 +2679,8 @@ public final class WhereClauseParser implements Mutable {
                 func = null;
                 Misc.free(ownedFunc);
                 return true;
-            } else if (func.isRuntimeConstant()) {
+            } else if (func.isRuntimeConstant()
+                    && (!isScanFilterCopy || isNonThrowingRuntimeTimestampBound(timestampDriver, func, isFuncNonThrowing))) {
                 final Function ownedFunc = func;
                 func = null;
                 model.subtractEquals(ownedFunc, functionPosition);
@@ -2691,7 +2789,7 @@ public final class WhereClauseParser implements Mutable {
         // OR extraction is rolled back - which happens whenever ANY sibling disjunct turns out not
         // to be extractable - and the predicate then stays a residual filter that generates this
         // very sub-query again. Uncharged, that doubles compile time per nesting level.
-        if (scalarBoundDepth >= MAX_SPECULATIVE_SCALAR_BOUND_DEPTH) {
+        if (isScanFilterCopy || scalarBoundDepth >= MAX_SPECULATIVE_SCALAR_BOUND_DEPTH) {
             // "cannot accumulate": the caller reverts the OR extraction to a residual filter, which
             // is always sound - it only forgoes the interval-union optimization.
             return true;
@@ -2723,6 +2821,7 @@ public final class WhereClauseParser implements Mutable {
      * Returns true if the function cannot be accumulated (the caller must bail).
      */
     private boolean cannotAccumulateTimestampFunction(
+            TimestampDriver timestampDriver,
             IntrinsicModel model,
             ExpressionNode funcNode,
             boolean isFirst,
@@ -2730,7 +2829,7 @@ public final class WhereClauseParser implements Mutable {
             RecordMetadata metadata,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        Function func = functionParser.parseFunction(funcNode, metadata, executionContext);
+        Function func = parseTimestampBoundFunction(functionParser, funcNode, metadata, executionContext);
         try {
             if (!ColumnType.isTimestamp(func.getType())) {
                 final Function ownedFunc = func;
@@ -2748,7 +2847,8 @@ public final class WhereClauseParser implements Mutable {
                 } else {
                     model.unionIntervals(ts, ts);
                 }
-            } else if (func.isRuntimeConstant()) {
+            } else if (func.isRuntimeConstant()
+                    && (!isScanFilterCopy || isNonThrowingRuntimeTimestampBound(timestampDriver, func, functionParser.isLastFunctionNonThrowing()))) {
                 final Function ownedFunc = func;
                 func = null;
                 // Every OR disjunct contributes to a union. A runtime bound that evaluates to NULL
@@ -2855,6 +2955,7 @@ public final class WhereClauseParser implements Mutable {
         isConstFunction = state.isConstFunction;
         andOffsetInputFloor = state.andOffsetInputFloor;
         isInsideAndOffset = state.isInsideAndOffset;
+        isScanFilterCopy = state.isScanFilterCopy;
         resolvedBoundConst = state.resolvedBoundConst;
         resolvedBoundFunc = state.resolvedBoundFunc;
         allKeyValuesAreKnown = state.allKeyValuesAreKnown;
@@ -2909,6 +3010,7 @@ public final class WhereClauseParser implements Mutable {
         state.isConstFunction = isConstFunction;
         state.andOffsetInputFloor = andOffsetInputFloor;
         state.isInsideAndOffset = isInsideAndOffset;
+        state.isScanFilterCopy = isScanFilterCopy;
         state.resolvedBoundConst = resolvedBoundConst;
         state.resolvedBoundFunc = resolvedBoundFunc;
         state.allKeyValuesAreKnown = allKeyValuesAreKnown;
@@ -2955,21 +3057,79 @@ public final class WhereClauseParser implements Mutable {
         state.tempKeyExcludedValueType.addAll(tempKeyExcludedValueType);
     }
 
-    // removes nodes extracted into special symbol/key or timestamp filters from given node
-    private ExpressionNode collapseIntrinsicNodes(ExpressionNode node) {
+    // removes nodes extracted into special symbol/key, timestamp, or within filters from given node
+    private ExpressionNode collapseIntrinsicNodes(ExpressionNode node, boolean isOrCollapsed) {
         if (node == null || node.intrinsicValue == IntrinsicModel.TRUE) {
             return null;
         }
-        node.lhs = collapseIntrinsicNodes(collapseNulls0(node.lhs));
-        node.rhs = collapseIntrinsicNodes(collapseNulls0(node.rhs));
-        return collapseNulls0(node);
+        if (node.lhs == null && node.rhs == null) {
+            return collapseNulls0(node, isOrCollapsed);
+        }
+        ExpressionNode cur = node;
+        try {
+            outer:
+            for (; ; ) {
+                for (; ; ) {
+                    final ExpressionNode lhs = collapseNulls0(cur.lhs, isOrCollapsed);
+                    if (lhs != null && lhs.intrinsicValue != IntrinsicModel.TRUE) {
+                        if (lhs.lhs == null && lhs.rhs == null) {
+                            cur.lhs = collapseNulls0(lhs, isOrCollapsed);
+                            break;
+                        }
+                        nodeSearchStack.push(cur);
+                        nodeSearchState.add(0);
+                        cur = lhs;
+                    } else {
+                        cur.lhs = null;
+                        break;
+                    }
+                }
+                for (; ; ) {
+                    final ExpressionNode rhs = collapseNulls0(cur.rhs, isOrCollapsed);
+                    if (rhs != null && rhs.intrinsicValue != IntrinsicModel.TRUE) {
+                        if (rhs.lhs == null && rhs.rhs == null) {
+                            cur.rhs = collapseNulls0(rhs, isOrCollapsed);
+                        } else {
+                            nodeSearchStack.push(cur);
+                            nodeSearchState.add(1);
+                            cur = rhs;
+                            continue outer;
+                        }
+                    } else {
+                        cur.rhs = null;
+                    }
+                    ExpressionNode result = collapseNulls0(cur, isOrCollapsed);
+                    for (; ; ) {
+                        final int topIdx = nodeSearchState.size() - 1;
+                        if (topIdx < 0) {
+                            return result;
+                        }
+                        final int state = nodeSearchState.getQuick(topIdx);
+                        nodeSearchState.setPos(topIdx);
+                        cur = nodeSearchStack.pop();
+                        if (state == 0) {
+                            cur.lhs = result;
+                            break;
+                        }
+                        cur.rhs = result;
+                        result = collapseNulls0(cur, isOrCollapsed);
+                    }
+                }
+            }
+        } finally {
+            clearNodeSearchStack();
+        }
     }
 
-    private ExpressionNode collapseNulls0(ExpressionNode node) {
+    private ExpressionNode collapseNulls0(ExpressionNode node, boolean isOrCollapsed) {
         if (node == null || node.intrinsicValue == IntrinsicModel.TRUE) {
             return null;
         }
-        if (node.queryModel == null && isAndKeyword(node.token)) {
+        // Columns named "and" or "or" are LITERAL nodes without operands; collapsing them as
+        // logical operators would replace them with a missing operand and drop them from the filter.
+        if (node.queryModel == null
+                && node.type != ExpressionNode.LITERAL
+                && (isAndKeyword(node.token) || (isOrCollapsed && isOrKeyword(node.token)))) {
             if (node.lhs == null || node.lhs.intrinsicValue == IntrinsicModel.TRUE) {
                 return node.rhs;
             }
@@ -2978,30 +3138,6 @@ public final class WhereClauseParser implements Mutable {
             }
         }
         return node;
-    }
-
-    private ExpressionNode collapseWithin0(ExpressionNode node) {
-        if (node == null || (isWithinKeyword(node.token))) {
-            return null;
-        }
-        if (node.queryModel == null && node.token != null && (isAndKeyword(node.token) || isOrKeyword(node.token))) {
-            if (node.lhs == null || (isWithinKeyword(node.lhs.token))) {
-                return node.rhs;
-            }
-            if (node.rhs == null || (isWithinKeyword(node.rhs.token))) {
-                return node.lhs;
-            }
-        }
-        return node;
-    }
-
-    private ExpressionNode collapseWithinNodes(ExpressionNode node) {
-        if (node == null || (isWithinKeyword(node.token))) {
-            return null;
-        }
-        node.lhs = collapseWithinNodes(collapseWithin0(node.lhs));
-        node.rhs = collapseWithinNodes(collapseWithin0(node.rhs));
-        return collapseWithin0(node);
     }
 
     /**
@@ -3177,7 +3313,7 @@ public final class WhereClauseParser implements Mutable {
                     }
                 } else if (isFunc(inArg)) {
                     // Function like now() - parse and handle as runtime timestamp
-                    if (cannotAccumulateTimestampFunction(model, inArg, leftFirst, functionParser, metadata, executionContext)) {
+                    if (cannotAccumulateTimestampFunction(timestampDriver, model, inArg, leftFirst, functionParser, metadata, executionContext)) {
                         return false;
                     }
                 } else {
@@ -3195,7 +3331,7 @@ public final class WhereClauseParser implements Mutable {
                     ExpressionNode inListItem = node.args.getQuick(i);
                     boolean isFirst = leftFirst && i == 0;
                     if (isFunc(inListItem)) {
-                        if (cannotAccumulateTimestampFunction(model, inListItem, isFirst, functionParser, metadata, executionContext)) {
+                        if (cannotAccumulateTimestampFunction(timestampDriver, model, inListItem, isFirst, functionParser, metadata, executionContext)) {
                             return false;
                         }
                     } else {
@@ -3226,7 +3362,7 @@ public final class WhereClauseParser implements Mutable {
             // the empty-set identity under UNION (see RuntimeIntervalModel): it contributes nothing
             // instead of collapsing the whole disjunction, so the other disjuncts' rows survive.
             if (isFunc(valueNode)) {
-                if (cannotAccumulateTimestampFunction(model, valueNode, leftFirst, functionParser, metadata, executionContext)) {
+                if (cannotAccumulateTimestampFunction(timestampDriver, model, valueNode, leftFirst, functionParser, metadata, executionContext)) {
                     return false;
                 }
             } else if (valueNode.type == ExpressionNode.QUERY) {
@@ -3632,16 +3768,24 @@ public final class WhereClauseParser implements Mutable {
         return ts;
     }
 
+    private Function parseTimestampBoundFunction(
+            FunctionParser functionParser,
+            ExpressionNode boundNode,
+            RecordMetadata metadata,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        return isScanFilterCopy
+                ? functionParser.parseFunctionTrackNonThrowing(boundNode, metadata, executionContext)
+                : functionParser.parseFunction(boundNode, metadata, executionContext);
+    }
+
     /**
      * Compiles a scalar sub-query bound without consuming its query model. The compile is
      * speculative: every path that declines pruning keeps the predicate as a residual row filter,
      * which re-compiles this very node (and re-compiles it once more per worker for a parallel
-     * filter). {@link SqlCodeGenerator#generate} extracts a model's WHERE clause into intrinsics and
-     * leaves the model holding only the residual remainder, so without this save/restore the second
-     * generation would silently produce an unfiltered sub-query and the outer query would compare
-     * against the wrong bound. This mirrors what {@code generateFilter0()} already does for filters
-     * it compiles more than once, except that the clauses are held here instead of in the model's
-     * single backup slot, which the nested generation overwrites.
+     * filter). {@link SqlCodeGenerator#generate} consumes a model's WHERE, LATEST ON, and LIMIT
+     * markers, so without this snapshot/restore the second generation would silently drop the
+     * sub-query's filters, LATEST ON, or LIMIT and compare against the wrong bound.
      */
     private Function parseScalarSubQueryBound(
             ExpressionNode boundNode,
@@ -3649,16 +3793,14 @@ public final class WhereClauseParser implements Mutable {
             RecordMetadata metadata,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        // Locals rather than scratch fields: compiling the sub-query re-enters extract() on this
-        // parser, and a nested bound would clobber shared scratch mid-call.
-        final ObjList<IQueryModel> savedModels = new ObjList<>();
-        final ObjList<ExpressionNode> savedWhereClauses = new ObjList<>();
-        saveSubQueryWhereClauses(boundNode.queryModel, savedModels, savedWhereClauses);
+        // Local snapshot rather than scratch fields: compiling the sub-query re-enters extract() on
+        // this parser, and a nested bound would clobber shared scratch mid-call.
+        final QueryModelGenerationState.Snapshot snapshot = QueryModelGenerationState.Snapshot.captureModel(boundNode.queryModel);
         try {
             return functionParser.parseFunction(boundNode, metadata, executionContext);
         } finally {
-            for (int i = 0, n = savedModels.size(); i < n; i++) {
-                savedModels.getQuick(i).setWhereClause(savedWhereClauses.getQuick(i));
+            if (snapshot != null) {
+                snapshot.restore(exprNodePool);
             }
         }
     }
@@ -3811,7 +3953,7 @@ public final class WhereClauseParser implements Mutable {
         // The stride is invariant across the subtree, so format it once here rather than once
         // per wrapped literal down in the recursion.
         wrapTimestampLiterals(expressionNodePool, predicate, unitToken, Integer.toString(stride), timestamp);
-        node.copyFrom(predicate);
+        copyFromPreservingScanFilterCopy(node, predicate);
     }
 
     /**
@@ -3840,9 +3982,96 @@ public final class WhereClauseParser implements Mutable {
      * second pass finds no {@code and_offset} node.
      */
     public static void rebuildStrandedAndOffsets(ObjectPool<ExpressionNode> pool, ExpressionNode node, @Nullable CharSequence designatedTimestamp) {
+        rebuildStrandedAndOffsets0(pool, node, designatedTimestamp, 0);
+    }
+
+    private static void rebuildStrandedAndOffsets0(
+            ObjectPool<ExpressionNode> pool,
+            ExpressionNode node,
+            @Nullable CharSequence designatedTimestamp,
+            int depth
+    ) {
         if (node == null) {
             return;
         }
+        if (depth >= REBUILD_AND_OFFSET_ITERATIVE_DEPTH) {
+            rebuildStrandedAndOffsetsIterative(pool, node, designatedTimestamp);
+            return;
+        }
+        if (tryRebuildAndOffsetNode(pool, node, designatedTimestamp)) {
+            return;
+        }
+        rebuildStrandedAndOffsets0(pool, node.lhs, designatedTimestamp, depth + 1);
+        rebuildStrandedAndOffsets0(pool, node.rhs, designatedTimestamp, depth + 1);
+        for (int i = 0, n = node.args.size(); i < n; i++) {
+            rebuildStrandedAndOffsets0(pool, node.args.getQuick(i), designatedTimestamp, depth + 1);
+        }
+    }
+
+    private static void rebuildStrandedAndOffsetsIterative(
+            ObjectPool<ExpressionNode> pool,
+            ExpressionNode root,
+            @Nullable CharSequence designatedTimestamp
+    ) {
+        ObjList<ExpressionNode> work = null;
+        ExpressionNode cur = root;
+        while (cur != null) {
+            if (!tryRebuildAndOffsetNode(pool, cur, designatedTimestamp)) {
+                ExpressionNode next = null;
+                final ObjList<ExpressionNode> args = cur.args;
+                for (int i = args.size() - 1; i >= 0; i--) {
+                    final ExpressionNode arg = args.getQuick(i);
+                    if (arg != null && (arg.lhs != null || arg.rhs != null || arg.args.size() > 0)) {
+                        if (next != null) {
+                            if (work == null) {
+                                work = new ObjList<>();
+                            }
+                            work.add(next);
+                        }
+                        next = arg;
+                    }
+                }
+                final ExpressionNode rhs = cur.rhs;
+                if (rhs != null && (rhs.lhs != null || rhs.rhs != null || rhs.args.size() > 0)) {
+                    if (next != null) {
+                        if (work == null) {
+                            work = new ObjList<>();
+                        }
+                        work.add(next);
+                    }
+                    next = rhs;
+                }
+                final ExpressionNode lhs = cur.lhs;
+                if (lhs != null && (lhs.lhs != null || lhs.rhs != null || lhs.args.size() > 0)) {
+                    if (next != null) {
+                        if (work == null) {
+                            work = new ObjList<>();
+                        }
+                        work.add(next);
+                    }
+                    next = lhs;
+                }
+                if (next != null) {
+                    cur = next;
+                    continue;
+                }
+            }
+            if (work != null && work.size() > 0) {
+                final int last = work.size() - 1;
+                cur = work.getQuick(last);
+                work.setQuick(last, null);
+                work.setPos(last);
+            } else {
+                cur = null;
+            }
+        }
+    }
+
+    private static boolean tryRebuildAndOffsetNode(
+            ObjectPool<ExpressionNode> pool,
+            ExpressionNode node,
+            @Nullable CharSequence designatedTimestamp
+    ) {
         if (node.type == ExpressionNode.FUNCTION
                 && Chars.equalsIgnoreCase(node.token, "and_offset")
                 && node.args.size() == 3) {
@@ -3870,18 +4099,14 @@ public final class WhereClauseParser implements Mutable {
                     rebuildStrandedAndOffsets(pool, predicate, designatedTimestamp);
                     resetIntrinsicMarks(predicate);
                     wrapTimestampLiterals(pool, predicate, unitNode.token, Integer.toString(stride), column);
-                    node.copyFrom(predicate);
-                    return;
+                    copyFromPreservingScanFilterCopy(node, predicate);
+                    return true;
                 } catch (NumericException ignore) {
                     // Not a well-formed wrapper; leave it for the function compiler to reject.
                 }
             }
         }
-        rebuildStrandedAndOffsets(pool, node.lhs, designatedTimestamp);
-        rebuildStrandedAndOffsets(pool, node.rhs, designatedTimestamp);
-        for (int i = 0, n = node.args.size(); i < n; i++) {
-            rebuildStrandedAndOffsets(pool, node.args.getQuick(i), designatedTimestamp);
-        }
+        return false;
     }
 
     /**
@@ -3913,6 +4138,18 @@ public final class WhereClauseParser implements Mutable {
         return false;
     }
 
+    private void clearNodeSearchStack() {
+        nodeSearchStack.clear();
+        if (nodeSearchStack.getCapacity() > NODE_SEARCH_STACK_SHRINK_THRESHOLD) {
+            nodeSearchStack.resetCapacity();
+        }
+        if (nodeSearchState.capacity() > NODE_SEARCH_STACK_SHRINK_THRESHOLD) {
+            nodeSearchState.restoreInitialCapacity();
+        } else {
+            nodeSearchState.clear();
+        }
+    }
+
     private boolean referencesTimestamp(ExpressionNode node) {
         if (node == null || timestamp == null) {
             return false;
@@ -3920,15 +4157,69 @@ public final class WhereClauseParser implements Mutable {
         if (node.type == ExpressionNode.LITERAL) {
             return isTimestamp(node);
         }
-        if (referencesTimestamp(node.lhs) || referencesTimestamp(node.rhs)) {
-            return true;
-        }
-        for (int i = 0, n = node.args.size(); i < n; i++) {
-            if (referencesTimestamp(node.args.getQuick(i))) {
-                return true;
+        ExpressionNode cur = node;
+        try {
+            while (cur != null) {
+                if (cur.type == ExpressionNode.LITERAL) {
+                    if (isTimestamp(cur)) {
+                        return true;
+                    }
+                    cur = nodeSearchStack.pop();
+                    continue;
+                }
+                ExpressionNode next = null;
+                final ObjList<ExpressionNode> args = cur.args;
+                final int argCount = args.size();
+                if (argCount > 0) {
+                    for (int i = argCount - 1; i >= 0; i--) {
+                        final ExpressionNode arg = args.getQuick(i);
+                        if (arg == null) {
+                            continue;
+                        }
+                        if (arg.type == ExpressionNode.LITERAL) {
+                            if (isTimestamp(arg)) {
+                                return true;
+                            }
+                        } else if (arg.lhs != null || arg.rhs != null || arg.args.size() > 0) {
+                            if (next != null) {
+                                nodeSearchStack.push(next);
+                            }
+                            next = arg;
+                        }
+                    }
+                }
+                final ExpressionNode rhs = cur.rhs;
+                if (rhs != null) {
+                    if (rhs.type == ExpressionNode.LITERAL) {
+                        if (isTimestamp(rhs)) {
+                            return true;
+                        }
+                    } else if (rhs.lhs != null || rhs.rhs != null || rhs.args.size() > 0) {
+                        if (next != null) {
+                            nodeSearchStack.push(next);
+                        }
+                        next = rhs;
+                    }
+                }
+                final ExpressionNode lhs = cur.lhs;
+                if (lhs != null) {
+                    if (lhs.type == ExpressionNode.LITERAL) {
+                        if (isTimestamp(lhs)) {
+                            return true;
+                        }
+                    } else if (lhs.lhs != null || lhs.rhs != null || lhs.args.size() > 0) {
+                        if (next != null) {
+                            nodeSearchStack.push(next);
+                        }
+                        next = lhs;
+                    }
+                }
+                cur = next != null ? next : nodeSearchStack.pop();
             }
+            return false;
+        } finally {
+            clearNodeSearchStack();
         }
-        return false;
     }
 
     private boolean removeAndIntrinsics(
@@ -3943,57 +4234,67 @@ public final class WhereClauseParser implements Mutable {
             boolean isKeyColumnSuppressed,
             TableReader reader
     ) throws SqlException {
-        if (node.token == null) {
-            // tokenless node, e.g. a sub-query used directly as a boolean predicate;
-            // not an intrinsic, keep it as a regular filter
+        if (node.token == null || node.type == ExpressionNode.LITERAL) {
+            // tokenless node, e.g. a sub-query used directly as a boolean predicate, or a BOOLEAN column,
+            // whose name may spell an operator, such as "between" or "in"; not an intrinsic, keep it as a
+            // regular filter
             return false;
         }
-        return switch (intrinsicOps.get(node.token)) {
-            case INTRINSIC_OP_IN ->
-                    analyzeIn(timestampDriver, translator, model, node, m, functionParser, executionContext, isKeyColumnSuppressed, reader);
-            case INTRINSIC_OP_GREATER_EQ ->
-                    analyzeGreater(timestampDriver, model, node, true, functionParser, metadata, executionContext);
-            case INTRINSIC_OP_GREATER ->
-                    analyzeGreater(timestampDriver, model, node, false, functionParser, metadata, executionContext);
-            case INTRINSIC_OP_LESS_EQ ->
-                    analyzeLess(timestampDriver, model, node, true, functionParser, metadata, executionContext);
-            case INTRINSIC_OP_LESS ->
-                    analyzeLess(timestampDriver, model, node, false, functionParser, metadata, executionContext);
-            case INTRINSIC_OP_EQUAL ->
-                    analyzeEquals(timestampDriver, translator, model, node, m, functionParser, executionContext, isKeyColumnSuppressed, reader);
-            case INTRINSIC_OP_NOT_EQ ->
-                    analyzeNotEquals(timestampDriver, translator, model, node, m, functionParser, executionContext, isKeyColumnSuppressed, reader);
-            case INTRINSIC_OP_NOT -> node.rhs != null && node.rhs.token != null && ((
-                    isInKeyword(node.rhs.token) && analyzeNotIn(
-                            timestampDriver,
-                            translator,
-                            model,
-                            node,
-                            m,
-                            functionParser,
-                            metadata,
-                            executionContext,
-                            isKeyColumnSuppressed,
-                            reader
-                    ))
-                    || (
-                    isBetweenKeyword(node.rhs.token) && analyzeNotBetween(
-                            timestampDriver,
-                            translator,
-                            model,
-                            node,
-                            m,
-                            functionParser,
-                            metadata,
-                            executionContext
-                    )
-            ));
-            case INTRINSIC_OP_BETWEEN ->
-                    analyzeBetween(timestampDriver, translator, model, node, m, functionParser, metadata, executionContext);
-            case INTRINSIC_OP_AND_OFFSET ->
-                    analyzeAndOffset(timestampDriver, translator, model, node, m, functionParser, metadata, executionContext, isKeyColumnSuppressed, reader);
-            default -> false;
-        };
+        final boolean prevIsScanFilterCopy = isScanFilterCopy;
+        if (node.scanFilterCopyKind != ExpressionNode.SCAN_FILTER_COPY_NONE) {
+            isScanFilterCopy = true;
+        }
+        try {
+            return switch (intrinsicOps.get(node.token)) {
+                case INTRINSIC_OP_IN ->
+                        analyzeIn(timestampDriver, translator, model, node, m, functionParser, executionContext, isKeyColumnSuppressed, reader);
+                case INTRINSIC_OP_GREATER_EQ ->
+                        analyzeGreater(timestampDriver, model, node, true, functionParser, metadata, executionContext);
+                case INTRINSIC_OP_GREATER ->
+                        analyzeGreater(timestampDriver, model, node, false, functionParser, metadata, executionContext);
+                case INTRINSIC_OP_LESS_EQ ->
+                        analyzeLess(timestampDriver, model, node, true, functionParser, metadata, executionContext);
+                case INTRINSIC_OP_LESS ->
+                        analyzeLess(timestampDriver, model, node, false, functionParser, metadata, executionContext);
+                case INTRINSIC_OP_EQUAL ->
+                        analyzeEquals(timestampDriver, translator, model, node, m, functionParser, executionContext, isKeyColumnSuppressed, reader);
+                case INTRINSIC_OP_NOT_EQ ->
+                        analyzeNotEquals(timestampDriver, translator, model, node, m, functionParser, executionContext, isKeyColumnSuppressed, reader);
+                case INTRINSIC_OP_NOT ->
+                        node.rhs != null && node.rhs.token != null && node.rhs.type != ExpressionNode.LITERAL && ((
+                                isInKeyword(node.rhs.token) && analyzeNotIn(
+                                        timestampDriver,
+                                        translator,
+                                        model,
+                                        node,
+                                        m,
+                                        functionParser,
+                                        metadata,
+                                        executionContext,
+                                        isKeyColumnSuppressed,
+                                        reader
+                                ))
+                                || (
+                                isBetweenKeyword(node.rhs.token) && analyzeNotBetween(
+                                        timestampDriver,
+                                        translator,
+                                        model,
+                                        node,
+                                        m,
+                                        functionParser,
+                                        metadata,
+                                        executionContext
+                                )
+                        ));
+                case INTRINSIC_OP_BETWEEN ->
+                        analyzeBetween(timestampDriver, translator, model, node, m, functionParser, metadata, executionContext);
+                case INTRINSIC_OP_AND_OFFSET ->
+                        analyzeAndOffset(timestampDriver, translator, model, node, m, functionParser, metadata, executionContext, isKeyColumnSuppressed, reader);
+                default -> false;
+            };
+        } finally {
+            isScanFilterCopy = prevIsScanFilterCopy;
+        }
     }
 
     private void removeNodes(ExpressionNode b, ObjList<ExpressionNode> nodes) {
@@ -4019,7 +4320,7 @@ public final class WhereClauseParser implements Mutable {
             SqlExecutionContext executionContext,
             LongList prefixes) throws SqlException {
 
-        if (isWithinKeyword(node.token)) {
+        if (node.type != ExpressionNode.LITERAL && isWithinKeyword(node.token)) {
 
             if (prefixes.size() > 0) {
                 throw SqlException.$(node.position, "Multiple 'within' expressions not supported");
@@ -4064,6 +4365,7 @@ public final class WhereClauseParser implements Mutable {
                     processArgument(inArg, metadata, functionParser, executionContext, hashColumnType, prefixes);
                 }
             }
+            node.intrinsicValue = IntrinsicModel.TRUE;
             return true;
         } else {
             return false;
@@ -4161,7 +4463,7 @@ public final class WhereClauseParser implements Mutable {
             // scalar subquery bound, e.g. dateadd('h',1,ts) >= (select ...). Only a
             // single-timestamp-column cursor qualifies; it is evaluated at scan open,
             // exactly like a runtime-constant (bind variable) bound.
-            if (!isTimestamp) {
+            if (!isTimestamp || isScanFilterCopy) {
                 return BOUND_FAIL;
             }
             // Stop speculating once the bound nesting gets pathological: the compile below is
@@ -4190,7 +4492,7 @@ public final class WhereClauseParser implements Mutable {
             if (referencesTimestamp(boundNode)) {
                 return BOUND_FAIL;
             }
-            final Function bound = functionParser.parseFunction(boundNode, metadata, executionContext);
+            final Function bound = parseTimestampBoundFunction(functionParser, boundNode, metadata, executionContext);
             boolean isRetained = false;
             try {
                 if (isTimestamp) {
@@ -4214,7 +4516,11 @@ public final class WhereClauseParser implements Mutable {
                     resolvedBoundConst = b + adj;
                     return BOUND_CONST;
                 }
-                if (bound.isRuntimeConstant()) {
+                if (bound.isRuntimeConstant()
+                        && (!isScanFilterCopy
+                        || (isTimestamp
+                        ? isNonThrowingMonotonicTimestampBound(outDriver, bound, functionParser.isLastFunctionNonThrowing())
+                        : functionParser.isLastFunctionNonThrowing()))) {
                     resolvedBoundFunc = bound;
                     isRetained = true;
                     return BOUND_FUNC;
@@ -4229,63 +4535,6 @@ public final class WhereClauseParser implements Mutable {
         return BOUND_FAIL;
     }
 
-    /**
-     * Deep-clones the WHERE clause of {@code model} and of every model reachable from it into the
-     * caller's lists, walking the same nested/union/join/update chain as
-     * {@link IQueryModel#backupWhereClause(ObjectPool, IQueryModel)} and, on top of that, the models
-     * a WHERE clause carries in its own scalar sub-query nodes - generating the bound consumes those
-     * too.
-     */
-    private void saveSubQueryWhereClauses(
-            IQueryModel model,
-            ObjList<IQueryModel> savedModels,
-            ObjList<ExpressionNode> savedWhereClauses
-    ) {
-        IQueryModel current = model;
-        while (current != null && current.isOptimisable()) {
-            if (current.getUnionModel() != null) {
-                saveSubQueryWhereClauses(current.getUnionModel(), savedModels, savedWhereClauses);
-            }
-            if (current.getUpdateTableModel() != null) {
-                saveSubQueryWhereClauses(current.getUpdateTableModel(), savedModels, savedWhereClauses);
-            }
-            for (int i = 1, n = current.getJoinModels().size(); i < n; i++) {
-                final IQueryModel m = current.getJoinModels().get(i);
-                if (m != null && current != m) {
-                    saveSubQueryWhereClauses(m, savedModels, savedWhereClauses);
-                }
-            }
-            final ExpressionNode whereClause = current.getWhereClause();
-            savedModels.add(current);
-            savedWhereClauses.add(ExpressionNode.deepClone(exprNodePool, whereClause));
-            saveWhereClauseSubQueryModels(whereClause, savedModels, savedWhereClauses);
-            current = current.getNestedModel();
-        }
-    }
-
-    /**
-     * Descends an expression tree and saves the WHERE clauses of every scalar sub-query model it
-     * carries. Unlike {@code SqlCodeGenerator.processNodeQueryModels()} this also walks {@code args},
-     * so a sub-query in a three-or-more argument call (e.g. {@code between}) is covered too.
-     */
-    private void saveWhereClauseSubQueryModels(
-            ExpressionNode node,
-            ObjList<IQueryModel> savedModels,
-            ObjList<ExpressionNode> savedWhereClauses
-    ) {
-        if (node == null) {
-            return;
-        }
-        if (node.queryModel != null) {
-            saveSubQueryWhereClauses(node.queryModel, savedModels, savedWhereClauses);
-        }
-        for (int i = 0, n = node.args.size(); i < n; i++) {
-            saveWhereClauseSubQueryModels(node.args.getQuick(i), savedModels, savedWhereClauses);
-        }
-        saveWhereClauseSubQueryModels(node.lhs, savedModels, savedWhereClauses);
-        saveWhereClauseSubQueryModels(node.rhs, savedModels, savedWhereClauses);
-    }
-
     private boolean translateBetweenToTimestampModel(
             TimestampDriver timestampDriver,
             IntrinsicModel model,
@@ -4297,7 +4546,7 @@ public final class WhereClauseParser implements Mutable {
         if (node.type == ExpressionNode.CONSTANT) {
             model.setBetweenBoundary(parseTokenAsTimestamp(timestampDriver, node));
             return true;
-        } else if (node.type == ExpressionNode.QUERY) {
+        } else if (!isScanFilterCopy && node.type == ExpressionNode.QUERY) {
             // scalar subquery bound, e.g. ts BETWEEN (select ...) AND (select ...). Only a
             // single-timestamp-column cursor qualifies; it is evaluated at scan open, exactly
             // like a runtime-constant (bind variable) bound.
@@ -4346,7 +4595,7 @@ public final class WhereClauseParser implements Mutable {
             }
             return false;
         } else if (isFunc(node)) {
-            final Function func = functionParser.parseFunction(node, metadata, executionContext);
+            final Function func = parseTimestampBoundFunction(functionParser, node, metadata, executionContext);
             boolean isRetained = false;
             Throwable failure = null;
             try {
@@ -4355,7 +4604,8 @@ public final class WhereClauseParser implements Mutable {
                     final long timestamp = getTimestampFromConstFunction(timestampDriver, func, node.position, false);
                     model.setBetweenBoundary(timestamp);
                     return true;
-                } else if (func.isRuntimeConstant()) {
+                } else if (func.isRuntimeConstant()
+                        && (!isScanFilterCopy || isNonThrowingRuntimeTimestampBound(timestampDriver, func, functionParser.isLastFunctionNonThrowing()))) {
                     try {
                         model.setBetweenBoundary(func, node.position);
                         isRetained = true;
@@ -4424,12 +4674,20 @@ public final class WhereClauseParser implements Mutable {
         // the next statement, so the half-stamped model is never reused.
         orIntrinsicNodes.clear();
         final int savedIntrinsicValue = model.intrinsicValue;
-        if (extractOrTimestampIntervals(timestampDriver, model, node, true, functionParser, metadata, executionContext)) {
-            orIntrinsicNodes.clear();
-            // The first branch seeds the union with an intersection, which marks the model FALSE
-            // when that branch selects nothing. The union of all the branches decides instead.
-            model.intrinsicValue = model.isIntervalSetEmpty() ? IntrinsicModel.FALSE : savedIntrinsicValue;
-            return true;
+        final boolean prevIsScanFilterCopy = isScanFilterCopy;
+        if (node.scanFilterCopyKind != ExpressionNode.SCAN_FILTER_COPY_NONE) {
+            isScanFilterCopy = true;
+        }
+        try {
+            if (extractOrTimestampIntervals(timestampDriver, model, node, true, functionParser, metadata, executionContext)) {
+                orIntrinsicNodes.clear();
+                // The first branch seeds the union with an intersection, which marks the model FALSE
+                // when that branch selects nothing. The union of all the branches decides instead.
+                model.intrinsicValue = model.isIntervalSetEmpty() ? IntrinsicModel.FALSE : savedIntrinsicValue;
+                return true;
+            }
+        } finally {
+            isScanFilterCopy = prevIsScanFilterCopy;
         }
         revertNodes(orIntrinsicNodes);
         model.clearIntervalFilters();
@@ -4548,14 +4806,14 @@ public final class WhereClauseParser implements Mutable {
         // see: http://en.wikipedia.org/wiki/Tree_traversal
 
         if (removeWithin(translator, node, metadata, functionParser, executionContext, prefixes)) {
-            return collapseWithinNodes(node);
+            return null;
         }
 
         ExpressionNode root = node;
         stack.clear();
         while (!stack.isEmpty() || node != null) {
             if (node != null) {
-                if (node.token != null && (isAndKeyword(node.token) || isOrKeyword(node.token))) {
+                if (node.type != ExpressionNode.LITERAL && node.token != null && (isAndKeyword(node.token) || isOrKeyword(node.token))) {
                     if (!removeWithin(translator, node.rhs, metadata, functionParser, executionContext, prefixes)) {
                         stack.push(node.rhs);
                     }
@@ -4568,12 +4826,14 @@ public final class WhereClauseParser implements Mutable {
             }
         }
 
-        return collapseWithinNodes(root);
+        return prefixes.size() == 0 ? root : collapseIntrinsicNodes(root, true);
     }
 
     private static final class SavedState {
         private final ObjList<ExpressionNode> keyExclNodes = new ObjList<>();
         private final ObjList<ExpressionNode> keyNodes = new ObjList<>();
+        private final ObjStack<ExpressionNode> nodeSearchStack = new ObjStack<>();
+        private final IntList nodeSearchState = new IntList();
         private final ObjList<ExpressionNode> orIntrinsicNodes = new ObjList<>();
         private final ArrayDeque<ExpressionNode> stack = new ArrayDeque<>();
         private final LongList tempInIntervals = new LongList();
@@ -4597,6 +4857,7 @@ public final class WhereClauseParser implements Mutable {
         private long andOffsetInputFloor;
         private boolean isConstFunction;
         private boolean isInsideAndOffset;
+        private boolean isScanFilterCopy;
         private boolean noIndex;
         private CharSequence preferredKeyColumn;
         private long resolvedBoundConst;
