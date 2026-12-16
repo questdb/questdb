@@ -1194,10 +1194,13 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             7\t4
                             """);
 
-            // SPLICE JOIN NULL-extends its master, so it joins where the query writes it, and reads its master by row id.
-            assertQuery("SELECT a.x ax, b.u bu, d.v dv FROM a LEFT JOIN b ON a.x > b.u SPLICE JOIN d WHERE a.w = b.k ORDER BY 1, 2, 3")
-                    .noLeakCheck()
-                    .failsWith("left side of splice join doesn't support random access");
+            // SPLICE JOIN NULL-extends its master, so it joins where the query writes it, and reads a copy of its master
+            // by row id.
+            execute("CREATE TABLE splice_prefix AS (SELECT a.x, a.w, a.ts, b.u, b.k FROM a LEFT JOIN b ON a.x > b.u) TIMESTAMP(ts)");
+            assertSqlCursors(
+                    "SELECT p.x ax, p.u bu, d.v dv FROM splice_prefix p SPLICE JOIN d WHERE p.w = p.k ORDER BY 1, 2, 3",
+                    "SELECT a.x ax, b.u bu, d.v dv FROM a LEFT JOIN b ON a.x > b.u SPLICE JOIN d WHERE a.w = b.k ORDER BY 1, 2, 3"
+            );
             assertQuery("SELECT a.x ax, b.u bu, d.v dv FROM a SPLICE JOIN d LEFT JOIN b ON a.x > b.u WHERE a.w = b.k ORDER BY 1, 2, 3")
                     .noLeakCheck()
                     .withPlanContaining("Hash Left Outer Join Light", "impliedKey: true", "Splice Join")
@@ -1356,14 +1359,16 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                             1
                             """);
 
-            assertQuery("""
-                    SELECT count(*) FROM t t0
-                    LEFT JOIN t t1 ON t0.a < t1.a
-                    SPLICE JOIN t t2 ON t0.k = t2.k
-                    WHERE t0.k = t1.k
-                    """)
-                    .noLeakCheck()
-                    .failsWith("left side of splice join doesn't support random access");
+            execute("CREATE TABLE splice_prefix AS (SELECT t0.k, t0.ts, t1.k k1 FROM t t0 LEFT JOIN t t1 ON t0.a < t1.a) TIMESTAMP(ts)");
+            assertSqlCursors(
+                    "SELECT count(*) FROM splice_prefix p SPLICE JOIN t t2 ON p.k = t2.k WHERE p.k = p.k1",
+                    """
+                            SELECT count(*) FROM t t0
+                            LEFT JOIN t t1 ON t0.a < t1.a
+                            SPLICE JOIN t t2 ON t0.k = t2.k
+                            WHERE t0.k = t1.k
+                            """
+            );
             assertQuery("""
                     SELECT count(*) FROM t t0
                     SPLICE JOIN t t2 ON t0.k = t2.k

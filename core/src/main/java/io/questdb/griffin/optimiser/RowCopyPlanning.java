@@ -280,14 +280,33 @@ final class RowCopyPlanning {
 
     /**
      * Has the join read copies of the inputs whose reads the step at ordered position {@code index} decides once its
-     * algorithm is set, see {@link #copyInput}: its slave, and, for the first step, the master as well, which a SPLICE
-     * or markout first step reads by row id.
+     * algorithm is set, see {@link #copyInput}: its slave, and its master, which a SPLICE or markout first step and a
+     * later SPLICE step read by row id. The first step reads a copy of the first input, a later step one of the join of
+     * the inputs before it, see {@link #copyMaster}.
      */
     void copyStepInputs(JoinPlan join, int index) {
         if (index == 1) {
             copyInput(join, 0);
+        } else {
+            copyMaster(join, index);
         }
         copyInput(join, index);
+    }
+
+    /**
+     * Has the SPLICE step at ordered position {@code index}, after the second input, read a strict copy of its master,
+     * the join of the inputs before it, see {@link JoinInput#getMasterCopy()}, when a copy carries every column of it,
+     * see {@link PlanToFactoryRules#masterCopyRejectedColumn}: the step reads its master back by row id, which no join
+     * gives, see {@link PhysicalProperties#masterSupportsRandomAccess}. The copy keeps the order and the designated
+     * timestamp of the join, which the step relies on, and fails the query past the join budget or the query memory
+     * limit. Full-fat mode rejects the SPLICE step, so the step takes no copy there. Every other step that reads its
+     * master by row id runs only over a master with random access, see {@link JoinOperatorPlanning#isMasterRandomAccessible}.
+     */
+    private void copyMaster(JoinPlan join, int index) {
+        final JoinInput step = join.getOrderedInputs().getQuick(index);
+        final boolean isCopied = step.getAlgorithm() == JoinInput.Algorithm.SPLICE && !context.isFullFatJoins()
+                && PlanToFactoryRules.masterCopyRejectedColumn(join, index) < 0;
+        step.setMasterCopy(isCopied ? RowCopy.JOIN_RANDOM_ACCESS : null);
     }
 
     /**

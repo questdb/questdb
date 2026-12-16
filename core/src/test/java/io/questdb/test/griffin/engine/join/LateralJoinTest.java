@@ -10987,14 +10987,14 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
-    // The SPLICE join follows the INNER join whose ON clause reads the outer row alone. A SPLICE join
-    // needs a master with random access, which no join provides, so the body fails with o.x as a
-    // constant, and so does the LATERAL query.
+    // The SPLICE join follows the INNER join whose ON clause reads the outer row alone. The body runs
+    // with o.x as a constant, the SPLICE join reading a copy of the INNER join, while the LATERAL
+    // query fails.
     @Test
     public void testLateralOuterOnlyConditionBeforeSpliceJoin() throws Exception {
         assertMemoryLeak(() -> {
             createSpliceTables();
-            assertSpliceAfterJoinFails("a JOIN c ON c.sid = a.id + 11 AND {X} > 1 SPLICE JOIN b WHERE a.x = {X}");
+            assertSpliceAfterJoinRejectedInLateral("a JOIN c ON c.sid = a.id + 11 AND {X} > 1 SPLICE JOIN b WHERE a.x = {X}");
         });
     }
 
@@ -11725,14 +11725,14 @@ public class LateralJoinTest extends AbstractCairoTest {
     }
 
     // c's ON clause reads o.x, and WHERE keys o.x on b, which a SPLICE or ASOF join joins after c. The
-    // ASOF query matches its body run once per outer row; the SPLICE queries fail, as their bodies do.
+    // ASOF query matches its body run once per outer row; the SPLICE queries fail, while their bodies run.
     @Test
     public void testLateralOuterConditionBeforeSpliceJoinKeyOnSlave() throws Exception {
         assertMemoryLeak(() -> {
             createSpliceTables();
-            assertSpliceAfterJoinFails("a JOIN c ON c.sid = a.id + 11 AND {X} > 1 SPLICE JOIN b WHERE b.k = {X}");
-            assertSpliceAfterJoinFails("a JOIN c ON c.sid = a.id + 11 + {X} SPLICE JOIN b WHERE b.k = {X}");
-            assertSpliceAfterJoinFails("a JOIN c ON c.sid = a.id + 0 AND {X} > 1 SPLICE JOIN b JOIN c d ON d.id = b.id + 80 WHERE d.sid = {X}");
+            assertSpliceAfterJoinRejectedInLateral("a JOIN c ON c.sid = a.id + 11 AND {X} > 1 SPLICE JOIN b WHERE b.k = {X}");
+            assertSpliceAfterJoinRejectedInLateral("a JOIN c ON c.sid = a.id + 11 + {X} SPLICE JOIN b WHERE b.k = {X}");
+            assertSpliceAfterJoinRejectedInLateral("a JOIN c ON c.sid = a.id + 0 AND {X} > 1 SPLICE JOIN b JOIN c d ON d.id = b.id + 80 WHERE d.sid = {X}");
 
             createSpliceKeyRows();
             assertLateralMatchesPerOuterRow("a JOIN c ON c.sid = a.id + 0 AND {X} > 1 ASOF JOIN b WHERE b.k = {X}");
@@ -11742,10 +11742,10 @@ public class LateralJoinTest extends AbstractCairoTest {
     // A RIGHT join after the SPLICE join: c's ON clause reads o.x, and WHERE keys o.x on e, which the
     // RIGHT join joins.
     @Test
-    public void testLateralOuterConditionBeforeSpliceThenRightJoinNoRandomAccess() throws Exception {
+    public void testLateralOuterConditionBeforeSpliceThenRightJoin() throws Exception {
         assertMemoryLeak(() -> {
             createSpliceTables();
-            assertSpliceAfterJoinFails("a JOIN c ON c.sid = a.id + 0 AND {X} > 1 SPLICE JOIN b RIGHT JOIN c e ON e.sid = b.k WHERE e.sid = {X}");
+            assertSpliceAfterJoinRejectedInLateral("a JOIN c ON c.sid = a.id + 0 AND {X} > 1 SPLICE JOIN b RIGHT JOIN c e ON e.sid = b.k WHERE e.sid = {X}");
         });
     }
 
@@ -30643,9 +30643,9 @@ public class LateralJoinTest extends AbstractCairoTest {
                 """);
     }
 
-    private void assertSpliceAfterJoinFails(String body) throws Exception {
+    private void assertSpliceAfterJoinRejectedInLateral(String body) throws Exception {
         final String perOuterRow = "SELECT a.id aid, b.id sid FROM " + body.replace("{X}", "3");
-        assertQuery(perOuterRow).noLeakCheck().fails(perOuterRow.indexOf("SPLICE"), "left side of splice join doesn't support random access");
+        assertQuery(perOuterRow).noLeakCheck().noRandomAccess().withPlanContaining("Splice Join", "Materialize").returns("aid\tsid\n");
         final String lateral = "SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM " + body.replace("{X}", "o.x") + ") l";
         assertQuery(lateral).noLeakCheck().fails(lateral.indexOf("SPLICE"), "outer column reference at or before a SPLICE join is not supported in a LATERAL sub-query");
     }

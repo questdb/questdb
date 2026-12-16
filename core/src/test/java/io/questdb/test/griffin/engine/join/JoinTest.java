@@ -18410,16 +18410,25 @@ public class JoinTest extends AbstractCairoTest {
                             9\tnull\tnull\t6\tnull\t20
                             9\tnull\tnull\t6\tnull\t30
                             """);
-            // a SPLICE JOIN after the LEFT JOIN needs a master with random access, which no join provides
-            assertQuery("""
-                    SELECT * FROM a
-                    LEFT JOIN b ON a.x > b.u
-                    JOIN c ON a.w = c.k AND b.k = c.k
-                    SPLICE JOIN d
-                    WHERE b.u > 2
-                    """)
-                    .noLeakCheck()
-                    .fails(75, "left side of splice join doesn't support random access");
+            // a SPLICE JOIN after the LEFT JOIN reads a copy of the joined rows, which it reads back by row id
+            execute("""
+                    CREATE TABLE splice_prefix AS (
+                        SELECT a.x, a.w, a.ts, b.x bx, b.k bk, b.u bu, c.k ck
+                        FROM a
+                        LEFT JOIN b ON a.x > b.u
+                        JOIN c ON a.w = c.k AND b.k = c.k
+                    ) TIMESTAMP(ts)
+                    """);
+            assertSqlCursors(
+                    "SELECT p.x, p.w, p.bx, p.bk, p.bu, p.ck, d.v FROM splice_prefix p SPLICE JOIN d WHERE p.bu > 2",
+                    """
+                            SELECT a.x, a.w, b.x bx, b.k bk, b.u bu, c.k ck, d.v FROM a
+                            LEFT JOIN b ON a.x > b.u
+                            JOIN c ON a.w = c.k AND b.k = c.k
+                            SPLICE JOIN d
+                            WHERE b.u > 2
+                            """
+            );
         });
     }
 

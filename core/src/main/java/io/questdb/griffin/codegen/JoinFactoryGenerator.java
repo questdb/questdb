@@ -1191,6 +1191,10 @@ final class JoinFactoryGenerator implements Mutable {
                 masterAlias = null;
                 continue;
             }
+            if (step.getMasterCopy() != null) {
+                // the step reads the rows of the join of the inputs before it back by row id
+                master = RowCopies.copy(configuration, asm, entityColumnFilter, master, step.getMasterCopy());
+            }
             final int slavePlacementLo = frame.placementMark();
             RecordCursorFactory slave;
             try {

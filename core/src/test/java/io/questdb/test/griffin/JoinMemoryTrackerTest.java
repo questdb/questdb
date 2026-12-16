@@ -908,6 +908,51 @@ public class JoinMemoryTrackerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSpliceJoinPrefixCopyBreachesQueryMemoryLimit() throws Exception {
+        // a SPLICE JOIN after a CROSS JOIN reads a copy of the joined rows, which the query memory limit bounds
+        assertMemoryLeak(() -> {
+            executeWithoutQueryMemoryLimit("CREATE TABLE m AS (SELECT x, (x * 1_000_000L)::timestamp ts FROM long_sequence(20_000)) TIMESTAMP(ts) PARTITION BY DAY");
+            executeWithoutQueryMemoryLimit("CREATE TABLE s AS (SELECT x, (x * 1_000_000L)::timestamp ts FROM long_sequence(10)) TIMESTAMP(ts) PARTITION BY DAY");
+            executeWithoutQueryMemoryLimit("CREATE TABLE t AS (SELECT x, (x * 1_000_000L)::timestamp ts FROM long_sequence(10)) TIMESTAMP(ts) PARTITION BY DAY");
+            final String sql = "SELECT * FROM m CROSS JOIN s SPLICE JOIN t";
+            assertQuery(sql).noLeakCheck().assertsPlanContaining("Splice Join", "Materialize", "Cross Join");
+            try (SqlCompiler compiler = engine.getSqlCompiler();
+                 RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                for (int i = 0; i < 2; i++) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        //noinspection StatementWithEmptyBody
+                        while (cursor.hasNext()) {
+                        }
+                        Assert.fail("expected per-query memory breach");
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isOutOfMemory());
+                        TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                        TestUtils.assertContains(e.getFlyweightMessage(), "memoryTag=" + MemoryTag.NATIVE_RECORD_CHAIN + ']');
+                    }
+                }
+            }
+            executeWithoutQueryMemoryLimit("CREATE TABLE p AS (SELECT m.x, m.ts, s.x sx, s.ts sts FROM m CROSS JOIN s WHERE m.x < 3) TIMESTAMP(ts)");
+            assertSqlCursors(
+                    "SELECT p.x, p.ts, p.sx, p.sts, t.x tx, t.ts tts FROM p SPLICE JOIN t",
+                    "SELECT m.x, m.ts, s.x sx, s.ts sts, t.x tx, t.ts tts FROM (m WHERE x < 3) m CROSS JOIN s SPLICE JOIN t"
+            );
+        });
+    }
+
+    @Test
+    public void testSpliceJoinPrefixCopyFailsPastJoinValueMaxPages() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 1024L);
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_MAX_PAGES, 1);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x, (x * 1_000_000L)::timestamp ts FROM long_sequence(100)) TIMESTAMP(ts)");
+            execute("CREATE TABLE s AS (SELECT x, (x * 1_000_000L)::timestamp ts FROM long_sequence(10)) TIMESTAMP(ts)");
+            assertQuery("SELECT * FROM m CROSS JOIN s SPLICE JOIN s s2")
+                    .noLeakCheck()
+                    .failsWith("materialized rows exceed the memory limit [maxBytes=1024] (raise cairo.sql.hash.join.value.max.pages)");
+        });
+    }
+
+    @Test
     public void testMaterializedNestedLoopLimitOffsetCrossesFallback() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 16L);
         setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_LIGHT_VALUE_PAGE_SIZE, 16L);

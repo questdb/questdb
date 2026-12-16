@@ -148,6 +148,22 @@ public final class PlanToFactoryRules {
     }
 
     /**
+     * The index of the first column of the output of the first {@code inputCount} ordered inputs of the join, at least
+     * two, that a copy of their rows cannot carry, see {@link #isCopyCarried}; -1 when a copy carries every column. The
+     * join of the inputs may return rows even when one of them returns none, so the copy holds values of every column.
+     */
+    public static int masterCopyRejectedColumn(JoinPlan join, int inputCount) {
+        assert inputCount > 1 : "the copy of the first input is the input's own";
+        final OutputSchema schema = join.getOrderedInputs().getQuick(inputCount - 1).getOutput();
+        for (int i = 0, n = schema.getColumnCount(); i < n; i++) {
+            if (!isCopyCarried(schema.getColumnType(i), false)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /**
      * The UNNEST step of the join whose rows the parallel filter over {@code scan}, the join's master, can count for
      * each master row it keeps: the arguments of the only UNNEST step read columns of the scan alone, and every other
      * step emits at least one row for each row of its master, see {@link LogicalPlans#isMasterRowPreserved(JoinInput)},
