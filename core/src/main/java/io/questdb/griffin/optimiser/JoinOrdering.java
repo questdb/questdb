@@ -62,6 +62,13 @@ import io.questdb.std.ObjectPool;
  * the same rule, except that a false ON conjunct filters the last step before the next RIGHT, FULL or SPLICE step; a
  * true one drops out and a false one replaces the step's filter as a literal. A conjunct of the first step filters its
  * input.
+ * An INNER or CROSS step joins after an earlier LEFT step only when its ON clause keys on the LEFT step's input; a
+ * residual conjunct reading that input orders neither step, as a WHERE conjunct reading both does not. That is sound:
+ * the ON clause filters the inner join of the rows before the step, a filter that commutes with a LEFT step whose
+ * columns it does not read, and binding still joins every later RIGHT, FULL or SPLICE step after the step. A conjunct
+ * that reads the LEFT input then filters the LEFT step, the one that joins the last input it reads, as that step's
+ * post-join filter: it filters the joined rows, NULL-extended ones included, and never becomes part of the LEFT step's
+ * ON clause, which would NULL-extend the rows it drops instead.
  */
 final class JoinOrdering implements OptimiserPass {
     private final ColumnReads columnReads;

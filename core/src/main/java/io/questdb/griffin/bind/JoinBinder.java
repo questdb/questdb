@@ -1187,7 +1187,10 @@ final class JoinBinder implements Mutable {
     /**
      * Orders the input {@code origin} after the inputs its ON clause reads. An INNER or CROSS input commutes with the
      * INNER and CROSS inputs before it, so a condition on such an input orders neither: the optimiser keys whichever
-     * of the two joins later, and filters a residual conjunct once both have joined.
+     * of the two joins later, and filters a residual conjunct once both have joined. Neither does a condition on the
+     * input of a LEFT step before it that reads no later input: the condition filters the inner join of the rows before
+     * the INNER or CROSS input, so the optimiser filters it once both have joined, after the LEFT step NULL-extends its
+     * rows, as it does a WHERE conjunct; a key on the LEFT input still orders the INNER or CROSS input after it.
      */
     private void collectJoinDependencies(ExpressionNode expression, JoinPlan join, int origin, boolean isDeferred) {
         if (expression == null) {
@@ -1204,7 +1207,9 @@ final class JoinBinder implements Mutable {
                 }
             }
             final ObjList<JoinInput> inputs = join.getInputs();
-            if (source > origin || inputs.getQuick(source).getJoinType().isBarrier() || inputs.getQuick(origin).getJoinType().isBarrier()) {
+            final JoinKind sourceType = inputs.getQuick(source).getJoinType();
+            final boolean isCommutingLeftSource = sourceType == JoinKind.LEFT_OUTER && !forwardLeftJoinInputs.contains(source);
+            if (source > origin || sourceType.isBarrier() && !isCommutingLeftSource || inputs.getQuick(origin).getJoinType().isBarrier()) {
                 joinGraphBuilder.addOrderingConstraint(source, origin);
             } else {
                 joinGraphBuilder.addReference(source, origin);

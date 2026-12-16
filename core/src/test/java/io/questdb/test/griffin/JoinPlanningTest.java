@@ -1547,6 +1547,285 @@ public class JoinPlanningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testInnerOnConjunctReadingLeftJoinFiltersAfterIt() throws Exception {
+        assertMemoryLeak(() -> {
+            createInnerOnTables();
+            final String sql = "SELECT pa.w, pb.k, pc.k FROM pa LEFT JOIN pb ON pb.x > 1 JOIN pc ON pa.w = pc.k AND pb.k + 0 = pc.k";
+            assertQuery(sql).noLeakCheck().noRandomAccess().withPlan("""
+                    SelectedRecord
+                        Filter filter: pb.k+0=pc.k
+                            Nested Loop Left Join
+                              filter: 1<pb.x
+                                Hash Join Light
+                                  condition: pc.k=pa.w
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: pa
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: pc
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: pb
+                    """).returns("""
+                    w\tk\tk1
+                    1\t1\t1
+                    3\t3\t3
+                    null\tnull\tnull
+                    """);
+            assertSqlCursors(
+                    "SELECT pa.w, pb.k, pc.k FROM pa LEFT JOIN pb ON pb.x > 1 JOIN pc ON pa.w = pc.k WHERE pb.k + 0 = pc.k",
+                    sql
+            );
+            assertSqlCursors(
+                    "SELECT pa.w, pb.k, pc.k FROM pa LEFT JOIN pb ON pb.x > 1 JOIN pc ON pa.w = pc.k WHERE pb.k + 0 = pc.k OR pb.k IS NULL",
+                    "SELECT pa.w, pb.k, pc.k FROM pa LEFT JOIN pb ON pb.x > 1 JOIN pc ON pa.w = pc.k AND (pb.k + 0 = pc.k OR pb.k IS NULL)"
+            );
+            final String nullExtended = "SELECT pa.w, pb.k, pc.k FROM pa LEFT JOIN pb ON pb.x > pa.w JOIN pc ON pa.w = pc.k AND pb.k + 0 = pc.k";
+            assertQuery(nullExtended).noLeakCheck().noRandomAccess().withPlan("""
+                    SelectedRecord
+                        Filter filter: pb.k+0=pc.k
+                            Nested Loop Left Join
+                              filter: pa.w<pb.x
+                              memoKeys: [pa.w]
+                                Hash Join Light
+                                  condition: pc.k=pa.w
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: pa
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: pc
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: pb
+                    """).returns("""
+                    w\tk\tk1
+                    1\t1\t1
+                    3\t3\t3
+                    null\tnull\tnull
+                    """);
+            assertQuery(nullExtended + " ORDER BY pa.w")
+                    .noLeakCheck().returns("""
+                            w\tk\tk1
+                            null\tnull\tnull
+                            1\t1\t1
+                            3\t3\t3
+                            """);
+            assertSqlCursors(
+                    "SELECT pa.w, pb.k, pc.k FROM pa LEFT JOIN pb ON pb.x > pa.w JOIN pc ON pa.w = pc.k WHERE pb.k + 0 = pc.k",
+                    "SELECT pa.w, pb.k, pc.k FROM pa LEFT JOIN pb ON pb.x > pa.w JOIN pc ON pa.w = pc.k AND pb.k + 0 = pc.k"
+            );
+        });
+    }
+
+    @Test
+    public void testInnerOnConjunctReadingLeftJoinFiltersBeforeLaterFullJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createInnerOnTables();
+            final String sql = """
+                    SELECT pa.w, pb.k, pc.k, pd.v
+                    FROM pa LEFT JOIN pb ON pb.x > 1 JOIN pc ON pa.w = pc.k AND pb.k + 0 = pc.k FULL JOIN pd ON pd.v = pc.k
+                    """;
+            assertQuery(sql).noLeakCheck().assertsPlan("""
+                    SelectedRecord
+                        Hash Full Outer Join Light
+                          condition: pd.v=pc.k
+                            Filter filter: pb.k+0=pc.k
+                                Nested Loop Left Join
+                                  filter: 1<pb.x
+                                    Hash Join Light
+                                      condition: pc.k=pa.w
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: pa
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: pc
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: pb
+                            Hash
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: pd
+                    """);
+            assertQuery(sql + " ORDER BY pd.v, pa.w").noLeakCheck().returns("""
+                    w\tk\tk1\tv
+                    null\tnull\tnull\tnull
+                    3\t3\t3\tnull
+                    1\t1\t1\t1
+                    null\tnull\tnull\t2
+                    null\tnull\tnull\t7
+                    """);
+            assertSqlCursors("""
+                    SELECT p.w, p.bk k, p.ck k1, pd.v
+                    FROM (SELECT pa.w, pb.k bk, pc.k ck FROM pa LEFT JOIN pb ON pb.x > 1 JOIN pc ON pa.w = pc.k WHERE pb.k + 0 = pc.k) p
+                    FULL JOIN pd ON pd.v = p.ck
+                    """, sql);
+        });
+    }
+
+    @Test
+    public void testInnerOnConjunctReadingLeftJoinFiltersBeforeLaterRightJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createInnerOnTables();
+            final String sql = """
+                    SELECT pa.w, pb.k, pc.k, pd.v
+                    FROM pa LEFT JOIN pb ON pb.x > 1 JOIN pc ON pa.w = pc.k AND pb.k + 0 = pc.k RIGHT JOIN pd ON pd.v = pc.k
+                    """;
+            assertQuery(sql).noLeakCheck().assertsPlan("""
+                    SelectedRecord
+                        Hash Right Outer Join Light
+                          condition: pd.v=pc.k
+                            Filter filter: pb.k+0=pc.k
+                                Nested Loop Left Join
+                                  filter: 1<pb.x
+                                    Hash Join Light
+                                      condition: pc.k=pa.w
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: pa
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: pc
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: pb
+                            Hash
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: pd
+                    """);
+            assertQuery(sql + " ORDER BY pd.v").noLeakCheck().returns("""
+                    w\tk\tk1\tv
+                    1\t1\t1\t1
+                    null\tnull\tnull\t2
+                    null\tnull\tnull\t7
+                    """);
+            assertSqlCursors("""
+                    SELECT p.w, p.bk k, p.ck k1, pd.v
+                    FROM (SELECT pa.w, pb.k bk, pc.k ck FROM pa LEFT JOIN pb ON pb.x > 1 JOIN pc ON pa.w = pc.k WHERE pb.k + 0 = pc.k) p
+                    RIGHT JOIN pd ON pd.v = p.ck
+                    """, sql);
+        });
+    }
+
+    @Test
+    public void testInnerOnConjunctReadingOnlyInnerInputsAfterLeftJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createInnerOnTables();
+            final String sql = "SELECT pa.w, pb.k, pc.k FROM pa LEFT JOIN pb ON pb.x > 1 JOIN pc ON pa.w = pc.k AND pa.w + pc.k > 2";
+            assertQuery(sql + " ORDER BY pa.w, pb.k").noLeakCheck().returns("""
+                    w\tk\tk1
+                    2\tnull\t2
+                    2\t1\t2
+                    2\t3\t2
+                    3\tnull\t3
+                    3\t1\t3
+                    3\t3\t3
+                    5\tnull\t5
+                    5\t1\t5
+                    5\t3\t5
+                    """);
+            assertSqlCursors(
+                    "SELECT pa.w, pb.k, pc.k FROM pa LEFT JOIN pb ON pb.x > 1 JOIN pc ON pa.w = pc.k WHERE pa.w + pc.k > 2",
+                    sql
+            );
+        });
+    }
+
+    @Test
+    public void testInnerOnConstantConjunctAfterLeftJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createInnerOnTables();
+            assertQuery("SELECT pa.w, pb.k, pc.k FROM pa LEFT JOIN pb ON pb.x > 1 JOIN pc ON pa.w = pc.k AND 1 = 0")
+                    .noLeakCheck().returns("w\tk\tk1\n");
+            assertQuery("SELECT pa.w, pb.k, pc.k FROM pa LEFT JOIN pb ON pb.x > 1 JOIN pc ON pa.w = pc.k AND 1 = 1 ORDER BY pa.w, pb.k")
+                    .noLeakCheck().returns("""
+                            w\tk\tk1
+                            null\tnull\tnull
+                            null\t1\tnull
+                            null\t3\tnull
+                            1\tnull\t1
+                            1\t1\t1
+                            1\t3\t1
+                            2\tnull\t2
+                            2\t1\t2
+                            2\t3\t2
+                            3\tnull\t3
+                            3\t1\t3
+                            3\t3\t3
+                            5\tnull\t5
+                            5\t1\t5
+                            5\t3\t5
+                            """);
+            assertSqlCursors(
+                    "SELECT pa.w, pb.k, pc.k FROM pa LEFT JOIN pb ON pb.x > 1 JOIN pc ON pa.w = pc.k",
+                    "SELECT pa.w, pb.k, pc.k FROM pa LEFT JOIN pb ON pb.x > 1 JOIN pc ON pa.w = pc.k AND 1 = 1"
+            );
+        });
+    }
+
+    @Test
+    public void testInnerOnConjunctReadingAsOfJoinStaysAfterIt() throws Exception {
+        assertMemoryLeak(() -> {
+            createInnerOnTables();
+            final String sql = "SELECT ta.w, tb.k, pc.k FROM ta ASOF JOIN tb JOIN pc ON ta.w = pc.k AND tb.k + 0 = pc.k";
+            assertQuery(sql).noLeakCheck().noRandomAccess().withPlan("""
+                    SelectedRecord
+                        Filter filter: tb.k+0=pc.k
+                            Hash Join Light
+                              condition: pc.k=ta.w
+                                AsOf Join Fast
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: ta
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: tb
+                                Hash
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: pc
+                    """).returns("""
+                    w\tk\tk1
+                    1\t1\t1
+                    3\t3\t3
+                    """);
+            assertSqlCursors(
+                    "SELECT ta.w, tb.k, pc.k FROM ta ASOF JOIN tb JOIN pc ON ta.w = pc.k WHERE tb.k + 0 = pc.k",
+                    sql
+            );
+        });
+    }
+
+    @Test
+    public void testLeftOnConjunctStaysInLeftJoinBeforeInnerJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createInnerOnTables();
+            final String sql = "SELECT pa.w, pb.k, pc.k FROM pa LEFT JOIN pb ON pb.x > 1 AND pb.k + 0 = pa.w JOIN pc ON pa.w = pc.k";
+            assertQuery(sql + " ORDER BY pa.w").noLeakCheck().returns("""
+                    w\tk\tk1
+                    null\tnull\tnull
+                    1\t1\t1
+                    2\tnull\t2
+                    3\t3\t3
+                    5\tnull\t5
+                    """);
+            assertSqlCursors("""
+                    SELECT p.w, p.k, pc.k FROM (
+                        SELECT pa.w, b.k FROM pa LEFT JOIN (SELECT * FROM pb WHERE x > 1) b ON b.k + 0 = pa.w
+                    ) p JOIN pc ON p.w = pc.k
+                    """, sql);
+        });
+    }
+
+    @Test
     public void testInnerThenLeftJoinUsesAllThreeSources() throws Exception {
         assertMemoryLeak(() -> {
             createRows();
@@ -3153,6 +3432,21 @@ public class JoinPlanningTest extends AbstractCairoTest {
         for (int i = 0; i < tableCount; i++) {
             execute("CREATE TABLE t" + i + " (c" + i + " INT, p" + i + " INT)");
         }
+    }
+
+    private void createInnerOnTables() throws Exception {
+        execute("CREATE TABLE pa (w LONG)");
+        execute("INSERT INTO pa VALUES (1), (2), (3), (4), (5), (null)");
+        execute("CREATE TABLE pb (x LONG, k LONG)");
+        execute("INSERT INTO pb VALUES (0, 2), (2, 1), (3, null), (4, 3)");
+        execute("CREATE TABLE pc (k LONG)");
+        execute("INSERT INTO pc VALUES (1), (2), (3), (null), (5)");
+        execute("CREATE TABLE pd (v LONG)");
+        execute("INSERT INTO pd VALUES (1), (2), (7)");
+        execute("CREATE TABLE ta (ts TIMESTAMP, w LONG) TIMESTAMP(ts)");
+        execute("INSERT INTO ta VALUES ('2024-01-01T00:00:01Z', 1), ('2024-01-01T00:00:03Z', 3), ('2024-01-01T00:00:05Z', 2)");
+        execute("CREATE TABLE tb (ts TIMESTAMP, k LONG) TIMESTAMP(ts)");
+        execute("INSERT INTO tb VALUES ('2024-01-01T00:00:00Z', 1), ('2024-01-01T00:00:02Z', 3), ('2024-01-01T00:00:04Z', null)");
     }
 
     private void createLeftJoinAnchorTables() throws Exception {

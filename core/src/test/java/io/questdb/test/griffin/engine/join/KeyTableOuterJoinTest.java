@@ -317,11 +317,12 @@ public class KeyTableOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testKeyTableSharedByTwoOuterJoins() throws Exception {
+    public void testKeyTableReadBeforeInnerJoinOfLaterOuterInput() throws Exception {
         assertMemoryLeak(() -> {
             createChainRows();
-            // c keys on b.k alone, which both LEFT joins hold as a key column, and its ON clause reads d, so it joins
-            // after both: each reads its one table
+            // c keys on b.k alone, and its ON clause reads d only in a residual conjunct, so it joins between the LEFT
+            // joins and drops rows before the LEFT join of d: only the LEFT join of b reads its key table, and the
+            // conjunct filters above the LEFT join of d
             final String query = "SELECT a.id, b.id, d.id, c.id FROM a LEFT JOIN b ON a.v < b.v LEFT JOIN d ON b.v < d.v "
                     + "JOIN c ON b.k = c.k AND c.v > coalesce(d.v, -1) WHERE a.k = b.k AND d.k = b.k ORDER BY 1, 2, 3, 4";
             printSql("""
@@ -338,7 +339,7 @@ public class KeyTableOuterJoinTest extends AbstractCairoTest {
             final String expected = sink.toString();
             for (boolean isFullFat : new boolean[]{false, true}) {
                 assertRows(query, isFullFat, "keyTable: c.k=b.k", null, expected);
-                Assert.assertEquals(2, keyTableCount(query, isFullFat));
+                Assert.assertEquals(1, keyTableCount(query, isFullFat));
             }
         });
     }
