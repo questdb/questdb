@@ -1301,6 +1301,12 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                     assertRowsOnly(factory, rows);
                 }
             }
+            // a fact on no key column derives nothing; sub-query inputs take the class's fact
+            assertRowsOnly("SELECT a.x ax,b.x bx FROM kc_a a JOIN kc_b b ON a.k=b.k WHERE a.x=50 ORDER BY ax,bx",
+                    "ax\tbx\n50\t4\n50\t60\n");
+            assertRowsOnly("SELECT a.x ax,b.x bx FROM (SELECT k,x FROM kc_a WHERE x>0) a "
+                    + "JOIN (SELECT k,x FROM kc_b WHERE x>1) b ON a.k=b.k WHERE b.k=5 ORDER BY ax,bx",
+                    "ax\tbx\n50\t4\n50\t60\n");
             execute("CREATE TABLE kc_t1(ts TIMESTAMP,x INT) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE kc_t2(ts TIMESTAMP,x INT) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO kc_t1 VALUES ('2024-01-01',1),('2024-01-02',2)");
@@ -1348,6 +1354,10 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                     "ax\tbx\n20\t25\n50\t60\n", plan);
             assertRowsAndPlan("SELECT a.x ax,b.x bx FROM kc_a a JOIN kc_b b ON a.k=b.k AND b.x>a.k ORDER BY ax,bx",
                     "ax\tbx\n20\t25\n50\t60\n", plan);
+            assertRowsOnly("SELECT a.x ax,b.x bx FROM kc_a a JOIN kc_b b ON a.k=b.k WHERE b.x+a.k>6 ORDER BY ax,bx",
+                    "ax\tbx\n20\t25\n50\t4\n50\t60\n");
+            assertRowsOnly("SELECT a.x ax,b.x bx FROM kc_a a JOIN (SELECT k,x FROM kc_b WHERE x>1) b ON a.k=b.k "
+                    + "WHERE b.x>a.k ORDER BY ax,bx", "ax\tbx\n20\t25\n50\t60\n");
             // a.x is no key column, and a.k=b.k is the key itself
             assertRowsOnly("SELECT a.x ax,b.x bx FROM kc_a a JOIN kc_b b ON a.k=b.k WHERE b.x>a.x ORDER BY ax,bx",
                     "ax\tbx\n20\t25\n30\t35\n50\t60\n");
