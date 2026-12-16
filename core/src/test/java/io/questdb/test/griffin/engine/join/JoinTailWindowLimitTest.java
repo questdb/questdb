@@ -713,6 +713,31 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                         Assert.assertEquals(0, findLastRows(factory).getFrameCount());
                     }
                 }
+
+                // 5. LEFT and ASOF joins filtered on the joined table stop after very few tasks as well.
+                execute("CREATE TABLE quotes AS ("
+                        + "SELECT x::INT px, timestamp_sequence(0, 10_000_000) ts FROM long_sequence(5_000)) TIMESTAMP(ts) PARTITION BY DAY");
+                ctx.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                for (String sql : new String[]{
+                        "SELECT b.id, d.k FROM big b LEFT JOIN dim d ON b.k = d.k WHERE b.g > 0 AND d.k > 0 LIMIT -5",
+                        "SELECT b.id, q.px FROM big b ASOF JOIN quotes q WHERE b.g > 0 AND q.px > 0 LIMIT -5"
+                }) {
+                    try (RecordCursorFactory factory = engine.select(sql, ctx)) {
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            int count = 0;
+                            while (cursor.hasNext()) {
+                                count++;
+                            }
+                            Assert.assertEquals(sql, 5, count);
+                            final PageFrameSequence<?> anchor = findMasterFrameSequence(factory);
+                            Assert.assertTrue(sql + ", expected >= 80 frames, got " + anchor.getFrameCount(), anchor.getFrameCount() >= 80);
+                            Assert.assertTrue(
+                                    sql + ", expected early stop (< 10 dispatched tasks), got " + anchor.getDispatchedTaskCount(),
+                                    anchor.getDispatchedTaskCount() < 10
+                            );
+                        }
+                    }
+                }
             }
         });
     }
@@ -2211,6 +2236,23 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
         };
         sink.of(root, sqlExecutionContext);
         Assert.assertNotNull("no scan of the last rows", found[0]);
+        return found[0];
+    }
+
+    // the parallel JIT filter of the join's master, which the plan shows ahead of the filters of the joined tables
+    private static PageFrameSequence<?> findMasterFrameSequence(RecordCursorFactory root) {
+        final PageFrameSequence<?>[] found = new PageFrameSequence<?>[1];
+        final TextPlanSink sink = new TextPlanSink() {
+            @Override
+            public PlanSink child(Plannable p) {
+                if (found[0] == null && p instanceof AsyncJitFilteredRecordCursorFactory filter) {
+                    found[0] = filter.getFrameSequence();
+                }
+                return super.child(p);
+            }
+        };
+        sink.of(root, sqlExecutionContext);
+        Assert.assertNotNull("no AsyncJitFilteredRecordCursorFactory", found[0]);
         return found[0];
     }
 
