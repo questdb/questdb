@@ -27,6 +27,7 @@ package io.questdb.test.griffin.engine.join;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.RecordSinkFactory;
+import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -9670,6 +9671,33 @@ public class AsOfJoinTest extends AbstractCairoTest {
                                 3\t2024-01-01T00:00:03.000000Z\t301
                                 1\t2024-01-01T00:00:01.000000Z\t300
                                 """);
+            }
+
+            // the Java filter and a bind variable LIMIT keep the earliest rows as well
+            final String unnestSql = "SELECT t.id, t.ts, q.v qv FROM tu t ASOF JOIN qu q CROSS JOIN UNNEST(t.arr) u(v) WHERE t.x > 1 ORDER BY ts DESC LIMIT ";
+            final String earliestRows = """
+                    id\tts\tqv
+                    3\t2024-01-01T00:00:03.000000Z\t301
+                    1\t2024-01-01T00:00:01.000000Z\t300
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setLong(0, -2);
+            assertQuery(unnestSql + "$1")
+                    .noLeakCheck()
+                    .timestampDesc("ts")
+                    .expectSize()
+                    .returns(earliestRows);
+            final int jitMode = sqlExecutionContext.getJitMode();
+            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+            try {
+                assertQuery(unnestSql + "-2")
+                        .noLeakCheck()
+                        .timestampDesc("ts")
+                        .expectSize()
+                        .withPlanContaining("Async Filter")
+                        .returns(earliestRows);
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
             }
         });
     }

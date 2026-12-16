@@ -417,16 +417,44 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
     public void testJoinChainStatesLinearlyManyEdges() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE c (k INT, j INT)");
+            execute("CREATE TABLE ct (k INT, j INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             final int inputCount = 400;
+            final int half = inputCount / 2;
             final StringSink full = new StringSink();
             final StringSink right = new StringSink();
             final StringSink crossFull = new StringSink();
             final StringSink forwardLeft = new StringSink();
+            final StringSink fullThenAsOf = new StringSink();
+            final StringSink rightThenLt = new StringSink();
+            final StringSink fullThenInner = new StringSink();
+            final StringSink fullAndInnerOnTwoTables = new StringSink();
             full.put("SELECT count(*) FROM c t0");
             right.put("SELECT count(*) FROM c t0");
             crossFull.put("SELECT count(*) FROM c t0");
             forwardLeft.put("SELECT count(*) FROM c t0");
+            fullThenAsOf.put("SELECT count(*) FROM ct t0");
+            rightThenLt.put("SELECT count(*) FROM ct t0");
+            fullThenInner.put("SELECT count(*) FROM c t0");
+            fullAndInnerOnTwoTables.put("SELECT count(*) FROM c t0");
             for (int i = 1; i < inputCount; i++) {
+                // time-series joins after a chain of non-equi FULL or RIGHT joins, each reading the first table
+                if (i < half) {
+                    fullThenAsOf.put(" FULL JOIN ct t").put(i).put(" ON t").put(i).put(".k > t").put(i - 1).put(".k");
+                    rightThenLt.put(" RIGHT JOIN ct t").put(i).put(" ON t").put(i).put(".k > t").put(i - 1).put(".k");
+                    fullThenInner.put(" FULL JOIN c t").put(i).put(" ON t").put(i).put(".k > t").put(i - 1).put(".k");
+                } else {
+                    fullThenAsOf.put(" ASOF JOIN ct t").put(i).put(" ON t").put(i).put(".k = t0.k");
+                    rightThenLt.put(" LT JOIN ct t").put(i).put(" ON t").put(i).put(".k = t0.k");
+                    // INNER joins whose ON clause filters two tables written before the non-equi FULL joins
+                    fullThenInner.put(" JOIN c t").put(i).put(" ON t").put(i).put(".k = t").put(i - 1)
+                            .put(".k AND t").put(i - half).put(".j > t0.j");
+                }
+                if (i % 2 == 1) {
+                    fullAndInnerOnTwoTables.put(" FULL JOIN c t").put(i).put(" ON t").put(i).put(".k > t").put(i - 1).put(".k");
+                } else {
+                    fullAndInnerOnTwoTables.put(" JOIN c t").put(i).put(" ON t").put(i).put(".k = t").put(i - 1)
+                            .put(".k AND t").put(i - 2).put(".j > t0.j");
+                }
                 full.put(" FULL JOIN c t").put(i).put(" ON t").put(i).put(".k = t").put(i - 1).put(".k");
                 right.put(" RIGHT JOIN c t").put(i).put(" ON t").put(i).put(".k > t").put(i - 1).put(".k");
                 if (i % 2 == 1) {
@@ -441,10 +469,16 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
                 }
             }
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
-                for (CharSequence sql : new CharSequence[]{full, right, crossFull, forwardLeft, nonEquiFullAndInnerChain(inputCount)}) {
+                for (CharSequence sql : new CharSequence[]{
+                        full, right, crossFull, forwardLeft, nonEquiFullAndInnerChain(inputCount),
+                        fullThenAsOf, rightThenLt, fullThenInner, fullAndInnerOnTwoTables
+                }) {
                     compileAndClose(compiler, sql);
                     final int capacity = compiler.getJoinGraphCapacity();
                     Assert.assertTrue(sql.subSequence(0, 80) + ", edge values: " + capacity, capacity < 16 * inputCount);
+                    // one set of children per input, none per pair of a predicate and a FULL or RIGHT join
+                    final int childSets = poolCapacity(compiler, "joinChildren");
+                    Assert.assertTrue(sql.subSequence(0, 80) + ", child sets: " + childSets, childSets < 2 * inputCount);
                 }
             }
         });
