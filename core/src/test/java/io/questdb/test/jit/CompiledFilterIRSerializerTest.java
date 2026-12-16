@@ -996,6 +996,59 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
     }
 
     @Test
+    public void testDoubleKeyEqComparesColumnBits() throws Exception {
+        int options = serialize("__double_key_eq(adouble, adouble)", false, false, true);
+        assertIR("(i64 adouble)(i64 adouble)(=)(ret)");
+        assertOptionsHint("double", options, OptionsHint.SINGLE_SIZE);
+        options = serialize("__double_key_eq(afloat, afloat)", false, false, true);
+        assertIR("(i32 afloat)(i32 afloat)(=)(ret)");
+        assertOptionsHint("float", options, OptionsHint.SINGLE_SIZE);
+        serialize("not __double_key_eq(adouble, adouble)");
+        assertIR("(i64 adouble)(i64 adouble)(=)(!)(ret)");
+        options = serialize("along > 0 and __double_key_eq(adouble, adouble)", false, false, true);
+        assertIR("(i64 adouble)(i64 adouble)(=)(i64 0L)(i64 along)(>)(&&)(ret)");
+        assertOptionsHint("same width", options, OptionsHint.SINGLE_SIZE);
+        serialize("__double_key_eq(afloat, afloat) and anint = 1");
+        assertIR("(i32 1L)(i32 anint)(=)(i32 afloat)(i32 afloat)(=)(&&)(ret)");
+        // a mixed-width filter short-circuits, and the bit comparison keeps its own operand width
+        serialize("__double_key_eq(adouble, adouble) and anint = 1");
+        assertIR("(i32 1L)(i32 anint)(=)(&&_sc)(i64 adouble)(i64 adouble)(=)(ret)");
+        // a constant on the other side of a comparison in another conjunct keeps the type of its column
+        serialize("__double_key_eq(afloat, afloat) or afloat = 1.5");
+        assertIR("(f32 1.5D)(f32 afloat)(=)(i32 afloat)(i32 afloat)(=)(||)(ret)");
+    }
+
+    @Test
+    public void testDoubleKeyEqDeclinesOperandsItCannotReadAsBits() throws Exception {
+        final String[] filters = {
+                "__double_key_eq(adouble, 1.5)",
+                "__double_key_eq(1.5, adouble)",
+                "__double_key_eq(afloat, adouble)",
+                "__double_key_eq(anint, anint)",
+                "__double_key_eq(along, adouble)",
+                "__double_key_eq(adouble + 1, adouble)",
+                "__double_key_eq(-adouble, adouble)",
+        };
+        for (String filter : filters) {
+            try {
+                serialize(filter);
+                Assert.fail("expected JIT compilation to be declined for: " + filter);
+            } catch (SqlException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "unsupported JIT filter expression");
+            }
+        }
+        // The bit comparison stands as a predicate of its own, or under NOT; a comparison of its result declines.
+        try {
+            serialize("__double_key_eq(adouble, adouble) = aboolean");
+            Assert.fail("expected JIT compilation to be declined for a comparison of the bit equality");
+        } catch (SqlException e) {
+            // the position of the call in "SELECT * FROM x WHERE <filter>"
+            Assert.assertEquals(22, e.getPosition());
+            TestUtils.assertContains(e.getFlyweightMessage(), "key equality outside of a predicate: __double_key_eq");
+        }
+    }
+
+    @Test
     public void testEightByteArithI64ConstantHintIsConjunctOrderIndependent() throws Exception {
         // i64WidenLeaves is per-predicate but hasEmittedWideLaneConversion is filter-wide, and
         // PostOrderTreeTraversalAlgo descends node.rhs first. While the arithmetic constant joined

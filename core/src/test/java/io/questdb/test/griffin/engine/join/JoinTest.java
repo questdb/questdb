@@ -7552,6 +7552,56 @@ public class JoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testInnerJoinOnFloatingPointKeysSharingColumnCompilesBitFilter() throws Exception {
+        // t.a = u.x AND t.b = u.x implies that t.a and t.b hold the same bits, as join keys compare them, which
+        // the compiled filter of the scan of t checks: 0.0 and -0.0 differ, NULL matches NULL, and so do values
+        // within the tolerance of = differ.
+        assertMemoryLeak(() -> {
+            for (String type : new String[]{"DOUBLE", "FLOAT"}) {
+                execute("DROP TABLE IF EXISTS t");
+                execute("DROP TABLE IF EXISTS u");
+                execute("CREATE TABLE t (id INT, a #T, b #T)".replace("#T", type));
+                execute("""
+                        INSERT INTO t VALUES
+                            (1, 1.5, 1.5),
+                            (2, 0.0, -0.0),
+                            (3, NULL, NULL),
+                            (4, -0.0, -0.0),
+                            (5, 1.0, #NEXT)
+                        """.replace("#NEXT", "DOUBLE".equals(type) ? "1.000000000001" : "1.0000001"));
+                execute("CREATE TABLE u (id INT, x #T)".replace("#T", type));
+                execute("INSERT INTO u VALUES (10, 1.5), (20, -0.0), (30, NULL), (40, 0.0), (50, 1.0)");
+                assertQuery("SELECT t.id tid, u.id uid FROM t JOIN u ON t.a = u.x AND t.b = u.x ORDER BY tid")
+                        .noLeakCheck()
+                        .withPlanContaining("Async JIT Filter workers: 1", "filter: __double_key_eq(a,b)")
+                        .returns("""
+                                tid\tuid
+                                1\t10
+                                3\t30
+                                4\t20
+                                """);
+                assertQuery("SELECT t.id tid, u.id uid FROM t JOIN u ON t.a = u.x WHERE t.b = u.x AND t.id > 1 ORDER BY tid")
+                        .noLeakCheck()
+                        .withPlanContaining("Async JIT Filter workers: 1", "filter: (1<id and __double_key_eq(b,a))")
+                        .returns("""
+                                tid\tuid
+                                3\t30
+                                4\t20
+                                """);
+                assertQuery("SELECT t1.id id1, t2.id id2 FROM t t1 JOIN t t2 ON t1.a = t2.a AND t1.b = t2.a ORDER BY id1")
+                        .noLeakCheck()
+                        .withPlanContaining("Async JIT Filter workers: 1", "filter: __double_key_eq(a,b)")
+                        .returns("""
+                                id1\tid2
+                                1\t1
+                                3\t3
+                                4\t4
+                                """);
+            }
+        });
+    }
+
+    @Test
     public void testInnerJoinOnKeysSharingColumnFiltersAfterLatestOn() throws Exception {
         // ON pa.x = pc.m AND pa.y = pc.m implies pa.x = pa.y. LATEST ON picks the latest pa row of each s
         // before the join, so the equality filters the rows that LATEST ON picked. As a filter on the scan

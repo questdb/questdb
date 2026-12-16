@@ -41,7 +41,9 @@ import io.questdb.std.Transient;
 /**
  * Compares two FLOAT or two DOUBLE values the way a join key compares them: by their bits. The planner
  * compares two such columns with it when join keys imply that the columns are equal. NULL equals NULL,
- * while 0.0 and -0.0, or two values within the tolerance of {@code =}, differ.
+ * while 0.0 and -0.0, or two values within the tolerance of {@code =}, differ. Two FLOAT values compare
+ * by their own four bytes, as a FLOAT join key stores them: widening a signaling NaN to DOUBLE sets its
+ * quiet bit, which would equate two FLOAT NaNs that differ in that bit alone.
  */
 public class EqDoubleKeyFunctionFactory implements FunctionFactory {
     public static final String NAME = "__double_key_eq";
@@ -73,12 +75,29 @@ public class EqDoubleKeyFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) {
-        return new Func(args.getQuick(0), args.getQuick(1));
+        final Function left = args.getQuick(0);
+        final Function right = args.getQuick(1);
+        if (ColumnType.tagOf(left.getType()) == ColumnType.FLOAT && ColumnType.tagOf(right.getType()) == ColumnType.FLOAT) {
+            return new FloatFunc(left, right);
+        }
+        return new Func(left, right);
+    }
+
+    private static class FloatFunc extends Func {
+
+        public FloatFunc(Function left, Function right) {
+            super(left, right);
+        }
+
+        @Override
+        public boolean getBool(Record rec) {
+            return Float.floatToRawIntBits(left.getFloat(rec)) == Float.floatToRawIntBits(right.getFloat(rec));
+        }
     }
 
     private static class Func extends BooleanFunction implements BinaryFunction {
-        private final Function left;
-        private final Function right;
+        protected final Function left;
+        protected final Function right;
 
         public Func(Function left, Function right) {
             this.left = left;
