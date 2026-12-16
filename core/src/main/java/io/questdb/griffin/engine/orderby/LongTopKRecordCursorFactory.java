@@ -73,6 +73,11 @@ public class LongTopKRecordCursorFactory extends AbstractRecordCursorFactory {
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean isStableWithinExecution() {
         return base.isStableWithinExecution();
     }

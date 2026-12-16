@@ -189,6 +189,67 @@ public class PageFrameSequenceTest extends AbstractCairoTest {
         assertOwnerCountsFinishedTasks();
     }
 
+    @Test
+    public void testUpcomingAverageFrameRowCount() throws Exception {
+        assertMemoryLeak(() -> {
+            // Day 0 has 1 row (simulating a tiny leading frame/column top), days 1..5 have 100 rows each.
+            execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t VALUES (1, '2024-01-01T00:00:00.000000Z')");
+            for (int day = 2; day <= 6; day++) {
+                execute("INSERT INTO t SELECT x, dateadd('s', x::INT, '2024-01-0" + day + "T00:00:00.000000Z'::TIMESTAMP) FROM long_sequence(100)");
+            }
+
+            final PageFrameSequence<StatefulAtom> sequence = new PageFrameSequence<>(
+                    engine,
+                    configuration,
+                    engine.getMessageBus(),
+                    new StatefulAtom() {
+                    },
+                    (_, _, _, _, _) -> {
+                    },
+                    () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_OFFLOAD),
+                    4,
+                    PageFrameReduceTask.TYPE_FILTER
+            );
+            try (RecordCursorFactory factory = select("t")) {
+                sequence.of(factory, sqlExecutionContext, null, PartitionFrameCursorFactory.ORDER_ASC);
+                // Before prepareForDispatch(), no tasks are listed yet.
+                Assert.assertEquals(0, sequence.getUpcomingAverageFrameRowCount(4));
+
+                sequence.prepareForDispatch();
+                Assert.assertEquals(6, sequence.getTaskCount());
+                // Window size floors at 4 tasks so a single 1-row leading frame averages with the next 3: (1 + 300) / 4 = 75.
+                Assert.assertEquals(75, sequence.getUpcomingAverageFrameRowCount(1));
+                Assert.assertEquals(75, sequence.getUpcomingAverageFrameRowCount(0));
+                Assert.assertEquals(75, sequence.getUpcomingAverageFrameRowCount(-5));
+                Assert.assertEquals(75, sequence.getUpcomingAverageFrameRowCount(4));
+                // Window size clamps at 32 tasks without overflowing Integer.MAX_VALUE: (1 + 500) / 6 = 83.
+                Assert.assertEquals(83, sequence.getUpcomingAverageFrameRowCount(Integer.MAX_VALUE));
+
+                // Dispatching task 0 advances dispatchStartTaskIndex past the 1-row partition; remaining tasks have 100 rows each.
+                final long cursor0 = sequence.next(1, false);
+                Assert.assertEquals(0, cursor0);
+                Assert.assertEquals(100, sequence.getUpcomingAverageFrameRowCount(1));
+                sequence.collect(cursor0, false);
+
+                // Drain remaining 5 tasks; once dispatchStartTaskIndex == taskCount, average returns 0.
+                for (int i = 1; i < 6; i++) {
+                    final long c = sequence.next(1, false);
+                    Assert.assertEquals(i, c);
+                    sequence.collect(c, false);
+                }
+                Assert.assertEquals(0, sequence.getUpcomingAverageFrameRowCount(4));
+
+                // toTop() resets dispatchStartTaskIndex to 0.
+                sequence.toTop();
+                Assert.assertEquals(75, sequence.getUpcomingAverageFrameRowCount(1));
+                sequence.await();
+            } finally {
+                Misc.free(sequence);
+            }
+        });
+    }
+
     // A worker holds task 0 while another reduces task 1, so one task is reduced and none collected when the owner of
     // a sequence with a collect subscriber, short of dispatch room, asks the strategy whether to steal: it counts only
     // the collected tasks as finished. A completion-tracked owner never asks, see

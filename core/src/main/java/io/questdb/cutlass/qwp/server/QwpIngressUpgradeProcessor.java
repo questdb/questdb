@@ -256,9 +256,8 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
         // sees the payload -- a frame larger than recv-buffer minus the
         // worst-case WebSocket frame header gets closed with code 1009 long
         // before STATUS_PARSE_ERROR can fire.
-        this.effectiveMaxBatchSize = Math.min(
-                Math.max(0, recvBufferSize - MAX_WS_FRAME_HEADER_BYTES),
-                QwpConstants.DEFAULT_MAX_BATCH_SIZE);
+        this.effectiveMaxBatchSize = Math.clamp(
+                recvBufferSize - MAX_WS_FRAME_HEADER_BYTES, 0, QwpConstants.DEFAULT_MAX_BATCH_SIZE);
         this.effectiveMaxBatchSizeBytes = effectiveMaxBatchSize > 0
                 ? Integer.toString(effectiveMaxBatchSize).getBytes(StandardCharsets.US_ASCII)
                 : null;
@@ -655,7 +654,9 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
     }
 
     /**
-     * Receives and processes WebSocket frames until the socket would block.
+     * Receives and processes WebSocket frames until the socket would block or the dispatcher turn
+     * has used up its time, see {@link HttpConnectionContext#hasRecvTurnTimeLeft()}. It always
+     * receives at least once.
      */
     @Override
     public void resumeRecv(HttpConnectionContext context) throws PeerIsSlowToWriteException, ServerDisconnectException, PeerIsSlowToReadException {
@@ -752,83 +753,86 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
                 throw PeerIsSlowToWriteException.INSTANCE;
             }
 
-            int recvBufferLen = state.getRecvBufferLen();
-            if (recvBufferLen >= recvBufferSize) {
+            // Fairness: keep receiving until time is up for this turn, or we have sent the CLOSE frame
+            do {
+                int recvBufferLen = state.getRecvBufferLen();
+                if (recvBufferLen >= recvBufferSize) {
+                    if (state.isAwaitingCloseEcho()) {
+                        // Recv buffer jammed mid-wait: the trailing frame can never
+                        // complete, so frame sync is unrecoverable. Enter
+                        // read-and-discard mode (see the gate above). This must not
+                        // fall through to sendFatalClose: returning without
+                        // consuming socket bytes leaves the edge-triggered oneshot
+                        // re-arm re-firing immediately, busy-looping until expiry.
+                        LOG.error().$("WebSocket recv buffer jammed during close echo wait, discarding inbound bytes [fd=")
+                                .$(context.getFd()).I$();
+                        state.onCloseEchoSyncLost();
+                        state.setRecvBufferLen(0);
+                        checkCloseEchoWaitExpiry(context, state);
+                        discardInboundBytes(context, state);
+                        throw PeerIsSlowToWriteException.INSTANCE;
+                    }
+                    // Buffer is full, but the parser still needs more data — the frame
+                    // payload exceeds recv buffer capacity. Notify the client with
+                    // a protocol-level CLOSE so it can distinguish "your frame is
+                    // too big" from a generic network failure.
+                    LOG.error().$("WebSocket frame too large for recv buffer [fd=").$(context.getFd())
+                            .$(", bufferSize=").$(recvBufferSize).I$();
+                    sendFatalClose(context, state,
+                            WebSocketCloseCode.MESSAGE_TOO_BIG,
+                            "frame payload exceeds receive buffer capacity");
+                    return; // CLOSE sent (echo wait or drain armed) or parked for resume.
+                }
+
+                int remaining = recvBufferSize - recvBufferLen;
+                int uncappedReadSize = Math.min(forceRecvFragmentationChunkSize, remaining);
+                int readSize = uncappedReadSize;
                 if (state.isAwaitingCloseEcho()) {
-                    // Recv buffer jammed mid-wait: the trailing frame can never
-                    // complete, so frame sync is unrecoverable. Enter
-                    // read-and-discard mode (see the gate above). This must not
-                    // fall through to sendFatalClose: returning without
-                    // consuming socket bytes leaves the edge-triggered oneshot
-                    // re-arm re-firing immediately, busy-looping until expiry.
-                    LOG.error().$("WebSocket recv buffer jammed during close echo wait, discarding inbound bytes [fd=")
-                            .$(context.getFd()).I$();
-                    state.onCloseEchoSyncLost();
-                    state.setRecvBufferLen(0);
-                    checkCloseEchoWaitExpiry(context, state);
-                    discardInboundBytes(context, state);
+                    // Bound the RECEIVE, not the parse loop that follows. The echo
+                    // is queued behind whatever the client pipelined ahead of it,
+                    // so this cap bounds how many dispatcher turns the wait spends
+                    // before it can see the echo, independent of the configured
+                    // recv buffer. Leftover readiness re-fires the dispatcher, so
+                    // the drain resumes next turn with a fresh budget.
+                    //
+                    // Capping the recv is also what keeps the wait re-entrant:
+                    // processWebSocketFrames consumes every complete frame the read
+                    // admitted, so the remainder is always ONE incomplete frame
+                    // that genuinely needs more bytes. Breaking the parse loop early
+                    // would instead park complete frames in user space, and both
+                    // exits of handleProtocolSwitchedRecv end in an edge-triggered
+                    // oneshot registration -- a peer that goes quiet after
+                    // pipelining would never have the echo parsed.
+                    readSize = Math.min(readSize, CLOSE_ECHO_FRAME_BYTE_BUDGET);
+                }
+                int read = socket.recv(recvBuffer + recvBufferLen, readSize);
+                if (read < 0) {
+                    // Connection closed
+                    LOG.info().$("WebSocket peer disconnected [fd=").$(context.getFd()).I$();
+                    throw ServerDisconnectException.INSTANCE;
+                }
+
+                if (read == 0) {
+                    // No data available from kernel right now, hand back to dispatcher.
                     throw PeerIsSlowToWriteException.INSTANCE;
                 }
-                // Buffer is full, but the parser still needs more data — the frame
-                // payload exceeds recv buffer capacity. Notify the client with
-                // a protocol-level CLOSE so it can distinguish "your frame is
-                // too big" from a generic network failure.
-                LOG.error().$("WebSocket frame too large for recv buffer [fd=").$(context.getFd())
-                        .$(", bufferSize=").$(recvBufferSize).I$();
-                sendFatalClose(context, state,
-                        WebSocketCloseCode.MESSAGE_TOO_BIG,
-                        "frame payload exceeds receive buffer capacity");
-                return; // CLOSE sent (echo wait or drain armed) or parked for resume.
-            }
 
-            int remaining = recvBufferSize - recvBufferLen;
-            int uncappedReadSize = Math.min(forceRecvFragmentationChunkSize, remaining);
-            int readSize = uncappedReadSize;
-            if (state.isAwaitingCloseEcho()) {
-                // Bound the RECEIVE, not the parse loop that follows. The echo
-                // is queued behind whatever the client pipelined ahead of it,
-                // so this cap bounds how many dispatcher turns the wait spends
-                // before it can see the echo, independent of the configured
-                // recv buffer. Leftover readiness re-fires the dispatcher, so
-                // the drain resumes next turn with a fresh budget.
-                //
-                // Capping the recv is also what keeps the wait re-entrant:
-                // processWebSocketFrames consumes every complete frame the read
-                // admitted, so the remainder is always ONE incomplete frame
-                // that genuinely needs more bytes. Breaking the parse loop early
-                // would instead park complete frames in user space, and both
-                // exits of handleProtocolSwitchedRecv end in an edge-triggered
-                // oneshot registration -- a peer that goes quiet after
-                // pipelining would never have the echo parsed.
-                readSize = Math.min(readSize, CLOSE_ECHO_FRAME_BYTE_BUDGET);
-            }
-            int read = socket.recv(recvBuffer + recvBufferLen, readSize);
-            if (read < 0) {
-                // Connection closed
-                LOG.info().$("WebSocket peer disconnected [fd=").$(context.getFd()).I$();
-                throw ServerDisconnectException.INSTANCE;
-            }
+                recvBufferLen += read;
+                LOG.debug()
+                        .$("WebSocket recv [fd=").$(context.getFd())
+                        .$(", bytes=").$(read)
+                        .$(", total=").$(recvBufferLen)
+                        .I$();
 
-            if (read == 0) {
-                // No data available from kernel right now, hand back to dispatcher.
-                throw PeerIsSlowToWriteException.INSTANCE;
-            }
+                processWebSocketFrames(context, state, recvBuffer, recvBufferLen);
 
-            recvBufferLen += read;
-            LOG.debug()
-                    .$("WebSocket recv [fd=").$(context.getFd())
-                    .$(", bytes=").$(read)
-                    .$(", total=").$(recvBufferLen)
-                    .I$();
-
-            processWebSocketFrames(context, state, recvBuffer, recvBufferLen);
-
-            if (read == readSize && (readSize < uncappedReadSize || read == forceRecvFragmentationChunkSize)) {
-                // The close-echo fairness cap or forced fragmentation cap may
-                // have left bytes in the kernel. Re-arm READ so another worker
-                // turn can continue after other connections receive service.
-                throw PeerIsSlowToWriteException.INSTANCE;
-            }
+                if (read == readSize && (readSize < uncappedReadSize || read == forceRecvFragmentationChunkSize)) {
+                    // The close-echo fairness cap or forced fragmentation cap may
+                    // have left bytes in the kernel. Re-arm READ so another worker
+                    // turn can continue after other connections receive service.
+                    throw PeerIsSlowToWriteException.INSTANCE;
+                }
+            } while (context.hasRecvTurnTimeLeft() && !state.hasSentClose());
 
         } catch (ServerDisconnectException | PeerIsSlowToWriteException | PeerIsSlowToReadException e) {
             throw e;
@@ -1348,7 +1352,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
 
     /**
      * Read-and-discard loop for the sync-lost phase of the close-echo wait
-     * ({@link QwpIngressProcessorState#hasLostCloseEchoSync}): consumes the
+     * ({@link QwpIngressProcessorState#hasLostCloseEchoSync()}): consumes the
      * kernel-buffered bytes using the recv buffer as scratch and throws them
      * away -- they are mid-frame garbage that can never be parsed. Draining
      * keeps the eventual fd close from turning abortive (RST) and stops the
@@ -2589,7 +2593,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
             stageReject(context, bytesWritten);
             return false;
         }
-        if (ownedBySink.length() == 0) {
+        if (ownedBySink.isEmpty()) {
             return true;
         }
         try {

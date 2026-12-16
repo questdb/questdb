@@ -190,6 +190,11 @@ public class ReplaceVarcharFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_GEO;
+        }
+
+        @Override
         public Function getLeft() {
             return value;
         }

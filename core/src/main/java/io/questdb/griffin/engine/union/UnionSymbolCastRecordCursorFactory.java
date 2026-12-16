@@ -144,6 +144,11 @@ public class UnionSymbolCastRecordCursorFactory extends AbstractRecordCursorFact
         return base.implementsLimit();
     }
 
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return RecordCursorFactory.areFunctionsStableWithinExecution(functions) && base.isStableAcrossRewinds();
+    }
+
     // Deliberately does NOT override supportsPageFrameCursor / supportsFilterStealing /
     // supportsTimeFrameCursor: they must stay false (inherited) because the re-symbolising
     // CastStrToSymbol.Func is not thread-safe (isThreadSafe() == false) and holds a lazily-built,

@@ -161,6 +161,18 @@ public class MatViewHashJoinGroupByTest extends AbstractCairoTest {
         });
     }
 
+    // As above, with the WHERE clause on an indexed SYMBOL of the base table. SqlOptimiser copies the
+    // conjunct into the scan of the base table, where it makes an index scan, which the fused plan
+    // cannot walk, so the fused plan builds the base table without the copy, over the refresh step's
+    // interval, and filters by the conjunct after the join.
+    @Test
+    public void testRightJoinBuildingBaseTableWithIndexedSymbolKeepsFusedPlan() throws Exception {
+        assertMemoryLeak(() -> {
+            final String expected = rightJoinBuildingBaseTableWithIndexedSymbol(false);
+            Assert.assertEquals(expected, rightJoinBuildingBaseTableWithIndexedSymbol(true));
+        });
+    }
+
     // The base table is the input after RIGHT JOIN, the one the join preserves, and a refresh step
     // scans only the base rows it covers. The ordinary plan hashes those rows, while the fused plan
     // would build every row of the dimension, so the view keeps the ordinary plan although the
@@ -509,6 +521,39 @@ public class MatViewHashJoinGroupByTest extends AbstractCairoTest {
                 ts\tcountry\ttotal\tn\tkwp_count
                 2024-01-01T00:00:00.000000Z\tES\t10.0\t1\t1
                 2024-01-01T00:00:00.000000Z\tIT\t20.0\t1\t1
+                2024-01-01T01:00:00.000000Z\tES\t30.0\t1\t0
+                2024-01-01T02:00:00.000000Z\tFR\t50.0\t1\t1
+                """);
+        Assert.assertEquals(isFused ? FUSED : ORDINARY, cachedFactory());
+        dropTables();
+        return snapshot.toString();
+    }
+
+    private String rightJoinBuildingBaseTableWithIndexedSymbol(boolean isFused) throws Exception {
+        setFused(isFused);
+        final StringBuilder snapshot = new StringBuilder();
+        execute("CREATE TABLE trades (plant_id INT, qty DOUBLE, venue SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE TABLE plants (plant_id INT, country SYMBOL, kwp DOUBLE)");
+        execute("INSERT INTO plants VALUES (1, 'ES', 5), (2, 'IT', 7), (3, 'ES', null), (null, 'FR', 9)");
+        execute("""
+                CREATE MATERIALIZED VIEW mv WITH BASE trades AS (
+                SELECT timestamp_floor('1h', t.ts) ts, p.country, sum(t.qty) total, count() n, count(p.kwp) kwp_count
+                FROM trades t RIGHT JOIN plants p ON p.plant_id = t.plant_id WHERE t.venue = 'x' ORDER BY ts
+                ) PARTITION BY DAY
+                """);
+        // Three trades against four plants, so the base table holds fewer rows than the dimension. The
+        // trade on venue y drops, and with it the IT plant, which no other trade matches.
+        execute("""
+                INSERT INTO trades VALUES
+                (1, 10, 'x', '2024-01-01T00:10'), (2, 20, 'y', '2024-01-01T00:20'), (3, 30, 'x', '2024-01-01T01:10')
+                """);
+        snapshot(snapshot);
+        // The next refresh step scans the one new trade, whose NULL key joins the FR plant.
+        execute("INSERT INTO trades VALUES (null, 50, 'x', '2024-01-01T02:20')");
+        snapshot(snapshot);
+        assertView("""
+                ts\tcountry\ttotal\tn\tkwp_count
+                2024-01-01T00:00:00.000000Z\tES\t10.0\t1\t1
                 2024-01-01T01:00:00.000000Z\tES\t30.0\t1\t0
                 2024-01-01T02:00:00.000000Z\tFR\t50.0\t1\t1
                 """);

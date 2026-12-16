@@ -33,6 +33,52 @@ import org.junit.Test;
 public class QueryModelWrapperTest {
 
     @Test
+    public void testImpliedKeyOuterJoinReadsDelegate() {
+        final QueryModel model = QueryModel.FACTORY.newInstance();
+        final QueryModelWrapper wrapper = new QueryModelWrapper().of(model, 1);
+        Assert.assertFalse(wrapper.isImpliedKeyOuterJoin());
+        model.setImpliedKeyOuterJoin(true);
+        Assert.assertTrue(wrapper.isImpliedKeyOuterJoin());
+        try {
+            wrapper.setImpliedKeyOuterJoin(false);
+            Assert.fail("a wrapper must not change the model that it shares");
+        } catch (UnsupportedOperationException ignore) {
+        }
+        Assert.assertTrue(model.isImpliedKeyOuterJoin());
+    }
+
+    @Test
+    public void testMasterNullRejectedReadsDelegate() {
+        final QueryModel model = QueryModel.FACTORY.newInstance();
+        final QueryModelWrapper wrapper = new QueryModelWrapper().of(model, 1);
+        Assert.assertFalse(wrapper.isMasterNullRejected());
+        model.setMasterNullRejected(true);
+        Assert.assertTrue(wrapper.isMasterNullRejected());
+        try {
+            wrapper.setMasterNullRejected(false);
+            Assert.fail("a wrapper must not change the model that it shares");
+        } catch (UnsupportedOperationException ignore) {
+        }
+        Assert.assertTrue(model.isMasterNullRejected());
+    }
+
+    @Test
+    public void testMovableAfterOuterJoinsReadsDelegate() {
+        // A wrapper reads the model that its shared cursor shares, and leaves the model to its owner
+        final QueryModel model = QueryModel.FACTORY.newInstance();
+        final QueryModelWrapper wrapper = new QueryModelWrapper().of(model, 1);
+        Assert.assertFalse(wrapper.isMovableAfterOuterJoins());
+        model.setMovableAfterOuterJoins(true);
+        Assert.assertTrue(wrapper.isMovableAfterOuterJoins());
+        try {
+            wrapper.setMovableAfterOuterJoins(false);
+            Assert.fail("a wrapper must not change the model that it shares");
+        } catch (UnsupportedOperationException ignore) {
+        }
+        Assert.assertTrue(model.isMovableAfterOuterJoins());
+    }
+
+    @Test
     public void testViewNameIsTheDelegatesAndCascadesStopAtTheWrapper() {
         final QueryModel model = QueryModel.FACTORY.newInstance();
         final QueryModelWrapper wrapper = new QueryModelWrapper().of(model, 1);
