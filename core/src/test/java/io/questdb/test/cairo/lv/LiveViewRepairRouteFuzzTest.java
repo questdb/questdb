@@ -2442,6 +2442,14 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
         };
     }
 
+    // The timestamp of the view's lowest checkpoint, whose position must count the view's rows at or below it.
+    private long lowestRootTs() throws Exception {
+        final LongList ladder = snapshotCheckpointLadder(viewInstance());
+        final long ts = ladder.getQuick(0);
+        Assert.assertEquals("view rows at or below the lower root", queryLong("SELECT count() FROM lv WHERE ts <= " + ts), ladder.getQuick(1));
+        return ts;
+    }
+
     /**
      * The step of the checkpoint a rebuild kept below its late row at {@code lowerRootTs}, or -1 when the view has none
      * any more. Such a checkpoint is the second its timeline allocated and the lowest of it.
@@ -2460,11 +2468,12 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
      * view. Its first two commits overlap, the first of them an un-flushed lead, so the second rebuilds the view and
      * keeps a checkpoint below its late row. Each pass after them draws a pair of overlapping commits, a late row with
      * the removal of a column or of a partition of other keys applied ahead of it, a late row above or below that
-     * checkpoint, a restart, or a fault at the freeze or the publication of the next one, which a restart may follow. Every
-     * other run forces the keyed replay of the open segment. Two runs of three have a START FROM above a row of the base,
-     * and one pass of each commits another row below it, alone or with rows above it. Runs 4 to 7 select the timestamp
-     * second. The view is compared with its recompute after every pass, and the position of each checkpoint kept
-     * with the view's rows.
+     * checkpoint, a restart, or a fault at the freeze or the publication of the next one, which a restart may follow. A
+     * publication that fails after its superblock leaves its checkpoint to the passes after that restart. Every other run
+     * forces the keyed replay of the open segment. Two runs of three have a START FROM above a row of the base, and one
+     * pass of each commits another row below it, alone or with rows above it. Runs 4 to 7 select the timestamp second.
+     * The view is compared with its recompute after every pass, and the position of each checkpoint kept with the view's
+     * rows.
      * <p>
      * The second pass is steered instead, to one of the LOWER_ROOT_* outcomes by the run's number, and asserts that it got
      * there: left to the draw, about one batch in a thousand missed an outcome {@link #assertCoverage} requires. What the
@@ -2546,6 +2555,8 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
             addLowerRootRow(rnd, usedKeys, gridStart, stepMicros, step, symCount);
         }
         long lowerRootTs = Numbers.LONG_NULL;
+        // Where the publication fails that the second pass of a LOWER_ROOT_FAULT run is steered to.
+        final int steeredStage = LiveViewCheckpointTimelineStoreWriter.TEST_FAIL_AFTER_DATA_PUBLISH + run / LOWER_ROOT_STEERS % 3;
         try (LiveViewEventRecorder events = new LiveViewEventRecorder()) {
             events.start();
             job = newJob();
@@ -2573,6 +2584,11 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
                 } else {
                     pick = rnd.nextInt(12);
                 }
+                if (run == LOWER_ROOT_WHOLE_RESUME && p == 2) {
+                    // So every batch restarts over a checkpoint, whatever its other passes draw.
+                    Assert.assertNotEquals("the resume in the second pass of run " + run + " dropped the checkpoint", -1, lowerStep);
+                    Assert.assertEquals("the third pass of run " + run + " must restart", 9, pick);
+                }
                 if (pick == 10 || pick == 11) {
                     final String message = pick == 10 ? "injected lower root freeze fault" : "injected lower root publication fault";
                     final Runnable fault = () -> {
@@ -2583,7 +2599,7 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
                     } else {
                         // Before any file, which is 0, or after the data, the metadata or the superblock.
                         final int stage = isSteered
-                                ? LiveViewCheckpointTimelineStoreWriter.TEST_FAIL_AFTER_DATA_PUBLISH + run / LOWER_ROOT_STEERS % 3
+                                ? steeredStage
                                 : rnd.nextInt(LiveViewCheckpointTimelineStoreWriter.TEST_FAIL_AFTER_SUPERBLOCK_PUBLISH + 1);
                         hooks(job).setSimulateHeadMissLowerRootPublicationStart(stage == 0 ? fault : () -> job.setCheckpointTimelineTestFailureStage(stage));
                     }
@@ -2667,9 +2683,7 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
                 final boolean isRestarted = pick == 9;
                 final int kept = logged.count(LiveViewEvent.O3_HEAD_MISS_LOWER_ROOT_KEPT);
                 if (kept > 0) {
-                    final LongList ladder = snapshotCheckpointLadder(viewInstance());
-                    lowerRootTs = ladder.getQuick(0);
-                    Assert.assertEquals("view rows at or below the lower root", queryLong("SELECT count() FROM lv WHERE ts <= " + lowerRootTs), ladder.getQuick(1));
+                    lowerRootTs = lowestRootTs();
                     if (hasStart && hasDoomedPartition) {
                         lowerRootsAboveOlderRows++;
                     }
@@ -2699,6 +2713,15 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
                     driveRefreshToQuiescence(job);
                     assertRestoredFromTimeline("lv");
                     assertView(oracleSql, orderBy, "restart after pass " + p);
+                    // The rebuild's newest checkpoint has id 0. The one below it, id 1, is there only if its superblock was
+                    // published before the failure.
+                    final long lowestId = checkpointTimelineIds(viewInstance()).getQuick(0);
+                    if (isSteered) {
+                        Assert.assertEquals("lowest checkpoint of run " + run, steeredStage == LiveViewCheckpointTimelineStoreWriter.TEST_FAIL_AFTER_SUPERBLOCK_PUBLISH ? 1 : 0, lowestId);
+                    }
+                    if (lowestId == 1) {
+                        lowerRootTs = lowestRootTs();
+                    }
                 }
                 if (isSteered) {
                     Assert.assertEquals("the second pass of run " + run + " missed what it is steered to", steeredCount + 1, lowerRootSteeredCount(steered));

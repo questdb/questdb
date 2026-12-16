@@ -284,49 +284,13 @@ public class LiveViewHeadMissLowerRootTest extends AbstractLiveViewTest {
 
     @Test
     public void testClosedSegmentRepairReversionsTheLowerRoot() throws Exception {
-        // The lower root stands in a day that is closed once the late row below it arrives. The repair of that day,
-        // which reads it whole or the late key's rows alone, gives the root its new position.
-        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_PER_SEGMENT_ENABLED, "true");
-        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_SCAN_INDEX_OPEN_ROWS, 1);
-        final String query = "SELECT ts, sym, x, sum(x) OVER w v FROM base";
-        final String oracle = "SELECT ts, sym, x, sum(x)" + DAILY_ORACLE + " v FROM base";
-        for (boolean isKeyed : new boolean[]{false, true}) {
-            withOverlappedLead(query + ANCHORED_DAILY, job -> {
-                // The keyed case needs a day whose rows of other keys cost more than the index: 100 rows of 'b' in
-                // the day's first two seconds.
-                final int others = isKeyed ? 100 : 0;
-                if (isKeyed) {
-                    final StringSink rows = new StringSink();
-                    for (int i = 0; i < others; i++) {
-                        rows.put(row("00:00:0" + (i / 60) + "." + (100 + i), "b", i + ".5")).put(", ");
-                    }
-                    commitPinned(job, rows + minuteRows(1, 5) + ", " + row("00:07", "a", "8.0"));
-                } else {
-                    commitPinned(job, minuteRows(1, 5) + ", " + row("00:07", "a", "8.0"));
-                }
-                commit(job, row("00:06", "a", "0.5") + ", ('2026-01-02T00:01', 'a', 16.0)");
-                assertLowerRoots(job, 1, 0);
-                assertCheckpointRoots(view(), "2026-01-01T00:05:00.000000Z id=1 position=" + (others + 5) + "\n"
-                        + "2026-01-02T00:01:00.000000Z id=0 position=" + (others + 8) + "\n");
+        assertClosedSegmentRepairReversionsTheLowerRoot("sum(x)");
+    }
 
-                final int route = isKeyed ? LiveViewCheckpointRepairRoute.ROUTE_KEYED_CLOSED_SEGMENT : LiveViewCheckpointRepairRoute.ROUTE_SEGMENT_REBUILD;
-                final long closedSegments = job.getStatsForTest().getRouteCount(route);
-                commit(job, row("00:03:30", "a", "0.25"));
-                Assert.assertEquals(closedSegments + 1, job.getStatsForTest().getRouteCount(route));
-                assertLowerRoots(job, 1, 0);
-                assertCheckpointRoots(view(), "2026-01-01T00:05:00.000000Z id=1 position=" + (others + 6) + "\n"
-                        + "2026-01-02T00:01:00.000000Z id=0 position=" + (others + 9) + "\n");
-                assertView(oracle);
-
-                // A late row above the lower root takes the same repair and leaves the root where it stands.
-                commit(job, row("00:06:30", "a", "0.125"));
-                Assert.assertEquals(closedSegments + 2, job.getStatsForTest().getRouteCount(route));
-                assertCheckpointRoots(view(), "2026-01-01T00:05:00.000000Z id=1 position=" + (others + 6) + "\n"
-                        + "2026-01-02T00:01:00.000000Z id=0 position=" + (others + 10) + "\n");
-                assertView(oracle);
-                assertNoRefreshFaults("v");
-            });
-        }
+    @Test
+    public void testClosedSegmentRepairReversionsTheLowerRootOfRank() throws Exception {
+        // rank() keeps a partition map of its own, where sum() folds its state into the window's.
+        assertClosedSegmentRepairReversionsTheLowerRoot("rank()");
     }
 
     @Test
@@ -2282,6 +2246,52 @@ public class LiveViewHeadMissLowerRootTest extends AbstractLiveViewTest {
     private void assertBaseIsComposite() {
         try (TableReader reader = engine.getReader("base")) {
             Assert.assertTrue("the base's partition must be composite", reader.getTxFile().isPartitionComposite(0));
+        }
+    }
+
+    private void assertClosedSegmentRepairReversionsTheLowerRoot(String function) throws Exception {
+        // The lower root stands in a day that is closed once the late row below it arrives. The repair of that day,
+        // which reads it whole or the late key's rows alone, gives the root its new position.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_PER_SEGMENT_ENABLED, "true");
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_SCAN_INDEX_OPEN_ROWS, 1);
+        final String query = "SELECT ts, sym, x, " + function + " OVER w v FROM base";
+        final String oracle = "SELECT ts, sym, x, " + function + DAILY_ORACLE + " v FROM base";
+        for (boolean isKeyed : new boolean[]{false, true}) {
+            withOverlappedLead(query + ANCHORED_DAILY, job -> {
+                // The keyed case needs a day whose rows of other keys cost more than the index: 100 rows of 'b' in
+                // the day's first two seconds.
+                final int others = isKeyed ? 100 : 0;
+                if (isKeyed) {
+                    final StringSink rows = new StringSink();
+                    for (int i = 0; i < others; i++) {
+                        rows.put(row("00:00:0" + (i / 60) + "." + (100 + i), "b", i + ".5")).put(", ");
+                    }
+                    commitPinned(job, rows + minuteRows(1, 5) + ", " + row("00:07", "a", "8.0"));
+                } else {
+                    commitPinned(job, minuteRows(1, 5) + ", " + row("00:07", "a", "8.0"));
+                }
+                commit(job, row("00:06", "a", "0.5") + ", ('2026-01-02T00:01', 'a', 16.0)");
+                assertLowerRoots(job, 1, 0);
+                assertCheckpointRoots(view(), "2026-01-01T00:05:00.000000Z id=1 position=" + (others + 5) + "\n"
+                        + "2026-01-02T00:01:00.000000Z id=0 position=" + (others + 8) + "\n");
+
+                final int route = isKeyed ? LiveViewCheckpointRepairRoute.ROUTE_KEYED_CLOSED_SEGMENT : LiveViewCheckpointRepairRoute.ROUTE_SEGMENT_REBUILD;
+                final long closedSegments = job.getStatsForTest().getRouteCount(route);
+                commit(job, row("00:03:30", "a", "0.25"));
+                Assert.assertEquals(closedSegments + 1, job.getStatsForTest().getRouteCount(route));
+                assertLowerRoots(job, 1, 0);
+                assertCheckpointRoots(view(), "2026-01-01T00:05:00.000000Z id=1 position=" + (others + 6) + "\n"
+                        + "2026-01-02T00:01:00.000000Z id=0 position=" + (others + 9) + "\n");
+                assertView(oracle);
+
+                // A late row above the lower root takes the same repair and leaves the root where it stands.
+                commit(job, row("00:06:30", "a", "0.125"));
+                Assert.assertEquals(closedSegments + 2, job.getStatsForTest().getRouteCount(route));
+                assertCheckpointRoots(view(), "2026-01-01T00:05:00.000000Z id=1 position=" + (others + 6) + "\n"
+                        + "2026-01-02T00:01:00.000000Z id=0 position=" + (others + 10) + "\n");
+                assertView(oracle);
+                assertNoRefreshFaults("v");
+            });
         }
     }
 
