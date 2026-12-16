@@ -47,14 +47,14 @@ import io.questdb.std.ObjList;
  * Satisfies the outer columns of a block whose source join has a step that null-extends its master: a RIGHT, FULL or
  * SPLICE join. Every outer column gets a carrier, a column that holds the outer value on every row the join holds at a
  * step and that the join has not null-extended there. The first step that reads an outer column introduces the
- * carriers: a domain crossed into the leading input, or the slave's own when the step is a RIGHT join. Every RIGHT or
- * FULL step from there on gives its slave carriers keyed on the carriers before it, so each row it preserves still
- * carries the outer values, and its ON condition reads the slave's carriers. A FULL step then splits the join: the
- * steps up to it become a nested join under a projection that takes each carrier from the master side, unless a
- * marker column the master side holds reads NULL, and from the slave side otherwise.
+ * carriers: a domain crossed into the leading input, or the slave's own when the step is a RIGHT join. Every RIGHT,
+ * FULL or SPLICE step from there on gives its slave carriers keyed on the carriers before it, so each row it preserves
+ * still carries the outer values, and its ON condition reads the slave's carriers; a SPLICE step, which joins on its
+ * keys, so splices the rows of each outer row apart from those of the others. A FULL or SPLICE step then splits the
+ * join: the steps up to it become a nested join under a projection that takes each carrier from the master side,
+ * unless a marker column the master side holds reads NULL, and from the slave side otherwise.
  */
 final class OuterJoinCarriers implements Mutable {
-    static final String SPLICE_CORRELATION = "outer column reference at or before a SPLICE join is not supported in a LATERAL sub-query";
     private final IntList carrierIds = new IntList();
     private final OuterColumnMapping mapping;
     private final OptimiserContext context;
@@ -327,12 +327,6 @@ final class OuterJoinCarriers implements Mutable {
         final boolean isTrailing = first > last && outerIds.size() > 0;
         int from = first;
         if (first <= last) {
-            for (int i = first; i <= last; i++) {
-                final JoinInput step = join.getOrderedInputs().getQuick(i);
-                if (step.getJoinType().isMasterNulling() && step.getJoinType().isTemporal()) {
-                    throw SqlException.$(step.getPosition(), SPLICE_CORRELATION);
-                }
-            }
             final ObjList<JoinInput> steps = join.getOrderedInputs();
             final JoinKind firstType = steps.getQuick(first).getJoinType();
             if (first == 0 || !firstType.isMasterNulling() || firstType.isSlaveNulling()) {

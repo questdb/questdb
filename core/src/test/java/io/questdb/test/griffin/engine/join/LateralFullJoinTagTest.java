@@ -2835,7 +2835,7 @@ public class LateralFullJoinTagTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testScalarAggregateFromSubQueryEdgeCasesAndAsofJoin() throws Exception {
+    public void testScalarAggregateFromSubQueryEdgeCasesAndTemporalJoins() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE o (id INT, n INT)");
             execute("INSERT INTO o VALUES (1, 1), (2, 1), (3, 1), (NULL, 1)");
@@ -3081,6 +3081,45 @@ public class LateralFullJoinTagTest extends AbstractCairoTest {
                         SELECT a.x, s.y, s2.cnt
                         FROM (SELECT ts, x FROM ts_a WHERE ts_a.k = o_sp.k) a
                         ASOF JOIN ts_s s
+                        RIGHT JOIN (SELECT count(*) AS cnt FROM b_sp WHERE b_sp.k = o_sp.k) s2 ON s2.cnt = a.x
+                    ) lat
+                    ORDER BY o_sp.k, lat.x, lat.y, lat.cnt
+                    """)
+                    .expectSize()
+                    .returns("""
+                            k\tx\ty\tcnt
+                            1\t2\t200\t2
+                            2\t0\t100\t0
+                            """);
+
+            // Correlated SPLICE JOIN ahead of a RIGHT/FULL JOIN with a scalar aggregate: each outer row splices its own ts_a rows
+            assertQuery("""
+                    SELECT o_sp.k, lat.x, lat.y, lat.cnt
+                    FROM o_sp
+                    LEFT JOIN LATERAL (
+                        SELECT a.x, s.y, s2.cnt
+                        FROM (SELECT ts, x FROM ts_a WHERE ts_a.k = o_sp.k) a
+                        SPLICE JOIN ts_s s
+                        FULL JOIN (SELECT count(*) AS cnt FROM b_sp WHERE b_sp.k = o_sp.k) s2 ON a.x = s2.cnt
+                    ) lat ON true
+                    ORDER BY o_sp.k, lat.x, lat.y, lat.cnt
+                    """)
+                    .returns("""
+                            k\tx\ty\tcnt
+                            1\t0\t100\tnull
+                            1\t2\t200\t2
+                            1\t5\t200\tnull
+                            2\t0\t100\t0
+                            2\t5\t200\tnull
+                            """);
+
+            assertQuery("""
+                    SELECT o_sp.k, lat.x, lat.y, lat.cnt
+                    FROM o_sp
+                    CROSS JOIN LATERAL (
+                        SELECT a.x, s.y, s2.cnt
+                        FROM (SELECT ts, x FROM ts_a WHERE ts_a.k = o_sp.k) a
+                        SPLICE JOIN ts_s s
                         RIGHT JOIN (SELECT count(*) AS cnt FROM b_sp WHERE b_sp.k = o_sp.k) s2 ON s2.cnt = a.x
                     ) lat
                     ORDER BY o_sp.k, lat.x, lat.y, lat.cnt

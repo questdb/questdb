@@ -4527,19 +4527,20 @@ public class AsOfJoinTest extends AbstractCairoTest {
                             20\tnull
                             20\t2
                             """);
-            // Full 8-row SPLICE JOIN: out-of-range rows 1, 3, 7, 8 must match no slave row
+            // Full 8-row SPLICE JOIN: out-of-range rows 1, 3, 7, 8 must match no slave row, while rows 2, 4, 5 and 6
+            // pair with the latest slave row of their keys, as in ASOF JOIN
             assertQuery("SELECT a.id, b.v FROM ma a SPLICE JOIN sb b ON a.t1 = b.t AND a.t2 = b.t")
                     .noLeakCheck().noRandomAccess().returns("""
                             id\tv
                             null\t10
                             1\tnull
                             null\t20
-                            2\t10
+                            2\t20
                             null\t30
                             3\tnull
-                            4\tnull
+                            4\t30
                             null\t50
-                            5\tnull
+                            5\t50
                             null\t60
                             6\t60
                             7\tnull
@@ -7245,13 +7246,18 @@ public class AsOfJoinTest extends AbstractCairoTest {
             // SPLICE self-join returns the same rows as SPLICE against a copy of the table
             final String spliceCopyQuery = "SELECT t1.id, t2.id FROM t t1 SPLICE JOIN u t2 ON t1.s = t2.s AND t1.s2 = t2.s";
             final String spliceSelfQuery = "SELECT t1.id, t2.id FROM t t1 SPLICE JOIN t t2 ON t1.s = t2.s AND t1.s2 = t2.s";
+            // the master keys (s, s2) of rows 2, 5 and 6 match no slave key (s, s), and slave rows 2, 5 and 6 pair with
+            // the latest master row of their keys (A, A), (B, B) and (NULL, NULL)
             final String expectedSplice = """
                     id\tid1
                     1\t1
+                    1\t2
                     2\tnull
                     3\t3
                     4\t4
+                    3\t5
                     5\tnull
+                    4\t6
                     6\tnull
                     7\t7
                     """;
@@ -7264,16 +7270,31 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .returns(expectedSplice);
             // t1.s pairs with its namesake t2.s and with t2.s2, so the master column t1.s needs one encoding;
-            // only SPLICE keeps both keys, the other joins turn t2.s = t2.s2 into a filter
+            // only SPLICE keeps both keys, the other joins turn t2.s = t2.s2 into a filter. The slave keys (s, s2) of
+            // rows 2, 5 and 6 match no master key (s, s), and master rows 2, 5 and 6 pair with the latest slave row of
+            // their keys (A, A), (B, B) and (NULL, NULL).
+            final String expectedMasterSharedSplice = """
+                    id\tid1
+                    1\t1
+                    null\t2
+                    2\t1
+                    3\t3
+                    4\t4
+                    null\t5
+                    5\t3
+                    null\t6
+                    6\t4
+                    7\t7
+                    """;
             for (String on : new String[]{"t1.s = t2.s AND t1.s = t2.s2", "t1.s = t2.s2 AND t1.s = t2.s"}) {
                 assertQuery("SELECT t1.id, t2.id FROM t t1 SPLICE JOIN u t2 ON " + on)
                         .noLeakCheck()
                         .noRandomAccess()
-                        .returns(expectedSplice);
+                        .returns(expectedMasterSharedSplice);
                 assertQuery("SELECT t1.id, t2.id FROM t t1 SPLICE JOIN t t2 ON " + on)
                         .noLeakCheck()
                         .noRandomAccess()
-                        .returns(expectedSplice);
+                        .returns(expectedMasterSharedSplice);
             }
 
             // SYMBOL and VARCHAR keys sharing a column compare VARCHAR values
@@ -7835,11 +7856,14 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     "SPLICE JOIN (select sym, ts from y) y ON(sym)";
             expected = String.format("""
                     sym\tts\tsym1\tts1
+                    \t\t2\t2000-01-01T00:00:00.000000%2$s
                     1\t2000-01-01T00:00:00.000000%1$s\t\t
+                    \t\t4\t2000-01-01T00:00:01.000000%2$s
                     3\t2000-01-01T00:00:01.000000%1$s\t\t
                     1\t2000-01-01T00:00:02.000000%1$s\t1\t2000-01-01T00:00:02.000000%2$s
                     2\t2000-01-01T00:00:03.000000%1$s\t2\t2000-01-01T00:00:03.000000%2$s
-                    4\t2000-01-01T00:00:04.000000%1$s\t\t
+                    3\t2000-01-01T00:00:01.000000%1$s\t3\t2000-01-01T00:00:04.000000%2$s
+                    4\t2000-01-01T00:00:04.000000%1$s\t4\t2000-01-01T00:00:01.000000%2$s
                     """, leftSuffix, rightSuffix);
             assertQuery(query)
                     .noRandomAccess()
@@ -10098,11 +10122,14 @@ public class AsOfJoinTest extends AbstractCairoTest {
                     "SPLICE JOIN (select sym2 s, ts from x) x2 ON(s)";
             expected = replaceTimestampSuffix("""
                     s\tts\ts1\tts1
+                    \t\t2\t2000-01-01T00:00:00.000000Z
                     1\t2000-01-01T00:00:00.000000Z\t\t
+                    \t\t4\t2000-01-01T00:00:01.000000Z
                     3\t2000-01-01T00:00:01.000000Z\t\t
                     1\t2000-01-01T00:00:02.000000Z\t1\t2000-01-01T00:00:02.000000Z
                     2\t2000-01-01T00:00:03.000000Z\t2\t2000-01-01T00:00:03.000000Z
-                    4\t2000-01-01T00:00:04.000000Z\t\t
+                    3\t2000-01-01T00:00:01.000000Z\t3\t2000-01-01T00:00:04.000000Z
+                    4\t2000-01-01T00:00:04.000000Z\t4\t2000-01-01T00:00:01.000000Z
                     """, leftTableTimestampType.getTypeName());
             assertQuery(query)
                     .noRandomAccess()

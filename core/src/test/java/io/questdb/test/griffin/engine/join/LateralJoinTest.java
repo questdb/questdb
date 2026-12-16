@@ -10991,14 +10991,15 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
-    // The SPLICE join follows the INNER join whose ON clause reads the outer row alone. The body runs
-    // with o.x as a constant, the SPLICE join reading a copy of the INNER join, while the LATERAL
-    // query fails.
+    // The SPLICE join follows the INNER join whose ON clause reads the outer row alone. The LATERAL query
+    // matches the body run with o.x as a constant, the SPLICE join reading a copy of the INNER join.
     @Test
     public void testLateralOuterOnlyConditionBeforeSpliceJoin() throws Exception {
         assertMemoryLeak(() -> {
             createSpliceTables();
-            assertSpliceAfterJoinRejectedInLateral("a JOIN c ON c.sid = a.id + 11 AND {X} > 1 SPLICE JOIN b WHERE a.x = {X}");
+            createSpliceKeyRows();
+            assertLateralMatchesPerOuterRow("a JOIN c ON c.sid = a.id + 11 AND {X} > 1 SPLICE JOIN b WHERE a.x = {X}");
+            assertLateralMatchesPerOuterRow("a JOIN c ON c.sid = a.id + 0 AND {X} > 1 SPLICE JOIN b WHERE a.x = {X}");
         });
     }
 
@@ -11729,17 +11730,17 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
-    // c's ON clause reads o.x, and WHERE keys o.x on b, which a SPLICE or ASOF join joins after c. The
-    // ASOF query matches its body run once per outer row; the SPLICE queries fail, while their bodies run.
+    // c's ON clause reads o.x, and WHERE keys o.x on b, which a SPLICE or ASOF join joins after c. Each
+    // query matches its body run once per outer row.
     @Test
     public void testLateralOuterConditionBeforeSpliceJoinKeyOnSlave() throws Exception {
         assertMemoryLeak(() -> {
             createSpliceTables();
-            assertSpliceAfterJoinRejectedInLateral("a JOIN c ON c.sid = a.id + 11 AND {X} > 1 SPLICE JOIN b WHERE b.k = {X}");
-            assertSpliceAfterJoinRejectedInLateral("a JOIN c ON c.sid = a.id + 11 + {X} SPLICE JOIN b WHERE b.k = {X}");
-            assertSpliceAfterJoinRejectedInLateral("a JOIN c ON c.sid = a.id + 0 AND {X} > 1 SPLICE JOIN b JOIN c d ON d.id = b.id + 80 WHERE d.sid = {X}");
-
             createSpliceKeyRows();
+            assertLateralMatchesPerOuterRow("a JOIN c ON c.sid = a.id + 11 AND {X} > 1 SPLICE JOIN b WHERE b.k = {X}");
+            assertLateralMatchesPerOuterRow("a JOIN c ON c.sid = a.id + 11 + {X} SPLICE JOIN b WHERE b.k = {X}");
+            assertLateralMatchesPerOuterRow("a JOIN c ON c.sid = a.id + 0 AND {X} > 1 SPLICE JOIN b WHERE b.k = {X}");
+            assertLateralMatchesPerOuterRow("a JOIN c ON c.sid = a.id + 0 AND {X} > 1 SPLICE JOIN b JOIN c d ON d.id = b.id + 80 WHERE d.sid = {X}");
             assertLateralMatchesPerOuterRow("a JOIN c ON c.sid = a.id + 0 AND {X} > 1 ASOF JOIN b WHERE b.k = {X}");
         });
     }
@@ -11750,7 +11751,9 @@ public class LateralJoinTest extends AbstractCairoTest {
     public void testLateralOuterConditionBeforeSpliceThenRightJoin() throws Exception {
         assertMemoryLeak(() -> {
             createSpliceTables();
-            assertSpliceAfterJoinRejectedInLateral("a JOIN c ON c.sid = a.id + 0 AND {X} > 1 SPLICE JOIN b RIGHT JOIN c e ON e.sid = b.k WHERE e.sid = {X}");
+            createSpliceKeyRows();
+            assertLateralMatchesPerOuterRow("a JOIN c ON c.sid = a.id + 0 AND {X} > 1 SPLICE JOIN b RIGHT JOIN c e ON e.sid = b.k WHERE e.sid = {X}");
+            assertLateralMatchesPerOuterRow("a JOIN c ON c.sid = a.id + 0 AND {X} > 1 SPLICE JOIN b RIGHT JOIN c e ON e.sid = b.k");
         });
     }
 
@@ -30646,13 +30649,6 @@ public class LateralJoinTest extends AbstractCairoTest {
                 (4, 3, 40.0, 400.0, '2024-01-01T02:30:00.000000Z'),
                 (5, 3, 50.0, 500.0, '2024-01-01T02:45:00.000000Z')
                 """);
-    }
-
-    private void assertSpliceAfterJoinRejectedInLateral(String body) throws Exception {
-        final String perOuterRow = "SELECT a.id aid, b.id sid FROM " + body.replace("{X}", "3");
-        assertQuery(perOuterRow).noLeakCheck().noRandomAccess().withPlanContaining("Splice Join", "Materialize").returns("aid\tsid\n");
-        final String lateral = "SELECT o.id, l.aid, l.sid FROM o JOIN LATERAL (SELECT a.id aid, b.id sid FROM " + body.replace("{X}", "o.x") + ") l";
-        assertQuery(lateral).noLeakCheck().fails(lateral.indexOf("SPLICE"), "outer column reference at or before a SPLICE join is not supported in a LATERAL sub-query");
     }
 
     // Runs the query 60 times, with the filter on a sub-query that rnd_int() makes NULL in about

@@ -242,7 +242,8 @@ final class RowCopyPlanning {
      * where it reads them otherwise than once, see {@link PlanToFactoryRules#inputAccess}, and the input serves that
      * read only by computing its rows again or not at all. It reads them by row id from a copy with row ids, see
      * {@link #copyRows}, which a light hash join takes in batches, of its master as of its slave, and a light temporal
-     * join copies a slave without random access within the join budget. It reads them once more from copies that
+     * join copies a slave without random access within the join budget, as a SPLICE join copies an input a join gives,
+     * see {@link #isJoinCopied}. It reads them once more from copies that
      * replay them, see {@link #copyRowsForReread}, falling back to computing them once more at the memory limit, unless
      * it passes their row ids on to its own consumer, see {@link PlanToFactoryRules#isInputRowIdPassedOn}. It reads
      * them again for each row of another input from strict copies, which fail at the memory limit, as the map of a hash
@@ -256,9 +257,10 @@ final class RowCopyPlanning {
         switch (PlanToFactoryRules.inputAccess(consumer, index)) {
             case BY_ROW_ID -> {
                 // the first step reads the master by row id
-                final boolean isBatched = ordered != null && ordered.getQuick(Math.max(index, 1)).getAlgorithm() == JoinInput.Algorithm.LIGHT_HASH;
+                final JoinInput reader = ordered != null ? ordered.getQuick(Math.max(index, 1)) : null;
+                final boolean isBatched = reader != null && reader.getAlgorithm() == JoinInput.Algorithm.LIGHT_HASH;
                 if (!copyRows(input, isBatched ? RowCopy.RANDOM_ACCESS_IN_BATCHES : RowCopy.RANDOM_ACCESS, PlanToFactoryRules.InputAccess.BY_ROW_ID)
-                        && step != null && step.getAlgorithm() == JoinInput.Algorithm.TEMPORAL && input.getOutputCopy() == null
+                        && reader != null && isJoinCopied(reader, index, input) && input.getOutputCopy() == null
                         && !isRandomAccess(input)) {
                     input.setOutputCopy(RowCopy.JOIN_RANDOM_ACCESS);
                 }
@@ -307,6 +309,22 @@ final class RowCopyPlanning {
         final boolean isCopied = step.getAlgorithm() == JoinInput.Algorithm.SPLICE && !context.isFullFatJoins()
                 && PlanToFactoryRules.masterCopyRejectedColumn(join, index) < 0;
         step.setMasterCopy(isCopied ? RowCopy.JOIN_RANDOM_ACCESS : null);
+    }
+
+    /**
+     * True when the step {@code reader} reads a copy with row ids of its input {@code index}, which has no random
+     * access and which no copy gives it otherwise, see {@link #copyRows}: a light temporal step its slave, within the
+     * join budget, and a SPLICE step an input whose rows a join gives and a copy carries every column of, see
+     * {@link PlanToFactoryRules#copyRejectedColumn}, as it reads a copy of the join of the inputs before it, see
+     * {@link #copyMaster}. Full-fat mode rejects the SPLICE step, so the step takes no copy there.
+     */
+    private boolean isJoinCopied(JoinInput reader, int index, LogicalPlan input) {
+        return switch (reader.getAlgorithm()) {
+            case TEMPORAL -> index > 0;
+            case SPLICE -> !context.isFullFatJoins() && rowSource(input) instanceof JoinPlan
+                    && PlanToFactoryRules.copyRejectedColumn(input) < 0;
+            case null, default -> false;
+        };
     }
 
     /**

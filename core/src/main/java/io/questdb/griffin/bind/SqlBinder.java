@@ -188,14 +188,22 @@ public final class SqlBinder implements Mutable {
     }
 
     /**
-     * Binds the model in the current scope, which the caller cleared, into an unoptimised plan.
+     * Binds the model in the current scope, which the caller cleared, into an unoptimised plan. The model nests its
+     * levels below its own top level, see {@link #enterModel}, also where it is a sub-query of an expression of the
+     * statement, so sub-queries of expressions nest in one another without the model depth limit.
      */
     public LogicalPlan bind(QueryModel model, SqlParserCallback parserCallback, SqlExecutionContext executionContext) throws SqlException {
         this.parserCallback = parserCallback;
         ctx.scope().hintAliasRoot = model;
-        final LogicalPlan plan = model.isUpdate() ? updateBinder.bind(model, executionContext) : bindQuery(model, executionContext);
-        referencedColumns.mark(plan, ctx.functionBinder);
-        return plan;
+        final int outerModelDepth = modelDepth;
+        modelDepth = 0;
+        try {
+            final LogicalPlan plan = model.isUpdate() ? updateBinder.bind(model, executionContext) : bindQuery(model, executionContext);
+            referencedColumns.mark(plan, ctx.functionBinder);
+            return plan;
+        } finally {
+            modelDepth = outerModelDepth;
+        }
     }
 
     /**

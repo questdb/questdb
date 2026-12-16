@@ -453,8 +453,9 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                             id	k	id1	k1
                             null	null	10	1
                             1	1	11	1
-                            2	1	10	1
-                            1	1	13	1
+                            null	null	12	2
+                            2	1	11	1
+                            2	1	13	1
                             3	2	12	2
                             4	3	null	null
                             """
@@ -468,7 +469,8 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                             lid	rid
                             null	10
                             1	11
-                            2	10
+                            null	12
+                            2	11
                             3	12
                             """
             );
@@ -481,8 +483,9 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                             lid	rid
                             null	10
                             1	11
-                            2	10
-                            1	13
+                            null	12
+                            2	11
+                            2	13
                             3	12
                             4	null
                             """
@@ -533,7 +536,7 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                             null	10
                             1	10
                             2	10
-                            1	11
+                            2	11
                             3	null
                             4	null
                             """
@@ -579,7 +582,7 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                     null,
                     """
                             count
-                            6
+                            7
                             """
             );
             assertJoin(
@@ -590,7 +593,7 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                     """
                             lid	rid
                             null	10
-                            1	11
+                            null	12
                             """
             );
         });
@@ -607,8 +610,8 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                     lid	rid
                     null	10
                     1	11
-                    2	10
-                    1	13
+                    2	11
+                    2	13
                     4	null
                     """;
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
@@ -662,8 +665,9 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                             lid	rid
                             null	10
                             1	11
-                            2	10
-                            1	13
+                            null	12
+                            2	11
+                            2	13
                             3	12
                             4	null
                             """
@@ -736,6 +740,7 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                             lid	rid
                             null	10
                             1	11
+                            null	12
                             2	null
                             null	13
                             3	null
@@ -761,6 +766,7 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                             lid	rid
                             null	10
                             1	11
+                            null	12
                             2	null
                             null	13
                             3	null
@@ -786,6 +792,7 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                             lid	rid
                             null	10
                             1	11
+                            null	12
                             2	null
                             null	13
                             3	null
@@ -811,8 +818,9 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                             lid	rid	sym	sym1
                             null	10		A
                             1	11	A	A
-                            2	10	A	A
-                            1	13	A	A
+                            null	12		B
+                            2	11	A	A
+                            2	13	A	A
                             3	12	B	B
                             4	null	C\t
                             """
@@ -854,8 +862,31 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
             assertQuery("SELECT l.id FROM lp_tc_m l SPLICE JOIN lp_tc_s r ON l.v<r.v").noLeakCheck().fails(55, "unsupported SPLICE join expression [expr='l.v < r.v']");
             assertQuery("SELECT l.id FROM lp_tc_m l SPLICE JOIN lp_tc_s r ON l.k=r.sym").noLeakCheck().fails(56, "join column type mismatch");
             assertQuery("SELECT l.id FROM lp_tc_m l SPLICE JOIN lp_tc_s r ON(k)").noLeakCheck().fullFatJoins().fails(27, "splice join doesn't support full fat mode");
-            assertQuery("SELECT l.id FROM (SELECT m.id,m.k,m.ts FROM lp_tc_m m ASOF JOIN lp_tc_s s ON(k)) l SPLICE JOIN lp_tc_s r ON(k)").noLeakCheck().fails(83, "left side of splice join doesn't support random access");
-            assertQuery("SELECT l.id FROM lp_tc_m l SPLICE JOIN (SELECT m.id,m.k,m.ts FROM lp_tc_m m ASOF JOIN lp_tc_s s ON(k)) r ON(k)").noLeakCheck().fails(27, "right side of splice join doesn't support random access");
+            assertQuery("SELECT l.id lid,r.id rid FROM (SELECT m.id,m.k,m.ts FROM lp_tc_m m ASOF JOIN lp_tc_s s ON(k)) l SPLICE JOIN lp_tc_s r ON(k)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Materialize")
+                    .returns("""
+                            lid	rid
+                            null	10
+                            1	11
+                            null	12
+                            2	11
+                            2	13
+                            3	12
+                            4	null
+                            """);
+            assertQuery("SELECT l.id lid,r.id rid FROM lp_tc_m l SPLICE JOIN (SELECT m.id,m.k,m.ts FROM lp_tc_m m ASOF JOIN lp_tc_s s ON(k)) r ON(k)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Materialize")
+                    .returns("""
+                            lid	rid
+                            1	1
+                            2	2
+                            3	3
+                            4	4
+                            """);
             assertJoin(
                     "SELECT l.id lid,r.id rid FROM lp_tc_m l SPLICE JOIN lp_tc_s r ON(k)",
                     false,
@@ -875,8 +906,9 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                             lid	rid
                             null	10
                             1	11
-                            2	10
-                            1	13
+                            null	12
+                            2	11
+                            2	13
                             3	12
                             4	null
                             """
@@ -907,7 +939,6 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                     """
                             lid	rid
                             1	11
-                            1	13
                             """
             );
             assertJoin(
@@ -929,7 +960,6 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                     """
                             lid	rid
                             null	10
-                            2	10
                             """
             );
             assertJoin(
@@ -951,6 +981,7 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                     """
                             lid	rid
                             null	10
+                            null	12
                             4	null
                             """
             );
@@ -993,7 +1024,8 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                             """,
                     """
                             lid	rid
-                            2	10
+                            2	11
+                            2	13
                             3	12
                             4	null
                             """
@@ -1006,7 +1038,6 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
                     """
                             lid	rid
                             1	11
-                            1	13
                             """
             );
             assertJoin(

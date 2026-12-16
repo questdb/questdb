@@ -11247,6 +11247,15 @@ public class WindowJoinTest extends AbstractCairoTest {
                     .withPlanContaining("Splice Join", "Materialize")
                     .returns(queryResult(spliceOverJoin.formatted("w_ref")));
 
+            // as does a SPLICE JOIN over a sub-query that joins
+            final String spliceOverSubQueryJoin = "SELECT * FROM (SELECT * FROM %s a ASOF JOIN quotes b ON (a.sym = b.sym)) w SPLICE JOIN quotes q";
+            assertQuery(spliceOverSubQueryJoin.formatted(SORTED_WINDOW_JOIN))
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .sizeMayVary()
+                    .withPlanContaining("Splice Join", "Materialize")
+                    .returns(queryResult(spliceOverSubQueryJoin.formatted("w_ref")));
+
             final String horizonRejection = "left-hand side of HORIZON JOIN can only be a table with an optional filter";
             final String spliceRejection = "left side of splice join doesn't support random access";
             final String noTimestamp = "left side of time series join has no timestamp";
@@ -11278,8 +11287,6 @@ public class WindowJoinTest extends AbstractCairoTest {
                     {horizonOverMaster("(" + sortedUnion + " UNION ALL " + laterTradesOfB + ")"), "HORIZON", noTimestamp},
                     {"SELECT * FROM ((" + SORTED_WINDOW_JOIN + " EXCEPT " + symbolB + ") UNION ALL " + laterTradesOfB + ") w SPLICE JOIN quotes q", "SPLICE", noTimestamp},
                     {"SELECT * FROM (" + SORTED_WINDOW_JOIN + " UNION " + symbolB + ") w SPLICE JOIN quotes q", "SPLICE", noTimestamp},
-                    // a join offers no random access
-                    {"SELECT * FROM (SELECT * FROM " + SORTED_WINDOW_JOIN + " a ASOF JOIN quotes b ON (a.sym = b.sym)) w SPLICE JOIN quotes q", "SPLICE", spliceRejection},
                     // no ORDER BY on the timestamp of the sub-query
                     {"SELECT * FROM (" + ROW_ID_JOIN_WINDOW_JOIN + ") w SPLICE JOIN quotes q ORDER BY w.ts", "SPLICE", spliceRejection},
                     {"SELECT * FROM (" + ROW_ID_JOIN_WINDOW_JOIN + ") w SPLICE JOIN quotes q", "SPLICE", spliceRejection},

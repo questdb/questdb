@@ -1617,10 +1617,7 @@ final class JoinFactoryGenerator implements Mutable {
             final RecordSink slaveKeySink = joinKeys.createSlaveSink(configuration, asm, slaveMetadata);
             final ArrayColumnTypes valueTypes = frame.valueTypes;
             valueTypes.clear();
-            valueTypes.add(LONG); // master previous
-            valueTypes.add(LONG); // master current
-            valueTypes.add(LONG); // slave previous
-            valueTypes.add(LONG); // slave current
+            valueTypes.add(LONG); // the offset of the key's state
             final int columnSplit = masterMetadata.getColumnCount();
             frame.commitResources(mark);
             return new SpliceJoinLightRecordCursorFactory(configuration, joinMetadata, master, slave, joinKeys.keyTypes,

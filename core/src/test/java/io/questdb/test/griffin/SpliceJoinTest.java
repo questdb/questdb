@@ -47,6 +47,7 @@ import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
+import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
@@ -424,6 +425,104 @@ public class SpliceJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testKeyedSplicePairsRowsOfTheirOwnKey() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (k INT, mv INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE s (k INT, sv INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO m VALUES
+                    (1, 10, '2024-01-01T00:00:01'),
+                    (2, 20, '2024-01-01T00:00:01'),
+                    (1, 11, '2024-01-01T00:00:02'),
+                    (2, 21, '2024-01-01T00:00:03'),
+                    (1, 12, '2024-01-01T00:00:03'),
+                    (1, 13, '2024-01-01T00:00:03'),
+                    (NULL, 30, '2024-01-01T00:00:04'),
+                    (3, 40, '2024-01-01T00:00:05'),
+                    (3, 41, '2024-01-01T00:00:05')
+                    """);
+            execute("""
+                    INSERT INTO s VALUES
+                    (2, 200, '2024-01-01T00:00:00'),
+                    (2, 201, '2024-01-01T00:00:01'),
+                    (1, 100, '2024-01-01T00:00:01'),
+                    (2, 202, '2024-01-01T00:00:02'),
+                    (1, 101, '2024-01-01T00:00:03'),
+                    (NULL, 300, '2024-01-01T00:00:03'),
+                    (2, 203, '2024-01-01T00:00:04'),
+                    (3, 400, '2024-01-01T00:00:05'),
+                    (3, 401, '2024-01-01T00:00:05'),
+                    (3, 402, '2024-01-01T00:00:05'),
+                    (4, 500, '2024-01-01T00:00:05')
+                    """);
+            final String expected = """
+                    mk\tmv\tsk\tsv
+                    null\tnull\tnull\t300
+                    null\t30\tnull\t300
+                    1\t10\t1\t100
+                    1\t11\t1\t100
+                    1\t12\t1\t101
+                    1\t13\t1\t101
+                    null\tnull\t2\t200
+                    2\t20\t2\t201
+                    2\t20\t2\t202
+                    2\t21\t2\t202
+                    2\t21\t2\t203
+                    3\t40\t3\t400
+                    3\t41\t3\t401
+                    3\t41\t3\t402
+                    null\tnull\t4\t500
+                    """;
+            assertQuery("SELECT m.k mk, m.mv, s.k sk, s.sv FROM m SPLICE JOIN s ON m.k = s.k ORDER BY s.k, m.mv, s.sv")
+                    .returns(expected);
+            assertQuery("SELECT m.k mk, m.mv, s.k sk, s.sv FROM s SPLICE JOIN m ON m.k = s.k ORDER BY s.k, m.mv, s.sv")
+                    .returns(expected);
+            final String perKey = """
+                    SELECT * FROM (
+                        SELECT m.k mk, m.mv, s.k sk, s.sv FROM (SELECT * FROM m WHERE k = 1) m SPLICE JOIN (SELECT * FROM s WHERE k = 1) s
+                        UNION ALL SELECT m.k, m.mv, s.k, s.sv FROM (SELECT * FROM m WHERE k = 2) m SPLICE JOIN (SELECT * FROM s WHERE k = 2) s
+                        UNION ALL SELECT m.k, m.mv, s.k, s.sv FROM (SELECT * FROM m WHERE k = 3) m SPLICE JOIN (SELECT * FROM s WHERE k = 3) s
+                        UNION ALL SELECT m.k, m.mv, s.k, s.sv FROM (SELECT * FROM m WHERE k = 4) m SPLICE JOIN (SELECT * FROM s WHERE k = 4) s
+                        UNION ALL SELECT m.k, m.mv, s.k, s.sv FROM (SELECT * FROM m WHERE k IS NULL) m SPLICE JOIN (SELECT * FROM s WHERE k IS NULL) s
+                    ) ORDER BY sk, mv, sv
+                    """;
+            assertQuery(perKey).returns(expected);
+        });
+    }
+
+    @Test
+    public void testKeyedSpliceMatchesSplicePerKey() throws Exception {
+        assertMemoryLeak(() -> {
+            final Rnd rnd = TestUtils.generateRandom(LOG);
+            for (int round = 0; round < 8; round++) {
+                final int masterRows = 1 + rnd.nextInt(300);
+                final int slaveRows = 1 + rnd.nextInt(300);
+                final int keyCount = 1 + rnd.nextInt(5);
+                final int masterStep = 1 + rnd.nextInt(4);
+                final int slaveStep = 1 + rnd.nextInt(4);
+                execute("CREATE TABLE m (k INT, mv LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR");
+                execute("CREATE TABLE s (k INT, sv LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR");
+                insertRandomKeyRows(rnd, "m", masterRows, keyCount, masterStep);
+                insertRandomKeyRows(rnd, "s", slaveRows, keyCount, slaveStep);
+                final StringSink perKey = new StringSink();
+                perKey.put("SELECT * FROM (");
+                for (int key = 0; key <= keyCount; key++) {
+                    final String filter = key == keyCount ? "k IS NULL" : "k = " + key;
+                    if (key > 0) {
+                        perKey.put(" UNION ALL ");
+                    }
+                    perKey.put("SELECT m.mv, s.sv FROM (SELECT * FROM m WHERE ").put(filter).put(") m SPLICE JOIN (SELECT * FROM s WHERE ")
+                            .put(filter).put(") s");
+                }
+                perKey.put(") ORDER BY mv, sv");
+                assertSqlCursors(perKey, "SELECT m.mv, s.sv FROM m SPLICE JOIN s ON m.k = s.k ORDER BY mv, sv");
+                execute("DROP TABLE m");
+                execute("DROP TABLE s");
+            }
+        });
+    }
+
+    @Test
     public void testOrderInsensitiveAggregateOverDescendingInput() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, qty LONG) TIMESTAMP(ts) PARTITION BY DAY");
@@ -460,10 +559,22 @@ public class SpliceJoinTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .returns(unkeyed);
+            // (qty, bid) pairs: A splices to (null, 10), (1, 10), (1, 30), (3, 30), (3, 50) and B to (null, 20), (2, 25),
+            // (2, 40), (4, 40)
             final String keyed = """
                     count\tsum\tsum1
-                    9\t14\t225
+                    9\t16\t255
                     """;
+            assertQuery("""
+                    SELECT count(), sum(qty), sum(bid) FROM (
+                        SELECT t.qty, q.bid FROM (SELECT * FROM trades WHERE sym = 'A') t SPLICE JOIN (SELECT * FROM quotes WHERE sym = 'A') q
+                        UNION ALL
+                        SELECT t.qty, q.bid FROM (SELECT * FROM trades WHERE sym = 'B') t SPLICE JOIN (SELECT * FROM quotes WHERE sym = 'B') q
+                    )
+                    """)
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns(keyed);
             assertQuery("WITH d AS (SELECT * FROM trades ORDER BY ts DESC) SELECT count(), sum(t.qty), sum(q.bid) FROM d t SPLICE JOIN quotes q ON (sym)")
                     .noRandomAccess()
                     .expectSize()
@@ -649,6 +760,27 @@ public class SpliceJoinTest extends AbstractCairoTest {
         } finally {
             execute("DROP TABLE p");
         }
+    }
+
+    private static void insertRandomKeyRows(Rnd rnd, String table, int rows, int keyCount, int step) throws SqlException {
+        final StringSink sql = new StringSink();
+        sql.put("INSERT INTO ").put(table).put(" VALUES ");
+        long seconds = 0;
+        for (int i = 0; i < rows; i++) {
+            seconds += rnd.nextInt(step);
+            final int key = rnd.nextInt(keyCount + 1);
+            if (i > 0) {
+                sql.put(", ");
+            }
+            sql.put('(');
+            if (key == keyCount) {
+                sql.put("NULL");
+            } else {
+                sql.put(key);
+            }
+            sql.put(", ").put(i).put(", ").put(seconds * 1_000_000L).put("::TIMESTAMP)");
+        }
+        execute(sql);
     }
 
     private static void createPrefixTables() throws SqlException {

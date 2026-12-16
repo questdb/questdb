@@ -1455,7 +1455,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testCorrelationAtOrBeforeSpliceJoinRejected() throws Exception {
+    public void testCorrelationAtOrBeforeSpliceJoin() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE o (id INT, g GEOHASH(5c), ts TIMESTAMP) TIMESTAMP(ts)");
             execute("CREATE TABLE a (id INT, g GEOHASH(5c), ts TIMESTAMP) TIMESTAMP(ts)");
@@ -1463,21 +1463,58 @@ public class LateralCorrelationTest extends AbstractCairoTest {
             execute("INSERT INTO o VALUES (1, #u33d8, '2024-01-01T00:00:01.000000Z'), (2, #v33d8, '2024-01-01T00:00:02.000000Z')");
             execute("INSERT INTO a VALUES (10, #u33d8, '2024-01-01T00:00:01.000000Z'), (11, #v33d8, '2024-01-01T00:00:03.000000Z')");
             execute("INSERT INTO b VALUES (20, #u33d8, '2024-01-01T00:00:02.000000Z'), (21, #w33d8, '2024-01-01T00:00:04.000000Z')");
-            assertSpliceCorrelationRejected("""
+            assertQuery("""
                     SELECT o.id, l.aid, l.bid FROM o JOIN LATERAL (
                         SELECT a.id aid, b.id bid FROM (SELECT * FROM a WHERE id > o.id + 8) a SPLICE JOIN b
-                    ) l
-                    """);
-            assertSpliceCorrelationRejected("""
+                    ) l ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tbid
+                            1\t10\tnull
+                            1\t10\t20
+                            1\t11\t20
+                            1\t11\t21
+                            2\tnull\t20
+                            2\t11\t20
+                            2\t11\t21
+                            """);
+            assertQuery("""
                     SELECT o.id, l.aid, l.bid FROM o JOIN LATERAL (
                         SELECT a.id aid, b.id bid FROM a SPLICE JOIN (SELECT * FROM b WHERE id > o.id + 18) b
-                    ) l
-                    """);
-            assertSpliceCorrelationRejected("""
+                    ) l ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tbid
+                            1\t10\tnull
+                            1\t10\t20
+                            1\t11\t20
+                            1\t11\t21
+                            2\t10\tnull
+                            2\t11\tnull
+                            2\t11\t21
+                            """);
+            assertQuery("""
                     SELECT o.id, l.aid, l.bid FROM o JOIN LATERAL (
                         SELECT a.id aid, b.id bid FROM a JOIN b ON b.id = o.id + 19 SPLICE JOIN b b2
-                    ) l
-                    """);
+                    ) l ORDER BY 1, 2, 3
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tbid
+                            1\t10\t20
+                            1\t10\t20
+                            1\t11\t20
+                            1\t11\t20
+                            2\t10\t21
+                            2\t10\t21
+                            2\t11\t21
+                            2\t11\t21
+                            """);
             assertQuery("""
                     SELECT o.id, l.aid, l.bid FROM o JOIN LATERAL (
                         SELECT a.id aid, b.id bid FROM a SPLICE JOIN b WHERE b.g = o.g
@@ -1494,7 +1531,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testCorrelationEqualityInSpliceMasterRejected() throws Exception {
+    public void testCorrelationEqualityInSpliceMaster() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE o (id INT, x INT)");
             execute("INSERT INTO o VALUES (1, 1), (2, NULL), (3, 3)");
@@ -1503,14 +1540,85 @@ public class LateralCorrelationTest extends AbstractCairoTest {
             execute("CREATE TABLE sb (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts)");
             execute("INSERT INTO sb VALUES (20, 3, 2::timestamp), (21, 3, 4::timestamp), (22, 1, 5::timestamp), (23, NULL, 7::timestamp)");
             final String splice = "(SELECT * FROM sa WHERE sa.x = o.x) aa SPLICE JOIN sb";
+            final String spliced = """
+                    id\taid\tbid
+                    1\tnull\t20
+                    1\t2\t20
+                    1\t2\t21
+                    1\t2\t22
+                    1\t2\t23
+                    2\tnull\t20
+                    2\tnull\t21
+                    2\tnull\t22
+                    2\t3\t22
+                    2\t3\t23
+                    3\t1\tnull
+                    3\t1\t20
+                    3\t1\t21
+                    3\t1\t22
+                    3\t1\t23
+                    """;
             for (String join : new String[]{"o JOIN LATERAL", "o CROSS JOIN LATERAL", "o, LATERAL"}) {
-                assertSpliceCorrelationRejected("SELECT o.id, l.aid, l.bid FROM " + join + " (SELECT aa.id aid, sb.id bid FROM " + splice + ") l ORDER BY 1, 2, 3");
+                assertQuery("SELECT o.id, l.aid, l.bid FROM " + join + " (SELECT aa.id aid, sb.id bid FROM " + splice + ") l ORDER BY 1, 2, 3")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(spliced);
             }
-            assertSpliceCorrelationRejected("SELECT o.id, l.aid, l.bid FROM o LEFT JOIN LATERAL (SELECT aa.id aid, sb.id bid FROM " + splice + ") l ON true ORDER BY 1, 2, 3");
-            assertSpliceCorrelationRejected("SELECT o.id, l.c FROM o CROSS JOIN LATERAL (SELECT count(*) c FROM " + splice + ") l ORDER BY 1");
-            assertSpliceCorrelationRejected("SELECT o.id, l.* FROM o JOIN LATERAL (SELECT * FROM " + splice + ") l");
-            assertSpliceCorrelationRejected("SELECT o.id, l.aid, l.bid FROM o JOIN LATERAL (SELECT aa.id aid, sb.id bid FROM " + splice + " ON aa.x = sb.k) l");
-            assertSpliceCorrelationRejected("SELECT o.id, l.aid, l.bid FROM o JOIN LATERAL (SELECT sa.id aid, bb.id bid FROM sa SPLICE JOIN (SELECT * FROM sb WHERE sb.k = o.x) bb) l");
+            assertQuery("SELECT o.id, l.aid, l.bid FROM o LEFT JOIN LATERAL (SELECT aa.id aid, sb.id bid FROM " + splice + ") l ON true ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .returns(spliced);
+            assertQuery("SELECT o.id, l.id aid, l.id1 bid FROM o JOIN LATERAL (SELECT * FROM " + splice + ") l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(spliced);
+            assertQuery("SELECT o.id, l.c FROM o CROSS JOIN LATERAL (SELECT count(*) c FROM " + splice + ") l ORDER BY 1")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tc
+                            1\t5
+                            2\t5
+                            3\t5
+                            """);
+            assertQuery("SELECT o.id, l.aid, l.bid FROM o JOIN LATERAL (SELECT aa.id aid, sb.id bid FROM " + splice + " ON aa.x = sb.k) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tbid
+                            1\tnull\t20
+                            1\tnull\t21
+                            1\tnull\t23
+                            1\t2\tnull
+                            1\t2\t22
+                            2\tnull\t20
+                            2\tnull\t21
+                            2\tnull\t22
+                            2\t3\tnull
+                            2\t3\t23
+                            3\tnull\t22
+                            3\tnull\t23
+                            3\t1\tnull
+                            3\t1\t20
+                            3\t1\t21
+                            """);
+            assertQuery("SELECT o.id, l.aid, l.bid FROM o JOIN LATERAL (SELECT sa.id aid, bb.id bid FROM sa SPLICE JOIN (SELECT * FROM sb WHERE sb.k = o.x) bb) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tbid
+                            1\t1\tnull
+                            1\t2\tnull
+                            1\t2\t22
+                            1\t3\t22
+                            2\t1\tnull
+                            2\t2\tnull
+                            2\t3\tnull
+                            2\t3\t23
+                            3\t1\tnull
+                            3\t1\t20
+                            3\t2\t20
+                            3\t2\t21
+                            3\t3\t21
+                            """);
             assertQuery("SELECT o.id, l.aid, l.bid FROM o JOIN LATERAL (SELECT sa.id aid, sb.id bid FROM sa SPLICE JOIN sb WHERE sa.x = o.x) l ORDER BY 1, 2, 3")
                     .noLeakCheck()
                     .expectSize()
@@ -1524,6 +1632,235 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                             3\t1\tnull
                             3\t1\t20
                             """);
+        });
+    }
+
+    // Each outer row splices only the rows of ts_a its key selects with ts_s, so a SPLICE row of one outer row
+    // never pairs with a ts_a row of another
+    @Test
+    public void testCorrelatedSpliceInputSplicesEachOuterRowAlone() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o_sp (k INT, lo INT)");
+            execute("INSERT INTO o_sp VALUES (1, 1), (2, 0)");
+            execute("CREATE TABLE ts_a (ts TIMESTAMP, x INT, k INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO ts_a VALUES
+                    ('2025-01-01T00:00:00.000000Z', 0, 1),
+                    ('2025-01-01T00:00:00.000000Z', 0, 2),
+                    ('2025-01-01T00:01:00.000000Z', 2, 1),
+                    ('2025-01-01T00:01:00.000000Z', 5, 2),
+                    ('2025-01-01T00:02:00.000000Z', 5, 1)
+                    """);
+            execute("CREATE TABLE ts_s (ts TIMESTAMP, y INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO ts_s VALUES ('2025-01-01T00:00:00.000000Z', 100), ('2025-01-01T00:01:00.000000Z', 200)");
+            final String masterBody = "(SELECT ts, x FROM ts_a WHERE ts_a.k = {K}) a SPLICE JOIN ts_s s";
+            final String repro = """
+                    k\tx\ty
+                    1\t0\t100
+                    1\t2\t200
+                    1\t5\t200
+                    2\t0\t100
+                    2\t5\t200
+                    """;
+            assertSplicePerOuterRow(masterBody, "CROSS JOIN LATERAL", "", repro, "(1, 1)", "(2, 0)");
+            assertQuery("SELECT o_sp.k, lat.x, lat.y FROM o_sp CROSS JOIN LATERAL (SELECT a.x, s.y FROM " + masterBody.replace("{K}", "o_sp.k") + ") lat ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Splice Join", "condition:", "Materialize")
+                    .returns(repro);
+            assertSplicePerOuterRow(masterBody, "LEFT JOIN LATERAL", " ON true", repro, "(1, 1)", "(2, 0)");
+
+            // an outer key with no ts_a row splices no ts_a row, and a NULL key equals the NULL key of a ts_a row
+            execute("INSERT INTO o_sp VALUES (3, 0), (NULL, 0)");
+            execute("INSERT INTO ts_a VALUES ('2025-01-01T00:00:30.000000Z', 7, NULL)");
+            execute("INSERT INTO ts_s VALUES ('2025-01-01T00:00:30.000000Z', 150)");
+            final String[] outerRows = {"(1, 1)", "(2, 0)", "(3, 0)", "(NULL::INT, 0)"};
+            final String spliced = """
+                    k\tx\ty
+                    null\tnull\t100
+                    null\t7\t150
+                    null\t7\t200
+                    1\t0\t100
+                    1\t0\t150
+                    1\t2\t200
+                    1\t5\t200
+                    2\t0\t100
+                    2\t0\t150
+                    2\t5\t200
+                    3\tnull\t100
+                    3\tnull\t150
+                    3\tnull\t200
+                    """;
+            assertSplicePerOuterRow(masterBody, "CROSS JOIN LATERAL", "", spliced, outerRows);
+            assertSplicePerOuterRow(masterBody, "LEFT JOIN LATERAL", " ON true", spliced, outerRows);
+
+            // two outer columns
+            assertSplicePerOuterRow("(SELECT ts, x FROM ts_a WHERE ts_a.k = {K} AND ts_a.x >= {LO}) a SPLICE JOIN ts_s s", "CROSS JOIN LATERAL", "", """
+                    k\tx\ty
+                    null\tnull\t100
+                    null\t7\t150
+                    null\t7\t200
+                    1\tnull\t100
+                    1\tnull\t150
+                    1\t2\t200
+                    1\t5\t200
+                    2\t0\t100
+                    2\t0\t150
+                    2\t5\t200
+                    3\tnull\t100
+                    3\tnull\t150
+                    3\tnull\t200
+                    """, outerRows);
+
+            // both inputs read the outer row
+            execute("CREATE TABLE ts_b (ts TIMESTAMP, y INT, k INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO ts_b VALUES
+                    ('2025-01-01T00:00:00.000000Z', 100, 1),
+                    ('2025-01-01T00:00:30.000000Z', 150, 2),
+                    ('2025-01-01T00:01:00.000000Z', 200, 1),
+                    ('2025-01-01T00:01:30.000000Z', 250, NULL)
+                    """);
+            final String bothBody = "(SELECT ts, x FROM ts_a WHERE ts_a.k = {K}) a SPLICE JOIN (SELECT ts, y FROM ts_b WHERE ts_b.k = {K}) s";
+            final String bothSpliced = """
+                    k\tx\ty
+                    null\t7\tnull
+                    null\t7\t250
+                    1\t0\t100
+                    1\t2\t200
+                    1\t5\t200
+                    2\t0\tnull
+                    2\t0\t150
+                    2\t5\t150
+                    """;
+            assertSplicePerOuterRow(bothBody, "CROSS JOIN LATERAL", "", bothSpliced, outerRows);
+            assertQuery("SELECT o_sp.k, lat.x, lat.y FROM o_sp LEFT JOIN LATERAL (SELECT a.x, s.y FROM "
+                    + bothBody.replace("{K}", "o_sp.k") + ") lat ON true ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .sizeMayVary()
+                    .returns(bothSpliced + "3\tnull\tnull\n");
+
+            // only the slave reads the outer row
+            assertSplicePerOuterRow("ts_a a SPLICE JOIN (SELECT ts, y FROM ts_b WHERE ts_b.k = {K}) s", "CROSS JOIN LATERAL", "", """
+                    k\tx\ty
+                    null\t0\tnull
+                    null\t0\tnull
+                    null\t2\tnull
+                    null\t5\tnull
+                    null\t5\t250
+                    null\t5\t250
+                    null\t7\tnull
+                    1\t0\t100
+                    1\t0\t100
+                    1\t2\t200
+                    1\t5\t200
+                    1\t5\t200
+                    1\t7\t100
+                    2\t0\tnull
+                    2\t0\tnull
+                    2\t2\t150
+                    2\t5\t150
+                    2\t5\t150
+                    2\t7\t150
+                    3\t0\tnull
+                    3\t0\tnull
+                    3\t2\tnull
+                    3\t5\tnull
+                    3\t5\tnull
+                    3\t7\tnull
+                    """, outerRows);
+        });
+    }
+
+    @Test
+    public void testCorrelatedSpliceInputWithBindVariableAndNewRows() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o_sp (k INT)");
+            execute("INSERT INTO o_sp VALUES (1), (2), (3), (NULL)");
+            execute("CREATE TABLE ts_a (ts TIMESTAMP, x INT, k INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO ts_a VALUES
+                    ('2025-01-01T00:00:00.000000Z', 0, 1),
+                    ('2025-01-01T00:00:00.000000Z', 0, 2),
+                    ('2025-01-01T00:00:30.000000Z', 7, NULL),
+                    ('2025-01-01T00:01:00.000000Z', 2, 1),
+                    ('2025-01-01T00:01:00.000000Z', 5, 2),
+                    ('2025-01-01T00:02:00.000000Z', 5, 1)
+                    """);
+            execute("CREATE TABLE ts_s (ts TIMESTAMP, y INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO ts_s VALUES
+                    ('2025-01-01T00:00:00.000000Z', 100),
+                    ('2025-01-01T00:00:30.000000Z', 150),
+                    ('2025-01-01T00:01:00.000000Z', 200)
+                    """);
+            final String sql = """
+                    SELECT o_sp.k, lat.x, lat.y FROM o_sp CROSS JOIN LATERAL (
+                        SELECT a.x, s.y FROM (SELECT ts, x FROM ts_a WHERE ts_a.k = o_sp.k AND ts_a.x >= $1) a SPLICE JOIN ts_s s
+                    ) lat ORDER BY 1, 2, 3
+                    """;
+            final String allRows = """
+                    k\tx\ty
+                    null\tnull\t100
+                    null\t7\t150
+                    null\t7\t200
+                    1\t0\t100
+                    1\t0\t150
+                    1\t2\t200
+                    1\t5\t200
+                    2\t0\t100
+                    2\t0\t150
+                    2\t5\t200
+                    3\tnull\t100
+                    3\tnull\t150
+                    3\tnull\t200
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 1);
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tx\ty
+                            null\tnull\t100
+                            null\t7\t150
+                            null\t7\t200
+                            1\tnull\t100
+                            1\tnull\t150
+                            1\t2\t200
+                            1\t5\t200
+                            2\tnull\t100
+                            2\tnull\t150
+                            2\t5\t200
+                            3\tnull\t100
+                            3\tnull\t150
+                            3\tnull\t200
+                            """);
+            try (RecordCursorFactory factory = select(sql)) {
+                bindVariableService.setInt(0, 0);
+                assertFactoryRows(factory, allRows);
+                execute("INSERT INTO ts_s VALUES ('2025-01-01T00:01:30.000000Z', 250)");
+                assertFactoryRows(factory, """
+                        k\tx\ty
+                        null\tnull\t100
+                        null\t7\t150
+                        null\t7\t200
+                        null\t7\t250
+                        1\t0\t100
+                        1\t0\t150
+                        1\t2\t200
+                        1\t2\t250
+                        1\t5\t250
+                        2\t0\t100
+                        2\t0\t150
+                        2\t5\t200
+                        2\t5\t250
+                        3\tnull\t100
+                        3\tnull\t150
+                        3\tnull\t200
+                        3\tnull\t250
+                        """);
+            }
         });
     }
 
@@ -8812,8 +9149,40 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                 .returns(expected);
     }
 
-    private void assertSpliceCorrelationRejected(String sql) throws Exception {
-        assertQuery(sql).noLeakCheck().fails(sql.indexOf("SPLICE"), "outer column reference at or before a SPLICE join is not supported in a LATERAL sub-query");
+    private void assertFactoryRows(RecordCursorFactory factory, String expected) throws Exception {
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            sink.clear();
+            println(factory.getMetadata(), cursor, sink);
+            TestUtils.assertEquals(expected, sink);
+            cursor.toTop();
+            sink.clear();
+            println(factory.getMetadata(), cursor, sink);
+            TestUtils.assertEquals(expected, sink);
+        }
+    }
+
+    /**
+     * Asserts that the LATERAL query over {@code o_sp (k, lo)}, whose body reads o_sp.k as {K} and o_sp.lo as {LO},
+     * returns {@code expected}, as the body run once per outer row of {@code outerRows}, with that row's values as
+     * constants, does.
+     */
+    private void assertSplicePerOuterRow(String body, String join, String on, String expected, String... outerRows) throws Exception {
+        final StringBuilder perOuterRow = new StringBuilder("SELECT * FROM (");
+        for (int i = 0; i < outerRows.length; i++) {
+            final String row = outerRows[i];
+            final int comma = row.indexOf(',');
+            final String k = row.substring(1, comma).trim();
+            final String lo = row.substring(comma + 1, row.length() - 1).trim();
+            perOuterRow.append(i > 0 ? " UNION ALL SELECT " : "SELECT ").append(k).append(i > 0 ? "" : " k")
+                    .append(", a.x, s.y FROM ").append(body.replace("{K}", k).replace("{LO}", lo));
+        }
+        perOuterRow.append(") ORDER BY 1, 2, 3");
+        assertQuery(perOuterRow.toString()).noLeakCheck().sizeMayVary().returns(expected);
+        assertQuery("SELECT o_sp.k, lat.x, lat.y FROM o_sp " + join + " (SELECT a.x, s.y FROM "
+                + body.replace("{K}", "o_sp.k").replace("{LO}", "o_sp.lo") + ") lat" + on + " ORDER BY 1, 2, 3")
+                .noLeakCheck()
+                .sizeMayVary()
+                .returns(expected);
     }
 
     private void createA(String rows) throws Exception {

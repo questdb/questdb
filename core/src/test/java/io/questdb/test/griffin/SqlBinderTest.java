@@ -978,6 +978,21 @@ public class SqlBinderTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testModelDepthLimitsEachExpressionSubqueryOnItsOwn() throws Exception {
+        assertMemoryLeak(() -> {
+            assertQuery(nestedScalarSubqueries(80)).noLeakCheck().returns("x\n1\n");
+            assertQuery(nestedScalarSubqueries(128)).noLeakCheck().returns("x\n1\n");
+            final String atLimit = "SELECT x FROM long_sequence(1) WHERE x = (" + nestedQuery(63) + ")";
+            assertQuery(atLimit).noLeakCheck().returns("x\n1\n");
+            final String pastLimit = "SELECT x FROM long_sequence(1) WHERE x = (" + nestedQuery(64) + ")";
+            assertQuery(pastLimit).noLeakCheck().fails(pastLimit.lastIndexOf("SELECT x"), "SQL model is too complex to evaluate");
+            final String nestedPastLimit = nestedScalarSubqueries(80).replace("WHERE x = (SELECT x FROM long_sequence(1))",
+                    "WHERE x = (" + nestedQuery(64) + ")");
+            assertQuery(nestedPastLimit).noLeakCheck().fails(nestedPastLimit.lastIndexOf("SELECT x"), "SQL model is too complex to evaluate");
+        });
+    }
+
+    @Test
     public void testModelDepthLimitsSetOperationChain() throws Exception {
         assertMemoryLeak(() -> {
             assertQuery(unionAllChain(129)).noLeakCheck().fails(unionAllChain(129).indexOf("SELECT 128 x"), "SQL model is too complex to evaluate");
@@ -1324,6 +1339,10 @@ public class SqlBinderTest extends AbstractCairoTest {
         for (int i = 0, n = plan.inputCount(); i < n; i++) {
             describePlan(plan.inputAt(i), sink);
         }
+    }
+
+    private static String nestedScalarSubqueries(int depth) {
+        return "SELECT x FROM long_sequence(1) WHERE x = (".repeat(depth) + "SELECT x FROM long_sequence(1)" + ")".repeat(depth);
     }
 
     private static String nestedQuery(int depth) {
