@@ -393,9 +393,8 @@ public class HashJoinTest extends AbstractCairoTest {
     public void testHashJoinLightBuildsSmallerFilteredInput() throws Exception {
         assertMemoryLeak(() -> {
             createBuildSideTables();
-            // the filter may leave fewer rows of a than o holds, so execution picks the input to hash: o, whose 3 rows
-            // are fewer than half of the 9 the filtered a may hold, so that the join never hashes more than 3 rows
-            // beyond the rows of the smaller input
+            // the filter may leave fewer rows of a than o holds, so execution picks the input to hash: it hashes the
+            // filtered a until a holds more rows than the 3 of o, and then hashes o and reads a in its order
             assertQuery("SELECT o.id, a.id FROM o JOIN a ON a.x = o.x WHERE a.v != 7")
                     .noRandomAccess()
                     .withPlan("""
@@ -993,155 +992,6 @@ public class HashJoinTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testHashJoinLightHashesInputOfSmallerBoundWhenNeitherCursorTells() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE ta AS (SELECT x::INT id, x::INT v FROM long_sequence(3))");
-            execute("CREATE TABLE tb AS (SELECT x::INT id, x::INT v FROM long_sequence(5))");
-            final String sql = "SELECT a.id, b.id FROM (SELECT id FROM ta WHERE v > 0) a JOIN (SELECT id FROM tb WHERE v > 0) b ON a.id = b.id";
-            try (RecordCursorFactory factory = select(sql)) {
-                final HashJoinLightRecordCursorFactory join = lightJoin(factory);
-                // each filtered input holds at most the rows of its table, 3 for ta and 5 for tb
-                assertCursor("""
-                        id\tid1
-                        1\t1
-                        2\t2
-                        3\t3
-                        """, factory);
-                Assert.assertTrue(join.isMasterHashed());
-                execute("INSERT INTO ta VALUES (4, 4), (5, 5)");
-                assertCursor("""
-                        id\tid1
-                        1\t1
-                        2\t2
-                        3\t3
-                        4\t4
-                        5\t5
-                        """, factory);
-                Assert.assertFalse(join.isMasterHashed());
-            }
-        });
-    }
-
-    @Test
-    public void testHashJoinLightHashesMasterOfFewerRowsThanHalfTheConstantLimitOfSlave() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE m AS (SELECT x::INT id FROM long_sequence(2))");
-            // no table bounds the rows of long_sequence(), and its filter keeps its cursor from telling its size, so
-            // only the LIMIT bounds the slave, at 5 rows
-            final String sql = "SELECT m.id, l.id FROM m JOIN (SELECT x::INT id FROM long_sequence(10) WHERE x > 1 LIMIT 5) l ON m.id = l.id";
-            try (RecordCursorFactory factory = select(sql)) {
-                final HashJoinLightRecordCursorFactory join = lightJoin(factory);
-                assertCursor("""
-                        id\tid1
-                        2\t2
-                        """, factory);
-                Assert.assertTrue(join.isMasterHashed());
-                execute("INSERT INTO m VALUES (3)");
-                assertCursor("""
-                        id\tid1
-                        2\t2
-                        3\t3
-                        """, factory);
-                Assert.assertFalse(join.isMasterHashed());
-            }
-        });
-    }
-
-    @Test
-    public void testHashJoinLightHashesMasterOfFewerRowsThanHalfTheTableOfFilteredSlave() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE hs AS (SELECT x::INT id, x::INT k FROM long_sequence(4))");
-            execute("CREATE TABLE hb AS (SELECT x::INT id, (x % 4 + 1)::INT k, (x % 4 + 1 + x % 3)::INT v FROM long_sequence(8))");
-            // the conjunct moves onto the hashed slave through the key equality, so the filter leaves an unknown part
-            // of hb, and execution picks the input to hash
-            final String sql = "SELECT s.id, b.id FROM hs s JOIN hb b ON b.k = s.k WHERE b.v - s.k < 2";
-            assertQuery(sql)
-                    .noRandomAccess()
-                    .withPlan("""
-                            SelectedRecord
-                                Hash Join Light
-                                  condition: b.k=s.k
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: hs
-                                    Hash
-                                        Async JIT Filter workers: 1
-                                          filter: v-k<2
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: hb
-                            """)
-                    .returns("""
-                            id\tid1
-                            1\t4
-                            2\t1
-                            3\t6
-                            4\t7
-                            4\t3
-                            """);
-            try (RecordCursorFactory factory = select(sql)) {
-                final HashJoinLightRecordCursorFactory join = lightJoin(factory);
-                // twice the 4 rows of hs are as many as the 8 rows the filtered hb may hold, so the join hashes hb
-                assertCursor("""
-                        id\tid1
-                        1\t4
-                        2\t1
-                        3\t6
-                        4\t7
-                        4\t3
-                        """, factory);
-                Assert.assertFalse(join.isMasterHashed());
-                // the filtered hb may hold 9 rows, more than twice the 4 of hs, so the join hashes hs and reads hb in
-                // its scan order
-                execute("INSERT INTO hb VALUES (9, 2, 2)");
-                assertCursor("""
-                        id\tid1
-                        2\t1
-                        4\t3
-                        1\t4
-                        3\t6
-                        4\t7
-                        2\t9
-                        """, factory);
-                Assert.assertTrue(join.isMasterHashed());
-                // twice the 5 rows of hs outnumber the 9 the filtered hb may hold, so the join hashes hb again
-                execute("INSERT INTO hs VALUES (5, 5)");
-                assertCursor("""
-                        id\tid1
-                        1\t4
-                        2\t9
-                        2\t1
-                        3\t6
-                        4\t7
-                        4\t3
-                        """, factory);
-                Assert.assertFalse(join.isMasterHashed());
-            }
-        });
-    }
-
-    @Test
-    public void testHashJoinLightHashesRuntimeLimitedFilteredSlave() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE m AS (SELECT x::INT id FROM long_sequence(3))");
-            execute("CREATE TABLE s AS (SELECT x::INT id, x::INT v FROM long_sequence(9))");
-            bindVariableService.setLong("n", 2);
-            // the 3 rows of m are fewer than half of the 9 rows of s, but the LIMIT may leave the filtered s fewer
-            // rows than its table, and its cursor cannot tell, so the join hashes s
-            final String sql = "SELECT m.id, s.id FROM m JOIN (SELECT id FROM s WHERE v > 0 LIMIT :n) s ON m.id = s.id";
-            try (RecordCursorFactory factory = select(sql)) {
-                final HashJoinLightRecordCursorFactory join = lightJoin(factory);
-                assertCursor("""
-                        id\tid1
-                        1\t1
-                        2\t2
-                        """, factory);
-                Assert.assertFalse(join.isMasterHashed());
-            }
-        });
-    }
-
-    @Test
     public void testHashJoinLightHashesFilteredSelfJoinInput() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t AS (SELECT x::INT id, (x % 3)::INT k, x::INT v FROM long_sequence(10))");
@@ -1595,8 +1445,8 @@ public class HashJoinTest extends AbstractCairoTest {
                 execute("ALTER TABLE pl DROP PARTITION WHERE ts < '2024-01-11'");
                 assertCursor("id\tid1\n", factory);
                 Assert.assertTrue(join.isMasterHashed());
-                // the filtered ps may hold more rows than the 2 of pl, and its cursor cannot tell, but it holds at most
-                // 3, fewer than twice the 2 of pl, so the join keeps hashing ps
+                // the filtered ps may hold more rows than the 2 of pl, and its cursor cannot tell, but it keeps 2 rows,
+                // no more than pl, so the join keeps hashing ps
                 execute("TRUNCATE TABLE pl");
                 execute("INSERT INTO pl VALUES (1, '2024-01-01'), (3, '2024-01-03')");
                 assertCursor("""
@@ -1605,7 +1455,7 @@ public class HashJoinTest extends AbstractCairoTest {
                         3\t3
                         """, factory);
                 Assert.assertTrue(join.isMasterHashed());
-                // twice the single row of pl is fewer than the 3 rows the filtered ps may hold, so the join hashes pl
+                // the 2 rows the filtered ps keeps outnumber the single row of pl, so the join hashes pl
                 execute("TRUNCATE TABLE pl");
                 execute("INSERT INTO pl VALUES (3, '2024-01-03')");
                 assertCursor("""

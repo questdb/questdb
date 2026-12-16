@@ -7846,13 +7846,15 @@ public class LateralJoinTest extends AbstractCairoTest {
                                                                 Row forward scan
                                                                 Frame forward scan on: outer_t
                             """)
+                    // the 5 rows of lat outnumber the 3 rows of outer_t, so the join hashes outer_t and reads lat in its
+                    // order
                     .returns("""
                             id\tx\ty
-                            1\t11\t12
-                            1\t11\t12
-                            2\t21\t22
-                            2\t21\t22
                             3\t31\t32
+                            2\t21\t22
+                            2\t21\t22
+                            1\t11\t12
+                            1\t11\t12
                             """);
 
             // 2. Named ORDER BY on o.id + 2, which reads t.id for o.id: the body sorts by [y desc] and reads no domain of outer values
@@ -7962,13 +7964,15 @@ public class LateralJoinTest extends AbstractCairoTest {
                                                             Row forward scan
                                                             Frame forward scan on: inner_t
                             """)
+                    // the 5 rows of lat outnumber the 3 rows of outer_t, so the join hashes outer_t and reads lat in its
+                    // order
                     .returns("""
                             id\tid1\ta
-                            1\t1\t3
-                            1\t1\t5
-                            2\t2\t1
                             2\t2\t9
+                            1\t1\t5
                             3\t3\t4
+                            1\t1\t3
+                            2\t2\t1
                             """);
 
             // 5. Inner sub-query positional ORDER BY below branchTop keeps single-join Pass 3 plan
@@ -28643,12 +28647,13 @@ public class LateralJoinTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .noRandomAccess()
+                    // the 4 rows of sub outnumber the 2 rows of t1, so the join hashes t1 and reads sub in its order
                     .returns("""
                             id	val
-                            1	20
-                            1	10
-                            2	30
                             2	40
+                            2	30
+                            1	10
+                            1	20
                             """);
         });
     }

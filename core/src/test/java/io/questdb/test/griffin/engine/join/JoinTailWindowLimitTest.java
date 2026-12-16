@@ -913,8 +913,7 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                 execute("DROP TABLE IF EXISTS fs");
                 execute("CREATE TABLE fm (id INT, k INT, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
                 execute("CREATE TABLE fs (k INT, tag INT)");
-                // 21 rows in fm, more than twice the 10 rows in fs, so HashJoinLight keeps fm as probe side and uses
-                // tail-windowing, also when a filter leaves its size unknown.
+                // 12 rows in fm (> 10 rows in fs) so HashJoinLight keeps fm as probe side and uses tail-windowing.
                 execute("INSERT INTO fm VALUES"
                         + " (1, 1, 5, '2024-01-01T01:00:00.000000Z'),"
                         + " (2, 2, 5, '2024-01-01T02:00:00.000000Z'),"
@@ -927,16 +926,7 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                         + " (9, 9, 5, '2024-01-03T03:00:00.000000Z'),"
                         + " (10, 9, 5, '2024-01-03T04:00:00.000000Z'),"
                         + " (11, 9, 5, '2024-01-03T05:00:00.000000Z'),"
-                        + " (12, 9, 5, '2024-01-03T06:00:00.000000Z'),"
-                        + " (13, 9, 5, '2024-01-03T07:00:00.000000Z'),"
-                        + " (14, 9, 5, '2024-01-03T08:00:00.000000Z'),"
-                        + " (15, 9, 5, '2024-01-03T09:00:00.000000Z'),"
-                        + " (16, 9, 5, '2024-01-03T10:00:00.000000Z'),"
-                        + " (17, 9, 5, '2024-01-03T11:00:00.000000Z'),"
-                        + " (18, 9, 5, '2024-01-03T12:00:00.000000Z'),"
-                        + " (19, 9, 5, '2024-01-03T13:00:00.000000Z'),"
-                        + " (20, 9, 5, '2024-01-03T14:00:00.000000Z'),"
-                        + " (21, 9, 5, '2024-01-03T15:00:00.000000Z')");
+                        + " (12, 9, 5, '2024-01-03T06:00:00.000000Z')");
                 // k=1 -> 3 matches, k=2 -> 2 matches, k=3 -> 4 matches, k=4 -> 1 match, k=9 -> 0 matches.
                 execute("INSERT INTO fs VALUES (1, 10), (1, 11), (1, 12), (2, 20), (2, 21), (3, 30), (3, 31), (3, 32), (3, 33), (4, 40)");
 
@@ -2266,10 +2256,11 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
             execute("INSERT INTO tsym SELECT id, k, x, sym, ts FROM t");
             bindVariableService.clear();
             bindVariableService.setStr(0, "p");
+            // the join hashes the 2 rows the filters keep of tsym, fewer than the 4 rows of w, and reads w in its order
             assertQuery("SELECT tsym.id, w.k FROM tsym JOIN w ON tsym.k = w.k WHERE tsym.sym = $1 AND tsym.x > 1 LIMIT -2")
                     .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
                     .withPlanNotContaining(SCAN_LIMIT)
-                    .returns("id\tk\n4\t10\n7\t10\n");
+                    .returns("id\tk\n7\t10\n4\t10\n");
 
             // RuntimeConstGate and SelectedRecordCursorFactory below AsyncFiltered preserve reverse frames.
             bindVariableService.clear();

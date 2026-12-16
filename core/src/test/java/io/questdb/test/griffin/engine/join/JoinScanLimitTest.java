@@ -146,8 +146,10 @@ public class JoinScanLimitTest extends AbstractCairoTest {
             // no w row matches the rows of t that pass the filter
             assertRows(INNER.replace("t.x > 1", "t.x > 1 AND t.k = 99") + " LIMIT 2", "");
             assertRows(LEFT_WHERE_W.replace("t.x > 1", "t.x > 1 AND t.k = 99") + " LIMIT -2", "");
-            // every row of t that passes the filter matches a w row
-            assertRows(INNER.replace("t.x > 1", "t.x > 7 AND t.x < 12") + " LIMIT 2", rows(0, 2));
+            // every row of t that passes the filter matches a w row; the filter keeps 4 rows of t, no more than the 4
+            // rows of w, so the join hashes t and reads w in its order, unless it reads the last rows of t, whose
+            // cursor tells its size, and hashes w on the tie
+            assertRows(INNER.replace("t.x > 1", "t.x > 7 AND t.x < 12") + " LIMIT 2", "7\t10\n4\t10\n");
             assertRows(INNER.replace("t.x > 1", "t.x > 7 AND t.x < 12") + " LIMIT -2", rows(2, 4));
             execute("TRUNCATE TABLE w");
             assertRows(INNER + " LIMIT 2", "");

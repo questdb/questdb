@@ -75,59 +75,6 @@ public class PlanFactsTest extends AbstractCairoTest {
     private static final String SQL = "SELECT x FROM t WHERE x > 1 ORDER BY x LIMIT 3";
 
     @Test
-    public void testBuildSideRuleChoosesBySize() {
-        final TableRowCountProbe masterTable = new TableRowCountProbe();
-        final TableRowCountProbe slaveTable = new TableRowCountProbe();
-        masterTable.setRowCount(4);
-        slaveTable.setRowCount(9);
-        final BuildSideRule rule = new BuildSideRule(masterTable, Long.MAX_VALUE, true, true, slaveTable, Long.MAX_VALUE, false, true);
-        // both cursors report their rows: the input with fewer, the slave on a tie
-        Assert.assertEquals(BuildSide.MASTER, rule.chooseBySize(3, 4));
-        Assert.assertEquals(BuildSide.SLAVE, rule.chooseBySize(4, 4));
-        Assert.assertEquals(BuildSide.SLAVE, rule.chooseBySize(4, 3));
-        // the filtered slave holds between none and the 9 rows of its table, more than twice the 4 rows of the master
-        Assert.assertEquals(BuildSide.MASTER, rule.chooseBySize(4, -1));
-        Assert.assertEquals(BuildSide.SLAVE, rule.chooseBySize(5, -1));
-        slaveTable.setRowCount(8);
-        Assert.assertEquals(BuildSide.SLAVE, rule.chooseBySize(4, -1));
-        Assert.assertEquals(BuildSide.MASTER, rule.chooseBySize(3, -1));
-        // a master whose cursor cannot tell holds between none and the 4 rows of its table
-        Assert.assertEquals(BuildSide.MASTER, rule.chooseBySize(-1, 3));
-        Assert.assertEquals(BuildSide.SLAVE, rule.chooseBySize(-1, 2));
-        // neither cursor tells: the input of the smaller table, the slave on a tie
-        Assert.assertEquals(BuildSide.MASTER, rule.chooseBySize(-1, -1));
-        masterTable.setRowCount(8);
-        Assert.assertEquals(BuildSide.SLAVE, rule.chooseBySize(-1, -1));
-        // a scan that has not opened leaves its input without a row bound
-        masterTable.setRowCount(-1);
-        Assert.assertEquals(BuildSide.SLAVE, rule.chooseBySize(-1, 1_000_000));
-        slaveTable.setRowCount(-1);
-        Assert.assertEquals(BuildSide.MASTER, rule.chooseBySize(1_000_000, -1));
-        Assert.assertEquals(BuildSide.SLAVE, rule.chooseBySize(-1, -1));
-        // reported rows past half of Long.MAX_VALUE do not overflow
-        slaveTable.setRowCount(9);
-        Assert.assertEquals(BuildSide.SLAVE, rule.chooseBySize(Long.MAX_VALUE, -1));
-        Assert.assertEquals(BuildSide.SLAVE, rule.chooseBySize(Long.MAX_VALUE, Long.MAX_VALUE - 1));
-
-        // the LIMITs of constant bounds cap the bounds of the tables, and bound an input no table bounds
-        final TableRowCountProbe cappedTable = new TableRowCountProbe();
-        cappedTable.setRowCount(100);
-        final BuildSideRule capped = new BuildSideRule(cappedTable, 3, true, true, null, 5, false, true);
-        Assert.assertEquals(BuildSide.MASTER, capped.chooseBySize(-1, 2));
-        Assert.assertEquals(BuildSide.MASTER, capped.chooseBySize(2, -1));
-        Assert.assertEquals(BuildSide.SLAVE, capped.chooseBySize(3, -1));
-        Assert.assertEquals(BuildSide.MASTER, capped.chooseBySize(-1, -1));
-
-        // a LIMIT whose count only execution knows may leave the slave fewer rows than its bound, so the rule takes
-        // no bound for a slave whose cursor cannot tell, unless the LIMIT bounds the master too
-        final BuildSideRule runtimeLimited = new BuildSideRule(masterTable, Long.MAX_VALUE, true, false, slaveTable, Long.MAX_VALUE, false, true);
-        masterTable.setRowCount(4);
-        Assert.assertEquals(BuildSide.SLAVE, runtimeLimited.chooseBySize(1, -1));
-        Assert.assertEquals(BuildSide.MASTER, runtimeLimited.chooseBySize(1, 2));
-        Assert.assertEquals(BuildSide.MASTER, runtimeLimited.chooseBySize(-1, 3));
-    }
-
-    @Test
     public void testClearChecksObjectsPoolsHandedOut() {
         final PlanNodePools pools = new PlanNodePools(configuration);
         pools.clear();

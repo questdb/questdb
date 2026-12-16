@@ -129,7 +129,24 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
         RecordCursor masterCursor = null;
         try {
             masterCursor = masterFactory.getCursor(executionContext);
-            final boolean isMasterBuilt = isMasterHashedAtOpen(masterCursor, slaveCursor);
+            boolean isMasterBuilt = false;
+            long buildRowLimit = -1;
+            switch (buildSideRule != null ? buildSideRule.chooseAtExecution() : buildSide) {
+                case MASTER -> isMasterBuilt = true;
+                case FIXED_MASTER, SLAVE -> isMasterBuilt = false;
+                case SMALLER -> {
+                    final long masterRows = masterCursor.sizeEstimate();
+                    final long slaveRows = slaveCursor.sizeEstimate();
+                    // Where one cursor cannot tell its size, the join hashes that input while it holds no more
+                    // rows than the other cursor reports, see BuildSide.SMALLER.
+                    if ((masterRows < 0) != (slaveRows < 0)) {
+                        isMasterBuilt = masterRows < 0;
+                        buildRowLimit = Math.max(masterRows, slaveRows);
+                    } else {
+                        isMasterBuilt = BuildSide.smaller(masterRows, slaveRows, BuildSide.SLAVE) == BuildSide.MASTER;
+                    }
+                }
+            }
             isMasterHashed = isMasterBuilt;
             if (isMasterBuilt) {
                 final RecordCursor temp = masterCursor;
@@ -138,7 +155,7 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
             }
 
             slaveCursor.setParquetDecodeHint(ParquetDecodeHint.SCATTERED);
-            cursor.of(masterCursor, slaveCursor, executionContext, isMasterBuilt);
+            cursor.of(masterCursor, slaveCursor, executionContext, isMasterBuilt, buildRowLimit);
             return cursor;
         } catch (Throwable e) {
             Misc.free(slaveCursor);
@@ -156,7 +173,8 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
     }
 
     /**
-     * Whether the last cursor the factory opened hashes the master rather than the slave.
+     * Whether the last cursor the factory opened hashes the master rather than the slave, final once the cursor has
+     * built its hash table.
      */
     @TestOnly
     public boolean isMasterHashed() {
@@ -192,17 +210,26 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
         }
     }
 
-    private static void populateRowIDHashMap(
+    /**
+     * Hashes the rows of {@code cursor} after those {@code rowIDChain} holds, and stops at the row that would take the
+     * chain past {@code maxRowCount} rows without hashing it. Returns whether the cursor ran out of rows first.
+     */
+    private static boolean populateRowIDHashMap(
             SqlExecutionCircuitBreaker circuitBreaker,
             RecordCursor cursor,
             Map keyMap,
             RecordSink recordSink,
             LongChain rowIDChain,
-            Record keyRecord
+            Record keyRecord,
+            long maxRowCount
     ) {
         final Record record = cursor.getRecord();
+        long rowCount = rowIDChain.valueCount();
         while (cursor.hasNext()) {
             circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+            if (rowCount++ == maxRowCount) {
+                return false;
+            }
 
             MapKey key = keyMap.withKey();
             key.put(keyRecord, recordSink);
@@ -215,6 +242,7 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
                 value.addInt(1, 1);
             }
         }
+        return true;
     }
 
     @Override
@@ -232,33 +260,13 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
         CairoException.rethrowCleanupFailure(failure);
     }
 
-    /**
-     * Whether the cursor the factory opens hashes its master: the input the compile chose, see {@link BuildSide}, or,
-     * where the row counts of the tables that bound the two inputs decide, the input the rule picks from the row
-     * counts the scans opened with, see {@link BuildSideRule#chooseAtExecution}, so that the factory hashes the input a
-     * new compile would. Where neither input is proven never to hold more rows than the other, the input the rule
-     * picks from the sizes the cursors report and the row bounds of the inputs whose cursors cannot tell, see
-     * {@link BuildSideRule#chooseBySize}. Without a rule, the input whose cursor reports fewer rows, and the slave when
-     * either cursor cannot tell or both report as many.
-     */
-    private boolean isMasterHashedAtOpen(RecordCursor masterCursor, RecordCursor slaveCursor) {
-        return switch (buildSideRule != null ? buildSideRule.chooseAtExecution() : buildSide) {
-            case MASTER -> true;
-            case FIXED_MASTER, SLAVE -> false;
-            case SMALLER -> {
-                final long masterRows = masterCursor.sizeEstimate();
-                final long slaveRows = slaveCursor.sizeEstimate();
-                yield (buildSideRule != null
-                        ? buildSideRule.chooseBySize(masterRows, slaveRows)
-                        : BuildSide.smaller(masterRows, slaveRows, BuildSide.SLAVE)) == BuildSide.MASTER;
-            }
-        };
-    }
-
     private class HashJoinRecordCursor extends AbstractJoinCursor {
         private final Map joinKeyMap;
         private final JoinRecord record;
         private final LongChain slaveChain;
+        // The most rows the cursor hashes of slaveCursor, which could not tell its size, before it hashes masterCursor
+        // instead, which reported that many; -1 once the input it hashes is final.
+        private long buildRowLimit;
         private SqlExecutionCircuitBreaker circuitBreaker;
         private boolean isMapBuilt;
         private boolean isMapEmpty;
@@ -269,6 +277,12 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
         private RecordSink slaveCursorSink;
         private Record slaveRecord;
         private boolean swapped;
+        // The rows of masterCursor that the cursor read while it hashed masterCursor, before it hashed the other input
+        // instead: the first values slaveChain holds, by row id in the order it read them. It probes with them before
+        // it reads masterCursor on.
+        private long trialRowCount;
+        // The index into slaveChain of the next of those rows to probe with, -1 when the cursor reads masterCursor on.
+        private long trialRowIndex = -1;
 
         public HashJoinRecordCursor(int columnSplit, CairoConfiguration configuration, ColumnTypes joinColumnTypes, ColumnTypes valueTypes) {
             super(columnSplit);
@@ -300,12 +314,9 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
                 counter.inc();
             }
 
-            final Record masterRecord = masterCursor.getRecord();
-            while (masterCursor.hasNext()) {
+            while (hasNextProbeRow()) {
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-                MapKey key = joinKeyMap.withKey();
-                key.put(masterRecord, masterCursorSink);
-                MapValue value = key.findValue();
+                final MapValue value = findValue();
                 if (value != null) {
                     counter.add(value.getInt(1));
                 }
@@ -329,6 +340,16 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
                 }
                 failure = Function.cursorClosedBestEffort(failure, slaveFilter);
                 CairoException.rethrowCleanupFailure(failure);
+            }
+        }
+
+        @Override
+        public void expectLimitedIteration() {
+            masterCursor.expectLimitedIteration();
+            // An input the cursor hashes until it holds more rows than the other may become the input it probes with,
+            // and an async filter sizes its frames for a limited read only before it reads its first row.
+            if (buildRowLimit > -1) {
+                slaveCursor.expectLimitedIteration();
             }
         }
 
@@ -362,11 +383,9 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
                 return true;
             }
 
-            while (masterCursor.hasNext()) {
+            while (hasNextProbeRow()) {
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-                MapKey key = joinKeyMap.withKey();
-                key.put(masterRecord, masterCursorSink);
-                MapValue value = key.findValue();
+                final MapValue value = findValue();
                 if (value != null) {
                     slaveChainCursor = slaveChain.getCursor(value.getInt(0));
                     // we know cursor has values
@@ -402,7 +421,7 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
 
         @Override
         public long remainingMasterRowCount() {
-            if (swapped || slaveFilter != null) {
+            if (swapped || slaveFilter != null || trialRowIndex > -1) {
                 return -1;
             }
             final long masterRowsLeft = masterCursor.remainingMasterRowCount();
@@ -432,11 +451,9 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
             if (slaveChainCursor != null) {
                 rowCount.dec(slaveChainCursor.skip(rowCount.get()));
             }
-            while (rowCount.get() > 0 && masterCursor.hasNext()) {
+            while (rowCount.get() > 0 && hasNextProbeRow()) {
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-                MapKey key = joinKeyMap.withKey();
-                key.put(masterRecord, masterCursorSink);
-                MapValue value = key.findValue();
+                final MapValue value = findValue();
                 if (value != null) {
                     final int chainLength = value.getInt(1);
                     if (chainLength <= rowCount.get()) {
@@ -454,6 +471,9 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
         @Override
         public void toTop() {
             masterCursor.toTop();
+            if (trialRowIndex > -1) {
+                endTrialRows();
+            }
             slaveChainCursor = null;
             if (!isMapBuilt) {
                 slaveCursor.toTop();
@@ -467,8 +487,13 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
 
         private void buildMapOfSlaveRecords() {
             if (!isMapBuilt) {
-                Record keyRecord = symbolTranslatingRecord != null ? symbolTranslatingRecord : slaveCursor.getRecord();
-                populateRowIDHashMap(circuitBreaker, slaveCursor, joinKeyMap, slaveCursorSink, slaveChain, keyRecord);
+                if (buildRowLimit < 0) {
+                    populateRowIDHashMap(circuitBreaker, slaveCursor, joinKeyMap, slaveCursorSink, slaveChain, getKeyRecord(), Long.MAX_VALUE);
+                } else if (!populateRowIDHashMap(circuitBreaker, slaveCursor, joinKeyMap, slaveCursorSink, slaveChain, getKeyRecord(), buildRowLimit)) {
+                    hashMasterInstead();
+                    populateRowIDHashMap(circuitBreaker, slaveCursor, joinKeyMap, slaveCursorSink, slaveChain, getKeyRecord(), Long.MAX_VALUE);
+                }
+                buildRowLimit = -1;
                 isMapBuilt = true;
                 isMapEmpty = joinKeyMap.size() == 0;
                 if (keyTable != null) {
@@ -479,7 +504,7 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
 
         private void calculateSizeFiltered(SqlExecutionCircuitBreaker circuitBreaker, Counter counter, Function slaveFilter) {
             countChain(circuitBreaker, counter, slaveFilter);
-            while (masterCursor.hasNext()) {
+            while (hasNextProbeRow()) {
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                 final MapValue value = findValue();
                 if (value != null) {
@@ -510,6 +535,57 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
             return key.findValue();
         }
 
+        private Record getKeyRecord() {
+            return symbolTranslatingRecord != null ? symbolTranslatingRecord : slaveCursor.getRecord();
+        }
+
+        /**
+         * Switches the probe from the rows of masterCursor the cursor read while it hashed masterCursor back to reading
+         * masterCursor on.
+         */
+        private void endTrialRows() {
+            trialRowIndex = -1;
+            setMasterRecord(masterCursor.getRecord());
+        }
+
+        /**
+         * Drops the hash of the slave, which holds more rows than the master's cursor reported, and swaps the inputs, so
+         * that the cursor hashes the master and probes with the slave: first with the rows of the slave it hashed and
+         * the row past them, by their row ids, and then with the rows the slave reads on, so that it reads each input
+         * once. The chain keeps the row ids of those rows ahead of the chains of the master, which no key of the map
+         * reaches.
+         */
+        private void hashMasterInstead() {
+            buildRowLimit = -1;
+            joinKeyMap.clear();
+            slaveChain.put(slaveCursor.getRecord().getRowId(), -1);
+            trialRowCount = slaveChain.valueCount();
+            trialRowIndex = 0;
+            final RecordCursor probeCursor = slaveCursor;
+            probeCursor.setParquetDecodeHint(ParquetDecodeHint.MONOTONIC);
+            slaveCursor = masterCursor;
+            slaveCursor.setParquetDecodeHint(ParquetDecodeHint.SCATTERED);
+            masterCursor = probeCursor;
+            orient(masterCursor, slaveCursor, !swapped);
+            setMasterRecord(masterCursor.getRecordB());
+            isMasterHashed = swapped;
+        }
+
+        /**
+         * Moves masterRecord to the next row to probe the hash with: the next of the rows the cursor read of
+         * masterCursor while it hashed masterCursor, else the next row of masterCursor.
+         */
+        private boolean hasNextProbeRow() {
+            if (trialRowIndex > -1) {
+                if (trialRowIndex < trialRowCount) {
+                    masterCursor.recordAt(masterRecord, slaveChain.valueAt(trialRowIndex++));
+                    return true;
+                }
+                endTrialRows();
+            }
+            return masterCursor.hasNext();
+        }
+
         private boolean hasNextFiltered(Function slaveFilter) {
             while (true) {
                 while (slaveChainCursor != null && slaveChainCursor.hasNext()) {
@@ -519,7 +595,7 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
                     }
                 }
                 slaveChainCursor = null;
-                if (!masterCursor.hasNext()) {
+                if (!hasNextProbeRow()) {
                     return false;
                 }
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
@@ -543,7 +619,8 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
                 RecordCursor masterCursor,
                 RecordCursor slaveCursor,
                 SqlExecutionContext executionContext,
-                boolean swapped
+                boolean swapped,
+                long buildRowLimit
         ) throws SqlException {
             if (!isOpen) {
                 isOpen = true;
@@ -553,29 +630,13 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
                 slaveChain.reopen();
             }
             this.circuitBreaker = executionContext.getCircuitBreaker();
-            masterRecord = masterCursor.getRecord();
-            slaveRecord = slaveCursor.getRecordB();
-            this.swapped = swapped;
-            if (swapped) {
-                record.of(slaveRecord, masterRecord);
-                this.masterCursorSink = slaveKeySink;
-                this.slaveCursorSink = masterSink;
-            } else {
-                record.of(masterRecord, slaveRecord);
-                this.masterCursorSink = masterSink;
-                this.slaveCursorSink = slaveKeySink;
-            }
             if (symbolTranslatingRecord != null) {
-                symbolTranslatingRecord.of(slaveCursor.getRecord());
                 symbolTranslatingRecord.setMemoryTracker(executionContext.getMemoryTracker());
-                if (swapped) {
-                    symbolTranslatingRecord.initSources(slaveCursor, masterCursor,
-                            masterSymbolKeyColumnIndices, slaveSymbolKeyColumnIndices);
-                } else {
-                    symbolTranslatingRecord.initSources(slaveCursor, masterCursor,
-                            slaveSymbolKeyColumnIndices, masterSymbolKeyColumnIndices);
-                }
             }
+            orient(masterCursor, slaveCursor, swapped);
+            setMasterRecord(masterCursor.getRecord());
+            this.buildRowLimit = buildRowLimit;
+            trialRowIndex = -1;
             slaveChainCursor = null;
             // An input known to hold no rows empties the join, which then reads neither input.
             isMapEmpty = masterCursor.isKnownEmpty() || slaveCursor.isKnownEmpty();
@@ -587,6 +648,45 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
             // Adopt the cursors last so a throw above leaves them unset for the getCursor() catch.
             this.masterCursor = masterCursor;
             this.slaveCursor = slaveCursor;
+        }
+
+        /**
+         * Points the key sinks and the symbol translation at the cursors, {@code slaveCursor} the one to hash;
+         * {@code swapped} when that one reads the master. {@link #setMasterRecord} then points the joined record at them.
+         */
+        private void orient(RecordCursor masterCursor, RecordCursor slaveCursor, boolean swapped) {
+            slaveRecord = slaveCursor.getRecordB();
+            this.swapped = swapped;
+            if (swapped) {
+                this.masterCursorSink = slaveKeySink;
+                this.slaveCursorSink = masterSink;
+            } else {
+                this.masterCursorSink = masterSink;
+                this.slaveCursorSink = slaveKeySink;
+            }
+            if (symbolTranslatingRecord != null) {
+                symbolTranslatingRecord.of(slaveCursor.getRecord());
+                if (swapped) {
+                    symbolTranslatingRecord.initSources(slaveCursor, masterCursor,
+                            masterSymbolKeyColumnIndices, slaveSymbolKeyColumnIndices);
+                } else {
+                    symbolTranslatingRecord.initSources(slaveCursor, masterCursor,
+                            slaveSymbolKeyColumnIndices, masterSymbolKeyColumnIndices);
+                }
+            }
+        }
+
+        /**
+         * Points the joined record at {@code masterRecord}, a record of masterCursor, and the record that reads the
+         * hashed rows back.
+         */
+        private void setMasterRecord(Record masterRecord) {
+            this.masterRecord = masterRecord;
+            if (swapped) {
+                record.of(slaveRecord, masterRecord);
+            } else {
+                record.of(masterRecord, slaveRecord);
+            }
         }
     }
 }

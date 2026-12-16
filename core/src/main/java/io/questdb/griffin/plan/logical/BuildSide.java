@@ -44,10 +44,11 @@ public enum BuildSide {
     MASTER,
     SLAVE,
     /**
-     * The input whose cursor reports fewer rows when the light hash join opens, and the slave when both report as many.
-     * Where a cursor cannot tell, the slave, unless the join carries a {@link BuildSideRule}, which then also weighs
-     * the row bounds of the inputs, see {@link BuildSideRule#chooseBySize}. Operator planning records it only over a
-     * master that supports random access.
+     * The input that holds fewer rows. Where both cursors report their sizes when the light hash join opens, the input
+     * whose cursor reports fewer, and the slave when both report as many. Where one cursor cannot tell, such as that
+     * of a filter, the join hashes that input until it holds more rows than the other cursor reported, and then hashes
+     * the other input instead and probes it with the rows it read, by their row ids, before it reads on. Where neither
+     * can tell, the slave. Operator planning records it only over a master that supports random access.
      */
     SMALLER;
 
