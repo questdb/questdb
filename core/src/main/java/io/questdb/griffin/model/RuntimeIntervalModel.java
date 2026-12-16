@@ -134,6 +134,80 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
         return outIntervals;
     }
 
+    /**
+     * Returns true when this interval model can constrain the lower bound above
+     * {@link Numbers#LONG_NULL} (or yield an empty interval set). Upper-bound-only and
+     * pure-subtraction models return false so callers can skip pointless lower-bound pushdown.
+     */
+    public boolean canConstrainLowerBound() {
+        final int size = intervals.size();
+        if (size == 0) {
+            return true;
+        }
+        final int dynamicCount = dynamicRangeList != null ? dynamicRangeList.size() : 0;
+        final int dynamicStart = size - dynamicCount * STATIC_LONGS_PER_DYNAMIC_INTERVAL;
+        for (int i = 0; i < dynamicStart; i += 2) {
+            if (intervals.getQuick(i) > Numbers.LONG_NULL) {
+                return true;
+            }
+        }
+        int dynamicIndex = 0;
+        for (int i = dynamicStart; i < size; i += STATIC_LONGS_PER_DYNAMIC_INTERVAL) {
+            final Function dynamicFunction = dynamicRangeList.getQuick(dynamicIndex);
+            dynamicIndex++;
+            final short operation = IntervalUtils.getEncodedOperation(intervals, i);
+            switch (dynamicFunction) {
+                case null -> {
+                    if (operation == IntervalOperation.INTERSECT_INTERVALS) {
+                        final int intervalCount = IntervalUtils.decodePeriod(intervals, i);
+                        for (int k = 0; k < intervalCount; k++) {
+                            final int idx = i + k * STATIC_LONGS_PER_DYNAMIC_INTERVAL;
+                            if (IntervalUtils.decodeIntervalLo(intervals, idx) > Numbers.LONG_NULL) {
+                                return true;
+                            }
+                        }
+                        i += (intervalCount - 1) * STATIC_LONGS_PER_DYNAMIC_INTERVAL;
+                        dynamicIndex += intervalCount - 1;
+                    } else if (operation != IntervalOperation.SUBTRACT
+                            && operation != IntervalOperation.SUBTRACT_BETWEEN
+                            && operation != IntervalOperation.SUBTRACT_INTERVALS
+                            && IntervalUtils.decodeIntervalLo(intervals, i) > Numbers.LONG_NULL) {
+                        return true;
+                    }
+                }
+                case CompiledTickExpression ignored -> {
+                    if (operation != IntervalOperation.SUBTRACT_INTERVALS) {
+                        return true;
+                    }
+                }
+                case TimestampMonotonicInverter inverter -> {
+                    if (operation != IntervalOperation.SUBTRACT_INTERVALS && inverter.hasLowerBound()) {
+                        return true;
+                    }
+                }
+                default -> {
+                    final short dynamicHiLo = IntervalUtils.getEncodedDynamicIndicator(intervals, i);
+                    if (dynamicHiLo == IntervalDynamicIndicator.IS_LO_SEPARATE_DYNAMIC) {
+                        i += STATIC_LONGS_PER_DYNAMIC_INTERVAL;
+                        dynamicIndex++;
+                    }
+                    if (operation == IntervalOperation.SUBTRACT
+                            || operation == IntervalOperation.SUBTRACT_BETWEEN
+                            || operation == IntervalOperation.SUBTRACT_INTERVALS) {
+                        continue;
+                    }
+                    if (operation == IntervalOperation.INTERSECT
+                            && dynamicHiLo == IntervalDynamicIndicator.IS_HI_DYNAMIC
+                            && IntervalUtils.decodeIntervalLo(intervals, i) == Numbers.LONG_NULL) {
+                        continue;
+                    }
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     @Override
     public void close() {
         CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, dynamicRangeList));
@@ -221,7 +295,7 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
         }
     }
 
-    private static void valTs(PlanSink sink, TimestampDriver driver, long l) {
+    static void valTs(PlanSink sink, TimestampDriver driver, long l) {
         if (l == Numbers.LONG_NULL) {
             sink.val("MIN");
         } else if (l == Long.MAX_VALUE) {

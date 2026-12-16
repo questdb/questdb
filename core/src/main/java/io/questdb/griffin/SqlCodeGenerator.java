@@ -407,6 +407,7 @@ import io.questdb.griffin.model.HorizonJoinContext;
 import io.questdb.griffin.model.IQueryModel;
 import io.questdb.griffin.model.IntrinsicModel;
 import io.questdb.griffin.model.JoinContext;
+import io.questdb.griffin.model.LowerBoundRuntimeIntervalModel;
 import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.QueryModelGenerationState;
@@ -734,6 +735,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     // Used to pass ORDER BY context from outer query down to join generation for markout horizon optimization
     // Tracks the last model with non-empty ORDER BY as we descend through nested models
     private IQueryModel lastSeenOrderByModel;
+    // Immediate parent WHERE clause, model, and exact target table model carried down one level
+    // into a direct-table LATEST ON scan so timestamp lower bounds can narrow its backward scan.
+    private ExpressionNode latestByOuterFilter;
+    private IQueryModel latestByOuterFilterModel;
+    private IQueryModel latestByOuterFilterTarget;
     // While generateJoins() generates an operand that SPLICE JOIN or the single-threaded HORIZON JOIN reads by row
     // id: the model whose ORDER BY produces that operand's rows. generateOrderBy() keeps its sort when the rows
     // already arrive in order but only the sort can give them random access.
@@ -917,6 +923,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         lastPrunedFilterExpr = null;
         lastPrunedScanFlags = 0;
         lastPrunedScanLeafFlags = 0;
+        latestByOuterFilter = null;
+        latestByOuterFilterModel = null;
+        latestByOuterFilterTarget = null;
         for (int i = 0, n = whereClauseParsers.size(); i < n; i++) {
             whereClauseParsers.getQuick(i).clear();
         }
@@ -13255,6 +13264,163 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
     }
 
+    private static boolean canPushLatestByLowerBound(IQueryModel model) {
+        if (model.getWhereClause() == null
+                || model.getLatestBy().size() > 0
+                || model.getJoinModels().size() > 1
+                || model.isUpdate()) {
+            return false;
+        }
+        final int selectType = model.getSelectModelType();
+        if (selectType != IQueryModel.SELECT_MODEL_NONE
+                && selectType != IQueryModel.SELECT_MODEL_CHOOSE
+                && selectType != IQueryModel.SELECT_MODEL_VIRTUAL) {
+            return false;
+        }
+        final IQueryModel nested = model.getNestedModel();
+        return nested != null
+                && nested.getTableNameExpr() != null
+                && nested.getTableNameExpr().type == LITERAL
+                && nested.getLatestBy().size() > 0
+                && nested.getLimitLo() == null
+                && nested.getLimitHi() == null
+                && !nested.hasSharedRefs()
+                && !nested.isUpdate();
+    }
+
+    private static boolean mapsToTableTimestamp(
+            CharSequence token,
+            IQueryModel outerModel,
+            CharSequence tableTsName
+    ) {
+        if (token == null) {
+            return false;
+        }
+        int lo = Chars.indexOfLastUnquoted(token, '.') + 1;
+        int hi = token.length();
+        if (hi - lo >= 2 && token.charAt(lo) == '"' && token.charAt(hi - 1) == '"') {
+            lo++;
+            hi--;
+        }
+        if (outerModel.getSelectModelType() == IQueryModel.SELECT_MODEL_NONE) {
+            return Chars.equalsIgnoreCase(tableTsName, token, lo, hi);
+        }
+        final QueryColumn column = outerModel.getAliasToColumnMap().get(token, lo, hi);
+        if (column == null || column.getAst() == null || column.getAst().type != LITERAL) {
+            return false;
+        }
+        final CharSequence src = column.getAst().token;
+        int srcLo = Chars.indexOfLastUnquoted(src, '.') + 1;
+        int srcHi = src.length();
+        if (srcHi - srcLo >= 2 && src.charAt(srcLo) == '"' && src.charAt(srcHi - 1) == '"') {
+            srcLo++;
+            srcHi--;
+        }
+        return Chars.equalsIgnoreCase(tableTsName, src, srcLo, srcHi);
+    }
+
+    private @Nullable ExpressionNode buildOuterLatestByTimestampFilter(
+            ExpressionNode outerWhere,
+            IQueryModel outerModel,
+            CharSequence tableTsName
+    ) {
+        sqlNodeStack.clear();
+        sqlNodeStack.push(outerWhere);
+        ExpressionNode combined = null;
+        try {
+            while (!sqlNodeStack.isEmpty()) {
+                final ExpressionNode node = sqlNodeStack.pop();
+                if (node.type == OPERATION && node.paramCount == 2 && isAndKeyword(node.token)) {
+                    if (node.rhs != null) {
+                        sqlNodeStack.push(node.rhs);
+                    }
+                    if (node.lhs != null) {
+                        sqlNodeStack.push(node.lhs);
+                    }
+                    continue;
+                }
+                if (!isOuterLatestByTimestampConjunct(node, outerModel, tableTsName)) {
+                    continue;
+                }
+                final ExpressionNode cloned = ExpressionNode.deepClone(expressionNodePool, node);
+                rewriteOuterLatestByTimestampLiterals(cloned, tableTsName);
+                if (combined == null) {
+                    combined = cloned;
+                } else {
+                    final ExpressionNode andNode = expressionNodePool.next().of(OPERATION, "and", 0, cloned.position);
+                    andNode.paramCount = 2;
+                    andNode.lhs = combined;
+                    andNode.rhs = cloned;
+                    combined = andNode;
+                }
+            }
+        } finally {
+            sqlNodeStack.clear();
+            sqlNodeStack2.clear();
+        }
+        return combined;
+    }
+
+    private boolean isOuterLatestByTimestampConjunct(
+            ExpressionNode conjunct,
+            IQueryModel outerModel,
+            CharSequence tableTsName
+    ) {
+        boolean hasTimestampLiteral = false;
+        sqlNodeStack2.clear();
+        sqlNodeStack2.push(conjunct);
+        while (!sqlNodeStack2.isEmpty()) {
+            final ExpressionNode n = sqlNodeStack2.pop();
+            if (n.type == QUERY) {
+                sqlNodeStack2.clear();
+                return false;
+            }
+            if (n.type == LITERAL) {
+                if (!mapsToTableTimestamp(n.token, outerModel, tableTsName)) {
+                    sqlNodeStack2.clear();
+                    return false;
+                }
+                hasTimestampLiteral = true;
+            }
+            if (n.paramCount < 3) {
+                if (n.rhs != null) {
+                    sqlNodeStack2.push(n.rhs);
+                }
+                if (n.lhs != null) {
+                    sqlNodeStack2.push(n.lhs);
+                }
+            } else {
+                for (int i = 0, sz = n.args.size(); i < sz; i++) {
+                    sqlNodeStack2.push(n.args.getQuick(i));
+                }
+            }
+        }
+        return hasTimestampLiteral;
+    }
+
+    private void rewriteOuterLatestByTimestampLiterals(ExpressionNode root, CharSequence tableTsName) {
+        sqlNodeStack2.clear();
+        sqlNodeStack2.push(root);
+        while (!sqlNodeStack2.isEmpty()) {
+            final ExpressionNode n = sqlNodeStack2.pop();
+            if (n.type == LITERAL) {
+                n.token = tableTsName;
+            }
+            if (n.paramCount < 3) {
+                if (n.rhs != null) {
+                    sqlNodeStack2.push(n.rhs);
+                }
+                if (n.lhs != null) {
+                    sqlNodeStack2.push(n.lhs);
+                }
+            } else {
+                for (int i = 0, sz = n.args.size(); i < sz; i++) {
+                    sqlNodeStack2.push(n.args.getQuick(i));
+                }
+            }
+        }
+    }
+
     @NotNull
     private RecordCursorFactory generateLatestByTableQuery(
             IQueryModel model,
@@ -13268,41 +13434,66 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             @NotNull IntList columnIndexes,
             @NotNull IntList columnSizeShifts,
             @NotNull LongList prefixes,
-            int hasInterval
+            int hasInterval,
+            @Nullable RuntimeIntrinsicIntervalModel outerLowerBound,
+            boolean preserveAllIndexed
     ) throws SqlException {
         final ExpressionNode viewExpr = model.getViewNameExpr();
         // Not final: a covering backup adopts it, and the reference is cleared so the catch
         // below does not free what the backup now owns.
         PartitionFrameCursorFactory partitionFrameCursorFactory;
-        if (intrinsicModel.hasIntervalFilters()) {
-            RuntimeIntrinsicIntervalModel intervalModel = intrinsicModel.buildIntervalModel();
-            if (hasInterval == 0) {
-                executionContext.popIntervalModel();
-                executionContext.pushIntervalModel(intervalModel);
+        RuntimeIntrinsicIntervalModel intervalModel = null;
+        try {
+            if (outerLowerBound != null) {
+                final RuntimeIntrinsicIntervalModel baseIntervalModel = intrinsicModel.hasIntervalFilters()
+                        ? intrinsicModel.buildIntervalModel()
+                        : null;
+                final RuntimeIntrinsicIntervalModel adoptedLowerBound = outerLowerBound;
+                outerLowerBound = null;
+                intervalModel = new LowerBoundRuntimeIntervalModel(
+                        adoptedLowerBound,
+                        baseIntervalModel,
+                        reader.getPartitionedBy()
+                );
+            } else if (intrinsicModel.hasIntervalFilters()) {
+                intervalModel = intrinsicModel.buildIntervalModel();
             }
-            partitionFrameCursorFactory = new IntervalPartitionFrameCursorFactory(
-                    tableToken,
-                    model.getMetadataVersion(),
-                    intervalModel,
-                    timestampIndex,
-                    GenericRecordMetadata.copyOfNew(reader.getMetadata()),
-                    ORDER_DESC,
-                    getViewName(viewExpr),
-                    getViewPosition(viewExpr),
-                    isViewReadOverridden(viewExpr),
-                    model.isUpdate()
-            );
-        } else {
-            partitionFrameCursorFactory = new FullPartitionFrameCursorFactory(
-                    tableToken,
-                    model.getMetadataVersion(),
-                    GenericRecordMetadata.copyOfNew(reader.getMetadata()),
-                    ORDER_DESC,
-                    getViewName(viewExpr),
-                    getViewPosition(viewExpr),
-                    isViewReadOverridden(viewExpr),
-                    model.isUpdate()
-            );
+            if (intervalModel != null) {
+                if (hasInterval == 0) {
+                    executionContext.popIntervalModel();
+                    executionContext.pushIntervalModel(intervalModel);
+                }
+                final RuntimeIntrinsicIntervalModel adoptedInterval = intervalModel;
+                intervalModel = null;
+                partitionFrameCursorFactory = new IntervalPartitionFrameCursorFactory(
+                        tableToken,
+                        model.getMetadataVersion(),
+                        adoptedInterval,
+                        timestampIndex,
+                        GenericRecordMetadata.copyOfNew(reader.getMetadata()),
+                        ORDER_DESC,
+                        getViewName(viewExpr),
+                        getViewPosition(viewExpr),
+                        isViewReadOverridden(viewExpr),
+                        model.isUpdate()
+                );
+            } else {
+                partitionFrameCursorFactory = new FullPartitionFrameCursorFactory(
+                        tableToken,
+                        model.getMetadataVersion(),
+                        GenericRecordMetadata.copyOfNew(reader.getMetadata()),
+                        ORDER_DESC,
+                        getViewName(viewExpr),
+                        getViewPosition(viewExpr),
+                        isViewReadOverridden(viewExpr),
+                        model.isUpdate()
+                );
+            }
+        } catch (Throwable e) {
+            Misc.free(outerLowerBound, e);
+            Misc.free(intervalModel, e);
+            Misc.free(filter, e);
+            throw e;
         }
 
         try {
@@ -13617,7 +13808,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             assert intrinsicModel.keyValueFuncs.size() == 0;
             // get the latest rows for all values of "latest by" column
 
-            if (indexed && filter == null && configuration.useWithinLatestByOptimisation()
+            if (indexed && filter == null
+                    && (preserveAllIndexed || configuration.useWithinLatestByOptimisation())
                     && metadata.getColumnIndexType(latestByIndex) == IndexType.BITMAP) {
                 return new LatestByAllIndexedRecordCursorFactory(
                         executionContext.getCairoEngine(),
@@ -14852,6 +15044,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 : -1;
         final IQueryModel savedOrderByModel = lastSeenOrderByModel;
         final boolean wasLatestByInput = isLatestByInput;
+        final ExpressionNode savedLatestByOuterFilter = latestByOuterFilter;
+        final IQueryModel savedLatestByOuterFilterModel = latestByOuterFilterModel;
+        final IQueryModel savedLatestByOuterFilterTarget = latestByOuterFilterTarget;
         try {
             final ObjList<ExpressionNode> orderBy = model.getOrderBy();
             if (orderBy != null && orderBy.size() > 0) {
@@ -14866,7 +15061,21 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
             final int sharedPlaceMark = sharedPlaces.getPlaceCount();
             isLatestByInput = wasLatestByInput || model.getLatestBy().size() > 0;
+            if (model != latestByOuterFilterTarget) {
+                if (canPushLatestByLowerBound(model)) {
+                    latestByOuterFilter = model.getWhereClause();
+                    latestByOuterFilterModel = model;
+                    latestByOuterFilterTarget = model.getNestedModel();
+                } else {
+                    latestByOuterFilter = null;
+                    latestByOuterFilterModel = null;
+                    latestByOuterFilterTarget = null;
+                }
+            }
             factory = generateSelect(model, executionContext, processJoins);
+            latestByOuterFilter = null;
+            latestByOuterFilterModel = null;
+            latestByOuterFilterTarget = null;
             isLatestByInput = wasLatestByInput;
             factory = generateFilter(factory, model, sharedPlaceMark, executionContext);
             factory = generateLatestBy(factory, model);
@@ -14882,6 +15091,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             }
             lastSeenOrderByModel = savedOrderByModel;
             isLatestByInput = wasLatestByInput;
+            latestByOuterFilter = savedLatestByOuterFilter;
+            latestByOuterFilterModel = savedLatestByOuterFilterModel;
+            latestByOuterFilterTarget = savedLatestByOuterFilterTarget;
             if (pushed) {
                 executionContext.popTimestampRequiredFlag();
             }
@@ -18606,6 +18818,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             @Transient TableRecordMetadata metadata,
             int preExtractMark
     ) throws SqlException {
+        // Capture and clear immediately so recursive compiles inside this method never observe it.
+        final ExpressionNode outerLatestByFilter = model == latestByOuterFilterTarget ? latestByOuterFilter : null;
+        final IQueryModel outerLatestByFilterModel = model == latestByOuterFilterTarget ? latestByOuterFilterModel : null;
+        latestByOuterFilter = null;
+        latestByOuterFilterModel = null;
+        latestByOuterFilterTarget = null;
+
         // create metadata based on top-down columns that are required
         lastTableQueryUsedAccessPath = false;
         final IntList columnIndexes = new IntList();
@@ -18683,9 +18902,76 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             hasInterval = executionContext.hasInterval();
         }
 
+        boolean outerLatestByLowerBoundEmpty = false;
+        long outerLatestByLowerBoundStaticLo = Numbers.LONG_NULL;
+        RuntimeIntrinsicIntervalModel outerLatestByLowerBoundDynamic = null;
+        if (outerLatestByFilter != null
+                && outerLatestByFilterModel != null
+                && latestByColumnCount > 0
+                && !tableToken.isLiveView()
+                && metadata.getTimestampIndex() >= 0) {
+            final CharSequence tableTsName = metadata.getColumnName(metadata.getTimestampIndex());
+            final ExpressionNode outerTsFilter = buildOuterLatestByTimestampFilter(
+                    outerLatestByFilter,
+                    outerLatestByFilterModel,
+                    tableTsName
+            );
+            if (outerTsFilter != null) {
+                final IntrinsicModel outerIntrinsic = getWhereClauseParser().extract(
+                        model,
+                        outerTsFilter,
+                        metadata,
+                        null,
+                        metadata.getTimestampIndex(),
+                        functionParser,
+                        metadata,
+                        executionContext,
+                        true,
+                        reader,
+                        true,
+                        expressionNodePool
+                );
+                if (outerIntrinsic.intrinsicValue == IntrinsicModel.FALSE) {
+                    outerIntrinsic.clearIntervalFilters();
+                    outerLatestByLowerBoundEmpty = true;
+                } else if (outerIntrinsic.hasIntervalFilters()) {
+                    RuntimeIntrinsicIntervalModel outerIntervalModel = outerIntrinsic.buildIntervalModel();
+                    try {
+                        if (!outerIntervalModel.isStableWithinExecution()) {
+                            outerIntervalModel = Misc.free(outerIntervalModel);
+                        } else if (outerIntervalModel.isStatic()) {
+                            final LongList intervals = outerIntervalModel.calculateIntervals(executionContext);
+                            if (intervals.size() == 0) {
+                                outerLatestByLowerBoundEmpty = true;
+                            } else {
+                                outerLatestByLowerBoundStaticLo = intervals.getQuick(0);
+                            }
+                            outerIntervalModel = Misc.free(outerIntervalModel);
+                        } else if (outerIntervalModel instanceof RuntimeIntervalModel rim && !rim.canConstrainLowerBound()) {
+                            outerIntervalModel = Misc.free(outerIntervalModel);
+                        } else {
+                            outerLatestByLowerBoundDynamic = outerIntervalModel;
+                            outerIntervalModel = null;
+                        }
+                    } catch (Throwable th) {
+                        Misc.free(outerIntervalModel, th);
+                        throw th;
+                    }
+                }
+            }
+        }
+
+        final boolean hasOuterLatestByLowerBound = outerLatestByLowerBoundEmpty
+                || outerLatestByLowerBoundStaticLo > Numbers.LONG_NULL
+                || outerLatestByLowerBoundDynamic != null;
+
         ExpressionNode viewExpr = model.getViewNameExpr();
         ExpressionNode whereClause = model.getWhereClause();
-        if (whereClause != null || executionContext.isOverriddenIntrinsics(reader.getTableToken()) || pushedIntervalModel != null) {
+        try {
+            if (whereClause != null
+                    || executionContext.isOverriddenIntrinsics(reader.getTableToken())
+                    || pushedIntervalModel != null
+                    || hasOuterLatestByLowerBound) {
             if (whereClause != null) {
                 collectScanFilterCopyIds(whereClause, preExtractScanFilterCopyIds);
             }
@@ -18733,12 +19019,18 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 );
             }
 
+            if (outerLatestByLowerBoundEmpty) {
+                intrinsicModel.intersectEmpty();
+            } else if (outerLatestByLowerBoundStaticLo > Numbers.LONG_NULL) {
+                intrinsicModel.intersectIntervals(outerLatestByLowerBoundStaticLo, Long.MAX_VALUE);
+            }
+
             // When we run materialized view refresh we want to restrict queries to the base table
             // to the timestamp range that is updated by the previous transactions.
             executionContext.overrideWhereIntrinsics(reader.getTableToken(), intrinsicModel, reader.getMetadata().getTimestampType());
 
             // TODO: In theory, we can apply similar optimizations for ASOF, SPLICE and LT joins
-            if (model.getJoinType() == IQueryModel.JOIN_WINDOW && pushedIntervalModel != null) {
+            if (model.getJoinType() == IQueryModel.JOIN_WINDOW && pushedIntervalModel instanceof RuntimeIntervalModel pushedRuntimeIntervalModel) {
                 WindowJoinContext windowJoinContext = model.getWindowJoinContext();
                 // Two preconditions. Dynamic per-row bounds have no compile-time maximum, so they
                 // cannot safely narrow the slave scan derived from the master's static intervals.
@@ -18749,7 +19041,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 // merge()'s own type precondition here and skip the block outright.
                 final int slaveTimestampType = reader.getMetadata().getTimestampType();
                 if (!windowJoinContext.isDynamicLo() && !windowJoinContext.isDynamicHi()
-                        && ((RuntimeIntervalModel) pushedIntervalModel).getTimestampDriver().getTimestampType()
+                        && pushedRuntimeIntervalModel.getTimestampDriver().getTimestampType()
                         == slaveTimestampType) {
                     // These bounds narrow the slave scan interval, so an unchecked conversion drops
                     // rows before evaluation rather than merely widening a frame. Guard them the
@@ -18769,7 +19061,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     slaveTimestampType, lo, windowJoinContext.getLoExprTimeUnit(), windowJoinContext.getLoExprPos(), "start");
                         }
                     }
-                    intrinsicModel.mergeIntervalModel((RuntimeIntervalModel) pushedIntervalModel, lo, hi);
+                    intrinsicModel.mergeIntervalModel(pushedRuntimeIntervalModel, lo, hi);
                 }
             }
 
@@ -18796,6 +19088,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 // ownership of any interval-bound functions (e.g. a runtime timestamp bound) out of the
                 // builder; free them here so they are not orphaned
                 intrinsicModel.clearIntervalFilters();
+                outerLatestByLowerBoundDynamic = Misc.free(outerLatestByLowerBoundDynamic);
                 markExtractedScanFilterCopiesSeen(preExtractMark, preExtractEnd, null);
                 return new EmptyTableRecordCursorFactory(queryMeta);
             }
@@ -18812,6 +19105,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     // buildIntervalModel() transfers ownership of the interval-bound functions, so free
                     // them here instead of orphaning them
                     intrinsicModel.clearIntervalFilters();
+                    outerLatestByLowerBoundDynamic = Misc.free(outerLatestByLowerBoundDynamic);
                     return new EmptyTableRecordCursorFactory(queryMeta);
                 }
 
@@ -18819,6 +19113,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 // column index lists, so we need to regenerate them
                 prepareLatestByColumnIndexes(latestBy, queryMeta);
 
+                final RuntimeIntrinsicIntervalModel adoptedLowerBound = outerLatestByLowerBoundDynamic;
+                outerLatestByLowerBoundDynamic = null;
                 return generateLatestByTableQuery(
                         model,
                         reader,
@@ -18831,7 +19127,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         columnIndexes,
                         columnSizeShifts,
                         prefixes,
-                        hasInterval
+                        hasInterval,
+                        adoptedLowerBound,
+                        whereClause == null && hasOuterLatestByLowerBound
                 );
             }
 
@@ -19365,6 +19663,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 Misc.free(dfcFactory);
                 throw e;
             }
+        }
+        } catch (Throwable th) {
+            Misc.free(outerLatestByLowerBoundDynamic, th);
+            throw th;
         }
 
         // no where clause

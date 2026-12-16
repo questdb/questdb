@@ -182,6 +182,10 @@ public class TimestampMonotonicInverter extends UntypedFunction {
         }
     }
 
+    public boolean hasLowerBound() {
+        return isBetween || loBound != null || loConst != Numbers.LONG_NULL;
+    }
+
     @Override
     public boolean isNonDeterministic() {
         return true;
@@ -190,6 +194,13 @@ public class TimestampMonotonicInverter extends UntypedFunction {
     @Override
     public boolean isRuntimeConstant() {
         return true;
+    }
+
+    @Override
+    public boolean isStableWithinExecution() {
+        return head.isStableWithinExecution()
+                && (loBound == null || loBound.isStableWithinExecution())
+                && (hiBound == null || hiBound.isStableWithinExecution());
     }
 
     @Override
