@@ -43,7 +43,10 @@ import java.util.ArrayList;
  */
 public class WindowJoinFrameBoundaryTest extends AbstractCairoTest {
     private static final String WINDOW = " RANGE BETWEEN 0 seconds PRECEDING AND 10 seconds FOLLOWING INCLUDE PREVAILING";
-    private static final String WINDOW_NS = " RANGE BETWEEN 0 seconds PRECEDING AND 400 nanoseconds FOLLOWING INCLUDE PREVAILING";
+    // The window is 200 ns long so that the serial keyed factory, which searches the slave up to
+    // the window's end plus the window's span, stops before the next microsecond tick: the
+    // nanosecond trade sits 500 ns after a tick.
+    private static final String WINDOW_NS = " RANGE BETWEEN 0 seconds PRECEDING AND 200 nanoseconds FOLLOWING INCLUDE PREVAILING";
     private final ArrayList<String> failures = new ArrayList<>();
 
     @BeforeClass
@@ -238,6 +241,9 @@ public class WindowJoinFrameBoundaryTest extends AbstractCairoTest {
     // the serial factories. Every quote passes the filter, so the filtered join returns what the
     // non-keyed join returns.
     private void assertWindowJoin(String master, String window, String expected, String expectedKeyed) throws Exception {
+        // The premise of the class: with larger frames a native slave partition is one frame, and
+        // no test here would cross a frame boundary.
+        Assert.assertEquals(1000, sqlExecutionContext.getPageFrameMaxRows());
         final String select = "SELECT t.ts, count(q.bid) c, first(q.bid) f, last(q.bid) l FROM " + master + " t WINDOW JOIN quotes q";
         for (boolean isParallel : new boolean[]{true, false}) {
             sqlExecutionContext.setParallelWindowJoinEnabled(isParallel);
@@ -273,5 +279,14 @@ public class WindowJoinFrameBoundaryTest extends AbstractCairoTest {
         if (isParquet) {
             execute("ALTER TABLE quotes CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
         }
+        assertQuery("SELECT name, isParquet FROM table_partitions('quotes')")
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .returns("""
+                        name\tisParquet
+                        2024-01-01\t%b
+                        2024-01-02\tfalse
+                        """.formatted(isParquet));
     }
 }

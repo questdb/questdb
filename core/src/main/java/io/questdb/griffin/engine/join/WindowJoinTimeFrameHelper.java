@@ -611,9 +611,9 @@ public class WindowJoinTimeFrameHelper {
         bookmarkedTimestampLo = timestampLo;
     }
 
-    // Timestamp of the open frame's last row, in master units. TimeFrame.getTimestampHi() is
-    // exclusive, so the method subtracts 1 before scaling: scaling the exclusive bound of a
-    // coarser slave overshoots the last row by up to scale - 1.
+    // Timestamp of the open frame's last row, in the units of the window bounds.
+    // TimeFrame.getTimestampHi() is exclusive, so the method subtracts 1 before scaling: the
+    // scaled exclusive bound of a coarser slave lands scale ticks past the last row.
     private long lastRowTimestamp() {
         assert timeFrame.isOpen() && timeFrame.getRowHi() > timeFrame.getRowLo();
         return scaleTimestamp(timeFrame.getTimestampHi() - 1, scale);

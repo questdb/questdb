@@ -1013,6 +1013,8 @@ public class WindowJoinTimeFrameHelperTest {
         Assert.assertEquals(0, helper.getTimeFrameIndex());
         Assert.assertEquals(2, row);
         Assert.assertEquals(30, helper.getRecord().getTimestamp(0));
+        // one look at frame2 tells the helper that it starts later
+        Assert.assertEquals(1, cursor.getOpenCount(1));
     }
 
     @Test
@@ -1063,6 +1065,21 @@ public class WindowJoinTimeFrameHelperTest {
         Assert.assertEquals(1, helper.getTimeFrameIndex());
         Assert.assertEquals(1, row);
         Assert.assertEquals(30, helper.getRecord().getTimestamp(0));
+    }
+
+    @Test
+    public void testFindRowLoWithPrevailingWindowEndsBeforeBookmarkedRowZeroLookahead() {
+        // With a zero lookahead the linear scan reads no row, so the binary search finds the
+        // bookmarked row past the window: the helper stops in frame1 and never opens frame2.
+        FrameData frame1 = frame(new long[]{40, 50, 60}, 10, 100);
+        FrameData frame2 = frame(new long[]{70, 80, 90}, 10, 100);
+        MockTimeFrameCursor cursor = new MockTimeFrameCursor(Arrays.asList(frame1, frame2), 0);
+        WindowJoinTimeFrameHelper helper = new WindowJoinTimeFrameHelper(0, 1);
+        helper.of(cursor);
+
+        Assert.assertEquals(Long.MIN_VALUE, helper.findRowLoWithPrevailing(10, 20));
+        Assert.assertEquals(Long.MIN_VALUE, helper.findRowLoWithPrevailing(25, 30));
+        Assert.assertEquals(0, cursor.getOpenCount(1));
     }
 
     @Test
