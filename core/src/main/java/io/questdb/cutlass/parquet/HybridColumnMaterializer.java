@@ -24,6 +24,7 @@
 
 package io.questdb.cutlass.parquet;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
@@ -419,15 +420,16 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         // clears the materializer before the factory that owns them closes or goes back to the
         // select cache, so this releases what their init() built.
         if (initializedFunctions != null) {
-            Function.cursorClosed(initializedFunctions);
+            CairoException.rethrowCleanupFailure(Function.cursorClosedBestEffort(null, initializedFunctions));
         }
     }
 
     @Override
     public void close() {
-        clear();
-        Misc.free(pageFrameMemory);
-        pageFrameRecord.close();
+        Throwable failure = Misc.clearBestEffort(null, this);
+        failure = Misc.freeBestEffort(failure, pageFrameMemory);
+        failure = Misc.freeBestEffort(failure, pageFrameRecord);
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     public GenericRecordMetadata getAdjustedMetadata() {

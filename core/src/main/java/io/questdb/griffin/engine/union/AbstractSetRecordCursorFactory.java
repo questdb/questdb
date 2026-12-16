@@ -78,6 +78,11 @@ public abstract class AbstractSetRecordCursorFactory extends AbstractRecordCurso
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return factoryA.isStableAcrossRewinds() && factoryB.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean isStableWithinExecution() {
         return factoryA.isStableWithinExecution() && factoryB.isStableWithinExecution();
     }

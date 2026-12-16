@@ -77,6 +77,11 @@ public class GlobStrFunctionFactory implements FunctionFactory {
             return GlobFilesFunctionFactory.globMatch(name, pattern, 0, pattern.size());
         }
 
+        @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_REGEX;
+        }
+
         public Function getLeft() {
             return value;
         }

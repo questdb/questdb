@@ -121,6 +121,7 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
             this.valueArg = valueArg;
             this.cursorArg = cursorArg;
             this.func = func;
+            cursorArg.markShareableWithWorkers();
         }
 
         @Override
@@ -235,6 +236,7 @@ public class InSymbolCursorFunctionFactory implements FunctionFactory {
             this.valueArg = valueArg;
             this.cursorArg = cursorArg;
             this.func = func;
+            cursorArg.markShareableWithWorkers();
         }
 
         @Override

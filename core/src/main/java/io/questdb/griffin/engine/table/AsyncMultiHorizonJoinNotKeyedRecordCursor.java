@@ -107,18 +107,22 @@ class AsyncMultiHorizonJoinNotKeyedRecordCursor implements NoRandomAccessRecordC
     @Override
     public void close() {
         if (isOpen) {
+            Throwable cleanupFailure = null;
             try {
                 if (frameSequence != null) {
                     frameSequence.await();
                     frameSequence.reset();
                 }
+            } catch (Throwable th) {
+                cleanupFailure = th;
             } finally {
-                Misc.clearObjList(groupByFunctions);
-                // freeObjList nulls the freed slots, so a reopen-breach re-close finds null instead of a stale freed cursor.
-                Misc.freeObjList(slaveFrameCursors);
-                Misc.freeObjListAndKeepObjects(slaveTimeFrameStates);
+                cleanupFailure = Misc.clearObjListBestEffort(cleanupFailure, groupByFunctions);
+                // freeObjListBestEffort nulls the freed slots, so a reopen-breach re-close finds null instead of a stale freed cursor.
+                cleanupFailure = Misc.freeObjListBestEffort(cleanupFailure, slaveFrameCursors);
+                cleanupFailure = Misc.freeObjListAndKeepObjectsBestEffort(cleanupFailure, slaveTimeFrameStates);
                 isOpen = false;
             }
+            CairoException.rethrowCleanupFailure(cleanupFailure);
         }
     }
 
